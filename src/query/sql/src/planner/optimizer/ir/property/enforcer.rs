@@ -25,9 +25,7 @@ use crate::optimizer::ir::property::PhysicalProperty;
 use crate::optimizer::ir::property::RelExpr;
 use crate::optimizer::ir::property::RequiredProperty;
 use crate::plans::Exchange;
-use crate::plans::JoinKeyType;
 use crate::plans::PhysicalRelOperator;
-use crate::plans::ScalarExpr;
 
 /// Enforcer is a trait that can enforce the physical property
 pub trait Enforcer: std::fmt::Debug + Send + Sync {
@@ -159,40 +157,6 @@ impl PropertyEnforcer {
             };
             required_properties.push(child_prop);
             physical_properties.push(rel_expr.derive_physical_prop_child(index)?);
-        }
-
-        if let PhysicalRelOperator::Join(_) = s_expr.plan() {
-            let (probe_required_property, build_required_property) =
-                required_properties.split_at_mut(1);
-
-            let keys: Option<(&mut Vec<ScalarExpr>, &mut Vec<ScalarExpr>)> = match (
-                &mut probe_required_property[0].distribution,
-                &mut build_required_property[0].distribution,
-            ) {
-                (
-                    Distribution::NodeToNodeHash(probe_keys),
-                    Distribution::NodeToNodeHash(build_keys),
-                )
-                | (Distribution::GlobalHash(probe_keys), Distribution::GlobalHash(build_keys)) => {
-                    Some((probe_keys, build_keys))
-                }
-                _ => None,
-            };
-
-            if let Some((probe_keys, build_keys)) = keys {
-                for (probe_key, build_key) in probe_keys.iter_mut().zip(build_keys.iter_mut()) {
-                    let key_type =
-                        JoinKeyType::equality(&probe_key.data_type(), &build_key.data_type())
-                            .ok_or_else(|| {
-                                ErrorCode::IllegalDataType(format!(
-                                    "Cannot find common type for probe key {:?} and build key {:?}",
-                                    probe_key, build_key
-                                ))
-                            })?;
-                    *probe_key = key_type.left().cast_scalar(probe_key);
-                    *build_key = key_type.right().cast_scalar(build_key);
-                }
-            }
         }
 
         // Enforce properties on children if needed

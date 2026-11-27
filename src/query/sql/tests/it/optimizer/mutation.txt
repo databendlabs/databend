@@ -629,9 +629,9 @@ target_table: default.default.target
     │       ├── order by: []
     │       └── limit: NONE
     └── Exchange(Hash)
-        ├── Exchange(Hash): keys: [source.k (#0)]
+        ├── Exchange(Hash): keys: [CAST(source.k (#0) AS Int64 NULL)]
         └── Exchange(Hash)
-            ├── Exchange(Hash): keys: [source.k (#0)]
+            ├── Exchange(Hash): keys: [CAST(source.k (#0) AS Int64 NULL)]
             └── Scan
                 ├── table: default.source (#0)
                 ├── filters: []
@@ -895,9 +895,9 @@ target_table: default.default.target
     │   ├── Exchange(Hash): keys: [target.k (#2)]
     │   └── EmptyResultScan
     └── Exchange(Hash)
-        ├── Exchange(Hash): keys: [source.k (#0)]
+        ├── Exchange(Hash): keys: [CAST(source.k (#0) AS Int64 NULL)]
         └── Exchange(Hash)
-            ├── Exchange(Hash): keys: [source.k (#0)]
+            ├── Exchange(Hash): keys: [CAST(source.k (#0) AS Int64 NULL)]
             └── Scan
                 ├── table: default.source (#0)
                 ├── filters: []

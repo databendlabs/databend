@@ -164,7 +164,7 @@ impl PhysicalEquiKey {
         let (probe, build) = condition.canonical_keys();
         Self {
             hash: JoinKeyPair::new(probe, build),
-            shuffle: JoinKeyPair::new(&condition.left, &condition.right),
+            shuffle: shuffle_keys(condition),
             shuffled,
         }
     }
@@ -176,7 +176,8 @@ impl PhysicalEquiKey {
         &self.hash
     }
 
-    /// The keys the inputs are hash-partitioned by when they are partitioned by this condition.
+    /// The keys the inputs are hash-partitioned by when they are partitioned by this condition,
+    /// cast to the type they are compared as so that equal keys hash equally on both sides.
     pub fn shuffle(&self) -> &JoinKeyPair {
         &self.shuffle
     }
@@ -197,6 +198,20 @@ impl PhysicalEquiKey {
     /// other partitioning keys already determine these, see `hash_join_shuffled_conditions`.
     pub fn is_shuffled(&self) -> bool {
         self.shuffled
+    }
+}
+
+/// The keys of `condition` cast to the type they are compared as. The inputs are partitioned by
+/// the condition as written rather than by its canonical keys; both hash equal keys equally.
+fn shuffle_keys(condition: &JoinEquiCondition) -> JoinKeyPair {
+    let (probe, build) = (&condition.left, &condition.right);
+    match JoinKeyType::equality(&probe.data_type(), &build.data_type()) {
+        Some(key_type) => JoinKeyPair {
+            probe: key_type.left().cast_scalar(probe),
+            build: key_type.right().cast_scalar(build),
+        },
+        // Keys without a common type cannot be joined; the hash join reports it.
+        None => JoinKeyPair::new(probe, build),
     }
 }
 
