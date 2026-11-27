@@ -17,17 +17,15 @@ use std::sync::Arc;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::type_check::common_super_type;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::ColumnSet;
-use crate::binder::wrap_cast;
 use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::property::Distribution;
 use crate::optimizer::ir::property::PhysicalProperty;
 use crate::optimizer::ir::property::RelExpr;
 use crate::optimizer::ir::property::RequiredProperty;
 use crate::plans::Exchange;
+use crate::plans::JoinKeyType;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::ScalarExpr;
 
@@ -182,40 +180,17 @@ impl PropertyEnforcer {
             };
 
             if let Some((probe_keys, build_keys)) = keys {
-                let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
                 for (probe_key, build_key) in probe_keys.iter_mut().zip(build_keys.iter_mut()) {
-                    let probe_key_data_type = probe_key.data_type().into_owned();
-                    let build_key_data_type = build_key.data_type().into_owned();
-                    let common_data_type = common_super_type(
-                        probe_key_data_type.clone(),
-                        build_key_data_type.clone(),
-                        cast_rules,
-                    )
-                    .or_else(|| {
-                        (probe_key_data_type.is_nullable() != build_key_data_type.is_nullable())
-                            .then(|| {
-                                common_super_type(
-                                    probe_key_data_type.wrap_nullable(),
-                                    build_key_data_type.wrap_nullable(),
-                                    cast_rules,
-                                )
-                            })
-                            .flatten()
-                    })
-                    .ok_or_else(|| {
-                        ErrorCode::IllegalDataType(format!(
-                            "Cannot find common type for probe key {:?} and build key {:?}",
-                            probe_key, build_key
-                        ))
-                    })?;
-                    for (key, data_type) in [
-                        (probe_key, probe_key_data_type),
-                        (build_key, build_key_data_type),
-                    ] {
-                        if data_type != common_data_type {
-                            *key = wrap_cast(key, &common_data_type);
-                        }
-                    }
+                    let key_type =
+                        JoinKeyType::equality(&probe_key.data_type(), &build_key.data_type())
+                            .ok_or_else(|| {
+                                ErrorCode::IllegalDataType(format!(
+                                    "Cannot find common type for probe key {:?} and build key {:?}",
+                                    probe_key, build_key
+                                ))
+                            })?;
+                    *probe_key = key_type.left().cast_scalar(probe_key);
+                    *build_key = key_type.right().cast_scalar(build_key);
                 }
             }
         }

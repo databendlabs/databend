@@ -20,7 +20,6 @@ use databend_common_exception::Result;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::RemoteExpr;
-use databend_common_expression::type_check::common_super_type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::Sinker;
@@ -31,6 +30,7 @@ use databend_common_sql::binder::wrap_cast;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::optimizer::ir::RelationalProperty;
+use databend_common_sql::plans::JoinKeyType;
 use databend_common_sql::plans::JoinType;
 
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -292,19 +292,15 @@ fn resolve_range_condition(
             let arg1_data_type = arg1.data_type();
             let arg2_data_type = arg2.data_type();
             if arg1_data_type.ne(&arg2_data_type) {
-                let cast_rules = &BUILTIN_FUNCTIONS.get_auto_cast_rules(&func.func_name);
-                let common_type = common_super_type(
-                    arg1_data_type.as_ref().clone(),
-                    arg2_data_type.as_ref().clone(),
-                    cast_rules,
-                )
-                .ok_or_else(|| {
-                    ErrorCode::IllegalDataType(format!(
-                        "Cannot find common type for {arg1_data_type} and {arg2_data_type}"
-                    ))
-                })?;
-                arg1 = wrap_cast(&arg1, &common_type);
-                arg2 = wrap_cast(&arg2, &common_type);
+                let key_type =
+                    JoinKeyType::comparison(&func.func_name, &arg1_data_type, &arg2_data_type)
+                        .ok_or_else(|| {
+                            ErrorCode::IllegalDataType(format!(
+                                "Cannot find common type for {arg1_data_type} and {arg2_data_type}"
+                            ))
+                        })?;
+                arg1 = wrap_cast(&arg1, key_type.compare_type());
+                arg2 = wrap_cast(&arg2, key_type.compare_type());
             };
             for (idx, arg) in [arg1, arg2].iter().enumerate() {
                 let join_predicate = JoinPredicate::new(arg, left_prop, right_prop);
