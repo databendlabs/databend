@@ -650,7 +650,7 @@ fn walk_physical_op<C>(
             sum.has_join = true;
             let left = children.first().and_then(|c| walk_child(c, sum));
             let right = children.get(1).and_then(|c| walk_child(c, sum));
-            combine_join_rows(j.join_type, left, right)
+            combine_join_rows(j.join().join_type, left, right)
         }
         PhysicalRelOperator::Sort(_)
         | PhysicalRelOperator::Window(_)

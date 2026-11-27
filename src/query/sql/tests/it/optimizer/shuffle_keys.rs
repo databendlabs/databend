@@ -34,6 +34,7 @@ use databend_common_sql::plans::FunctionCall;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinEquiCondition;
 use databend_common_sql::plans::JoinType;
+use databend_common_sql::plans::PhysicalJoin;
 use databend_common_sql::plans::PhysicalOperator;
 use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::Scan;
@@ -108,11 +109,11 @@ fn assert_keys(
             ),
         },
     ];
-    let join = Join {
+    let join = PhysicalJoin::new(Join {
         equi_conditions: conditions,
         join_type: JoinType::Inner,
         ..Default::default()
-    };
+    });
     let input = || {
         PExpr::create_unary(
             Exchange::GlobalHash(vec![]),

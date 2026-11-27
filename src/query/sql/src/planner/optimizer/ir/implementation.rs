@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use crate::plans::AggregateMode;
 use crate::plans::PhysicalAggregate;
+use crate::plans::PhysicalJoin;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::RelOperator;
 
@@ -97,7 +98,7 @@ pub(crate) fn implement_operator(
             );
         }
         RelOperator::Scan(op) => PhysicalRelOperator::Scan(op.clone()),
-        RelOperator::Join(op) => PhysicalRelOperator::Join(op.clone()),
+        RelOperator::Join(op) => PhysicalRelOperator::Join(PhysicalJoin::new(op.clone())),
         RelOperator::EvalScalar(op) => PhysicalRelOperator::EvalScalar(op.clone()),
         RelOperator::Filter(op) => PhysicalRelOperator::Filter(op.clone()),
         RelOperator::Sort(op) => PhysicalRelOperator::Sort(op.clone()),

@@ -154,14 +154,16 @@ pub(super) fn collect_join_cardinalities(
     let mut joins = 0;
     if let PhysicalRelOperator::Join(join) = expr.plan() {
         assert_eq!(
-            join.join_type, expected_join_type,
+            join.join().join_type,
+            expected_join_type,
             "unexpected join type for {case_name}"
         );
         let stat_info = RelExpr::with_p_expr(expr).derive_cardinality(stat_context)?;
         writeln!(
             file,
             "join          : {:<11} cardinality={:.3}",
-            join.join_type, stat_info.cardinality
+            join.join().join_type,
+            stat_info.cardinality
         )?;
         write_join_stat_info(file, metadata, &stat_info)?;
         joins += 1;

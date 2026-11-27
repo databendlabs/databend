@@ -114,7 +114,7 @@ impl ColumnScopeValidator<'_> {
             ambient,
             local,
             plan.as_window_group(),
-            matches!(plan, PhysicalRelOperator::Join(join) if join.is_lateral),
+            matches!(plan, PhysicalRelOperator::Join(join) if join.join().is_lateral),
         )
     }
 

@@ -54,9 +54,9 @@ impl BroadcastToShuffleOptimizer {
         };
 
         let (left_conditions, right_conditions): (Vec<_>, Vec<_>) = join
-            .equi_conditions
+            .keys()
             .iter()
-            .map(|condition| (condition.left.clone(), condition.right.clone()))
+            .map(|key| (key.shuffle().probe.clone(), key.shuffle().build.clone()))
             .unzip();
 
         let new_join_children = vec![

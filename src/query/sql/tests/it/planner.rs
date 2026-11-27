@@ -345,7 +345,7 @@ fn statistics_trace_summary_tree(s_expr: &PExpr, metadata: &MetadataRef) -> Resu
                 .map(|child| statistics_trace_summary_tree(child, metadata))
                 .collect::<Result<Vec<_>>>()?;
             Ok(FormatTreeNode::with_children(
-                format!("Join: {}", join.join_type),
+                format!("Join: {}", join.join().join_type),
                 children,
             ))
         }

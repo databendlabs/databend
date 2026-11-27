@@ -162,7 +162,7 @@ fn join_format_tree(s_expr: &PExpr, metadata: &MetadataRef) -> Result<FormatTree
                     metadata,
                 )?]);
             Ok(FormatTreeNode::with_children(
-                format!("HashJoin: {}", join.join_type),
+                format!("HashJoin: {}", join.join().join_type),
                 vec![build_child, probe_child],
             ))
         }

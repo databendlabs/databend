@@ -83,7 +83,7 @@ impl OperatorHumanizer<PhysicalRelOperator> for DefaultOperatorHumanizer {
         op: &PhysicalRelOperator,
     ) -> FormatTreeNode {
         match op {
-            PhysicalRelOperator::Join(op) => join_to_format_tree(ids, op),
+            PhysicalRelOperator::Join(op) => join_to_format_tree(ids, op.join()),
             PhysicalRelOperator::Scan(op) => scan_to_format_tree(ids, op),
             PhysicalRelOperator::EvalScalar(op) => eval_scalar_to_format_tree(ids, op),
             PhysicalRelOperator::Filter(op) => filter_to_format_tree(ids, op),
