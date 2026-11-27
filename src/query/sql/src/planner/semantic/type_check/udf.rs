@@ -1032,12 +1032,6 @@ where A: super::TypeCheckAdapter
             RwLock::new(metadata).into(),
             &[],
         )?;
-        // The body is a part of the expression around the call, and folds as
-        // it does: a key of grouping sets, or a form compared with one, stays
-        // unfolded with the bodies of the SQL UDFs in it. The bind context of
-        // the body has no parent, so the policy is passed on, the one place
-        // where it crosses a context boundary.
-        type_checker.inherited_folding_policy = Some(self.scalar_folding_policy());
         // The body is bound with a metadata of its own, which the query never
         // sees, so the tables and columns of a subquery in it would be unknown
         // to the plan. A subquery written in the body is rejected, and an IN
