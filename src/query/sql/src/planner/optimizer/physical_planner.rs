@@ -27,6 +27,7 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::CascadesOptimizer;
 use crate::optimizer::optimizers::operator::CleanupUnusedCTEOptimizer;
 use crate::optimizer::optimizers::operator::FinalizeSpatialJoinOptimizer;
+use crate::optimizer::optimizers::operator::MaterializeJoinKeysOptimizer;
 use crate::optimizer::pipeline::OptimizerTraceCollector;
 
 /// Selects a physical expression from a logical input, then runs physical cleanup
@@ -89,23 +90,32 @@ impl PhysicalPlanner {
         if local {
             self.opt_ctx.set_enable_distributed_optimization(false);
         }
-        let mut expr = self.run_search(input, if finalize { 4 } else { 1 })?;
+        let mut expr = self.run_search(input, if finalize { 5 } else { 1 })?;
         if finalize {
             expr = self
                 .run_pass(
                     EliminateEvalScalarOptimizer::new(self.opt_ctx.clone()),
                     expr,
                     1,
-                    4,
+                    5,
                 )
                 .await?;
-            expr = self.run_pass(CleanupUnusedCTEOptimizer, expr, 2, 4).await?;
+            expr = self.run_pass(CleanupUnusedCTEOptimizer, expr, 2, 5).await?;
             expr = self
                 .run_pass(
                     FinalizeSpatialJoinOptimizer::new(self.opt_ctx.clone()),
                     expr,
                     3,
+                    5,
+                )
+                .await?;
+            // After every pass that places or removes exchanges and their inputs.
+            expr = self
+                .run_pass(
+                    MaterializeJoinKeysOptimizer::new(self.opt_ctx.clone()),
+                    expr,
                     4,
+                    5,
                 )
                 .await?;
         }

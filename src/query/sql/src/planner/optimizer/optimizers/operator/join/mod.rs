@@ -13,9 +13,11 @@
 // limitations under the License.
 
 mod finalize_spatial_join;
+mod materialize_join_keys;
 mod simplify_outer_join;
 mod single_to_inner;
 
 pub use finalize_spatial_join::FinalizeSpatialJoinOptimizer;
+pub use materialize_join_keys::MaterializeJoinKeysOptimizer;
 pub use simplify_outer_join::SimplifyOuterJoinOptimizer;
 pub use single_to_inner::SingleToInnerOptimizer;

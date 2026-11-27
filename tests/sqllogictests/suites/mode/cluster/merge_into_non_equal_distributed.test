@@ -261,26 +261,30 @@ CommitSink
                 └── HashJoin
                     ├── output columns: [t1.a (#1), t1._row_id (#2), stage._$1 (#0)]
                     ├── join type: RIGHT OUTER
-                    ├── build keys: [CAST(t2.a (#0) AS Decimal(38, 5) NULL)]
+                    ├── build keys: [_join_key (#3)]
                     ├── probe keys: [CAST(t1.a (#1) AS Decimal(38, 5) NULL)]
                     ├── keys is null equal: [false]
                     ├── filters: []
                     ├── build join filters(distributed):
-                    │   └── filter id:0, build key:CAST(t2.a (#0) AS Decimal(38, 5) NULL), probe targets:[CAST(t1.a (#1) AS Decimal(38, 5) NULL)@scan1], filter type:inlist,min_max
+                    │   └── filter id:0, build key:_join_key (#3), probe targets:[CAST(t1.a (#1) AS Decimal(38, 5) NULL)@scan1], filter type:inlist,min_max
                     ├── estimated rows: 0.00
                     ├── Exchange(Build)
-                    │   ├── output columns: [stage._$1 (#0)]
-                    │   ├── exchange type: Hash(CAST(t2.a (#0) AS Decimal(38, 5) NULL))
-                    │   └── TableScan
-                    │       ├── table: default.system.stage
-                    │       ├── scan id: 0
-                    │       ├── output columns: [_$1 (#0)]
-                    │       ├── read rows: 12
-                    │       ├── read size: < 1 KiB
-                    │       ├── partitions total: 1
-                    │       ├── partitions scanned: 1
-                    │       ├── push downs: [filters: [], limit: NONE]
-                    │       └── estimated rows: 0.00
+                    │   ├── output columns: [stage._$1 (#0), _join_key (#3)]
+                    │   ├── exchange type: Hash(_join_key (#3))
+                    │   └── EvalScalar
+                    │       ├── output columns: [stage._$1 (#0), _join_key (#3)]
+                    │       ├── expressions: [CAST(t2.a (#0) AS Decimal(38, 5) NULL)]
+                    │       ├── estimated rows: 0.00
+                    │       └── TableScan
+                    │           ├── table: default.system.stage
+                    │           ├── scan id: 0
+                    │           ├── output columns: [_$1 (#0)]
+                    │           ├── read rows: 12
+                    │           ├── read size: < 1 KiB
+                    │           ├── partitions total: 1
+                    │           ├── partitions scanned: 1
+                    │           ├── push downs: [filters: [], limit: NONE]
+                    │           └── estimated rows: 0.00
                     └── Exchange(Probe)
                         ├── output columns: [t1.a (#1), t1._row_id (#2)]
                         ├── exchange type: Hash(CAST(t1.a (#1) AS Decimal(38, 5) NULL))

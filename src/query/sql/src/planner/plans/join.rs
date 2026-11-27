@@ -667,9 +667,11 @@ impl Operator for Join {
 
 /// An executable join: the shared relation description and the keys execution reads.
 ///
-/// `keys[i]` belongs to `join.equi_conditions[i]`. Both are fixed when the join is implemented,
-/// so that the exchanges below the join and the hash join read the same keys. Keeping them
-/// outside `Join` prevents logical rewrites from handling execution keys.
+/// `keys[i]` belongs to `join.equi_conditions[i]`. The keys are derived when the join is
+/// implemented, so that the exchanges below the join and the hash join read the same keys. A
+/// physical pass may then read a key from a column computed below the join, see
+/// `MaterializeJoinKeysOptimizer`; the conditions keep the original expressions. Keeping the
+/// keys outside `Join` prevents logical rewrites from handling execution keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalJoin {
     join: Join,
@@ -699,6 +701,12 @@ impl PhysicalJoin {
     /// The join and its keys, to replace the constants in both together.
     pub(crate) fn parts_mut(&mut self) -> (&mut Join, &mut [PhysicalEquiKey]) {
         (&mut self.join, &mut self.keys)
+    }
+
+    /// Read the key of condition `index` on `side` from `column`, see
+    /// `PhysicalEquiKey::materialize`.
+    pub(crate) fn materialize_key(&mut self, index: usize, side: Side, column: ScalarExpr) {
+        self.keys[index].materialize(side, column);
     }
 
     /// Set the spatial join annotation, which does not affect the keys.
@@ -870,7 +878,11 @@ impl Operator for PhysicalJoin {
     }
 
     fn scalar_expr_iter(&self) -> Box<dyn Iterator<Item = &ScalarExpr> + '_> {
-        self.join.scalar_expr_iter()
+        let keys = self
+            .keys
+            .iter()
+            .flat_map(|key| [&key.hash().probe, &key.hash().build]);
+        Box::new(self.join.scalar_expr_iter().chain(keys))
     }
 
     fn derive_relational_prop(&self, rel_expr: &RelExpr) -> Result<Arc<RelationalProperty>> {

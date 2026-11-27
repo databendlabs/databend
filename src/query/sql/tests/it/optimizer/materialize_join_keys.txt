@@ -1,0 +1,134 @@
+=== string_parsed_once ===
+description: A shuffle join key that is costly to evaluate and fixed width is computed once below the exchange.
+sql: SELECT * FROM l JOIN r ON l.s = r.i
+optimized_plan:
+Exchange(Merge)
+└── Join(Inner)
+    ├── build keys: [r.i (#2)]
+    ├── probe keys: [l.s (#1)]
+    ├── other filters: []
+    ├── runtime filters: [#0: r.i (#2) -> l.s (#1)]
+    ├── Exchange(Hash)
+    │   ├── Exchange(Hash): keys: [CAST(r.i (#2) AS Decimal(38, 5) NULL)]
+    │   └── Scan
+    │       ├── table: default.r (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Exchange(Hash)
+        ├── Exchange(Hash): keys: [_join_key (#5)]
+        └── EvalScalar
+            ├── scalars: [CAST(l.s (#1) AS Decimal(38, 5) NULL) AS (#5)]
+            └── Scan
+                ├── table: default.l (#0)
+                ├── filters: []
+                ├── order by: []
+                ├── limit: NONE
+                └── runtime filters: [#0: l.s (#1)]
+
+=== computed_integer_key ===
+description: A shuffle join key that is costly to evaluate and fixed width is computed once below the exchange.
+sql: SELECT * FROM l JOIN r ON l.i * 2 + 1 = r.b
+optimized_plan:
+Exchange(Merge)
+└── Join(Inner)
+    ├── build keys: [r.b (#3)]
+    ├── probe keys: [plus(multiply(l.i (#0), 2), 1)]
+    ├── other filters: []
+    ├── runtime filters: [#0: r.b (#3) -> plus(multiply(l.i (#0), 2), 1)]
+    ├── Exchange(Hash)
+    │   ├── Exchange(Hash): keys: [r.b (#3)]
+    │   └── Scan
+    │       ├── table: default.r (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Exchange(Hash)
+        ├── Exchange(Hash): keys: [_join_key (#5)]
+        └── EvalScalar
+            ├── scalars: [plus(multiply(l.i (#0), 2), 1) AS (#5)]
+            └── Scan
+                ├── table: default.l (#0)
+                ├── filters: []
+                ├── order by: []
+                ├── limit: NONE
+                └── runtime filters: [#0: plus(multiply(l.i (#0), 2), 1)]
+
+=== integer_widening_is_cheap ===
+description: A shuffle join key that is costly to evaluate and fixed width is computed once below the exchange.
+sql: SELECT * FROM l JOIN r ON l.i = r.b
+optimized_plan:
+Exchange(Merge)
+└── Join(Inner)
+    ├── build keys: [r.b (#3)]
+    ├── probe keys: [l.i (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: r.b (#3) -> l.i (#0)]
+    ├── Exchange(Hash)
+    │   ├── Exchange(Hash): keys: [r.b (#3)]
+    │   └── Scan
+    │       ├── table: default.r (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Exchange(Hash)
+        ├── Exchange(Hash): keys: [CAST(l.i (#0) AS Int64 NULL)]
+        └── Scan
+            ├── table: default.l (#0)
+            ├── filters: []
+            ├── order by: []
+            ├── limit: NONE
+            └── runtime filters: [#0: l.i (#0)]
+
+=== string_keys_are_not_fixed_width ===
+description: A shuffle join key that is costly to evaluate and fixed width is computed once below the exchange.
+sql: SELECT * FROM l JOIN r ON lower(l.s) = lower(r.s)
+optimized_plan:
+Exchange(Merge)
+└── Join(Inner)
+    ├── build keys: [lower(r.s (#4))]
+    ├── probe keys: [lower(l.s (#1))]
+    ├── other filters: []
+    ├── runtime filters: [#0: lower(r.s (#4)) -> lower(l.s (#1))]
+    ├── Exchange(Hash)
+    │   ├── Exchange(Hash): keys: [lower(r.s (#4))]
+    │   └── Scan
+    │       ├── table: default.r (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Exchange(Hash)
+        ├── Exchange(Hash): keys: [lower(l.s (#1))]
+        └── Scan
+            ├── table: default.l (#0)
+            ├── filters: []
+            ├── order by: []
+            ├── limit: NONE
+            └── runtime filters: [#0: lower(l.s (#1))]
+
+=== canonical_keys_are_not_shared ===
+description: A shuffle join key that is costly to evaluate and fixed width is computed once below the exchange.
+sql: SELECT * FROM l JOIN r ON CAST(l.i * 2 + 1 AS STRING) = r.b
+optimized_plan:
+Exchange(Merge)
+└── Join(Inner)
+    ├── build keys: [r.b (#3)]
+    ├── probe keys: [CAST(plus(multiply(l.i (#0), 2), 1) AS String NULL)]
+    ├── other filters: []
+    ├── runtime filters: [#0: r.b (#3) -> plus(multiply(l.i (#0), 2), 1)]
+    ├── Exchange(Hash)
+    │   ├── Exchange(Hash): keys: [CAST(r.b (#3) AS Decimal(38, 5) NULL)]
+    │   └── Scan
+    │       ├── table: default.r (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Exchange(Hash)
+        ├── Exchange(Hash): keys: [CAST(CAST(plus(multiply(l.i (#0), 2), 1) AS String NULL) AS Decimal(38, 5) NULL)]
+        └── Scan
+            ├── table: default.l (#0)
+            ├── filters: []
+            ├── order by: []
+            ├── limit: NONE
+            └── runtime filters: [#0: plus(multiply(l.i (#0), 2), 1)]
+

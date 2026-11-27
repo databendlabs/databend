@@ -31,6 +31,7 @@ use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::binder::wrap_cast;
+use crate::optimizer::ir::Side;
 use crate::plans::JoinEquiCondition;
 use crate::plans::ScalarExpr;
 
@@ -192,6 +193,17 @@ impl PhysicalEquiKey {
         [hash, shuffle]
             .into_iter()
             .flat_map(|pair| [&mut pair.probe, &mut pair.build])
+    }
+
+    /// Read the key of `side` from `column`, which computes its shuffle key below the exchange
+    /// of that input. The shuffle key is then also the key the hash join compares.
+    pub(crate) fn materialize(&mut self, side: Side, column: ScalarExpr) {
+        let (hash, shuffle) = match side {
+            Side::Left => (&mut self.hash.probe, &mut self.shuffle.probe),
+            Side::Right => (&mut self.hash.build, &mut self.shuffle.build),
+        };
+        *hash = column.clone();
+        *shuffle = column;
     }
 
     /// Whether a shuffle join partitions its inputs by this condition. It does not when the
