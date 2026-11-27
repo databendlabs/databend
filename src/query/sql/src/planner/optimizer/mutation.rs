@@ -132,7 +132,7 @@ pub(super) async fn optimize_mutation(
                         inner_rel_op
                     )));
                 };
-                let join_type = join.join_type;
+                let join_type = join.join().join_type;
                 let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
                 let is_broadcast = broadcast_to_shuffle.matcher.matches(&planned_input)
                     && broadcast_to_shuffle.is_broadcast(&planned_input)?;

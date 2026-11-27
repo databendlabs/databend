@@ -28,6 +28,7 @@ use databend_common_sql::plans::Exchange;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinEquiCondition;
 use databend_common_sql::plans::JoinType;
+use databend_common_sql::plans::PhysicalJoin;
 use databend_common_sql::plans::PhysicalOperator;
 use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::Scan;
@@ -95,6 +96,7 @@ async fn test_non_broadcast_requirement_scope() -> Result<()> {
                 ..mark.clone()
             },
         ] {
+            let join = PhysicalJoin::new(join);
             let expr = PExpr::create_binary(
                 join.clone(),
                 PExpr::create_leaf(Scan::default()),
@@ -127,7 +129,7 @@ async fn test_serial_build_broadcast_keeps_non_broadcast_requirement() -> Result
     ctx.set_cluster_node_num(3);
     ctx.get_settings()
         .set_setting("enforce_broadcast_join".to_string(), "1".to_string())?;
-    let join = mark_join(JoinType::RightMark);
+    let join = PhysicalJoin::new(mark_join(JoinType::RightMark));
     let expr = PExpr::create_binary(
         join.clone(),
         PExpr::create_unary(Exchange::Broadcast, PExpr::create_leaf(Scan::default())),
@@ -149,10 +151,10 @@ async fn test_serial_build_broadcast_keeps_non_broadcast_requirement() -> Result
     // Non-mark joins with a replicated probe and Serial build must fall back to
     // Serial on both sides rather than broadcasting both sides or failing enforcement.
     for join_type in [JoinType::Right, JoinType::Inner] {
-        let non_mark = Join {
+        let non_mark = PhysicalJoin::new(Join {
             join_type,
-            ..join.clone()
-        };
+            ..join.join().clone()
+        });
         let nm_expr = PExpr::create_binary(
             non_mark.clone(),
             PExpr::create_unary(Exchange::Broadcast, PExpr::create_leaf(Scan::default())),

@@ -45,6 +45,7 @@ use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinKeyType;
 use databend_common_sql::plans::JoinType;
+use databend_common_sql::plans::PhysicalEquiKey;
 use tokio::sync::Barrier;
 
 use super::PhysicalPlanCast;
@@ -764,6 +765,7 @@ impl PhysicalPlanBuilder {
     fn process_equi_conditions(
         &self,
         join: &Join,
+        keys: &[PhysicalEquiKey],
         probe_schema: &DataSchemaRef,
         build_schema: &DataSchemaRef,
         column_projections: &[Symbol],
@@ -774,10 +776,11 @@ impl PhysicalPlanBuilder {
         let mut is_null_equal = Vec::new();
         let mut probe_to_build_index = Vec::new();
 
-        for condition in join.equi_conditions.iter() {
+        for (condition, key) in join.equi_conditions.iter().zip(keys) {
             let original_left_condition = &condition.left;
             let original_right_condition = &condition.right;
-            let (left_condition, right_condition) = condition.canonical_keys();
+            let left_condition = &key.hash().probe;
+            let right_condition = &key.hash().build;
 
             // Type check expressions
             let right_expr = right_condition.type_check_in(build_schema.as_ref())?;
@@ -1109,6 +1112,7 @@ impl PhysicalPlanBuilder {
     pub async fn build_hash_join(
         &mut self,
         join: &Join,
+        keys: &[PhysicalEquiKey],
         s_expr: &PExpr,
         mut required: ColumnSet,
         mut others_required: ColumnSet,
@@ -1136,6 +1140,7 @@ impl PhysicalPlanBuilder {
         let (left_join_conditions, right_join_conditions, is_null_equal, mut probe_to_build_index) =
             self.process_equi_conditions(
                 join,
+                keys,
                 &probe_schema,
                 &build_schema,
                 &column_projections,

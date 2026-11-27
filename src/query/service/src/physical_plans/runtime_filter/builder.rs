@@ -732,6 +732,7 @@ mod tests {
         use databend_common_sql::optimizer::ir::PExpr;
         use databend_common_sql::plans::BoundColumnRef;
         use databend_common_sql::plans::Join;
+        use databend_common_sql::plans::PhysicalJoin;
         use databend_common_sql::plans::ScalarExpr;
         use databend_common_sql::plans::Scan;
         use parking_lot::RwLock;
@@ -790,7 +791,8 @@ mod tests {
         assert_eq!(resolve(&scan(7, 3), &[(&key, 7), (&key, 8)]), None);
         // A target pushed to another column does not use the key's statistics.
         assert_eq!(resolve(&scan(7, 3), &[(&column_ref(other), 7)]), None);
-        let joined = PExpr::create_binary(Join::default(), scan(7, 3), scan(8, 4));
+        let joined =
+            PExpr::create_binary(PhysicalJoin::new(Join::default()), scan(7, 3), scan(8, 4));
         assert_eq!(resolve(&joined, &[(&key, 7)]), Some(3)); // No whole-side single-scan guard.
         let derived = column_ref(derived);
         assert_eq!(

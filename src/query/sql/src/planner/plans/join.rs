@@ -39,6 +39,7 @@ use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::plans::JoinRuntimeFilter;
 use crate::plans::Operator;
+use crate::plans::PhysicalEquiKey;
 use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
@@ -582,110 +583,6 @@ impl Join {
 
         Ok(eff_rows * right_factor * broadcast_join_threshold < left_cardinality * left_factor)
     }
-    pub(crate) fn compute_required_prop_child_with_columns(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        rel_expr: &RelExpr,
-        child_index: usize,
-        required: &RequiredProperty,
-        explicit_required: Option<&ColumnSet>,
-    ) -> Result<RequiredProperty> {
-        let mut required = required.clone();
-        let probe_physical_prop = rel_expr.derive_physical_prop_child(0)?;
-        let build_physical_prop = rel_expr.derive_physical_prop_child(1)?;
-
-        // Spatial join (Cascades fallback path on a concrete `SExpr`): there is
-        // no cost-based enumeration here, so single-select by broadcasting the
-        // smaller input. This matches the physical builder, which also prefers
-        // the smaller side as the R-tree build side. If either side is already
-        // Serial, fall back to a Serial spatial join.
-        if self.can_use_distributed_spatial_join(ctx.as_ref(), rel_expr)? {
-            if probe_physical_prop.distribution == Distribution::Serial
-                || build_physical_prop.distribution == Distribution::Serial
-            {
-                required.distribution = Distribution::Serial;
-                return Ok(required);
-            }
-
-            let stat_ctx = StatContext::new(ctx.get_function_context()?, &ctx.get_settings());
-            let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
-            let right_cardinality = rel_expr.derive_cardinality_child(1, &stat_ctx)?.cardinality;
-            let broadcast_child = if left_cardinality <= right_cardinality {
-                0
-            } else {
-                1
-            };
-            required.distribution = if child_index == broadcast_child {
-                Distribution::Broadcast
-            } else {
-                Distribution::Any
-            };
-            return Ok(required);
-        }
-
-        // A Serial build can still be redistributed. Broadcasting a small build
-        // keeps the probe distributed instead of propagating Serial to both sides.
-        let has_only_non_equi_conditions =
-            self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty();
-        use JoinType::*;
-        let non_equi_ok = matches!(self.join_type, Inner | Left | Cross | LeftSemi | LeftAnti);
-        if ctx.get_cluster().nodes.len() > 1
-            && build_physical_prop.distribution == Distribution::Serial
-            && probe_physical_prop.distribution != Distribution::Serial
-            && (self.nullable_mark_join_distributions().is_some()
-                || probe_physical_prop.distribution != Distribution::Broadcast)
-            && (!has_only_non_equi_conditions || non_equi_ok)
-            && self.supports_broadcast_build(&ctx.get_settings())?
-            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr, explicit_required)?
-        {
-            required.distribution = if child_index == 1 {
-                Distribution::Broadcast
-            } else if let Some((probe_distribution, _)) = self.nullable_mark_join_distributions() {
-                probe_distribution
-            } else {
-                self.broadcast_probe_required_distribution()
-            };
-            return Ok(required);
-        }
-
-        // If either side remains Serial or this is a non-equi join, use Serial distribution.
-        if probe_physical_prop.distribution == Distribution::Serial
-            || build_physical_prop.distribution == Distribution::Serial
-            || (self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty())
-        {
-            // TODO(leiysky): we can enforce redistribution here
-            required.distribution = Distribution::Serial;
-            return Ok(required);
-        }
-
-        // Every worker must observe the complete nullable subquery, including NULL
-        // and empty input. The output side needs no particular partitioning, but
-        // must not be replicated. Keep the Serial fallback above unchanged.
-        if let Some((left, right)) = self.nullable_mark_join_distributions() {
-            required.distribution = if child_index == 0 { left } else { right };
-            return Ok(required);
-        }
-
-        // Try to use broadcast join (never pair a Broadcast probe with a Broadcast build).
-        if probe_physical_prop.distribution != Distribution::Broadcast
-            && (self.supports_broadcast_build(&ctx.get_settings())?
-                || self.join_type == JoinType::RightSingle)
-            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr, explicit_required)?
-        {
-            required.distribution = if child_index == 1 {
-                Distribution::Broadcast
-            } else {
-                self.broadcast_probe_required_distribution()
-            };
-            return Ok(required);
-        }
-
-        // Otherwise, use the same paired hash keys as Cascades exploration.
-        let (left, right) = hash_join_distributions(&self.equi_conditions);
-        required.distribution = if child_index == 0 { left } else { right };
-
-        Ok(required)
-    }
 }
 
 impl Operator for Join {
@@ -768,7 +665,224 @@ impl Operator for Join {
     }
 }
 
-impl PhysicalOperator for Join {
+/// An executable join: the shared relation description and the keys execution reads.
+///
+/// `keys[i]` belongs to `join.equi_conditions[i]`. Both are fixed when the join is implemented,
+/// so that the exchanges below the join and the hash join read the same keys. Keeping them
+/// outside `Join` prevents logical rewrites from handling execution keys.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalJoin {
+    join: Join,
+    keys: Vec<PhysicalEquiKey>,
+}
+
+impl PhysicalJoin {
+    pub fn new(join: Join) -> Self {
+        let keys = join
+            .equi_conditions
+            .iter()
+            .zip(hash_join_shuffled_conditions(&join.equi_conditions))
+            .map(|(condition, shuffled)| PhysicalEquiKey::new(condition, shuffled))
+            .collect();
+        Self { join, keys }
+    }
+
+    pub fn join(&self) -> &Join {
+        &self.join
+    }
+
+    /// The keys of each equi condition, in the order of `join().equi_conditions`.
+    pub fn keys(&self) -> &[PhysicalEquiKey] {
+        &self.keys
+    }
+
+    /// The join and its keys, to replace the constants in both together.
+    pub(crate) fn parts_mut(&mut self) -> (&mut Join, &mut [PhysicalEquiKey]) {
+        (&mut self.join, &mut self.keys)
+    }
+
+    /// Set the spatial join annotation, which does not affect the keys.
+    pub fn set_spatial_join(&mut self, spatial_join: Option<Box<SpatialJoinCandidate>>) {
+        self.join.spatial_join = spatial_join;
+    }
+
+    /// The columns each input must output: those of the hash keys on its side, and those the
+    /// other join conditions, the build side cache and the parent read.
+    pub fn derive_children_required_columns(
+        &self,
+        parent_required: &ColumnSet,
+    ) -> (ColumnSet, ColumnSet) {
+        let mut others = parent_required.clone();
+        for condition in &self.join.non_equi_conditions {
+            condition.collect_used_columns(&mut others);
+        }
+        if let Some(cache_info) = &self.join.build_side_cache_info {
+            others.extend(cache_info.columns.iter().copied());
+        }
+        let mut left = others.clone();
+        let mut right = others;
+        for key in &self.keys {
+            key.hash().probe.collect_used_columns(&mut left);
+            key.hash().build.collect_used_columns(&mut right);
+        }
+        (left, right)
+    }
+
+    pub(crate) fn compute_required_prop_child_with_columns(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        rel_expr: &RelExpr,
+        child_index: usize,
+        required: &RequiredProperty,
+        explicit_required: Option<&ColumnSet>,
+    ) -> Result<RequiredProperty> {
+        let mut required = required.clone();
+        let probe_physical_prop = rel_expr.derive_physical_prop_child(0)?;
+        let build_physical_prop = rel_expr.derive_physical_prop_child(1)?;
+
+        // Spatial join (Cascades fallback path on a concrete `SExpr`): there is
+        // no cost-based enumeration here, so single-select by broadcasting the
+        // smaller input. This matches the physical builder, which also prefers
+        // the smaller side as the R-tree build side. If either side is already
+        // Serial, fall back to a Serial spatial join.
+        if self
+            .join
+            .can_use_distributed_spatial_join(ctx.as_ref(), rel_expr)?
+        {
+            if probe_physical_prop.distribution == Distribution::Serial
+                || build_physical_prop.distribution == Distribution::Serial
+            {
+                required.distribution = Distribution::Serial;
+                return Ok(required);
+            }
+
+            let stat_ctx = StatContext::new(ctx.get_function_context()?, &ctx.get_settings());
+            let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
+            let right_cardinality = rel_expr.derive_cardinality_child(1, &stat_ctx)?.cardinality;
+            let broadcast_child = if left_cardinality <= right_cardinality {
+                0
+            } else {
+                1
+            };
+            required.distribution = if child_index == broadcast_child {
+                Distribution::Broadcast
+            } else {
+                Distribution::Any
+            };
+            return Ok(required);
+        }
+
+        // A Serial build can still be redistributed. Broadcasting a small build
+        // keeps the probe distributed instead of propagating Serial to both sides.
+        let has_only_non_equi_conditions =
+            self.join.equi_conditions.is_empty() && !self.join.non_equi_conditions.is_empty();
+        use JoinType::*;
+        let non_equi_ok = matches!(
+            self.join.join_type,
+            Inner | Left | Cross | LeftSemi | LeftAnti
+        );
+        if ctx.get_cluster().nodes.len() > 1
+            && build_physical_prop.distribution == Distribution::Serial
+            && probe_physical_prop.distribution != Distribution::Serial
+            && (self.join.nullable_mark_join_distributions().is_some()
+                || probe_physical_prop.distribution != Distribution::Broadcast)
+            && (!has_only_non_equi_conditions || non_equi_ok)
+            && self.join.supports_broadcast_build(&ctx.get_settings())?
+            && self
+                .join
+                .broadcast_build_is_preferred(ctx.as_ref(), rel_expr, explicit_required)?
+        {
+            required.distribution = if child_index == 1 {
+                Distribution::Broadcast
+            } else if let Some((probe_distribution, _)) =
+                self.join.nullable_mark_join_distributions()
+            {
+                probe_distribution
+            } else {
+                self.join.broadcast_probe_required_distribution()
+            };
+            return Ok(required);
+        }
+
+        // If either side remains Serial or this is a non-equi join, use Serial distribution.
+        if probe_physical_prop.distribution == Distribution::Serial
+            || build_physical_prop.distribution == Distribution::Serial
+            || (self.join.equi_conditions.is_empty() && !self.join.non_equi_conditions.is_empty())
+        {
+            // TODO(leiysky): we can enforce redistribution here
+            required.distribution = Distribution::Serial;
+            return Ok(required);
+        }
+
+        // Every worker must observe the complete nullable subquery, including NULL
+        // and empty input. The output side needs no particular partitioning, but
+        // must not be replicated. Keep the Serial fallback above unchanged.
+        if let Some((left, right)) = self.join.nullable_mark_join_distributions() {
+            required.distribution = if child_index == 0 { left } else { right };
+            return Ok(required);
+        }
+
+        // Try to use broadcast join (never pair a Broadcast probe with a Broadcast build).
+        if probe_physical_prop.distribution != Distribution::Broadcast
+            && (self.join.supports_broadcast_build(&ctx.get_settings())?
+                || self.join.join_type == JoinType::RightSingle)
+            && self
+                .join
+                .broadcast_build_is_preferred(ctx.as_ref(), rel_expr, explicit_required)?
+        {
+            required.distribution = if child_index == 1 {
+                Distribution::Broadcast
+            } else {
+                self.join.broadcast_probe_required_distribution()
+            };
+            return Ok(required);
+        }
+
+        // Otherwise, use the same paired hash keys as Cascades exploration.
+        let (left, right) = self.shuffle_distributions();
+        required.distribution = if child_index == 0 { left } else { right };
+
+        Ok(required)
+    }
+
+    /// The hash distributions a shuffle join requires of its inputs.
+    fn shuffle_distributions(&self) -> (Distribution, Distribution) {
+        let shuffle_keys = || {
+            self.keys
+                .iter()
+                .filter(|key| key.is_shuffled())
+                .map(PhysicalEquiKey::shuffle)
+        };
+        (
+            Distribution::GlobalHash(shuffle_keys().map(|keys| keys.probe.clone()).collect()),
+            Distribution::GlobalHash(shuffle_keys().map(|keys| keys.build.clone()).collect()),
+        )
+    }
+}
+
+impl Operator for PhysicalJoin {
+    fn rel_op(&self) -> RelOp {
+        RelOp::Join
+    }
+
+    fn arity(&self) -> usize {
+        2
+    }
+
+    fn scalar_expr_iter(&self) -> Box<dyn Iterator<Item = &ScalarExpr> + '_> {
+        self.join.scalar_expr_iter()
+    }
+
+    fn derive_relational_prop(&self, rel_expr: &RelExpr) -> Result<Arc<RelationalProperty>> {
+        self.join.derive_relational_prop(rel_expr)
+    }
+
+    fn derive_stats(&self, rel_expr: &RelExpr, stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
+        self.join.derive_stats(rel_expr, stat_ctx)
+    }
+}
+
+impl PhysicalOperator for PhysicalJoin {
     fn derive_physical_prop(&self, rel_expr: &RelExpr) -> Result<PhysicalProperty> {
         let probe_prop = rel_expr.derive_physical_prop_child(0)?;
         let build_prop = rel_expr.derive_physical_prop_child(1)?;
@@ -781,13 +895,13 @@ impl PhysicalOperator for Join {
             });
         }
 
-        if !matches!(self.join_type, JoinType::Inner | JoinType::Asof) {
+        if !matches!(self.join.join_type, JoinType::Inner | JoinType::Asof) {
             return Ok(PhysicalProperty {
                 distribution: Distribution::Random,
             });
         }
 
-        let spatial_join_candidate = self.spatial_join_candidate(rel_expr)?;
+        let spatial_join_candidate = self.join.spatial_join_candidate(rel_expr)?;
 
         match (&probe_prop.distribution, &build_prop.distribution) {
             (Distribution::Broadcast, _) if spatial_join_candidate.is_some() => {
@@ -855,7 +969,7 @@ impl PhysicalOperator for Join {
         // physical builder only constructs a spatial join when that field is set.
         if ctx.get_settings().get_enable_spatial_join()?
             && !ctx.get_cluster().is_empty()
-            && is_spatial_join_shape(self)
+            && is_spatial_join_shape(&self.join)
         {
             return Ok(vec![
                 vec![
@@ -885,7 +999,7 @@ impl PhysicalOperator for Join {
             ]);
         }
 
-        if let Some((left, right)) = self.nullable_mark_join_distributions() {
+        if let Some((left, right)) = self.join.nullable_mark_join_distributions() {
             return Ok(vec![vec![
                 RequiredProperty { distribution: left },
                 RequiredProperty {
@@ -895,10 +1009,12 @@ impl PhysicalOperator for Join {
         }
 
         let settings = ctx.get_settings();
-        if !matches!(self.join_type, JoinType::Cross) && !settings.get_enforce_broadcast_join()? {
+        if !matches!(self.join.join_type, JoinType::Cross)
+            && !settings.get_enforce_broadcast_join()?
+        {
             // (Hash, Hash): omit only paired, covered derived keys.
-            if !self.equi_conditions.is_empty() {
-                let (left, right) = hash_join_distributions(&self.equi_conditions);
+            if !self.join.equi_conditions.is_empty() {
+                let (left, right) = self.shuffle_distributions();
                 children_required.push(vec![
                     RequiredProperty { distribution: left },
                     RequiredProperty {
@@ -908,12 +1024,12 @@ impl PhysicalOperator for Join {
             }
         }
 
-        if self.supports_broadcast_build(&settings)?
+        if self.join.supports_broadcast_build(&settings)?
             && !settings.get_enforce_shuffle_join()?
             && (settings.get_enforce_broadcast_join()?
-                || eval_bcast(ctx.as_ref(), rel_expr, self)?.0)
+                || eval_bcast(ctx.as_ref(), rel_expr, &self.join)?.0)
         {
-            let left_distribution = self.broadcast_probe_required_distribution();
+            let left_distribution = self.join.broadcast_probe_required_distribution();
             let right_distribution = Distribution::Broadcast;
             children_required.push(vec![
                 RequiredProperty {
@@ -941,8 +1057,9 @@ impl PhysicalOperator for Join {
     }
 }
 
-/// Select condition pairs, never independent left/right subsets. Join predicates are unchanged.
-fn hash_join_distributions(conditions: &[JoinEquiCondition]) -> (Distribution, Distribution) {
+/// Whether the inputs of a shuffle join are hash-partitioned by each condition. Select condition
+/// pairs, never independent left/right subsets. Join predicates are unchanged.
+fn hash_join_shuffled_conditions(conditions: &[JoinEquiCondition]) -> Vec<bool> {
     let direct = conditions
         .iter()
         .filter(|condition| {
@@ -969,18 +1086,7 @@ fn hash_join_distributions(conditions: &[JoinEquiCondition]) -> (Distribution, D
             remaining -= 1;
         }
     }
-    let keys = |side: Side| {
-        conditions
-            .iter()
-            .zip(&retained)
-            .filter(|(_, retain)| **retain)
-            .map(|(condition, _)| side.join_condition(condition).clone())
-            .collect()
-    };
-    (
-        Distribution::GlobalHash(keys(Side::Left)),
-        Distribution::GlobalHash(keys(Side::Right)),
-    )
+    retained
 }
 
 fn derived_shuffle_key_is_covered(
@@ -1129,7 +1235,7 @@ mod tests {
             ..Default::default()
         };
         let p_expr = PExpr::create_binary(
-            join,
+            PhysicalJoin::new(join),
             exchanged_scan(Exchange::Broadcast, &[0]),
             exchanged_scan(
                 Exchange::GlobalHash(vec![column(2, DataType::Number(NumberDataType::Int32))]),
@@ -1187,7 +1293,7 @@ mod tests {
             ..Default::default()
         };
         let p_expr = PExpr::create_binary(
-            join,
+            PhysicalJoin::new(join),
             exchanged_scan(Exchange::Broadcast, &[0, 1]),
             exchanged_scan(
                 Exchange::GlobalHash(vec![column(2, DataType::Number(NumberDataType::Int32))]),

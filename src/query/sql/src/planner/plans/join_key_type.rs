@@ -18,6 +18,8 @@
 //! join, the exchanges that shuffle its inputs, the range join and the join statistics use it
 //! instead of choosing the common type themselves. `JoinEquiCondition::canonical_keys` decides
 //! the form of the keys compared by the hash join and estimated by the statistics.
+//! `PhysicalEquiKey` holds, for an implemented join, the keys its hash join compares and the keys
+//! its inputs are shuffled by.
 
 use databend_common_exception::Result;
 use databend_common_expression::ColumnIndex;
@@ -128,6 +130,73 @@ pub fn has_exact_equality(data_type: &DataType) -> bool {
         | DataType::TimestampNtz => true,
         DataType::Number(number) => number.is_integer(),
         _ => false,
+    }
+}
+
+/// The two keys of one equi condition of a join, probe side first.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JoinKeyPair {
+    pub probe: ScalarExpr,
+    pub build: ScalarExpr,
+}
+
+impl JoinKeyPair {
+    fn new(probe: &ScalarExpr, build: &ScalarExpr) -> Self {
+        Self {
+            probe: probe.clone(),
+            build: build.clone(),
+        }
+    }
+}
+
+/// The keys execution reads for one equi condition of a `PhysicalJoin`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalEquiKey {
+    hash: JoinKeyPair,
+    shuffle: JoinKeyPair,
+    shuffled: bool,
+}
+
+impl PhysicalEquiKey {
+    /// The keys of `condition`; `shuffled` tells whether a shuffle join partitions its inputs by
+    /// them.
+    pub(crate) fn new(condition: &JoinEquiCondition, shuffled: bool) -> Self {
+        let (probe, build) = condition.canonical_keys();
+        Self {
+            hash: JoinKeyPair::new(probe, build),
+            shuffle: JoinKeyPair::new(&condition.left, &condition.right),
+            shuffled,
+        }
+    }
+
+    /// The keys the hash join compares, before they are cast to the type they are compared as.
+    /// That type depends on the nullability the join gives each side, so the hash join decides
+    /// it with `JoinKeyType::equality` on its input schemas.
+    pub fn hash(&self) -> &JoinKeyPair {
+        &self.hash
+    }
+
+    /// The keys the inputs are hash-partitioned by when they are partitioned by this condition.
+    pub fn shuffle(&self) -> &JoinKeyPair {
+        &self.shuffle
+    }
+
+    /// Every key, to replace the constants in them.
+    pub(crate) fn scalars_mut(&mut self) -> impl Iterator<Item = &mut ScalarExpr> {
+        let Self {
+            hash,
+            shuffle,
+            shuffled: _,
+        } = self;
+        [hash, shuffle]
+            .into_iter()
+            .flat_map(|pair| [&mut pair.probe, &mut pair.build])
+    }
+
+    /// Whether a shuffle join partitions its inputs by this condition. It does not when the
+    /// other partitioning keys already determine these, see `hash_join_shuffled_conditions`.
+    pub fn is_shuffled(&self) -> bool {
+        self.shuffled
     }
 }
 

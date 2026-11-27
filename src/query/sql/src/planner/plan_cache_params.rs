@@ -544,7 +544,7 @@ impl<'a> ParamReplacer<'a> {
             | PhysicalRelOperator::Filter(_)
             | PhysicalRelOperator::Aggregate(_)
             | PhysicalRelOperator::Exchange(_) => true,
-            PhysicalRelOperator::Join(join) => join.spatial_join.is_none(),
+            PhysicalRelOperator::Join(join) => join.join().spatial_join.is_none(),
             _ => false,
         };
         if !replaced {
@@ -592,19 +592,21 @@ impl<'a> ParamReplacer<'a> {
                     self.replace_scalar(&mut item.scalar)?;
                 }
             }
-            PhysicalRelOperator::Join(Join {
-                equi_conditions,
-                non_equi_conditions,
-                runtime_filters,
-                join_type: _,
-                marker_index: _,
-                from_correlated_subquery: _,
-                is_lateral: _,
-                single_to_inner: _,
-                build_side_cache_info: _,
-                // Not a spatial join, see above.
-                spatial_join: _,
-            }) => {
+            PhysicalRelOperator::Join(physical_join) => {
+                let (join, keys) = physical_join.parts_mut();
+                let Join {
+                    equi_conditions,
+                    non_equi_conditions,
+                    runtime_filters,
+                    join_type: _,
+                    marker_index: _,
+                    from_correlated_subquery: _,
+                    is_lateral: _,
+                    single_to_inner: _,
+                    build_side_cache_info: _,
+                    // Not a spatial join, see above.
+                    spatial_join: _,
+                } = join;
                 for condition in equi_conditions {
                     self.replace_scalar(&mut condition.left)?;
                     self.replace_scalar(&mut condition.right)?;
@@ -613,6 +615,11 @@ impl<'a> ParamReplacer<'a> {
                 for filter in runtime_filters {
                     self.replace_scalar(&mut filter.probe_key)?;
                     self.replace_scalar(&mut filter.build_key)?;
+                }
+                for key in keys {
+                    for scalar in key.scalars_mut() {
+                        self.replace_scalar(scalar)?;
+                    }
                 }
             }
             PhysicalRelOperator::Exchange(
