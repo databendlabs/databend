@@ -653,7 +653,9 @@ impl PhysicalPlanBuilder {
         }
     }
 
-    /// Checks if the build side is a broadcast join and unifies exchange key types
+    /// Unifies the key types of the exchanges below a shuffle join. The planner already casts
+    /// them to the type they are compared as, see `PhysicalEquiKey::shuffle`, so this only casts
+    /// keys whose checked types still differ.
     ///
     /// # Arguments
     /// * `probe_side` - The probe side physical plan
