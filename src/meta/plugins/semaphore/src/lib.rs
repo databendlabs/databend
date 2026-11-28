@@ -114,6 +114,10 @@
 //!    4. Waits for an `Acquired` event from the KV-Change-Subscriber, indicating the semaphore
 //!       has been acquired. Returns a [`Permit`] to the client when acquisition is
 //!       successful.`(5)`.
+//!       If the watch ends before then, the [`Acquirer`] keeps its entry, and so its place in the
+//!       queue, and spawns a new KV-Change-Subscriber that watches again and builds the queue
+//!       from scratch. If the initial flush of the new watch lacks the entry, the acquisition
+//!       fails with `EarlyRemoved`.
 //!
 //! -  [`Permit`] manages the lifecycle of the acquired semaphore:
 //!    -  It contains two cancel channels: one for the lease extender task and one for the KV-Change-Subscriber

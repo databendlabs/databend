@@ -23,31 +23,28 @@ use databend_meta_client::types::protobuf::WatchRequest;
 use futures::StreamExt;
 use tokio::time::timeout;
 
-/// While every attempt to acquire a semaphore fails as soon as it starts, `new_acquired_by_time`
-/// waits 100 ms, 200 ms, 400 ms and so on before the next attempt.
+/// While every attempt to acquire a semaphore fails, `new_acquired_by_time` waits 100 ms, 200 ms,
+/// 400 ms and so on before the next attempt.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_new_acquired_by_time_waits_before_retrying_a_failed_attempt() -> anyhow::Result<()> {
     let store = MetaStore::new_local_testing::<TokioRuntime>().await;
-
-    // An entry that does not decode ends the semaphore's watch as soon as the watch reads it, so
-    // every attempt fails, as when no meta node serves the watch.
-    store
-        .upsert_kv(UpsertKV::update("sem/queue/0", b"not a permit entry"))
-        .await?;
 
     let watch = WatchRequest::new("sem/queue/".to_string(), Some("sem/queue0".to_string()));
     let mut watch = store.watch(watch).await?;
 
     let start = Instant::now();
-    let acquire = store.new_acquired_by_time("sem", 1, "id", Duration::from_secs(10), None);
+    // A semaphore of capacity 0 admits no attempt.
+    let acquire = store.new_acquired_by_time("sem", 0, "id", Duration::from_secs(10), None);
 
-    // Each attempt inserts its own permit entry, and deletes it when it fails.
+    // Each attempt inserts its own permit entry. Deleting the entry fails the attempt with
+    // `EarlyRemoved`, as when its lease expires.
     let four_attempts = async {
         let mut attempts = 0;
         while attempts < 4 {
             let resp = watch.next().await.expect("watch stream ended")?;
-            if let Some((_key, None, Some(_inserted))) = resp.unpack() {
+            if let Some((key, None, Some(_inserted))) = resp.unpack() {
                 attempts += 1;
+                store.upsert_kv(UpsertKV::delete(&key)).await?;
             }
         }
         anyhow::Ok(())

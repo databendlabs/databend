@@ -188,6 +188,11 @@ impl SemaphoreQueue {
         self.acquired.contains_key(sem_seq)
     }
 
+    /// Whether the entry `sem_seq` is in this queue, acquired or waiting.
+    pub fn contains(&self, sem_seq: PermitSeq) -> bool {
+        self.acquired.contains_key(&sem_seq) || self.waiting.contains_key(&sem_seq)
+    }
+
     fn is_capacity_enough(&self, entry: &PermitEntry) -> bool {
         self.size + entry.permits <= self.capacity
     }
@@ -730,6 +735,20 @@ mod tests {
         queue.acquired.insert(1, ent("t1", 3));
         assert!(queue.is_acquired(&1));
         assert!(!queue.is_acquired(&2));
+    }
+
+    #[test]
+    fn test_contains() {
+        let queue = SemaphoreQueue {
+            size: 3,
+            capacity: 3,
+            acquired: BTreeMap::from([(1, ent("t1", 3))]),
+            waiting: BTreeMap::from([(2, ent("t2", 1))]),
+        };
+
+        assert!(queue.contains(1));
+        assert!(queue.contains(2));
+        assert!(!queue.contains(3));
     }
 
     #[test]
