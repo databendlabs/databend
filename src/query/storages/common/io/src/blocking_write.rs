@@ -23,12 +23,16 @@ use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 pub use databend_storages_common_blocks::BlockingWrite;
+use opendal::Buffer;
 use opendal::Operator;
 
 /// Smallest chunk handed to OpenDAL. It is the multipart minimum of S3, GCS and OBS, so on
-/// those services every chunk becomes exactly one part instead of being coalesced.
+/// those services a write of whole chunks becomes one part instead of being coalesced.
 pub const BLOCKING_WRITE_CHUNK_SIZE: usize = 5 * 1024 * 1024;
-pub const BLOCKING_WRITE_MAX_CHUNKS: usize = 2;
+/// Chunks queued ahead of one upload worker, about 128 MiB of default-size chunks. A slow upload
+/// rarely stalls the producer, and the worker uploads the backlog in one write: every write to
+/// object storage pays a round trip.
+pub const BLOCKING_WRITE_MAX_CHUNKS: usize = 128 * 1024 * 1024 / BLOCKING_WRITE_CHUNK_SIZE;
 
 /// Chunk size for `operator`: the default, raised to the service's multipart minimum when that
 /// is larger. Read from static capability metadata; no request is made.
@@ -240,31 +244,59 @@ fn upload_task_gone() -> ErrorCode {
     ErrorCode::Internal("OpenDAL blocking writer background task exited unexpectedly")
 }
 
+/// What follows a batch of chunks taken from the upload queue.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterBatch {
+    More,
+    Finish,
+    Dropped,
+}
+
+/// Take `first` and the chunks already queued behind it, so that one write uploads them together.
+fn take_queued_chunks(
+    command_rx: &async_channel::Receiver<UploadCommand>,
+    first: Bytes,
+) -> (Vec<Bytes>, AfterBatch) {
+    let mut chunks = vec![first];
+    loop {
+        match command_rx.try_recv() {
+            Ok(UploadCommand::Data(chunk)) => chunks.push(chunk),
+            Ok(UploadCommand::Finish) => return (chunks, AfterBatch::Finish),
+            Err(async_channel::TryRecvError::Empty) => return (chunks, AfterBatch::More),
+            Err(async_channel::TryRecvError::Closed) => return (chunks, AfterBatch::Dropped),
+        }
+    }
+}
+
 async fn upload_loop(
     mut writer: opendal::Writer,
     command_rx: async_channel::Receiver<UploadCommand>,
 ) -> Result<()> {
     loop {
-        match command_rx.recv().await {
-            Ok(UploadCommand::Data(chunk)) => {
-                if let Err(error) = writer.write(chunk).await {
-                    let _ = writer.abort().await;
-                    return Err(error.into());
-                }
+        let (chunks, after) = match command_rx.recv().await {
+            Ok(UploadCommand::Data(chunk)) => take_queued_chunks(&command_rx, chunk),
+            Ok(UploadCommand::Finish) => (Vec::new(), AfterBatch::Finish),
+            Err(_) => (Vec::new(), AfterBatch::Dropped),
+        };
+        if after == AfterBatch::Dropped {
+            writer.abort().await?;
+            return Err(ErrorCode::Internal(
+                "OpenDAL blocking writer was dropped without finishing",
+            ));
+        }
+        // The chunks share their buffers in one `Buffer`: merging them copies nothing.
+        if !chunks.is_empty()
+            && let Err(error) = writer.write(Buffer::from(chunks)).await
+        {
+            let _ = writer.abort().await;
+            return Err(error.into());
+        }
+        if after == AfterBatch::Finish {
+            if let Err(error) = writer.close().await {
+                let _ = writer.abort().await;
+                return Err(error.into());
             }
-            Ok(UploadCommand::Finish) => {
-                if let Err(error) = writer.close().await {
-                    let _ = writer.abort().await;
-                    return Err(error.into());
-                }
-                return Ok(());
-            }
-            Err(_) => {
-                writer.abort().await?;
-                return Err(ErrorCode::Internal(
-                    "OpenDAL blocking writer was dropped without finishing",
-                ));
-            }
+            return Ok(());
         }
     }
 }
@@ -331,6 +363,52 @@ mod tests {
             .block_on(async { op.read(&path).await.map_err(ErrorCode::from) })
             .unwrap();
         assert_eq!(data.to_bytes().as_ref(), b"0123456789abcdef");
+    }
+
+    #[test]
+    fn test_take_queued_chunks_merges_the_backlog() {
+        let (tx, rx) = async_channel::bounded(4);
+        tx.send_blocking(UploadCommand::Data(Bytes::from_static(b"b")))
+            .unwrap();
+        tx.send_blocking(UploadCommand::Data(Bytes::from_static(b"c")))
+            .unwrap();
+        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"a"));
+        assert_eq!(chunks, [&b"a"[..], b"b", b"c"]);
+        assert_eq!(after, AfterBatch::More);
+
+        tx.send_blocking(UploadCommand::Data(Bytes::from_static(b"d")))
+            .unwrap();
+        tx.send_blocking(UploadCommand::Finish).unwrap();
+        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"c"));
+        assert_eq!(chunks, [&b"c"[..], b"d"]);
+        assert_eq!(after, AfterBatch::Finish);
+
+        tx.close();
+        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"e"));
+        assert_eq!(chunks, [&b"e"[..]]);
+        assert_eq!(after, AfterBatch::Dropped);
+    }
+
+    #[test]
+    fn test_writer_roundtrip_of_several_chunks() {
+        init_test_runtime();
+        let op = memory_operator();
+        let path = "blocking-writer-chunks".to_string();
+        let data = (0..BLOCKING_WRITE_CHUNK_SIZE * 3 + 7)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut writer = create_blocking_write(op.clone(), path.clone(), BLOCKING_WRITE_MAX_CHUNKS);
+        // Uneven writes cross chunk boundaries; queued chunks upload merged.
+        for part in data.chunks(1_000_003) {
+            writer.write_all(part).unwrap();
+        }
+        writer.close().unwrap();
+        assert_eq!(writer.bytes_written(), data.len() as u64);
+
+        let read = GlobalIORuntime::instance()
+            .block_on(async { op.read(&path).await.map_err(ErrorCode::from) })
+            .unwrap();
+        assert_eq!(read.to_bytes().as_ref(), data.as_slice());
     }
 }
 
