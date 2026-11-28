@@ -35,11 +35,14 @@ use tokio::sync::oneshot;
 
 use crate::PermitEntry;
 use crate::PermitKey;
+use crate::Semaphore;
 use crate::acquirer::Permit;
 use crate::acquirer::SharedAcquirerStat;
 use crate::errors::AcquireError;
 use crate::errors::ConnectionClosed;
 use crate::errors::EarlyRemoved;
+use crate::meta_event_subscriber::MetaEventSubscriber;
+use crate::meta_event_subscriber::Processor;
 use crate::queue::PermitEvent;
 
 #[derive(Clone, Debug)]
@@ -89,7 +92,13 @@ pub struct Acquirer {
     /// The meta client to interact with the meta-service.
     pub(crate) meta_client: Arc<ClientHandle<DatabendRuntime>>,
 
+    /// The capacity of the semaphore, for the subscriber that [`Self::watch_again`] starts.
+    pub(crate) capacity: u64,
+
     /// The sender to cancel the subscriber task.
+    ///
+    /// [`Self::watch_again`] replaces it, with [`Self::permit_event_rx`], by those of a new
+    /// subscriber.
     pub(crate) subscriber_cancel_tx: oneshot::Sender<()>,
 
     /// The receiver to receive semaphore state change events from the internal subscriber task.
@@ -203,6 +212,11 @@ impl Acquirer {
     /// Waits for the permit to be granted by the semaphore queue.
     ///
     /// It will wait until the permit is acquired or removed(failed to acquire).
+    ///
+    /// If the watch of the queue ends before the permit is acquired, it keeps the permit entry,
+    /// and so the place of the entry in the queue, and watches the queue again: see
+    /// [`Self::watch_again`]. It does so 100 ms after the first failure, doubling the delay after
+    /// each one up to 2 s, for as long as the caller waits.
     pub async fn await_permit(mut self, enqueued: QueuedPermit) -> Result<Permit, AcquireError> {
         // Step 1 assign the enqueued values to the local variables.
         let QueuedPermit {
@@ -213,15 +227,30 @@ impl Acquirer {
 
         // Step 3: Wait for the semaphore to be acquired or removed.
 
-        let mut acquired = false;
+        let mut watch_again_delay = Duration::from_millis(100);
 
-        while let Some(sem_event_res) = self.permit_event_rx.recv().await {
+        loop {
+            let sem_event_res = self.permit_event_rx.recv().await;
+
             info!(
                 "Acquirer({}): received semaphore event: {:?}",
                 self.name, sem_event_res
             );
 
-            let sem_event = sem_event_res?;
+            // `None`: the subscriber quit without a message, because it failed to create its
+            // watch, such as when meta-service refused it.
+            let Some(Ok(sem_event)) = sem_event_res else {
+                warn!(
+                    "{}: the watch of the semaphore queue ended; watch again in {:?}, keeping {}",
+                    self.name, watch_again_delay, permit_key
+                );
+
+                tokio::time::sleep(watch_again_delay).await;
+                watch_again_delay = std::cmp::min(watch_again_delay * 2, Duration::from_secs(2));
+
+                self.watch_again(&permit_key, &permit_entry);
+                continue;
+            };
 
             self.stat.on_receive_event(&sem_event);
 
@@ -235,7 +264,6 @@ impl Acquirer {
                             self.name, permit_key, self.acquirer_id
                         );
 
-                        acquired = true;
                         break;
                     }
                 }
@@ -256,16 +284,43 @@ impl Acquirer {
             }
         }
 
-        if acquired {
-            let mut in_proc = self.acquire_in_progress.take().unwrap();
-            in_proc.finished = true;
+        let mut in_proc = self.acquire_in_progress.take().unwrap();
+        in_proc.finished = true;
 
-            let permit = Permit::new(self, permit_key, permit_entry, leaser_cancel_tx);
+        let permit = Permit::new(self, permit_key, permit_entry, leaser_cancel_tx);
 
-            Ok(permit)
-        } else {
-            Err(ConnectionClosed::new_str("event channel closed").into())
-        }
+        Ok(permit)
+    }
+
+    /// Replaces the subscriber, whose watch ended, by a new one that watches the queue again.
+    ///
+    /// The new subscriber builds the queue from scratch, from the initial flush of its watch,
+    /// so changes that no watch received do not matter. The permit entry was inserted before the
+    /// new watch starts, so the flush contains it unless the entry was removed meanwhile, such as
+    /// when its lease expired during a meta-service outage. No event reports such a removal, so
+    /// the new subscriber reports the entry as removed if the flush does not contain it.
+    fn watch_again(&mut self, permit_key: &PermitKey, permit_entry: &PermitEntry) {
+        let (tx, rx) = mpsc::channel(64);
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+
+        let watcher_name = format!("{}-watcher", self.name);
+        let processor = Processor::new(self.capacity, tx)
+            .with_watcher_name(&watcher_name)
+            .with_enqueued_permit(permit_key.seq, permit_entry.clone());
+
+        MetaEventSubscriber::spawn(
+            self.meta_client.clone(),
+            Semaphore::queue_key_range_for(&self.prefix),
+            self.lease,
+            processor,
+            None,
+            cancel_rx,
+            watcher_name,
+        );
+
+        self.permit_event_rx = rx;
+        // Dropping the former sender stops the former subscriber, if it still runs.
+        self.subscriber_cancel_tx = cancel_tx;
     }
 
     /// Add a new semaphore entry to the `<prefix>/queue` in the meta-service.
