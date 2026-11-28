@@ -337,7 +337,8 @@ impl Payload {
         let page = &self.pages[page_index];
         RowCursor {
             id: page_id | page.rows as u64,
-            end: page_id | self.row_per_page as u64,
+            // The exclusive end can carry into the page-number bits.
+            end: page_id + self.row_per_page as u64,
             page: page_index,
         }
     }
