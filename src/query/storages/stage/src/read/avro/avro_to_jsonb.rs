@@ -135,7 +135,8 @@ pub(super) fn to_jsonb<'a>(value: &'a Value, schema: &Schema) -> Result<jsonb::V
 /// Avro does not ensure that a value fits its declared precision, and a
 /// `BigDecimal` scale can exceed its digits or be negative, so the width and
 /// the scale come from the value. Trailing zeros are dropped only when the
-/// scale exceeds 76.
+/// scale exceeds 76 or the coefficient has more than 76 digits, which no
+/// decimal holds otherwise.
 fn convert_decimal(precision: usize, scale: i64, value: BigInt) -> jsonb::Number {
     let max_scale = i64::from(i256::MAX_PRECISION);
     let (value, scale) = if value.is_zero() {
@@ -149,7 +150,11 @@ fn convert_decimal(precision: usize, scale: i64, value: BigInt) -> jsonb::Number
     } else {
         let (mut value, mut scale) = (value, scale);
         let ten = BigInt::from(10);
-        while scale > max_scale && (&value % &ten).is_zero() {
+        // `10^76`, the smallest coefficient with more than 76 digits.
+        let too_wide = ten.pow(i256::MAX_PRECISION.into());
+        while (scale > max_scale || (scale > 0 && value.magnitude() >= too_wide.magnitude()))
+            && (&value % &ten).is_zero()
+        {
             value /= &ten;
             scale -= 1;
         }
@@ -305,6 +310,12 @@ mod tests {
 
         let int = |text: &str| BigInt::from_str(text).unwrap();
         let e76 = format!("1{}", "0".repeat(76));
+        let nines_76_zero = format!("{}0", "9".repeat(76));
+        let minus_e78 = format!("-1{}", "0".repeat(78));
+        let e77_plus_1 = format!("1{}1", "0".repeat(76));
+        let e75 = i256::from_bigint(int(&format!("1{}", "0".repeat(75))))
+            .unwrap()
+            .0;
         let cases = [
             // The declared width is kept when the value fits it.
             (
@@ -373,7 +384,29 @@ mod tests {
                     value: -1200000,
                 }),
             ),
-            // Trailing zeros are dropped only beyond scale 76.
+            // Trailing zeros are dropped only beyond scale 76, or from a
+            // coefficient of more than 76 digits.
+            (
+                0,
+                1,
+                nines_76_zero.as_str(),
+                Number::Decimal256(Decimal256 {
+                    scale: 0,
+                    value: i256::from_bigint(int(&"9".repeat(76))).unwrap().0,
+                }),
+            ),
+            // Only as many zeros as needed: 79 digits at scale 5 keep scale 2.
+            (
+                0,
+                5,
+                minus_e78.as_str(),
+                Number::Decimal256(Decimal256 {
+                    scale: 2,
+                    value: -e75,
+                }),
+            ),
+            // A coefficient of more than 76 digits without enough trailing zeros.
+            (0, 1, e77_plus_1.as_str(), Number::Float64(1e76)),
             (
                 0,
                 78,
