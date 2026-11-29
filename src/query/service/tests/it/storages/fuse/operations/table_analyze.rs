@@ -612,6 +612,60 @@ fn table_options_with_histogram(
     )
 }
 
+// ANALYZE writes a summary it completes to a new segment, with its own copy of the statistics
+// file, and maps it onto a snapshot that moved on by an append.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_analyze_publishes_added_column_segment_stats() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    for sql in [
+        "set enable_compact_after_write = 0",
+        "create table t_added(id int)",
+        "insert into t_added values (1)",
+        "alter table t_added add column c int default 5",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let table = latest_fuse_table(&ctx, "t_added").await?;
+    let base = table.read_table_snapshot().await?.unwrap();
+    fixture
+        .execute_command("insert into t_added values (2, 10)")
+        .await?;
+    execute_analyze_from_snapshot(ctx.clone(), &table, base.clone(), no_scan_options()).await?;
+
+    let table = latest_fuse_table(&ctx, "t_added").await?;
+    let after = table.read_table_snapshot().await?.unwrap();
+    let reader = SegmentInfoReader::new(table.get_operator(), table.schema());
+    let old = reader.read(&base.segments[0], &CachePolicy::BYPASS).await?;
+    let new = reader
+        .read(&after.segments[1], &CachePolicy::BYPASS)
+        .await?;
+    assert_eq!(old.block_metas()?, new.block_metas()?);
+    assert!(!old.summary.col_stats.contains_key(&1));
+    let five = Scalar::Number(NumberScalar::Int32(5));
+    assert_eq!(new.summary.col_stats[&1].min(), &five);
+    assert_eq!(new.summary.col_stats[&1].max(), &five);
+    // Vacuum deletes a statistics file with the segment it is named after.
+    let old_stats = old.summary.additional_stats_loc().unwrap().0;
+    let new_stats = new.summary.additional_stats_loc().unwrap().0;
+    assert_ne!(old_stats, new_stats);
+    let op = table.get_operator();
+    assert_eq!(
+        op.read(&old_stats).await?.to_bytes(),
+        op.read(&new_stats).await?.to_bytes()
+    );
+
+    fixture
+        .execute_command("analyze table t_added noscan")
+        .await?;
+    let again = latest_fuse_table(&ctx, "t_added").await?;
+    assert_eq!(
+        again.read_table_snapshot().await?.unwrap().segments,
+        after.segments
+    );
+    Ok(())
+}
+
 /// The hook path: NOSCAN, HLL and column statistics only.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_analyze_rebases_append_only_snapshot() -> anyhow::Result<()> {

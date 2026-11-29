@@ -14,6 +14,7 @@
 
 pub mod accumulator;
 mod cluster_statistics;
+mod column_defaults;
 mod column_statistic;
 mod endpoint_sort;
 mod hilbert;
@@ -42,6 +43,7 @@ pub(crate) use cluster_statistics::prepare_cluster_key_exprs;
 pub(crate) use cluster_statistics::same_partition;
 pub use cluster_statistics::sort_by_cluster_stats;
 pub use cluster_statistics::vector_cluster_info_from_column;
+pub use column_defaults::ColumnDefaults;
 pub use column_statistic::END_OF_UNICODE_RANGE;
 pub use column_statistic::STATS_STRING_PREFIX_LEN;
 pub use column_statistic::Trim;

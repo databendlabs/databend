@@ -1,0 +1,117 @@
+# A block written before ADD COLUMN does not store the column and reads it as
+# its default value. Writes omit incomplete column statistics; ANALYZE can
+# prove and publish the defaults without changing segments shared by a clone.
+# https://github.com/databendlabs/databend/issues/21244
+
+statement ok
+create or replace database db_09_0068
+
+statement ok
+use db_09_0068
+
+statement ok
+set enable_compact_after_write = 0
+
+# COMPACT SEGMENT merges the segment written before ADD COLUMN with the one after.
+statement ok
+CREATE TABLE t_segment (id INT) ROW_PER_BLOCK = 1
+
+statement ok
+INSERT INTO t_segment VALUES (1)
+
+statement ok
+ALTER TABLE t_segment ADD COLUMN expires TIMESTAMP NULL DEFAULT NULL
+
+statement ok
+INSERT INTO t_segment VALUES (2, '2000-01-01 00:00:00')
+
+statement ok
+OPTIMIZE TABLE t_segment COMPACT SEGMENT
+
+query II
+SELECT count(*), sum(block_count) FROM fuse_segment('db_09_0068', 't_segment')
+----
+1 2
+
+query I
+SELECT id FROM t_segment WHERE expires IS NULL
+----
+1
+
+# The statistics ANALYZE completes count the NULL default: DELETE does not take
+# the segment as fully matched.
+statement ok
+ANALYZE TABLE t_segment
+
+statement ok
+DELETE FROM t_segment WHERE expires < '2050-01-01'
+
+query I
+SELECT id FROM t_segment
+----
+1
+
+# Without a filter, min/max come from the metadata only if every segment has them.
+statement ok
+CREATE TABLE t_minmax (id INT)
+
+statement ok
+INSERT INTO t_minmax VALUES (1)
+
+statement ok
+ALTER TABLE t_minmax ADD COLUMN c INT DEFAULT 5
+
+statement ok
+INSERT INTO t_minmax VALUES (2, 10)
+
+query II
+SELECT min(c), max(c) FROM t_minmax
+----
+5 10
+
+# Without statistics of a column, rebuilding the table checks its values.
+statement ok
+CREATE TABLE t_unknown (id INT, b BOOLEAN NULL)
+
+statement ok
+INSERT INTO t_unknown VALUES (1, NULL)
+
+statement error unable to cast type `NULL` to type `Boolean`
+ALTER TABLE t_unknown MODIFY COLUMN b BOOLEAN NOT NULL
+
+statement ok
+UPDATE t_unknown SET b = true
+
+statement ok
+ALTER TABLE t_unknown MODIFY COLUMN b BOOLEAN NOT NULL
+
+# A clone shares the segment but gives the new column another default: ANALYZE of
+# src must not change the statistics that fork reads.
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE src (id INT)
+
+statement ok
+INSERT INTO src VALUES (1)
+
+statement ok
+CREATE TABLE fork CLONE src
+
+statement ok
+ALTER TABLE src ADD COLUMN c INT DEFAULT 5
+
+statement ok
+ALTER TABLE fork ADD COLUMN c INT DEFAULT 9
+
+statement ok
+ANALYZE TABLE src NOSCAN
+
+query I
+SELECT id FROM fork WHERE c = 9
+----
+1
+
+statement ok
+drop database db_09_0068

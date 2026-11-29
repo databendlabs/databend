@@ -24,6 +24,7 @@ use async_channel::Receiver;
 use backoff::backoff::Backoff;
 use databend_common_base::runtime::JoinHandle;
 use databend_common_base::runtime::Runtime;
+use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
@@ -38,6 +39,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FieldIndex;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
+use databend_common_pipeline::core::LockGuard;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
@@ -121,6 +123,9 @@ pub struct AnalyzeOptions {
     pub frequency: Option<FrequencyOptions>,
     /// Only reuse persisted block statistics; blocks without them count as unanalyzed rows.
     pub no_scan: bool,
+    /// Wait for the table lock to replace segments with completed summaries. Without it they
+    /// are replaced only if the lock is free: maintenance does not wait for writers.
+    pub wait_for_table_lock: bool,
 }
 
 impl AnalyzeOptions {
@@ -142,6 +147,7 @@ impl AnalyzeOptions {
             histogram: AnalyzeHistogramInfo::None,
             frequency,
             no_scan: false,
+            wait_for_table_lock: false,
         })
     }
 
@@ -154,6 +160,12 @@ impl AnalyzeOptions {
     pub fn no_scan(mut self) -> Self {
         self.no_scan = true;
         self.frequency = None;
+        self
+    }
+
+    /// An explicit ANALYZE waits for the table lock to replace segments.
+    pub fn wait_for_table_lock(mut self) -> Self {
+        self.wait_for_table_lock = true;
         self
     }
 }
@@ -179,7 +191,7 @@ impl FuseTable {
         ctx.set_partitions(Partitions::create(PartitionsShuffleKind::Mod, parts))?;
 
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let analyzer = SegmentAnalyzer::try_create(self, &ctx, &options)?;
+        let analyzer = SegmentAnalyzer::try_create(self, &ctx, &snapshot, &options)?;
         let progress = AnalyzeSegmentProgress::new(snapshot.segments.len(), max_threads);
         pipeline.add_source(
             |output| {
@@ -201,6 +213,7 @@ impl FuseTable {
                 input,
                 analyzer.clone(),
                 options.histogram.clone(),
+                options.wait_for_table_lock,
             )
         })
     }
@@ -274,6 +287,7 @@ struct SinkAnalyzeState {
     acc: AnalyzeAccumulator,
     histogram: HistogramState,
     step: AnalyzeStep,
+    wait_for_table_lock: bool,
 }
 
 impl SinkAnalyzeState {
@@ -284,6 +298,7 @@ impl SinkAnalyzeState {
         input_port: Arc<InputPort>,
         analyzer: Arc<SegmentAnalyzer>,
         histogram: AnalyzeHistogramInfo,
+        wait_for_table_lock: bool,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(Box::new(SinkAnalyzeState {
             ctx,
@@ -295,6 +310,7 @@ impl SinkAnalyzeState {
             acc: AnalyzeAccumulator::default(),
             histogram: HistogramState::new(histogram),
             step: AnalyzeStep::MergeSources,
+            wait_for_table_lock,
         })))
     }
 
@@ -459,7 +475,7 @@ impl SinkAnalyzeState {
         Ok(())
     }
 
-    async fn commit_statistics(&mut self) -> Result<()> {
+    async fn commit_statistics(&mut self, lock: &mut Option<Arc<LockGuard>>) -> Result<()> {
         let table = self.table.refresh(self.ctx.as_ref()).await?;
         let table = FuseTable::try_from_table(table.as_ref())?;
         let Some(snapshot) = table
@@ -469,6 +485,7 @@ impl SinkAnalyzeState {
             return Ok(());
         };
         self.rebase_statistics(table, snapshot.clone()).await?;
+        self.lock_replaced_segments(table, lock).await;
 
         let table_statistics = self.table_statistics(&snapshot)?;
         let new_snapshot = self.build_snapshot(table, snapshot, table_statistics.as_ref())?;
@@ -492,6 +509,47 @@ impl SinkAnalyzeState {
             .lock()
             .add_table_delta(table.get_id(), (0, 0), &BlockHLL::new(), 0);
         Ok(())
+    }
+
+    /// A DML holding the table lock fails to commit if the segments it rewrites are replaced
+    /// meanwhile. So segments are replaced only under the table lock; otherwise only the
+    /// statistics are committed, which still describe every row, and the new segments are
+    /// left to vacuum. An explicit ANALYZE waits for the lock, maintenance does not. If the
+    /// table changed during the wait, the version check retries the attempt under the lock.
+    /// The lock ends with the statement, so it cannot cover an explicit transaction. A
+    /// temporary table needs no lock: only its own session writes it.
+    async fn lock_replaced_segments(
+        &mut self,
+        table: &FuseTable,
+        lock: &mut Option<Arc<LockGuard>>,
+    ) {
+        if self.acc.replaced_segments.is_empty() || lock.is_some() || table.is_temp() {
+            return;
+        }
+        if !self.ctx.txn_mgr().lock().is_active() {
+            let lock_opt = match self.wait_for_table_lock {
+                true => LockTableOption::LockWithRetry,
+                false => LockTableOption::LockNoRetry,
+            };
+            match self
+                .ctx
+                .clone()
+                .acquire_table_lock_by_id(
+                    table.get_table_info().catalog(),
+                    table.get_id(),
+                    &lock_opt,
+                )
+                .await
+            {
+                // `None`: table locks are disabled, so DML takes none either.
+                Ok(guard) => {
+                    *lock = guard;
+                    return;
+                }
+                Err(e) => log::info!("ANALYZE commits statistics without replacing segments: {e}"),
+            }
+        }
+        self.acc.replaced_segments.clear();
     }
 
     /// The new snapshot: `base` with the accumulated statistics written into its summary.
@@ -530,6 +588,13 @@ impl SinkAnalyzeState {
             }
         }
         snapshot.summary.col_stats = col_stats;
+        // Reference the segments rewritten with completed summaries. The zone map stays
+        // valid: it covers segments by location, and a replacement is not covered yet.
+        for location in &mut snapshot.segments {
+            if let Some(replacement) = self.acc.replaced_segments.get(location) {
+                *location = replacement.clone();
+            }
+        }
         // Virtual column ids are segment-local and cannot be merged across segments, matching
         // `merge_statistics_mut` on the write path.
         snapshot.summary.virtual_col_stats = None;
@@ -587,8 +652,10 @@ impl SinkAnalyzeState {
         // Created on the first failure so the collection phase does not eat into the budget.
         let mut backoff = None;
         let mut retries = 0;
+        // Taken by the first attempt that replaces segments, released when the commit ends.
+        let mut lock = None;
         loop {
-            match self.commit_statistics().await {
+            match self.commit_statistics(&mut lock).await {
                 Ok(()) => {
                     log::info!("Committed ANALYZE statistics after {retries} retries");
                     return Ok(());

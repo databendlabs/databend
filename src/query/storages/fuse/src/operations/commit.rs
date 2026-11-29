@@ -139,7 +139,7 @@ impl FuseTable {
             )
         });
 
-        let snapshot_gen = AppendGenerator::new(ctx.clone(), overwrite);
+        let snapshot_gen = AppendGenerator::new(overwrite);
         pipeline.add_sink(|input| {
             CommitSink::try_create(
                 self,
