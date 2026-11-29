@@ -316,6 +316,7 @@ impl<T> UnaryState<T, UInt64Type> for CountState
 where T: ValueType
 {
     type FunctionInfo = ();
+    type Serialized = UInt64Type;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -349,15 +350,8 @@ where T: ValueType
         Ok(())
     }
 
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let ScalarRef::Number(NumberScalar::UInt64(count)) = value else {
-            unreachable!()
-        };
-        self.count += count;
+    fn merge_serialized(&mut self, value: u64, _function_info: &Self::FunctionInfo) -> Result<()> {
+        self.count += value;
         Ok(())
     }
 }

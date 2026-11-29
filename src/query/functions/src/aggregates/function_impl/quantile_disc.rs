@@ -20,10 +20,10 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnBuilder;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::ArrayType;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::BuilderExt;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataKind;
@@ -151,6 +151,7 @@ where
     T::Scalar: BorshSerialize + BorshDeserialize + Ord,
 {
     type FunctionInfo = QuantileDiscData;
+    type Serialized = BinaryType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -210,12 +211,10 @@ where
 
     fn merge_serialized(
         &mut self,
-        value: ScalarRef<'_>,
+        value: &[u8],
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
+        let mut data = value;
         let rhs = Self::deserialize_reader(&mut data)?;
         self.merge_state(&rhs);
         Ok(())
@@ -228,6 +227,7 @@ where
     T::Scalar: BorshSerialize + BorshDeserialize + Ord,
 {
     type FunctionInfo = QuantileDiscData;
+    type Serialized = BinaryType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -278,12 +278,10 @@ where
 
     fn merge_serialized(
         &mut self,
-        value: ScalarRef<'_>,
+        value: &[u8],
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
+        let mut data = value;
         let rhs = Self::deserialize_reader(&mut data)?;
         self.merge_state(&rhs);
         Ok(())

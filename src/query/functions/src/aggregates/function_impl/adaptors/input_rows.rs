@@ -169,6 +169,20 @@ impl<I: AggregateEval> AggregateEval for InputRowsEval<I> {
         })
     }
 
+    fn merge_results(&self, input: MergeResultsInput<'_>) -> Result<()> {
+        if self.enabled {
+            // A state without input rows is NULL, whatever its nested state.
+            for state in input.states.iter() {
+                self.merge_result(MergeResultInput {
+                    state,
+                    builder: input.builder,
+                })?;
+            }
+            return Ok(());
+        }
+        self.nested.merge_results(input)
+    }
+
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
         if self.enabled && *input_rows_flag(input.state) == 0 {
             input.builder.push(ScalarRef::Null);

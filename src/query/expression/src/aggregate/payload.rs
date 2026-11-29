@@ -33,6 +33,7 @@ use super::RowID;
 use super::StateAddr;
 use super::StatesLayout;
 use super::aggregate_function::AggregateCallRef;
+use super::aggregate_function::AggregateStateSet;
 use super::group_hash_route_index;
 use super::payload_row::IsInArena;
 use super::payload_row::rowformat_size;
@@ -1192,9 +1193,8 @@ pub(super) fn merge_flushed_states(
             let return_type = aggr.signature().return_type.clone();
             // The capacity is in rows: one result per row.
             let mut builder = ColumnBuilder::with_capacity(&return_type, row_count);
-            for place in &flush_state.state_places.as_slice()[0..row_count] {
-                aggr.merge_result(AggrState::new(*place, &loc), &mut builder)?;
-            }
+            let places = &flush_state.state_places.as_slice()[0..row_count];
+            aggr.merge_results(AggregateStateSet::new(places, &loc), &mut builder)?;
             flush_state.aggregate_results.push(builder.build().into());
         }
     }

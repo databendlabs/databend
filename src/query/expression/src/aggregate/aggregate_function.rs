@@ -821,6 +821,11 @@ pub struct MergeResultInput<'a> {
     pub builder: &'a mut ColumnBuilder,
 }
 
+pub struct MergeResultsInput<'a> {
+    pub states: AggregateStateSet<'a>,
+    pub builder: &'a mut ColumnBuilder,
+}
+
 /// State operations implemented by a concrete aggregate evaluator.
 ///
 /// Owns the behavior for initialization, accumulation, serialization, merging,
@@ -860,6 +865,17 @@ pub trait AggregateEval: Send + Sync + 'static {
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()>;
 
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()>;
+
+    /// The results of `states`, in order: one call for a batch of states rather than one each.
+    fn merge_results(&self, input: MergeResultsInput<'_>) -> Result<()> {
+        for state in input.states.iter() {
+            self.merge_result(MergeResultInput {
+                state,
+                builder: input.builder,
+            })?;
+        }
+        Ok(())
+    }
 
     /// Default for implementations whose result path does not consume state.
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
@@ -926,6 +942,18 @@ pub trait AggregateCall: fmt::Display + Send + Sync + 'static {
     }
 
     fn merge_result(&self, state: AggrState<'_>, builder: &mut ColumnBuilder) -> Result<()>;
+
+    /// The results of `states`, in order, see `AggregateEval::merge_results`.
+    fn merge_results(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        for state in states.iter() {
+            self.merge_result(state, builder)?;
+        }
+        Ok(())
+    }
 
     fn merge_result_read_only(
         &self,
@@ -1052,6 +1080,15 @@ where I: AggregateEval
     fn merge_result(&self, state: AggrState<'_>, builder: &mut ColumnBuilder) -> Result<()> {
         self.implementation
             .merge_result(MergeResultInput { state, builder })
+    }
+
+    fn merge_results(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        self.implementation
+            .merge_results(MergeResultsInput { states, builder })
     }
 
     fn merge_result_read_only(

@@ -221,6 +221,20 @@ where
         })
     }
 
+    fn merge_results(&self, input: MergeResultsInput<'_>) -> Result<()> {
+        if RESULT_NULL {
+            // The flag of each state decides whether its result is NULL.
+            for state in input.states.iter() {
+                self.merge_result(MergeResultInput {
+                    state,
+                    builder: input.builder,
+                })?;
+            }
+            return Ok(());
+        }
+        self.nested.merge_results(input)
+    }
+
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
         if !RESULT_NULL {
             return self.nested.merge_result_read_only(input);

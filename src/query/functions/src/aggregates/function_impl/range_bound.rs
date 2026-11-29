@@ -22,7 +22,6 @@ use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnView;
 use databend_common_expression::Scalar;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::compare_columns;
 use databend_common_expression::types::AccessType;
@@ -168,6 +167,7 @@ where
     T::Scalar: Ord + BorshSerialize + BorshDeserialize,
 {
     type FunctionInfo = RangeBoundData;
+    type Serialized = BinaryType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -319,12 +319,10 @@ where
 
     fn merge_serialized(
         &mut self,
-        value: ScalarRef<'_>,
+        value: &[u8],
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
+        let mut data = value;
         let rhs = Self::deserialize_reader(&mut data)?;
         self.merge(&rhs)
     }

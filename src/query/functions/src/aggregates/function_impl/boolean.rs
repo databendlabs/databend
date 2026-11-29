@@ -116,6 +116,7 @@ impl<const IS_AND: bool> AggregateBooleanState<IS_AND> {
 
 impl<const IS_AND: bool> UnaryState<BooleanType, BooleanType> for AggregateBooleanState<IS_AND> {
     type FunctionInfo = ();
+    type Serialized = BooleanType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -152,14 +153,7 @@ impl<const IS_AND: bool> UnaryState<BooleanType, BooleanType> for AggregateBoole
         Ok(())
     }
 
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let ScalarRef::Boolean(value) = value else {
-            unreachable!()
-        };
+    fn merge_serialized(&mut self, value: bool, _function_info: &Self::FunctionInfo) -> Result<()> {
         self.add(value, &())
     }
 }

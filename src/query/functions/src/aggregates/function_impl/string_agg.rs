@@ -20,7 +20,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnBuilder;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_expression::types::AccessType;
@@ -89,6 +88,7 @@ impl<T> UnaryState<T, StringType> for AggregateStringAggState
 where T: ToStringType
 {
     type FunctionInfo = String;
+    type Serialized = StringType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -134,14 +134,7 @@ where T: ToStringType
         Ok(())
     }
 
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let ScalarRef::String(value) = value else {
-            unreachable!()
-        };
+    fn merge_serialized(&mut self, value: &str, _function_info: &Self::FunctionInfo) -> Result<()> {
         self.values.push_str(value);
         Ok(())
     }

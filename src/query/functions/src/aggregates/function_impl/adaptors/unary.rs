@@ -21,7 +21,6 @@ use databend_common_expression::AggrState;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnView;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::ValueType;
@@ -36,6 +35,10 @@ where
     R: ValueType,
 {
     type FunctionInfo: Send + Sync + 'static;
+
+    /// The type of a serialized state, the first field of its serialized column: a batch of
+    /// serialized states is downcast to it once, see `merge_serialized`.
+    type Serialized: AccessType;
 
     fn init(function_info: &Self::FunctionInfo) -> Self;
 
@@ -72,7 +75,7 @@ where
 
     fn merge_serialized(
         &mut self,
-        value: ScalarRef<'_>,
+        value: <Self::Serialized as AccessType>::ScalarRef<'_>,
         function_info: &Self::FunctionInfo,
     ) -> Result<()>;
 
@@ -132,6 +135,17 @@ where
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()>;
 
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()>;
+
+    /// The results of `states`, in order, see `AggregateEval::merge_results`.
+    fn merge_results(&self, input: MergeResultsInput<'_>) -> Result<()> {
+        for state in input.states.iter() {
+            self.merge_result(MergeResultInput {
+                state,
+                builder: input.builder,
+            })?;
+        }
+        Ok(())
+    }
 
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
         self.merge_result(input)
@@ -272,6 +286,10 @@ where
         self.nested.merge_result(input)
     }
 
+    fn merge_results(&self, input: MergeResultsInput<'_>) -> Result<()> {
+        self.nested.merge_results(input)
+    }
+
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
         self.nested.merge_result_read_only(input)
     }
@@ -364,11 +382,12 @@ where
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
+        let field = super::project_serialized_fields(input.state, 0, 1).to_column();
+        let values = S::Serialized::try_downcast_column(&field)?;
         input.try_for_each_state::<S>(|state, row| {
-            state.merge_serialized(
-                super::serialized_scalar_at(input.state, row, 0),
-                &self.function_info,
-            )
+            // SAFETY: a state of each row of the serialized column.
+            let value = unsafe { S::Serialized::index_column_unchecked(&values, row) };
+            state.merge_serialized(value, &self.function_info)
         })
     }
 
@@ -381,6 +400,15 @@ where
         let state = input.state.get::<S>();
         let builder = R::downcast_builder(input.builder);
         state.merge_result(builder, &self.function_info)
+    }
+
+    fn merge_results(&self, input: MergeResultsInput<'_>) -> Result<()> {
+        let builder = input.builder;
+        input
+            .states
+            .try_for_each_state_value::<S, _>(std::iter::repeat(()), None, |state, _| {
+                state.merge_result(R::downcast_builder(builder), &self.function_info)
+            })
     }
 
     unsafe fn drop_state(&self, state: AggrState<'_>) {

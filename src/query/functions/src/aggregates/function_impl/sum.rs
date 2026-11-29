@@ -24,7 +24,6 @@ use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnView;
 use databend_common_expression::SELECTIVITY_THRESHOLD;
 use databend_common_expression::Scalar;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::aggregate_function::AggregateStateSettings;
 use databend_common_expression::aggregate_function::AggregateStateSettingsSelector;
@@ -405,6 +404,7 @@ where
     R: Number + AsPrimitive<f64> + std::ops::AddAssign,
 {
     type FunctionInfo = ();
+    type Serialized = NumberType<R>;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -480,13 +480,8 @@ where
         Ok(())
     }
 
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let value = NumberType::<R>::try_downcast_scalar(&value)?;
-        self.value += NumberType::<R>::to_owned_scalar(value);
+    fn merge_serialized(&mut self, value: R, _function_info: &Self::FunctionInfo) -> Result<()> {
+        self.value += value;
         Ok(())
     }
 }
@@ -523,6 +518,7 @@ impl<const SHOULD_CHECK_OVERFLOW: bool, T> UnaryState<DecimalType<T>, DecimalTyp
 where T: Decimal + std::ops::AddAssign
 {
     type FunctionInfo = ();
+    type Serialized = DecimalType<T>;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -609,12 +605,7 @@ where T: Decimal + std::ops::AddAssign
         Ok(())
     }
 
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let value = DecimalType::<T>::try_downcast_scalar(&value)?;
+    fn merge_serialized(&mut self, value: T, _function_info: &Self::FunctionInfo) -> Result<()> {
         self.add(value, &())
     }
 }
@@ -646,6 +637,7 @@ impl AggregateIntervalSumState {
 
 impl UnaryState<IntervalType, IntervalType> for AggregateIntervalSumState {
     type FunctionInfo = ();
+    type Serialized = IntervalType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -693,10 +685,9 @@ impl UnaryState<IntervalType, IntervalType> for AggregateIntervalSumState {
 
     fn merge_serialized(
         &mut self,
-        value: ScalarRef<'_>,
+        value: months_days_micros,
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let value = IntervalType::try_downcast_scalar(&value)?;
         // Deserialising yields a peer state, so this goes through `merge` rather
         // than `add`, mirroring v1's `batch_merge`.
         self.merge(&Self { value })

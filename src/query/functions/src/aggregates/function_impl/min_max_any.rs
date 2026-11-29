@@ -177,6 +177,7 @@ where
     for<'a, 'b> T::ScalarRef<'a>: PartialOrd<T::ScalarRef<'b>>,
 {
     type FunctionInfo = ();
+    type Serialized = AnyType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()

@@ -21,6 +21,7 @@ use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::AccessType;
+use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::ArrayType;
 use databend_common_expression::types::BuilderExt;
@@ -226,6 +227,7 @@ where
     T::Scalar: Number + AsPrimitive<f64>,
 {
     type FunctionInfo = QuantileContData;
+    type Serialized = AnyType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -277,6 +279,7 @@ where
     T::Scalar: Number + AsPrimitive<f64>,
 {
     type FunctionInfo = QuantileContData;
+    type Serialized = AnyType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -428,6 +431,7 @@ where
     T::Scalar: Decimal,
 {
     type FunctionInfo = QuantileContData;
+    type Serialized = AnyType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
@@ -491,6 +495,7 @@ where
     T::Scalar: Decimal,
 {
     type FunctionInfo = QuantileContData;
+    type Serialized = AnyType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()

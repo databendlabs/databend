@@ -21,11 +21,11 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnBuilder;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::ArrayType;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::BuilderExt;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataKind;
@@ -374,6 +374,7 @@ impl<I> UnaryState<I, ArrayType<Float64Type>> for QuantileTDigestState
 where for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>
 {
     type FunctionInfo = QuantileTDigestData;
+    type Serialized = BinaryType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::new()
@@ -418,12 +419,10 @@ where for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>
 
     fn merge_serialized(
         &mut self,
-        value: ScalarRef<'_>,
+        value: &[u8],
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
+        let mut data = value;
         let mut rhs = Self::deserialize_reader(&mut data)?;
         self.merge_state(&mut rhs)
     }
@@ -433,6 +432,7 @@ impl<I> UnaryState<I, Float64Type> for QuantileTDigestState
 where for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>
 {
     type FunctionInfo = QuantileTDigestData;
+    type Serialized = BinaryType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::new()
@@ -474,12 +474,10 @@ where for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>
 
     fn merge_serialized(
         &mut self,
-        value: ScalarRef<'_>,
+        value: &[u8],
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
+        let mut data = value;
         let mut rhs = Self::deserialize_reader(&mut data)?;
         self.merge_state(&mut rhs)
     }

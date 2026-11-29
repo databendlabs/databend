@@ -23,6 +23,7 @@ use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::AccessType;
+use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::BuilderExt;
 use databend_common_expression::types::DataType;
@@ -203,6 +204,7 @@ where
     T::Scalar: Into<f64>,
 {
     type FunctionInfo = ();
+    type Serialized = AnyType;
 
     fn init(_function_info: &Self::FunctionInfo) -> Self {
         Self::default()
