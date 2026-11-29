@@ -169,7 +169,7 @@ use crate::catalogs::Catalog;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterHelper;
 use crate::locks::CoordinationManager;
-use crate::pipelines::executor::PipelineExecutor;
+use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::flight::v1::packets::NodePerfCounters;
@@ -556,7 +556,7 @@ impl QueryContext {
         *self.shared.init_query_id.write() = id;
     }
 
-    pub fn set_executor(&self, weak_ptr: Arc<PipelineExecutor>) -> Result<()> {
+    pub fn set_executor(&self, weak_ptr: Arc<QueryPipelineExecutor>) -> Result<()> {
         self.shared.set_executor(weak_ptr)
     }
 

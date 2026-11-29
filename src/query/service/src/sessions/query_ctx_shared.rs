@@ -77,8 +77,8 @@ use uuid::Uuid;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::access_log::ObjectDomain;
-use crate::pipelines::executor::PipelineExecutor;
 use crate::pipelines::executor::PlanNodeMemoryUsage;
+use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
 use crate::servers::flight::v1::packets::NodePerfCounters;
 use crate::sessions::BuildInfoRef;
@@ -145,7 +145,7 @@ pub struct QueryContextShared {
     affect: Arc<Mutex<Option<QueryAffect>>>,
     pub(super) catalog_manager: Arc<CatalogManager>,
     pub(super) data_operator: DataOperator,
-    executor: Arc<RwLock<Weak<PipelineExecutor>>>,
+    executor: Arc<RwLock<Weak<QueryPipelineExecutor>>>,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
     /// Local context creation time.
     pub(super) created_time: SystemTime,
@@ -849,7 +849,7 @@ impl QueryContextShared {
         *guard = Some(affect);
     }
 
-    pub fn set_executor(&self, executor: Arc<PipelineExecutor>) -> Result<()> {
+    pub fn set_executor(&self, executor: Arc<QueryPipelineExecutor>) -> Result<()> {
         let mut guard = self.executor.write();
         match self.check_aborting() {
             Ok(_) => {
@@ -883,12 +883,6 @@ impl QueryContextShared {
 
     pub fn get_query_cache_metrics(&self) -> &DataCacheMetrics {
         &self.query_cache_metrics
-    }
-
-    pub fn set_priority(&self, priority: u8) {
-        if let Some(executor) = self.executor.read().upgrade() {
-            executor.change_priority(priority)
-        }
     }
 
     pub fn get_executor_graph_dump(&self) -> String {

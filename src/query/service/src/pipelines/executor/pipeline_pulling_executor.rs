@@ -19,7 +19,6 @@ use std::sync::atomic::Ordering;
 use async_channel::Receiver;
 use async_channel::SendError;
 use async_channel::Sender;
-use async_trait::async_trait;
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::Thread;
@@ -35,8 +34,6 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::core::basic_callback;
-use databend_common_pipeline::sinks::AsyncSink;
-use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_pipeline::sinks::Sink;
 use databend_common_pipeline::sinks::Sinker;
 use fastrace::func_path;
@@ -46,7 +43,7 @@ use tokio::sync::Notify;
 
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
-use crate::pipelines::executor::PipelineExecutor;
+use crate::pipelines::executor::QueryPipelineExecutor;
 
 struct State {
     is_finished: AtomicBool,
@@ -99,7 +96,7 @@ impl State {
 // Use this executor when the pipeline is pulling pipeline (exists source but not exists sink)
 pub struct PipelinePullingExecutor {
     state: Arc<State>,
-    executor: Arc<PipelineExecutor>,
+    executor: Arc<QueryPipelineExecutor>,
     receiver: Receiver<DataBlock>,
     tracking_payload: TrackingPayload,
 }
@@ -109,7 +106,6 @@ impl PipelinePullingExecutor {
         pipeline: &mut Pipeline,
         tx: Sender<DataBlock>,
         progress: Option<Arc<Progress>>,
-        settings: &ExecutorSettings,
     ) -> Result<()> {
         if !pipeline.is_pulling_pipeline()? {
             return Err(ErrorCode::Internal(
@@ -122,7 +118,6 @@ impl PipelinePullingExecutor {
                 tx.clone(),
                 progress.clone(),
                 input,
-                settings.enable_queries_executor,
             )))
         })?;
 
@@ -143,12 +138,12 @@ impl PipelinePullingExecutor {
 
         let (sender, receiver) = async_channel::bounded(std::cmp::max(1, pipeline.output_len()));
 
-        Self::wrap_pipeline(&mut pipeline, sender, None, &settings)?;
-        let executor = PipelineExecutor::create(pipeline, settings)?;
+        Self::wrap_pipeline(&mut pipeline, sender, None)?;
+        let executor = QueryPipelineExecutor::create(pipeline, settings)?;
 
         Ok(PipelinePullingExecutor {
             receiver,
-            executor: Arc::new(executor),
+            executor,
             state: State::create(),
             tracking_payload,
         })
@@ -176,16 +171,16 @@ impl PipelinePullingExecutor {
         let (sender, receiver) =
             async_channel::bounded(std::cmp::max(1, main_pipeline.output_len()));
 
-        Self::wrap_pipeline(&mut main_pipeline, sender, result_progress, &settings)?;
+        Self::wrap_pipeline(&mut main_pipeline, sender, result_progress)?;
 
         let mut pipelines = build_res.sources_pipelines;
         pipelines.push(main_pipeline);
-        let executor = PipelineExecutor::from_pipelines(pipelines, settings)?;
+        let executor = QueryPipelineExecutor::from_pipelines(pipelines, settings)?;
         Ok(PipelinePullingExecutor {
             receiver,
             state: State::create(),
             tracking_payload,
-            executor: Arc::new(executor),
+            executor,
         })
     }
 
@@ -211,11 +206,11 @@ impl PipelinePullingExecutor {
         Thread::named_spawn(thread_name, thread_function);
     }
 
-    pub fn get_inner(&self) -> Arc<PipelineExecutor> {
+    pub fn get_inner(&self) -> Arc<QueryPipelineExecutor> {
         self.executor.clone()
     }
 
-    fn thread_function(state: Arc<State>, executor: Arc<PipelineExecutor>) -> impl Fn() {
+    fn thread_function(state: Arc<State>, executor: Arc<QueryPipelineExecutor>) -> impl Fn() {
         let span = Span::enter_with_local_parent(func_path!());
         move || {
             let _g = span.set_local_parent();
@@ -291,23 +286,16 @@ struct PullingSink {
 }
 
 impl PullingSink {
-    /// The sink waits for the consumer of the query when the channel is full. On
-    /// the queries executor it waits asynchronously: blocking would hold a worker
-    /// shared by all the queries for as long as the consumer does not read.
     pub fn create(
         tx: Sender<DataBlock>,
         progress: Option<Arc<Progress>>,
         input: Arc<InputPort>,
-        enable_queries_executor: bool,
     ) -> Box<dyn Processor> {
         let sink = PullingSink {
             sender: Some(tx),
             progress,
         };
-        match enable_queries_executor {
-            true => AsyncSinker::create(input, sink),
-            false => Sinker::create(input, sink),
-        }
+        Sinker::create(input, sink)
     }
 
     fn record_progress(&self, data_block: &DataBlock) {
@@ -341,28 +329,5 @@ impl Sink for PullingSink {
             sender.send_blocking(data_block).map_err(Self::send_error)?;
         }
         Ok(())
-    }
-}
-
-#[async_trait]
-impl AsyncSink for PullingSink {
-    const NAME: &'static str = "PullingExecutorSink";
-    // Nothing to run on drop: the sender is dropped with the sink. Running the
-    // hooks there would need the global runtime, which a query dropped late
-    // may outlive.
-    const CALL_ON_START_ON_ERROR: bool = false;
-    const CALL_ON_FINISH_ON_ERROR: bool = false;
-
-    async fn on_finish(&mut self) -> Result<()> {
-        drop(self.sender.take());
-        Ok(())
-    }
-
-    async fn consume(&mut self, data_block: DataBlock) -> Result<bool> {
-        self.record_progress(&data_block);
-        if let Some(sender) = &self.sender {
-            sender.send(data_block).await.map_err(Self::send_error)?;
-        }
-        Ok(false)
     }
 }
