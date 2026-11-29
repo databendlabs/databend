@@ -29,6 +29,7 @@ use databend_common_base::runtime::PerfEvent;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::catch_unwind;
+use databend_common_base::runtime::defer;
 use databend_common_base::runtime::error_info::NodeErrorType;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -49,6 +50,7 @@ use petgraph::matrix_graph::Zero;
 
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::ExecutorWorkerContext;
+use crate::pipelines::executor::PlanNodeMemoryUsage;
 use crate::pipelines::executor::QueryExecutorTasksQueue;
 use crate::pipelines::executor::QueryWorkerPool;
 use crate::pipelines::executor::RunningGraph;
@@ -57,6 +59,7 @@ use crate::pipelines::executor::WorkersCondvar;
 use crate::pipelines::executor::executor_graph::ScheduleQueue;
 use crate::pipelines::executor::executor_worker_context::CompletedAsyncTask;
 use crate::pipelines::executor::memory_limit_diagnostics::log_memory_limit_diagnostics;
+use crate::servers::flight::v1::packets::NodePerfCounters;
 
 pub type InitCallback = Box<dyn FnOnce() -> Result<()> + Send + Sync + 'static>;
 
@@ -93,9 +96,7 @@ impl QueryPipelineExecutor {
 
         match RunningGraph::create(
             pipeline,
-            1,
             settings.query_id.clone(),
-            None,
             settings.perf_event_groups.clone(),
         ) {
             Err(cause) => {
@@ -160,9 +161,7 @@ impl QueryPipelineExecutor {
 
         match RunningGraph::from_pipelines(
             pipelines,
-            1,
             settings.query_id.clone(),
-            None,
             settings.perf_event_groups.clone(),
         ) {
             Err(cause) => {
@@ -298,6 +297,8 @@ impl QueryPipelineExecutor {
 
     #[fastrace::trace(name = "QueryPipelineExecutor::execute")]
     pub fn execute(self: &Arc<Self>) -> Result<()> {
+        let start = Instant::now();
+        let _guard = defer(move || info!("Execution completed, elapsed: {:?}", start.elapsed()));
         self.init(self.graph.clone())?;
 
         self.start_executor_daemon()?;
@@ -318,18 +319,18 @@ impl QueryPipelineExecutor {
 
         let error = self.finished_error.lock().clone();
         if let Some(error) = error {
-            let profiling = self.fetch_plans_profile(true);
+            let profiling = self.fetch_profiling(true);
             self.on_finished(ExecutionInfo::create(Err(error.clone()), profiling))?;
             return Err(error);
         }
 
         if let Err(error) = self.graph.assert_finished_graph() {
-            let profiling = self.fetch_plans_profile(true);
+            let profiling = self.fetch_profiling(true);
             self.on_finished(ExecutionInfo::create(Err(error.clone()), profiling))?;
             return Err(error);
         }
 
-        let profiling = self.fetch_plans_profile(true);
+        let profiling = self.fetch_profiling(true);
         self.on_finished(ExecutionInfo::create(Ok(()), profiling))?;
         Ok(())
     }
@@ -469,9 +470,9 @@ impl QueryPipelineExecutor {
 
                 while !self.global_tasks_queue.is_finished() && context.has_task() {
                     let task_info = context.get_task_info();
-                    let execute_res = context.execute_task(None);
+                    let execute_res = context.execute_task();
                     match execute_res {
-                        Ok(Some((executed_pid, graph))) => {
+                        Ok((executed_pid, graph)) => {
                             // Not scheduled graph if pipeline is finished.
                             if !self.global_tasks_queue.is_finished() {
                                 // We immediately schedule the processor again.
@@ -501,8 +502,7 @@ impl QueryPipelineExecutor {
                             }
                             return Err(cause);
                         }
-                        _ => {}
-                    };
+                    }
                 }
             }
 
@@ -514,13 +514,21 @@ impl QueryPipelineExecutor {
         self.graph.format_graph_nodes(false)
     }
 
-    pub fn fetch_plans_profile(&self, collect_metrics: bool) -> HashMap<u32, PlanProfile> {
+    pub fn fetch_profiling(&self, collect_metrics: bool) -> HashMap<u32, PlanProfile> {
         match collect_metrics {
             true => self
                 .graph
                 .fetch_profiling(Some(self.settings.executor_node_id.clone())),
             false => self.graph.fetch_profiling(None),
         }
+    }
+
+    pub fn top_memory_plan_nodes(&self, limit: usize) -> Vec<PlanNodeMemoryUsage> {
+        self.graph.top_memory_plan_nodes(limit)
+    }
+
+    pub fn fetch_perf_counters(&self) -> NodePerfCounters {
+        self.graph.fetch_perf_counters()
     }
 
     pub fn get_query_execution_stats(&self) -> ExecutorStatsSnapshot {
@@ -544,7 +552,7 @@ impl Drop for QueryPipelineExecutor {
         // untracking for on finished
         let tracking_payload = ThreadTracker::new_tracking_payload();
         let _guard = ThreadTracker::tracking(tracking_payload);
-        let profiling = self.fetch_plans_profile(true);
+        let profiling = self.fetch_profiling(true);
         let info = ExecutionInfo::create(Err(cause), profiling);
         if let Err(cause) = on_finished_chain.apply(info) {
             warn!("Shutdown failure: {:?}", cause);
@@ -672,7 +680,6 @@ mod tests {
         let settings = ExecutorSettings {
             query_id: Arc::new(query_id.to_string()),
             max_threads: 1,
-            enable_queries_executor: false,
             max_execute_time_in_seconds: Default::default(),
             executor_node_id: String::new(),
             perf_event_groups: vec![],

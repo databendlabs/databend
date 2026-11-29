@@ -291,7 +291,6 @@ impl ExecutorTasks {
         match task {
             ExecutorTask::None => unreachable!(),
             ExecutorTask::Sync(processor) => sync_queue.push_back(processor),
-            ExecutorTask::Async(_) => unreachable!("used for new executor"),
             ExecutorTask::AsyncCompleted(task) => completed_queue.push_back(task),
         }
     }

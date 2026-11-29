@@ -1393,13 +1393,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u64::MAX)),
                 }),
-                ("use_legacy_query_executor", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Fallback to legacy query executor",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("enable_decimal_sum_widening", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Automatically widen SUM arguments from Decimal(19..38, scale) to Decimal(76, scale).",
