@@ -12,6 +12,12 @@ The automated PR Assistant checks reject bloated, repetitive, or template-placeh
 - fixes: #[Link the issue here]
 -->
 
+## Harden Review
+
+<!-- Required before merge. Review this PR using the Harden prompt:
+     https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md -->
+- [ ] Passed — Model(s): <!-- optional -->
+
 ## Tests
 
 - [ ] Unit Test
@@ -21,13 +27,19 @@ The automated PR Assistant checks reject bloated, repetitive, or template-placeh
 
 ## Type of change
 
-- [ ] Bug Fix (non-breaking change which fixes an issue)
-- [ ] New Feature (non-breaking change which adds functionality)
-- [ ] Breaking Change (fix or feature that could cause existing functionality not to work as expected)
-- [ ] Documentation Update
-- [ ] Refactoring
-- [ ] Performance Improvement
-- [ ] Other (please describe):
+<!-- Select all that apply. -->
+- [ ] Bug fix
+- [ ] Feature or behavior change
+- [ ] Performance improvement
+- [ ] Refactor or cleanup
+- [ ] Tests, CI, or build
+- [ ] Dependency or tooling update
+- [ ] Documentation
+- [ ] Other — describe in Summary
+
+## Compatibility
+
+- [ ] Breaking change — describe the impact and migration in Summary
 
 ## AI assistance
 
