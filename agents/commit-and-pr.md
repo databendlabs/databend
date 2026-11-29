@@ -9,10 +9,11 @@
 ## Pull Requests
 - Allowed PR title types are `rfc`, `feat`, `fix`, `refactor`, `ci`, `docs`, and `chore`; prefer `ci` for test-only or CI-only changes.
 - Optional PR title scopes may contain only lowercase letters, digits, and hyphens, such as `query` or `admin-status`.
-- Follow `PULL_REQUEST_TEMPLATE.md` without changing its structure:
-  - Put everything you want to say under `## Summary`: motivation, key changes, test coverage, linked issues or RFCs, risks. Keep it short.
+- Follow the [PR template](../.github/PULL_REQUEST_TEMPLATE.md) without changing its structure:
+  - Put everything you want to say under `## Summary`: motivation, key changes, test coverage, linked issues or RFCs, risks. Prefer short bullets for changes and a small table when comparing options, measurements, or test results.
   - Do not add new sections (`## Changes`, `## Implementation`, ...).
-  - In `## Tests` and `## Type of change`, only tick checkboxes. Do not add, remove, or reword items, and do not append text below the list. Describe test files and cases in Summary, including the reason when ticking `No Test`.
+  - Under `## Harden Review`, keep the visible [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link when creating or editing the PR body. The review must pass before merge; check `Passed` only after it does. Model names are optional.
+  - In `## Tests`, `## Type of change`, and `## Compatibility`, only tick checkboxes. Do not add, remove, or reword items, and do not append text below the list. Describe test files and cases in Summary, including the reason when ticking `No Test`.
   - In `## AI assistance`, only fill in the existing fields.
 - In Summary, attach screenshots or sample queries when UI, SQL plans, or system tables change, and call out rollout risks such as migrations, config toggles, or backfills.
 - Push the branch to your fork and create the PR into `origin`.
@@ -36,6 +37,12 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 - `bind_table_args` tries constant folding first, then falls back to executing the subquery; empty results return NULL, matching scalar subquery semantics.
 - Tests: `02_0063_function_generate_series.test` covers `generate_series` and `range` with subquery arguments.
 
+## Harden Review
+
+Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Check `Passed` only after the review passes.
+
+- [ ] Passed — Model(s): <!-- optional -->
+
 ## Tests
 
 - [ ] Unit Test
@@ -45,13 +52,18 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 
 ## Type of change
 
-- [ ] Bug Fix (non-breaking change which fixes an issue)
-- [x] New Feature (non-breaking change which adds functionality)
-- [ ] Breaking Change (fix or feature that could cause existing functionality not to work as expected)
-- [ ] Documentation Update
-- [ ] Refactoring
-- [ ] Performance Improvement
-- [ ] Other (please describe):
+- [ ] Bug fix
+- [x] Feature or behavior change
+- [ ] Performance improvement
+- [ ] Refactor or cleanup
+- [ ] Tests, CI, or build
+- [ ] Dependency or tooling update
+- [ ] Documentation
+- [ ] Other — describe in Summary
+
+## Compatibility
+
+- [ ] Breaking change — describe the impact and migration in Summary
 
 ## AI assistance
 

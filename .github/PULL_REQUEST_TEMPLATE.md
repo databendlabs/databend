@@ -5,7 +5,7 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 <!--
 Briefly describe what this PR aims to solve. Include background context that will help reviewers understand the purpose of the PR.
 
-Write for humans, in your own words: the concrete problem, why it matters, how you validated it.
+Prefer short bullets for changes and a small table for comparisons or test results. Explain why the change matters and how you validated it.
 Do NOT paste model transcripts, long logs, or stack traces here - link a gist or use <details>.
 The automated PR Assistant checks reject bloated, repetitive, or template-placeholder descriptions.
 
@@ -14,8 +14,8 @@ The automated PR Assistant checks reject bloated, repetitive, or template-placeh
 
 ## Harden Review
 
-<!-- Required before merge. Review this PR using the Harden prompt:
-     https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md -->
+Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Check `Passed` only after the review passes.
+
 - [ ] Passed — Model(s): <!-- optional -->
 
 ## Tests
