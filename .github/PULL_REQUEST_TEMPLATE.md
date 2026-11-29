@@ -3,7 +3,7 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 ## Summary
 
 <!--
-Briefly describe what this PR aims to solve. Include background context that will help reviewers understand the purpose of the PR.
+Keep the Summary concise and clear. Avoid long blocks of prose.
 
 Prefer short bullets for changes and a small table for comparisons or test results. For behavior changes, compare `main` and this PR for the same input or workload. A small ASCII diagram can help when the execution path changes.
 Explain why the change matters and how you validated it.
