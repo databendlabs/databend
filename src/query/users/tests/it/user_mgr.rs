@@ -302,7 +302,7 @@ async fn check_login_and_session_settings(caches: &[MetaServiceCache]) -> anyhow
     GlobalConfig::init(&InnerConfig::default(), &BUILD_INFO)?;
     let tenant = Tenant::new_literal("test");
     let cache = CacheConfig {
-        meta_service_caches: caches.to_vec(),
+        meta_service_caches: Some(caches.to_vec()),
         ..Default::default()
     };
     let provider =

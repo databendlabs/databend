@@ -208,7 +208,8 @@ pub enum Commands {
 
 impl Default for Config {
     fn default() -> Self {
-        InnerConfig::default().into_config()
+        // Use the merge defaults, not the effective values reported by `into_config()`.
+        InnerConfig::default().into()
     }
 }
 
@@ -3193,10 +3194,9 @@ pub struct CacheConfig {
         long = "cache-meta-service-caches",
         value_name = "VALUE",
         value_enum,
-        value_delimiter = ',',
-        default_values_t = DEFAULT_META_SERVICE_CACHES
+        value_delimiter = ','
     )]
-    pub meta_service_caches: Vec<MetaServiceCache>,
+    pub meta_service_caches: Option<Vec<MetaServiceCache>>,
 
     /// Enable table meta cache. Default is enabled. Set it to false to disable all the table meta caches
     #[clap(long = "cache-enable-table-meta-cache", default_value = "true")]
@@ -3629,7 +3629,9 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             meta_service_ownership_cache: false,
-            meta_service_caches: DEFAULT_META_SERVICE_CACHES.to_vec(),
+            // serfig skips default-valued fields when merging sources. Keep omission distinct
+            // from both an explicit default list and an explicit empty list.
+            meta_service_caches: None,
             enable_table_meta_cache: true,
             table_meta_snapshot_count: 256,
             table_meta_segment_bytes: 1073741824,
@@ -3685,10 +3687,17 @@ impl Default for CacheConfig {
 }
 
 impl CacheConfig {
+    /// The effective watches after applying the default to an omitted list.
+    pub fn meta_service_caches(&self) -> &[MetaServiceCache] {
+        self.meta_service_caches
+            .as_deref()
+            .unwrap_or(&DEFAULT_META_SERVICE_CACHES)
+    }
+
     /// Whether `cache` is listed in `meta_service_caches`, or, for
     /// [`MetaServiceCache::Ownership`], enabled by the deprecated `meta_service_ownership_cache`.
     pub fn is_meta_service_cache_enabled(&self, cache: MetaServiceCache) -> bool {
-        self.meta_service_caches.contains(&cache)
+        self.meta_service_caches().contains(&cache)
             || (cache == MetaServiceCache::Ownership && self.meta_service_ownership_cache)
     }
 
@@ -3702,7 +3711,7 @@ impl CacheConfig {
     }
 }
 
-const DEFAULT_META_SERVICE_CACHES: [MetaServiceCache; 2] =
+pub(crate) const DEFAULT_META_SERVICE_CACHES: [MetaServiceCache; 2] =
     [MetaServiceCache::ClusterNode, MetaServiceCache::Setting];
 
 /// A watched copy of meta-service data, enabled by its snake_case name, such as
