@@ -30,9 +30,12 @@ use opendal::Operator;
 /// those services a write of whole chunks becomes one part instead of being coalesced.
 pub const BLOCKING_WRITE_CHUNK_SIZE: usize = 5 * 1024 * 1024;
 /// Chunks queued ahead of one upload worker, about 128 MiB of default-size chunks. A slow upload
-/// rarely stalls the producer, and the worker uploads the backlog in one write: every write to
+/// rarely stalls the producer, and the worker uploads queued chunks together: every write to
 /// object storage pays a round trip.
 pub const BLOCKING_WRITE_MAX_CHUNKS: usize = 128 * 1024 * 1024 / BLOCKING_WRITE_CHUNK_SIZE;
+/// Most bytes the upload worker merges into one write. A write is one part, sent within one
+/// storage IO timeout and resent whole on a retry, so it stays well below the queue.
+pub const BLOCKING_WRITE_MAX_MERGED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Chunk size for `operator`: the default, raised to the service's multipart minimum when that
 /// is larger. Read from static capability metadata; no request is made.
@@ -252,15 +255,26 @@ enum AfterBatch {
     Dropped,
 }
 
-/// Take `first` and the chunks already queued behind it, so that one write uploads them together.
+/// Take `first` and the chunks already queued behind it, up to `max_bytes` in all, so that one
+/// write uploads them together. A chunk larger than `max_bytes` is taken alone.
 fn take_queued_chunks(
     command_rx: &async_channel::Receiver<UploadCommand>,
     first: Bytes,
+    max_bytes: usize,
 ) -> (Vec<Bytes>, AfterBatch) {
+    // No queued chunk is larger than the first: chunks are full, except the last one written.
+    let chunk_size = first.len();
+    let mut bytes = chunk_size;
     let mut chunks = vec![first];
     loop {
+        if bytes.saturating_add(chunk_size) > max_bytes {
+            return (chunks, AfterBatch::More);
+        }
         match command_rx.try_recv() {
-            Ok(UploadCommand::Data(chunk)) => chunks.push(chunk),
+            Ok(UploadCommand::Data(chunk)) => {
+                bytes += chunk.len();
+                chunks.push(chunk);
+            }
             Ok(UploadCommand::Finish) => return (chunks, AfterBatch::Finish),
             Err(async_channel::TryRecvError::Empty) => return (chunks, AfterBatch::More),
             Err(async_channel::TryRecvError::Closed) => return (chunks, AfterBatch::Dropped),
@@ -274,7 +288,9 @@ async fn upload_loop(
 ) -> Result<()> {
     loop {
         let (chunks, after) = match command_rx.recv().await {
-            Ok(UploadCommand::Data(chunk)) => take_queued_chunks(&command_rx, chunk),
+            Ok(UploadCommand::Data(chunk)) => {
+                take_queued_chunks(&command_rx, chunk, BLOCKING_WRITE_MAX_MERGED_BYTES)
+            }
             Ok(UploadCommand::Finish) => (Vec::new(), AfterBatch::Finish),
             Err(_) => (Vec::new(), AfterBatch::Dropped),
         };
@@ -372,21 +388,72 @@ mod tests {
             .unwrap();
         tx.send_blocking(UploadCommand::Data(Bytes::from_static(b"c")))
             .unwrap();
-        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"a"));
+        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"a"), usize::MAX);
         assert_eq!(chunks, [&b"a"[..], b"b", b"c"]);
         assert_eq!(after, AfterBatch::More);
 
         tx.send_blocking(UploadCommand::Data(Bytes::from_static(b"d")))
             .unwrap();
         tx.send_blocking(UploadCommand::Finish).unwrap();
-        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"c"));
+        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"c"), usize::MAX);
         assert_eq!(chunks, [&b"c"[..], b"d"]);
         assert_eq!(after, AfterBatch::Finish);
 
         tx.close();
-        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"e"));
+        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"e"), usize::MAX);
         assert_eq!(chunks, [&b"e"[..]]);
         assert_eq!(after, AfterBatch::Dropped);
+    }
+
+    #[test]
+    fn test_take_queued_chunks_stops_at_the_byte_limit() {
+        let (tx, rx) = async_channel::bounded(8);
+        let send = |data: &'static [u8]| {
+            tx.send_blocking(UploadCommand::Data(Bytes::from_static(data)))
+                .unwrap()
+        };
+        // Full chunks of four bytes, then the last, partial one.
+        send(b"bbbb");
+        send(b"cccc");
+        send(b"dddd");
+        send(b"e");
+        tx.send_blocking(UploadCommand::Finish).unwrap();
+
+        // A third chunk would pass ten bytes: the rest of the queue stays for the next write.
+        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"aaaa"), 10);
+        assert_eq!(chunks, [&b"aaaa"[..], b"bbbb"]);
+        assert_eq!(after, AfterBatch::More);
+        assert_eq!(rx.len(), 4);
+
+        let UploadCommand::Data(first) = rx.try_recv().unwrap() else {
+            unreachable!()
+        };
+        let (chunks, after) = take_queued_chunks(&rx, first, 10);
+        assert_eq!(chunks, [&b"cccc"[..], b"dddd"]);
+        assert_eq!(after, AfterBatch::More);
+
+        // The partial chunk ends the file: the queued finish is seen with it.
+        let UploadCommand::Data(first) = rx.try_recv().unwrap() else {
+            unreachable!()
+        };
+        let (chunks, after) = take_queued_chunks(&rx, first, 10);
+        assert_eq!(chunks, [&b"e"[..]]);
+        assert_eq!(after, AfterBatch::Finish);
+
+        // A chunk above the limit is still written, alone.
+        send(b"gggg");
+        let (chunks, after) = take_queued_chunks(&rx, Bytes::from_static(b"ffff"), 3);
+        assert_eq!(chunks, [&b"ffff"[..]]);
+        assert_eq!(after, AfterBatch::More);
+        assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn test_merged_write_fits_the_queue_and_the_limit() {
+        // The default chunks merge into a write of several parts' worth, below the queue.
+        let merged = BLOCKING_WRITE_MAX_MERGED_BYTES / BLOCKING_WRITE_CHUNK_SIZE;
+        assert_eq!(merged, 6);
+        assert!(merged < BLOCKING_WRITE_MAX_CHUNKS);
     }
 
     #[test]
@@ -394,7 +461,8 @@ mod tests {
         init_test_runtime();
         let op = memory_operator();
         let path = "blocking-writer-chunks".to_string();
-        let data = (0..BLOCKING_WRITE_CHUNK_SIZE * 3 + 7)
+        // More than one merged write.
+        let data = (0..BLOCKING_WRITE_CHUNK_SIZE * 8 + 7)
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>();
         let mut writer = create_blocking_write(op.clone(), path.clone(), BLOCKING_WRITE_MAX_CHUNKS);
