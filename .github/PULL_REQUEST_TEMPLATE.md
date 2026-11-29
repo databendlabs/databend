@@ -5,7 +5,8 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 <!--
 Briefly describe what this PR aims to solve. Include background context that will help reviewers understand the purpose of the PR.
 
-Prefer short bullets for changes and a small table for comparisons or test results. Explain why the change matters and how you validated it.
+Prefer short bullets for changes and a small table for comparisons or test results. For behavior changes, compare `main` and this PR for the same input or workload. A small ASCII diagram can help when the execution path changes.
+Explain why the change matters and how you validated it.
 Do NOT paste model transcripts, long logs, or stack traces here - link a gist or use <details>.
 The automated PR Assistant checks reject bloated, repetitive, or template-placeholder descriptions.
 

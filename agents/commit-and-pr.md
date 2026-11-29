@@ -11,6 +11,7 @@
 - Optional PR title scopes may contain only lowercase letters, digits, and hyphens, such as `query` or `admin-status`.
 - Follow the [PR template](../.github/PULL_REQUEST_TEMPLATE.md) without changing its structure:
   - Put everything you want to say under `## Summary`: motivation, key changes, test coverage, linked issues or RFCs, risks. Prefer short bullets for changes and a small table when comparing options, measurements, or test results.
+  - For a behavior change, pick one input or workload and compare the outcome on `main` with the outcome in the PR. If the difference is in the steps rather than the result, a short ASCII diagram can show where the paths diverge. Skip the diagram if a sentence is clearer.
   - Do not add new sections (`## Changes`, `## Implementation`, ...).
   - In `## Tests`, `## Type of change`, and `## Compatibility`, only tick checkboxes. Do not add, remove, or reword items, and do not append text below the list. Describe test files and cases in Summary, including the reason when ticking `No Test`.
   - Under `## Harden Review`, keep the visible [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link when creating or editing the PR body. The review must pass before merge; check `Passed` only after it does. Model names are optional.
