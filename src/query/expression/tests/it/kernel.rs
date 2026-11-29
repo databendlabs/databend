@@ -238,7 +238,7 @@ pub fn test_take_and_filter_and_concat() -> databend_common_exception::Result<()
         let slice_end = rng.gen_range(slice_start..len);
         let slice_len = slice_end - slice_start;
 
-        let mut filter = Column::random(&DataType::Boolean, len, None)
+        let mut filter = Column::random(&DataType::Boolean, len, None)?
             .into_boolean()
             .unwrap();
         filter.slice(slice_start, slice_len);
@@ -439,7 +439,7 @@ pub fn test_filters() -> databend_common_exception::Result<()> {
             let end = (start + rng.gen_range(1..num_rows)).min(c.num_rows() - a.num_rows());
 
             // random filter
-            let mut f = Column::random(&DataType::Boolean, num_rows * blocks, None)
+            let mut f = Column::random(&DataType::Boolean, num_rows * blocks, None)?
                 .into_boolean()
                 .unwrap();
             f.slice(start, end - start);
@@ -570,7 +570,7 @@ pub fn test_scatter() -> databend_common_exception::Result<()> {
 fn test_builder() {
     let ty = DataType::String;
     let len = 30;
-    let col = Column::random(&ty, len, None);
+    let col = Column::random(&ty, len, None).unwrap();
 
     let bitmap = Bitmap::from_iter((0..len).map(|x| x % 4 != 0));
 
@@ -791,10 +791,11 @@ fn test_select_if_then_else() {
             mask.slice(offset, len);
 
             for data_type in &data_types {
-                let then_column = Column::random(data_type, len, None);
-                let else_column = Column::random(data_type, len, None);
+                let then_column = Column::random(data_type, len, None).unwrap();
+                let else_column = Column::random(data_type, len, None).unwrap();
                 let mut scalars = vec![
                     Column::random(data_type, 1, None)
+                        .unwrap()
                         .index(0)
                         .unwrap()
                         .to_owned(),
@@ -1042,6 +1043,7 @@ fn test_filter_by_mask_word() {
             for data_type in &data_types {
                 let column_offset = rng.gen_range(0..10);
                 let column = Column::random(data_type, column_offset + len, None)
+                    .unwrap()
                     .slice(column_offset..column_offset + len);
                 let context = format!("{data_type} {shape} len {len}");
                 for strategy in [
@@ -1126,7 +1128,7 @@ fn take_test_data_types() -> Vec<DataType> {
 fn take_test_block(len: usize) -> DataBlock {
     let mut entries = take_test_data_types()
         .iter()
-        .map(|ty| BlockEntry::from(Column::random(ty, len, None)))
+        .map(|ty| BlockEntry::from(Column::random(ty, len, None).unwrap()))
         .collect::<Vec<_>>();
     entries.extend([
         BooleanType::from_data(vec![true; len]).into(),
@@ -1252,13 +1254,13 @@ fn test_take_by_runs_and_ranges() -> databend_common_exception::Result<()> {
             ]
             .iter()
             .map(|ty| Column::random(ty, len, None))
-            .collect(),
+            .collect::<databend_common_exception::Result<_>>()?,
         );
         let one_fixed_type = DataBlock::new_from_columns(vec![Column::random(
             &DataType::Number(NumberDataType::Int64),
             len,
             None,
-        )]);
+        )?]);
         for (block, (shape, indices)) in [all_types, fixed_types, one_fixed_type]
             .iter()
             .flat_map(|block| {

@@ -70,7 +70,6 @@ use databend_common_expression::types::timestamp::clamp_timestamp;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
 use databend_common_expression::types::variant::JSONB_NULL;
 use databend_common_expression::types::variant::cast_scalar_to_variant;
-use databend_common_expression::types::variant::cast_scalars_to_variants;
 use databend_common_expression::utils::auto_detect_datetime::parse_date_with_auto;
 use databend_common_expression::utils::auto_detect_datetime::parse_timestamp_tz_with_auto;
 use databend_common_expression::utils::auto_detect_datetime::parse_timestamp_with_auto;
@@ -1224,12 +1223,14 @@ pub fn register(registry: &mut FunctionRegistry) {
                         Scalar::Null => Value::Scalar(Scalar::Null),
                         _ => {
                             let mut buf = Vec::new();
-                            cast_scalar_to_variant(
+                            if let Err(err) = cast_scalar_to_variant(
                                 scalar.as_ref(),
                                 &ctx.func_ctx.tz,
                                 &mut buf,
                                 None,
-                            );
+                            ) {
+                                ctx.set_error(0, err.message());
+                            }
                             Value::Scalar(Scalar::Variant(buf))
                         }
                     },
@@ -1241,7 +1242,19 @@ pub fn register(registry: &mut FunctionRegistry) {
                             }
                             _ => None,
                         };
-                        let new_col = cast_scalars_to_variants(col.iter(), &ctx.func_ctx.tz, None);
+                        let mut builder = BinaryColumnBuilder::with_capacity(col.len(), 0);
+                        for (row, scalar) in col.iter().enumerate() {
+                            if let Err(err) = cast_scalar_to_variant(
+                                scalar,
+                                &ctx.func_ctx.tz,
+                                &mut builder.data,
+                                None,
+                            ) {
+                                ctx.set_error(row, err.message());
+                            }
+                            builder.commit_row();
+                        }
+                        let new_col = builder.build();
                         if let Some(validity) = validity {
                             Value::Column(Column::Variant(new_col).wrap_nullable(Some(validity)))
                         } else {
@@ -1272,8 +1285,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Scalar::Null => Value::Scalar(None),
                 _ => {
                     let mut buf = Vec::new();
-                    cast_scalar_to_variant(scalar.as_ref(), &ctx.func_ctx.tz, &mut buf, None);
-                    Value::Scalar(Some(buf))
+                    match cast_scalar_to_variant(scalar.as_ref(), &ctx.func_ctx.tz, &mut buf, None)
+                    {
+                        Ok(()) => Value::Scalar(Some(buf)),
+                        Err(_) => Value::Scalar(None),
+                    }
                 }
             },
             Value::Column(col) => {
@@ -1284,8 +1300,15 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                     _ => Bitmap::new_constant(true, col.len()),
                 };
-                let new_col = cast_scalars_to_variants(col.iter(), &ctx.func_ctx.tz, None);
-                Value::Column(NullableColumn::new(new_col, validity))
+                let mut builder = BinaryColumnBuilder::with_capacity(col.len(), 0);
+                let mut new_validity = MutableBitmap::with_capacity(col.len());
+                for (scalar, valid) in col.iter().zip(validity.iter()) {
+                    let cast =
+                        cast_scalar_to_variant(scalar, &ctx.func_ctx.tz, &mut builder.data, None);
+                    builder.commit_row();
+                    new_validity.push(valid && cast.is_ok());
+                }
+                Value::Column(NullableColumn::new(builder.build(), new_validity.into()))
             }
         },
     );
@@ -1974,7 +1997,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                 }
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
-                cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None);
+                if let Err(err) =
+                    cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
+                {
+                    ctx.set_error(output.len(), err.message());
+                    output.push(false);
+                    return;
+                }
                 let item_val = OwnedJsonb::new(item_buf);
                 match array_val.array_values() {
                     Ok(vals_opt) => {
@@ -2121,7 +2150,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                 }
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
-                cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None);
+                if let Err(err) =
+                    cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
+                {
+                    ctx.set_error(output.len(), err.message());
+                    output.push_null();
+                    return;
+                }
                 let item_val = OwnedJsonb::new(item_buf);
                 match array_val.array_values() {
                     Ok(Some(vals)) => {
@@ -2155,7 +2190,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                 }
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
-                cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None);
+                if let Err(err) =
+                    cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
+                {
+                    ctx.set_error(output.len(), err.message());
+                    output.commit_row();
+                    return;
+                }
                 let item_val = OwnedJsonb::new(item_buf);
                 match array_val.array_values() {
                     Ok(vals_opt) => {
@@ -2291,7 +2332,13 @@ pub fn register(registry: &mut FunctionRegistry) {
         vectorize_with_builder_2_arg::<GenericType<0>, NullableType<VariantType>, VariantType>(
             |item, arr, output, ctx| {
                 let mut item_buf = vec![];
-                cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None);
+                if let Err(err) =
+                    cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
+                {
+                    ctx.set_error(output.len(), err.message());
+                    output.commit_row();
+                    return;
+                }
                 let item_val = OwnedJsonb::new(item_buf);
                 let new_vals = if let Some(arr) = arr {
                     let array_val = RawJsonb::new(arr);
@@ -2332,7 +2379,13 @@ pub fn register(registry: &mut FunctionRegistry) {
         vectorize_with_builder_2_arg::<NullableType<VariantType>, GenericType<0>, VariantType>(
             |arr, item, output, ctx| {
                 let mut item_buf = vec![];
-                cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None);
+                if let Err(err) =
+                    cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
+                {
+                    ctx.set_error(output.len(), err.message());
+                    output.commit_row();
+                    return;
+                }
                 let item_val = OwnedJsonb::new(item_buf);
                 let new_vals = if let Some(arr) = arr {
                     let array_val = RawJsonb::new(arr);
@@ -2916,12 +2969,16 @@ fn array_construct_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<A
     let mut builder = BinaryColumnBuilder::with_capacity(cap, cap * 50);
     let mut items = Vec::with_capacity(columns.len());
 
-    for idx in 0..cap {
+    'rows: for idx in 0..cap {
         items.clear();
         for column in &columns {
             let v = unsafe { column.index_unchecked(idx) };
             let mut val = vec![];
-            cast_scalar_to_variant(v, &ctx.func_ctx.tz, &mut val, None);
+            if let Err(err) = cast_scalar_to_variant(v, &ctx.func_ctx.tz, &mut val, None) {
+                ctx.set_error(builder.len(), err.message());
+                builder.commit_row();
+                continue 'rows;
+            }
             items.push(val);
         }
         match OwnedJsonb::build_array(items.iter().map(|v| RawJsonb::new(v))) {
@@ -2992,7 +3049,11 @@ fn object_construct_impl_fn(
                 }
                 set.insert(key);
                 let mut val = vec![];
-                cast_scalar_to_variant(v, &ctx.func_ctx.tz, &mut val, None);
+                if let Err(err) = cast_scalar_to_variant(v, &ctx.func_ctx.tz, &mut val, None) {
+                    has_err = true;
+                    ctx.set_error(builder.len(), err.message());
+                    break;
+                }
                 kvs.push((key, val));
             }
             if !has_err {
@@ -3393,7 +3454,17 @@ fn object_insert_fn(
             _ => {
                 // if the new value is not a json value, cast it to json.
                 let mut new_val_buf = vec![];
-                cast_scalar_to_variant(new_val.clone(), &ctx.func_ctx.tz, &mut new_val_buf, None);
+                if let Err(err) = cast_scalar_to_variant(
+                    new_val.clone(),
+                    &ctx.func_ctx.tz,
+                    &mut new_val_buf,
+                    None,
+                ) {
+                    ctx.set_error(builder.len(), err.message());
+                    builder.commit_row();
+                    validity.push(false);
+                    continue;
+                }
                 let new_val = RawJsonb::new(new_val_buf.as_bytes());
                 value.object_insert(&new_key_str, &new_val, update_flag)
             }

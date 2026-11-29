@@ -146,7 +146,7 @@ where
                 continue;
             }
             let mut jsonb = Vec::new();
-            cast_scalar_to_variant(value.as_ref(), &timezone, &mut jsonb, None);
+            cast_scalar_to_variant(value.as_ref(), &timezone, &mut jsonb, None)?;
             items.push(jsonb);
         }
 

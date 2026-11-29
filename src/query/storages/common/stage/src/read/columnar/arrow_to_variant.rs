@@ -34,7 +34,7 @@ pub fn read_record_batch_to_variant_column(
     }
     let column = Column::Tuple(columns);
     for scalar in column.iter() {
-        cast_scalar_to_variant(scalar, tz, &mut builder.data, Some(typ));
+        cast_scalar_to_variant(scalar, tz, &mut builder.data, Some(typ))?;
         builder.commit_row()
     }
     Ok(())

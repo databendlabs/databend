@@ -605,7 +605,7 @@ fn materialize_coalesce_values(
             }
 
             let mut value_buf = Vec::new();
-            cast_scalar_to_variant(scalar, &func_ctx.tz, &mut value_buf, None);
+            cast_scalar_to_variant(scalar, &func_ctx.tz, &mut value_buf, None)?;
             builder.push(ScalarRef::Variant(value_buf.as_slice()));
             pushed = true;
             break;
@@ -713,7 +713,7 @@ fn build_object_column(
             }
 
             let mut value_buf = Vec::new();
-            cast_scalar_to_variant(scalar, &func_ctx.tz, &mut value_buf, None);
+            cast_scalar_to_variant(scalar, &func_ctx.tz, &mut value_buf, None)?;
             kvs.push((*key, value_buf));
         }
         for group in shared_object_groups {
@@ -774,7 +774,7 @@ fn append_shared_object_group_values<'a>(
         }
 
         let mut value_buf = Vec::new();
-        cast_scalar_to_variant(value, &func_ctx.tz, &mut value_buf, None);
+        cast_scalar_to_variant(value, &func_ctx.tz, &mut value_buf, None)?;
         for object_key in object_keys {
             kvs.push((*object_key, value_buf.clone()));
         }

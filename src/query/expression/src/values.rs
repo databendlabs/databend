@@ -1666,7 +1666,7 @@ impl Column {
         }
     }
 
-    pub fn random(ty: &DataType, len: usize, options: Option<RandomOptions>) -> Self {
+    pub fn random(ty: &DataType, len: usize, options: Option<RandomOptions>) -> Result<Self> {
         use rand::Rng;
         use rand::SeedableRng;
         use rand::distributions::Alphanumeric;
@@ -1682,7 +1682,7 @@ impl Column {
         let max_string_len = options.as_ref().map(|opt| opt.max_string_len).unwrap_or(5);
         let max_arr_len = options.as_ref().map(|opt| opt.max_array_len).unwrap_or(3);
 
-        match ty {
+        Ok(match ty {
             DataType::Null => Column::Null { len },
             DataType::EmptyArray => Column::EmptyArray { len },
             DataType::EmptyMap => Column::EmptyMap { len },
@@ -1781,7 +1781,7 @@ impl Column {
                 .take(len),
             )),
             DataType::Nullable(ty) => {
-                let column = Column::random(ty, len, options);
+                let column = Column::random(ty, len, options)?;
                 let bitmap =
                     Bitmap::from((0..len).map(|_| rng.gen_bool(0.5)).collect::<Vec<bool>>());
 
@@ -1805,7 +1805,7 @@ impl Column {
                     inner_len += rng.gen_range(0..=max_arr_len) as u64;
                     offsets.push(inner_len);
                 }
-                let inner_column = Column::random(inner_ty, inner_len as usize, options);
+                let inner_column = Column::random(inner_ty, inner_len as usize, options)?;
                 Column::Array(Box::new(ArrayColumn::new(inner_column, offsets.into())))
             }
             DataType::Map(inner_ty) => {
@@ -1816,7 +1816,7 @@ impl Column {
                     inner_len += rng.gen_range(0..=max_arr_len) as u64;
                     offsets.push(inner_len);
                 }
-                let inner_column = Column::random(inner_ty, inner_len as usize, options);
+                let inner_column = Column::random(inner_ty, inner_len as usize, options)?;
                 Column::Map(Box::new(ArrayColumn::new(inner_column, offsets.into())))
             }
             DataType::Bitmap => BitmapType::from_data(
@@ -1835,14 +1835,16 @@ impl Column {
                 let fields = fields
                     .iter()
                     .map(|ty| Column::random(ty, len, options.clone()))
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>>>()?;
                 Column::Tuple(fields)
             }
             DataType::Variant => {
                 let mut data = Vec::with_capacity(len);
                 for _ in 0..len {
                     let val = jsonb::Value::rand_value();
-                    data.push(val.to_vec());
+                    data.push(val.to_vec().map_err(|err| {
+                        ErrorCode::Internal(format!("failed to encode random variant: {err}"))
+                    })?);
                 }
                 VariantType::from_data(data)
             }
@@ -1909,8 +1911,8 @@ impl Column {
                     _ => unreachable!("Unsupported Opaque size: {}", size),
                 })
             }
-            DataType::AggregateState(state) => Self::random(state.physical_type(), len, options),
-        }
+            DataType::AggregateState(state) => Self::random(state.physical_type(), len, options)?,
+        })
     }
 
     pub fn remove_nullable(&self) -> Self {

@@ -96,7 +96,8 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
                     .summary
                     .virtual_segment_schema
                     .as_ref()
-                    .map(|schema| build_segment_schema(schema, &source_column_names, &func_ctx));
+                    .map(|schema| build_segment_schema(schema, &source_column_names, &func_ctx))
+                    .transpose()?;
 
                 segment_locations.push(location.0.clone());
                 block_counts.push(segment.summary.block_count);
@@ -125,7 +126,7 @@ fn build_segment_schema(
     schema: &VirtualSegmentSchema,
     source_column_names: &HashMap<ColumnId, String>,
     func_ctx: &FunctionContext,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut column_ids = Vec::new();
     let mut path_names = Vec::new();
     for column_paths in &schema.column_paths {

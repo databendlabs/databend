@@ -1073,7 +1073,7 @@ impl<'a> Evaluator<'a> {
                         let validity = None;
                         let column = Column::Variant(VariantType::create_column_from_variants(
                             array.as_slice(),
-                        ));
+                        )?);
                         let new_array = self
                             .run_cast(
                                 span,
@@ -1105,7 +1105,11 @@ impl<'a> Evaluator<'a> {
                                 &empty_vec
                             };
                             for v in array.iter() {
-                                v.write_to_vec(&mut builder.data);
+                                v.write_to_vec(&mut builder.data).map_err(|e| {
+                                    ErrorCode::BadArguments(format!(
+                                        "failed to encode json value: {e:?}"
+                                    ))
+                                })?;
                                 builder.commit_row();
                             }
                             offsets.push(builder.len() as u64);
@@ -1160,7 +1164,7 @@ impl<'a> Evaluator<'a> {
 
                         let values: Vec<_> = obj.values().cloned().collect();
                         let value_column = Column::Variant(
-                            VariantType::create_column_from_variants(values.as_slice()),
+                            VariantType::create_column_from_variants(values.as_slice())?,
                         );
 
                         let new_value_column = self
@@ -1200,7 +1204,11 @@ impl<'a> Evaluator<'a> {
 
                             for (k, v) in obj.iter() {
                                 key_builder.put_and_commit(k.as_str());
-                                v.write_to_vec(&mut value_builder.data);
+                                v.write_to_vec(&mut value_builder.data).map_err(|e| {
+                                    ErrorCode::BadArguments(format!(
+                                        "failed to encode json value: {e:?}"
+                                    ))
+                                })?;
                                 value_builder.commit_row();
                             }
                             offsets.push(key_builder.len() as u64);

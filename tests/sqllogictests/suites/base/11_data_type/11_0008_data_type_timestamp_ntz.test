@@ -164,10 +164,10 @@ select id from t_ntz where ts > '2024-06-01 00:00:00'
 ----
 3
 
-query ?
-select ts::variant from t_ntz where id = 1
+query ?T
+select ts::variant, json_typeof(ts::variant) from t_ntz where id = 1
 ----
-"2024-03-10 02:30:00.000000"
+"2024-03-10 02:30:00.000000" TIMESTAMP_NTZ
 
 statement ok
 create or replace table t_ntz_copy as select * from t_ntz

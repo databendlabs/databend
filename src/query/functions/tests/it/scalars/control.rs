@@ -193,8 +193,8 @@ fn test_if_with_opaque_result() {
     };
     let data_type = DataType::Opaque(1);
     let nullable_type = data_type.wrap_nullable();
-    let then_column = Column::random(&data_type, 4, None);
-    let else_column = Column::random(&data_type, 4, None);
+    let then_column = Column::random(&data_type, 4, None).unwrap();
+    let else_column = Column::random(&data_type, 4, None).unwrap();
     let nullable_then = then_column
         .clone()
         .wrap_nullable(Some(vec![true, true, false, true].into()));

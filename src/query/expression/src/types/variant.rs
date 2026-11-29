@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use chrono_tz::Tz;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_io::deserialize_bitmap;
 use geozero::ToJson;
@@ -45,7 +46,6 @@ use super::map::KvPair;
 use super::number::NumberScalar;
 use super::scalar_type_error;
 use super::timestamp::timestamp_to_string;
-use super::timestamp_ntz::timestamp_ntz_to_string;
 use crate::ColumnBuilder;
 use crate::TableDataType;
 use crate::property::Domain;
@@ -221,13 +221,14 @@ impl ReturnType for VariantType {
 }
 
 impl VariantType {
-    pub fn create_column_from_variants(variants: &[Value]) -> BinaryColumn {
+    pub fn create_column_from_variants(variants: &[Value]) -> Result<BinaryColumn> {
         let mut builder = BinaryColumnBuilder::with_capacity(variants.len(), 0);
         for v in variants {
-            v.write_to_vec(&mut builder.data);
+            v.write_to_vec(&mut builder.data)
+                .map_err(jsonb_encode_error)?;
             builder.commit_row();
         }
-        builder.build()
+        Ok(builder.build())
     }
 }
 
@@ -236,7 +237,7 @@ pub fn cast_scalar_to_variant(
     tz: &Tz,
     buf: &mut Vec<u8>,
     table_data_type: Option<&TableDataType>,
-) {
+) -> Result<()> {
     let opaque_buf;
     let value = match scalar {
         ScalarRef::Null => jsonb::Value::Null,
@@ -289,9 +290,8 @@ pub fn cast_scalar_to_variant(
             value: ts_tz.timestamp(),
             offset: ts_tz.seconds_offset(),
         }),
-        // JSONB timestamps are instants, so a wall clock is stored as its text.
         ScalarRef::TimestampNtz(ts) => {
-            jsonb::Value::String(timestamp_ntz_to_string(ts).to_string().into())
+            jsonb::Value::TimestampNtz(jsonb::TimestampNtz { value: ts })
         }
         ScalarRef::Date(d) => jsonb::Value::Date(jsonb::Date { value: d }),
         ScalarRef::Interval(i) => {
@@ -308,11 +308,11 @@ pub fn cast_scalar_to_variant(
             } else {
                 None
             };
-            let items = cast_scalars_to_variants(col.iter(), tz, typ.as_ref());
+            let items = cast_scalars_to_variants(col.iter(), tz, typ.as_ref())?;
             let owned_jsonb = OwnedJsonb::build_array(items.iter().map(RawJsonb::new))
-                .expect("failed to build jsonb array");
+                .map_err(jsonb_encode_error)?;
             buf.extend_from_slice(owned_jsonb.as_ref());
-            return;
+            return Ok(());
         }
         ScalarRef::Map(col) => {
             let typ = if let Some(TableDataType::Map(typ)) = table_data_type {
@@ -334,25 +334,25 @@ pub fn cast_scalar_to_variant(
                     _ => unreachable!(),
                 };
                 let mut val = vec![];
-                cast_scalar_to_variant(v, tz, &mut val, typ.as_ref());
+                cast_scalar_to_variant(v, tz, &mut val, typ.as_ref())?;
                 kvs.insert(key, val);
             }
             let owned_jsonb =
                 OwnedJsonb::build_object(kvs.iter().map(|(k, v)| (k, RawJsonb::new(&v[..]))))
-                    .expect("failed to build jsonb object from map");
+                    .map_err(jsonb_encode_error)?;
             buf.extend_from_slice(owned_jsonb.as_ref());
-            return;
+            return Ok(());
         }
         ScalarRef::Bitmap(b) => {
-            jsonb::Value::Array(
+            return jsonb::Value::Array(
                 deserialize_bitmap(b)
                     .unwrap()
                     .iter()
                     .map(|x| x.into())
                     .collect(),
             )
-            .write_to_vec(buf);
-            return;
+            .write_to_vec(buf)
+            .map_err(jsonb_encode_error);
         }
         ScalarRef::Tuple(fields) => {
             let owned_jsonb = match table_data_type {
@@ -369,7 +369,7 @@ pub fn cast_scalar_to_variant(
                             tz,
                             &mut builder.data,
                             Some(&typ.remove_nullable()),
-                        );
+                        )?;
                         builder.commit_row();
                     }
                     let values = builder.build();
@@ -379,38 +379,36 @@ pub fn cast_scalar_to_variant(
                             .enumerate()
                             .map(|(i, bytes)| (fields_name[i].clone(), RawJsonb::new(bytes))),
                     )
-                    .expect("failed to build jsonb object from tuple")
+                    .map_err(jsonb_encode_error)?
                 }
                 _ => {
-                    let values = cast_scalars_to_variants(fields, tz, None);
+                    let values = cast_scalars_to_variants(fields, tz, None)?;
                     OwnedJsonb::build_object(
                         values
                             .iter()
                             .enumerate()
                             .map(|(i, bytes)| (format!("{}", i + 1), RawJsonb::new(bytes))),
                     )
-                    .expect("failed to build jsonb object from tuple")
+                    .map_err(jsonb_encode_error)?
                 }
             };
             buf.extend_from_slice(owned_jsonb.as_ref());
-            return;
+            return Ok(());
         }
         ScalarRef::Variant(bytes) => {
             buf.extend_from_slice(bytes);
-            return;
+            return Ok(());
         }
         ScalarRef::Geometry(bytes) => {
-            let geom = Ewkb(bytes).to_json().expect("failed to decode wkb data");
-            jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)
-                .expect("failed to parse geojson to json value");
-            return;
+            let geom = Ewkb(bytes).to_json()?;
+            return jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)
+                .map_err(jsonb_encode_error);
         }
         ScalarRef::Geography(bytes) => {
             // todo: Implement direct conversion, omitting intermediate processes
-            let geom = Ewkb(bytes.0).to_json().expect("failed to decode wkb data");
-            jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)
-                .expect("failed to parse geojson to json value");
-            return;
+            let geom = Ewkb(bytes.0).to_json()?;
+            return jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)
+                .map_err(jsonb_encode_error);
         }
         ScalarRef::Vector(scalar) => with_vector_number_type!(|NUM_TYPE| match scalar {
             VectorScalarRef::NUM_TYPE(vals) => {
@@ -419,27 +417,31 @@ pub fn cast_scalar_to_variant(
                         .map(|n| ScalarRef::Number(NumberScalar::NUM_TYPE(*n))),
                     tz,
                     None,
-                );
+                )?;
                 let owned_jsonb = OwnedJsonb::build_array(items.iter().map(RawJsonb::new))
-                    .expect("failed to build jsonb array");
+                    .map_err(jsonb_encode_error)?;
                 buf.extend_from_slice(owned_jsonb.as_ref());
-                return;
+                return Ok(());
             }
         }),
     };
-    value.write_to_vec(buf);
+    value.write_to_vec(buf).map_err(jsonb_encode_error)
 }
 
 pub fn cast_scalars_to_variants(
     scalars: impl IntoIterator<Item = ScalarRef>,
     tz: &Tz,
     table_data_type: Option<&TableDataType>,
-) -> BinaryColumn {
+) -> Result<BinaryColumn> {
     let iter = scalars.into_iter();
     let mut builder = BinaryColumnBuilder::with_capacity(iter.size_hint().0, 0);
     for scalar in iter {
-        cast_scalar_to_variant(scalar, tz, &mut builder.data, table_data_type);
+        cast_scalar_to_variant(scalar, tz, &mut builder.data, table_data_type)?;
         builder.commit_row();
     }
-    builder.build()
+    Ok(builder.build())
+}
+
+fn jsonb_encode_error(err: jsonb::Error) -> ErrorCode {
+    ErrorCode::BadArguments(format!("failed to encode value as variant: {err}"))
 }

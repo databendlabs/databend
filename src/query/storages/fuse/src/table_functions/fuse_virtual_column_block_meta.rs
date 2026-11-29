@@ -128,7 +128,7 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                             &path_map,
                             &source_column_names,
                             &func_ctx,
-                        );
+                        )?;
                         virtual_column_metas.push(Some(virtual_column_meta));
                     } else {
                         virtual_locations.push(None);
@@ -143,7 +143,7 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                             &path_map,
                             &source_column_names,
                             &func_ctx,
-                        );
+                        )?;
                         virtual_path_statistics.push(Some(virtual_path_statistic));
                     } else {
                         virtual_path_statistics.push(None);
@@ -174,7 +174,7 @@ fn build_virtual_column_metas(
     path_map: &HashMap<ColumnId, (ColumnId, &str)>,
     source_column_names: &HashMap<ColumnId, String>,
     func_ctx: &FunctionContext,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut column_ids = Vec::with_capacity(virtual_column_metas.len());
     let mut path_names = Vec::with_capacity(virtual_column_metas.len());
     let mut offsets = Vec::with_capacity(virtual_column_metas.len());
@@ -216,10 +216,10 @@ fn build_virtual_column_metas(
         if let Some(column_stat) = &virtual_column_meta.column_stat {
             column_stat_bitmap.push(true);
             let min_type = infer_schema_type(&column_stat.min.as_ref().infer_data_type()).unwrap();
-            let min_val = build_variant(column_stat.min.clone(), &min_type, func_ctx);
+            let min_val = build_variant(column_stat.min.clone(), &min_type, func_ctx)?;
             mins.push(min_val);
             let max_type = infer_schema_type(&column_stat.max.as_ref().infer_data_type()).unwrap();
-            let max_val = build_variant(column_stat.max.clone(), &max_type, func_ctx);
+            let max_val = build_variant(column_stat.max.clone(), &max_type, func_ctx)?;
             maxes.push(max_val);
             null_counts.push(column_stat.null_count);
             in_memory_sizes.push(column_stat.in_memory_size);
@@ -291,7 +291,7 @@ fn build_virtual_path_statistic(
     path_map: &HashMap<ColumnId, (ColumnId, &str)>,
     source_column_names: &HashMap<ColumnId, String>,
     func_ctx: &FunctionContext,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut column_ids = Vec::new();
     let mut path_names = Vec::new();
     let mut path_counts = Vec::new();

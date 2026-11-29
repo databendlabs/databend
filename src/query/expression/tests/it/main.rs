@@ -58,7 +58,7 @@ fn rand_block_for_all_types(num_rows: usize, filter: DataTypeFilter) -> DataBloc
     let types = get_all_test_data_types(filter);
     let mut columns = Vec::with_capacity(types.len());
     for data_type in types.iter() {
-        columns.push(Column::random(data_type, num_rows, None));
+        columns.push(Column::random(data_type, num_rows, None).unwrap());
     }
 
     let block = DataBlock::new_from_columns(columns);

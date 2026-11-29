@@ -258,6 +258,7 @@ fn replace_const_to_const_and_column_ref(
             } else {
                 // Replace the child to `Constant`
                 let scalar = Column::random(data_type, 1, None)
+                    .unwrap()
                     .index(0)
                     .unwrap()
                     .to_owned();

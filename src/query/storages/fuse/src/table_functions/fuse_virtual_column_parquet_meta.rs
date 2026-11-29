@@ -155,7 +155,7 @@ impl FuseVirtualColumnParquetMeta {
                         &virtual_meta,
                         &source_column_names,
                         &func_ctx,
-                    );
+                    )?;
                     block_locations.push(block_meta.location_path());
                     virtual_locations.push(virtual_location);
                     virtual_column_sizes.push(virtual_block_meta.virtual_column_size);
@@ -189,7 +189,7 @@ pub(crate) fn virtual_column_file_variants(
     virtual_meta: &VirtualColumnFileMeta,
     source_column_names: &HashMap<u32, String>,
     func_ctx: &FunctionContext,
-) -> (Vec<u8>, Vec<u8>) {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let entries = collect_virtual_column_entries(virtual_meta, source_column_names);
     let mut direct = BTreeMap::new();
     let mut shared = BTreeMap::new();
@@ -244,10 +244,10 @@ pub(crate) fn virtual_column_file_variants(
             shared.insert(entry.column_name, (value, data_type));
         }
     }
-    (
-        build_named_tuple_variant(direct.into_iter().collect(), func_ctx),
-        build_named_tuple_variant(shared.into_iter().collect(), func_ctx),
-    )
+    Ok((
+        build_named_tuple_variant(direct.into_iter().collect(), func_ctx)?,
+        build_named_tuple_variant(shared.into_iter().collect(), func_ctx)?,
+    ))
 }
 
 pub(crate) struct VirtualColumnEntry {
@@ -482,7 +482,7 @@ pub(crate) fn build_source_column_name_map(schema: &TableSchema) -> HashMap<u32,
 fn build_named_tuple_variant(
     fields: Vec<(String, (Scalar, TableDataType))>,
     func_ctx: &FunctionContext,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let (names, values): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
     let (scalars, types): (Vec<_>, Vec<_>) = values.into_iter().unzip();
 
