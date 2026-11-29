@@ -167,8 +167,6 @@ impl QueryExecutorTasksQueue {
         workers_tasks.tasks_size += 1;
         workers_tasks.workers_completed_async_tasks[worker_id].push_back(task);
 
-        condvar.dec_active_async_worker();
-
         if workers_tasks.workers_waiting_status.waiting_size() != 0 {
             if workers_tasks.workers_waiting_status.is_waiting(worker_id) {
                 workers_tasks

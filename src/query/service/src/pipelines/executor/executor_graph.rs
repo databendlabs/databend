@@ -593,7 +593,6 @@ impl ScheduleQueue {
         global_queue: Arc<QueryExecutorTasksQueue>,
     ) {
         unsafe {
-            workers_condvar.inc_active_async_worker();
             let graph = proc.graph;
             let node_index = proc.processor.id();
             let tracking_payload = graph.get_node_tracking_payload(node_index).clone();

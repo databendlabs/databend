@@ -35,9 +35,11 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline::sinks::SyncSenderSink;
 use databend_common_pipeline::sources::BlocksSource;
 use databend_common_pipeline_transforms::processors::TransformDummy;
+use databend_query::pipelines::executor::CompletedAsyncTask;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::ExecutorTask;
 use databend_query::pipelines::executor::ExecutorWorkerContext;
+use databend_query::pipelines::executor::QueryExecutorTasksQueue;
 use databend_query::pipelines::executor::QueryPipelineExecutor;
 use databend_query::pipelines::executor::RunningGraph;
 use databend_query::pipelines::executor::WorkersCondvar;
@@ -189,9 +191,33 @@ async fn test_resize_pipeline_init_queue() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A waker may carry a worker id that is not one of the shared executor's, as
-/// the fuse sources do with `max_storage_io_requests` above the worker count.
-/// It must not panic: a panic finishes the executor of all the queries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_query_queue_accepts_foreign_worker_id() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let graph = RunningGraph::create(
+        Pipeline::create(),
+        Arc::new("foreign-worker".into()),
+        vec![],
+    )?;
+    let condvar = WorkersCondvar::create(1);
+    let queue = QueryExecutorTasksQueue::create(1);
+    let mut worker = ExecutorWorkerContext::create(0, condvar.clone());
+
+    // Fuse source wakers can outnumber the query's pipeline workers.
+    for worker_id in [1, 7] {
+        queue.completed_async_task(
+            condvar.clone(),
+            CompletedAsyncTask::create(NodeIndex::new(0), worker_id, Ok(()), graph.clone()),
+        );
+        queue.steal_task_to_context(&graph, &mut worker);
+        let ExecutorTask::AsyncCompleted(task) = worker.take_task() else {
+            panic!("worker 0 did not receive the completion from worker {worker_id}");
+        };
+        assert_eq!(task.worker_id, worker_id);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_simple_schedule_queue() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
