@@ -68,8 +68,11 @@ fn test_meta_service_caches_from_file() {
 
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "[cache]\nmeta_service_caches = []\n").unwrap();
-    let config = Args::try_parse_from(["databend-query"]).unwrap().config;
-    let config = config.merge(file.path().to_str().unwrap()).unwrap();
+    let config = temp_env::with_var_unset("CACHE_META_SERVICE_CACHES", || {
+        let config = Args::try_parse_from(["databend-query"]).unwrap().config;
+        config.merge(file.path().to_str().unwrap())
+    })
+    .unwrap();
     assert!(config.cache.meta_service_caches.is_empty());
 
     let unknown = toml::from_str::<Config>("[cache]\nmeta_service_caches = [\"users\"]\n");
