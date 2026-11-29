@@ -12,12 +12,6 @@ The automated PR Assistant checks reject bloated, repetitive, or template-placeh
 - fixes: #[Link the issue here]
 -->
 
-## Harden Review
-
-Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Check `Passed` only after the review passes.
-
-- [ ] Passed — Model(s): <!-- optional -->
-
 ## Tests
 
 - [ ] Unit Test
@@ -40,6 +34,12 @@ Before merge, review the PR using the [Harden skill](https://github.com/evotai/e
 ## Compatibility
 
 - [ ] Breaking change — describe the impact and migration in Summary
+
+## Harden Review
+
+Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Check `Passed` only after the review passes.
+
+- [ ] Passed — Model(s): <!-- optional -->
 
 ## AI assistance
 

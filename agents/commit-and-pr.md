@@ -12,8 +12,8 @@
 - Follow the [PR template](../.github/PULL_REQUEST_TEMPLATE.md) without changing its structure:
   - Put everything you want to say under `## Summary`: motivation, key changes, test coverage, linked issues or RFCs, risks. Prefer short bullets for changes and a small table when comparing options, measurements, or test results.
   - Do not add new sections (`## Changes`, `## Implementation`, ...).
-  - Under `## Harden Review`, keep the visible [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link when creating or editing the PR body. The review must pass before merge; check `Passed` only after it does. Model names are optional.
   - In `## Tests`, `## Type of change`, and `## Compatibility`, only tick checkboxes. Do not add, remove, or reword items, and do not append text below the list. Describe test files and cases in Summary, including the reason when ticking `No Test`.
+  - Under `## Harden Review`, keep the visible [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link when creating or editing the PR body. The review must pass before merge; check `Passed` only after it does. Model names are optional.
   - In `## AI assistance`, only fill in the existing fields.
 - In Summary, attach screenshots or sample queries when UI, SQL plans, or system tables change, and call out rollout risks such as migrations, config toggles, or backfills.
 - Push the branch to your fork and create the PR into `origin`.
@@ -37,12 +37,6 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 - `bind_table_args` tries constant folding first, then falls back to executing the subquery; empty results return NULL, matching scalar subquery semantics.
 - Tests: `02_0063_function_generate_series.test` covers `generate_series` and `range` with subquery arguments.
 
-## Harden Review
-
-Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Check `Passed` only after the review passes.
-
-- [ ] Passed — Model(s): <!-- optional -->
-
 ## Tests
 
 - [ ] Unit Test
@@ -64,6 +58,12 @@ Before merge, review the PR using the [Harden skill](https://github.com/evotai/e
 ## Compatibility
 
 - [ ] Breaking change — describe the impact and migration in Summary
+
+## Harden Review
+
+Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Check `Passed` only after the review passes.
+
+- [ ] Passed — Model(s): <!-- optional -->
 
 ## AI assistance
 
