@@ -14,7 +14,7 @@
   - For a behavior change, pick one input or workload and compare the outcome on `main` with the outcome in the PR. If the difference is in the steps rather than the result, a short ASCII diagram can show where the paths diverge. Skip the diagram if a sentence is clearer.
   - Do not add new sections (`## Changes`, `## Implementation`, ...).
   - In `## Tests`, `## Type of change`, and `## Compatibility`, only tick checkboxes. Do not add, remove, or reword items, and do not append text below the list. Describe test files and cases in Summary, including the reason when ticking `No Test`.
-  - Under `## Harden Review`, keep the visible [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link when creating or editing the PR body. The review must pass before merge; check `Passed` only after it does. Model names are optional.
+  - Under `## Harden Review`, keep the visible [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link when creating or editing the PR body. Check `Passed` only after the review is complete and no P0 or P1 issues remain open. Fill in `Models` with the models used, or `None` for a human-only review.
   - In `## AI assistance`, only fill in the existing fields.
 - In Summary, attach screenshots or sample queries when UI, SQL plans, or system tables change, and call out rollout risks such as migrations, config toggles, or backfills.
 - Push the branch to your fork and create the PR into `origin`.
@@ -62,9 +62,10 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 
 ## Harden Review
 
-Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Check `Passed` only after the review passes.
+Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Record the result below.
 
-- [ ] Passed — Model(s): <!-- optional -->
+- [ ] Passed (no open P0 or P1 issues)
+- Models: <!-- List the models used, or None for a human-only review. -->
 
 ## AI assistance
 

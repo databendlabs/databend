@@ -38,9 +38,10 @@ The automated PR Assistant checks reject bloated, repetitive, or template-placeh
 
 ## Harden Review
 
-Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Check `Passed` only after the review passes.
+Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Record the result below.
 
-- [ ] Passed — Model(s): <!-- optional -->
+- [ ] Passed (no open P0 or P1 issues)
+- Models: <!-- List the models used, or None for a human-only review. -->
 
 ## AI assistance
 
