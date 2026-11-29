@@ -1084,6 +1084,39 @@ fn learn_keys(
     (partial, reason)
 }
 
+/// Once the estimated distinct groups are beyond the largest grown index, no later decision uses
+/// the estimate, which only grows: the partial aggregate stops sampling, and keeps deciding on
+/// the groups it materializes. Below that, it keeps sampling.
+#[test]
+fn test_partial_stops_sampling_beyond_any_index() {
+    let bytes = MAX_PARTIAL_TABLE_BYTES;
+    let (mut partial, reason) = learn_keys(5_000_000, 20_000_000, 5_000_000, 32, bytes);
+    assert_eq!(reason, None);
+    assert!(matches!(partial, PartialState::Learning(_)), "{partial:?}");
+    assert!(partial.sampler().is_none());
+    // The groups still recur in the window at the next checkpoint: it keeps learning.
+    let recur = PartialAddStats {
+        rows: 60_000_000,
+        new_groups: 15_000_000,
+        windows: 2500,
+    };
+    let reason = partial.step(observed(recur, 32), bytes, unexpected_pressure);
+    assert_eq!(reason, None);
+    assert!(partial.sampler().is_none());
+    // Then they stop recurring: it bypasses, as with the sampler.
+    let distinct = PartialAddStats {
+        rows: 1_200_000_000,
+        new_groups: 1_200_000_000,
+        windows: 50_000,
+    };
+    let reason = partial.step(observed(distinct, 32), bytes, unexpected_pressure);
+    assert_eq!(reason, Some(EmitReason::Bypass));
+
+    let (mut partial, reason) = learn_keys(1_000_000, 4_000_000, 1_500_000, 32, bytes);
+    assert_eq!(reason, None);
+    assert!(partial.sampler().is_some());
+}
+
 /// The partial aggregate grows up to `MAX_GROW_CAPACITY`, one of the sizes of an index, and does
 /// not grow at all when the distinct groups would not fit: a smaller table would absorb little of
 /// them. With a window that absorbs nothing either, it bypasses.
@@ -1763,6 +1796,59 @@ fn test_staged_groups_compact_bounds_late_repeats() {
     fixture.assert_all_states_dropped();
 }
 
+/// Raw rows go to a table of their own while other inputs are staged, and the two meet at the
+/// output: the groups of the table merge with the rows of the buckets when they are the more,
+/// with buckets moved to tables too, and move to the buckets when they are the fewer; the result
+/// is the hash table's, and every state is dropped once.
+#[test]
+fn test_staged_groups_raw_rows_and_staged_rows() {
+    // A name, the inputs, the bits of the buckets, and the kind of each input, see `add`.
+    type Case = (&'static str, StagedInputs, u64, fn(usize) -> usize);
+    let cases: Vec<Case> = vec![
+        // A payload, serialized states, then raw rows: the raw rows hold the most groups.
+        (
+            "raw groups the more",
+            StagedInputs::ints(60_000, 60_000, 6),
+            2,
+            |i| [0, 2].get(i).copied().unwrap_or(1),
+        ),
+        // Raw rows first, then payloads of every group: the buckets hold the most rows.
+        (
+            "staged rows the more",
+            StagedInputs::ints(60_000, 60_000, 6),
+            2,
+            |i| if i == 0 { 1 } else { 0 },
+        ),
+        // Payloads of every group again and again move the buckets to tables, then raw rows.
+        (
+            "bucket tables and raw rows",
+            StagedInputs::ints(20_000, 20_000, 24),
+            0,
+            |i| if i < 16 { 0 } else { 1 },
+        ),
+        (
+            "strings, raw groups the more",
+            StagedInputs::strings(20_000, 20_000, 4),
+            1,
+            |i| if i == 0 { 0 } else { 1 },
+        ),
+    ];
+    for (name, inputs, bits, kind) in cases {
+        let fixture = TrackedHeapFixture::new();
+        {
+            let (direct, staged) = inputs.aggregate(&fixture, 0, bits, kind);
+            let groups = direct.payload.len();
+            let expected = fixture.merge_result_block(direct);
+            let blocks = staged_blocks(staged, false);
+            let staged =
+                DataBlock::concat(&blocks.into_iter().map(|(_, b)| b).collect::<Vec<_>>()).unwrap();
+            assert_eq!(staged.num_rows(), groups, "{name}");
+            assert_block_value_sort_eq(&expected, &staged);
+        }
+        fixture.assert_all_states_dropped();
+    }
+}
+
 /// Constant columns, a group key and an argument, are repeated into each bucket, and give the
 /// groups of the hash table.
 #[test]
@@ -2047,7 +2133,7 @@ fn test_staged_groups_serialize_for_spill() {
         // Every group in each of 12 blocks: the buckets move to tables, and spill from there.
         StagedInputs::ints(20_000, 20_000, 12),
     ] {
-        for kind in [(|i| i % 3) as fn(usize) -> usize, |_| 0, |_| 2] {
+        for kind in [(|i| i % 3) as fn(usize) -> usize, |_| 0, |_| 1, |_| 2] {
             let fixture = TrackedHeapFixture::new();
             {
                 // Spill depth 1: two bits of the group hash from bit 2, the first two bits of

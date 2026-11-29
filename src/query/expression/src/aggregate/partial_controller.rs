@@ -216,6 +216,10 @@ pub struct Learning {
     seen: PartialAddStats,
     next_check_rows: usize,
     sampler: DistinctSampler,
+    /// Whether the estimated distinct groups were too many for the largest grown index: the
+    /// estimate and the groups materialized only grow, so no index holds them later either, and
+    /// the decisions no longer use the estimate. The sampler then stops, see `sampler`.
+    beyond_index: bool,
 }
 
 impl Default for Learning {
@@ -224,6 +228,7 @@ impl Default for Learning {
             seen: PartialAddStats::default(),
             next_check_rows: FIRST_CHECK_ROWS,
             sampler: DistinctSampler::default(),
+            beyond_index: false,
         }
     }
 }
@@ -253,11 +258,14 @@ impl PartialState {
         }
     }
 
-    /// The distinct sampler for the next call while learning. The table starts it at the first
-    /// window and feeds it from then on.
+    /// The distinct sampler for the next call while learning, until the estimate is beyond any
+    /// index, see `Learning::beyond_index`. The table starts it at the first window and feeds
+    /// it from then on.
     pub fn sampler(&mut self) -> Option<&mut DistinctSampler> {
         match self {
-            PartialState::Learning(learning) => Some(&mut learning.sampler),
+            PartialState::Learning(learning) if !learning.beyond_index => {
+                Some(&mut learning.sampler)
+            }
             _ => None,
         }
     }
@@ -324,6 +332,7 @@ impl Learning {
         // table will not fit later either.
         let groups = (distinct * GROW_MARGIN) as usize;
         let capacity = AggregateHashTable::capacity_for_groups(groups);
+        self.beyond_index |= capacity > MAX_GROW_CAPACITY;
         let bytes = AggregateHashTable::index_bytes_for(capacity)
             .saturating_add(groups.saturating_mul(group_bytes));
         let fits = capacity <= MAX_GROW_CAPACITY && bytes <= max_table_bytes;

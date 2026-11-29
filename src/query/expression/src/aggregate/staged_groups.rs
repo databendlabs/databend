@@ -32,15 +32,19 @@
 //!   aggregated in place as it grows too, keeping one row per group, so that it holds a bounded
 //!   number of rows per group; a bucket whose groups come again and again moves to a hash table
 //!   of its own, which then takes its rows a batch at a time, see `StagedGroups::compact`. Once a
-//!   bucket has a table, the serialized states are buffered by bucket like raw rows.
-//! - Raw rows, which may repeat their groups any number of times and carry no states, are
-//!   appended to buffers of their bucket with their hashes, and once a bucket holds `FLUSH_ROWS`
-//!   rows they go to a hash table of the bucket at once, while that table is in the caches.
+//!   bucket has a table, the serialized states are buffered by bucket, and go to that table a
+//!   batch at a time.
+//! - Raw rows, which may repeat their groups any number of times and carry no states, go to one
+//!   hash table as they come, as without staging: its probe fetches the slots of the rows ahead
+//!   and hides its misses, and copying the rows to buffers first costs more than it saves. At the
+//!   output, the fewer groups go to the more: the groups of the table move to the rows of their
+//!   buckets, or the rows of the buckets merge into the table, which is output as it is.
 //!
 //! The buckets are the radix partitions of the group hash below bit 48 from `start_bit`, the bits
 //! a final aggregate spills by: the first bits of a bucket are its spill bucket, so the groups
 //! spill bucket by bucket without another pass.
 
+use std::collections::VecDeque;
 use std::intrinsics::prefetch_read_data;
 use std::sync::Arc;
 
@@ -80,8 +84,8 @@ use crate::with_number_type;
 /// Pages of the rows kept by bucket: a final aggregate keeps a page open per bucket.
 const STAGED_PAGE_SIZE: usize = MAX_PAGE_SIZE / 4;
 
-/// The rows a bucket with a table holds before they go to it: raw rows and serialized states
-/// buffered, and rows of partial aggregate states. A final aggregate holds this many rows for
+/// The rows a bucket with a table holds before they go to it: serialized states buffered, and
+/// rows of partial aggregate states. A final aggregate holds this many rows for
 /// each of its buckets, sixty-four of them: a batch is a few calls per table, but no more.
 const FLUSH_ROWS: usize = 4 * 1024;
 
@@ -161,8 +165,13 @@ fn scatter_into<T: Copy>(values: &[T], buckets: &Buckets, to: &mut [&mut Vec<T>]
     }
 }
 
-/// The raw rows of blocks buffered for their buckets, column by column: the group columns, then
-/// the arguments of the aggregates.
+/// The partitions of the table of the raw rows, by the first bits of the buckets, as many as a
+/// final aggregate's own table has. Each is output in turn, or moves to the buckets and is dropped
+/// then, holding the groups of a quarter of the table twice at most, see `StagedOutput::place_raw`.
+const RAW_TABLE_BITS: u64 = 2;
+
+/// The serialized states of blocks buffered for their buckets, column by column: the group
+/// columns, then the states of each aggregate.
 struct ColumnBuffer {
     /// The builders of each column, one per bucket.
     columns: Vec<Vec<ColumnBuilder>>,
@@ -478,21 +487,22 @@ pub struct StagedGroups {
     /// The offsets in a row of the group values whose bytes are in an arena: they are copied into
     /// the arena of the bucket of their row.
     arena_offsets: Vec<usize>,
-    /// The hash table of each bucket that was given raw rows or moved to a table, see `compact`.
+    /// The hash table of each bucket that moved to a table, see `compact`.
     tables: Vec<Option<AggregateHashTable>>,
-    /// The raw rows buffered in each bucket, by column.
-    raw: Option<ColumnBuffer>,
+    /// The groups of the raw rows, see the module and `RAW_TABLE_BITS`.
+    raw_table: Option<AggregateHashTable>,
     /// The serialized states buffered in each bucket once a bucket has a table, by column, see
     /// `add_serialized`.
     serialized: Option<ColumnBuffer>,
-    /// The arguments of each aggregate in the raw rows.
-    params_len: Vec<usize>,
-    /// The raw rows and serialized states buffered in each bucket.
+    /// The serialized states buffered in each bucket.
     buffered: Vec<usize>,
     /// The rows added.
     added: usize,
     /// The resizes of the indexes of the hash tables whose groups came here.
     resizes: usize,
+    /// The rows of a batch of serialized states by bucket, see `stage_serialized`: allocated once,
+    /// a batch has at most `BATCH_SIZE` rows for a bucket.
+    selects: Vec<Vec<RowID>>,
 }
 
 unsafe impl Send for StagedGroups {}
@@ -561,12 +571,12 @@ impl StagedGroups {
             builder: InPlaceBuilder::default(),
             arena_offsets,
             tables: (0..count).map(|_| None).collect(),
-            raw: None,
+            raw_table: None,
             serialized: None,
-            params_len: vec![],
             buffered: vec![0; count],
             added: 0,
             resizes: 0,
+            selects: vec![],
         }
     }
 
@@ -647,7 +657,7 @@ impl StagedGroups {
         // bucket, and a buffer goes to the table of its bucket, or to its rows, a batch at a time.
         let mut entries = group_columns.iter().collect::<Vec<_>>();
         entries.extend(agg_states.iter());
-        self.buffer(flush_state, group_columns, &entries, false)
+        self.buffer(flush_state, group_columns, &entries)
     }
 
     /// Write serialized states as rows of their buckets, see `add_serialized`, none of which has
@@ -660,7 +670,10 @@ impl StagedGroups {
         row_count: usize,
     ) -> Result<()> {
         let states = self.buckets[0].row_layout.states;
-        let mut selects = vec![Vec::with_capacity(BATCH_SIZE); self.buckets.len()];
+        if self.selects.is_empty() {
+            self.selects = vec![Vec::with_capacity(BATCH_SIZE); self.buckets.len()];
+        }
+        let mut selects = std::mem::take(&mut self.selects);
         let state = &mut *flush_state.probe_state;
         let (buckets, aggrs, mask, shift) = (&mut self.buckets, &self.aggrs, self.mask, self.shift);
         let states_loc = buckets[0]
@@ -668,7 +681,7 @@ impl StagedGroups {
             .states_layout
             .as_ref()
             .map(|layout| layout.states_loc.clone());
-        AggregateHashTable::for_each_batch(
+        let result = AggregateHashTable::for_each_batch(
             group_columns,
             &[],
             agg_states,
@@ -705,7 +718,9 @@ impl StagedGroups {
                 }
                 Ok(())
             },
-        )
+        );
+        self.selects = selects;
+        result
     }
 
     /// Aggregate the rows of `bucket` in place and keep the first row of each group, the group,
@@ -787,9 +802,8 @@ impl StagedGroups {
         Ok(())
     }
 
-    /// Add the rows of a block: raw rows, aggregated with `params`, to the buffers of their
-    /// buckets, or else serialized states, `agg_states`, as rows of their buckets, see
-    /// `add_serialized`.
+    /// Add the rows of a block: raw rows, aggregated with `params` in the table of the raw rows,
+    /// or else serialized states, `agg_states`, to their buckets, see `add_serialized`.
     pub fn add_rows(
         &mut self,
         flush_state: &mut PayloadFlushState,
@@ -827,23 +841,27 @@ impl StagedGroups {
             return self.add_serialized(flush_state, group_columns, agg_states, row_count);
         }
         self.added += row_count;
-        if self.raw.is_none() {
-            self.params_len = params.iter().map(|p| p.len()).collect();
-        }
-        let mut entries = group_columns.iter().collect::<Vec<_>>();
-        entries.extend(params.iter().flat_map(|p| p.iter()));
-        self.buffer(flush_state, group_columns, &entries, true)
+        let config = HashTableConfig::default()
+            .with_initial_radix_bits(RAW_TABLE_BITS.min(self.bits))
+            .with_partition_start_bit(48 - self.shift - self.bits);
+        let table = self.raw_table.get_or_insert_with(|| {
+            AggregateHashTable::new_with_partitioned_arenas(
+                self.group_types.clone(),
+                self.aggrs.clone(),
+                config,
+            )
+        });
+        table.add_raw_groups(flush_state, group_columns, params, row_count)?;
+        Ok(())
     }
 
-    /// Append the rows of a block, `entries`, of group columns `group_columns`, to the buffers of
-    /// their buckets, the raw rows or else the serialized states, and flush the buffers that
-    /// filled up, see `flush`.
+    /// Append serialized states, `entries`, of group columns `group_columns`, to the buffers of
+    /// their buckets, and flush the buffers that filled up, see `flush`.
     fn buffer(
         &mut self,
         flush_state: &mut PayloadFlushState,
         group_columns: ProjectedBlock,
         entries: &[&BlockEntry],
-        raw: bool,
     ) -> Result<()> {
         let rows = entries.first().map_or(0, |entry| entry.len());
         let mut hashes = vec![0u64; rows];
@@ -857,11 +875,7 @@ impl StagedGroups {
             *buffered += count;
         }
         let count = self.buckets.len();
-        let buffer = match raw {
-            true => &mut self.raw,
-            false => &mut self.serialized,
-        };
-        buffer
+        self.serialized
             .get_or_insert_with(|| {
                 let types = entries.iter().map(|e| e.data_type()).collect();
                 ColumnBuffer::new(types, count)
@@ -875,18 +889,16 @@ impl StagedGroups {
         self.compact_grown(flush_state)
     }
 
-    /// The bytes of the raw rows and serialized states buffered in `bucket`.
+    /// The bytes of the serialized states buffered in `bucket`.
     fn buffered_bytes(&self, bucket: usize) -> usize {
         if self.buffered[bucket] == 0 {
             return 0;
         }
-        let bytes = |buffer: &Option<ColumnBuffer>| buffer.as_ref().map_or(0, |b| b.bytes(bucket));
-        bytes(&self.raw) + bytes(&self.serialized)
+        self.serialized.as_ref().map_or(0, |b| b.bytes(bucket))
     }
 
-    /// Merge the raw rows buffered in `bucket` into its table, and the serialized states into its
-    /// table, or as rows of the bucket if it has none. With `reuse`, the bucket buffers rows
-    /// again after.
+    /// Merge the serialized states buffered in `bucket` into its table, or as rows of the bucket if
+    /// it has none. With `reuse`, the bucket buffers rows again after.
     fn flush(
         &mut self,
         bucket: usize,
@@ -898,23 +910,6 @@ impl StagedGroups {
         }
         self.buffered[bucket] = 0;
         let groups = self.group_types.len();
-        if let Some((columns, hashes)) = self.raw.as_mut().map(|raw| raw.take(bucket, reuse))
-            && !hashes.is_empty()
-        {
-            let table = self.tables[bucket]
-                .get_or_insert_with(|| new_table(&self.group_types, &self.aggrs));
-            let state = &mut flush_state.probe_state;
-            let rows = hashes.len();
-            let (group_columns, args) = columns.split_at(groups);
-            let mut params = Vec::with_capacity(self.params_len.len());
-            let mut start = 0;
-            for len in &self.params_len {
-                params.push(ProjectedBlock::from(&args[start..start + len]));
-                start += len;
-            }
-            let empty: ProjectedBlock = (&[]).into();
-            table.add_hashed_groups(state, group_columns.into(), &params, empty, &hashes, rows)?;
-        }
         if let Some((columns, hashes)) = self.serialized.as_mut().map(|s| s.take(bucket, reuse))
             && !hashes.is_empty()
         {
@@ -940,8 +935,10 @@ impl StagedGroups {
 
     /// The groups, a bucket at a time; `serialize` gives the serialized states of the groups
     /// rather than their results, for a spill.
-    pub fn into_output(self, serialize: bool) -> StagedOutput {
+    pub fn into_output(mut self, serialize: bool) -> StagedOutput {
         StagedOutput {
+            raw: self.raw_table.take(),
+            raw_parts: VecDeque::new(),
             staged: self,
             next: 0,
             pending: vec![],
@@ -982,6 +979,10 @@ enum Current {
 /// The groups of `StagedGroups`, output a bucket at a time.
 pub struct StagedOutput {
     staged: StagedGroups,
+    /// The table of the raw rows, until it is placed, see `place_raw`.
+    raw: Option<AggregateHashTable>,
+    /// The partitions of the table of the raw rows to output, by their first bucket.
+    raw_parts: VecDeque<(usize, Payload)>,
     /// The bucket to output next.
     next: usize,
     /// The parts of the bucket still to aggregate, the next last.
@@ -1001,6 +1002,9 @@ impl StagedOutput {
         &mut self,
         flush_state: &mut PayloadFlushState,
     ) -> Result<Option<(usize, DataBlock)>> {
+        if let Some(table) = self.raw.take() {
+            self.place_raw(table, flush_state)?;
+        }
         loop {
             match self.current.as_mut() {
                 Some(Current::Part(bucket, payload, done)) => {
@@ -1032,6 +1036,10 @@ impl StagedOutput {
             // Dropping the rows drops their states.
             self.current = None;
             flush_state.clear();
+            if let Some((bucket, payload)) = self.raw_parts.pop_front() {
+                self.current = Some(Current::Table(bucket, payload));
+                continue;
+            }
             if let Some(part) = self.pending.pop() {
                 if part.payload.len() > 1
                     && part.build_bytes() > BUILD_TARGET_BYTES
@@ -1059,7 +1067,8 @@ impl StagedOutput {
                 new_bucket(&staged.group_types, &staged.aggrs),
             );
             if staged.tables[bucket].is_none() {
-                // Only rows of partial aggregate states: aggregated in place.
+                // Only rows of partial aggregate states, and the groups of the raw rows:
+                // aggregated in place.
                 if payload.len() != 0 {
                     let arena_bytes = payload.arena.allocated_bytes() / payload.len();
                     self.pending.push(StagedPart {
@@ -1083,6 +1092,70 @@ impl StagedOutput {
                 .pop()
                 .map(|payload| Current::Table(bucket, payload));
         }
+    }
+
+    /// Place the groups of the raw rows, `table`: the fewer groups go to the more. When the table
+    /// holds as many groups as the buckets hold rows, mostly when the partial aggregates forward
+    /// their rows, the rows of the buckets and their tables merge into it, and it is output a
+    /// partition at a time as it is, with no other copy or index of its groups. Otherwise its
+    /// groups move to the rows of their buckets, a partition at a time, which are aggregated in
+    /// place with them.
+    fn place_raw(
+        &mut self,
+        mut table: AggregateHashTable,
+        flush_state: &mut PayloadFlushState,
+    ) -> Result<()> {
+        let staged = &mut self.staged;
+        let held = staged.staged_rows()
+            + staged.buffered.iter().sum::<usize>()
+            + staged
+                .tables
+                .iter()
+                .flatten()
+                .map(|t| t.payload.len())
+                .sum::<usize>();
+        if table.payload.len() < held {
+            staged.resizes += table.hash_index_resize_count();
+            for (_, mut payload) in table.payload.into_bucket_payloads() {
+                payload.move_rows_into(
+                    &mut staged.buckets,
+                    staged.mask,
+                    staged.shift,
+                    &staged.arena_offsets,
+                );
+            }
+            return Ok(());
+        }
+        for bucket in 0..staged.buckets.len() {
+            // The buffers go to the table of the bucket, or to its rows if it has none.
+            staged.flush(bucket, flush_state, false)?;
+            let rows = std::mem::replace(
+                &mut staged.buckets[bucket],
+                new_bucket(&staged.group_types, &staged.aggrs),
+            );
+            table.combine_payload(&rows, flush_state)?;
+            flush_state.clear();
+            drop(rows);
+            if let Some(bucket_table) = staged.tables[bucket].take() {
+                staged.resizes += bucket_table.hash_index_resize_count();
+                for payload in bucket_table.into_payloads() {
+                    table.combine_payload(&payload, flush_state)?;
+                    flush_state.clear();
+                }
+            }
+        }
+        staged.resizes += table.hash_index_resize_count();
+        // A partition is the buckets of its first bits; its index is dropped here.
+        let partitions = table.payload.partition_count();
+        let bits = staged.bits - partitions.trailing_zeros() as u64;
+        self.raw_parts = table
+            .payload
+            .into_bucket_payloads()
+            .filter(|(_, payload)| payload.len() != 0)
+            .map(|(partition, payload)| (partition << bits, payload))
+            .collect();
+        self.next = staged.buckets.len();
+        Ok(())
     }
 
     /// Split `part` by the next bits of the hash into parts of about the target size.
