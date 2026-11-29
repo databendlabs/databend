@@ -38,6 +38,7 @@ use super::probe_state::ProbeState;
 use super::row_ptr::RowPtr;
 use super::run_detect::count_run_starts;
 use super::run_detect::mark_run_starts;
+use super::run_detect::repeats_enough;
 use crate::BlockEntry;
 use crate::Column;
 use crate::ProjectedBlock;
@@ -111,24 +112,6 @@ impl GroupKeyState {
 
 /// Index capacity of a new table, and of a partial table restarted after it emits.
 const INITIAL_CAPACITY: usize = 8192 * 4;
-
-/// A partial table that holds at most this many groups has few groups, see `repeats_enough`.
-const RUN_FEW_GROUPS: usize = 1024;
-
-/// Whether `rows` rows in `runs` runs repeat enough to be aggregated by runs, into a table that
-/// holds `groups` groups: at least half of the rows repeat the row before, or seven eighths
-/// while the table holds few groups. Gathering the first row of each run and spreading its
-/// states back costs a little per row, which short runs over few groups do not always win
-/// back: with a few short string keys they are slower than probing every row. Keys that
-/// repeat by chance, as a few keys in random order do, are left out either way.
-fn repeats_enough(runs: usize, rows: usize, groups: usize) -> bool {
-    let repeats = rows - runs;
-    if groups <= RUN_FEW_GROUPS {
-        repeats * 8 >= rows * 7
-    } else {
-        repeats * 2 >= rows
-    }
-}
 
 pub struct AggregateHashTable {
     // Hash index entries store the ids of rows in these payload pages. Any path that replaces
@@ -495,7 +478,7 @@ impl AggregateHashTable {
             return Ok(false);
         }
         let runs = count_run_starts(&starts[..rows]);
-        if !repeats_enough(runs, rows, self.payload.len()) {
+        if !repeats_enough(group_columns, runs, rows) {
             state.runs.back_off();
             return Ok(false);
         }

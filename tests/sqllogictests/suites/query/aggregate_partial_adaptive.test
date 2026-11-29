@@ -92,9 +92,14 @@ select count(), sum(s), max(s) from (select (number // 4) % 3000 as k, sum(numbe
 ----
 3000	1999999000000	670670330
 
-# Short runs over a few keys, which are not aggregated by runs.
+# Short runs over a few keys: integers are aggregated by runs, strings are not.
 query III
 select count(), sum(c), sum(s) from (select (number // 4) % 4 as k, count() c, sum(number) s from numbers(2000000) group by k)
+----
+4	2000000	1999999000000
+
+query III
+select count(), sum(c), sum(s) from (select to_string((number // 4) % 4) as k, count() c, sum(number) s from numbers(2000000) group by k)
 ----
 4	2000000	1999999000000
 

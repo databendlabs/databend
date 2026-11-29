@@ -59,6 +59,34 @@ pub(super) fn count_run_starts(starts: &[u8]) -> usize {
     starts.iter().map(|start| *start as u32).sum::<u32>() as usize
 }
 
+/// Whether a batch whose `rows` rows start `runs` runs is aggregated by runs.
+///
+/// Aggregating by runs hashes and probes only the first row of each run. In exchange, every row
+/// is compared with the row before, the keys of the first rows are copied out, and the states
+/// found for them are copied back to every row. Fixed-width keys and the codes of encoded
+/// columns are cheap to compare and copy, so they are aggregated by runs when at least half of
+/// the rows repeat the row before. Strings and binaries are compared and copied byte by byte,
+/// and short runs of them were slower than probing every row, so they need seven eighths. Keys
+/// that repeat only by chance, as a few keys in random order do, are left out either way.
+pub(super) fn repeats_enough(group_columns: ProjectedBlock, runs: usize, rows: usize) -> bool {
+    let repeats = rows - runs;
+    if group_columns.iter().any(has_bytes) {
+        repeats * 8 >= rows * 7
+    } else {
+        repeats * 2 >= rows
+    }
+}
+
+/// Whether a group key holds strings or binaries that are not encoded.
+fn has_bytes(entry: &BlockEntry) -> bool {
+    let column = match entry {
+        BlockEntry::Const(..) => return false,
+        BlockEntry::Column(Column::Nullable(column)) => column.column(),
+        BlockEntry::Column(column) => column,
+    };
+    matches!(column, Column::String(_) | Column::Binary(_))
+}
+
 fn mark_column(column: &Column, starts: &mut [u8], first: bool) -> bool {
     match column {
         Column::Null { .. } | Column::EmptyArray { .. } | Column::EmptyMap { .. } => {

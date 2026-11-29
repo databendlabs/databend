@@ -635,9 +635,8 @@ fn test_agg_hashtable_partial_runs() {
     use databend_common_expression::types::ForColumn;
 
     // Runs of several lengths, keys that come back after other runs, and one stretch of rows
-    // without runs. Keys of few groups come in runs of 16, long enough for a table of few groups.
-    // Together, the key columns start a run every 4 or 6 rows, so that their rows still repeat
-    // enough.
+    // without runs. Strings need longer runs than other keys: they come in runs of 16, as do the
+    // keys grouped with them.
     let n = 20_000usize;
     let run = |i: usize, len: usize| {
         if (8_000..10_000).contains(&i) {
@@ -651,7 +650,7 @@ fn test_agg_hashtable_partial_runs() {
         .wrap_nullable(Some(Bitmap::from_iter((0..n).map(|i| run(i, 16) % 7 != 0))));
     let strings = StringType::from_data(
         (0..n)
-            .map(|i| format!("k{}", run(i, 6) % 2000))
+            .map(|i| format!("k{}", run(i, 16) % 2000))
             .collect_vec(),
     );
     let dates = DateType::from_data((0..n).map(|i| run(i, 6) as i32).collect_vec());
@@ -665,8 +664,10 @@ fn test_agg_hashtable_partial_runs() {
     let floats = Float64Type::from_data((0..n).map(|i| F64::from(run(i, 4) as f64)).collect_vec());
     // 3 keys every 4 rows: a quarter of the rows repeat the row before, too few to take runs.
     let few_repeats = UInt64Type::from_data((0..n).map(|i| (i * 3 / 4) as u64).collect_vec());
-    // Runs of 4 over 4 keys: a table of few groups probes cheaply, too short runs to take.
+    // Runs of 4 over 4 keys: long enough for integers, too short for strings.
     let few_groups = UInt64Type::from_data((0..n).map(|i| (run(i, 4) % 4) as u64).collect_vec());
+    let short_strings =
+        StringType::from_data((0..n).map(|i| format!("k{}", run(i, 4) % 4)).collect_vec());
     let all: Vec<BlockEntry> = vec![
         uints.into(),
         nullable.into(),
@@ -678,6 +679,7 @@ fn test_agg_hashtable_partial_runs() {
         BlockEntry::new_const_column_arg::<Int8Type>(3, n),
         few_repeats.into(),
         few_groups.into(),
+        short_strings.into(),
     ];
     let params = vec![
         vec![Int64Type::from_data((0..n).map(|i| i as i64).collect_vec()).into()],
@@ -688,7 +690,9 @@ fn test_agg_hashtable_partial_runs() {
         resolve_agg("max", StringType::data_type()),
     ];
 
-    // Each key column alone, the constant with another, and all but the float together.
+    // Each key column alone, the constant with another, and keys together: those that are not
+    // strings or floats, which start a run every 4 or 6 rows, and the strings with keys in runs
+    // of 16.
     let key_sets: Vec<(Vec<usize>, bool)> = vec![
         (vec![0], true),
         (vec![1], true),
@@ -699,9 +703,11 @@ fn test_agg_hashtable_partial_runs() {
         // Floats are not compared: no runs.
         (vec![6], false),
         (vec![8], false),
-        (vec![9], false),
+        (vec![9], true),
+        (vec![10], false),
         (vec![7, 0], true),
-        (vec![0, 1, 2, 3, 4, 5, 7], true),
+        (vec![0, 1, 3, 4, 5, 7], true),
+        (vec![1, 2, 4, 7], true),
     ];
     for (keys, has_runs) in key_sets {
         let group_columns = keys.iter().map(|k| all[*k].clone()).collect_vec();
