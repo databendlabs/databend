@@ -39,7 +39,7 @@ fn executor_settings(max_threads: u64) -> ExecutorSettings {
     ExecutorSettings {
         query_id: Arc::new("test_result_progress".to_string()),
         max_execute_time_in_seconds: Default::default(),
-        enable_queries_executor: false,
+
         max_threads,
         executor_node_id: "".to_string(),
         perf_event_groups: vec![],

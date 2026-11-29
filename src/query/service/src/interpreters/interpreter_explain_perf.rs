@@ -80,17 +80,6 @@ impl ExplainPerfInterpreter {
     }
 
     pub async fn perf(&self) -> Result<Vec<DataBlock>> {
-        // PerfCounters are only supported with QueryPipelineExecutor。
-        let config_enable_queries_executor = GlobalConfig::instance()
-            .query
-            .common
-            .enable_queries_executor;
-        if config_enable_queries_executor {
-            return Err(ErrorCode::Unimplemented(
-                "EXPLAIN PERF with hardware performance counters is not supported under QueriesPipelineExecutor.",
-            ));
-        }
-
         let config = PerfConfig {
             profiler_enabled: true,
             event_groups: self.event_groups.clone(),
