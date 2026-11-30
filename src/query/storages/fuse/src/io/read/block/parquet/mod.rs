@@ -299,32 +299,30 @@ impl BlockReader {
             &HashSet::new(),
             selection,
         )?;
-        let arrow_chunks = column_chunks
+        // The reader decodes the other chunks; the length-only columns are built from `lengths`.
+        let column_chunks: HashMap<_, _> = column_chunks
             .iter()
             .filter(|(column_id, _)| !lengths.contains_key(column_id))
-            .map(|(column_id, item)| (*column_id, item.clone()))
-            .collect::<HashMap<_, _>>();
-        let reader = match arrow_chunks.is_empty() {
-            true => None,
-            false => Some(column_chunks_record_reader(
-                &self.original_schema,
-                &self.parquet_read_schema,
-                Some(field_levels),
-                part.nums_rows,
-                &arrow_chunks,
-                files.default_compression(),
-                |column_id| files.compression_of(column_id),
-                selection.map(|s| s.selection.clone()),
-                reader_batch_rows,
-            )?),
-        };
-        let column_chunks = column_chunks
-            .iter()
             .map(|(column_id, item)| match item {
                 DataItem::RawData(buffer) => (*column_id, DataItem::RawData(buffer.clone())),
                 DataItem::ColumnArray(_) => unreachable!("checked by can_parquet_batches"),
             })
             .collect();
+        let reader = (!column_chunks.is_empty())
+            .then(|| {
+                column_chunks_record_reader(
+                    &self.original_schema,
+                    &self.parquet_read_schema,
+                    Some(field_levels),
+                    part.nums_rows,
+                    &column_chunks,
+                    files.default_compression(),
+                    |column_id| files.compression_of(column_id),
+                    selection.map(|s| s.selection.clone()),
+                    reader_batch_rows,
+                )
+            })
+            .transpose()?;
         Ok(ParquetBatches {
             block_reader: self.clone(),
             column_chunks,
