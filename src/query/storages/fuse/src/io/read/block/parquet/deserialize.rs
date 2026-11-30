@@ -539,4 +539,54 @@ mod tests {
         }
         Ok(())
     }
+
+    /// A reader of no column still yields the selected rows in batches of `batch_size`, so a
+    /// block whose projected columns are all read for their lengths is batched by it too.
+    #[test]
+    fn test_empty_projection_batches() -> databend_common_exception::Result<()> {
+        let num_rows = 4096;
+        let batch_size = 1000;
+        let schema = TableSchema::new(vec![TableField::new(
+            "n",
+            TableDataType::Number(NumberDataType::Int64),
+        )]);
+        let read_schema = ParquetReadSchema::try_new(&schema, None, None)?;
+        for selected in [
+            None,
+            Some((0..num_rows).step_by(3).collect::<Vec<_>>()),
+            Some(vec![1, 2, num_rows - 1]),
+            Some(vec![]),
+        ] {
+            let selection = selected.as_ref().map(|rows| {
+                RowSelection::from_consecutive_ranges(
+                    rows.iter().map(|&row| row..row + 1),
+                    num_rows,
+                )
+            });
+            let expected = selected.map_or(num_rows, |rows| rows.len());
+            let reader = column_chunks_record_reader(
+                &schema,
+                &read_schema,
+                None,
+                num_rows,
+                &HashMap::new(),
+                Compression::None,
+                |_| Compression::None,
+                selection,
+                batch_size,
+            )?;
+            let mut rows = vec![];
+            for batch in reader {
+                let batch = batch?;
+                assert_eq!(batch.num_columns(), 0);
+                rows.push(batch.num_rows());
+            }
+            let want: Vec<usize> = (0..expected)
+                .step_by(batch_size)
+                .map(|start| batch_size.min(expected - start))
+                .collect();
+            assert_eq!(rows, want, "{expected} selected rows");
+        }
+        Ok(())
+    }
 }

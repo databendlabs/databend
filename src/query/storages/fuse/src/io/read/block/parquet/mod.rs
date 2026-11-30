@@ -308,29 +308,25 @@ impl BlockReader {
                 DataItem::ColumnArray(_) => unreachable!("checked by can_parquet_batches"),
             })
             .collect();
-        let reader = (!column_chunks.is_empty())
-            .then(|| {
-                column_chunks_record_reader(
-                    &self.original_schema,
-                    &self.parquet_read_schema,
-                    Some(field_levels),
-                    part.nums_rows,
-                    &column_chunks,
-                    files.default_compression(),
-                    |column_id| files.compression_of(column_id),
-                    selection.map(|s| s.selection.clone()),
-                    reader_batch_rows,
-                )
-            })
-            .transpose()?;
+        // With every chunk read for its lengths, the reader reads no column but still counts
+        // the rows of each batch.
+        let reader = column_chunks_record_reader(
+            &self.original_schema,
+            &self.parquet_read_schema,
+            Some(field_levels),
+            part.nums_rows,
+            &column_chunks,
+            files.default_compression(),
+            |column_id| files.compression_of(column_id),
+            selection.map(|s| s.selection.clone()),
+            reader_batch_rows,
+        )?;
         Ok(ParquetBatches {
             block_reader: self.clone(),
             column_chunks,
             reader,
             lengths,
-            rows,
             start: 0,
-            batch_rows: reader_batch_rows.max(1),
         })
     }
 
@@ -496,14 +492,11 @@ pub(crate) struct ParquetBatches {
     block_reader: Arc<BlockReader>,
     /// The chunks the reader decodes: they tell present columns from defaulted ones.
     column_chunks: HashMap<ColumnId, DataItem<'static>>,
-    /// Absent when every chunk is read for its lengths.
-    reader: Option<ParquetRecordBatchReader>,
+    reader: ParquetRecordBatchReader,
     /// The lengths of the selected rows of the columns read for their lengths.
     lengths: HashMap<ColumnId, StringLengths>,
-    /// The selected rows, and those decoded so far.
-    rows: usize,
+    /// The selected rows decoded so far.
     start: usize,
-    batch_rows: usize,
 }
 
 impl ParquetBatches {
@@ -512,20 +505,11 @@ impl ParquetBatches {
         &mut self,
         part: &FuseBlockPartInfo,
     ) -> Option<databend_common_exception::Result<DataBlock>> {
-        let (batch, rows) = match self.reader.as_mut() {
-            Some(reader) => match reader.next()? {
-                Ok(batch) => {
-                    let rows = batch.num_rows();
-                    (batch, rows)
-                }
-                Err(err) => return Some(Err(err.into())),
-            },
-            None if self.start < self.rows => (
-                RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-                self.batch_rows.min(self.rows - self.start),
-            ),
-            None => return None,
+        let batch = match self.reader.next()? {
+            Ok(batch) => batch,
+            Err(err) => return Some(Err(err.into())),
         };
+        let rows = batch.num_rows();
         let range = self.start..self.start + rows;
         self.start += rows;
         let data_files = part.data_files();
