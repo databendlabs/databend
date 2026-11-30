@@ -441,7 +441,6 @@ impl ReadState {
                 let filter = prewhere_info.filter.as_expr(&BUILTIN_FUNCTIONS);
                 let output = prewhere_info.output_columns.project_schema(original_schema);
                 length_only::length_only_columns(&filter)
-                    .into_iter()
                     .filter(|name| {
                         // A column of the table, not a field of a tuple.
                         original_schema

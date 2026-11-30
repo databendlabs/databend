@@ -21,8 +21,8 @@
 //! are left as they are: on a dictionary, `c <> ''` compares its values, while `octet_length(c)
 //! > 0` decodes it.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use databend_common_expression::Cast;
 use databend_common_expression::ColumnIndex;
@@ -32,20 +32,23 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 
 /// The `String` and `Nullable(String)` columns `filter` reads only the byte lengths of.
-pub fn length_only_columns<I: ColumnIndex>(filter: &Expr<I>) -> HashSet<I> {
-    length_only_columns_of(std::slice::from_ref(filter))
+pub fn length_only_columns<I: ColumnIndex>(filter: &Expr<I>) -> impl Iterator<Item = I> {
+    length_only_columns_of([filter])
 }
 
-/// The `String` and `Nullable(String)` columns that `exprs` read only the byte lengths of.
-pub fn length_only_columns_of<I: ColumnIndex>(exprs: &[Expr<I>]) -> HashSet<I> {
-    let mut length_only = HashMap::new();
-    if !exprs.iter().all(|expr| visit(expr, &mut length_only)) {
-        return HashSet::new();
-    }
-    length_only
+/// The `String` and `Nullable(String)` columns that `exprs` read only the byte lengths of; none
+/// if one of them has a lambda.
+pub fn length_only_columns_of<I: ColumnIndex>(
+    exprs: impl IntoIterator<Item = impl Borrow<Expr<I>>>,
+) -> impl Iterator<Item = I> {
+    exprs
         .into_iter()
+        .try_fold(HashMap::new(), |mut length_only, expr| {
+            visit(expr.borrow(), &mut length_only).then_some(length_only)
+        })
+        .into_iter()
+        .flatten()
         .filter_map(|(column, length_only)| length_only.then_some(column))
-        .collect()
 }
 
 /// Records in `length_only` whether each column `expr` reads is read only for its lengths.
@@ -109,6 +112,7 @@ mod tests {
     use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::NumberDataType;
     use databend_common_functions::BUILTIN_FUNCTIONS;
+    use itertools::Itertools;
 
     use super::*;
 
@@ -133,8 +137,8 @@ mod tests {
         check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
     }
 
-    fn names(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|name| name.to_string()).collect()
+    fn columns(filter: &Expr<String>) -> Vec<String> {
+        length_only_columns(filter).sorted().collect()
     }
 
     #[test]
@@ -151,13 +155,13 @@ mod tests {
                 call("to_uint64", &[id.clone()]),
             ]),
         ]);
-        assert_eq!(length_only_columns(&filter), names(&["url", "title"]));
+        assert_eq!(columns(&filter), ["title", "url"]);
 
         let filter = call("and_filters", &[
             call("gt", &[url.clone(), string("")]),
             call("lte", &[string(""), title.clone()]),
         ]);
-        assert_eq!(length_only_columns(&filter), names(&["url", "title"]));
+        assert_eq!(columns(&filter), ["title", "url"]);
 
         // Other uses read the values.
         let filter = call("and_filters", &[
@@ -165,13 +169,13 @@ mod tests {
             call("noteq", &[title.clone(), string("a")]),
             call("like", &[url.clone(), string("%a%")]),
         ]);
-        assert!(length_only_columns(&filter).is_empty());
+        assert!(columns(&filter).is_empty());
         let filter = call("eq", &[url.clone(), title.clone()]);
-        assert!(length_only_columns(&filter).is_empty());
+        assert!(columns(&filter).is_empty());
         let filter = call("gt", &[
             call("length", &[url.clone()]),
             call("to_uint64", &[id.clone()]),
         ]);
-        assert!(length_only_columns(&filter).is_empty());
+        assert!(columns(&filter).is_empty());
     }
 }

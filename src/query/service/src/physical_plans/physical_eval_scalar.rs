@@ -28,7 +28,6 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
-use databend_common_expression::TableDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
@@ -460,10 +459,11 @@ impl<'a> Visitor<'a> for FlattenColumnsVisitor {
     }
 }
 
-/// `input` with the `String` columns of a fuse scan that `exprs` read only the byte lengths of
-/// (`octet_length`, comparisons with `''`), that the expressions do not pass on (`projections`)
-/// and that the scan reads for nothing else, read as their lengths: see
-/// `PushDownInfo::length_only_columns`. Nothing above reads them, as they are not output.
+/// `input` with the columns of a fuse scan that `exprs` read only the byte lengths of
+/// (`octet_length`, comparisons with `''`) and do not pass on (`projections`), and that the
+/// filters and order of the scan read at most the lengths of, read as their lengths: see
+/// `PushDownInfo::length_only_columns`. Nothing above reads them, as they are not output. The
+/// scan keeps those of its `String` columns only.
 fn scan_length_only_columns(
     input: PhysicalPlan,
     exprs: &[(RemoteExpr, Symbol)],
@@ -472,80 +472,50 @@ fn scan_length_only_columns(
     let Some(scan) = input.as_any().downcast_ref::<TableScan>() else {
         return input;
     };
-    let DataSourceInfo::TableSource(table_info) = &scan.source.source_info else {
-        return input;
-    };
-    let Some(push_downs) = scan.source.push_downs.as_ref() else {
+    let (DataSourceInfo::TableSource(table_info), Some(push_downs), Ok(schema)) = (
+        &scan.source.source_info,
+        &scan.source.push_downs,
+        scan.output_schema(),
+    ) else {
         return input;
     };
     if table_info.engine() != "FUSE" {
         return input;
     }
-    let Ok(schema) = scan.output_schema() else {
-        return input;
-    };
-    let exprs = exprs
-        .iter()
-        .map(|(expr, _)| expr.as_expr(&BUILTIN_FUNCTIONS))
-        .collect::<Vec<_>>();
-    let candidates = length_only_columns_of(&exprs);
-    if candidates.is_empty() {
-        return input;
-    }
-    // The filters the scan evaluates, and its pushed down order, read its columns too.
-    let mut scan_exprs = Vec::new();
-    for filters in [&push_downs.filters, &push_downs.secure_filters]
+    let scan_exprs = [&push_downs.filters, &push_downs.secure_filters]
         .into_iter()
         .flatten()
-    {
-        scan_exprs.push(filters.filter.as_expr(&BUILTIN_FUNCTIONS));
-        scan_exprs.push(filters.inverted_filter.as_expr(&BUILTIN_FUNCTIONS));
-    }
-    if let Some(prewhere) = &push_downs.prewhere {
-        scan_exprs.push(prewhere.filter.as_expr(&BUILTIN_FUNCTIONS));
-    }
-    scan_exprs.extend(
-        push_downs
-            .order_by
-            .iter()
-            .map(|(expr, _, _)| expr.as_expr(&BUILTIN_FUNCTIONS)),
-    );
+        .flat_map(|filters| [&filters.filter, &filters.inverted_filter])
+        .chain(push_downs.prewhere.iter().map(|prewhere| &prewhere.filter))
+        .chain(push_downs.order_by.iter().map(|(expr, _, _)| expr))
+        .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
+        .collect::<Vec<_>>();
     let scan_reads = scan_exprs
         .iter()
         .flat_map(|expr| expr.column_refs().into_keys())
         .collect::<HashSet<_>>();
-    let scan_length_only = length_only_columns_of(&scan_exprs);
-    let table_schema = scan.source.source_info.schema();
-    let mut columns = candidates
-        .into_iter()
-        .filter(|offset| !projections.contains(offset))
-        .filter_map(|offset| {
-            let symbol = schema.field(offset).name();
-            let (column, _) = scan
-                .name_mapping
-                .iter()
-                .find(|(_, output)| *output == symbol)?;
-            let field = table_schema.field_with_name(column).ok()?;
-            (field.data_type().remove_nullable() == TableDataType::String
-                && (!scan_reads.contains(column) || scan_length_only.contains(column)))
-            .then(|| column.clone())
-        })
-        .collect::<Vec<_>>();
+    let mut columns = length_only_columns_of(
+        exprs
+            .iter()
+            .map(|(expr, _)| expr.as_expr(&BUILTIN_FUNCTIONS)),
+    )
+    .filter(|offset| !projections.contains(offset))
+    .filter_map(|offset| {
+        let symbol = schema.field(offset).name();
+        let (column, _) = scan.name_mapping.iter().find(|(_, s)| *s == symbol)?;
+        // The scan reads it at most for its lengths too.
+        (!scan_reads.contains(column)
+            || length_only_columns_of(&scan_exprs).any(|scan_column| scan_column == *column))
+        .then(|| column.clone())
+    })
+    .collect::<Vec<_>>();
     if columns.is_empty() {
         return input;
     }
     columns.sort();
-    let mut source = scan.source.clone();
-    if let Some(push_downs) = source.push_downs.as_mut() {
+    let mut scan = scan.clone();
+    if let Some(push_downs) = scan.source.push_downs.as_mut() {
         push_downs.length_only_columns = columns;
     }
-    PhysicalPlan::new(TableScan {
-        meta: scan.meta.clone(),
-        scan_id: scan.scan_id,
-        name_mapping: scan.name_mapping.clone(),
-        source,
-        internal_column: scan.internal_column.clone(),
-        table_index: scan.table_index,
-        stat_info: scan.stat_info.clone(),
-    })
+    PhysicalPlan::new(scan)
 }
