@@ -237,7 +237,8 @@ pub struct EvalContext<'a> {
     pub func_ctx: &'a FunctionContext,
     /// Active rows propagated by nullable and conditional partial evaluation.
     /// Functions evaluate all rows by default, but expensive functions may opt in to skipping
-    /// inactive rows with `PartialEvalPolicy::SkipInactiveRows`.
+    /// inactive rows with `PartialEvalPolicy::SkipInactiveRows`. A nullable wrapper narrows it
+    /// for its call, and the driver of the call restores it (see `EvalContext::call_function`).
     pub validity: Option<Bitmap>,
     pub errors: Option<EvalErrors>,
     pub suppress_error: bool,
@@ -1046,12 +1047,39 @@ impl EvalContext<'_> {
     }
 
     /// Scopes an error of the whole call to the active rows of the call: it fails them, and no
-    /// row when none is active.
+    /// row when none is active. For a driver of a call (see `Self::call_function`), and for a
+    /// wrapper that takes the errors of its call to turn them into NULL (`error_to_null`).
     pub(crate) fn scope_errors(&mut self) {
         self.errors = self
             .errors
             .take()
             .and_then(|errors| errors.scoped(self.validity.as_ref(), self.num_rows));
+    }
+
+    /// Drives a call of the scalar function `name` on its evaluated arguments, for the active
+    /// rows of the context. The driver scopes the errors of the call and restores the active
+    /// rows, so a function and its nullable wrappers only record errors and narrow the rows.
+    ///
+    /// Inside the call, a nullable wrapper narrows `validity` to its rows that are not NULL and
+    /// leaves it narrowed, and a call on scalars reports an error of the whole call. Out of the
+    /// call, an error of the whole call fails the rows that the call ran for, and `validity` is
+    /// the one of the caller again.
+    pub(crate) fn call_function(
+        &mut self,
+        eval: &dyn ScalarFunction,
+        name: &str,
+        args: &[Value<AnyType>],
+    ) -> Value<AnyType> {
+        let validity = self.validity.clone();
+        let result = eval.eval(args, self);
+        debug_assert!(
+            args.iter().any(|arg| matches!(arg, Value::Column(_)))
+                || !matches!(self.errors, Some(EvalErrors::Rows(..))),
+            "`{name}` on scalars reports the error of a row instead of the whole call"
+        );
+        self.scope_errors();
+        self.validity = validity;
+        result
     }
 
     pub fn has_error(&self, index: usize) -> bool {

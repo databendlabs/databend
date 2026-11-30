@@ -357,6 +357,7 @@ impl FoldRules {
                 first_arg_type?,
                 arg_domains.first()?,
                 generics,
+                &function.signature.name,
                 eval.as_ref(),
             ),
             (FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_), _) => None,

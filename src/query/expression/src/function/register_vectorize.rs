@@ -877,8 +877,6 @@ pub fn passthrough_nullable_1_arg<I1: AccessType, O: ReturnType>(
     func: impl VectorizedFn1<I1, O>,
 ) -> impl VectorizedFn1<NullableType<I1>, NullableType<O>> {
     move |arg1, ctx| {
-        // Only a column argument has NULL rows that narrow the active rows of the call.
-        let narrows_rows = matches!(arg1, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
             args_validity = &args_validity & validity;
@@ -887,11 +885,6 @@ pub fn passthrough_nullable_1_arg<I1: AccessType, O: ReturnType>(
         match arg1.value() {
             Some(arg1) => {
                 let out = func(arg1, ctx);
-                // The call ran for the rows that are not NULL, which only the wrapper knows. On
-                // scalars these are the active rows of the caller, which scopes the errors.
-                if narrows_rows {
-                    ctx.scope_errors();
-                }
                 NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -903,8 +896,6 @@ pub fn passthrough_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>
     func: impl VectorizedFn2<I1, I2, O>,
 ) -> impl VectorizedFn2<NullableType<I1>, NullableType<I2>, NullableType<O>> {
     move |arg1, arg2, ctx| {
-        // Only a column argument has NULL rows that narrow the active rows of the call.
-        let narrows_rows = matches!(arg1, Value::Column(_)) || matches!(arg2, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
@@ -915,11 +906,6 @@ pub fn passthrough_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>
         match (arg1.value(), arg2.value()) {
             (Some(arg1), Some(arg2)) => {
                 let out = func(arg1, arg2, ctx);
-                // The call ran for the rows that are not NULL, which only the wrapper knows. On
-                // scalars these are the active rows of the caller, which scopes the errors.
-                if narrows_rows {
-                    ctx.scope_errors();
-                }
                 NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -931,10 +917,6 @@ pub fn passthrough_nullable_3_arg<I1: AccessType, I2: AccessType, I3: AccessType
     func: impl VectorizedFn3<I1, I2, I3, O>,
 ) -> impl VectorizedFn3<NullableType<I1>, NullableType<I2>, NullableType<I3>, NullableType<O>> {
     move |arg1, arg2, arg3, ctx| {
-        // Only a column argument has NULL rows that narrow the active rows of the call.
-        let narrows_rows = matches!(arg1, Value::Column(_))
-            || matches!(arg2, Value::Column(_))
-            || matches!(arg3, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         args_validity = &args_validity & &arg3.validity(ctx.num_rows);
@@ -945,11 +927,6 @@ pub fn passthrough_nullable_3_arg<I1: AccessType, I2: AccessType, I3: AccessType
         match (arg1.value(), arg2.value(), arg3.value()) {
             (Some(arg1), Some(arg2), Some(arg3)) => {
                 let out = func(arg1, arg2, arg3, ctx);
-                // The call ran for the rows that are not NULL, which only the wrapper knows. On
-                // scalars these are the active rows of the caller, which scopes the errors.
-                if narrows_rows {
-                    ctx.scope_errors();
-                }
                 NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -973,11 +950,6 @@ pub fn passthrough_nullable_4_arg<
     NullableType<O>,
 > {
     move |arg1, arg2, arg3, arg4, ctx| {
-        // Only a column argument has NULL rows that narrow the active rows of the call.
-        let narrows_rows = matches!(arg1, Value::Column(_))
-            || matches!(arg2, Value::Column(_))
-            || matches!(arg3, Value::Column(_))
-            || matches!(arg4, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         args_validity = &args_validity & &arg3.validity(ctx.num_rows);
@@ -989,11 +961,6 @@ pub fn passthrough_nullable_4_arg<
         match (arg1.value(), arg2.value(), arg3.value(), arg4.value()) {
             (Some(arg1), Some(arg2), Some(arg3), Some(arg4)) => {
                 let out = func(arg1, arg2, arg3, arg4, ctx);
-                // The call ran for the rows that are not NULL, which only the wrapper knows. On
-                // scalars these are the active rows of the caller, which scopes the errors.
-                if narrows_rows {
-                    ctx.scope_errors();
-                }
                 NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -1005,8 +972,6 @@ pub fn combine_nullable_1_arg<I1: AccessType, O: ReturnType>(
     func: impl Fn(Value<I1>, &mut EvalContext) -> Value<NullableType<O>> + Copy + Send + Sync,
 ) -> impl VectorizedFn1<NullableType<I1>, NullableType<O>> {
     move |arg1, ctx| {
-        // Only a column argument has NULL rows that narrow the active rows of the call.
-        let narrows_rows = matches!(arg1, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
             args_validity = &args_validity & validity;
@@ -1015,11 +980,6 @@ pub fn combine_nullable_1_arg<I1: AccessType, O: ReturnType>(
         match arg1.value() {
             Some(arg1) => {
                 let out = func(arg1, ctx);
-                // The call ran for the rows that are not NULL, which only the wrapper knows. On
-                // scalars these are the active rows of the caller, which scopes the errors.
-                if narrows_rows {
-                    ctx.scope_errors();
-                }
                 NullableType::<O>::apply_validity(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -1031,8 +991,6 @@ pub fn combine_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
     func: impl Fn(Value<I1>, Value<I2>, &mut EvalContext) -> Value<NullableType<O>> + Copy + Send + Sync,
 ) -> impl VectorizedFn2<NullableType<I1>, NullableType<I2>, NullableType<O>> {
     move |arg1, arg2, ctx| {
-        // Only a column argument has NULL rows that narrow the active rows of the call.
-        let narrows_rows = matches!(arg1, Value::Column(_)) || matches!(arg2, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
@@ -1042,11 +1000,6 @@ pub fn combine_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
         match (arg1.value(), arg2.value()) {
             (Some(arg1), Some(arg2)) => {
                 let out = func(arg1, arg2, ctx);
-                // The call ran for the rows that are not NULL, which only the wrapper knows. On
-                // scalars these are the active rows of the caller, which scopes the errors.
-                if narrows_rows {
-                    ctx.scope_errors();
-                }
                 NullableType::<O>::apply_validity(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),

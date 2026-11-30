@@ -238,7 +238,8 @@ impl<'a> Evaluator<'a> {
         self.func_ctx
     }
 
-    /// Calls a scalar function on its evaluated arguments, for the rows of `ctx`.
+    /// Calls a scalar function on its evaluated arguments, for the rows of `ctx`, with
+    /// `EvalContext::call_function`.
     ///
     /// A call whose arguments are all scalars runs once for all the active rows, and not at all
     /// when none is active, so it reports its errors with `EvalContext::set_all_error`. Out of
@@ -251,18 +252,7 @@ impl<'a> Evaluator<'a> {
     ) -> Value<AnyType> {
         let (_, _, eval) = function.eval.as_scalar().unwrap();
         self.record_eval(function);
-        // Nullable wrappers narrow the active rows of the call to its non-NULL arguments.
-        let validity = ctx.validity.clone();
-        let result = eval.eval(args, ctx);
-        ctx.validity = validity;
-        debug_assert!(
-            args.iter().any(|arg| matches!(arg, Value::Column(_)))
-                || !matches!(ctx.errors, Some(EvalErrors::Rows(..))),
-            "`{}` on scalars reports the error of a row instead of the whole call",
-            function.signature.name
-        );
-        ctx.scope_errors();
-        result
+        ctx.call_function(eval.as_ref(), &function.signature.name, args)
     }
 
     /// Records that a non-deterministic function computed a value valid only for this query.

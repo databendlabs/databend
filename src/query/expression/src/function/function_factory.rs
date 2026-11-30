@@ -284,13 +284,10 @@ where T: ScalarFunction
             Some(validity) => validity & &bitmap,
             None => bitmap,
         };
+        // The call runs for the rows that are not NULL. `validity` stays narrowed to them, so
+        // that the driver of the call scopes its errors to them.
         ctx.validity = Some(bitmap.clone());
         let results = self.0.eval(&nonull_args, ctx);
-        // The inner call ran for the non-NULL rows only, and the error of a NULL row is ignored.
-        // On scalars these are the active rows of the caller, which scopes the errors.
-        if args.iter().any(|arg| matches!(arg, Value::Column(_))) {
-            ctx.scope_errors();
-        }
 
         results.wrap_nullable(Some(bitmap))
     }
@@ -345,16 +342,18 @@ mod scalar_broadcast_tests {
     use crate::types::Int64Type;
     use crate::types::NumberScalar;
 
-    /// A call on scalars fails as a whole, and its caller scopes the error. A call on a column
-    /// with NULL rows fails for its active rows that are not NULL.
+    /// The wrapper only narrows the active rows of its call to the rows that are not NULL; the
+    /// driver of the call scopes the error of the whole call to them and restores the active
+    /// rows of the caller.
     #[test]
-    fn nullable_wrapper_scopes_errors_of_its_rows() {
+    fn nullable_wrapper_errors_are_scoped_by_the_driver() {
         let func_ctx = FunctionContext::default();
+        let active = || Bitmap::from_iter([false, true, true]);
         let context = || EvalContext {
             generics: &[],
             num_rows: 3,
             func_ctx: &func_ctx,
-            validity: Some([false, true, true].into_iter().collect()),
+            validity: Some(active()),
             errors: None,
             suppress_error: false,
             strict_eval: false,
@@ -364,20 +363,20 @@ mod scalar_broadcast_tests {
             Value::Scalar(Scalar::Number(NumberScalar::Int64(1)))
         });
 
-        let mut ctx = context();
-        function.eval(
-            &[Value::Scalar(Scalar::Number(NumberScalar::Int64(10)))],
-            &mut ctx,
-        );
-        assert_eq!(ctx.errors, Some(EvalErrors::All("error".to_string())));
-
-        let mut ctx = context();
-        let column = Int64Type::from_opt_data(vec![Some(1), None, Some(3)]);
-        function.eval(&[Value::Column(column)], &mut ctx);
-        let Some(EvalErrors::Rows(valid, message)) = ctx.errors else {
-            panic!("the error must be scoped to the rows: {:?}", ctx.errors);
-        };
-        assert_eq!(message, "error");
-        assert_eq!(valid.iter().collect::<Vec<_>>(), vec![true, true, false]);
+        let scalar = Value::Scalar(Scalar::Number(NumberScalar::Int64(10)));
+        let column = Value::Column(Int64Type::from_opt_data(vec![Some(1), None, Some(3)]));
+        for (arg, failed) in [
+            (scalar, [false, true, true]),
+            (column, [false, false, true]),
+        ] {
+            let mut ctx = context();
+            ctx.call_function(&function, "fails", &[arg]);
+            let Some(EvalErrors::Rows(valid, message)) = ctx.errors else {
+                panic!("the error must be scoped to the rows: {:?}", ctx.errors);
+            };
+            assert_eq!(message, "error");
+            assert_eq!(valid.iter().map(|valid| !valid).collect::<Vec<_>>(), failed);
+            assert_eq!(ctx.validity, Some(active()));
+        }
     }
 }
