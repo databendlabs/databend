@@ -76,9 +76,7 @@ async fn check_login(
     Ok(())
 }
 
-/// Optional connection check and capability negotiation. The client must
-/// authenticate subsequent requests independently of this response.
-/// Query parameters such as the former `disable_session_token` are ignored.
+/// Optional connection check and Arrow capability negotiation.
 #[poem::handler]
 #[async_backtrace::framed]
 pub async fn login_handler(

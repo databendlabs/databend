@@ -64,7 +64,6 @@ use super::ExecuteStateKind;
 use super::Executor;
 use super::HttpQueryContext;
 use super::PageManager;
-use super::QueryToken;
 use super::ResponseData;
 use super::Wait;
 use super::blocks_serializer::BlocksSerializer;
@@ -616,7 +615,6 @@ pub struct ResponseState {
 }
 
 pub struct HttpQueryResponseInternal {
-    pub query_token: Option<QueryToken>,
     pub data: Option<ResponseData>,
     pub session_id: String,
     pub session: Option<HttpSessionConf>,
@@ -678,7 +676,6 @@ pub enum TimeoutResult {
 pub struct HttpQuery {
     pub(crate) id: String,
     pub(crate) owner_tenant: Tenant,
-    pub(crate) query_token: QueryToken,
     pub(crate) credential_binding: Option<CredentialBinding>,
     pub(crate) user_name: String,
     pub(crate) client_session_id: Option<String>,
@@ -789,7 +786,6 @@ impl HttpQuery {
         Ok(HttpQuery {
             id: query_id,
             owner_tenant: http_ctx.authenticated_tenant.clone(),
-            query_token: QueryToken::new(),
             credential_binding: http_ctx.credential_binding.clone(),
             user_name: http_ctx.user_name.clone(),
             client_session_id: http_ctx.client_session_id.clone(),
@@ -829,7 +825,6 @@ impl HttpQuery {
         };
 
         Ok(HttpQueryResponseInternal {
-            query_token: None,
             data,
             state,
             session,
@@ -843,7 +838,6 @@ impl HttpQuery {
         let state = self.get_state();
 
         Ok(HttpQueryResponseInternal {
-            query_token: None,
             data: None,
             session_id: self.client_session_id.clone().unwrap_or_default(),
             node_id: HttpQueryManager::instance().server_info.id.clone(),

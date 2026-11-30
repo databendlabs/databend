@@ -43,7 +43,6 @@ pub struct AuthMgr {
 
 #[derive(Debug, Serialize)]
 pub enum CredentialType {
-    QueryToken,
     Jwt,
     KeyPair,
     Password,
@@ -52,10 +51,6 @@ pub enum CredentialType {
 
 #[derive(Clone)]
 pub enum Credential {
-    QueryToken {
-        query_id: String,
-        token: String,
-    },
     Jwt {
         token: String,
         client_ip: Option<String>,
@@ -75,7 +70,6 @@ pub enum Credential {
 impl Credential {
     pub fn type_name(&self) -> CredentialType {
         match self {
-            Credential::QueryToken { .. } => CredentialType::QueryToken,
             Credential::Jwt { .. } => CredentialType::Jwt,
             Credential::KeyPair { .. } => CredentialType::KeyPair,
             Credential::Password { .. } => CredentialType::Password,
@@ -85,7 +79,6 @@ impl Credential {
 
     pub fn user_name(&self) -> Option<String> {
         match self {
-            Credential::QueryToken { .. } => None,
             Credential::Jwt { .. } => None,
             Credential::KeyPair { .. } => None,
             Credential::Password { name, .. } => Some(name.clone()),
@@ -119,11 +112,6 @@ impl AuthMgr {
             .unwrap_or_default();
         match credential {
             Credential::NoNeed => Ok(String::new()),
-            // HTTP middleware authorizes query capabilities against a specific
-            // query object. They must never initialize ordinary SQL privileges.
-            Credential::QueryToken { .. } => Err(ErrorCode::AuthenticateFailure(
-                "Query tokens require HTTP query authorization",
-            )),
             Credential::Jwt {
                 token: t,
                 client_ip,

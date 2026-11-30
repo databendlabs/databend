@@ -19,8 +19,8 @@ administrator, and a tenant's process is not the cluster.
 Prioritize privilege checks on every plan, row access policy and data masking on every read path,
 authentication on the HTTP and MySQL handlers, anything that lets a process act on a tenant other
 than its configured `tenant_id` (meta requests, storage paths that escape the configured root,
-`ATTACH TABLE` and shared-storage metadata), exposure of stage/connection credentials, query
-tokens, or credentials the process itself holds, outbound requests driven by user-supplied
+`ATTACH TABLE` and shared-storage metadata), exposure of stage/connection credentials or
+credentials the process itself holds, outbound requests driven by user-supplied
 URIs, parsing of attacker-controlled files and table metadata, and the embedded UDF runtimes.
 
 ## Components and trust boundaries
@@ -117,8 +117,8 @@ local fixtures.
 Acting on another tenant's metadata or storage from a tenant process, authentication bypass on any
 handler, disclosure of credentials the process holds, UDF sandbox escape, and memory
 corruption reachable from SQL, a staged file, or table metadata merit critical severity. Privilege
-escalation past the caller's grants, row access policy or data masking bypass, credential or session
-token disclosure, SSRF with the node's credentials, and silent corruption of committed data generally
+escalation past the caller's grants, row access policy or data masking bypass, credential
+disclosure, SSRF with the node's credentials, and silent corruption of committed data generally
 merit high. For process abort, unbounded allocation or hangs from crafted input, consider
 authentication, amplification, and how ordinary the triggering input looks rather than a fixed rating.
 Operator-only surfaces (admin API, metrics, config, CLI), licence-gating, vulnerable dependencies

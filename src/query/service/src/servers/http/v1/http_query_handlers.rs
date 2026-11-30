@@ -21,7 +21,6 @@ use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_QUERY_PAGE_ROWS;
 use databend_common_base::headers::HEADER_QUERY_STATE;
-use databend_common_base::headers::HEADER_QUERY_TOKEN;
 use databend_common_base::headers::HEADER_SESSION;
 use databend_common_base::headers::HEADER_SESSION_ID;
 use databend_common_base::headers::HEADER_TENANT;
@@ -221,7 +220,6 @@ impl QueryResponse {
     fn from_internal(
         id: String,
         HttpQueryResponseInternal {
-            query_token,
             data,
             session_id,
             session,
@@ -321,7 +319,7 @@ impl QueryResponse {
             settings: response_settings,
         };
 
-        let mut response = match encoding.format {
+        match encoding.format {
             QueryResultFormat::Arrow if !schema.fields.is_empty() && !data.is_empty() => {
                 let buf: Result<_, ErrorCode> = try {
                     const META_KEY: &str = "response_header";
@@ -351,22 +349,7 @@ impl QueryResponse {
                     .with_header(HEADER_QUERY_PAGE_ROWS, rows)
                     .into_response()
             }
-        };
-        if let Some(token) = query_token {
-            response
-                .headers_mut()
-                .insert(HEADER_QUERY_TOKEN, token.to_header_value());
-            response.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            );
-            response.headers_mut().append(
-                http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                HeaderValue::from_str(&format!("{HEADER_QUERY_ID}, {HEADER_QUERY_TOKEN}"))
-                    .expect("query header names are valid HTTP header values"),
-            );
         }
-        response
     }
 }
 
@@ -774,7 +757,7 @@ pub(crate) async fn query_handler(
             if let Some(query) = http_query_manager.get_query(&ctx.query_id) {
                 query.check_owner(ctx)?;
                 info!("get retry to start query: {}", ctx.query_id);
-                let mut resp = query.get_response_page(0).await.map_err(|err| {
+                let resp = query.get_response_page(0).await.map_err(|err| {
                     info!(
                         "/query/{}/page/{} - get response page error (reason: {})",
                         ctx.query_id,
@@ -783,12 +766,6 @@ pub(crate) async fn query_handler(
                     );
                     poem::Error::from_string(format!("{}", err.message()), StatusCode::NOT_FOUND)
                 })?;
-                // Recover the token after a lost submission response only for the
-                // originating session. Same-owner side-channel retries stay valid
-                // without disclosing the original session's credential.
-                if query.client_session_id == ctx.client_session_id {
-                    resp.query_token = Some(query.query_token.clone());
-                }
                 let encoding = ResponseEncoding {
                     format: query_result_format,
                     arrow_result_version: require_negotiated_arrow_result_version(
@@ -836,9 +813,7 @@ pub(crate) async fn query_handler(
                     }
                     Ok(query) => query,
                 };
-                let mut resp = get_initial_query_response(ctx, &query, &sql).await?;
-
-                resp.query_token = Some(query.query_token.clone());
+                let resp = get_initial_query_response(ctx, &query, &sql).await?;
                 if matches!(resp.state.state, ExecuteStateKind::Failed) {
                     ctx.set_fail();
                 }
@@ -1391,7 +1366,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn test_arrow_encoding_error_keeps_query_credentials() -> anyhow::Result<()> {
+    async fn test_arrow_encoding_error_keeps_query_id() -> anyhow::Result<()> {
         let _fixture = TestFixture::setup().await?;
         let ep = Route::new().nest("/v1", query_route());
         let response = ep
@@ -1405,12 +1380,10 @@ mod tests {
             )
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
-        let token = response.headers()[HEADER_QUERY_TOKEN].clone();
         let body: serde_json::Value = response.into_body().into_json().await?;
         let id = body["id"].as_str().unwrap();
         let query = HttpQueryManager::instance().get_query(id).unwrap();
         let mut internal = query.get_response_page(0).await?;
-        internal.query_token = Some(query.query_token.clone());
         // A schema/column-count mismatch exercises the real Arrow encoder's
         // error path without adding a failpoint or mocking serialization.
         internal.state.schema = Arc::new(DataSchema::new(vec![
@@ -1424,25 +1397,20 @@ mod tests {
                 arrow_features: None,
             });
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(response.headers().get(HEADER_QUERY_TOKEN), Some(&token));
         assert_eq!(
             response.headers().get(HEADER_QUERY_ID),
             Some(&HeaderValue::from_str(id)?)
         );
-        assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
         let recovered_id = response.headers()[HEADER_QUERY_ID].to_str()?.to_string();
-        let recovered_token = response.headers()[HEADER_QUERY_TOKEN].to_str()?.to_string();
         let error = response.into_body().into_string().await?;
         assert!(error.contains("number of columns"), "{error}");
-        // The credentials from the failed response must still let the client
-        // terminate the retained query using its server-generated ID.
+        // The client can use the ID from the error response to close the query.
         let response = ep
             .call(
                 Request::builder()
                     .method(poem::http::Method::POST)
                     .uri(make_kill_uri(&recovered_id).parse()?)
-                    .header("authorization", format!("Bearer {recovered_token}"))
-                    .header("x-databend-auth-method", "query-token")
+                    .header("authorization", "Basic cm9vdDo=")
                     .finish(),
             )
             .await?;
@@ -1453,7 +1421,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_authenticated_query_rejects_reused_id() -> anyhow::Result<()> {
-        async fn submit(ep: &Route, timeout_secs: u64) -> anyhow::Result<String> {
+        async fn submit(ep: &Route, timeout_secs: u64) -> anyhow::Result<()> {
             let req = Request::builder()
                 .method(poem::http::Method::POST)
                 .uri("/v1/query".parse()?)
@@ -1467,16 +1435,10 @@ mod tests {
                 }))?);
             let response = ep.call(req).await?;
             assert_eq!(response.status(), StatusCode::OK);
-            let token = response.headers()[HEADER_QUERY_TOKEN].to_str()?.to_string();
-            let body: serde_json::Value = response.into_body().into_json().await?;
-            assert!(body.get("query_token").is_none());
-            Ok(token)
+            Ok(())
         }
 
-        async fn capture_context(
-            authorization: &str,
-            query_token: bool,
-        ) -> anyhow::Result<HttpQueryContext> {
+        async fn capture_context() -> anyhow::Result<HttpQueryContext> {
             let captured = Arc::new(Mutex::new(None));
             let slot = captured.clone();
             let ep = Route::new().at(
@@ -1491,13 +1453,11 @@ mod tests {
                 ))
                 .with(CookieJarManager::new()),
             );
-            let mut req = Request::builder()
+            let req = Request::builder()
                 .uri("/query/reused-identity-id".parse()?)
-                .header("authorization", authorization);
-            if query_token {
-                req = req.header("x-databend-auth-method", "query-token");
-            }
-            let response = ep.call(req.finish()).await?;
+                .header("authorization", "Basic cm9vdDo=")
+                .finish();
+            let response = ep.call(req).await?;
             assert_eq!(response.status(), StatusCode::OK);
             let ctx = captured.lock().take().unwrap();
             Ok(ctx)
@@ -1505,17 +1465,13 @@ mod tests {
 
         let _fixture = TestFixture::setup().await?;
         let ep = Route::new().nest("/v1", query_route());
-        let missing_basic = capture_context("Basic cm9vdDo=", false).await?;
+        let missing_basic = capture_context().await?;
         assert!(missing_basic.authenticated_query.is_none());
-        let original = submit(&ep, 2).await?;
-        let basic = capture_context("Basic cm9vdDo=", false).await?;
-        let capability = capture_context(&format!("Bearer {original}"), true).await?;
+        submit(&ep, 2).await?;
+        let basic = capture_context().await?;
+        assert!(basic.authorized_by_binding);
         let manager = HttpQueryManager::instance();
         let old_query = basic.get_query("reused-identity-id")?.unwrap();
-        assert!(Arc::ptr_eq(
-            &old_query,
-            capability.authenticated_query.as_ref().unwrap()
-        ));
 
         // Simulate query removal between authentication and handler execution.
         // The old Arc remains alive, but the same ID must not grant access to a
@@ -1531,8 +1487,7 @@ mod tests {
             }
         })
         .await?;
-        let replacement = submit(&ep, 60).await?;
-        assert_ne!(original, replacement);
+        submit(&ep, 60).await?;
         let current = HttpQueryManager::instance()
             .get_query(&old_query.id)
             .unwrap();
@@ -1554,39 +1509,22 @@ mod tests {
             .at("/query/:id/page/:page_no", get(query_page_handler))
             .at("/query/:id/final", get(query_final_handler))
             .at("/query/:id/kill", get(query_cancel_handler));
-        for ctx in [&basic, &capability] {
+        for (ctx, expected) in [
+            (&basic, StatusCode::UNAUTHORIZED),
+            (&missing_basic, StatusCode::NOT_FOUND),
+        ] {
             for suffix in ["", "/page/0", "/final", "/kill"] {
                 let mut req = Request::builder()
                     .uri(format!("/query/{}{suffix}", old_query.id).parse()?)
                     .finish();
                 req.extensions_mut().insert(ctx.clone());
                 let response = handlers.call(req).await.err().unwrap();
-                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(response.status(), expected);
                 assert!(current.check_closed().is_none());
             }
         }
-        // Preserve the not-found result from authentication before the query
-        // was inserted; the handlers must not access the newly inserted query.
-        for suffix in ["", "/page/0", "/final", "/kill"] {
-            let mut req = Request::builder()
-                .uri(format!("/query/{}{suffix}", old_query.id).parse()?)
-                .finish();
-            req.extensions_mut().insert(missing_basic.clone());
-            let response = handlers.call(req).await.err().unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
-            assert!(current.check_closed().is_none());
-        }
-        let mut unbound_capability = capability.clone();
-        unbound_capability.authenticated_query = None;
-        assert_eq!(
-            unbound_capability
-                .check_query_access(&current)
-                .unwrap_err()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
 
-        let fresh = capture_context("Basic cm9vdDo=", false).await?;
+        let fresh = capture_context().await?;
         let mut req = Request::builder()
             .uri(format!("/query/{}/final", old_query.id).parse()?)
             .finish();
