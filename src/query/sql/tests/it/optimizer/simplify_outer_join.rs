@@ -14,6 +14,7 @@
 
 use std::io::Write;
 
+use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_exception::Result;
 
 use crate::framework::golden::SqlTestCase;
@@ -47,7 +48,7 @@ async fn test_simplify_outer_join() -> Result<()> {
         },
         SqlTestCase {
             name: "where_equality_exposes_inner_before_inference",
-            description: "A WHERE equality provides the same necessary non-NULL condition as ON.",
+            description: "A WHERE equality provides the same necessary non-NULL condition as ON. The early pass reads it before filter pull-up and inference move it into the join; without the pass, the lower join stays LEFT.",
             setup_sqls: &[TABLE],
             sql: "SELECT a.k, q.w FROM t a CROSS JOIN
     (SELECT c.k AS match_key, b.v AS w FROM t b LEFT JOIN t c ON b.k = c.k) q
@@ -228,6 +229,20 @@ async fn test_simplify_outer_join() -> Result<()> {
             "{}",
             optimized.format_indent(Default::default(), &ctx.stat_context()?)?
         )?;
+        // This case is about phase ordering: show that later rewrites alone
+        // keep the lower join outer, so the inner join above comes from the
+        // early pass.
+        if case.name == "where_equality_exposes_inner_before_inference" {
+            ctx.get_settings()
+                .set_optimizer_skip_list("SimplifyOuterJoinOptimizer".to_string())?;
+            let control = ctx.optimize_plan(ctx.bind_sql(case.sql).await?).await?;
+            writeln!(file, "optimized_without_early_pass:")?;
+            writeln!(
+                file,
+                "{}",
+                control.format_indent(Default::default(), &ctx.stat_context()?)?
+            )?;
+        }
         writeln!(file)?;
     }
     Ok(())

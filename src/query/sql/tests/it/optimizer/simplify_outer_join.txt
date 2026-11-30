@@ -98,7 +98,7 @@ EvalScalar
 
 
 === where_equality_exposes_inner_before_inference ===
-description: A WHERE equality provides the same necessary non-NULL condition as ON.
+description: A WHERE equality provides the same necessary non-NULL condition as ON. The early pass reads it before filter pull-up and inference move it into the join; without the pass, the lower join stays LEFT.
 sql: SELECT a.k, q.w FROM t a CROSS JOIN
     (SELECT c.k AS match_key, b.v AS w FROM t b LEFT JOIN t c ON b.k = c.k) q
     WHERE a.k = q.match_key
@@ -136,6 +136,37 @@ EvalScalar
         ├── order by: []
         ├── limit: NONE
         └── runtime filters: [#0: t.k (#0), #1: t.k (#0)]
+
+optimized_without_early_pass:
+EvalScalar
+├── scalars: [t.k (#0) AS (#0), t.v (#3) AS (#3), k (#6) AS (#7)]
+└── Join(Inner)
+    ├── build keys: [k (#6)]
+    ├── probe keys: [t.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: k (#6) -> t.k (#0)]
+    ├── Join(Left)
+    │   ├── build keys: [k (#6)]
+    │   ├── probe keys: [t.k (#2)]
+    │   ├── other filters: []
+    │   ├── EvalScalar
+    │   │   ├── scalars: [CAST(t.k (#4) AS Int32 NULL) AS (#6)]
+    │   │   └── Scan
+    │   │       ├── table: default.t (#2)
+    │   │       ├── filters: []
+    │   │       ├── order by: []
+    │   │       └── limit: NONE
+    │   └── Scan
+    │       ├── table: default.t (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.t (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: t.k (#0)]
 
 
 === full_reduces_to_left_by_on ===
