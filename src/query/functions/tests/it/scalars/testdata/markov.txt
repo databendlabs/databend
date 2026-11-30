@@ -1,0 +1,8 @@
+error: 
+  --> SQL:1:1
+  |
+1 | markov_generate([1], '{}', s, 'abc')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `seed` parameter must be a scalar constant, not a column or expression while evaluating function `markov_generate([1], '{}', 1, 'abc')` in expr `markov_generate(array(1), '{}', s, 'abc')`
+
+
+

@@ -41,3 +41,15 @@ fn test_feistel_obfuscate() {
     )]);
     run_ast(file, "feistel_obfuscate(null,0)", &[]);
 }
+
+#[test]
+fn test_markov_generate() {
+    let mut mint = Mint::new("tests/it/scalars/testdata");
+    let file = &mut mint.new_goldenfile("markov.txt").unwrap();
+
+    // The seed configures the whole call, so a seed column is rejected.
+    run_ast(file, "markov_generate([1], '{}', s, 'abc')", &[(
+        "s",
+        UInt64Type::from_data(vec![1u64, 2, 3]),
+    )]);
+}

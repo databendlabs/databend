@@ -129,9 +129,19 @@ pub fn register(registry: &mut FunctionRegistry) {
          move |model_arg, params_arg, seed, determinator, ctx| {
             let generics = ctx.generics.to_vec();
 
-            // `seed` is left out: a scalar model is only a literal one, as the `obfuscate` table
-            // function passes the model and the determinator as columns with a constant seed.
-            // A constant model with a seed column would run the first seed for every row.
+            // The seed configures the whole call, as in the `obfuscate` table function: the
+            // determinator is what varies by row.
+            let Some(&seed) = seed.as_scalar() else {
+                let mut output = StringType::create_builder(ctx.num_rows, &generics);
+                for _ in 0..ctx.num_rows {
+                    output.commit_row();
+                }
+                ctx.set_all_error(
+                    "`seed` parameter must be a scalar constant, not a column or expression",
+                );
+                return Value::Column(StringType::build_column(output));
+            };
+
             let input_all_scalars =
                 model_arg.is_scalar() && params_arg.is_scalar() && determinator.is_scalar();
             let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
@@ -201,7 +211,6 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                 };
 
-                let seed = unsafe { seed.index_unchecked(index) };
                 let determinator = unsafe { determinator.index_unchecked(index) };
                 let desired_size = determinator.chars().count();
                 let mut writer = vec![0; determinator.len() * 2];
