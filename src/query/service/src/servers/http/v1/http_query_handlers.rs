@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use databend_common_ast::parser::mask_raw_sql_with_secrets;
 use databend_common_base::base::GlobalInstance;
+use databend_common_base::headers::HEADER_AUTH_METHOD;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_QUERY_PAGE_ROWS;
@@ -969,9 +970,9 @@ pub async fn heartbeat_handler(
                 .expect("heartbeat request should contain auth header")
                 .to_owned(),
         );
-        // Preserve the caller's tenant and session identity on the destination
-        // node, including worksheet detection via the original User-Agent.
+        // Peer nodes authenticate the request again and resolve the same session.
         for name in [
+            HEADER_AUTH_METHOD,
             HEADER_TENANT,
             HEADER_CLIENT_CAPABILITIES,
             HEADER_SESSION,
@@ -982,6 +983,14 @@ pub async fn heartbeat_handler(
             if let Some(value) = req.headers().get(name) {
                 headers.insert(name, value.clone());
             }
+        }
+        // Reuse the IP that ingress authentication selected, including when
+        // it came from the socket rather than a proxy header.
+        if let Some(client_host) = &ctx.client_host {
+            headers.insert(
+                "x-real-ip",
+                HeaderValue::from_str(client_host).map_err(poem::error::BadRequest)?,
+            );
         }
         for (node, body) in nodes_to_forwards {
             let uri = uri.clone();
@@ -1277,14 +1286,95 @@ impl<'a> FromRequest<'a> for QueryResultFormat {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use databend_common_expression::DataField;
     use databend_common_expression::types::DataType;
+    use databend_common_meta_store::LocalMetaService;
+    use databend_meta_runtime::DatabendRuntime;
+    use jwt_simple::prelude::Claims;
+    use jwt_simple::prelude::Duration;
+    use jwt_simple::prelude::ECDSAP256KeyPairLike;
+    use jwt_simple::prelude::ES256KeyPair;
     use parking_lot::Mutex;
     use poem::Endpoint;
+    use serde_json::json;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::body_json;
+    use wiremock::matchers::header;
+    use wiremock::matchers::method;
+    use wiremock::matchers::path;
 
     use super::*;
     use crate::servers::http::v1::query::HttpQueryRequest;
+    use crate::test_kits::ConfigBuilder;
     use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_heartbeat_forwards_auth_method_and_client_ip() -> anyhow::Result<()> {
+        let meta = LocalMetaService::new_testing::<DatabendRuntime>("heartbeat").await?;
+        let mut config = ConfigBuilder::create().build();
+        config.meta.endpoints = meta.get_cached_endpoints().await?;
+        let fixture = TestFixture::setup_with_config(&config).await?;
+        let server = MockServer::start().await;
+        let mut peer = config.clone();
+        peer.query.node_id = "heartbeat-peer".to_string();
+        peer.query.common.flight_api_address = "127.0.0.1:9091".to_string();
+        peer.query.common.http_handler_port = server.address().port();
+        let version = GlobalConfig::version();
+        let meta_store = ClusterDiscovery::create_meta_client(&peer, version).await?;
+        let discovery = ClusterDiscovery::try_create(&peer, version, meta_store).await?;
+        discovery.register_to_metastore(&peer).await?;
+
+        let key_pair = ES256KeyPair::generate();
+        let public_key = STANDARD.encode(key_pair.public_key().to_der()?);
+        fixture
+            .execute_command(
+                "CREATE NETWORK POLICY heartbeat_policy ALLOWED_IP_LIST=('192.0.2.1/32')",
+            )
+            .await?;
+        fixture
+            .execute_command(&format!("CREATE USER heartbeat_user IDENTIFIED WITH key_pair BY '{public_key}' WITH SET NETWORK POLICY='heartbeat_policy'"))
+            .await?;
+        let token =
+            key_pair.sign(Claims::create(Duration::from_mins(5)).with_subject("heartbeat_user"))?;
+        let authorization = format!("Bearer {token}");
+        let body =
+            json!({"node_to_queries": {"heartbeat-peer": ["active-query", "finished-query"]}});
+        Mock::given(method("POST"))
+            .and(path("/v1/session/heartbeat"))
+            .and(header(http::header::AUTHORIZATION, authorization.as_str()))
+            .and(header(HEADER_AUTH_METHOD, "keypair"))
+            .and(header("x-real-ip", "192.0.2.1"))
+            .and(body_json(&body))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"queries_to_remove": ["finished-query"]})),
+            )
+            .mount(&server)
+            .await;
+
+        let ep = Route::new().nest("/v1", query_route());
+        let response = ep
+            .call(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/v1/session/heartbeat".parse()?)
+                    .content_type("application/json")
+                    .header(http::header::AUTHORIZATION, authorization)
+                    .header(HEADER_AUTH_METHOD, "keypair")
+                    .header("x-forwarded-for", "192.0.2.1, 198.51.100.1")
+                    .header("cf-connecting-ip", "198.51.100.2")
+                    .body(serde_json::to_vec(&body)?),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: HeartBeatResponse = response.into_body().into_json().await?;
+        assert_eq!(response.queries_to_remove, ["finished-query"]);
+        Ok(())
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_initial_page_error_closes_registered_query() -> anyhow::Result<()> {

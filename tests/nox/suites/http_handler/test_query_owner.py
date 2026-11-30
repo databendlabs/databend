@@ -12,6 +12,8 @@ from contextlib import contextmanager
 import pytest
 import requests
 
+from .test_key_pair_auth import generate_ec_key_pair, sign_jwt
+
 BASE_URL = "http://localhost:8000"
 PASSWORD = "query_owner_password"
 SESSION_ID = "X-DATABEND-SESSION-ID"
@@ -274,6 +276,46 @@ def test_heartbeat_query_owner(users, remote, mode):
                 assert heartbeat(other, [query]) == [query["id"]]
             assert heartbeat(owner, [query]) == []
             assert state(owner, query, base_url)["state"] == "Running"
+
+
+def test_forwarded_heartbeat_with_key_pair_and_network_policy():
+    with client(("root", "")) as root, client(None) as owner:
+        remote_url = query_node(root, remote=True)
+        suffix = uuid.uuid4().hex
+        username = f"heartbeat_user_{suffix}"
+        policy = f"heartbeat_policy_{suffix}"
+        private_key, public_key = generate_ec_key_pair()
+        command(
+            root, f"CREATE NETWORK POLICY {policy} ALLOWED_IP_LIST=('192.0.2.1/32')"
+        )
+        try:
+            command(
+                root,
+                f"CREATE USER '{username}' IDENTIFIED WITH key_pair BY '{public_key}' "
+                f"WITH SET NETWORK POLICY='{policy}'",
+            )
+            command(root, f"GRANT SELECT ON *.* TO '{username}'")
+            owner.headers.update(
+                {
+                    "Authorization": f"Bearer {sign_jwt(private_key, username)}",
+                    "X-DATABEND-AUTH-METHOD": "keypair",
+                    "X-Forwarded-For": "192.0.2.1, 198.51.100.1",
+                }
+            )
+            with running_query(
+                owner, remote_url, sql="SELECT * FROM numbers(100)", result_timeout=3
+            ) as query:
+                missing = {"id": f"missing_{suffix}", "node_id": query["node_id"]}
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    assert heartbeat(owner, [query, missing]) == [missing["id"]]
+                    time.sleep(0.5)
+                response = request(owner, "GET", query["next_uri"], remote_url)
+                response.raise_for_status()
+                assert response.json()["data"], response.text
+        finally:
+            command(root, f"DROP USER IF EXISTS '{username}'")
+            command(root, f"DROP NETWORK POLICY {policy}")
 
 
 @pytest.mark.parametrize("remote", [False, True], ids=["local", "forwarded"])
