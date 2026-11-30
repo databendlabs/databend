@@ -4,7 +4,10 @@ Tracking discussion: <https://github.com/databendlabs/databend/issues/21043>.
 
 ## Protocol
 
-Submit SQL using existing Basic, JWT, key-pair or native session authentication.
+Submit SQL using Basic, JWT, or key-pair authentication. `/v1/session/login`
+can validate connection settings and negotiate result formats, but no longer
+issues session credentials. Continue sending the original credentials on requests
+that do not use a query token.
 A created query returns an opaque token in `X-DATABEND-QUERY-TOKEN`, for both JSON
 and Arrow results. Neither the JSON body nor Arrow schema metadata contains a
 `query_token` field. Clients detect support by the response header; older clients
@@ -35,9 +38,9 @@ Query-token authentication is restricted to:
 | GET or POST | `/v1/query/:id/final` |
 | GET or POST | `/v1/query/:id/kill` |
 
-It cannot submit SQL, log in/out, refresh sessions, heartbeat, upload data or
-access metadata APIs. Session/temporary-table keepalive uses existing credentials;
-query-token requests do not refresh the client session's Meta handle.
+It cannot submit SQL, log in or out, heartbeat, upload data, or access metadata
+APIs. Session and temporary-table keepalive uses the original credentials;
+query-token requests do not extend the client session's Meta handle.
 
 Only initial submission and eligible submission retries return the token header.
 State, page (including page zero/retries), final and kill never return it. An absent
@@ -103,8 +106,7 @@ Clients that do not use query tokens get query-scoped access from a credential
 binding. On submission with a password, JWT or key-pair credential, the server
 stores an HMAC (per-process random key) of the requested tenant,
 `X-DATABEND-AUTH-METHOD` and the exact `Authorization` header in the query record;
-the credential itself is not retained. Native session tokens are not bound: they
-are cheap to verify and must keep honoring explicit logout.
+the credential itself is not retained.
 
 If a user-level or applicable global network policy applies at submission, the
 binding also records the effective client IPv4 address used by ordinary

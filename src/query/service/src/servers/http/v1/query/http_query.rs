@@ -82,6 +82,7 @@ use crate::servers::http::v1::QueryResponse;
 use crate::servers::http::v1::QueryStats;
 use crate::servers::http::v1::http_query_handlers::ArrowFeatures;
 use crate::servers::http::v1::http_query_handlers::QueryResponseSettings;
+use crate::servers::http::v1::session::apply_session_settings;
 use crate::sessions::QueryAffect;
 use crate::sessions::Session;
 use crate::sessions::TableContextCluster;
@@ -474,19 +475,7 @@ impl HttpSessionConf {
         let query_id = &http_ctx.query_id;
         let http_query_manager = HttpQueryManager::instance();
         if let Some(conf_settings) = &self.settings {
-            let settings = session.get_settings();
-            for (k, v) in conf_settings {
-                settings
-                    .set_setting(k.to_string(), v.to_string())
-                    .or_else(|e| {
-                        if e.code() == ErrorCode::UNKNOWN_VARIABLE {
-                            warn!("Unknown session setting ignored: {}", k);
-                            Ok(())
-                        } else {
-                            Err(e)
-                        }
-                    })?;
-            }
+            apply_session_settings(&session.get_settings(), conf_settings)?;
         }
         if let Some(catalog) = &self.catalog {
             if !catalog.is_empty() {

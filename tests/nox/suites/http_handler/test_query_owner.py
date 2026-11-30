@@ -65,7 +65,7 @@ def users():
 @contextmanager
 def owner_client(auth, mode):
     with client(auth) as session:
-        if mode in ("cookie", "token"):
+        if mode == "cookie":
             session.cookies.set("cookie_enabled", "true")
         elif mode == "header":
             session.headers["X-DATABEND-CLIENT-CAPS"] = "session_header"
@@ -81,11 +81,6 @@ def owner_client(auth, mode):
                 session.headers["X-DATABEND-SESSION"] = response.headers[
                     "X-DATABEND-SESSION"
                 ]
-            if mode == "token":
-                session.auth = None
-                session.headers["Authorization"] = (
-                    f"Bearer {body['tokens']['session_token']}"
-                )
         yield session
 
 
@@ -140,7 +135,7 @@ def assert_denied(response, owner_name, session_id):
     assert "expected" not in response.text, response.text
 
 
-@pytest.mark.parametrize("mode", ["none", "cookie", "header", "worksheet", "token"])
+@pytest.mark.parametrize("mode", ["none", "cookie", "header", "worksheet"])
 @pytest.mark.parametrize("kill_method", ["GET", "POST"])
 def test_query_owner(users, mode, kill_method):
     owner_auth, other_auth = users
@@ -256,7 +251,7 @@ def query_node(root, remote):
 
 
 @pytest.mark.parametrize("remote", [False, True], ids=["local", "forwarded"])
-@pytest.mark.parametrize("mode", ["none", "cookie", "header", "worksheet", "token"])
+@pytest.mark.parametrize("mode", ["none", "cookie", "header", "worksheet"])
 def test_heartbeat_query_owner(users, remote, mode):
     owner_auth, other_auth = users
     with (

@@ -182,7 +182,7 @@ arrow-array = { version = "58.4.0" }
 arrow-buffer = { version = "58.4.0" }
 arrow-cast = { version = "58.4.0", features = ["prettyprint"] }
 arrow-data = { version = "58.4.0" }
-arrow-flight = { version = "58.4.0", features = ["flight-sql-experimental", "tls-ring"] }
+arrow-flight = { version = "58.4.0", features = ["tls-ring"] }
 arrow-ipc = { version = "58.4.0", features = ["lz4", "zstd"] }
 arrow-json = { version = "58.4.0" }
 arrow-ord = { version = "58.4.0" }

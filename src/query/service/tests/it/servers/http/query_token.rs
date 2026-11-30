@@ -256,7 +256,6 @@ async fn test_query_token_scope_and_auth_dispatch() -> anyhow::Result<()> {
     for uri in [
         "/v1/query",
         "/v1/session/login",
-        "/v1/session/refresh",
         "/v1/session/logout",
         "/v1/session/heartbeat",
         "/v1/verify",
@@ -271,8 +270,8 @@ async fn test_query_token_scope_and_auth_dispatch() -> anyhow::Result<()> {
         .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
-    // This token is not a JWT or a native session/refresh token; dispatch is
-    // explicit, and Basic authentication cannot masquerade as a query token.
+    // Dispatch is explicit: JWT and Basic authentication cannot masquerade
+    // as query-token authentication.
     // The former spelling is not an alias for the explicit query-token method.
     for method in [None, Some("query")] {
         let mut headers = token_headers(token);
@@ -692,7 +691,7 @@ async fn test_query_token_tenant_and_session_isolation() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_sandbox_owner_with_legacy_auth() -> anyhow::Result<()> {
+async fn test_sandbox_owner_with_basic_auth() -> anyhow::Result<()> {
     let mut config = ConfigBuilder::create().build();
     config.query.common.internal_enable_sandbox_tenant = true;
     let _fixture = TestFixture::setup_with_config(&config).await?;
@@ -707,23 +706,7 @@ async fn test_sandbox_owner_with_legacy_auth() -> anyhow::Result<()> {
         HEADER_SESSION,
         client_session_header("sandbox-legacy-session"),
     );
-    let login = request(
-        &ep,
-        Method::POST,
-        "/v1/session/login",
-        session.clone(),
-        json!({}),
-    )
-    .await;
-    assert_eq!(login.status(), StatusCode::OK);
-    let login: serde_json::Value = login.into_body().into_json().await?;
-    let token = login["tokens"]["session_token"].as_str().unwrap();
-    session.insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {token}").parse()?,
-    );
-
-    for (method, headers) in [("basic", basic), ("session", session)] {
+    for (method, headers) in [("stateless", basic), ("session", session)] {
         // Mirror the HTTP sqllogictest flow: SET returns session settings that
         // are sent back in the next query body, but never on follow-up GETs.
         let response = request(

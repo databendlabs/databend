@@ -34,7 +34,6 @@ use databend_common_catalog::session_type::SessionType;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_meta_app::principal::user_token::TokenType;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_metrics::http::metrics_incr_http_response_errors_count;
 use databend_enterprise_resources_management::ResourcesManagement;
@@ -85,7 +84,6 @@ use crate::servers::http::v1::HttpQueryContext;
 use crate::servers::http::v1::HttpQueryManager;
 use crate::servers::http::v1::HttpSessionConf;
 use crate::servers::http::v1::QueryResponse;
-use crate::servers::http::v1::SessionClaim;
 use crate::servers::login_history::LoginEventType;
 use crate::servers::login_history::LoginHandler;
 use crate::servers::login_history::LoginHistory;
@@ -98,7 +96,6 @@ const TRACE_PARENT: &str = "traceparent";
 pub enum EndpointKind {
     Login,
     Logout,
-    Refresh,
     HeartBeat,
     StartQuery,
     PollQuery,
@@ -112,10 +109,6 @@ pub enum EndpointKind {
 }
 
 impl EndpointKind {
-    /// avoid the cost of get user from meta
-    pub fn need_user_info(&self) -> bool {
-        !matches!(self, EndpointKind::NoAuth | EndpointKind::PollQuery)
-    }
     pub fn may_need_sticky(&self) -> bool {
         matches!(
             self,
@@ -125,30 +118,6 @@ impl EndpointKind {
                 | EndpointKind::HeartBeat
                 | EndpointKind::Catalog
         )
-    }
-    pub fn require_databend_token_type(&self) -> Result<Option<TokenType>> {
-        match self {
-            EndpointKind::Verify | EndpointKind::NoAuth => Ok(None),
-            EndpointKind::Refresh => Ok(Some(TokenType::Refresh)),
-            EndpointKind::StartQuery
-            | EndpointKind::PollQuery
-            | EndpointKind::Logout
-            | EndpointKind::SystemInfo
-            | EndpointKind::HeartBeat
-            | EndpointKind::StreamingLoad
-            | EndpointKind::UploadToStage
-            | EndpointKind::Metadata
-            | EndpointKind::Catalog => {
-                if GlobalConfig::instance().query.common.management_mode {
-                    Ok(None)
-                } else {
-                    Ok(Some(TokenType::Session))
-                }
-            }
-            EndpointKind::Login => Err(ErrorCode::AuthenticateFailure(format!(
-                "Invalid token usage: databend token cannot be used for {self:?}",
-            ))),
-        }
     }
 }
 
@@ -256,7 +225,7 @@ fn get_credential(
             "Authentication error: no authorization header provided",
         ))
     } else {
-        get_credential_from_header(&std_auth_headers, client_ip, endpoint_kind, is_keypair)
+        get_credential_from_header(&std_auth_headers, client_ip, is_keypair)
     }
 }
 
@@ -316,7 +285,6 @@ fn decode_client_session(
 fn get_credential_from_header(
     std_auth_headers: &[&HeaderValue],
     client_ip: Option<String>,
-    endpoint_kind: EndpointKind,
     is_keypair: bool,
 ) -> Result<Credential> {
     let value = &std_auth_headers[0];
@@ -341,16 +309,7 @@ fn get_credential_from_header(
         match Bearer::decode(value) {
             Some(bearer) => {
                 let token = bearer.token().to_string();
-                if SessionClaim::is_databend_token(&token) {
-                    if let Some(t) = endpoint_kind.require_databend_token_type()? {
-                        if t != SessionClaim::get_type(&token)? {
-                            return Err(ErrorCode::AuthenticateFailure(
-                                "Authentication error: incorrect token type for this endpoint",
-                            ));
-                        }
-                    }
-                    Ok(Credential::DatabendToken { token })
-                } else if is_keypair {
+                if is_keypair {
                     Ok(Credential::KeyPair { token, client_ip })
                 } else {
                     Ok(Credential::Jwt { token, client_ip })
@@ -460,8 +419,6 @@ impl<E> HTTPSessionEndpoint<E> {
         }
         // Compute against the tenant requested before authentication: a follow-up
         // repeats the submission's request, not its resolved (e.g. JWT) tenant.
-        // Native session tokens are not bound: they are cheap to verify and
-        // must keep honoring explicit logout.
         let credential_binding = match (&credential, self.endpoint_kind) {
             (
                 Credential::Password { .. } | Credential::Jwt { .. } | Credential::KeyPair { .. },
@@ -500,7 +457,7 @@ impl<E> HTTPSessionEndpoint<E> {
             None => None,
         };
         let is_bound_query = bound_query.is_some();
-        let (user_name, authed_client_session_id, authenticated_query) =
+        let (user_name, query_session_id, authenticated_query) =
             if let Credential::QueryToken { query_id, token } = &credential {
                 // Retain exactly the object whose capability was verified. A
                 // second lookup here could bind authorization to a reused ID.
@@ -527,21 +484,14 @@ impl<E> HTTPSessionEndpoint<E> {
                 session.set_current_tenant(query.owner_tenant.clone())?;
                 (query.user_name.clone(), None, Some(query))
             } else {
-                let (user_name, client_session_id) = self
-                    .auth_manager
-                    .auth(
-                        &mut session,
-                        &credential,
-                        self.endpoint_kind.need_user_info(),
-                    )
-                    .await?;
+                let user_name = self.auth_manager.auth(&mut session, &credential).await?;
                 let query = if matches!(self.endpoint_kind, EndpointKind::PollQuery) {
                     req.raw_path_param("id")
                         .and_then(|id| HttpQueryManager::instance().get_query(id))
                 } else {
                     None
                 };
-                (user_name, client_session_id, query)
+                (user_name, None, query)
             };
         login_history.user_name = user_name.clone();
         let authenticated_tenant = session.get_current_tenant();
@@ -566,7 +516,7 @@ impl<E> HTTPSessionEndpoint<E> {
             );
         }
 
-        if let (Some(id1), Some(c)) = (&authed_client_session_id, &client_session) {
+        if let (Some(id1), Some(c)) = (&query_session_id, &client_session) {
             if *id1 != c.header.id {
                 return Err(ErrorCode::AuthenticateFailure(format!(
                     "Session ID mismatch: token session ID '{}' does not match header session ID '{}'",

@@ -106,10 +106,9 @@ impl UserApiProvider {
         self.check_login(tenant, user_info, client_ip).await
     }
 
-    /// The user of a request that authenticates it and writes nothing back from it: a login, or
-    /// a request with a session token. The user may come from the watched copy, see `user` in
-    /// `cache.meta_service_caches`, and lag a change by the watch delay. A user with a password
-    /// policy is read from meta-service, so that its login failures are all counted.
+    /// Reads the user for login. The user may come from the watched copy (`user` in
+    /// `cache.meta_service_caches`) and lag a change by the watch delay. A user with a password
+    /// policy is read from meta-service so that its login failures are all counted.
     #[async_backtrace::framed]
     pub async fn get_auth_user(&self, tenant: &Tenant, user: UserIdentity) -> Result<UserInfo> {
         match self.configured_user_info(&user) {

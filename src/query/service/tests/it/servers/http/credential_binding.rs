@@ -188,15 +188,6 @@ fn with_session(mut headers: HeaderMap, session_id: Option<&str>) -> HeaderMap {
     headers
 }
 
-fn bearer(token: &str) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
-    );
-    headers
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn test_credential_binding_stays_in_client_session() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
@@ -239,64 +230,26 @@ async fn test_credential_binding_stays_in_client_session() -> anyhow::Result<()>
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_credential_binding_with_session_token() -> anyhow::Result<()> {
+async fn test_query_token_method_does_not_fall_back_to_credential_binding() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
     let ep = create_endpoint()?;
-    let login = request(
-        &ep,
-        Method::POST,
-        "/v1/session/login",
-        with_session(basic_headers("root", ""), None),
-        json!({}),
-    )
-    .await;
-    assert_eq!(login.status(), StatusCode::OK);
-    let login: serde_json::Value = login.into_body().into_json().await?;
-    let session_id = login["session_id"].as_str().unwrap().to_string();
-    let session_token = login["tokens"]["session_token"].as_str().unwrap();
-    let refresh_token = login["tokens"]["refresh_token"].as_str().unwrap();
-    let in_session = |headers: HeaderMap| with_session(headers, Some(&session_id));
-
-    let result = start(&ep, in_session(bearer(session_token))).await?;
+    create_admin_user(&ep, "binding_explicit_user", "before", "").await?;
+    let mut headers = with_session(
+        basic_headers("binding_explicit_user", "before"),
+        Some("binding-explicit"),
+    );
+    let result = start(&ep, headers.clone()).await?;
     let uri = format!("/v1/query/{}", result.id);
-
-    // Native session tokens are not bound: polling keeps using ordinary
-    // verification, so a refreshed token works and explicit logout revokes.
-    let refresh = request(
+    admin_sql(
         &ep,
-        Method::POST,
-        "/v1/session/refresh",
-        in_session(bearer(refresh_token)),
-        json!({}),
+        "ALTER USER binding_explicit_user IDENTIFIED BY 'after'",
     )
-    .await;
-    assert_eq!(refresh.status(), StatusCode::OK);
-    let refresh: serde_json::Value = refresh.into_body().into_json().await?;
-    let refreshed = refresh["tokens"]["session_token"].as_str().unwrap();
-    assert_eq!(
-        get(&ep, &uri, in_session(bearer(refreshed))).await,
-        StatusCode::OK
-    );
+    .await?;
+    assert_eq!(get(&ep, &uri, headers.clone()).await, StatusCode::OK);
 
-    // An explicit query-token request never falls back to the binding, even
-    // when Authorization equals the submission credential.
-    let mut explicit = in_session(bearer(session_token));
-    explicit.insert(HEADER_AUTH_METHOD, HeaderValue::from_static("query-token"));
-    assert_eq!(get(&ep, &uri, explicit).await, StatusCode::UNAUTHORIZED);
-
-    let logout = request(
-        &ep,
-        Method::POST,
-        "/v1/session/logout",
-        in_session(bearer(session_token)),
-        json!({}),
-    )
-    .await;
-    assert_eq!(logout.status(), StatusCode::OK);
-    assert_eq!(
-        get(&ep, &uri, in_session(bearer(session_token))).await,
-        StatusCode::UNAUTHORIZED
-    );
+    // Explicit query-token authentication must reject the same bound credential.
+    headers.insert(HEADER_AUTH_METHOD, HeaderValue::from_static("query-token"));
+    assert_eq!(get(&ep, &uri, headers).await, StatusCode::UNAUTHORIZED);
     Ok(())
 }
 

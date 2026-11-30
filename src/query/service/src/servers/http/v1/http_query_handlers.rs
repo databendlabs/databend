@@ -101,7 +101,6 @@ use crate::servers::http::v1::login_handler;
 use crate::servers::http::v1::logout_handler;
 use crate::servers::http::v1::query::Progresses;
 use crate::servers::http::v1::query::blocks_serializer::BlocksSerializer;
-use crate::servers::http::v1::refresh_handler;
 use crate::servers::http::v1::roles::list_roles_handler;
 use crate::servers::http::v1::streaming_load_handler;
 use crate::servers::http::v1::upload_to_stage;
@@ -939,9 +938,7 @@ struct HeartBeatResponse {
     queries_to_remove: Vec<String>,
 }
 
-/// /v1/session/heartbeat are used for 2 purpose:
-/// 1. heartbeat to avoid session token/temp table expire
-/// 2. heartbeat to avoid result timeout of queries in this session
+/// Keeps temporary tables and query results from timing out.
 #[poem::handler]
 #[async_backtrace::framed]
 pub async fn heartbeat_handler(
@@ -1089,11 +1086,6 @@ pub fn query_route() -> Route {
             "/session/logout",
             post(logout_handler),
             EndpointKind::Logout,
-        ),
-        (
-            "/session/refresh",
-            post(refresh_handler),
-            EndpointKind::Refresh,
         ),
         (
             "/session/heartbeat",
@@ -1514,23 +1506,7 @@ mod tests {
         let _fixture = TestFixture::setup().await?;
         let ep = Route::new().nest("/v1", query_route());
         let missing_basic = capture_context("Basic cm9vdDo=", false).await?;
-        let login = ep
-            .call(
-                Request::builder()
-                    .method(poem::http::Method::POST)
-                    .uri("/v1/session/login".parse()?)
-                    .header("authorization", "Basic cm9vdDo=")
-                    .header(HEADER_CLIENT_CAPABILITIES, "session_header")
-                    .header("content-type", "application/json")
-                    .body("{}"),
-            )
-            .await?;
-        assert_eq!(login.status(), StatusCode::OK);
-        let login: serde_json::Value = login.into_body().into_json().await?;
-        let session_token = login["tokens"]["session_token"].as_str().unwrap();
-        let missing_session = capture_context(&format!("Bearer {session_token}"), false).await?;
         assert!(missing_basic.authenticated_query.is_none());
-        assert!(missing_session.authenticated_query.is_none());
         let original = submit(&ep, 2).await?;
         let basic = capture_context("Basic cm9vdDo=", false).await?;
         let capability = capture_context(&format!("Bearer {original}"), true).await?;
@@ -1589,19 +1565,16 @@ mod tests {
                 assert!(current.check_closed().is_none());
             }
         }
-        // Both credentials authenticated before the query was inserted. Preserve
-        // that not-found result on every endpoint instead of reporting bad auth
-        // or accessing a query that was not present during middleware lookup.
-        for ctx in [&missing_basic, &missing_session] {
-            for suffix in ["", "/page/0", "/final", "/kill"] {
-                let mut req = Request::builder()
-                    .uri(format!("/query/{}{suffix}", old_query.id).parse()?)
-                    .finish();
-                req.extensions_mut().insert(ctx.clone());
-                let response = handlers.call(req).await.err().unwrap();
-                assert_eq!(response.status(), StatusCode::NOT_FOUND);
-                assert!(current.check_closed().is_none());
-            }
+        // Preserve the not-found result from authentication before the query
+        // was inserted; the handlers must not access the newly inserted query.
+        for suffix in ["", "/page/0", "/final", "/kill"] {
+            let mut req = Request::builder()
+                .uri(format!("/query/{}{suffix}", old_query.id).parse()?)
+                .finish();
+            req.extensions_mut().insert(missing_basic.clone());
+            let response = handlers.call(req).await.err().unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(current.check_closed().is_none());
         }
         let mut unbound_capability = capability.clone();
         unbound_capability.authenticated_query = None;
