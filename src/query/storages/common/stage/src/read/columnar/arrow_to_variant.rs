@@ -19,7 +19,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
-use databend_common_expression::types::variant::cast_scalar_to_variant;
+use databend_common_expression::types::variant::try_cast_scalar_to_variant;
 
 pub fn read_record_batch_to_variant_column(
     record_batch: RecordBatch,
@@ -34,7 +34,7 @@ pub fn read_record_batch_to_variant_column(
     }
     let column = Column::Tuple(columns);
     for scalar in column.iter() {
-        cast_scalar_to_variant(scalar, tz, &mut builder.data, Some(typ));
+        try_cast_scalar_to_variant(scalar, tz, &mut builder.data, Some(typ))?;
         builder.commit_row()
     }
     Ok(())
