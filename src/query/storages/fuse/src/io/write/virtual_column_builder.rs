@@ -1537,7 +1537,12 @@ mod tests {
         VariantType::from_data(
             values
                 .iter()
-                .map(|value| jsonb::parse_value(value.as_bytes()).unwrap().to_vec())
+                .map(|value| {
+                    jsonb::parse_value(value.as_bytes())
+                        .unwrap()
+                        .to_vec()
+                        .unwrap()
+                })
                 .collect::<Vec<_>>(),
         )
     }
