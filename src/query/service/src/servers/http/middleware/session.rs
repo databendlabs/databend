@@ -207,26 +207,30 @@ fn get_credential(
 /// please note that when it comes with network policy, we need make sure the incoming
 /// traffic comes from a trustworthy proxy instance.
 fn get_client_ip(req: &Request) -> Option<String> {
-    let headers = ["X-Real-IP", "X-Forwarded-For", "CF-Connecting-IP"];
-    for &header in headers.iter() {
-        if let Some(value) = req.headers().get(header) {
-            if let Ok(mut ip_str) = value.to_str() {
-                if header == "X-Forwarded-For" {
-                    ip_str = ip_str.split(',').next().unwrap_or("");
-                }
-                return Some(ip_str.to_string());
-            }
+    get_proxy_client_ip(req.headers())
+        .map(str::to_owned)
+        .or_else(|| get_connection_ip(req))
+}
+
+fn get_proxy_client_ip(headers: &HeaderMap) -> Option<&str> {
+    for name in ["X-Real-IP", "X-Forwarded-For", "CF-Connecting-IP"] {
+        if let Some(ip) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            return if name == "X-Forwarded-For" {
+                ip.split(',').next()
+            } else {
+                Some(ip)
+            };
         }
     }
+    None
+}
 
-    // fallback to the connection's remote address, take care
-    let client_ip = match req.remote_addr().0 {
+fn get_connection_ip(req: &Request) -> Option<String> {
+    match req.remote_addr().0 {
         Addr::SocketAddr(addr) => Some(addr.ip().to_string()),
         Addr::Custom(..) => Some("127.0.0.1".to_string()),
         _ => None,
-    };
-
-    client_ip
+    }
 }
 
 fn network_policy_applies(session: &Session) -> bool {
@@ -534,6 +538,15 @@ async fn forward_request(mut req: Request, node: Arc<NodeInfo>) -> PoemResult<Re
     let body = req.take_body().into_bytes().await?;
     let mut headers = req.headers().clone();
     headers.remove(http::header::HOST);
+    // Without a proxy IP, the peer must use the client's address, not ours.
+    if get_proxy_client_ip(&headers).is_none()
+        && let Some(client_ip) = get_connection_ip(&req)
+    {
+        headers.insert(
+            "x-real-ip",
+            HeaderValue::from_str(&client_ip).map_err(poem::error::BadRequest)?,
+        );
+    }
     forward_request_with_body(
         node,
         &req.uri().to_string(),
@@ -910,17 +923,75 @@ pub async fn json_response<E: Endpoint>(next: E, req: Request) -> PoemResult<Res
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use databend_common_exception::ErrorCode;
+    use databend_meta_client::types::NodeInfo;
     use poem::Request;
+    use poem::Server;
+    use poem::endpoint::make;
     use poem::http::HeaderMap;
     use poem::http::StatusCode;
+    use poem::listener::TcpAcceptor;
+    use tokio::net::TcpListener;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::path;
 
     use super::auth_error_response;
+    use super::forward_request;
     use crate::servers::http::middleware::session::get_client_ip;
     use crate::servers::http::middleware::session::get_request_info;
     use crate::servers::http::middleware::session::sanitize_request_headers;
     use crate::servers::login_history::LoginEventType;
     use crate::servers::login_history::LoginHistory;
+    use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_forward_request_preserves_client_ip() -> anyhow::Result<()> {
+        let _fixture = TestFixture::setup().await?;
+        let peer = MockServer::start().await;
+        Mock::given(path("/v1/query"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&peer)
+            .await;
+        let node = Arc::new(NodeInfo::create(
+            "forward-peer".to_string(),
+            String::new(),
+            peer.address().to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/query", listener.local_addr()?);
+        let server = Server::new_with_acceptor(TcpAcceptor::from_tokio(listener)?);
+        let endpoint = make(move |req| forward_request(req, node.clone()));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let proxy_ips = "192.0.2.1, 198.51.100.1";
+        tokio::select! {
+            result = server.run(endpoint) => anyhow::bail!("ingress server exited: {result:?}"),
+            result = async {
+                client.get(&url).send().await?.error_for_status()?;
+                client.get(&url).header("x-forwarded-for", proxy_ips).send().await?.error_for_status()?;
+                Ok::<_, reqwest::Error>(())
+            } => result?,
+        }
+
+        let requests = peer.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].headers["x-real-ip"], "127.0.0.1");
+        assert!(!requests[1].headers.contains_key("x-real-ip"));
+        assert_eq!(requests[1].headers["x-forwarded-for"], proxy_ips);
+        Ok(())
+    }
 
     #[test]
     fn test_authentication_failure_still_records_login_failure() {
