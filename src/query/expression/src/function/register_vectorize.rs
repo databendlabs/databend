@@ -88,9 +88,9 @@ pub fn vectorize_1_arg_with_policy<I1: AccessType, O: ReturnType>(
         }
         Value::Column(arg1) => {
             let Some(active_rows) = policy.active_rows(ctx) else {
-                let generics = ctx.generics.to_vec();
+                let generics = ctx.generics;
                 let iter = I1::iter_column(&arg1).map(|arg1| func(arg1, ctx));
-                let col = O::column_from_iter(iter, &generics);
+                let col = O::column_from_iter(iter, generics);
                 return Value::Column(col);
             };
 
@@ -137,9 +137,9 @@ pub fn vectorize_2_arg_with_policy<I1: AccessType, I2: AccessType, O: ReturnType
         }
         (Value::Scalar(arg1), Value::Column(arg2)) => {
             let active_rows = policy.active_rows(ctx);
-            let generics = ctx.generics.to_vec();
+            let generics = ctx.generics;
             if let Some(active_rows) = active_rows {
-                let mut builder = O::create_builder(ctx.num_rows, &generics);
+                let mut builder = O::create_builder(ctx.num_rows, generics);
                 for (index, arg2) in I2::iter_column(&arg2).enumerate() {
                     if active_rows.get_bit(index) {
                         let arg1 = I1::to_scalar_ref(&arg1);
@@ -155,15 +155,15 @@ pub fn vectorize_2_arg_with_policy<I1: AccessType, I2: AccessType, O: ReturnType
                     let arg1 = I1::to_scalar_ref(&arg1);
                     func(arg1, arg2, ctx)
                 });
-                let col = O::column_from_iter(iter, &generics);
+                let col = O::column_from_iter(iter, generics);
                 Value::Column(col)
             }
         }
         (Value::Column(arg1), Value::Scalar(arg2)) => {
             let active_rows = policy.active_rows(ctx);
-            let generics = ctx.generics.to_vec();
+            let generics = ctx.generics;
             if let Some(active_rows) = active_rows {
-                let mut builder = O::create_builder(ctx.num_rows, &generics);
+                let mut builder = O::create_builder(ctx.num_rows, generics);
                 for (index, arg1) in I1::iter_column(&arg1).enumerate() {
                     if active_rows.get_bit(index) {
                         let arg2 = I2::to_scalar_ref(&arg2);
@@ -179,15 +179,15 @@ pub fn vectorize_2_arg_with_policy<I1: AccessType, I2: AccessType, O: ReturnType
                     let arg2 = I2::to_scalar_ref(&arg2);
                     func(arg1, arg2, ctx)
                 });
-                let col = O::column_from_iter(iter, &generics);
+                let col = O::column_from_iter(iter, generics);
                 Value::Column(col)
             }
         }
         (Value::Column(arg1), Value::Column(arg2)) => {
             let active_rows = policy.active_rows(ctx);
-            let generics = ctx.generics.to_vec();
+            let generics = ctx.generics;
             if let Some(active_rows) = active_rows {
-                let mut builder = O::create_builder(ctx.num_rows, &generics);
+                let mut builder = O::create_builder(ctx.num_rows, generics);
                 for (index, (arg1, arg2)) in I1::iter_column(&arg1)
                     .zip(I2::iter_column(&arg2))
                     .enumerate()
@@ -204,7 +204,7 @@ pub fn vectorize_2_arg_with_policy<I1: AccessType, I2: AccessType, O: ReturnType
                 let iter = I1::iter_column(&arg1)
                     .zip(I2::iter_column(&arg2))
                     .map(|(arg1, arg2)| func(arg1, arg2, ctx));
-                let col = O::column_from_iter(iter, &generics);
+                let col = O::column_from_iter(iter, generics);
                 Value::Column(col)
             }
         }
@@ -223,7 +223,7 @@ pub fn vectorize_3_arg<I1: AccessType, I2: AccessType, I3: AccessType, O: Return
     + Sync,
 ) -> impl VectorizedFn3<I1, I2, I3, O> {
     move |arg1, arg2, arg3, ctx| {
-        let generics = ctx.generics.to_vec();
+        let generics = ctx.generics;
 
         let input_all_scalars =
             arg1.as_scalar().is_some() && arg2.as_scalar().is_some() && arg3.as_scalar().is_some();
@@ -235,7 +235,7 @@ pub fn vectorize_3_arg<I1: AccessType, I2: AccessType, I3: AccessType, O: Return
             let arg3 = unsafe { arg3.index_unchecked(index) };
             func(arg1, arg2, arg3, ctx)
         });
-        let col = O::column_from_iter(iter, &generics);
+        let col = O::column_from_iter(iter, generics);
         if input_all_scalars {
             Value::Scalar(unsafe { O::index_column_unchecked_scalar(&col, 0) })
         } else {
@@ -263,7 +263,7 @@ pub fn vectorize_4_arg<
     + Sync,
 ) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
     move |arg1, arg2, arg3, arg4, ctx| {
-        let generics = ctx.generics.to_vec();
+        let generics = ctx.generics;
 
         let input_all_scalars = arg1.as_scalar().is_some()
             && arg2.as_scalar().is_some()
@@ -278,7 +278,7 @@ pub fn vectorize_4_arg<
             let arg4 = unsafe { arg4.index_unchecked(index) };
             func(arg1, arg2, arg3, arg4, ctx)
         });
-        let col = O::column_from_iter(iter, &generics);
+        let col = O::column_from_iter(iter, generics);
         if input_all_scalars {
             Value::Scalar(unsafe { O::index_column_unchecked_scalar(&col, 0) })
         } else {
