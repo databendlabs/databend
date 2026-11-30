@@ -370,8 +370,7 @@ async fn execute_like_prepared_query(
         tracking_payload.io_stats = Some(ctx.get_local_io_stats());
         let _guard = ThreadTracker::tracking(tracking_payload);
 
-        let mut settings = ExecutorSettings::try_create(ctx.clone())?;
-        settings.enable_queries_executor = false;
+        let settings = ExecutorSettings::try_create(ctx.clone())?;
         PipelineCompleteExecutor::from_pipelines(pipelines, settings)?
     };
     ctx.set_executor(executor.get_inner())?;
