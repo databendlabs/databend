@@ -26,10 +26,10 @@ use serde::Serialize;
 
 use crate::FunctionKind;
 use crate::Symbol;
+use crate::cast_plan::resolve_cast_plan;
 use crate::function::Function;
 use crate::function::FunctionID;
 use crate::function::FunctionRegistry;
-use crate::type_check::resolve_cast_function;
 use crate::types::DataType;
 use crate::values::Scalar;
 
@@ -1020,12 +1020,9 @@ impl<Index: ColumnIndex> Expr<Index> {
         match self {
             Expr::ColumnRef(_) | Expr::Constant(_) => true,
             Expr::Cast(cast) => {
-                cast_is_context_independent(
-                    cast.is_try,
-                    cast.expr.data_type(),
-                    &cast.dest_type,
-                    registry,
-                ) && cast.expr.is_context_independent(registry)
+                resolve_cast_plan(cast.expr.data_type(), &cast.dest_type, registry)
+                    .is_some_and(|plan| plan.is_context_independent(registry))
+                    && cast.expr.is_context_independent(registry)
             }
             Expr::FunctionCall(call) => {
                 registry
@@ -1230,36 +1227,6 @@ impl<Index: ColumnIndex> RemoteExpr<Index> {
 pub enum RemoteDefaultExpr {
     RemoteExpr(RemoteExpr),
     Sequence(String),
-}
-
-/// Whether the functions that evaluate a cast do not read [`crate::FunctionContext`].
-/// Follows the cast dispatch of the evaluator, and is false for casts it does not cover.
-fn cast_is_context_independent(
-    is_try: bool,
-    source: &DataType,
-    dest: &DataType,
-    registry: &FunctionRegistry,
-) -> bool {
-    if source == dest || source.matches_physical_type(dest) {
-        return true;
-    }
-    let independent = |dest: &DataType| {
-        resolve_cast_function(None, is_try, source, dest, registry)
-            .map(|call| !registry.is_context_dependent(&call.id))
-    };
-    // A variant is cast with the function that returns a nullable value.
-    if let Some(independent) = independent(dest).or_else(|| independent(&dest.wrap_nullable())) {
-        return independent;
-    }
-    match (source, dest) {
-        (DataType::Nullable(source), dest) => {
-            cast_is_context_independent(is_try, source, dest.remove_nullable_ref(), registry)
-        }
-        (source, DataType::Nullable(dest)) => {
-            cast_is_context_independent(is_try, source, dest, registry)
-        }
-        _ => false,
-    }
 }
 
 #[cfg(test)]

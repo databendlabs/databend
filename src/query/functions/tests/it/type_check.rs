@@ -61,6 +61,41 @@ fn checked_function_to_cast(
 }
 
 #[test]
+fn test_cast_plan_context_independence() {
+    for (source, dest, independent) in [
+        // Timestamp -> Int64 -> UInt64 uses no session settings in either step.
+        (
+            DataType::Timestamp,
+            DataType::Number(NumberDataType::UInt64),
+            true,
+        ),
+        (DataType::Variant.wrap_nullable(), DataType::String, true),
+        (
+            DataType::Variant.wrap_nullable(),
+            DataType::Timestamp,
+            false,
+        ),
+        (DataType::String, DataType::Variant, false),
+    ] {
+        let arg = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: source.clone(),
+            display_name: "arg".to_string(),
+        });
+        for is_try in [false, true] {
+            let cast = type_check::check_cast(None, is_try, arg.clone(), &dest, &BUILTIN_FUNCTIONS)
+                .unwrap();
+            assert_eq!(
+                cast.is_context_independent(&BUILTIN_FUNCTIONS),
+                independent,
+                "{source} -> {dest}, is_try={is_try}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_function_call_to_cast_uses_resolved_cast_function() {
     let cast = checked_function_to_cast("to_int64", &[], DataType::String).unwrap();
     assert_eq!(cast, DataType::Number(NumberDataType::Int64));
