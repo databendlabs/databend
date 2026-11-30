@@ -9,10 +9,12 @@
 ## Pull Requests
 - Allowed PR title types are `rfc`, `feat`, `fix`, `refactor`, `ci`, `docs`, and `chore`; prefer `ci` for test-only or CI-only changes.
 - Optional PR title scopes may contain only lowercase letters, digits, and hyphens, such as `query` or `admin-status`.
-- Follow `PULL_REQUEST_TEMPLATE.md` without changing its structure:
-  - Put everything you want to say under `## Summary`: motivation, key changes, test coverage, linked issues or RFCs, risks. Keep it short.
+- Follow the [PR template](../.github/PULL_REQUEST_TEMPLATE.md) without changing its structure:
+  - Keep `## Summary` concise and clear. Avoid long blocks of prose. Put motivation, changes, tests, links, and risks here. Prefer short bullets for changes and a small table when comparing options, measurements, or test results.
+  - For a behavior change, pick one input or workload and compare the outcome on `main` with the outcome in the PR. If the difference is in the steps rather than the result, a short ASCII diagram can show where the paths diverge. Skip the diagram if a sentence is clearer.
   - Do not add new sections (`## Changes`, `## Implementation`, ...).
-  - In `## Tests` and `## Type of change`, only tick checkboxes. Do not add, remove, or reword items, and do not append text below the list. Describe test files and cases in Summary, including the reason when ticking `No Test`.
+  - In `## Tests`, `## Type of change`, and `## Compatibility`, only tick checkboxes. Do not add, remove, or reword items, and do not append text below the list. Describe test files and cases in Summary, including the reason when ticking `No Test`.
+  - Under `## Harden Review`, keep the visible [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link when creating or editing the PR body. Check `Passed` only after the review is complete and no P0 or P1 issues remain open. Fill in `Models` with the models used, or `None` for a human-only review.
   - In `## AI assistance`, only fill in the existing fields.
 - In Summary, attach screenshots or sample queries when UI, SQL plans, or system tables change, and call out rollout risks such as migrations, config toggles, or backfills.
 - Push the branch to your fork and create the PR into `origin`.
@@ -20,6 +22,7 @@
 - Agent-opened PRs must fill in the "AI assistance" section of the PR template, including the responsible human (`@github-id`) — the author-side owner who has read the diff and can explain the changes during review. See [`AI_POLICY.md`](../AI_POLICY.md).
 - Before requesting review, present the full diff to the responsible human for reading. Do not request review on code no human has read.
 - Hold the automatic Dev CI while iterating on review feedback (e.g., Codex): `gh pr edit <PR> --add-label hold-ci` (applies from the next push; fast checks and review triggers still run; opt-in label workflows such as `ci-cloud` are unaffected).
+- Dependabot PRs start with heavy Dev CI paused even if PR Assistant has not added `hold-ci` yet. Removing the label opts the PR into normal Dev CI; later Dependabot updates do not reapply it.
 - Whenever you add or remove `hold-ci`, say so in your reply to the responsible human: which PR, that heavy CI is paused (so skipped jobs and a failing `ready` check are expected), and that you will remove it once review converges.
 - Resume full CI once review converges, without a new commit: `gh pr edit <PR> --remove-label hold-ci`, then re-run the Dev run for the PR head: `gh run rerun $(gh run list -w Dev -c $(gh pr view <PR> --json headRefOid -q .headRefOid) -L1 --json databaseId -q '.[0].databaseId')`.
 - Mark the PR ready for human review (`gh pr ready <PR>`) only after review converges and full CI passes.
@@ -44,13 +47,25 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 
 ## Type of change
 
-- [ ] Bug Fix (non-breaking change which fixes an issue)
-- [x] New Feature (non-breaking change which adds functionality)
-- [ ] Breaking Change (fix or feature that could cause existing functionality not to work as expected)
-- [ ] Documentation Update
-- [ ] Refactoring
-- [ ] Performance Improvement
-- [ ] Other (please describe):
+- [ ] Bug fix
+- [x] Feature or behavior change
+- [ ] Performance improvement
+- [ ] Refactor or cleanup
+- [ ] Tests, CI, or build
+- [ ] Dependency or tooling update
+- [ ] Documentation
+- [ ] Other — describe in Summary
+
+## Compatibility
+
+- [ ] Breaking change — describe the impact and migration in Summary
+
+## Harden Review
+
+Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Record the result below.
+
+- [ ] Passed (no open P0 or P1 issues)
+- Models: <!-- List the models used, or None for a human-only review. -->
 
 ## AI assistance
 

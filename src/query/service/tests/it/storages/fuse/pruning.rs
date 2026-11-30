@@ -284,6 +284,35 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         filters: Some(parse_to_filters(ctx.clone(), table.clone(), "b = 6")?),
         ..Default::default()
     });
+    // Share the pruning runtime unless it would exceed the query's thread limit.
+    let global = GlobalPruningRuntime::try_instance().unwrap();
+    let workers = global.inner().metrics().num_workers();
+    for (threads, on_global) in [(workers, true), (1, workers == 1)] {
+        // A query context takes the session's settings each time it reads them.
+        let settings = fixture.default_session().get_settings();
+        let max_threads = settings.get_max_threads()?;
+        settings.set_setting("max_threads".to_string(), threads.to_string())?;
+        let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+        let pruner = FusePruner::create(
+            &ctx,
+            fuse_table.get_operator(),
+            table.get_table_info().schema(),
+            &bloom_filter,
+            None,
+            fuse_table.bloom_index_cols(),
+            vec![],
+            HashSet::new(),
+            None,
+        )?;
+        let runtime = pruner.pruning_ctx.pruning_runtime()?;
+        assert_eq!(
+            Arc::ptr_eq(&runtime, &global),
+            on_global,
+            "{threads} threads"
+        );
+        settings.set_setting("max_threads".to_string(), max_threads.to_string())?;
+    }
+
     let ctx = fixture.new_query_ctx().await?;
     let blocks = apply_block_pruning(
         snapshot.clone(),
