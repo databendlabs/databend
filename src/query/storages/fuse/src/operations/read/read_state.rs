@@ -377,26 +377,31 @@ impl ReadState {
             }
         }
         let runtime_filter_column_names: Vec<_> = runtime_filter_column_names.iter().collect();
-        // Runtime filters read the values of their columns, which the plan above the scan may
-        // read only the lengths of.
-        let block_reader = match block_reader.length_only_columns().is_empty() {
-            true => block_reader,
-            false => {
-                let runtime_filter_ids = runtime_filter_column_names
-                    .iter()
-                    .filter_map(|name| original_schema.field_with_name(name).ok())
-                    .map(|field| field.column_id())
-                    .collect::<HashSet<_>>();
-                let columns = block_reader
-                    .length_only_columns()
-                    .difference(&runtime_filter_ids)
-                    .copied()
-                    .collect::<HashSet<_>>();
-                match columns.len() == block_reader.length_only_columns().len() {
-                    true => block_reader,
-                    false => block_reader.with_length_only_columns(columns),
-                }
+        // The columns read only for their lengths: those the plan above the scan reads so, and the
+        // table columns the prewhere filter reads so and the scan does not output (see
+        // `length_only`); not those of the runtime filters, which read their values. The readers
+        // of the stages take them from `block_reader`.
+        let mut length_only_ids = block_reader.length_only_columns().clone();
+        if let Some(prewhere_info) = prewhere_info {
+            let filter = prewhere_info.filter.as_expr(&BUILTIN_FUNCTIONS);
+            let output = prewhere_info.output_columns.project_schema(original_schema);
+            length_only_ids.extend(
+                length_only::length_only_columns(&filter)
+                    .filter(|name| output.field_with_name(name).is_err())
+                    .filter_map(|name| {
+                        Some(original_schema.field_with_name(&name).ok()?.column_id())
+                    }),
+            );
+        }
+        for name in &runtime_filter_column_names {
+            if let Ok(field) = original_schema.field_with_name(name) {
+                length_only_ids.remove(&field.column_id());
             }
+        }
+        let block_reader = if length_only_ids == *block_reader.length_only_columns() {
+            block_reader
+        } else {
+            block_reader.with_length_only_columns(length_only_ids)
         };
         let original_schema = block_reader.original_schema.as_ref();
 
@@ -433,45 +438,6 @@ impl ReadState {
         } else {
             block_reader.change_projection(preread_projection)?
         };
-        // The string columns the prewhere filter reads only the lengths of, and that nothing else
-        // reads (the scan outputs the columns of `output_columns`): their values are not read,
-        // see `length_only`.
-        let length_only_names = prewhere_info
-            .map(|prewhere_info| {
-                let filter = prewhere_info.filter.as_expr(&BUILTIN_FUNCTIONS);
-                let output = prewhere_info.output_columns.project_schema(original_schema);
-                length_only::length_only_columns(&filter)
-                    .filter(|name| {
-                        // A column of the table, not a field of a tuple.
-                        original_schema
-                            .fields()
-                            .iter()
-                            .any(|field| field.name() == name)
-                            && output.field_with_name(name).is_err()
-                            && !runtime_filter_column_names.contains(&name)
-                    })
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
-        // Besides those the plan above the scan reads only the lengths of.
-        let length_only = |reader: Arc<BlockReader>| {
-            let ids = reader
-                .schema()
-                .fields()
-                .iter()
-                .filter(|field| length_only_names.contains(field.name()))
-                .map(|field| field.column_id())
-                .filter(|id| !reader.length_only_columns().contains(id))
-                .collect::<HashSet<_>>();
-            match ids.is_empty() {
-                true => reader,
-                false => {
-                    let ids = ids.union(reader.length_only_columns()).copied().collect();
-                    reader.with_length_only_columns(ids)
-                }
-            }
-        };
-        let prewhere_reader = length_only(prewhere_reader);
         let remain_reader = block_reader.change_projection(remain_projection)?;
         let pre_column_ids = prewhere_reader.schema().to_leaf_column_id_set();
         let remain_column_ids = remain_reader.schema().to_leaf_column_id_set();
@@ -482,9 +448,7 @@ impl ReadState {
         let mut prewhere_fields = prewhere_reader.data_fields();
         let early_conjuncts = staged.as_ref().map(|plan| plan.conjuncts);
         let (early, late_filter) = if let Some(plan) = staged {
-            // A length-only column retained for the later conjuncts is read by them for its
-            // lengths only.
-            let reader = length_only(block_reader.change_projection(plan.projection)?);
+            let reader = block_reader.change_projection(plan.projection)?;
             let schema = reader.data_schema();
             let filter = plan
                 .filter

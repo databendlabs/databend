@@ -156,6 +156,7 @@ impl BlockReader {
         all_field_default_vals: Vec<Scalar>,
         projection: Projection,
         policy: CachePolicy,
+        length_only_columns: Arc<HashSet<ColumnId>>,
     ) -> Result<Arc<BlockReader>> {
         let arrow_schema = Arc::new(original_schema.as_ref().into());
         let (projected_schema, default_vals) = Self::project_schema_and_default_vals(
@@ -235,7 +236,7 @@ impl BlockReader {
             build_encodings,
             parquet_read_schema,
             parquet_name_paths,
-            length_only_columns: Default::default(),
+            length_only_columns,
             original_schema,
         }))
     }
@@ -251,22 +252,8 @@ impl BlockReader {
     /// values are read by nothing but functions of their lengths, such as `octet_length`.
     pub fn with_length_only_columns(&self, columns: HashSet<ColumnId>) -> Arc<BlockReader> {
         Arc::new(BlockReader {
-            ctx: self.ctx.clone(),
-            operator: self.operator.clone(),
-            projection: self.projection.clone(),
-            projected_schema: self.projected_schema.clone(),
-            project_indices: self.project_indices.clone(),
-            project_column_nodes: self.project_column_nodes.clone(),
-            default_vals: self.default_vals.clone(),
-            all_field_default_vals: self.all_field_default_vals.clone(),
-            policy: self.policy,
-            column_encodings: self.column_encodings.clone(),
-            dictionary_ndv_ratio: self.dictionary_ndv_ratio,
-            build_encodings: self.build_encodings,
-            parquet_read_schema: self.parquet_read_schema.clone(),
-            parquet_name_paths: self.parquet_name_paths.clone(),
             length_only_columns: Arc::new(columns),
-            original_schema: self.original_schema.clone(),
+            ..self.clone()
         })
     }
 
@@ -290,23 +277,21 @@ impl BlockReader {
             all_field_default_vals,
             projection,
             policy,
+            Default::default(),
         )
     }
 
     /// A reader of `projection`, which reads only the lengths of the columns this reader does.
     pub fn change_projection(&self, projection: Projection) -> Result<Arc<BlockReader>> {
-        let reader = Self::build_reader(
+        Self::build_reader(
             self.ctx.clone(),
             self.operator.clone(),
             self.original_schema.clone(),
             self.all_field_default_vals.clone(),
             projection,
             self.policy,
-        )?;
-        Ok(match self.length_only_columns.is_empty() {
-            true => reader,
-            false => reader.with_length_only_columns(self.length_only_columns.as_ref().clone()),
-        })
+            self.length_only_columns.clone(),
+        )
     }
 
     // Build non duplicate leaf_indices to avoid repeated read column from parquet
