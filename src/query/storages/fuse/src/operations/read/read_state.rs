@@ -43,6 +43,7 @@ use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use opendal::Buffer;
 use roaring::RoaringTreemap;
 
 use super::condition_cache;
@@ -55,6 +56,8 @@ use crate::io::FieldLevelsCache;
 use crate::io::ParquetBatches;
 use crate::io::RowSelection;
 use crate::pruning::ExprBloomFilter;
+
+type BatchChunks = HashMap<ColumnId, Buffer>;
 
 /// Fewest rows per block of [`ReadState::start_batches`]. A Parquet data page holds
 /// about 1 MiB, so smaller batches would share their pages anyway, while each batch costs
@@ -614,7 +617,7 @@ impl ReadState {
 
     pub fn deserialize_and_filter(
         &mut self,
-        columns_chunks: HashMap<ColumnId, DataItem>,
+        mut columns_chunks: HashMap<ColumnId, DataItem>,
         part: &FuseBlockPartInfo,
         no_output_columns: bool,
         condition: Option<&CachedCondition>,
@@ -649,7 +652,7 @@ impl ReadState {
                 },
             });
         }
-        let pre_columns_chunks = Self::filter_column_chunks(&columns_chunks, &self.pre_column_ids)?;
+        let mut pre_columns_chunks = take_chunks(&mut columns_chunks, &self.pre_column_ids);
         if no_output_columns
             && self.early.is_none()
             && condition.is_none()
@@ -657,47 +660,54 @@ impl ReadState {
             && self.runtime_filters.is_empty()
             && self.remain_column_ids.is_empty()
             && part.nums_rows > MIN_BATCH_ROWS
-            && self.pre_reader.can_parquet_batches(&pre_columns_chunks)
+            && self.pre_reader.can_parquet_batches()
+            && !pre_columns_chunks.is_empty()
         {
-            let mut batches = self.pre_reader.parquet_batches(
-                part,
-                &pre_columns_chunks,
-                None,
-                MIN_BATCH_ROWS,
-                &mut self.pre_field_levels,
-            )?;
-            let mut bytes = 0;
-            let mut bits = MutableBitmap::with_capacity(part.nums_rows);
-            let mut leading_bits = MutableBitmap::with_capacity(part.nums_rows);
-            while let Some(batch) = batches.next_block(part) {
-                let batch = batch?;
-                bytes += block_logical_bytes(&batch);
-                let bitmap = if record_leading.is_some() {
-                    let (bitmap, leading) = self.filter_with_leading(&batch, batch.num_rows())?;
-                    leading_bits.extend_from_bitmap(&leading);
-                    bitmap
-                } else {
-                    self.filter(&batch)?.unwrap()
-                };
-                bits.extend_from_bitmap(&bitmap.into());
+            match into_raw_chunks(pre_columns_chunks) {
+                Ok(pre_chunks) => {
+                    let mut batches = self.pre_reader.parquet_batches(
+                        part,
+                        pre_chunks,
+                        None,
+                        MIN_BATCH_ROWS,
+                        &mut self.pre_field_levels,
+                    )?;
+                    let mut bytes = 0;
+                    let mut bits = MutableBitmap::with_capacity(part.nums_rows);
+                    let mut leading_bits = MutableBitmap::with_capacity(part.nums_rows);
+                    while let Some(batch) = batches.next_block() {
+                        let batch = batch?;
+                        bytes += block_logical_bytes(&batch);
+                        let bitmap = if record_leading.is_some() {
+                            let (bitmap, leading) =
+                                self.filter_with_leading(&batch, batch.num_rows())?;
+                            leading_bits.extend_from_bitmap(&leading);
+                            bitmap
+                        } else {
+                            self.filter(&batch)?.unwrap()
+                        };
+                        bits.extend_from_bitmap(&bitmap.into());
+                    }
+                    let bitmap: Bitmap = bits.into();
+                    if let Some(key) = record {
+                        condition_cache::insert(key, part, &bitmap);
+                    }
+                    if let Some(key) = record_leading {
+                        condition_cache::insert(key, part, &leading_bits.into());
+                    }
+                    // Apply the pruner's selection in original block coordinates.
+                    let bitmap = and_selection(Some(bitmap), selected_rows(part)).unwrap();
+                    return Ok(ReadStateOutput {
+                        block: DataBlock::empty_with_rows(bitmap.len() - bitmap.null_count()),
+                        bitmap_selection: Some(bitmap),
+                        scan_stats: BlockScanStats {
+                            rows: part.nums_rows,
+                            bytes,
+                        },
+                    });
+                }
+                Err(chunks) => pre_columns_chunks = chunks,
             }
-            let bitmap: Bitmap = bits.into();
-            if let Some(key) = record {
-                condition_cache::insert(key, part, &bitmap);
-            }
-            if let Some(key) = record_leading {
-                condition_cache::insert(key, part, &leading_bits.into());
-            }
-            // Apply the pruner's selection in original block coordinates.
-            let bitmap = and_selection(Some(bitmap), selected_rows(part)).unwrap();
-            return Ok(ReadStateOutput {
-                block: DataBlock::empty_with_rows(bitmap.len() - bitmap.null_count()),
-                bitmap_selection: Some(bitmap),
-                scan_stats: BlockScanStats {
-                    rows: part.nums_rows,
-                    bytes,
-                },
-            });
         }
 
         let mut scan_stats = BlockScanStats {
@@ -709,11 +719,12 @@ impl ReadState {
         // these rows.
         let (candidates, retained_early) = match self.early.as_mut() {
             Some(early) => {
+                let chunks = take_chunks(&mut columns_chunks, &early.column_ids);
                 let EarlyStageOutput {
                     selection,
                     retained,
                     bytes,
-                } = filter_early_stage(early, part, &columns_chunks, cached_rows.as_ref(), exact)?;
+                } = filter_early_stage(early, part, chunks, cached_rows.as_ref(), exact)?;
                 scan_stats.bytes += bytes;
                 (Some(selection), retained)
             }
@@ -833,8 +844,7 @@ impl ReadState {
             });
         }
 
-        let remain_columns_chunks =
-            Self::filter_column_chunks(&columns_chunks, &self.remain_column_ids)?;
+        let remain_columns_chunks = take_chunks(&mut columns_chunks, &self.remain_column_ids);
         let remain_block = deserialize_selected(
             &self.remain_reader,
             part,
@@ -875,63 +885,73 @@ impl ReadState {
     ///
     /// Supports unfiltered scans, deterministic prewhere predicates (including staged early
     /// conjuncts), Bloom runtime filters, and index row selections
-    /// (`BlockMetaIndex::selected_rows`). Returns `None` when the block does not need
+    /// (`BlockMetaIndex::selected_rows`). Gives `columns_chunks` back when the block needs no
     /// splitting or must be decoded whole (non-deterministic filter, count-only scan without
-    /// early stage or runtime filters, condition cache, deserialized column cache, or encoded
-    /// columns).
-    pub(crate) fn start_batches(
+    /// early stage or runtime filters, condition cache, column array cache, or encoded columns),
+    /// checked for every reader before Pass 1 so runtime filter stats are never mutated for it.
+    pub(crate) fn start_batches<'a>(
         &mut self,
-        columns_chunks: &HashMap<ColumnId, DataItem>,
+        columns_chunks: HashMap<ColumnId, DataItem<'a>>,
         part: &FuseBlockPartInfo,
         no_output_columns: bool,
         need_row_offsets: bool,
-    ) -> Result<Option<BlockBatches>> {
-        if !self.can_deserialize_batches(part, no_output_columns) {
-            return Ok(None);
+    ) -> Result<std::result::Result<BlockBatches, HashMap<ColumnId, DataItem<'a>>>> {
+        let can_batch = |reader: &BlockReader, column_ids: &HashSet<ColumnId>| {
+            reader.can_parquet_batches()
+                && column_ids.iter().any(|id| columns_chunks.contains_key(id))
+        };
+        let can_pre = || {
+            self.early
+                .as_ref()
+                .is_none_or(|early| can_batch(&early.reader, &early.column_ids))
+                && can_batch(&self.pre_reader, &self.pre_column_ids)
+        };
+        let can_remain = || can_batch(&self.remain_reader, &self.remain_column_ids);
+        // The condition cache is read and filled by `deserialize_and_filter` only.
+        let can_start = self.condition_key.is_none()
+            && part.nums_rows > self.batch_rows
+            && (self.prewhere_executor.is_none() || self.filters_deterministic)
+            && !(no_output_columns && self.early.is_none() && self.runtime_filters.is_empty())
+            && !(self.pre_column_ids.is_empty()
+                && (self.prewhere_executor.is_some() || !self.runtime_filters.is_empty()))
+            && match self.plan {
+                ReadPlan::Empty => false,
+                ReadPlan::RemainOnly { .. } => can_remain(),
+                ReadPlan::PreOnly { .. } => can_pre(),
+                ReadPlan::TwoStage { .. } => can_pre() && can_remain(),
+            };
+        if !can_start {
+            return Ok(Err(columns_chunks));
         }
-
+        let mut chunks = match into_raw_chunks(columns_chunks) {
+            Ok(chunks) => chunks,
+            Err(columns_chunks) => return Ok(Err(columns_chunks)),
+        };
         let index_selection = selected_rows(part);
 
         let (stage, bytes) = match &self.plan {
-            ReadPlan::Empty => return Ok(None),
+            ReadPlan::Empty => unreachable!("a plan of no column is decoded whole"),
             ReadPlan::RemainOnly { output_indices } => {
-                let remain_chunks =
-                    Self::filter_column_chunks(columns_chunks, &self.remain_column_ids)?;
-                if !self.remain_reader.can_parquet_batches(&remain_chunks) {
-                    return Ok(None);
-                }
+                let remain_chunks = take_chunks(&mut chunks, &self.remain_column_ids);
                 let assembler = RemainAssembler::RemainOnly(output_indices.clone());
                 self.remain_stage(
                     part,
-                    &remain_chunks,
+                    remain_chunks,
                     index_selection,
                     assembler,
                     need_row_offsets,
                 )?
             }
             ReadPlan::PreOnly { .. } => {
-                let early_chunks = self
-                    .early
-                    .as_ref()
-                    .map(|early| Self::filter_column_chunks(columns_chunks, &early.column_ids))
-                    .transpose()?;
-                let pre_chunks = Self::filter_column_chunks(columns_chunks, &self.pre_column_ids)?;
-                if !self.early.as_ref().is_none_or(|early| {
-                    early
-                        .reader
-                        .can_parquet_batches(early_chunks.as_ref().unwrap())
-                }) || !self.pre_reader.can_parquet_batches(&pre_chunks)
-                {
-                    return Ok(None);
-                }
+                let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
                 match start_pre_stage(
                     self.early.as_mut(),
                     &self.pre_reader,
                     self.prewhere_selectivity_threshold,
                     self.batch_rows,
                     part,
-                    early_chunks.as_ref(),
-                    &pre_chunks,
+                    early_chunks,
+                    pre_chunks,
                     index_selection,
                     &mut self.pre_field_levels,
                 )? {
@@ -953,26 +973,8 @@ impl ReadState {
                 pre_output_indices,
                 merge_sources,
             } => {
-                // Check every reader before Pass 1 so we never mutate runtime filter stats and
-                // then fall back to `deserialize_and_filter`. The check holds for the block even
-                // if the column array cache is enabled meanwhile: batches never fill it.
-                let early_chunks = self
-                    .early
-                    .as_ref()
-                    .map(|early| Self::filter_column_chunks(columns_chunks, &early.column_ids))
-                    .transpose()?;
-                let pre_chunks = Self::filter_column_chunks(columns_chunks, &self.pre_column_ids)?;
-                let remain_chunks =
-                    Self::filter_column_chunks(columns_chunks, &self.remain_column_ids)?;
-                if !self.early.as_ref().is_none_or(|early| {
-                    early
-                        .reader
-                        .can_parquet_batches(early_chunks.as_ref().unwrap())
-                }) || !self.pre_reader.can_parquet_batches(&pre_chunks)
-                    || !self.remain_reader.can_parquet_batches(&remain_chunks)
-                {
-                    return Ok(None);
-                }
+                let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
+                let remain_chunks = take_chunks(&mut chunks, &self.remain_column_ids);
 
                 // Pass 1 runs over the whole block: reading the remaining columns with a pushed
                 // down `RowSelection` needs the selection of every row up front. Only the
@@ -983,14 +985,14 @@ impl ReadState {
                     self.prewhere_selectivity_threshold,
                     self.batch_rows,
                     part,
-                    early_chunks.as_ref(),
-                    &pre_chunks,
+                    early_chunks,
+                    pre_chunks,
                     index_selection,
                     &mut self.pre_field_levels,
                 )? {
                     PreStageStart::Empty { bytes } => (
                         BatchStage::Done,
-                        bytes + raw_bytes_of_chunks(&remain_chunks),
+                        bytes + raw_bytes_of_buffers(&remain_chunks),
                     ),
                     PreStageStart::Ready {
                         stage: mut pre_stage,
@@ -1010,7 +1012,7 @@ impl ReadState {
                                 runtime_filters: &self.runtime_filters,
                                 func_ctx: &self.func_ctx,
                             };
-                            while pre_stage.next_pieces(part, |piece, idx_slice| {
+                            while pre_stage.next_pieces(|piece, idx_slice| {
                                 let piece_len = piece.num_rows();
                                 let piece_sel =
                                     filter_eval.eval_selection(&piece, piece_len, idx_slice)?;
@@ -1048,7 +1050,7 @@ impl ReadState {
                         };
                         let (stage, remain_bytes) = self.remain_stage(
                             part,
-                            &remain_chunks,
+                            remain_chunks,
                             selection,
                             assembler,
                             need_row_offsets,
@@ -1059,21 +1061,11 @@ impl ReadState {
             }
         };
 
-        Ok(Some(BlockBatches {
+        Ok(Ok(BlockBatches {
             stage,
             nums_rows: part.nums_rows,
             bytes,
         }))
-    }
-
-    fn can_deserialize_batches(&self, part: &FuseBlockPartInfo, no_output_columns: bool) -> bool {
-        // The condition cache is read and filled by `deserialize_and_filter` only.
-        self.condition_key.is_none()
-            && part.nums_rows > self.batch_rows
-            && (self.prewhere_executor.is_none() || self.filters_deterministic)
-            && !(no_output_columns && self.early.is_none() && self.runtime_filters.is_empty())
-            && !(self.pre_column_ids.is_empty()
-                && (self.prewhere_executor.is_some() || !self.runtime_filters.is_empty()))
     }
 
     /// The stage reading `remain_reader` in batches, pushing down `RowSelection` when
@@ -1081,12 +1073,12 @@ impl ReadState {
     fn remain_stage(
         &mut self,
         part: &FuseBlockPartInfo,
-        remain_chunks: &HashMap<ColumnId, DataItem>,
+        remain_chunks: BatchChunks,
         selection: Option<Bitmap>,
         assembler: RemainAssembler,
         need_row_offsets: bool,
     ) -> Result<(BatchStage, usize)> {
-        let raw_bytes = raw_bytes_of_chunks(remain_chunks);
+        let raw_bytes = raw_bytes_of_buffers(&remain_chunks);
         if selection
             .as_ref()
             .is_some_and(|b| b.null_count() == b.len())
@@ -1120,17 +1112,13 @@ impl ReadState {
         Ok((BatchStage::Remain(stage), 0))
     }
 
-    fn filter_column_chunks<'a>(
-        columns_chunks: &'a HashMap<ColumnId, DataItem<'a>>,
-        column_ids: &HashSet<ColumnId>,
-    ) -> Result<HashMap<ColumnId, DataItem<'a>>> {
-        let mut filtered_columns_chunks = HashMap::new();
-        for (column_id, data_item) in columns_chunks {
-            if column_ids.contains(column_id) {
-                filtered_columns_chunks.insert(*column_id, data_item.clone());
-            }
-        }
-        Ok(filtered_columns_chunks)
+    /// Takes the chunks of the early and prewhere stages out of `chunks`.
+    fn take_pre_chunks(&self, chunks: &mut BatchChunks) -> (Option<BatchChunks>, BatchChunks) {
+        let early = self
+            .early
+            .as_ref()
+            .map(|early| take_chunks(chunks, &early.column_ids));
+        (early, take_chunks(chunks, &self.pre_column_ids))
     }
 }
 
@@ -1150,12 +1138,11 @@ struct EarlyBatchesOutput {
 /// columns in a [`BlockQueue`]. When `coalesce_rows` is `Some(max_rows)`, surviving retained
 /// blocks smaller than `max_rows` are coalesced up to `max_rows` rows so downstream stages do
 /// not slice late batches at tiny early-batch boundaries; when `None`, each filtered batch is
-/// pushed as is (for callers that concatenate the whole queue once). Caller must have checked
-/// `early.reader.can_parquet_batches(chunks)`.
+/// pushed as is (for callers that concatenate the whole queue once).
 fn run_early_stage_batches(
     early: &mut EarlyStage,
     part: &FuseBlockPartInfo,
-    chunks: &HashMap<ColumnId, DataItem>,
+    chunks: BatchChunks,
     pruned: Option<&Bitmap>,
     decode_batch_rows: usize,
     coalesce_rows: Option<usize>,
@@ -1171,7 +1158,7 @@ fn run_early_stage_batches(
     let mut bits = MutableBitmap::with_capacity(part.nums_rows);
     let mut retained =
         (!early.retained_indices.is_empty()).then(|| BlockCoalescer::new(coalesce_rows));
-    while let Some(batch) = batches.next_block(part) {
+    while let Some(batch) = batches.next_block() {
         let batch = batch?;
         bytes += block_logical_bytes(&batch);
         let bitmap: Bitmap = early.filter.select_to_bitmap(&batch)?.into();
@@ -1203,11 +1190,10 @@ fn run_early_stage_batches(
 fn filter_early_stage(
     early: &mut EarlyStage,
     part: &FuseBlockPartInfo,
-    columns_chunks: &HashMap<ColumnId, DataItem>,
+    mut chunks: HashMap<ColumnId, DataItem>,
     candidates: Option<&Bitmap>,
     exact: bool,
 ) -> Result<EarlyStageOutput> {
-    let chunks = ReadState::filter_column_chunks(columns_chunks, &early.column_ids)?;
     if let Some(candidates) = candidates {
         let raw_bytes = raw_bytes_of_chunks(&chunks);
         let block = early.reader.deserialize_part(
@@ -1246,21 +1232,33 @@ fn filter_early_stage(
         });
     }
     let pruned = selected_rows(part);
-    if part.nums_rows > MIN_BATCH_ROWS && early.reader.can_parquet_batches(&chunks) {
-        let EarlyBatchesOutput {
-            selection,
-            retained,
-            bytes,
-        } = run_early_stage_batches(early, part, &chunks, pruned.as_ref(), MIN_BATCH_ROWS, None)?;
-        let retained = retained
-            .map(BlockQueue::into_concat_block)
-            .transpose()?
-            .flatten();
-        return Ok(EarlyStageOutput {
-            selection,
-            retained,
-            bytes,
-        });
+    if part.nums_rows > MIN_BATCH_ROWS && early.reader.can_parquet_batches() && !chunks.is_empty() {
+        match into_raw_chunks(chunks) {
+            Ok(raw) => {
+                let EarlyBatchesOutput {
+                    selection,
+                    retained,
+                    bytes,
+                } = run_early_stage_batches(
+                    early,
+                    part,
+                    raw,
+                    pruned.as_ref(),
+                    MIN_BATCH_ROWS,
+                    None,
+                )?;
+                let retained = retained
+                    .map(BlockQueue::into_concat_block)
+                    .transpose()?
+                    .flatten();
+                return Ok(EarlyStageOutput {
+                    selection,
+                    retained,
+                    bytes,
+                });
+            }
+            Err(whole) => chunks = whole,
+        }
     }
     let block = early
         .reader
@@ -1370,9 +1368,37 @@ fn and_selection(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap> {
     }
 }
 
+/// Takes the chunks of `column_ids` out of `chunks`.
+fn take_chunks<V>(
+    chunks: &mut HashMap<ColumnId, V>,
+    column_ids: &HashSet<ColumnId>,
+) -> HashMap<ColumnId, V> {
+    chunks
+        .extract_if(|column_id, _| column_ids.contains(column_id))
+        .collect()
+}
+
+/// The raw chunks of `chunks` to decode in batches, or `chunks` back when one of them is a
+/// deserialized column of the column array cache.
+fn into_raw_chunks(
+    chunks: HashMap<ColumnId, DataItem>,
+) -> std::result::Result<BatchChunks, HashMap<ColumnId, DataItem>> {
+    if chunks.values().any(DataItem::is_column_array) {
+        return Err(chunks);
+    }
+    Ok(chunks
+        .into_iter()
+        .filter_map(|(column_id, item)| Some((column_id, item.into_raw_data().ok()?)))
+        .collect())
+}
+
 /// Size of the column chunks as they were read, before decoding.
 fn raw_bytes_of_chunks(columns_chunks: &HashMap<ColumnId, DataItem>) -> usize {
     columns_chunks.values().map(raw_bytes_of_item).sum()
+}
+
+fn raw_bytes_of_buffers(chunks: &BatchChunks) -> usize {
+    chunks.values().map(Buffer::len).sum()
 }
 
 fn raw_bytes_of_item(item: &DataItem) -> usize {
@@ -1454,12 +1480,12 @@ fn start_pre_stage(
     selectivity_threshold: u64,
     batch_rows: usize,
     part: &FuseBlockPartInfo,
-    early_chunks: Option<&HashMap<ColumnId, DataItem>>,
-    pre_chunks: &HashMap<ColumnId, DataItem>,
+    early_chunks: Option<BatchChunks>,
+    pre_chunks: BatchChunks,
     index_selection: Option<Bitmap>,
     field_levels: &mut FieldLevelsCache,
 ) -> Result<PreStageStart> {
-    let raw_bytes = raw_bytes_of_chunks(pre_chunks);
+    let raw_bytes = raw_bytes_of_buffers(&pre_chunks);
     if let Some(early) = early {
         // Keep filter-only early passes at `MIN_BATCH_ROWS`; when early columns are retained
         // for later stages, decode and coalesce them to `batch_rows` so late batches are not
@@ -1551,10 +1577,9 @@ impl PreStage {
     /// in `prewhere_schema` order. Returns `false` once all batches have been decoded.
     fn next_pieces(
         &mut self,
-        part: &FuseBlockPartInfo,
         mut on_piece: impl FnMut(DataBlock, Option<Bitmap>) -> Result<()>,
     ) -> Result<bool> {
-        let Some(batch) = self.batches.next_block(part) else {
+        let Some(batch) = self.batches.next_block() else {
             if let Some(q) = &self.retained_early {
                 assert!(
                     q.is_empty(),
@@ -1657,12 +1682,11 @@ impl RemainStage {
 }
 
 impl BlockBatches {
-    /// Decodes the next batch of the block `part` and returns its output blocks, none when
-    /// the filters drop all its rows; `None` once the block is done.
+    /// Decodes the next batch of the block and returns its output blocks, none when the filters
+    /// drop all its rows; `None` once the block is done.
     pub(crate) fn next_batches(
         &mut self,
         state: &mut ReadState,
-        part: &FuseBlockPartInfo,
     ) -> Result<Option<Vec<ReadStateBatch>>> {
         let mut out = Vec::new();
         match &mut self.stage {
@@ -1679,7 +1703,7 @@ impl BlockBatches {
                     runtime_filters: &state.runtime_filters,
                     func_ctx: &state.func_ctx,
                 };
-                let has_more = stage.next_pieces(part, |piece, idx_slice| {
+                let has_more = stage.next_pieces(|piece, idx_slice| {
                     let piece_len = piece.num_rows();
                     let piece_sel = filter_eval.eval_selection(&piece, piece_len, idx_slice)?;
                     let offsets = offset_cursor
@@ -1699,7 +1723,7 @@ impl BlockBatches {
                 }
             }
             BatchStage::Remain(stage) => {
-                let Some(batch) = stage.batches.next_block(part) else {
+                let Some(batch) = stage.batches.next_block() else {
                     stage.assembler.assert_drained();
                     self.bytes += stage.scan_bytes(self.nums_rows);
                     self.stage = BatchStage::Done;

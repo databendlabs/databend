@@ -26,6 +26,7 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_storages_common_table_meta::meta::Compression;
+use opendal::Buffer;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
@@ -210,7 +211,9 @@ pub fn column_chunks_to_record_batch_with_codecs(
         read_schema,
         field_levels,
         num_rows,
-        column_chunks,
+        column_chunks
+            .iter()
+            .filter_map(|(column_id, item)| Some((column_id, item.as_raw_data()?))),
         default_compression,
         compression_of,
         selection,
@@ -229,36 +232,32 @@ pub fn column_chunks_to_record_batch_with_codecs(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn column_chunks_record_reader(
+pub(super) fn column_chunks_record_reader<'a>(
     original_schema: &TableSchema,
     read_schema: &ParquetReadSchema,
     field_levels: Option<&mut FieldLevelsCache>,
     num_rows: usize,
-    column_chunks: &HashMap<ColumnId, DataItem>,
+    column_chunks: impl IntoIterator<Item = (&'a ColumnId, &'a Buffer)>,
     default_compression: Compression,
     compression_of: impl Fn(ColumnId) -> Compression,
     selection: Option<RowSelection>,
     batch_size: usize,
 ) -> databend_common_exception::Result<ParquetRecordBatchReader> {
-    let mut projection_mask = Vec::with_capacity(column_chunks.len());
+    let column_chunks = column_chunks.into_iter();
+    let mut projection_mask = Vec::with_capacity(column_chunks.size_hint().0);
     let mut builder = RowGroupImplBuilder::new(
         num_rows,
         &read_schema.parquet_schema,
         ParquetCompression::from(default_compression),
     );
-    for (column_id, data_item) in column_chunks.iter() {
-        match data_item {
-            DataItem::RawData(bytes) => {
-                let dfs_id = read_schema.column_id_to_dfs_id[column_id];
-                projection_mask.push(dfs_id);
-                builder.add_column_chunk_with_compression(
-                    dfs_id,
-                    bytes.clone(),
-                    ParquetCompression::from(compression_of(*column_id)),
-                );
-            }
-            DataItem::ColumnArray(_) => {}
-        }
+    for (column_id, bytes) in column_chunks {
+        let dfs_id = read_schema.column_id_to_dfs_id[column_id];
+        projection_mask.push(dfs_id);
+        builder.add_column_chunk_with_compression(
+            dfs_id,
+            bytes.clone(),
+            ParquetCompression::from(compression_of(*column_id)),
+        );
     }
     projection_mask.sort_unstable();
 
@@ -569,7 +568,7 @@ mod tests {
                 &read_schema,
                 None,
                 num_rows,
-                &HashMap::new(),
+                [],
                 Compression::None,
                 |_| Compression::None,
                 selection,

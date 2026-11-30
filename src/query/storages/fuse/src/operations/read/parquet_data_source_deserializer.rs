@@ -186,7 +186,7 @@ impl DeserializeDataTransform {
         read_res: ParquetDataSource,
     ) -> Result<()> {
         let start = Instant::now();
-        let columns_chunks = read_res.data.columns_chunks()?;
+        let mut columns_chunks = read_res.data.columns_chunks()?;
         let part = FuseBlockPartInfo::from_part(&part_info)?;
 
         let all_true = self.all_true_reader.is_some() && part.prewhere_all_true();
@@ -195,25 +195,27 @@ impl DeserializeDataTransform {
         let no_output_columns =
             self.output_schema.fields().is_empty() && self.virtual_reader.is_none();
         let query_internal_columns = self.block_meta_options.query_internal_columns;
-        if self.can_split_block(part)
-            && let Some(batches) = self.read_state_mut(all_true).start_batches(
-                &columns_chunks,
+        if self.can_split_block(part) {
+            match self.read_state_mut(all_true).start_batches(
+                columns_chunks,
                 part,
                 no_output_columns,
                 query_internal_columns,
-            )?
-        {
-            // The batches own the column chunks they decode from.
-            drop(columns_chunks);
-            drop(read_res);
-            self.pending = Some(PendingBlock {
-                part: part_info,
-                batches,
-                reported: BlockScanStats::default(),
-                elapsed: start.elapsed(),
-                all_true,
-            });
-            return self.process_pending();
+            )? {
+                Ok(batches) => {
+                    // The batches own the column chunks they decode from.
+                    drop(read_res);
+                    self.pending = Some(PendingBlock {
+                        part: part_info,
+                        batches,
+                        reported: BlockScanStats::default(),
+                        elapsed: start.elapsed(),
+                        all_true,
+                    });
+                    return self.process_pending();
+                }
+                Err(chunks) => columns_chunks = chunks,
+            }
         }
 
         let ReadStateOutput {
@@ -314,7 +316,7 @@ impl DeserializeDataTransform {
         let mut done = false;
         let mut batches = vec![];
         while batches.is_empty() {
-            match pending.batches.next_batches(read_state, part)? {
+            match pending.batches.next_batches(read_state)? {
                 Some(next) => batches = next,
                 None => {
                     done = true;
