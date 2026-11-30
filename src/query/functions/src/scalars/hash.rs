@@ -17,9 +17,11 @@ use std::hash::Hasher;
 
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
-use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::ALL_NUMBER_CLASSES;
 use databend_common_expression::types::ArgType;
@@ -127,14 +129,17 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(
-            try_vectorize_with_builder_1_arg::<StringType, StringType, _>(|val, output, _| {
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
+            StringType,
+            StringType,
+            _,
+        >(
+            PartialEvalPolicy::EvaluateAll,
+            |val, output, _| {
                 output.row_buffer.resize(32, 0);
-                let result = hex::encode_to_slice(Md5Hasher::digest(val), &mut output.row_buffer);
-                output.commit_row();
-                result
-            }),
-        )
+                hex::encode_to_slice(Md5Hasher::digest(val), &mut output.row_buffer)
+            },
+        ))
         .register();
 
     registry
@@ -143,17 +148,20 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(
-            try_vectorize_with_builder_1_arg::<StringType, StringType, _>(|val, output, _| {
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
+            StringType,
+            StringType,
+            _,
+        >(
+            PartialEvalPolicy::EvaluateAll,
+            |val, output, _| {
                 output.row_buffer.resize(40, 0);
                 let mut m = ::sha1::Sha1::new();
                 sha1::digest::Update::update(&mut m, val.as_bytes());
 
-                let result = hex::encode_to_slice(m.finalize(), &mut output.row_buffer);
-                output.commit_row();
-                result
-            }),
-        )
+                hex::encode_to_slice(m.finalize(), &mut output.row_buffer)
+            },
+        ))
         .register();
 
     registry
@@ -162,23 +170,27 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(
-            try_vectorize_with_builder_1_arg::<StringType, StringType, _>(|val, output, _| {
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
+            StringType,
+            StringType,
+            _,
+        >(
+            PartialEvalPolicy::EvaluateAll,
+            |val, output, _| {
                 output.row_buffer.resize(64, 0);
-                let result = hex::encode_to_slice(
+                hex::encode_to_slice(
                     blake3::hash(val.as_bytes()).as_bytes(),
                     &mut output.row_buffer,
-                );
-                output.commit_row();
-                result
-            }),
-        )
+                )
+            },
+        ))
         .register();
 
     registry.register_passthrough_nullable_2_arg::<StringType, NumberType<u64>, StringType, _, _>(
         "sha2",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg::<StringType, NumberType<u64>, StringType, _>(
+        try_vectorize_with_row_builder_2_arg::<StringType, NumberType<u64>, StringType, _>(
+            PartialEvalPolicy::EvaluateAll,
             |val, l, output, _| {
                 let l: u64 = l.as_();
                 let res = match l {
@@ -203,14 +215,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                         format!("{:x}", h.finalize())
                     }
                     v => {
-                        output.commit_row();
                         return Err(format!(
                             "Expected [0, 224, 256, 384, 512] as sha2 encode options, but got {}",
                             v
                         ));
                     }
                 };
-                output.put_and_commit(res);
+                output.put_str(&res);
                 Ok(())
             },
         ),

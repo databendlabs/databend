@@ -30,9 +30,9 @@ use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
-use databend_common_expression::try_vectorize_with_builder_2_arg;
-use databend_common_expression::try_vectorize_with_builder_3_arg;
-use databend_common_expression::try_vectorize_with_builder_4_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_3_arg;
+use databend_common_expression::try_vectorize_with_row_builder_4_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArrayType;
@@ -68,7 +68,8 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, MapType<GenericType<0>, GenericType<1>>, _, _>(
         "map",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, MapType<GenericType<0>, GenericType<1>>, _>(
+        try_vectorize_with_row_builder_2_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, MapType<GenericType<0>, GenericType<1>>, _>(
+            PartialEvalPolicy::EvaluateAll,
             |keys, vals, output, ctx| build_map(keys, vals, false, output, ctx)
         ),
     );
@@ -83,7 +84,8 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, BooleanType, MapType<GenericType<0>, GenericType<1>>, _, _>(
         "map",
         |_, _, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_3_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, BooleanType, MapType<GenericType<0>, GenericType<1>>, _>(
+        try_vectorize_with_row_builder_3_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, BooleanType, MapType<GenericType<0>, GenericType<1>>, _>(
+            PartialEvalPolicy::EvaluateAll,
             |keys, vals, allow_duplicate_keys, output, ctx| {
                 build_map(keys, vals, allow_duplicate_keys, output, ctx)
             }
@@ -354,17 +356,15 @@ pub fn register(registry: &mut FunctionRegistry) {
                 });
             FunctionDomain::Domain(domain)
         },
-        try_vectorize_with_builder_3_arg::<NullableType<MapType<GenericType<0>, GenericType<1>>>, GenericType<0>, GenericType<1>, MapType<GenericType<0>, GenericType<1>>, _>(
+        try_vectorize_with_row_builder_3_arg::<NullableType<MapType<GenericType<0>, GenericType<1>>>, GenericType<0>, GenericType<1>, MapType<GenericType<0>, GenericType<1>>, _>(PartialEvalPolicy::EvaluateAll,
             |map, key, val, output, ctx| {
                 let key_type = &ctx.generics[0];
                 if !check_valid_map_key_type(key_type) {
-                    output.commit_row();
                     return Err(format!("map keys can not be {}", key_type));
                 }
                 if let Some(map) = map {
                     for (k, _) in map.iter() {
                         if k == key {
-                            output.commit_row();
                             return Err(format!("map key `{}` duplicate", key));
                         }
                     }
@@ -373,7 +373,6 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                 }
                 output.put_item((key, val));
-                output.commit_row();
                 Ok(())
         })
     );
@@ -392,18 +391,16 @@ pub fn register(registry: &mut FunctionRegistry) {
                 });
             FunctionDomain::Domain(domain)
         },
-        try_vectorize_with_builder_4_arg::<NullableType<MapType<GenericType<0>, GenericType<1>>>, GenericType<0>, GenericType<1>, BooleanType, MapType<GenericType<0>, GenericType<1>>, _>(
+        try_vectorize_with_row_builder_4_arg::<NullableType<MapType<GenericType<0>, GenericType<1>>>, GenericType<0>, GenericType<1>, BooleanType, MapType<GenericType<0>, GenericType<1>>, _>(PartialEvalPolicy::EvaluateAll,
             |map, key, val, update_flag, output, ctx| {
                 let key_type = &ctx.generics[0];
                 if !check_valid_map_key_type(key_type) {
-                    output.commit_row();
                     return Err(format!("map keys can not be {}", key_type));
                 }
                 let mut is_duplicate = false;
                 if let Some(map) = map {
                     for (k, _) in map.iter() {
                         if k == key && !update_flag {
-                            output.commit_row();
                             return Err(format!("map key `{}` duplicate", key));
                         }
                     }
@@ -419,7 +416,6 @@ pub fn register(registry: &mut FunctionRegistry) {
                 if !is_duplicate {
                     output.put_item((key, val));
                 }
-                output.commit_row();
                 Ok(())
         })
     );
@@ -582,6 +578,7 @@ fn check_map_arg_types(args_type: &[DataType]) -> Option<DataType> {
     Some(return_type)
 }
 
+/// Puts the items of a map row. The caller commits the row.
 #[inline]
 fn build_map(
     keys: Column,
@@ -591,11 +588,10 @@ fn build_map(
     ctx: &EvalContext,
 ) -> Result<(), String> {
     let key_type = &ctx.generics[0];
-    let mut error = None;
     if !check_valid_map_key_type(key_type) {
-        error = Some(format!("map keys can not be {}", key_type));
+        return Err(format!("map keys can not be {}", key_type));
     } else if keys.len() != vals.len() {
-        error = Some(format!(
+        return Err(format!(
             "key list has a different size from value list ({} keys, {} values)",
             keys.len(),
             vals.len()
@@ -618,16 +614,14 @@ fn build_map(
                 if allow_duplicate_keys {
                     continue;
                 }
-                error = Some("map keys have to be unique".to_string());
-                break;
+                return Err("map keys have to be unique".to_string());
             }
             let _ = set.set_insert(hash_key);
             let val = unsafe { vals.index_unchecked(idx) };
             output.put_item((key, val));
         }
     }
-    output.commit_row();
-    error.map_or(Ok(()), Err)
+    Ok(())
 }
 
 fn check_valid_map_key_type(key_type: &DataType) -> bool {

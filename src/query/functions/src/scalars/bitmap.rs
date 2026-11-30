@@ -22,7 +22,9 @@ use databend_common_expression::FunctionRegistry;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
-use databend_common_expression::try_vectorize_with_builder_3_arg_with_policy;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_3_arg;
 use databend_common_expression::types::ALL_SIGNED_INTEGER_TYPES;
 use databend_common_expression::types::ALL_UNSIGNED_INTEGER_TYPES;
 use databend_common_expression::types::ArrayType;
@@ -55,24 +57,16 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, BitmapType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(try_vectorize_with_builder_1_arg_with_policy::<
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
             StringType,
             BitmapType,
-            _,
+            String,
         >(
             PartialEvalPolicy::SkipInactiveRows,
             |s, builder, _| {
-                let mut error = None;
-                match parse_bitmap(s.as_bytes()) {
-                    Ok(rb) => {
-                        rb.serialize_into(&mut builder.data).unwrap();
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e.to_string());
-                    }
-                }
-                builder.commit_row();
-                error.map_or(Ok(()), Err)
+                let rb = parse_bitmap(s.as_bytes()).map_err(|e| e.to_string())?;
+                rb.serialize_into(&mut builder.data).unwrap();
+                Ok(())
             },
         ))
         .register();
@@ -139,30 +133,26 @@ pub fn register(registry: &mut FunctionRegistry) {
                     .typed_1_arg::<ArrayType<NullableType<NumberType<NUM_TYPE>>>, BitmapType>()
                     .passthrough_nullable()
                     .calc_domain(|_, _| FunctionDomain::MayThrow)
-                    .vectorized(try_vectorize_with_builder_1_arg_with_policy::<
+                    .vectorized(try_vectorize_with_row_builder_1_arg::<
                         ArrayType<NullableType<NumberType<NUM_TYPE>>>,
                         BitmapType,
                         _,
                     >(
                         PartialEvalPolicy::SkipInactiveRows,
                         |arg, builder, _| {
-                            let mut error = None;
                             let mut rb = HybridBitmap::new();
                             for a in arg.iter() {
                                 if let Some(a) = a {
                                     if a >= 0 {
                                         rb.insert(a.try_into().unwrap());
                                     } else {
-                                        error.get_or_insert(
-                                            "build_bitmap just support positive integer",
-                                        );
+                                        return Err("build_bitmap just support positive integer");
                                     }
                                 }
                             }
 
                             rb.serialize_into(&mut builder.data).unwrap();
-                            builder.commit_row();
-                            error.map_or(Ok(()), Err)
+                            Ok(())
                         },
                     ))
                     .register();
@@ -206,24 +196,15 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<BitmapType, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(try_vectorize_with_builder_1_arg_with_policy::<
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
             BitmapType,
             StringType,
-            _,
+            String,
         >(
             PartialEvalPolicy::SkipInactiveRows,
             |b, builder, _| {
-                match deserialize_bitmap(b) {
-                    Ok(rb) => {
-                        let raw = rb.into_iter().collect::<Vec<_>>();
-                        let s = join(raw.iter(), ",");
-                        builder.put_and_commit(s);
-                    }
-                    Err(e) => {
-                        builder.commit_row();
-                        return Err(e.to_string());
-                    }
-                }
+                let rb = deserialize_bitmap(b).map_err(|e| e.to_string())?;
+                builder.put_str(&join(rb, ","));
                 Ok(())
             },
         ))
@@ -235,22 +216,16 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<BitmapType, ArrayType<NumberType<u64>>>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(try_vectorize_with_builder_1_arg_with_policy::<
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
             BitmapType,
             ArrayType<NumberType<u64>>,
-            _,
+            String,
         >(
             PartialEvalPolicy::SkipInactiveRows,
             |b, builder, _| {
-                match deserialize_bitmap(b) {
-                    Ok(rb) => {
-                        let ids = rb.into_iter().collect::<Vec<_>>();
-                        builder.push(ids.into());
-                    }
-                    Err(e) => {
-                        builder.commit_row();
-                        return Err(e.to_string());
-                    }
+                let rb = deserialize_bitmap(b).map_err(|e| e.to_string())?;
+                for id in rb.into_iter() {
+                    builder.put_item(id);
                 }
                 Ok(())
             },
@@ -280,21 +255,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _, _>(
         "bitmap_subset_limit",
         |_, _, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_3_arg_with_policy::<BitmapType, UInt64Type, UInt64Type, BitmapType, _>(PartialEvalPolicy::SkipInactiveRows,
+        try_vectorize_with_row_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, String>(PartialEvalPolicy::SkipInactiveRows,
             |b, range_start, limit, builder, _| {
-                let mut error = None;
-                match deserialize_bitmap(b) {
-                    Ok(rb) => {
-                        let collection = rb.iter().filter(|x| x >= &range_start).take(limit as usize);
-                        let subset_bitmap = HybridBitmap::from_iter(collection);
-                        subset_bitmap.serialize_into(&mut builder.data).unwrap();
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e.to_string());
-                    }
-                }
-                builder.commit_row();
-                error.map_or(Ok(()), Err)
+                let rb = deserialize_bitmap(b).map_err(|e| e.to_string())?;
+                let collection = rb.iter().filter(|x| x >= &range_start).take(limit as usize);
+                let subset_bitmap = HybridBitmap::from_iter(collection);
+                subset_bitmap.serialize_into(&mut builder.data).unwrap();
+                Ok(())
             }
         ),
     );
@@ -302,21 +269,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _, _>(
         "bitmap_subset_in_range",
         |_, _, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_3_arg_with_policy::<BitmapType, UInt64Type, UInt64Type, BitmapType, _>(PartialEvalPolicy::SkipInactiveRows,
+        try_vectorize_with_row_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, String>(PartialEvalPolicy::SkipInactiveRows,
             |b, start, end, builder, _| {
-                let mut error = None;
-                match deserialize_bitmap(b) {
-                    Ok(rb) => {
-                        let collection = rb.iter().filter(|x| x >= &start && x < &end);
-                        let subset_bitmap = HybridBitmap::from_iter(collection);
-                        subset_bitmap.serialize_into(&mut builder.data).unwrap();
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e.to_string());
-                    }
-                }
-                builder.commit_row();
-                error.map_or(Ok(()), Err)
+                let rb = deserialize_bitmap(b).map_err(|e| e.to_string())?;
+                let collection = rb.iter().filter(|x| x >= &start && x < &end);
+                let subset_bitmap = HybridBitmap::from_iter(collection);
+                subset_bitmap.serialize_into(&mut builder.data).unwrap();
+                Ok(())
             }
         ),
     );
@@ -324,34 +283,26 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _, _>(
         "sub_bitmap",
         |_, _, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_3_arg_with_policy::<BitmapType, UInt64Type, UInt64Type, BitmapType, _>(PartialEvalPolicy::SkipInactiveRows,
+        try_vectorize_with_row_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, String>(PartialEvalPolicy::SkipInactiveRows,
             |b, offset, length, builder, _| {
-                let mut error = None;
-                match deserialize_bitmap(b) {
-                    Ok(rb) => {
-                        let subset_start = offset;
-                        let subset_length = length;
-                        let bitmap_len = rb.len();
-                        if subset_start >= bitmap_len {
-                            let rb = HybridBitmap::new();
-                            rb.serialize_into(&mut builder.data).unwrap();
-                        } else {
-                            let subset_end = subset_start.saturating_add(subset_length).min(bitmap_len);
-                            let subset_bitmap = (0_u64..)
-                                .zip(rb)
-                                .skip_while(|(index, _)| *index < subset_start)
-                                .take_while(|(index, _)| *index < subset_end)
-                                .map(|(_, value)| value);
-                            let rb = HybridBitmap::from_iter(subset_bitmap);
-                            rb.serialize_into(&mut builder.data).unwrap();
-                        }
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e.to_string());
-                    }
+                let rb = deserialize_bitmap(b).map_err(|e| e.to_string())?;
+                let subset_start = offset;
+                let subset_length = length;
+                let bitmap_len = rb.len();
+                if subset_start >= bitmap_len {
+                    let rb = HybridBitmap::new();
+                    rb.serialize_into(&mut builder.data).unwrap();
+                } else {
+                    let subset_end = subset_start.saturating_add(subset_length).min(bitmap_len);
+                    let subset_bitmap = (0_u64..)
+                        .zip(rb)
+                        .skip_while(|(index, _)| *index < subset_start)
+                        .take_while(|(index, _)| *index < subset_end)
+                        .map(|(_, value)| value);
+                    let rb = HybridBitmap::from_iter(subset_bitmap);
+                    rb.serialize_into(&mut builder.data).unwrap();
                 }
-                builder.commit_row();
-                error.map_or(Ok(()), Err)
+                Ok(())
             },
         ),
     );
@@ -409,20 +360,11 @@ pub fn register(registry: &mut FunctionRegistry) {
         >(
             PartialEvalPolicy::SkipInactiveRows,
             |b, builder, _| {
-                let mut error = None;
-                let val = match bitmap_max(b) {
-                    Ok(Some(val)) => val,
-                    Ok(None) => {
-                        error.get_or_insert("The bitmap is empty".to_string());
-                        0
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e.to_string());
-                        0
-                    }
-                };
-                builder.push(val);
-                error.map_or(Ok(()), Err)
+                let result = bitmap_max(b)
+                    .map_err(|e| e.to_string())
+                    .and_then(|val| val.ok_or_else(|| "The bitmap is empty".to_string()));
+                builder.push(*result.as_ref().unwrap_or(&0));
+                result.map(|_| ())
             },
         ))
         .register();
@@ -440,20 +382,11 @@ pub fn register(registry: &mut FunctionRegistry) {
         >(
             PartialEvalPolicy::SkipInactiveRows,
             |b, builder, _| {
-                let mut error = None;
-                let val = match bitmap_min(b) {
-                    Ok(Some(val)) => val,
-                    Ok(None) => {
-                        error.get_or_insert("The bitmap is empty".to_string());
-                        0
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e.to_string());
-                        0
-                    }
-                };
-                builder.push(val);
-                error.map_or(Ok(()), Err)
+                let result = bitmap_min(b)
+                    .map_err(|e| e.to_string())
+                    .and_then(|val| val.ok_or_else(|| "The bitmap is empty".to_string()));
+                builder.push(*result.as_ref().unwrap_or(&0));
+                result.map(|_| ())
             },
         ))
         .register();
@@ -461,7 +394,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BitmapType, _, _>(
         "bitmap_or",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<BitmapType, BitmapType, BitmapType, _>(
+        try_vectorize_with_row_builder_2_arg::<BitmapType, BitmapType, BitmapType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |arg1, arg2, builder, _| bitmap_logic_operate(arg1, arg2, builder, LogicOp::Or),
         ),
@@ -470,7 +403,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BitmapType, _, _>(
         "bitmap_and",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<BitmapType, BitmapType, BitmapType, _>(
+        try_vectorize_with_row_builder_2_arg::<BitmapType, BitmapType, BitmapType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |arg1, arg2, builder, _| bitmap_logic_operate(arg1, arg2, builder, LogicOp::And),
         ),
@@ -479,7 +412,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BitmapType, _, _>(
         "bitmap_xor",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<BitmapType, BitmapType, BitmapType, _>(
+        try_vectorize_with_row_builder_2_arg::<BitmapType, BitmapType, BitmapType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |arg1, arg2, builder, _| bitmap_logic_operate(arg1, arg2, builder, LogicOp::Xor),
         ),
@@ -488,7 +421,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BitmapType, _, _>(
         "bitmap_not",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<BitmapType, BitmapType, BitmapType, _>(
+        try_vectorize_with_row_builder_2_arg::<BitmapType, BitmapType, BitmapType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |arg1, arg2, builder, _| bitmap_logic_operate(arg1, arg2, builder, LogicOp::Not),
         ),
@@ -504,20 +437,16 @@ enum LogicOp {
     Not,
 }
 
-/// perform a logical operation on two input bitmap, and write result bitmap to builder
+/// Performs a logical operation on two input bitmaps, and writes the result bitmap of the row.
+/// The caller commits the row.
 fn bitmap_logic_operate(
     arg1: &[u8],
     arg2: &[u8],
     builder: &mut BinaryColumnBuilder,
     op: LogicOp,
 ) -> std::result::Result<(), String> {
-    let (rb1, rb2) = match (deserialize_bitmap(arg1), deserialize_bitmap(arg2)) {
-        (Ok(rb1), Ok(rb2)) => (rb1, rb2),
-        (Err(e), _) | (_, Err(e)) => {
-            builder.commit_row();
-            return Err(e.to_string());
-        }
-    };
+    let rb1 = deserialize_bitmap(arg1).map_err(|e| e.to_string())?;
+    let rb2 = deserialize_bitmap(arg2).map_err(|e| e.to_string())?;
 
     let rb = match op {
         LogicOp::Or => rb1.bitor(rb2),
@@ -527,6 +456,5 @@ fn bitmap_logic_operate(
     };
 
     rb.serialize_into(&mut builder.data).unwrap();
-    builder.commit_row();
     Ok(())
 }

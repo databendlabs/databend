@@ -37,7 +37,8 @@ use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
-use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
@@ -301,19 +302,15 @@ fn register_inet_ntoa(registry: &mut FunctionRegistry) {
     );
 
     fn eval_inet_ntoa(val: Value<Int64Type>, ctx: &mut EvalContext) -> Value<StringType> {
-        try_vectorize_with_builder_1_arg::<Int64Type, StringType, _>(|val, output, _| {
-            match num_traits::cast::cast::<i64, u32>(val) {
-                Some(val) => {
-                    let addr_str = Ipv4Addr::from(val.to_be_bytes()).to_string();
-                    output.put_and_commit(addr_str);
-                    Ok(())
-                }
-                None => {
-                    output.commit_row();
-                    Err(format!("Failed to parse '{}' into a IPV4 address", val))
-                }
-            }
-        })(val, ctx)
+        try_vectorize_with_row_builder_1_arg::<Int64Type, StringType, String>(
+            PartialEvalPolicy::EvaluateAll,
+            |val, output, _| {
+                let addr = num_traits::cast::cast::<i64, u32>(val)
+                    .ok_or_else(|| format!("Failed to parse '{}' into a IPV4 address", val))?;
+                output.put_str(&Ipv4Addr::from(addr.to_be_bytes()).to_string());
+                Ok(())
+            },
+        )(val, ctx)
     }
 }
 
@@ -466,7 +463,7 @@ fn number_to_char<I: AccessType>(
     // Cache both successful parses and errors for this evaluation only. Errors must
     // still be reported per valid row to preserve NULL and short-circuit semantics.
     let cached = fmt.as_scalar().map(|fmt| fmt.parse::<FmtCacheEntry>());
-    try_vectorize_with_builder_2_arg_with_policy::<I, StringType, StringType, _>(
+    try_vectorize_with_row_builder_2_arg::<I, StringType, StringType, _>(
         PartialEvalPolicy::SkipInactiveRows,
         |value, fmt, builder, _| {
             let result = match &cached {
@@ -478,16 +475,7 @@ fn number_to_char<I: AccessType>(
                     .parse::<FmtCacheEntry>()
                     .and_then(|entry| process(&entry, value)),
             };
-            match result {
-                Ok(s) => {
-                    builder.put_and_commit(s);
-                    Ok(())
-                }
-                Err(e) => {
-                    builder.commit_row();
-                    Err(e)
-                }
-            }
+            result.map(|s| builder.put_str(&s))
         },
     )(value, fmt, ctx)
 }

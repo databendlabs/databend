@@ -18,8 +18,9 @@ use databend_common_expression::FunctionRegistry;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::hilbert_index_from_bounds;
 use databend_common_expression::hilbert_index_from_bounds_slice;
-use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
 use databend_common_expression::types::geography::Geography;
 use databend_common_expression::types::*;
 use databend_common_io::Axis;
@@ -88,32 +89,25 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<NumberType<F64>, NumberType<F64>, GeographyType, _, _>(
         "st_makepoint",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<NumberType<F64>, NumberType<F64>, GeographyType, _> (PartialEvalPolicy::SkipInactiveRows, |lon,lat,builder,_|{
-            let result = GeographyType::check_point(*lon, *lat);
-            if result.is_ok() {
-                builder.put_slice(&make_point(*lon, *lat));
-            }
-            builder.commit_row();
-            result
+        try_vectorize_with_row_builder_2_arg::<NumberType<F64>, NumberType<F64>, GeographyType, _>(PartialEvalPolicy::SkipInactiveRows, |lon,lat,builder,_|{
+            GeographyType::check_point(*lon, *lat).map(|_| builder.put_slice(&make_point(*lon, *lat)))
         })
     );
 
     registry.register_passthrough_nullable_1_arg::<GeographyType, VariantType, _>(
         "st_asgeojson",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<GeographyType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<GeographyType, VariantType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |ewkb, builder, _| {
-                let result = Ewkb(ewkb)
+                Ewkb(ewkb)
                     .to_geo()
                     .map_err(|e| ErrorCode::GeometryError(e.to_string()))
                     .and_then(geo_to_json)
                     .and_then(|json| {
                         parse_owned_jsonb_with_buf(json.as_bytes(), &mut builder.data)
                             .map_err(|e| ErrorCode::GeometryError(e.to_string()))
-                    });
-                builder.commit_row();
-                result
+                    })
             },
         ),
     );
@@ -438,14 +432,13 @@ pub fn register(registry: &mut FunctionRegistry) {
         registry.register_passthrough_nullable_1_arg::<GeographyType, StringType, _>(
             "to_string",
             |_, _| FunctionDomain::MayThrow,
-            try_vectorize_with_builder_1_arg_with_policy::<GeographyType, StringType, _>(
+            try_vectorize_with_row_builder_1_arg::<GeographyType, StringType, _>(
                 PartialEvalPolicy::SkipInactiveRows,
                 |ewkb, builder, ctx| {
                     let result = geography_format(ewkb.0, ctx.func_ctx.geometry_output_format);
                     if let Ok(data) = &result {
                         builder.put_str(data);
                     }
-                    builder.commit_row();
                     result.map(|_| ())
                 },
             ),

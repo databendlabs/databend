@@ -25,12 +25,14 @@ use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
-use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::try_vectorize_with_builder_3_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_3_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
@@ -138,12 +140,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<Float64Type, Float64Type, StringType, _, _>(
         "geohash_encode",
         |_, _, _| FunctionDomain::Full,
-        try_vectorize_with_builder_2_arg::<Float64Type, Float64Type, StringType, _>(
+        try_vectorize_with_row_builder_2_arg::<Float64Type, Float64Type, StringType, _>(
+            PartialEvalPolicy::EvaluateAll,
             |lon, lat, builder, _| {
                 let c = Coord { x: lon.0, y: lat.0 };
                 let r = geohash::encode(c, 12);
                 builder.put_str(r.as_deref().unwrap_or(""));
-                builder.commit_row();
                 r.map(|_| ())
             },
         ),
@@ -152,13 +154,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<Float64Type, Float64Type, UInt8Type,StringType, _, _>(
         "geohash_encode",
         |_, _, _, _| FunctionDomain::Full,
-        try_vectorize_with_builder_3_arg::<Float64Type, Float64Type, UInt8Type,StringType, _>(
+        try_vectorize_with_row_builder_3_arg::<Float64Type, Float64Type, UInt8Type, StringType, _>(PartialEvalPolicy::EvaluateAll,
             |lon, lat, precision, builder, _| {
                 let c = Coord { x: lon.0, y: lat.0 };
                 let precision = if !(1..=12).contains(&precision) {12} else {precision};
                 let r = geohash::encode(c, precision as usize);
                 builder.put_str(r.as_deref().unwrap_or(""));
-                builder.commit_row();
                 r.map(|_| ())
             },
         ),

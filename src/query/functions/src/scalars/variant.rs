@@ -41,9 +41,10 @@ use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
-use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
-use databend_common_expression::try_vectorize_with_builder_3_arg_with_policy;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_3_arg;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArrayType;
@@ -115,13 +116,11 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "parse_json",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |s, output, ctx| {
-                let mut error = None;
                 if !ctx.func_ctx.enable_parse_json_variant_reparse {
                     output.put_slice(s);
-                    output.commit_row();
                     return Ok(());
                 }
                 // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
@@ -132,11 +131,10 @@ pub fn register(registry: &mut FunctionRegistry) {
                         // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
                         output.put_slice(JSONB_NULL);
                     } else {
-                        error.get_or_insert(err.to_string());
+                        return Err(err.to_string());
                     }
                 }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                Ok(())
             },
         ),
     );
@@ -144,20 +142,18 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<StringType, VariantType, _>(
         "parse_json",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<StringType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<StringType, VariantType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |s, output, ctx| {
-                let mut error = None;
                 if let Err(err) = parse_owned_jsonb_with_buf(s.as_bytes(), &mut output.data) {
                     if ctx.func_ctx.disable_variant_check {
                         // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
                         output.put_slice(JSONB_NULL);
                     } else {
-                        error.get_or_insert(err.to_string());
+                        return Err(err.to_string());
                     }
                 }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                Ok(())
             },
         ),
     );
@@ -475,23 +471,18 @@ pub fn register(registry: &mut FunctionRegistry) {
             NullableType<VariantType>,
             _,
         >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
-            let mut error = None;
-            match parse_json_path(path.as_bytes()) {
-                Ok(json_path) => match RawJsonb::new(v).select_array_by_path(&json_path) {
-                    Ok(owned_jsonb) => {
-                        output.push(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(format!("Select json path array failed err: {}", err));
-                        output.push_null();
-                    }
-                },
-                Err(_) => {
-                    error.get_or_insert(format!("Invalid JSON Path '{path}'"));
-                    output.push_null();
-                }
+            let result = parse_json_path(path.as_bytes())
+                .map_err(|_| format!("Invalid JSON Path '{path}'"))
+                .and_then(|json_path| {
+                    RawJsonb::new(v)
+                        .select_array_by_path(&json_path)
+                        .map_err(|err| format!("Select json path array failed err: {}", err))
+                });
+            match &result {
+                Ok(owned_jsonb) => output.push(owned_jsonb.as_ref()),
+                Err(_) => output.push_null(),
             }
-            error.map_or(Ok(()), Err)
+            result.map(|_| ())
         }),
     );
 
@@ -504,28 +495,18 @@ pub fn register(registry: &mut FunctionRegistry) {
             NullableType<VariantType>,
             _,
         >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
-            let mut error = None;
-            match parse_json_path(path.as_bytes()) {
-                Ok(json_path) => match RawJsonb::new(v).select_first_by_path(&json_path) {
-                    Ok(owned_jsonb_opt) => match owned_jsonb_opt {
-                        Some(owned_jsonb) => {
-                            output.push(owned_jsonb.as_ref());
-                        }
-                        None => {
-                            output.push_null();
-                        }
-                    },
-                    Err(err) => {
-                        error.get_or_insert(format!("Select json path first failed err: {}", err));
-                        output.push_null();
-                    }
-                },
-                Err(_) => {
-                    error.get_or_insert(format!("Invalid JSON Path '{path}'"));
-                    output.push_null();
-                }
+            let result = parse_json_path(path.as_bytes())
+                .map_err(|_| format!("Invalid JSON Path '{path}'"))
+                .and_then(|json_path| {
+                    RawJsonb::new(v)
+                        .select_first_by_path(&json_path)
+                        .map_err(|err| format!("Select json path first failed err: {}", err))
+                });
+            match &result {
+                Ok(Some(owned_jsonb)) => output.push(owned_jsonb.as_ref()),
+                _ => output.push_null(),
             }
-            error.map_or(Ok(()), Err)
+            result.map(|_| ())
         }),
     );
 
@@ -588,28 +569,18 @@ pub fn register(registry: &mut FunctionRegistry) {
             NullableType<VariantType>,
             _,
         >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
-            let mut error = None;
-            match parse_json_path(path.as_bytes()) {
-                Ok(json_path) => match RawJsonb::new(v).select_value_by_path(&json_path) {
-                    Ok(owned_jsonb_opt) => match owned_jsonb_opt {
-                        Some(owned_jsonb) => {
-                            output.push(owned_jsonb.as_ref());
-                        }
-                        None => {
-                            output.push_null();
-                        }
-                    },
-                    Err(err) => {
-                        error.get_or_insert(format!("Select json path failed err: {}", err));
-                        output.push_null();
-                    }
-                },
-                Err(_) => {
-                    error.get_or_insert(format!("Invalid JSON Path '{path}'"));
-                    output.push_null();
-                }
+            let result = parse_json_path(path.as_bytes())
+                .map_err(|_| format!("Invalid JSON Path '{path}'"))
+                .and_then(|json_path| {
+                    RawJsonb::new(v)
+                        .select_value_by_path(&json_path)
+                        .map_err(|err| format!("Select json path failed err: {}", err))
+                });
+            match &result {
+                Ok(Some(owned_jsonb)) => output.push(owned_jsonb.as_ref()),
+                _ => output.push_null(),
             }
-            error.map_or(Ok(()), Err)
+            result.map(|_| ())
         }),
     );
 
@@ -620,50 +591,32 @@ pub fn register(registry: &mut FunctionRegistry) {
             StringType,
             StringType,
             NullableType<StringType>,
-            _,
+            String,
         >(PartialEvalPolicy::SkipInactiveRows, |s, path, output, _| {
-            let mut error = None;
-            match parse_owned_jsonb(s.as_bytes()) {
-                Ok(owned_jsonb) => match parse_json_path(path.as_bytes()) {
-                    Ok(json_path) => {
-                        let raw_jsonb = owned_jsonb.as_raw();
-                        match raw_jsonb.select_value_by_path(&json_path) {
-                            Ok(owned_jsonb_opt) => match owned_jsonb_opt {
-                                Some(v) => {
-                                    let raw_jsonb = v.as_raw();
-                                    if let Ok(Some(s)) = raw_jsonb.as_str() {
-                                        output.push(&s);
-                                    } else if raw_jsonb.is_null().unwrap_or_default() {
-                                        output.push_null();
-                                    } else {
-                                        let json_str = raw_jsonb.to_string();
-                                        output.push(&json_str);
-                                    }
-                                }
-                                None => {
-                                    output.push_null();
-                                }
-                            },
-                            Err(err) => {
-                                error.get_or_insert(format!(
-                                    "Select json path text failed err: {}",
-                                    err
-                                ));
-                                output.push_null();
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        error.get_or_insert(format!("Invalid JSON Path '{path}'"));
+            let result = parse_owned_jsonb(s.as_bytes())
+                .map_err(|err| err.to_string())
+                .and_then(|owned_jsonb| {
+                    let json_path = parse_json_path(path.as_bytes())
+                        .map_err(|_| format!("Invalid JSON Path '{path}'"))?;
+                    owned_jsonb
+                        .as_raw()
+                        .select_value_by_path(&json_path)
+                        .map_err(|err| format!("Select json path text failed err: {}", err))
+                });
+            match &result {
+                Ok(Some(v)) => {
+                    let raw_jsonb = v.as_raw();
+                    if let Ok(Some(s)) = raw_jsonb.as_str() {
+                        output.push(&s);
+                    } else if raw_jsonb.is_null().unwrap_or_default() {
                         output.push_null();
+                    } else {
+                        output.push(&raw_jsonb.to_string());
                     }
-                },
-                Err(err) => {
-                    error.get_or_insert(err.to_string());
-                    output.push_null();
                 }
+                _ => output.push_null(),
             }
-            error.map_or(Ok(()), Err)
+            result.map(|_| ())
         }),
     );
 
@@ -1613,20 +1566,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg(
         "json_strip_nulls",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, output, _| {
-                let mut error = None;
-                match RawJsonb::new(val).strip_nulls() {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = RawJsonb::new(val)
+                    .strip_nulls()
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -1634,22 +1581,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "concat",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_2_arg::<VariantType, VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |left, right, output, _| {
-                let mut error = None;
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
-                match left_val.concat(&right_val) {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = left_val.concat(&right_val).map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -1657,20 +1596,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "minus",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, Int32Type, VariantType, _>(
+        try_vectorize_with_row_builder_2_arg::<VariantType, Int32Type, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, index, output, _| {
-                let mut error = None;
-                match RawJsonb::new(val).delete_by_index(index) {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = RawJsonb::new(val)
+                    .delete_by_index(index)
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -1678,20 +1611,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "minus",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, StringType, VariantType, _>(
+        try_vectorize_with_row_builder_2_arg::<VariantType, StringType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, name, output, _| {
-                let mut error = None;
-                match RawJsonb::new(val).delete_by_name(name) {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = RawJsonb::new(val)
+                    .delete_by_name(name)
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -1700,20 +1627,12 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_3_arg::<VariantType, Int32Type, VariantType, VariantType, _, _>(
             "array_insert",
             |_, _, _, _| FunctionDomain::MayThrow,
-            try_vectorize_with_builder_3_arg_with_policy::<VariantType, Int32Type, VariantType, VariantType, _>(PartialEvalPolicy::SkipInactiveRows,
+            try_vectorize_with_row_builder_3_arg::<VariantType, Int32Type, VariantType, VariantType, String>(PartialEvalPolicy::SkipInactiveRows,
                 |val, pos, new_val, output, _| {
-                    let mut error = None;
                     let new_value = RawJsonb::new(new_val);
-                    match RawJsonb::new(val).array_insert(pos, &new_value) {
-                        Ok(owned_jsonb) => {
-                            output.put_slice(owned_jsonb.as_ref());
-                        }
-                        Err(err) => {
-                            error.get_or_insert(err.to_string());
-                        }
-                    }
-                    output.commit_row();
-                    error.map_or(Ok(()), Err)
+                    let owned_jsonb = RawJsonb::new(val).array_insert(pos, &new_value).map_err(|err| err.to_string())?;
+                    output.put_slice(owned_jsonb.as_ref());
+                    Ok(())
                 },
             ),
         );
@@ -1721,20 +1640,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_distinct",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, output, _| {
-                let mut error = None;
-                match RawJsonb::new(val).array_distinct() {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = RawJsonb::new(val)
+                    .array_distinct()
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -1742,22 +1655,16 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, VariantType, VariantType, _, _>(
         "array_intersection",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_2_arg::<VariantType, VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |left, right, output, _| {
-                let mut error = None;
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
-                match left_val.array_intersection(&right_val) {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = left_val
+                    .array_intersection(&right_val)
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -1765,22 +1672,16 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, VariantType, VariantType, _, _>(
         "array_except",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_2_arg::<VariantType, VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |left, right, output, _| {
-                let mut error = None;
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
-                match left_val.array_except(&right_val) {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = left_val
+                    .array_except(&right_val)
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -1810,10 +1711,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, GenericType<0>, BooleanType, _, _>(
         "contains",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, GenericType<0>, BooleanType, _>(
+        try_vectorize_with_builder_2_arg_with_policy::<
+            VariantType,
+            GenericType<0>,
+            BooleanType,
+            String,
+        >(
             PartialEvalPolicy::SkipInactiveRows,
             |val, item, output, ctx| {
-                let mut error = None;
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
                 if let Err(err) =
@@ -1824,22 +1729,14 @@ pub fn register(registry: &mut FunctionRegistry) {
                     return;
                 }
                 let item_val = OwnedJsonb::new(item_buf);
-                match array_val.array_values() {
-                    Ok(vals_opt) => {
-                        let vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
-                        for val in vals.iter() {
-                            if val.eq(&item_val) {
-                                output.push(true);
-                                return error.map_or(Ok(()), Err);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.push(false);
-                error.map_or(Ok(()), Err)
+                let result = array_val.array_values().map(|vals_opt| {
+                    vals_opt
+                        .unwrap_or(vec![array_val.to_owned()])
+                        .iter()
+                        .any(|val| val.eq(&item_val))
+                });
+                output.push(*result.as_ref().unwrap_or(&false));
+                result.map(|_| ()).map_err(|err| err.to_string())
             },
         ),
     );
@@ -1847,13 +1744,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, Int64Type, VariantType, _, _>(
         "slice",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, Int64Type, VariantType, _>(
+        try_vectorize_with_row_builder_2_arg::<VariantType, Int64Type, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, start, output, _| {
-                let mut error = None;
                 let array_val = RawJsonb::new(val);
-                let vals = match array_val.array_values() {
-                    Ok(Some(vals)) => {
+                let vals = match array_val.array_values().map_err(|err| err.to_string())? {
+                    Some(vals) => {
                         let start = if start >= 0 {
                             start as usize
                         } else {
@@ -1868,25 +1764,14 @@ pub fn register(registry: &mut FunctionRegistry) {
                         }
                         new_vals
                     }
-                    Ok(None) => {
+                    None => {
                         vec![]
                     }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                        output.commit_row();
-                        return error.map_or(Ok(()), Err);
-                    }
                 };
-                match OwnedJsonb::build_array(vals.iter().map(|v| v.as_raw())) {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = OwnedJsonb::build_array(vals.iter().map(|v| v.as_raw()))
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -1895,12 +1780,11 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_3_arg::<VariantType, Int64Type, Int64Type, VariantType, _, _>(
             "slice",
             |_, _, _, _| FunctionDomain::MayThrow,
-            try_vectorize_with_builder_3_arg_with_policy::<VariantType, Int64Type, Int64Type, VariantType, _>(PartialEvalPolicy::SkipInactiveRows,
+            try_vectorize_with_row_builder_3_arg::<VariantType, Int64Type, Int64Type, VariantType, String>(PartialEvalPolicy::SkipInactiveRows,
                 |val, start, end, output, _| {
-                    let mut error = None;
                     let array_val = RawJsonb::new(val);
-                    let vals = match array_val.array_values() {
-                        Ok(Some(vals)) => {
+                    let vals = match array_val.array_values().map_err(|err| err.to_string())? {
+                        Some(vals) => {
                             let start = if start >= 0 {
                                 start as usize
                             } else {
@@ -1921,25 +1805,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                             }
                             new_vals
                         }
-                        Ok(None) => {
+                        None => {
                             vec![]
                         }
-                        Err(err) => {
-                            error.get_or_insert(err.to_string());
-                            output.commit_row();
-                            return error.map_or(Ok(()), Err);
-                        }
                     };
-                    match OwnedJsonb::build_array(vals.iter().map(|v| v.as_raw())) {
-                        Ok(owned_jsonb) => {
-                            output.put_slice(owned_jsonb.as_ref());
-                        }
-                        Err(err) => {
-                            error.get_or_insert(err.to_string());
-                        }
-                    }
-                    output.commit_row();
-                    error.map_or(Ok(()), Err)
+                    let owned_jsonb = OwnedJsonb::build_array(vals.iter().map(|v| v.as_raw())).map_err(|err| err.to_string())?;
+                    output.put_slice(owned_jsonb.as_ref());
+                    Ok(())
                 },
             ),
         );
@@ -1961,7 +1833,6 @@ pub fn register(registry: &mut FunctionRegistry) {
         >(
             PartialEvalPolicy::SkipInactiveRows,
             |val, item, output, ctx| {
-                let mut error = None;
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
                 if let Err(err) =
@@ -1972,22 +1843,14 @@ pub fn register(registry: &mut FunctionRegistry) {
                     return;
                 }
                 let item_val = OwnedJsonb::new(item_buf);
-                match array_val.array_values() {
-                    Ok(Some(vals)) => {
-                        for (i, val) in vals.iter().enumerate() {
-                            if val.eq(&item_val) {
-                                output.push(i as u64);
-                                return error.map_or(Ok(()), Err);
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
+                let result = array_val.array_values().map(|vals_opt| {
+                    vals_opt.and_then(|vals| vals.iter().position(|val| val.eq(&item_val)))
+                });
+                match &result {
+                    Ok(Some(i)) => output.push(*i as u64),
+                    _ => output.push_null(),
                 }
-                output.push_null();
-                error.map_or(Ok(()), Err)
+                result.map(|_| ()).map_err(|err| err.to_string())
             },
         ),
     );
@@ -1995,10 +1858,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, GenericType<0>, VariantType, _, _>(
         "array_remove",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, GenericType<0>, VariantType, _>(
+        try_vectorize_with_row_builder_2_arg::<VariantType, GenericType<0>, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, item, output, ctx| {
-                let mut error = None;
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
                 if let Err(err) =
@@ -2009,30 +1871,18 @@ pub fn register(registry: &mut FunctionRegistry) {
                     return;
                 }
                 let item_val = OwnedJsonb::new(item_buf);
-                match array_val.array_values() {
-                    Ok(vals_opt) => {
-                        let vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
-                        let mut new_vals = vec![];
-                        for val in vals.into_iter() {
-                            if !val.eq(&item_val) {
-                                new_vals.push(val);
-                            }
-                        }
-                        match OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw())) {
-                            Ok(owned_jsonb) => {
-                                output.put_slice(owned_jsonb.as_ref());
-                            }
-                            Err(err) => {
-                                error.get_or_insert(err.to_string());
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
+                let vals_opt = array_val.array_values().map_err(|err| err.to_string())?;
+                let vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
+                let mut new_vals = vec![];
+                for val in vals.into_iter() {
+                    if !val.eq(&item_val) {
+                        new_vals.push(val);
                     }
                 }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw()))
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -2040,11 +1890,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, VariantType, VariantType, _, _>(
         "array_concat",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<VariantType, VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_2_arg::<VariantType, VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |left, right, output, _| {
-                let mut error = None;
-
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
                 let build_array = || {
@@ -2058,16 +1906,9 @@ pub fn register(registry: &mut FunctionRegistry) {
                     OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw()))
                 };
 
-                match build_array() {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let owned_jsonb = build_array().map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -2075,29 +1916,16 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_remove_first",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, output, _| {
-                let mut error = None;
                 let val = RawJsonb::new(val);
-                match val.array_values() {
-                    Ok(vals_opt) => {
-                        let vals = vals_opt.unwrap_or_default();
-                        match OwnedJsonb::build_array(vals.iter().skip(1).map(|v| v.as_raw())) {
-                            Ok(owned_jsonb) => {
-                                output.put_slice(owned_jsonb.as_ref());
-                            }
-                            Err(err) => {
-                                error.get_or_insert(err.to_string());
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let vals_opt = val.array_values().map_err(|err| err.to_string())?;
+                let vals = vals_opt.unwrap_or_default();
+                let owned_jsonb = OwnedJsonb::build_array(vals.iter().skip(1).map(|v| v.as_raw()))
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -2105,30 +1933,17 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_remove_last",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, output, _| {
-                let mut error = None;
                 let val = RawJsonb::new(val);
-                match val.array_values() {
-                    Ok(vals_opt) => {
-                        let mut vals = vals_opt.unwrap_or_default();
-                        let _ = vals.pop();
-                        match OwnedJsonb::build_array(vals.iter().map(|v| v.as_raw())) {
-                            Ok(owned_jsonb) => {
-                                output.put_slice(owned_jsonb.as_ref());
-                            }
-                            Err(err) => {
-                                error.get_or_insert(err.to_string());
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let vals_opt = val.array_values().map_err(|err| err.to_string())?;
+                let mut vals = vals_opt.unwrap_or_default();
+                let _ = vals.pop();
+                let owned_jsonb = OwnedJsonb::build_array(vals.iter().map(|v| v.as_raw()))
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -2136,109 +1951,74 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_2_arg_core::<GenericType<0>, NullableType<VariantType>, VariantType, _, _>(
         "array_prepend",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg::<GenericType<0>, NullableType<VariantType>, VariantType, _>(
-            |item, arr, output, ctx| {
-                let mut error = None;
-                let mut item_buf = vec![];
-                if let Err(err) =
-                    try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
-                {
-                    ctx.set_error(output.len(), err.message());
-                    output.commit_row();
-                    return;
-                }
-                let item_val = OwnedJsonb::new(item_buf);
-                let new_vals = if let Some(arr) = arr {
-                    let array_val = RawJsonb::new(arr);
-                    match array_val.array_values() {
-                        Ok(vals_opt) => {
-                            let mut vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
-                            let mut new_vals = Vec::with_capacity(vals.len() + 1);
-                            new_vals.push(item_val);
-                            new_vals.append(&mut vals);
-                            new_vals
-                        }
-                        Err(err) => {
-                            error.get_or_insert(err.to_string());
-                            output.commit_row();
-                            return error.map_or(Ok(()), Err);
-                        }
-                    }
-                } else {
-                    vec![item_val]
-                };
+        try_vectorize_with_row_builder_2_arg::<
+            GenericType<0>,
+            NullableType<VariantType>,
+            VariantType,
+            String,
+        >(PartialEvalPolicy::EvaluateAll, |item, arr, output, ctx| {
+            let mut item_buf = vec![];
+            try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
+                .map_err(|err| err.message())?;
+            let item_val = OwnedJsonb::new(item_buf);
+            let new_vals = if let Some(arr) = arr {
+                let array_val = RawJsonb::new(arr);
+                let vals_opt = array_val.array_values().map_err(|err| err.to_string())?;
+                let mut vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
+                let mut new_vals = Vec::with_capacity(vals.len() + 1);
+                new_vals.push(item_val);
+                new_vals.append(&mut vals);
+                new_vals
+            } else {
+                vec![item_val]
+            };
 
-                match OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw())) {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
-            },
-        ),
+            let owned_jsonb = OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw()))
+                .map_err(|err| err.to_string())?;
+            output.put_slice(owned_jsonb.as_ref());
+            Ok(())
+        }),
     );
 
     registry.register_2_arg_core::<NullableType<VariantType>, GenericType<0>, VariantType, _, _>(
         "array_append",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg::<NullableType<VariantType>, GenericType<0>, VariantType, _>(
-            |arr, item, output, ctx| {
-                let mut error = None;
-                let mut item_buf = vec![];
-                if let Err(err) =
-                    try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
-                {
-                    ctx.set_error(output.len(), err.message());
-                    output.commit_row();
-                    return;
-                }
-                let item_val = OwnedJsonb::new(item_buf);
-                let new_vals = if let Some(arr) = arr {
-                    let array_val = RawJsonb::new(arr);
-                    match array_val.array_values() {
-                        Ok(vals_opt) => {
-                            let mut new_vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
-                            new_vals.push(item_val);
-                            new_vals
-                        }
-                        Err(err) => {
-                            error.get_or_insert(err.to_string());
-                            output.commit_row();
-                            return error.map_or(Ok(()), Err);
-                        }
-                    }
-                } else {
-                    vec![item_val]
-                };
+        try_vectorize_with_row_builder_2_arg::<
+            NullableType<VariantType>,
+            GenericType<0>,
+            VariantType,
+            String,
+        >(PartialEvalPolicy::EvaluateAll, |arr, item, output, ctx| {
+            let mut item_buf = vec![];
+            try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
+                .map_err(|err| err.message())?;
+            let item_val = OwnedJsonb::new(item_buf);
+            let new_vals = if let Some(arr) = arr {
+                let array_val = RawJsonb::new(arr);
+                let vals_opt = array_val.array_values().map_err(|err| err.to_string())?;
+                let mut new_vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
+                new_vals.push(item_val);
+                new_vals
+            } else {
+                vec![item_val]
+            };
 
-                match OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw())) {
-                    Ok(owned_jsonb) => {
-                        output.put_slice(owned_jsonb.as_ref());
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
-            },
-        ),
+            let owned_jsonb = OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw()))
+                .map_err(|err| err.to_string())?;
+            output.put_slice(owned_jsonb.as_ref());
+            Ok(())
+        }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_compact",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, output, _| {
-                let mut error = None;
                 let val = RawJsonb::new(val);
-                match val.array_values() {
-                    Ok(Some(vals)) => {
+                match val.array_values().map_err(|err| err.to_string())? {
+                    Some(vals) => {
                         let mut new_vals = Vec::new();
                         for val in vals.into_iter() {
                             let raw_val = val.as_raw();
@@ -2247,26 +2027,16 @@ pub fn register(registry: &mut FunctionRegistry) {
                             }
                             new_vals.push(val);
                         }
-                        match OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw())) {
-                            Ok(owned_jsonb) => {
-                                output.put_slice(owned_jsonb.as_ref());
-                            }
-                            Err(err) => {
-                                error.get_or_insert(err.to_string());
-                            }
-                        }
+                        let owned_jsonb =
+                            OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw()))
+                                .map_err(|err| err.to_string())?;
+                        output.put_slice(owned_jsonb.as_ref());
                     }
-                    Ok(None) => {
-                        error.get_or_insert(
-                            "Input argument ARRAY_COMPACT is not an array".to_string(),
-                        );
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
+                    None => {
+                        return Err("Input argument ARRAY_COMPACT is not an array".to_string());
                     }
                 }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                Ok(())
             },
         ),
     );
@@ -2302,53 +2072,41 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_flatten",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, output, _| {
-                let mut error = None;
                 let val = RawJsonb::new(val);
-                match val.array_values() {
-                    Ok(Some(vals)) => {
+                match val.array_values().map_err(|err| err.to_string())? {
+                    Some(vals) => {
                         let mut new_vals = Vec::new();
                         for val in vals.into_iter() {
                             let raw_val = val.as_raw();
-                            match raw_val.array_values() {
-                                Ok(Some(inner_vals)) => {
+                            match raw_val.array_values().map_err(|err| err.to_string())? {
+                                Some(inner_vals) => {
                                     for inner_val in inner_vals.into_iter() {
                                         new_vals.push(inner_val);
                                     }
                                 }
-                                Ok(None) => {
-                                    error.get_or_insert(
+                                None => {
+                                    return Err(
                                         "Input argument ARRAY_FLATTEN is not an array of arrays"
                                             .to_string(),
                                     );
                                 }
-                                Err(err) => {
-                                    error.get_or_insert(err.to_string());
-                                }
                             }
                         }
-                        match OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw())) {
-                            Ok(owned_jsonb) => {
-                                output.put_slice(owned_jsonb.as_ref());
-                            }
-                            Err(err) => {
-                                error.get_or_insert(err.to_string());
-                            }
-                        }
+                        let owned_jsonb =
+                            OwnedJsonb::build_array(new_vals.iter().map(|v| v.as_raw()))
+                                .map_err(|err| err.to_string())?;
+                        output.put_slice(owned_jsonb.as_ref());
                     }
-                    Ok(None) => {
-                        error.get_or_insert(
-                            "Input argument ARRAY_FLATTEN is not an array of arrays".to_string(),
+                    None => {
+                        return Err(
+                            "Input argument ARRAY_FLATTEN is not an array of arrays".to_string()
                         );
                     }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
                 }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                Ok(())
             },
         ),
     );
@@ -2356,29 +2114,16 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_reverse",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, VariantType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |val, output, _| {
-                let mut error = None;
                 let val = RawJsonb::new(val);
-                match val.array_values() {
-                    Ok(vals_opt) => {
-                        let vals = vals_opt.unwrap_or(vec![val.to_owned()]);
-                        match OwnedJsonb::build_array(vals.iter().rev().map(|v| v.as_raw())) {
-                            Ok(owned_jsonb) => {
-                                output.put_slice(owned_jsonb.as_ref());
-                            }
-                            Err(err) => {
-                                error.get_or_insert(err.to_string());
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let vals_opt = val.array_values().map_err(|err| err.to_string())?;
+                let vals = vals_opt.unwrap_or(vec![val.to_owned()]);
+                let owned_jsonb = OwnedJsonb::build_array(vals.iter().rev().map(|v| v.as_raw()))
+                    .map_err(|err| err.to_string())?;
+                output.put_slice(owned_jsonb.as_ref());
+                Ok(())
             },
         ),
     );
@@ -2411,18 +2156,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg(
         "json_typeof",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, StringType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, StringType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |v, output, _| {
-                let mut error = None;
-                match RawJsonb::new(v).type_of() {
-                    Ok(result) => output.put_str(result),
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let result = RawJsonb::new(v).type_of().map_err(|err| err.to_string())?;
+                output.put_str(result);
+                Ok(())
             },
         ),
     );
@@ -2430,18 +2169,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg(
         "typeof",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg_with_policy::<VariantType, StringType, _>(
+        try_vectorize_with_row_builder_1_arg::<VariantType, StringType, String>(
             PartialEvalPolicy::SkipInactiveRows,
             |v, output, _| {
-                let mut error = None;
-                match RawJsonb::new(v).type_of() {
-                    Ok(result) => output.put_str(result),
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                    }
-                }
-                output.commit_row();
-                error.map_or(Ok(()), Err)
+                let result = RawJsonb::new(v).type_of().map_err(|err| err.to_string())?;
+                output.put_str(result);
+                Ok(())
             },
         ),
     );

@@ -18,6 +18,9 @@ use std::fmt::Display;
 use databend_common_column::bitmap::Bitmap;
 
 use crate::EvalContext;
+use crate::types::array::ArrayColumnBuilder;
+use crate::types::binary::BinaryColumnBuilder;
+use crate::types::string::StringColumnBuilder;
 use crate::types::*;
 use crate::values::Value;
 
@@ -447,10 +450,11 @@ pub fn vectorize_with_builder_4_arg_with_policy<
     )
 }
 
-/// Like `vectorize_with_builder_1_arg`, for a kernel that may fail. The kernel pushes a value
-/// for every input, also when it fails, and returns the error instead of reporting it: the
-/// dispatcher reports it for the row of the value, or for the whole call when the arguments are
-/// scalars. A kernel that never fails uses `vectorize_with_builder_1_arg`, which checks nothing.
+/// Like `vectorize_with_builder_1_arg`, for a kernel that may fail. The kernel returns the error
+/// instead of reporting it: the dispatcher reports it for the row of the value, or for the whole
+/// call when the arguments are scalars. The kernel pushes a value for its row also when it fails;
+/// the value of a failed row is undefined (see `EvalErrors`), so it may be what the kernel wrote
+/// before it failed. A kernel that never fails uses `vectorize_with_builder_1_arg`.
 pub fn try_vectorize_with_builder_1_arg<I1: AccessType, O: ReturnType, E: Display>(
     func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
     + Copy
@@ -732,6 +736,141 @@ pub fn try_vectorize_with_builder_4_arg_with_policy<
             Value::Column(O::build_column(builder))
         }
     }
+}
+
+/// A column builder that builds a row in steps and ends it with `commit_row`.
+pub trait RowBuilder {
+    fn commit_row(&mut self);
+}
+
+impl RowBuilder for BinaryColumnBuilder {
+    fn commit_row(&mut self) {
+        BinaryColumnBuilder::commit_row(self)
+    }
+}
+
+impl RowBuilder for StringColumnBuilder {
+    fn commit_row(&mut self) {
+        StringColumnBuilder::commit_row(self)
+    }
+}
+
+impl<T: ValueType> RowBuilder for ArrayColumnBuilder<T> {
+    fn commit_row(&mut self) {
+        ArrayColumnBuilder::commit_row(self)
+    }
+}
+
+/// Like `try_vectorize_with_builder_1_arg_with_policy`, for an output whose builder builds a row
+/// in steps (`StringType`, `VariantType`, `ArrayType`, `MapType`, ...). The kernel writes its row,
+/// and the row is committed after the kernel returns, also when it fails: the value of a failed
+/// row is undefined (see `EvalErrors`).
+pub fn try_vectorize_with_row_builder_1_arg<
+    I1: AccessType,
+    O: ReturnType<ColumnBuilder: RowBuilder>,
+    E: Display,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn1<I1, O> {
+    try_vectorize_with_builder_1_arg_with_policy::<I1, O, E>(policy, move |arg1, builder, ctx| {
+        let result = func(arg1, builder, ctx);
+        builder.commit_row();
+        result
+    })
+}
+
+/// Like `try_vectorize_with_row_builder_1_arg`, for 2 arguments.
+pub fn try_vectorize_with_row_builder_2_arg<
+    I1: AccessType,
+    I2: AccessType,
+    O: ReturnType<ColumnBuilder: RowBuilder>,
+    E: Display,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn2<I1, I2, O> {
+    try_vectorize_with_builder_2_arg_with_policy::<I1, I2, O, E>(
+        policy,
+        move |arg1, arg2, builder, ctx| {
+            let result = func(arg1, arg2, builder, ctx);
+            builder.commit_row();
+            result
+        },
+    )
+}
+
+/// Like `try_vectorize_with_row_builder_1_arg`, for 3 arguments.
+pub fn try_vectorize_with_row_builder_3_arg<
+    I1: AccessType,
+    I2: AccessType,
+    I3: AccessType,
+    O: ReturnType<ColumnBuilder: RowBuilder>,
+    E: Display,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        I3::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn3<I1, I2, I3, O> {
+    try_vectorize_with_builder_3_arg_with_policy::<I1, I2, I3, O, E>(
+        policy,
+        move |arg1, arg2, arg3, builder, ctx| {
+            let result = func(arg1, arg2, arg3, builder, ctx);
+            builder.commit_row();
+            result
+        },
+    )
+}
+
+/// Like `try_vectorize_with_row_builder_1_arg`, for 4 arguments.
+pub fn try_vectorize_with_row_builder_4_arg<
+    I1: AccessType,
+    I2: AccessType,
+    I3: AccessType,
+    I4: AccessType,
+    O: ReturnType<ColumnBuilder: RowBuilder>,
+    E: Display,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        I3::ScalarRef<'_>,
+        I4::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
+    try_vectorize_with_builder_4_arg_with_policy::<I1, I2, I3, I4, O, E>(
+        policy,
+        move |arg1, arg2, arg3, arg4, builder, ctx| {
+            let result = func(arg1, arg2, arg3, arg4, builder, ctx);
+            builder.commit_row();
+            result
+        },
+    )
 }
 
 pub fn passthrough_nullable_1_arg<I1: AccessType, O: ReturnType>(
@@ -1107,5 +1246,33 @@ mod tests {
             assert_eq!(ctx.errors, None);
         }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    /// The row of a kernel is committed after it returns, also when it fails, so a kernel that
+    /// fails midway leaves no row open.
+    #[test]
+    fn test_try_vectorize_with_row_builder_commits_after_return() {
+        let func_ctx = FunctionContext::default();
+        let mut ctx = eval_context(&func_ctx, Bitmap::new_constant(true, 3));
+        let input = Value::<BooleanType>::Column(Bitmap::from_iter([true, false, true]));
+        let output = try_vectorize_with_row_builder_1_arg::<BooleanType, StringType, _>(
+            PartialEvalPolicy::EvaluateAll,
+            |value, builder, _| {
+                builder.put_str("a");
+                if !value {
+                    return Err("failed");
+                }
+                builder.put_str("b");
+                Ok(())
+            },
+        )(input, &mut ctx);
+        let Value::Column(column) = output else {
+            unreachable!()
+        };
+        assert_eq!(column.iter().collect::<Vec<_>>(), vec!["ab", "a", "ab"]);
+        let Some(EvalErrors::Rows(valids, _)) = ctx.errors else {
+            panic!("the error is of its row: {:?}", ctx.errors);
+        };
+        assert_eq!(valids.iter().collect::<Vec<_>>(), vec![true, false, true]);
     }
 }

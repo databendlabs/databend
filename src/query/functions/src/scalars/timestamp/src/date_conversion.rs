@@ -21,8 +21,9 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionProperty;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Value;
-use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
@@ -144,18 +145,14 @@ pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<Int64Type, StringType, _>(
         "current_time",
         |_, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_1_arg::<Int64Type, StringType, _>(|precision, output, ctx| {
-            match normalize_time_precision(precision) {
-                Ok(valid_precision) => {
-                    output.put_and_commit(current_time_string(ctx.func_ctx, Some(valid_precision)));
-                    Ok(())
-                }
-                Err(err) => {
-                    output.commit_row();
-                    Err(err)
-                }
-            }
-        }),
+        try_vectorize_with_row_builder_1_arg::<Int64Type, StringType, _>(
+            PartialEvalPolicy::EvaluateAll,
+            |precision, output, ctx| {
+                normalize_time_precision(precision).map(|precision| {
+                    output.put_str(&current_time_string(ctx.func_ctx, Some(precision)))
+                })
+            },
+        ),
     );
 
     registry.register_0_arg_core::<DateType, _>(

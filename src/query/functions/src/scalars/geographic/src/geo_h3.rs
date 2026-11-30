@@ -14,8 +14,11 @@
 
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
 use databend_common_expression::types::ArrayType;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::F64;
@@ -64,53 +67,41 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<UInt64Type, ArrayType<KvPair<Float64Type, Float64Type>>>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::Full)
-        .vectorized(try_vectorize_with_builder_1_arg::<
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
             UInt64Type,
             ArrayType<KvPair<Float64Type, Float64Type>>,
-            _,
-        >(|h3, builder, _| {
-            let mut error = None;
-            match CellIndex::try_from(h3) {
-                Ok(h3_cell) => {
-                    let boundary = h3_cell.boundary();
-                    let coord_list = boundary.iter().collect::<Vec<_>>();
-                    for coord in coord_list {
-                        builder.put_item((coord.lng().into(), coord.lat().into()));
-                    }
+            String,
+        >(
+            PartialEvalPolicy::EvaluateAll,
+            |h3, builder, _| {
+                let h3_cell = CellIndex::try_from(h3).map_err(|e| e.to_string())?;
+                let boundary = h3_cell.boundary();
+                let coord_list = boundary.iter().collect::<Vec<_>>();
+                for coord in coord_list {
+                    builder.put_item((coord.lng().into(), coord.lat().into()));
                 }
-                Err(e) => {
-                    error.get_or_insert(e);
-                    builder.put_item((F64::from(0.0), F64::from(0.0)));
-                }
-            }
-            builder.commit_row();
-            error.map_or(Ok(()), Err)
-        }))
+                Ok(())
+            },
+        ))
         .register();
 
     registry
         .register_passthrough_nullable_2_arg::<UInt64Type, UInt32Type, ArrayType<UInt64Type>, _, _>(
             "h3_k_ring",
             |_, _, _| FunctionDomain::Full,
-            try_vectorize_with_builder_2_arg::<UInt64Type, UInt32Type, ArrayType<UInt64Type>, _>(
-                |h3, k, builder, _| {
-                    let mut error = None;
-                    match CellIndex::try_from(h3) {
-                        Ok(h3_cell) => {
-                            let ring = h3_cell.grid_disk::<Vec<_>>(k);
-                            for item in ring {
-                                builder.put_item(item.into());
-                            }
-                        }
-                        Err(e) => {
-                            error.get_or_insert(e);
-                            builder.put_item(0);
-                        }
-                    }
-                    builder.commit_row();
-                    error.map_or(Ok(()), Err)
-                },
-            ),
+            try_vectorize_with_row_builder_2_arg::<
+                UInt64Type,
+                UInt32Type,
+                ArrayType<UInt64Type>,
+                String,
+            >(PartialEvalPolicy::EvaluateAll, |h3, k, builder, _| {
+                let h3_cell = CellIndex::try_from(h3).map_err(|e| e.to_string())?;
+                let ring = h3_cell.grid_disk::<Vec<_>>(k);
+                for item in ring {
+                    builder.put_item(item.into());
+                }
+                Ok(())
+            }),
         );
 
     registry
@@ -277,30 +268,19 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<UInt64Type, UInt8Type, ArrayType<UInt64Type>, _, _>(
             "h3_to_children",
             |_, _, _| FunctionDomain::Full,
-            try_vectorize_with_builder_2_arg::<UInt64Type, UInt8Type, ArrayType<UInt64Type>, _>(
-                |h3, r, builder, _| {
-                    let mut error = None;
-                    match CellIndex::try_from(h3)
-                        .map_err(|e| e.to_string())
-                        .and_then(|index| {
-                            Resolution::try_from(r)
-                                .map_err(|e| e.to_string())
-                                .map(|rr| index.children(rr))
-                        }) {
-                        Ok(index_iter) => {
-                            for child in index_iter {
-                                builder.put_item(child.into());
-                            }
-                        }
-                        Err(err) => {
-                            error.get_or_insert(err);
-                            builder.put_item(0);
-                        }
-                    }
-                    builder.commit_row();
-                    error.map_or(Ok(()), Err)
-                },
-            ),
+            try_vectorize_with_row_builder_2_arg::<
+                UInt64Type,
+                UInt8Type,
+                ArrayType<UInt64Type>,
+                String,
+            >(PartialEvalPolicy::EvaluateAll, |h3, r, builder, _| {
+                let index = CellIndex::try_from(h3).map_err(|e| e.to_string())?;
+                let resolution = Resolution::try_from(r).map_err(|e| e.to_string())?;
+                for child in index.children(resolution) {
+                    builder.put_item(child.into());
+                }
+                Ok(())
+            }),
         );
 
     registry.register_passthrough_nullable_2_arg::<UInt64Type, UInt8Type, UInt64Type, _, _>(
@@ -418,26 +398,20 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<UInt64Type, ArrayType<UInt8Type>>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::Full)
-        .vectorized(try_vectorize_with_builder_1_arg::<
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
             UInt64Type,
             ArrayType<UInt8Type>,
-            _,
-        >(|h3, builder, _| {
-            let mut error = None;
-            match CellIndex::try_from(h3) {
-                Ok(index) => {
-                    for f in index.icosahedron_faces().iter() {
-                        builder.put_item(f.into());
-                    }
+            String,
+        >(
+            PartialEvalPolicy::EvaluateAll,
+            |h3, builder, _| {
+                let index = CellIndex::try_from(h3).map_err(|e| e.to_string())?;
+                for f in index.icosahedron_faces().iter() {
+                    builder.put_item(f.into());
                 }
-                Err(err) => {
-                    error.get_or_insert(err);
-                    builder.put_item(0);
-                }
-            }
-            builder.commit_row();
-            error.map_or(Ok(()), Err)
-        }))
+                Ok(())
+            },
+        ))
         .register();
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, Float64Type, _>(
@@ -563,60 +537,34 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<UInt64Type, UInt64Type, ArrayType<UInt64Type>, _, _>(
             "h3_line",
             |_, _, _| FunctionDomain::Full,
-            try_vectorize_with_builder_2_arg::<UInt64Type, UInt64Type, ArrayType<UInt64Type>, _>(
-                |h3, a_h3, builder, _| {
-                    let mut error = None;
-                    match CellIndex::try_from(h3)
-                        .map_err(|e| e.to_string())
-                        .and_then(|index| {
-                            CellIndex::try_from(a_h3)
-                                .map_err(|e| e.to_string())
-                                .map(|a_index| {
-                                    index.grid_path_cells(a_index).map_err(|e| e.to_string())
-                                })
-                        }) {
-                        Ok(Ok(index_iter)) => {
-                            for index in index_iter {
-                                match index {
-                                    Ok(i) => builder.put_item(i.into()),
-                                    Err(e) => {
-                                        error.get_or_insert(e.to_string());
-                                        builder.put_item(0);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(Err(err)) | Err(err) => {
-                            error.get_or_insert(err);
-                            builder.put_item(0);
-                        }
-                    }
-                    builder.commit_row();
-                    error.map_or(Ok(()), Err)
-                },
-            ),
+            try_vectorize_with_row_builder_2_arg::<
+                UInt64Type,
+                UInt64Type,
+                ArrayType<UInt64Type>,
+                String,
+            >(PartialEvalPolicy::EvaluateAll, |h3, a_h3, builder, _| {
+                let index = CellIndex::try_from(h3).map_err(|e| e.to_string())?;
+                let a_index = CellIndex::try_from(a_h3).map_err(|e| e.to_string())?;
+                for cell in index.grid_path_cells(a_index).map_err(|e| e.to_string())? {
+                    builder.put_item(cell.map_err(|e| e.to_string())?.into());
+                }
+                Ok(())
+            }),
         );
 
     registry.register_passthrough_nullable_2_arg::<UInt64Type, UInt64Type, Int32Type, _, _>(
         "h3_distance",
         |_, _, _| FunctionDomain::Full,
-        try_vectorize_with_builder_2_arg::<UInt64Type, UInt64Type, Int32Type, _>(
+        try_vectorize_with_builder_2_arg::<UInt64Type, UInt64Type, Int32Type, String>(
             |h3, a_h3, builder, _| {
-                match CellIndex::try_from(h3)
+                let result = CellIndex::try_from(h3)
                     .map_err(|e| e.to_string())
                     .and_then(|index| {
-                        CellIndex::try_from(a_h3)
-                            .map_err(|e| e.to_string())
-                            .map(|a_index| index.grid_distance(a_index).map_err(|e| e.to_string()))
-                    }) {
-                    Ok(Ok(dist)) => builder.push(dist),
-                    Ok(Err(err)) | Err(err) => {
-                        builder.push(0);
-                        return Err(err);
-                    }
-                }
-                Ok(())
+                        let a_index = CellIndex::try_from(a_h3).map_err(|e| e.to_string())?;
+                        index.grid_distance(a_index).map_err(|e| e.to_string())
+                    });
+                builder.push(*result.as_ref().unwrap_or(&0));
+                result.map(|_| ())
             },
         ),
     );
@@ -625,38 +573,24 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<UInt64Type, UInt32Type, ArrayType<UInt64Type>, _, _>(
             "h3_hex_ring",
             |_, _, _| FunctionDomain::Full,
-            try_vectorize_with_builder_2_arg::<UInt64Type, UInt32Type, ArrayType<UInt64Type>, _>(
-                |h3, k, builder, _| {
-                    let mut error = None;
-                    match CellIndex::try_from(h3)
-                        .map_err(|e| e.to_string())
-                        .map(|index| index.grid_ring_fast(k))
-                    {
-                        Ok(index_iter) => {
-                            for index in index_iter {
-                                if index.is_none() {
-                                    // If index is none, it means that a pentagon (or a pentagon distortion) is encountered.
-                                    // When this happen, the previously returned cells should be treated as invalid and discarded.
-                                    // Ref: https://docs.rs/h3o/0.3.5/h3o/struct.CellIndex.html#method.grid_ring_fast
-                                    error.get_or_insert(
-                                        "a pentagon (or a pentagon distortion) is encountered"
-                                            .to_string(),
-                                    );
-                                    builder.put_item(0);
-                                    break;
-                                }
-                                builder.put_item(index.unwrap().into());
-                            }
-                        }
-                        Err(err) => {
-                            error.get_or_insert(err);
-                            builder.put_item(0);
-                        }
+            try_vectorize_with_row_builder_2_arg::<UInt64Type, UInt32Type, ArrayType<UInt64Type>, _>(PartialEvalPolicy::EvaluateAll, |h3, k, builder, _| {
+                let index_iter = CellIndex::try_from(h3)
+                    .map_err(|e| e.to_string())
+                    .map(|index| index.grid_ring_fast(k))?;
+                for index in index_iter {
+                    if index.is_none() {
+                        // If index is none, it means that a pentagon (or a pentagon distortion) is encountered.
+                        // When this happen, the previously returned cells should be treated as invalid and discarded:
+                        // the row fails, and the value of a failed row is undefined.
+                        // Ref: https://docs.rs/h3o/0.3.5/h3o/struct.CellIndex.html#method.grid_ring_fast
+                        return Err(
+                            "a pentagon (or a pentagon distortion) is encountered".to_string()
+                        );
                     }
-                    builder.commit_row();
-                    error.map_or(Ok(()), Err)
-                },
-            ),
+                    builder.put_item(index.unwrap().into());
+                }
+                Ok(())
+            }),
         );
 
     registry.register_passthrough_nullable_2_arg::<UInt64Type, UInt64Type, UInt64Type, _, _>(
@@ -750,22 +684,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<UInt64Type, ArrayType<UInt64Type>, _>(
         "h3_get_unidirectional_edges_from_hexagon",
         |_, _| FunctionDomain::Full,
-        try_vectorize_with_builder_1_arg::<UInt64Type, ArrayType<UInt64Type>, _>(
+        try_vectorize_with_row_builder_1_arg::<UInt64Type, ArrayType<UInt64Type>, String>(
+            PartialEvalPolicy::EvaluateAll,
             |h3, builder, _| {
-                let mut error = None;
-                match CellIndex::try_from(h3) {
-                    Ok(index) => {
-                        for e in index.edges() {
-                            builder.put_item(e.into());
-                        }
-                    }
-                    Err(err) => {
-                        error.get_or_insert(err.to_string());
-                        builder.put_item(0u64);
-                    }
+                let index = CellIndex::try_from(h3).map_err(|err| err.to_string())?;
+                for e in index.edges() {
+                    builder.put_item(e.into());
                 }
-                builder.commit_row();
-                error.map_or(Ok(()), Err)
+                Ok(())
             },
         ),
     );
@@ -773,21 +699,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<UInt64Type, ArrayType<KvPair<Float64Type, Float64Type>>, _>(
         "h3_get_unidirectional_edge_boundary",
         |_, _| FunctionDomain::Full,
-        try_vectorize_with_builder_1_arg::<UInt64Type, ArrayType<KvPair<Float64Type, Float64Type>>, _>(|h3, builder, _| {
-            let mut error = None;
-            match DirectedEdgeIndex::try_from(h3) {
-                Ok(index) => {
-                    for coord in index.boundary().iter() {
-                        builder.put_item((coord.lat().into(), coord.lng().into()));
-                    }
-                }
-                Err(err) => {
-                    error.get_or_insert(err.to_string());
-                    builder.put_item((0.0.into(), 0.0.into()));
-                }
+        try_vectorize_with_row_builder_1_arg::<UInt64Type, ArrayType<KvPair<Float64Type, Float64Type>>, String>(PartialEvalPolicy::EvaluateAll, |h3, builder, _| {
+            let index = DirectedEdgeIndex::try_from(h3).map_err(|err| err.to_string())?;
+            for coord in index.boundary().iter() {
+                builder.put_item((coord.lat().into(), coord.lng().into()));
             }
-            builder.commit_row();
-            error.map_or(Ok(()), Err)
+            Ok(())
         }),
     );
 

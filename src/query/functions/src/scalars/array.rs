@@ -47,9 +47,9 @@ use databend_common_expression::aggregate::aggregate_function::get_states_layout
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
-use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::try_vectorize_with_builder_3_arg;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
@@ -1456,51 +1456,36 @@ fn register_array_aggr(registry: &mut FunctionRegistry) {
             .typed_1_arg::<VariantType, VariantType>()
             .passthrough_nullable()
             .calc_domain(|_, _| FunctionDomain::MayThrow)
-            .vectorized(try_vectorize_with_builder_1_arg_with_policy::<
+            .vectorized(try_vectorize_with_row_builder_1_arg::<
                 VariantType,
                 VariantType,
-                _,
+                String,
             >(
                 PartialEvalPolicy::SkipInactiveRows,
                 |val, output, _| {
-                    let mut error = None;
                     let array_val = RawJsonb::new(val);
-                    match array_val.array_values() {
-                        Ok(vals_opt) => {
-                            let vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
-                            let variant_col =
-                                BinaryColumn::from_iter(vals.iter().map(|v| v.as_raw()));
-                            let len = variant_col.len();
-                            let col = BlockEntry::Column(Column::Variant(variant_col));
-                            let sort_desc = vec![SortColumnDescription {
-                                offset: 0,
-                                asc: sort_desc.0,
-                                nulls_first: sort_desc.1,
-                            }];
-                            match DataBlock::sort(&DataBlock::new(vec![col], len), &sort_desc, None)
-                            {
-                                Ok(block) => {
-                                    let sorted_arr =
-                                        block.columns()[0].value().into_column().unwrap();
-                                    let mut sorted_vals = Vec::with_capacity(sorted_arr.len());
-                                    for scalar in sorted_arr.iter() {
-                                        let val = scalar.as_variant().unwrap();
-                                        sorted_vals.push(RawJsonb::new(val));
-                                    }
-                                    match OwnedJsonb::build_array(sorted_vals) {
-                                        Ok(owned_jsonb) => {
-                                            output.put_slice(owned_jsonb.as_ref());
-                                        }
-                                        Err(err) => error = Some(err.to_string()),
-                                    }
-                                }
-                                Err(err) => error = Some(err.to_string()),
-                            }
-                        }
-                        Err(err) => error = Some(err.to_string()),
+                    let vals_opt = array_val.array_values().map_err(|err| err.to_string())?;
+                    let vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
+                    let variant_col = BinaryColumn::from_iter(vals.iter().map(|v| v.as_raw()));
+                    let len = variant_col.len();
+                    let col = BlockEntry::Column(Column::Variant(variant_col));
+                    let sort_desc = vec![SortColumnDescription {
+                        offset: 0,
+                        asc: sort_desc.0,
+                        nulls_first: sort_desc.1,
+                    }];
+                    let block = DataBlock::sort(&DataBlock::new(vec![col], len), &sort_desc, None)
+                        .map_err(|err| err.to_string())?;
+                    let sorted_arr = block.columns()[0].value().into_column().unwrap();
+                    let mut sorted_vals = Vec::with_capacity(sorted_arr.len());
+                    for scalar in sorted_arr.iter() {
+                        let val = scalar.as_variant().unwrap();
+                        sorted_vals.push(RawJsonb::new(val));
                     }
-                    output.commit_row();
-                    error.map_or(Ok(()), Err)
+                    let owned_jsonb =
+                        OwnedJsonb::build_array(sorted_vals).map_err(|err| err.to_string())?;
+                    output.put_slice(owned_jsonb.as_ref());
+                    Ok(())
                 },
             ))
             .register();
