@@ -974,10 +974,6 @@ impl Settings {
         self.try_get_u64("idle_transaction_timeout_secs")
     }
 
-    pub fn get_use_legacy_query_executor(&self) -> Result<bool> {
-        Ok(self.try_get_u64("use_legacy_query_executor")? == 1)
-    }
-
     pub fn get_enable_decimal_sum_widening(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_decimal_sum_widening")? != 0)
     }
