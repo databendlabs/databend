@@ -287,7 +287,7 @@ fn build_block_virtual_columns(
     let source_names = build_source_column_name_map(table.schema().as_ref());
     let func_ctx = ctx.get_function_context()?;
     let (direct_columns, shared_columns) =
-        virtual_column_file_variants(&virtual_meta, &source_names, &func_ctx)?;
+        virtual_column_file_variants(&virtual_meta, &source_names, &func_ctx);
     Ok(DataBlock::new_from_columns(vec![
         StringType::from_data(vec![block_location.to_string()]),
         UInt64Type::from_data(vec![block.num_rows() as u64]),

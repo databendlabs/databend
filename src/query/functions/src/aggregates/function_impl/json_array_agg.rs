@@ -31,7 +31,7 @@ use databend_common_expression::types::AnyType;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::ValueType;
-use databend_common_expression::types::variant::cast_scalar_to_variant;
+use databend_common_expression::types::variant::try_cast_scalar_to_variant;
 use jsonb::OwnedJsonb;
 use jsonb::RawJsonb;
 
@@ -146,7 +146,7 @@ where
                 continue;
             }
             let mut jsonb = Vec::new();
-            cast_scalar_to_variant(value.as_ref(), &timezone, &mut jsonb, None)?;
+            try_cast_scalar_to_variant(value.as_ref(), &timezone, &mut jsonb, None)?;
             items.push(jsonb);
         }
 

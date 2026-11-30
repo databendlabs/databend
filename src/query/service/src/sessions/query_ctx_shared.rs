@@ -77,8 +77,8 @@ use uuid::Uuid;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::access_log::ObjectDomain;
-use crate::pipelines::executor::PipelineExecutor;
 use crate::pipelines::executor::PlanNodeMemoryUsage;
+use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
 use crate::servers::flight::v1::packets::NodePerfCounters;
 use crate::sessions::BuildInfoRef;
@@ -145,7 +145,7 @@ pub struct QueryContextShared {
     affect: Arc<Mutex<Option<QueryAffect>>>,
     pub(super) catalog_manager: Arc<CatalogManager>,
     pub(super) data_operator: DataOperator,
-    executor: Arc<RwLock<Weak<PipelineExecutor>>>,
+    executor: Arc<RwLock<Weak<QueryPipelineExecutor>>>,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
     /// Local context creation time.
     pub(super) created_time: SystemTime,
@@ -216,6 +216,9 @@ pub struct QueryContextShared {
 
     pub(super) materialized_cte_receivers:
         Arc<Mutex<HashMap<String, Vec<Receiver<MaterializedCtePayload>>>>>,
+    /// Materialized CTEs read inside a recursive CTE, whose consumers are built only when
+    /// the recursive steps run.
+    pub(super) deferred_materialized_cte_consumers: Arc<Mutex<HashSet<String>>>,
     // Temp tables created for recursive CTE cleanup.
     // This must be shared across QueryContext instances created from the same query,
     // otherwise cleanup hooks running on the parent context cannot see registrations
@@ -326,6 +329,7 @@ impl QueryContextShared {
             nodes_perf: Arc::new(Mutex::new(HashMap::new())),
             nodes_perf_counters: Arc::new(Mutex::new(HashMap::new())),
             materialized_cte_receivers: Arc::new(Mutex::new(HashMap::new())),
+            deferred_materialized_cte_consumers: Arc::new(Mutex::new(HashSet::new())),
             recursive_cte_temp_tables: Arc::new(RwLock::new(Vec::new())),
             logical_recursive_cte_runtime_ids: Arc::new(RwLock::new(HashMap::new())),
             visibility_checker_cache: Default::default(),
@@ -845,7 +849,7 @@ impl QueryContextShared {
         *guard = Some(affect);
     }
 
-    pub fn set_executor(&self, executor: Arc<PipelineExecutor>) -> Result<()> {
+    pub fn set_executor(&self, executor: Arc<QueryPipelineExecutor>) -> Result<()> {
         let mut guard = self.executor.write();
         match self.check_aborting() {
             Ok(_) => {
@@ -879,12 +883,6 @@ impl QueryContextShared {
 
     pub fn get_query_cache_metrics(&self) -> &DataCacheMetrics {
         &self.query_cache_metrics
-    }
-
-    pub fn set_priority(&self, priority: u8) {
-        if let Some(executor) = self.executor.read().upgrade() {
-            executor.change_priority(priority)
-        }
     }
 
     pub fn get_executor_graph_dump(&self) -> String {

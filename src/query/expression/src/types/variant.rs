@@ -221,23 +221,25 @@ impl ReturnType for VariantType {
 }
 
 impl VariantType {
-    pub fn create_column_from_variants(variants: &[Value]) -> Result<BinaryColumn> {
+    pub fn create_column_from_variants(variants: &[Value]) -> BinaryColumn {
         let mut builder = BinaryColumnBuilder::with_capacity(variants.len(), 0);
         for v in variants {
             v.write_to_vec(&mut builder.data)
-                .map_err(jsonb_encode_error)?;
+                .expect("failed to encode jsonb value");
             builder.commit_row();
         }
-        Ok(builder.build())
+        builder.build()
     }
 }
 
-pub fn cast_scalar_to_variant(
+/// Appends the JSONB encoding of `scalar` to `buf`, or leaves `buf` unchanged
+/// and returns the JSONB error.
+fn write_variant(
     scalar: ScalarRef,
     tz: &Tz,
     buf: &mut Vec<u8>,
     table_data_type: Option<&TableDataType>,
-) -> Result<()> {
+) -> std::result::Result<(), jsonb::Error> {
     let opaque_buf;
     let value = match scalar {
         ScalarRef::Null => jsonb::Value::Null,
@@ -308,9 +310,8 @@ pub fn cast_scalar_to_variant(
             } else {
                 None
             };
-            let items = cast_scalars_to_variants(col.iter(), tz, typ.as_ref())?;
-            let owned_jsonb = OwnedJsonb::build_array(items.iter().map(RawJsonb::new))
-                .map_err(jsonb_encode_error)?;
+            let items = write_variants(col.iter(), tz, typ.as_ref())?;
+            let owned_jsonb = OwnedJsonb::build_array(items.iter().map(RawJsonb::new))?;
             buf.extend_from_slice(owned_jsonb.as_ref());
             return Ok(());
         }
@@ -334,12 +335,11 @@ pub fn cast_scalar_to_variant(
                     _ => unreachable!(),
                 };
                 let mut val = vec![];
-                cast_scalar_to_variant(v, tz, &mut val, typ.as_ref())?;
+                write_variant(v, tz, &mut val, typ.as_ref())?;
                 kvs.insert(key, val);
             }
             let owned_jsonb =
-                OwnedJsonb::build_object(kvs.iter().map(|(k, v)| (k, RawJsonb::new(&v[..]))))
-                    .map_err(jsonb_encode_error)?;
+                OwnedJsonb::build_object(kvs.iter().map(|(k, v)| (k, RawJsonb::new(&v[..]))))?;
             buf.extend_from_slice(owned_jsonb.as_ref());
             return Ok(());
         }
@@ -351,8 +351,7 @@ pub fn cast_scalar_to_variant(
                     .map(|x| x.into())
                     .collect(),
             )
-            .write_to_vec(buf)
-            .map_err(jsonb_encode_error);
+            .write_to_vec(buf);
         }
         ScalarRef::Tuple(fields) => {
             let owned_jsonb = match table_data_type {
@@ -364,12 +363,7 @@ pub fn cast_scalar_to_variant(
                     let iter = fields.into_iter();
                     let mut builder = BinaryColumnBuilder::with_capacity(iter.size_hint().0, 0);
                     for (scalar, typ) in iter.zip(fields_type) {
-                        cast_scalar_to_variant(
-                            scalar,
-                            tz,
-                            &mut builder.data,
-                            Some(&typ.remove_nullable()),
-                        )?;
+                        write_variant(scalar, tz, &mut builder.data, Some(&typ.remove_nullable()))?;
                         builder.commit_row();
                     }
                     let values = builder.build();
@@ -378,18 +372,16 @@ pub fn cast_scalar_to_variant(
                             .iter()
                             .enumerate()
                             .map(|(i, bytes)| (fields_name[i].clone(), RawJsonb::new(bytes))),
-                    )
-                    .map_err(jsonb_encode_error)?
+                    )?
                 }
                 _ => {
-                    let values = cast_scalars_to_variants(fields, tz, None)?;
+                    let values = write_variants(fields, tz, None)?;
                     OwnedJsonb::build_object(
                         values
                             .iter()
                             .enumerate()
                             .map(|(i, bytes)| (format!("{}", i + 1), RawJsonb::new(bytes))),
-                    )
-                    .map_err(jsonb_encode_error)?
+                    )?
                 }
             };
             buf.extend_from_slice(owned_jsonb.as_ref());
@@ -400,48 +392,98 @@ pub fn cast_scalar_to_variant(
             return Ok(());
         }
         ScalarRef::Geometry(bytes) => {
-            let geom = Ewkb(bytes).to_json()?;
-            return jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)
-                .map_err(jsonb_encode_error);
+            let geom = Ewkb(bytes).to_json().expect("failed to decode wkb data");
+            return jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf);
         }
         ScalarRef::Geography(bytes) => {
             // todo: Implement direct conversion, omitting intermediate processes
-            let geom = Ewkb(bytes.0).to_json()?;
-            return jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)
-                .map_err(jsonb_encode_error);
+            let geom = Ewkb(bytes.0).to_json().expect("failed to decode wkb data");
+            return jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf);
         }
         ScalarRef::Vector(scalar) => with_vector_number_type!(|NUM_TYPE| match scalar {
             VectorScalarRef::NUM_TYPE(vals) => {
-                let items = cast_scalars_to_variants(
+                let items = write_variants(
                     vals.iter()
                         .map(|n| ScalarRef::Number(NumberScalar::NUM_TYPE(*n))),
                     tz,
                     None,
                 )?;
-                let owned_jsonb = OwnedJsonb::build_array(items.iter().map(RawJsonb::new))
-                    .map_err(jsonb_encode_error)?;
+                let owned_jsonb = OwnedJsonb::build_array(items.iter().map(RawJsonb::new))?;
                 buf.extend_from_slice(owned_jsonb.as_ref());
                 return Ok(());
             }
         }),
     };
-    value.write_to_vec(buf).map_err(jsonb_encode_error)
+    value.write_to_vec(buf)
 }
 
-pub fn cast_scalars_to_variants(
+/// Appends the JSONB encoding of `scalar` to `buf`, for values that are known
+/// to fit the JSONB limits, such as values read back from storage. Use
+/// [`try_cast_scalar_to_variant`] for user input.
+pub fn cast_scalar_to_variant(
+    scalar: ScalarRef,
+    tz: &Tz,
+    buf: &mut Vec<u8>,
+    table_data_type: Option<&TableDataType>,
+) {
+    write_variant(scalar, tz, buf, table_data_type).expect("failed to encode scalar as jsonb");
+}
+
+/// Appends the JSONB encoding of `scalar` to `buf`.
+///
+/// Fails when the value exceeds the JSONB limits: a string, binary value or
+/// nested array/object of 256 MiB or more, an array/object of 2^29 or more
+/// elements, or nesting over 512 levels. `buf` is then left unchanged.
+pub fn try_cast_scalar_to_variant(
+    scalar: ScalarRef,
+    tz: &Tz,
+    buf: &mut Vec<u8>,
+    table_data_type: Option<&TableDataType>,
+) -> Result<()> {
+    write_variant(scalar, tz, buf, table_data_type).map_err(jsonb_encode_error)
+}
+
+/// Encodes each scalar as JSONB, failing as [`try_cast_scalar_to_variant`] does.
+pub fn try_cast_scalars_to_variants(
     scalars: impl IntoIterator<Item = ScalarRef>,
     tz: &Tz,
     table_data_type: Option<&TableDataType>,
 ) -> Result<BinaryColumn> {
+    write_variants(scalars, tz, table_data_type).map_err(jsonb_encode_error)
+}
+
+fn write_variants(
+    scalars: impl IntoIterator<Item = ScalarRef>,
+    tz: &Tz,
+    table_data_type: Option<&TableDataType>,
+) -> std::result::Result<BinaryColumn, jsonb::Error> {
     let iter = scalars.into_iter();
     let mut builder = BinaryColumnBuilder::with_capacity(iter.size_hint().0, 0);
     for scalar in iter {
-        cast_scalar_to_variant(scalar, tz, &mut builder.data, table_data_type)?;
+        write_variant(scalar, tz, &mut builder.data, table_data_type)?;
         builder.commit_row();
     }
     Ok(builder.build())
 }
 
+/// Converts a JSONB encoding error, naming the JSONB limit it exceeds.
 fn jsonb_encode_error(err: jsonb::Error) -> ErrorCode {
-    ErrorCode::BadArguments(format!("failed to encode value as variant: {err}"))
+    let reason = match err {
+        jsonb::Error::ValueTooLarge => "a string, binary value, array or object reaches the \
+            256 MiB limit, or an array or object has 2^29 or more elements"
+            .to_string(),
+        jsonb::Error::RecursionLimitExceeded => "nesting exceeds 512 levels".to_string(),
+        err => err.to_string(),
+    };
+    ErrorCode::BadArguments(format!("failed to convert value to variant: {reason}"))
+}
+
+/// Encodes each scalar as JSONB, for values that are known to fit the JSONB
+/// limits. Use [`try_cast_scalars_to_variants`] for user input.
+pub fn cast_scalars_to_variants(
+    scalars: impl IntoIterator<Item = ScalarRef>,
+    tz: &Tz,
+    table_data_type: Option<&TableDataType>,
+) -> BinaryColumn {
+    write_variants(scalars, tz, table_data_type).expect("failed to encode scalars as jsonb")
 }

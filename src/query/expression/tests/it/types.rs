@@ -279,8 +279,7 @@ fn test_random_timestamps_keep_nonnegative_utc_years() {
             seed: Some(42),
             ..Default::default()
         }),
-    )
-    .unwrap();
+    );
     let Column::Timestamp(values) = column else {
         panic!("expected timestamp column");
     };

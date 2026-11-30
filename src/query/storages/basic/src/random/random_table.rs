@@ -151,9 +151,9 @@ impl Table for RandomTable {
             .iter()
             .map(|f| {
                 let data_type: DataType = f.data_type().into();
-                Ok(Column::random(&data_type, 1, Some(self.random_options.clone()))?.into())
+                Column::random(&data_type, 1, Some(self.random_options.clone())).into()
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let block = DataBlock::new(columns, 1);
         let one_row_bytes = block.memory_size();
         let read_bytes = total_rows * one_row_bytes;
@@ -269,12 +269,9 @@ impl SyncSource for RandomSource {
             .iter()
             .map(|f| {
                 let data_type = f.data_type().into();
-                Ok(
-                    Column::random(&data_type, self.rows, Some(self.random_options.clone()))?
-                        .into(),
-                )
+                Column::random(&data_type, self.rows, Some(self.random_options.clone())).into()
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
 
         // The partition guarantees the number of rows is less than or equal to `max_block_size`.
         // And we generate all the `self.rows` at once.

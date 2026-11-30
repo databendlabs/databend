@@ -828,10 +828,11 @@ impl Binder {
             Statement::Commit => Plan::Commit,
             Statement::Abort => Plan::Abort,
             Statement::ExecuteImmediate(stmt) => self.bind_execute_immediate(stmt).await?,
-            Statement::SetPriority {
-                priority,
-                object_id,
-            } => self.bind_set_priority(priority, object_id).await?,
+            Statement::SetPriority { .. } => {
+                return Err(ErrorCode::Unimplemented(
+                    "SET PRIORITY is no longer supported",
+                ));
+            }
             Statement::System(stmt) => self.bind_system(stmt).await?,
             Statement::CreateProcedure(stmt) => {
                 if self

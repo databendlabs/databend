@@ -256,11 +256,9 @@ struct IndexInspection {
 }
 
 async fn inspect_index(operator: &Operator, task: IndexInspectionTask) -> IndexInspection {
-    let result = load_footer(operator, &task.meta)
-        .await
-        .and_then(footer_to_jsonb);
+    let result = load_footer(operator, &task.meta).await;
     let (footer, error) = match result {
-        Ok(footer) => (Some(footer), None),
+        Ok(footer) => (Some(footer_to_jsonb(footer)), None),
         Err(error) => (None, Some(error.to_string())),
     };
     IndexInspection {
@@ -319,7 +317,7 @@ async fn load_footer(
     )?)
 }
 
-fn footer_to_jsonb(footer: InvertedIndexBundleFooter) -> Result<Vec<u8>> {
+fn footer_to_jsonb(footer: InvertedIndexBundleFooter) -> Vec<u8> {
     let InvertedIndexBundleFooter {
         bundle_version,
         footer_start,
@@ -414,11 +412,9 @@ fn footer_to_jsonb(footer: InvertedIndexBundleFooter) -> Result<Vec<u8>> {
         inline_json(managed_json.as_ref()),
     );
     object.insert("meta_json".to_string(), inline_json(meta_json.as_ref()));
-    JsonbValue::Object(object).to_vec().map_err(|err| {
-        ErrorCode::Internal(format!(
-            "failed to encode inverted index footer as jsonb: {err}"
-        ))
-    })
+    JsonbValue::Object(object)
+        .to_vec()
+        .expect("failed to encode inverted index footer as jsonb")
 }
 
 fn inline_json(bytes: &[u8]) -> JsonbValue<'_> {

@@ -28,6 +28,7 @@ mod arrow;
 mod block;
 mod block_thresholds;
 mod block_vec;
+mod cast_plan;
 mod common;
 mod constant_folder;
 mod conversion;
@@ -44,12 +45,14 @@ mod group_hash;
 mod hilbert;
 mod kernel;
 mod meta_scalar;
+mod nullable_input;
 
 mod scalar_hash;
 mod schema;
 mod serde;
 mod sort;
 mod stream_partition;
+mod topk;
 mod types;
 
 mod like_pattern_escape;
@@ -58,7 +61,7 @@ fn rand_block_for_all_types(num_rows: usize, filter: DataTypeFilter) -> DataBloc
     let types = get_all_test_data_types(filter);
     let mut columns = Vec::with_capacity(types.len());
     for data_type in types.iter() {
-        columns.push(Column::random(data_type, num_rows, None).unwrap());
+        columns.push(Column::random(data_type, num_rows, None));
     }
 
     let block = DataBlock::new_from_columns(columns);

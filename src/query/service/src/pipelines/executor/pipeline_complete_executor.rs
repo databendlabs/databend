@@ -30,12 +30,12 @@ use tokio::time::sleep;
 use tokio::time::timeout;
 
 use crate::pipelines::executor::ExecutorSettings;
-use crate::pipelines::executor::PipelineExecutor;
+use crate::pipelines::executor::QueryPipelineExecutor;
 
 const COMPLETE_EXECUTOR_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct PipelineCompleteExecutor {
-    executor: Arc<PipelineExecutor>,
+    executor: Arc<QueryPipelineExecutor>,
     tracking_payload: TrackingPayload,
 }
 
@@ -57,10 +57,10 @@ impl PipelineCompleteExecutor {
                 "Logical error, PipelineCompleteExecutor can only work on complete pipeline.",
             ));
         }
-        let executor = PipelineExecutor::create(pipeline, settings)?;
+        let executor = QueryPipelineExecutor::create(pipeline, settings)?;
 
         Ok(PipelineCompleteExecutor {
-            executor: Arc::new(executor),
+            executor,
             tracking_payload,
         })
     }
@@ -80,14 +80,14 @@ impl PipelineCompleteExecutor {
             }
         }
 
-        let executor = PipelineExecutor::from_pipelines(pipelines, settings)?;
+        let executor = QueryPipelineExecutor::from_pipelines(pipelines, settings)?;
         Ok(Arc::new(PipelineCompleteExecutor {
-            executor: Arc::new(executor),
+            executor,
             tracking_payload,
         }))
     }
 
-    pub fn get_inner(&self) -> Arc<PipelineExecutor> {
+    pub fn get_inner(&self) -> Arc<QueryPipelineExecutor> {
         self.executor.clone()
     }
 

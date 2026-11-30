@@ -1400,13 +1400,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u64::MAX)),
                 }),
-                ("use_legacy_query_executor", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Fallback to legacy query executor",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("enable_decimal_sum_widening", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Automatically widen SUM arguments from Decimal(19..38, scale) to Decimal(76, scale).",
@@ -1812,10 +1805,10 @@ impl DefaultSettings {
                 }),
                 ("queries_queue_retry_timeout", DefaultSettingValue {
                     value: UserSettingValue::UInt64(5 * 60),
-                    desc: "The retry interval for query queue timeout. 0 if never retry.",
+                    desc: "Seconds that a query waits for a slot on one attempt, in a queue kept in meta-service such as a workload group queue, before it gives up its place and enters the queue again at the back. 0 means 365 days.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("enable_experimental_new_join", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),

@@ -169,7 +169,7 @@ use crate::catalogs::Catalog;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterHelper;
 use crate::locks::CoordinationManager;
-use crate::pipelines::executor::PipelineExecutor;
+use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::flight::v1::packets::NodePerfCounters;
@@ -556,7 +556,7 @@ impl QueryContext {
         *self.shared.init_query_id.write() = id;
     }
 
-    pub fn set_executor(&self, weak_ptr: Arc<PipelineExecutor>) -> Result<()> {
+    pub fn set_executor(&self, weak_ptr: Arc<QueryPipelineExecutor>) -> Result<()> {
         self.shared.set_executor(weak_ptr)
     }
 
@@ -1048,6 +1048,40 @@ impl QueryContext {
         let mut receivers = self.shared.materialized_cte_receivers.lock();
         let receivers = receivers.get_mut(cte_name).unwrap();
         receivers.pop().unwrap()
+    }
+
+    /// Marks materialized CTEs whose consumers are built after the query pipeline: the
+    /// recursive CTE source builds the pipelines of its steps when they run.
+    pub fn defer_materialized_cte_consumers(&self, cte_names: impl IntoIterator<Item = String>) {
+        self.shared
+            .deferred_materialized_cte_consumers
+            .lock()
+            .extend(cte_names);
+    }
+
+    /// Fails if a materialized CTE producer has a channel that no consumer took.
+    ///
+    /// Call it once every pipeline of the query on this node is built. Nobody reads such a
+    /// channel: a bounded one fills up and blocks the producer, and the query would hang
+    /// instead of failing. CTEs with deferred consumers are skipped, as those consumers
+    /// take their channels later.
+    pub fn check_materialized_cte_receivers_taken(&self) -> Result<()> {
+        let deferred = self.shared.deferred_materialized_cte_consumers.lock();
+        let receivers = self.shared.materialized_cte_receivers.lock();
+        let mut untaken = receivers
+            .iter()
+            .filter(|(name, receivers)| !receivers.is_empty() && !deferred.contains(*name))
+            .map(|(name, receivers)| format!("{name} ({})", receivers.len()))
+            .collect::<Vec<_>>();
+        if untaken.is_empty() {
+            return Ok(());
+        }
+
+        untaken.sort();
+        Err(ErrorCode::Internal(format!(
+            "Materialized CTE channels without a consumer: {}",
+            untaken.join(", ")
+        )))
     }
 }
 

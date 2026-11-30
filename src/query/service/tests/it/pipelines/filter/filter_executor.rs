@@ -22,6 +22,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use itertools::Itertools;
 use rand::Rng;
 
 use super::random_filter_expr;
@@ -42,7 +43,7 @@ pub fn test_filter_executor() -> anyhow::Result<()> {
             // 1. Generate a random `DataBlock`.
             let columns = (0..num_columns)
                 .map(|_| Column::random(data_type, num_rows, None))
-                .collect::<databend_common_exception::Result<Vec<_>>>()?;
+                .collect_vec();
             let block = DataBlock::new_from_columns(columns);
             block.check_valid()?;
 

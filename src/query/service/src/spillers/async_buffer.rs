@@ -1149,14 +1149,12 @@ mod tests {
                 &DataType::Decimal(DecimalSize::new(10, 2).unwrap()),
                 2,
                 None,
-            )
-            .unwrap(),
+            ),
             Column::random(
                 &DataType::Array(Box::new(DataType::Number(NumberDataType::Int32))),
                 2,
                 None,
-            )
-            .unwrap(),
+            ),
             Column::random(
                 &DataType::Nullable(Box::new(DataType::Tuple(vec![
                     DataType::String,
@@ -1164,8 +1162,7 @@ mod tests {
                 ]))),
                 2,
                 None,
-            )
-            .unwrap(),
+            ),
         ]);
         // Callers name the fields on their own, unlike the writer, which takes
         // the names from the block.

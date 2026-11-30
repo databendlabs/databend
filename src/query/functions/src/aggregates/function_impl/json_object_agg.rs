@@ -35,7 +35,7 @@ use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::ValueType;
-use databend_common_expression::types::variant::cast_scalar_to_variant;
+use databend_common_expression::types::variant::try_cast_scalar_to_variant;
 use databend_common_expression::utils::column_merge_validity;
 use jsonb::OwnedJsonb;
 use jsonb::RawJsonb;
@@ -226,7 +226,7 @@ where
                 continue;
             }
             let mut val = vec![];
-            cast_scalar_to_variant(v.as_ref(), &tz, &mut val, None)?;
+            try_cast_scalar_to_variant(v.as_ref(), &tz, &mut val, None)?;
             values.push((key, val));
         }
         let owned_jsonb =

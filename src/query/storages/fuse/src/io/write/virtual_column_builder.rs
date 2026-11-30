@@ -260,7 +260,7 @@ impl VirtualColumnBuilder {
 
                 if raw_jsonb
                     .visit_scalar_key_values(true, |key_paths, jsonb_value| {
-                        let scalar = Self::jsonb_value_to_scalar(jsonb_value)?;
+                        let scalar = Self::jsonb_value_to_scalar(jsonb_value);
                         // Blocks are added repeatedly, so the actual rows need to add the rows of the previous blocks
                         let scalar_value = JsonbScalarValue {
                             row: self.total_rows + row,
@@ -323,8 +323,8 @@ impl VirtualColumnBuilder {
         Ok(())
     }
 
-    fn jsonb_value_to_scalar(value: JsonbValue<'_>) -> jsonb::Result<Scalar> {
-        Ok(match value {
+    fn jsonb_value_to_scalar(value: JsonbValue<'_>) -> Scalar {
+        match value {
             JsonbValue::Null => Scalar::Null,
             JsonbValue::Bool(v) => Scalar::Boolean(v),
             JsonbValue::String(s) => Scalar::String(s.to_string()),
@@ -352,8 +352,8 @@ impl VirtualColumnBuilder {
             JsonbValue::Interval(v) => {
                 Scalar::Interval(months_days_micros::new(v.months, v.days, v.micros))
             }
-            _ => Scalar::Variant(value.to_vec()?),
-        })
+            _ => Scalar::Variant(value.to_vec().expect("failed to encode jsonb value")),
+        }
     }
 
     fn scalar_to_jsonb_value(scalar: ScalarRef<'_>) -> JsonbValue<'_> {
@@ -403,13 +403,13 @@ impl VirtualColumnBuilder {
         }
     }
 
-    fn scalar_to_variant_bytes(scalar: ScalarRef<'_>) -> Result<Vec<u8>> {
+    fn scalar_to_variant_bytes(scalar: ScalarRef<'_>) -> Vec<u8> {
         let jsonb_value = Self::scalar_to_jsonb_value(scalar);
         let mut buf = Vec::new();
-        jsonb_value.write_to_vec(&mut buf).map_err(|err| {
-            ErrorCode::Internal(format!("failed to encode virtual column value: {err}"))
-        })?;
-        Ok(buf)
+        jsonb_value
+            .write_to_vec(&mut buf)
+            .expect("failed to encode jsonb value");
+        buf
     }
 
     fn key_path_segment(path: &OwnedKeyPath) -> String {
@@ -529,7 +529,7 @@ impl VirtualColumnBuilder {
         VirtualColumnLayout { direct_paths }
     }
 
-    fn build_variant_column(total_rows: usize, values: &[JsonbScalarValue]) -> Result<Column> {
+    fn build_variant_column(total_rows: usize, values: &[JsonbScalarValue]) -> Column {
         let mut bitmap = MutableBitmap::from_len_zeroed(total_rows);
         let mut builder =
             BinaryColumnBuilder::with_capacity(total_rows, values.len().saturating_mul(10));
@@ -540,7 +540,7 @@ impl VirtualColumnBuilder {
                 last_row += 1;
             }
             bitmap.set(val.row, true);
-            let bytes = Self::scalar_to_variant_bytes(val.scalar.as_ref())?;
+            let bytes = Self::scalar_to_variant_bytes(val.scalar.as_ref());
             builder.put_slice(&bytes);
             builder.commit_row();
             last_row += 1;
@@ -549,7 +549,7 @@ impl VirtualColumnBuilder {
             builder.commit_row();
             last_row += 1;
         }
-        Ok(Column::Variant(builder.build()).wrap_nullable(Some(bitmap.into())))
+        Column::Variant(builder.build()).wrap_nullable(Some(bitmap.into()))
     }
 
     fn build_direct_column(
@@ -558,7 +558,7 @@ impl VirtualColumnBuilder {
         physical_type: &VirtualColumnPhysicalType,
     ) -> Result<(Column, TableDataType)> {
         if matches!(physical_type, VirtualColumnPhysicalType::Jsonb) {
-            let column = Self::build_variant_column(total_rows, values)?;
+            let column = Self::build_variant_column(total_rows, values);
             let table_type = infer_schema_type(&DataType::Nullable(Box::new(DataType::Variant)))?;
             Ok((column, table_type))
         } else {
@@ -608,7 +608,7 @@ impl VirtualColumnBuilder {
         shared_value_indexes: Vec<usize>,
         virtual_values: &[Vec<JsonbScalarValue>],
         total_rows: usize,
-    ) -> Result<Column> {
+    ) -> Column {
         let mut shared_values: HashMap<usize, Vec<(u32, Scalar)>> = HashMap::new();
         for (index, value_index) in shared_value_indexes.into_iter().enumerate() {
             let key_name_index = index as u32;
@@ -635,7 +635,7 @@ impl VirtualColumnBuilder {
                 for (key_name_index, scalar) in shared_rows {
                     key_builder.push(ScalarRef::Number(NumberScalar::UInt32(key_name_index)));
                     if matches!(data_type, VirtualColumnSharedDataType::Jsonb) {
-                        let jsonb_bytes = Self::scalar_to_variant_bytes(scalar.as_ref())?;
+                        let jsonb_bytes = Self::scalar_to_variant_bytes(scalar.as_ref());
                         value_builder.push(ScalarRef::Variant(jsonb_bytes.as_slice()));
                     } else {
                         value_builder.push(scalar.as_ref());
@@ -650,7 +650,7 @@ impl VirtualColumnBuilder {
         let values_column = value_builder.build();
         let tuple = Column::Tuple(vec![keys_column, values_column]);
         let array_col = ArrayColumn::new(tuple, Buffer::from(offsets));
-        Ok(Column::Map(Box::new(array_col)))
+        Column::Map(Box::new(array_col))
     }
 
     fn shared_data_type_from_variant_type(
@@ -873,7 +873,7 @@ impl VirtualColumnBuilder {
                     shared_value_indexes,
                     &virtual_values,
                     total_rows,
-                )?;
+                );
 
                 let map_type = TableDataType::Map(Box::new(TableDataType::Tuple {
                     fields_name: vec!["key".to_string(), "value".to_string()],

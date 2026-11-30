@@ -131,7 +131,7 @@ impl TableMetaFunc for FuseBlockStatistics {
                             column_stat,
                             field.data_type().remove_nullable(),
                             &func_ctx,
-                        )?;
+                        );
                         statistics.push(Some(stat));
                         spatial_statistics.push(None);
                         vector_statistics.push(None);
@@ -151,7 +151,7 @@ impl TableMetaFunc for FuseBlockStatistics {
                             column_ids.push(**column_id as u64);
                             column_names.push(field.name().to_string());
                             statistics.push(None);
-                            let stat = build_spatial_statistics_variant(spatial_stat, &func_ctx)?;
+                            let stat = build_spatial_statistics_variant(spatial_stat, &func_ctx);
                             spatial_statistics.push(Some(stat));
                             vector_statistics.push(None);
 
@@ -176,7 +176,7 @@ impl TableMetaFunc for FuseBlockStatistics {
                                 *distance_type,
                                 vector_stat,
                                 &func_ctx,
-                            )?;
+                            );
                             vector_statistics.push(Some(stat));
 
                             num_rows += 1;
@@ -204,7 +204,7 @@ fn build_column_statistics_variant(
     column_stat: &ColumnStatistics,
     field_type: TableDataType,
     func_ctx: &FunctionContext,
-) -> Result<Vec<u8>> {
+) -> Vec<u8> {
     let scalar = Scalar::Tuple(vec![
         column_stat.min.clone(),
         column_stat.max.clone(),
@@ -238,7 +238,7 @@ fn build_column_statistics_variant(
 fn build_spatial_statistics_variant(
     spatial_stat: &SpatialStatistics,
     func_ctx: &FunctionContext,
-) -> Result<Vec<u8>> {
+) -> Vec<u8> {
     let scalar = Scalar::Tuple(vec![
         Scalar::Number(NumberScalar::Float64(F64::from(spatial_stat.min_x.0))),
         Scalar::Number(NumberScalar::Float64(F64::from(spatial_stat.min_y.0))),
@@ -279,7 +279,7 @@ fn build_vector_statistics_variant(
     distance_type: VectorDistanceType,
     vector_stat: &VectorColumnStatistics,
     func_ctx: &FunctionContext,
-) -> Result<Vec<u8>> {
+) -> Vec<u8> {
     let scalar = Scalar::Tuple(vec![
         Scalar::String(distance_type.as_string()),
         Scalar::Array(Float32Type::from_data(
@@ -314,8 +314,8 @@ pub(crate) fn build_variant(
     scalar: Scalar,
     data_type: &TableDataType,
     func_ctx: &FunctionContext,
-) -> Result<Vec<u8>> {
+) -> Vec<u8> {
     let mut buf = Vec::new();
-    cast_scalar_to_variant(scalar.as_ref(), &func_ctx.tz, &mut buf, Some(data_type))?;
-    Ok(buf)
+    cast_scalar_to_variant(scalar.as_ref(), &func_ctx.tz, &mut buf, Some(data_type));
+    buf
 }
