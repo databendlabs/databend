@@ -30,16 +30,12 @@ insert into rf_nested_keep select number+2,0 from numbers(20);
 statement ok
 set enable_join_runtime_filter = 0;
 
-# Stateful left and right equi expressions; the parent RF key is independent.
-query II
+# Stateful left and right equi expressions are rejected as join keys.
+statement error 1065
 select q.k,q.d from (select p.k,b.d from (select k,v from rf_nested_input order by k) p join rf_nested_match b on running_difference(p.v)=b.d) q join rf_nested_keep c on q.k=c.k where c.flag=1 order by q.k;
-----
-1 10
 
-query II
+statement error 1065
 select q.k,q.d from (select p.k,b.d from rf_nested_match b join (select k,v from rf_nested_input order by k) p on b.d=running_difference(p.v)) q join rf_nested_keep c on q.k=c.k where c.flag=1 order by q.k;
-----
-1 10
 
 # An outer ON residual uses both inputs and stays inside the join: rejecting
 # an ON candidate must still preserve the input row with a NULL-extended d.
@@ -51,15 +47,11 @@ select q.k,q.d from (select p.k,b.d from (select k,v from rf_nested_input order 
 statement ok
 set enable_join_runtime_filter = 1;
 
-query II
+statement error 1065
 select q.k,q.d from (select p.k,b.d from (select k,v from rf_nested_input order by k) p join rf_nested_match b on running_difference(p.v)=b.d) q join rf_nested_keep c on q.k=c.k where c.flag=1 order by q.k;
-----
-1 10
 
-query II
+statement error 1065
 select q.k,q.d from (select p.k,b.d from rf_nested_match b join (select k,v from rf_nested_input order by k) p on b.d=running_difference(p.v)) q join rf_nested_keep c on q.k=c.k where c.flag=1 order by q.k;
-----
-1 10
 
 query II
 select q.k,q.d from (select p.k,b.d from (select k,v from rf_nested_input order by k) p left join rf_nested_match b on p.k=b.k and running_difference(p.v+b.z)>5) q join rf_nested_keep c on q.k=c.k where c.flag=1 order by q.k;

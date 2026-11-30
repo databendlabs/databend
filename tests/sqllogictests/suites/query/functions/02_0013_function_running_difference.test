@@ -19,7 +19,7 @@ statement error 1006
 select d, running_difference(d) from running_difference_test
 
 # A filter on another column must not remove the preceding rows that
-# running_difference reads, whether it is projected, filtered or joined on.
+# running_difference reads, whether it is projected or filtered.
 query II
 select a, d from (select a, running_difference(a) as d from running_difference_test) s where a = 3
 ----
@@ -30,10 +30,9 @@ select a from (select a from running_difference_test where running_difference(a)
 ----
 5
 
-query II
+# A join key must give the same value each time it is evaluated for a row.
+statement error 1065
 select t.a, u.a from running_difference_test t join running_difference_test u on running_difference(t.a) = u.a where t.a = 10
-----
-10 5
 
 statement ok
 DROP TABLE IF EXISTS running_difference_test

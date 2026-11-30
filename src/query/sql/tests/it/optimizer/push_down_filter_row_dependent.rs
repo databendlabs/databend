@@ -57,7 +57,7 @@ async fn test_filter_push_down_row_dependent_barriers() -> Result<()> {
             name: "filter_stays_above_running_difference_join_condition",
             description: "The join evaluates running_difference on its input, so a filter on that input stays above the join.",
             setup_sqls: &[T_TABLE, U_TABLE],
-            sql: "SELECT * FROM t JOIN u ON running_difference(t.v) = u.v WHERE t.k = 1",
+            sql: "SELECT * FROM t JOIN u ON running_difference(t.v) > u.v WHERE t.k = 1",
         },
         SqlTestCase {
             name: "filter_stays_above_running_difference_filter",

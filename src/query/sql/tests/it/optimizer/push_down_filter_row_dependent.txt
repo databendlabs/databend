@@ -28,14 +28,14 @@ EvalScalar
 
 === filter_stays_above_running_difference_join_condition ===
 description: The join evaluates running_difference on its input, so a filter on that input stays above the join.
-sql: SELECT * FROM t JOIN u ON running_difference(t.v) = u.v WHERE t.k = 1
+sql: SELECT * FROM t JOIN u ON running_difference(t.v) > u.v WHERE t.k = 1
 optimized_plan:
 Filter
 ├── filters: [eq(t.k (#0), 1)]
 └── Join(Inner)
-    ├── build keys: [u.v (#3)]
-    ├── probe keys: [running_difference(t.v (#1))]
-    ├── other filters: []
+    ├── build keys: []
+    ├── probe keys: []
+    ├── other filters: [gt(running_difference(t.v (#1)), u.v (#3))]
     ├── Scan
     │   ├── table: default.u (#1)
     │   ├── filters: []

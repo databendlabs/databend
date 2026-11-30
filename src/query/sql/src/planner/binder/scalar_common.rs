@@ -26,6 +26,7 @@ use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
+use crate::plans::JoinEquiCondition;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::Visitor;
@@ -298,9 +299,12 @@ impl<'a> JoinPredicate<'a> {
                     && func.func_name == "st_dwithin"
                     && func.arguments[2].used_columns().is_empty())
             {
-                let is_equal_op = func.func_name.as_str() == "eq";
                 let left = &func.arguments[0];
                 let right = &func.arguments[1];
+                // An equality of keys that are not valid join keys remains a join condition.
+                let is_equal_op = func.func_name.as_str() == "eq"
+                    && JoinEquiCondition::is_valid_key(left)
+                    && JoinEquiCondition::is_valid_key(right);
                 let left_used_columns = left.used_columns();
                 let right_used_columns = right.used_columns();
 

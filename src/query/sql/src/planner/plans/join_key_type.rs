@@ -32,8 +32,10 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::binder::wrap_cast;
 use crate::optimizer::ir::Side;
+use crate::plans::FunctionCall;
 use crate::plans::JoinEquiCondition;
 use crate::plans::ScalarExpr;
+use crate::plans::Visitor;
 
 /// How the two keys of a comparison are compared: the type both convert to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +230,31 @@ fn shuffle_keys(condition: &JoinEquiCondition) -> JoinKeyPair {
 }
 
 impl JoinEquiCondition {
+    /// Whether `key` may be a key of an equi condition: each evaluation of it for a row gives
+    /// the same value. A join evaluates its keys more than once, e.g. in the exchange below a
+    /// shuffle join and again in the hash join, or on each node a broadcast input reaches. An
+    /// equality of other keys remains a join condition, evaluated once for each pair of rows.
+    pub fn is_valid_key(key: &ScalarExpr) -> bool {
+        struct NonDeterministic(bool);
+
+        impl<'a> Visitor<'a> for NonDeterministic {
+            fn visit_function_call(&mut self, func: &'a FunctionCall) -> Result<()> {
+                if BUILTIN_FUNCTIONS
+                    .get_property(&func.func_name)
+                    .is_some_and(|property| property.non_deterministic)
+                {
+                    self.0 = true;
+                    return Ok(());
+                }
+                func.arguments.iter().try_for_each(|arg| self.visit(arg))
+            }
+        }
+
+        let mut visitor = NonDeterministic(false);
+        visitor.visit(key).unwrap();
+        !visitor.0 && !key.depends_on_other_rows()
+    }
+
     /// The keys in the form both statistics and execution compare them in: without an
     /// integer-to-string round trip of one of them, see `unwrap_integer_to_string_cast`.
     pub fn canonical_keys(&self) -> (&ScalarExpr, &ScalarExpr) {

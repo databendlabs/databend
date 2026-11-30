@@ -934,6 +934,20 @@ impl<'a> JoinConditionResolver<'a> {
         let mut added = if let Some((left, right)) = split_equivalent_predicate_expr(predicate) {
             let (left_scalar, _) = scalar_binder.bind(&left)?;
             let (right_scalar, _) = scalar_binder.bind(&right)?;
+            // An equality of non-deterministic keys remains a join condition, evaluated for each
+            // pair of rows. That has no ANY JOIN counterpart, and changes the result of a key
+            // that depends on the preceding rows of its input, such as `running_difference`.
+            let invalid_keys = [&left_scalar, &right_scalar]
+                .into_iter()
+                .filter(|key| !JoinEquiCondition::is_valid_key(key));
+            for key in invalid_keys {
+                if join_type(&self.join_op).is_any_join() || key.depends_on_other_rows() {
+                    return Err(ErrorCode::SemanticError(format!(
+                        "non-deterministic expressions are not supported as join keys here: {predicate}"
+                    ))
+                    .set_span(predicate.span()));
+                }
+            }
             self.add_equi_conditions(
                 left_scalar,
                 right_scalar,
@@ -1089,6 +1103,10 @@ impl<'a> JoinConditionResolver<'a> {
         left_join_conditions: &mut Vec<ScalarExpr>,
         right_join_conditions: &mut Vec<ScalarExpr>,
     ) -> Result<bool> {
+        // An equality of keys that are not valid join keys remains a join condition.
+        if !JoinEquiCondition::is_valid_key(&left) || !JoinEquiCondition::is_valid_key(&right) {
+            return Ok(false);
+        }
         let left_used_columns = left.used_columns();
         let right_used_columns = right.used_columns();
         let (left_columns, right_columns) = self.left_right_columns()?;

@@ -1,0 +1,54 @@
+# An equality of non-deterministic expressions is a join condition, evaluated once for each
+# pair of rows, not a join key evaluated by both the exchange and the hash join.
+statement ok
+CREATE OR REPLACE DATABASE non_deterministic_join_keys
+
+statement ok
+USE non_deterministic_join_keys
+
+statement ok
+SET disable_join_reorder = 1
+
+statement ok
+CREATE OR REPLACE TABLE p(a BIGINT, s STRING)
+
+statement ok
+CREATE OR REPLACE TABLE b(k BIGINT, s STRING)
+
+statement ok
+INSERT INTO p SELECT number, number::STRING FROM numbers(1000)
+
+statement ok
+INSERT INTO p SELECT number + 1000, number::STRING FROM numbers(1000)
+
+statement ok
+INSERT INTO b SELECT number, number::STRING FROM numbers(1000)
+
+# Each probe row is output exactly once by a left join, matched or not.
+query I
+SELECT count(*) FROM p LEFT JOIN b ON p.a = b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000
+----
+2000
+
+# Each row of both sides is output by a full join.
+query II
+SELECT count(DISTINCT p.a), count(DISTINCT b.k) FROM p FULL JOIN b ON p.a = b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000
+----
+2000 1000
+
+statement ok
+SET enforce_shuffle_join = 1
+
+query I
+SELECT count(*) FROM p LEFT JOIN b ON p.s = b.s AND p.a = b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000
+----
+2000
+
+statement error 1065
+SELECT count(*) FROM p INNER ANY JOIN b ON p.a = b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000
+
+statement error 1065
+SELECT count(*) FROM b WHERE b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000 IN (SELECT a FROM p)
+
+statement ok
+DROP DATABASE non_deterministic_join_keys

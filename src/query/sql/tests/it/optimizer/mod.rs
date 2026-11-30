@@ -38,6 +38,7 @@ mod materialize_join_keys;
 mod materialized_cte_distribution;
 mod mutation;
 mod non_broadcast;
+mod non_deterministic_join_keys;
 mod normalize_scalar;
 mod outer_join_to_anti;
 mod physical_planner;

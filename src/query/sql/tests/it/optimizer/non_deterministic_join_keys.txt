@@ -1,0 +1,107 @@
+=== on_clause ===
+description: An equality of non-deterministic expressions is a join condition, not a join key.
+sql: SELECT * FROM p JOIN b ON p.a = b.k + CAST(rand() * 2 AS BIGINT)
+optimized_plan:
+Exchange(Merge)
+└── Join(Inner)
+    ├── build keys: []
+    ├── probe keys: []
+    ├── other filters: [eq(p.a (#0), plus(b.k (#2), CAST(multiply(rand(), 2) AS Int64)))]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.b (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.p (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+=== on_clause_with_deterministic_key ===
+description: An equality of non-deterministic expressions is a join condition, not a join key.
+sql: SELECT * FROM p LEFT JOIN b ON p.s = b.s AND p.a = b.k + CAST(rand() * 2 AS BIGINT)
+optimized_plan:
+Exchange(Merge)
+└── Join(Left)
+    ├── build keys: [b.s (#3)]
+    ├── probe keys: [p.s (#1)]
+    ├── other filters: [eq(p.a (#0), plus(b.k (#2), CAST(multiply(rand(), 2) AS Int64)))]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.b (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.p (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+=== where_clause ===
+description: An equality of non-deterministic expressions is a join condition, not a join key.
+sql: SELECT * FROM p, b WHERE concat(b.s, if(rand() < 0.5, 'x', 'y')) = p.s
+optimized_plan:
+Exchange(Merge)
+└── Join(Inner)
+    ├── build keys: []
+    ├── probe keys: []
+    ├── other filters: [eq(concat(b.s (#3), if(lt(rand(), 0.5), 'x', 'y')), p.s (#1))]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.b (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.p (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+=== full_join ===
+description: An equality of non-deterministic expressions is a join condition, not a join key.
+sql: SELECT * FROM p FULL JOIN b ON p.a = b.k + CAST(rand() * 2 AS BIGINT)
+optimized_plan:
+Join(Full)
+├── build keys: []
+├── probe keys: []
+├── other filters: [eq(p.a (#0), plus(b.k (#2), CAST(multiply(rand(), 2) AS Int64)))]
+├── Exchange(Merge)
+│   └── Scan
+│       ├── table: default.b (#1)
+│       ├── filters: []
+│       ├── order by: []
+│       └── limit: NONE
+└── Exchange(Merge)
+    └── Scan
+        ├── table: default.p (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+=== correlated_exists ===
+description: An equality of non-deterministic expressions is a join condition, not a join key.
+sql: SELECT * FROM b WHERE EXISTS (SELECT 1 FROM p WHERE p.a = b.k + CAST(rand() * 2 AS BIGINT))
+optimized_plan:
+Exchange(Merge)
+└── Join(LeftSemi)
+    ├── build keys: []
+    ├── probe keys: []
+    ├── other filters: [eq(p.a (#2), plus(b.k (#0), CAST(multiply(rand(), 2) AS Int64)))]
+    ├── Exchange(Broadcast)
+    │   └── EvalScalar
+    │       ├── scalars: [1 AS (#4)]
+    │       └── Scan
+    │           ├── table: default.p (#1)
+    │           ├── filters: []
+    │           ├── order by: []
+    │           └── limit: NONE
+    └── Scan
+        ├── table: default.b (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+

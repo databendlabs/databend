@@ -403,6 +403,20 @@ impl SubqueryDecorrelatorOptimizer {
                     return Ok(outer);
                 }
 
+                // The join below compares the outer expression with each row of the subquery,
+                // which evaluates it more than once for an outer row.
+                if subquery.typ == SubqueryType::Any
+                    && subquery
+                        .child_expr
+                        .as_ref()
+                        .is_some_and(|child_expr| !JoinEquiCondition::is_valid_key(child_expr))
+                {
+                    return Err(ErrorCode::SemanticError(
+                        "non-deterministic expressions are not supported on the left of an IN or ANY subquery",
+                    )
+                    .set_span(subquery.span));
+                }
+
                 // Check if the subquery is a correlated subquery.
                 // If it is, we'll try to flatten it and rewrite to join.
                 // If it is not, we'll just rewrite it to join
