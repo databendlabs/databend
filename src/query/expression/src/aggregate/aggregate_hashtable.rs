@@ -15,8 +15,6 @@
 // A new AggregateHashtable which inspired by duckdb's https://duckdb.org/2022/03/07/aggregate-hashtable.html
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
 use bumpalo::Bump;
 use databend_common_exception::Result;
@@ -55,9 +53,6 @@ const ROWS_PER_CODE: usize = 4;
 /// probe by codes. The codes of a block are shared by its slices, and the partial table sees each
 /// group once per window instead of once per final table, so fewer rows per code still pay.
 const PARTIAL_ROWS_PER_CODE: usize = 2;
-
-/// The ids of the payloads of the tables, see [`BlockGroupKeys`].
-static NEXT_PAYLOAD_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct GroupKeyState {
@@ -175,7 +170,7 @@ pub struct AggregateHashTable {
     /// The partial index restarted in place since the payload was taken, so the payload holds
     /// more rows than the index bounds.
     partial_restarted: bool,
-    /// Unique among the payloads of all tables, see [`BlockGroupKeys`].
+    /// Counts the payloads taken from the table, see [`BlockGroupKeys`].
     payload_id: u64,
 }
 
@@ -244,7 +239,7 @@ impl AggregateHashTable {
             hash_index,
             hash_index_resize_count: 0,
             partial_restarted: false,
-            payload_id: NEXT_PAYLOAD_ID.fetch_add(1, Ordering::Relaxed),
+            payload_id: 0,
         }
     }
 
@@ -365,44 +360,22 @@ impl AggregateHashTable {
             row_count,
             |group_columns, params, _, rows| {
                 stats.rows += rows;
-                let by_codes = match block_keys.as_deref_mut() {
-                    Some(keys) => self.probe_and_create_by_codes(
-                        state,
-                        group_columns,
-                        rows,
-                        &mut keys.state,
-                        |table, state, keys, distinct| {
-                            group_hash_entries(keys, &mut state.group_hashes[..distinct]);
-                            table.probe_partial(
-                                state,
-                                GroupRows::Columns(keys),
-                                distinct,
-                                capacity,
-                                sampler.as_deref_mut(),
-                                &mut stats,
-                            )
-                        },
-                    ),
-                    None => None,
-                };
-                if by_codes.is_none() {
-                    let dict_hashes = block_keys
-                        .as_deref()
-                        .and_then(|keys| keys.state.dict_hashes.as_ref());
-                    Self::fill_group_hashes(
-                        group_columns,
-                        &mut state.group_hashes[..rows],
-                        dict_hashes,
-                    );
-                    self.probe_partial(
-                        state,
-                        GroupRows::Columns(group_columns),
-                        rows,
-                        capacity,
-                        sampler.as_deref_mut(),
-                        &mut stats,
-                    );
-                }
+                Self::probe_group_columns(
+                    state,
+                    group_columns,
+                    rows,
+                    block_keys.as_deref_mut().map(|keys| &mut keys.state),
+                    |state, groups, n| {
+                        self.probe_partial(
+                            state,
+                            groups,
+                            n,
+                            capacity,
+                            sampler.as_deref_mut(),
+                            &mut stats,
+                        )
+                    },
+                );
                 self.accumulate_states(state, params, (&[]).into(), rows)
             },
         )?;
@@ -448,16 +421,29 @@ impl AggregateHashTable {
         }
     }
 
-    /// Hash a batch of group keys, by the hashes of their dictionaries when there are some.
-    fn fill_group_hashes(
+    /// Probe representatives when possible; otherwise hash and probe all rows.
+    fn probe_group_columns(
+        state: &mut ProbeState,
         group_columns: ProjectedBlock,
-        hashes: &mut [u64],
-        dict_hashes: Option<&DictValueHashes>,
-    ) {
-        match dict_hashes {
-            Some(dict_hashes) => dict_hashes.group_hash_entries(group_columns, hashes),
-            None => group_hash_entries(group_columns, hashes),
+        rows: usize,
+        keys: Option<&mut GroupKeyState>,
+        mut probe: impl FnMut(&mut ProbeState, GroupRows, usize) -> usize,
+    ) -> usize {
+        let hashes = if let Some(keys) = keys {
+            if let Some(added) =
+                Self::probe_and_create_by_codes(state, group_columns, rows, keys, &mut probe)
+            {
+                return added;
+            }
+            keys.dict_hashes.as_ref()
+        } else {
+            None
+        };
+        match hashes {
+            Some(dict) => dict.group_hash_entries(group_columns, &mut state.group_hashes[..rows]),
+            None => group_hash_entries(group_columns, &mut state.group_hashes[..rows]),
         }
+        probe(state, GroupRows::Columns(group_columns), rows)
     }
 
     // Add new groups and combine the states
@@ -486,25 +472,13 @@ impl AggregateHashTable {
             }
         }
 
-        let new_group_count = if let Some(new_group_count) = self.probe_and_create_by_codes(
+        let new_group_count = Self::probe_group_columns(
             state,
             group_columns,
             row_count,
-            group_state,
-            |table, state, keys, distinct| {
-                group_hash_entries(keys, &mut state.group_hashes[..distinct]);
-                table.probe_and_create(state, GroupRows::Columns(keys), distinct, None)
-            },
-        ) {
-            new_group_count
-        } else {
-            Self::fill_group_hashes(
-                group_columns,
-                &mut state.group_hashes[..row_count],
-                group_state.dict_hashes.as_ref(),
-            );
-            self.probe_and_create(state, GroupRows::Columns(group_columns), row_count, None)
-        };
+            Some(group_state),
+            |state, groups, n| self.probe_and_create(state, groups, n, None),
+        );
 
         self.accumulate_states(state, params, agg_states, row_count)?;
         Ok(new_group_count)
@@ -623,7 +597,7 @@ impl AggregateHashTable {
             Arc::new(Bump::new()),
         );
         let payload = std::mem::replace(&mut self.payload, fresh);
-        self.payload_id = NEXT_PAYLOAD_ID.fetch_add(1, Ordering::Relaxed);
+        self.payload_id += 1;
         self.hash_index = HashIndex::dummy();
         self.hash_index = Self::initial_index(&self.payload);
         self.partial_restarted = false;
@@ -654,18 +628,14 @@ impl AggregateHashTable {
     /// addresses:          a0    a1    a0    a0    a1    a0    4. by code
     /// ```
     ///
-    /// `probe` hashes the representatives and finds or creates their groups, see
-    /// [`Self::probe_and_create`].
-    ///
     /// `None` if the keys do not qualify (a key is not encoded, or there are not several rows
     /// per combination); nothing is changed then.
     fn probe_and_create_by_codes(
-        &mut self,
         state: &mut ProbeState,
         group_columns: ProjectedBlock,
         row_count: usize,
         group_state: &mut GroupKeyState,
-        probe: impl FnOnce(&mut Self, &mut ProbeState, ProjectedBlock, usize) -> usize,
+        probe: impl FnOnce(&mut ProbeState, GroupRows, usize) -> usize,
     ) -> Option<usize> {
         if group_state.code_addresses.is_empty() {
             return None;
@@ -711,7 +681,8 @@ impl AggregateHashTable {
             // Functions map dictionary values without changing codes, so distinct codes can
             // produce equal values. Probe representatives normally to find their actual groups
             // before reusing the addresses for rows with the same code.
-            let count = probe(self, state, (&keys).into(), distinct);
+            group_hash_entries((&keys).into(), &mut state.group_hashes[..distinct]);
+            let count = probe(state, GroupRows::Columns((&keys).into()), distinct);
             for (rank, row) in representatives.iter().enumerate() {
                 let code = row_codes[*row as usize] as usize;
                 group_state.code_addresses[code] = state.addresses[rank];
