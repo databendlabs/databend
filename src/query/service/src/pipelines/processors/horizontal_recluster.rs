@@ -1310,6 +1310,7 @@ mod tests {
             level: 0,
             input_level_stats: vec![],
             kind: ReclusterTaskKind::MergeBlocks,
+            overlap_depth: blocks.len(),
             virtual_column_layout: None,
             inverted_index_sources: blocks
                 .iter()

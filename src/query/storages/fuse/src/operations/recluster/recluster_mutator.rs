@@ -1277,6 +1277,7 @@ impl ReclusterMutator {
                     level: candidate.base_level,
                     input_level_stats: candidate.input_level_stats.clone(),
                     kind: candidate.task_kind,
+                    overlap_depth: candidate.score.max_depth,
                     virtual_column_layout,
                     inverted_index_sources: match self
                         .ctx
