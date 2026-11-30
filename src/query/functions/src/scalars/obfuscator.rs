@@ -24,6 +24,7 @@ use databend_common_expression::Column;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Value;
+use databend_common_expression::runs_row;
 use databend_common_expression::types::map::KvPair;
 use databend_common_expression::types::*;
 use databend_common_expression::vectorize_with_builder_2_arg;
@@ -146,11 +147,10 @@ pub fn register(registry: &mut FunctionRegistry) {
 
             let mut code_points = Vec::new();
             for index in 0..process_rows {
-                if let Some(validity) = &ctx.validity
-                    && !validity.get_bit(index) {
-                        output.commit_row();
-                        continue;
-                    }
+                if !runs_row(ctx.validity.as_ref(), input_all_scalars, index) {
+                    output.commit_row();
+                    continue;
+                }
 
                 let table = match &table {
                     Some(table) => table.clone(),

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::convert::Infallible;
 use std::fmt::Display;
 
 use databend_common_column::bitmap::Bitmap;
@@ -73,11 +74,7 @@ pub fn vectorize_1_arg_with_policy<I1: AccessType, O: ReturnType>(
 ) -> impl VectorizedFn1<I1, O> {
     move |arg1, ctx| match arg1 {
         Value::Scalar(arg1) => {
-            let active_rows = policy.active_rows(ctx);
-            if active_rows
-                .as_ref()
-                .is_some_and(|validity| validity.null_count() == validity.len())
-            {
+            if !runs_row(policy.active_rows(ctx).as_ref(), true, 0) {
                 let mut builder = O::create_builder(1, ctx.generics);
                 O::push_default(&mut builder);
                 Value::Scalar(O::build_scalar(builder))
@@ -126,11 +123,7 @@ pub fn vectorize_2_arg_with_policy<I1: AccessType, I2: AccessType, O: ReturnType
 ) -> impl VectorizedFn2<I1, I2, O> {
     move |arg1, arg2, ctx| match (arg1, arg2) {
         (Value::Scalar(arg1), Value::Scalar(arg2)) => {
-            let active_rows = policy.active_rows(ctx);
-            if active_rows
-                .as_ref()
-                .is_some_and(|validity| validity.null_count() == validity.len())
-            {
+            if !runs_row(policy.active_rows(ctx).as_ref(), true, 0) {
                 let mut builder = O::create_builder(1, ctx.generics);
                 O::push_default(&mut builder);
                 Value::Scalar(O::build_scalar(builder))
@@ -291,26 +284,45 @@ pub fn vectorize_4_arg<
     }
 }
 
+/// Whether a dispatcher with the active rows `active_rows` of `PartialEvalPolicy::active_rows`
+/// runs its kernel for the row `index`. A call on scalars runs once for all the rows, when any of
+/// them is active. A row that does not run gets the default value of the output type.
+pub fn runs_row(active_rows: Option<&Bitmap>, input_all_scalars: bool, index: usize) -> bool {
+    match active_rows {
+        None => true,
+        Some(rows) if input_all_scalars => rows.null_count() < rows.len(),
+        Some(rows) => rows.get_bit(index),
+    }
+}
+
+/// Checks that the kernel of a builder dispatcher pushed one value for the row `index`, also when
+/// it failed. A missing or extra value shifts every later row.
+fn debug_assert_pushed_row<O: ReturnType>(builder: &O::ColumnBuilder, index: usize) {
+    debug_assert_eq!(
+        O::builder_len(builder),
+        index + 1,
+        "the kernel must push one value for row {index}, also when it fails"
+    );
+}
+
 pub fn vectorize_with_builder_1_arg<I1: AccessType, O: ReturnType>(
     func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) + Copy + Send + Sync,
 ) -> impl VectorizedFn1<I1, O> {
-    move |arg1, ctx| {
-        let generics = ctx.generics;
-        match arg1 {
-            Value::Scalar(arg1) => {
-                let mut builder = O::create_builder(1, generics);
-                func(I1::to_scalar_ref(&arg1), &mut builder, ctx);
-                Value::Scalar(O::build_scalar(builder))
-            }
-            Value::Column(arg1) => {
-                let mut builder = O::create_builder(ctx.num_rows, generics);
-                for arg1 in I1::iter_column(&arg1) {
-                    func(arg1, &mut builder, ctx);
-                }
-                Value::Column(O::build_column(builder))
-            }
-        }
-    }
+    vectorize_with_builder_1_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
+}
+
+/// Like `vectorize_with_builder_1_arg`, running the kernel only for the rows `policy` keeps.
+pub fn vectorize_with_builder_1_arg_with_policy<I1: AccessType, O: ReturnType>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) + Copy + Send + Sync,
+) -> impl VectorizedFn1<I1, O> {
+    try_vectorize_with_builder_1_arg_with_policy::<I1, O, Infallible>(
+        policy,
+        move |arg1, builder, ctx| {
+            func(arg1, builder, ctx);
+            Ok(())
+        },
+    )
 }
 
 pub fn vectorize_with_builder_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
@@ -319,24 +331,24 @@ pub fn vectorize_with_builder_2_arg<I1: AccessType, I2: AccessType, O: ReturnTyp
     + Send
     + Sync,
 ) -> impl VectorizedFn2<I1, I2, O> {
-    move |arg1, arg2, ctx| {
-        let generics = ctx.generics.to_vec();
+    vectorize_with_builder_2_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
+}
 
-        let input_all_scalars = arg1.as_scalar().is_some() && arg2.as_scalar().is_some();
-        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
-
-        let mut builder = O::create_builder(process_rows, &generics);
-        for index in 0..process_rows {
-            let arg1 = unsafe { arg1.index_unchecked(index) };
-            let arg2 = unsafe { arg2.index_unchecked(index) };
-            func(arg1, arg2, &mut builder, ctx);
-        }
-        if input_all_scalars {
-            Value::Scalar(O::build_scalar(builder))
-        } else {
-            Value::Column(O::build_column(builder))
-        }
-    }
+/// Like `vectorize_with_builder_2_arg`, running the kernel only for the rows `policy` keeps.
+pub fn vectorize_with_builder_2_arg_with_policy<I1: AccessType, I2: AccessType, O: ReturnType>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(I1::ScalarRef<'_>, I2::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext)
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn2<I1, I2, O> {
+    try_vectorize_with_builder_2_arg_with_policy::<I1, I2, O, Infallible>(
+        policy,
+        move |arg1, arg2, builder, ctx| {
+            func(arg1, arg2, builder, ctx);
+            Ok(())
+        },
+    )
 }
 
 pub fn vectorize_with_builder_3_arg<
@@ -355,26 +367,34 @@ pub fn vectorize_with_builder_3_arg<
     + Send
     + Sync,
 ) -> impl VectorizedFn3<I1, I2, I3, O> {
-    move |arg1, arg2, arg3, ctx| {
-        let generics = ctx.generics.to_vec();
+    vectorize_with_builder_3_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
+}
 
-        let input_all_scalars =
-            arg1.as_scalar().is_some() && arg2.as_scalar().is_some() && arg3.as_scalar().is_some();
-        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
-
-        let mut builder = O::create_builder(process_rows, &generics);
-        for index in 0..process_rows {
-            let arg1 = unsafe { arg1.index_unchecked(index) };
-            let arg2 = unsafe { arg2.index_unchecked(index) };
-            let arg3 = unsafe { arg3.index_unchecked(index) };
-            func(arg1, arg2, arg3, &mut builder, ctx);
-        }
-        if input_all_scalars {
-            Value::Scalar(O::build_scalar(builder))
-        } else {
-            Value::Column(O::build_column(builder))
-        }
-    }
+/// Like `vectorize_with_builder_3_arg`, running the kernel only for the rows `policy` keeps.
+pub fn vectorize_with_builder_3_arg_with_policy<
+    I1: AccessType,
+    I2: AccessType,
+    I3: AccessType,
+    O: ReturnType,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        I3::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn3<I1, I2, I3, O> {
+    try_vectorize_with_builder_3_arg_with_policy::<I1, I2, I3, O, Infallible>(
+        policy,
+        move |arg1, arg2, arg3, builder, ctx| {
+            func(arg1, arg2, arg3, builder, ctx);
+            Ok(())
+        },
+    )
 }
 
 pub fn vectorize_with_builder_4_arg<
@@ -395,29 +415,36 @@ pub fn vectorize_with_builder_4_arg<
     + Send
     + Sync,
 ) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
-    move |arg1, arg2, arg3, arg4, ctx| {
-        let generics = ctx.generics.to_vec();
+    vectorize_with_builder_4_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
+}
 
-        let input_all_scalars = arg1.as_scalar().is_some()
-            && arg2.as_scalar().is_some()
-            && arg3.as_scalar().is_some()
-            && arg4.as_scalar().is_some();
-        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
-
-        let mut builder = O::create_builder(process_rows, &generics);
-        for index in 0..process_rows {
-            let arg1 = unsafe { arg1.index_unchecked(index) };
-            let arg2 = unsafe { arg2.index_unchecked(index) };
-            let arg3 = unsafe { arg3.index_unchecked(index) };
-            let arg4 = unsafe { arg4.index_unchecked(index) };
-            func(arg1, arg2, arg3, arg4, &mut builder, ctx);
-        }
-        if input_all_scalars {
-            Value::Scalar(O::build_scalar(builder))
-        } else {
-            Value::Column(O::build_column(builder))
-        }
-    }
+/// Like `vectorize_with_builder_4_arg`, running the kernel only for the rows `policy` keeps.
+pub fn vectorize_with_builder_4_arg_with_policy<
+    I1: AccessType,
+    I2: AccessType,
+    I3: AccessType,
+    I4: AccessType,
+    O: ReturnType,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        I3::ScalarRef<'_>,
+        I4::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
+    try_vectorize_with_builder_4_arg_with_policy::<I1, I2, I3, I4, O, Infallible>(
+        policy,
+        move |arg1, arg2, arg3, arg4, builder, ctx| {
+            func(arg1, arg2, arg3, arg4, builder, ctx);
+            Ok(())
+        },
+    )
 }
 
 /// Like `vectorize_with_builder_1_arg`, for a kernel that may fail. The kernel pushes a value
@@ -430,21 +457,43 @@ pub fn try_vectorize_with_builder_1_arg<I1: AccessType, O: ReturnType, E: Displa
     + Send
     + Sync,
 ) -> impl VectorizedFn1<I1, O> {
+    try_vectorize_with_builder_1_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
+}
+
+/// Like `try_vectorize_with_builder_1_arg`, running the kernel only for the rows `policy` keeps.
+pub fn try_vectorize_with_builder_1_arg_with_policy<I1: AccessType, O: ReturnType, E: Display>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn1<I1, O> {
     move |arg1, ctx| {
         let generics = ctx.generics;
+        let active_rows = policy.active_rows(ctx);
         match arg1 {
             Value::Scalar(arg1) => {
                 let mut builder = O::create_builder(1, generics);
-                if let Err(err) = func(I1::to_scalar_ref(&arg1), &mut builder, ctx) {
-                    ctx.set_all_error(err);
+                if !runs_row(active_rows.as_ref(), true, 0) {
+                    O::push_default(&mut builder);
+                } else {
+                    if let Err(err) = func(I1::to_scalar_ref(&arg1), &mut builder, ctx) {
+                        ctx.set_all_error(err);
+                    }
+                    debug_assert_pushed_row::<O>(&builder, 0);
                 }
                 Value::Scalar(O::build_scalar(builder))
             }
             Value::Column(arg1) => {
                 let mut builder = O::create_builder(ctx.num_rows, generics);
                 for (row, arg1) in I1::iter_column(&arg1).enumerate() {
-                    if let Err(err) = func(arg1, &mut builder, ctx) {
-                        ctx.set_error(row, err);
+                    if !runs_row(active_rows.as_ref(), false, row) {
+                        O::push_default(&mut builder);
+                    } else {
+                        if let Err(err) = func(arg1, &mut builder, ctx) {
+                            ctx.set_error(row, err);
+                        }
+                        debug_assert_pushed_row::<O>(&builder, row);
                     }
                 }
                 Value::Column(O::build_column(builder))
@@ -471,14 +520,40 @@ pub fn try_vectorize_with_builder_2_arg<
     + Send
     + Sync,
 ) -> impl VectorizedFn2<I1, I2, O> {
+    try_vectorize_with_builder_2_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
+}
+
+/// Like `try_vectorize_with_builder_2_arg`, running the kernel only for the rows `policy` keeps.
+pub fn try_vectorize_with_builder_2_arg_with_policy<
+    I1: AccessType,
+    I2: AccessType,
+    O: ReturnType,
+    E: Display,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn2<I1, I2, O> {
     move |arg1, arg2, ctx| {
         let generics = ctx.generics;
+        let active_rows = policy.active_rows(ctx);
 
         let input_all_scalars = arg1.as_scalar().is_some() && arg2.as_scalar().is_some();
         let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
 
         let mut builder = O::create_builder(process_rows, generics);
         for index in 0..process_rows {
+            if !runs_row(active_rows.as_ref(), input_all_scalars, index) {
+                O::push_default(&mut builder);
+                continue;
+            }
             let arg1 = unsafe { arg1.index_unchecked(index) };
             let arg2 = unsafe { arg2.index_unchecked(index) };
             if let Err(err) = func(arg1, arg2, &mut builder, ctx) {
@@ -488,6 +563,7 @@ pub fn try_vectorize_with_builder_2_arg<
                     ctx.set_error(index, err);
                 }
             }
+            debug_assert_pushed_row::<O>(&builder, index);
         }
         if input_all_scalars {
             Value::Scalar(O::build_scalar(builder))
@@ -517,8 +593,32 @@ pub fn try_vectorize_with_builder_3_arg<
     + Send
     + Sync,
 ) -> impl VectorizedFn3<I1, I2, I3, O> {
+    try_vectorize_with_builder_3_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
+}
+
+/// Like `try_vectorize_with_builder_3_arg`, running the kernel only for the rows `policy` keeps.
+pub fn try_vectorize_with_builder_3_arg_with_policy<
+    I1: AccessType,
+    I2: AccessType,
+    I3: AccessType,
+    O: ReturnType,
+    E: Display,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        I3::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn3<I1, I2, I3, O> {
     move |arg1, arg2, arg3, ctx| {
         let generics = ctx.generics;
+        let active_rows = policy.active_rows(ctx);
 
         let input_all_scalars =
             arg1.as_scalar().is_some() && arg2.as_scalar().is_some() && arg3.as_scalar().is_some();
@@ -526,6 +626,10 @@ pub fn try_vectorize_with_builder_3_arg<
 
         let mut builder = O::create_builder(process_rows, generics);
         for index in 0..process_rows {
+            if !runs_row(active_rows.as_ref(), input_all_scalars, index) {
+                O::push_default(&mut builder);
+                continue;
+            }
             let arg1 = unsafe { arg1.index_unchecked(index) };
             let arg2 = unsafe { arg2.index_unchecked(index) };
             let arg3 = unsafe { arg3.index_unchecked(index) };
@@ -536,6 +640,7 @@ pub fn try_vectorize_with_builder_3_arg<
                     ctx.set_error(index, err);
                 }
             }
+            debug_assert_pushed_row::<O>(&builder, index);
         }
         if input_all_scalars {
             Value::Scalar(O::build_scalar(builder))
@@ -567,8 +672,34 @@ pub fn try_vectorize_with_builder_4_arg<
     + Send
     + Sync,
 ) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
+    try_vectorize_with_builder_4_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
+}
+
+/// Like `try_vectorize_with_builder_4_arg`, running the kernel only for the rows `policy` keeps.
+pub fn try_vectorize_with_builder_4_arg_with_policy<
+    I1: AccessType,
+    I2: AccessType,
+    I3: AccessType,
+    I4: AccessType,
+    O: ReturnType,
+    E: Display,
+>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        I3::ScalarRef<'_>,
+        I4::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
     move |arg1, arg2, arg3, arg4, ctx| {
         let generics = ctx.generics;
+        let active_rows = policy.active_rows(ctx);
 
         let input_all_scalars = arg1.as_scalar().is_some()
             && arg2.as_scalar().is_some()
@@ -578,6 +709,10 @@ pub fn try_vectorize_with_builder_4_arg<
 
         let mut builder = O::create_builder(process_rows, generics);
         for index in 0..process_rows {
+            if !runs_row(active_rows.as_ref(), input_all_scalars, index) {
+                O::push_default(&mut builder);
+                continue;
+            }
             let arg1 = unsafe { arg1.index_unchecked(index) };
             let arg2 = unsafe { arg2.index_unchecked(index) };
             let arg3 = unsafe { arg3.index_unchecked(index) };
@@ -589,6 +724,7 @@ pub fn try_vectorize_with_builder_4_arg<
                     ctx.set_error(index, err);
                 }
             }
+            debug_assert_pushed_row::<O>(&builder, index);
         }
         if input_all_scalars {
             Value::Scalar(O::build_scalar(builder))
@@ -923,5 +1059,53 @@ mod tests {
             assert_eq!(output, Value::Scalar(true));
             assert_eq!(ctx.errors, Some(EvalErrors::All("failed".to_string())));
         }
+    }
+
+    /// With `SkipInactiveRows`, a builder dispatcher pushes the default for an inactive row
+    /// without running the kernel, so an inactive row neither runs nor fails. A call on scalars
+    /// runs when any row is active.
+    #[test]
+    fn test_try_vectorize_with_builder_skips_inactive_rows() {
+        let calls = AtomicUsize::new(0);
+        let kernel = |a: bool, b: bool, output: &mut MutableBitmap, _: &mut EvalContext| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            output.push(a || b);
+            Err("failed")
+        };
+        let dispatch = try_vectorize_with_builder_2_arg_with_policy::<
+            BooleanType,
+            BooleanType,
+            BooleanType,
+            _,
+        >(PartialEvalPolicy::SkipInactiveRows, kernel);
+        let func_ctx = FunctionContext::default();
+
+        let mut ctx = eval_context(&func_ctx, Bitmap::from_iter([true, false, true, false]));
+        let column = Value::<BooleanType>::Column(Bitmap::new_constant(true, 4));
+        let output = dispatch(column, Value::Scalar(false), &mut ctx);
+        assert_boolean_column(output, &[true, false, true, false]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let Some(EvalErrors::Rows(valids, _)) = ctx.errors else {
+            panic!("the errors are of the active rows: {:?}", ctx.errors);
+        };
+        assert_eq!(valids.iter().collect::<Vec<_>>(), vec![
+            false, true, false, true
+        ]);
+
+        calls.store(0, Ordering::Relaxed);
+        let mut ctx = eval_context(&func_ctx, Bitmap::from_iter([false, true, false]));
+        let output = dispatch(Value::Scalar(true), Value::Scalar(false), &mut ctx);
+        assert_eq!(output, Value::Scalar(true));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ctx.errors, Some(EvalErrors::All("failed".to_string())));
+
+        calls.store(0, Ordering::Relaxed);
+        for validity in [Bitmap::new_constant(false, 3), Bitmap::new()] {
+            let mut ctx = eval_context(&func_ctx, validity);
+            let output = dispatch(Value::Scalar(true), Value::Scalar(false), &mut ctx);
+            assert_eq!(output, Value::Scalar(false));
+            assert_eq!(ctx.errors, None);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

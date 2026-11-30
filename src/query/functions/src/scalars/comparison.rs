@@ -45,6 +45,7 @@ use databend_common_expression::comparison::estimate_ndv_true_count;
 use databend_common_expression::comparison::null_comparison_stat;
 use databend_common_expression::function_stat::ReturnStat;
 use databend_common_expression::generate_like_pattern;
+use databend_common_expression::runs_row;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::stat_distribution::ArgStat;
 use databend_common_expression::stat_distribution::StatBinaryArg;
@@ -1538,7 +1539,12 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
             }
         }
         Value::Column(arg1) => {
+            let active_rows = PartialEvalPolicy::SkipInactiveRows.active_rows(ctx);
             for index in 0..process_rows {
+                if !runs_row(active_rows.as_ref(), false, index) {
+                    builder.push(false);
+                    continue;
+                }
                 let val1 = unsafe { arg1.index_unchecked(index) };
                 let val2 = unsafe { arg2.index_unchecked(index) };
                 if let Ok(val1) = val1.parse::<T>() {
@@ -1553,7 +1559,7 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         }
                         Err(_) => {
                             ctx.set_error(
-                                builder.len(),
+                                index,
                                 format!("Could not convert string '{}' to number", val1),
                             );
                             builder.push(false);
@@ -1610,7 +1616,12 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
             }
         },
         Value::Column(arg1) => {
+            let active_rows = PartialEvalPolicy::SkipInactiveRows.active_rows(ctx);
             for index in 0..process_rows {
+                if !runs_row(active_rows.as_ref(), false, index) {
+                    builder.push(false);
+                    continue;
+                }
                 let val1 = unsafe { arg1.index_unchecked(index) };
                 let val2 = unsafe { arg2.index_unchecked(index) };
                 match val1.parse::<T>() {
@@ -1620,7 +1631,7 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                     }
                     Err(_) => {
                         ctx.set_error(
-                            builder.len(),
+                            index,
                             format!("Could not convert string '{}' to number", val1),
                         );
                         builder.push(false);
@@ -2161,10 +2172,7 @@ fn vectorize_like(
         let active_rows = policy.active_rows(ctx);
         match (arg1, arg2) {
             (Value::Scalar(arg1), Value::Scalar(arg2)) => {
-                if active_rows
-                    .as_ref()
-                    .is_some_and(|validity| validity.null_count() == validity.len())
-                {
+                if !runs_row(active_rows.as_ref(), true, 0) {
                     return Value::Scalar(false);
                 }
                 let pattern = convert_escape_pattern(&escape, arg2);
@@ -2520,12 +2528,7 @@ fn vectorize_regexp<E: std::fmt::Display>(
         let active_rows = policy.active_rows(ctx);
         let mut eval_row =
             |arg1: &str, arg2: &str, builder: &mut MutableBitmap, row: Option<usize>| {
-                let active = active_rows.as_ref().is_none_or(|rows| match row {
-                    Some(row) => rows.get_bit(row),
-                    // Scalar calls apply to the whole block, not just row zero.
-                    None => rows.null_count() < rows.len(),
-                });
-                if !active {
+                if !runs_row(active_rows.as_ref(), row.is_none(), row.unwrap_or(0)) {
                     builder.push(false);
                     return;
                 }

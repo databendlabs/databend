@@ -12,15 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::EvaluateOptions;
 use databend_common_expression::Evaluator;
 use databend_common_expression::FromData;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
+use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::type_check;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::BooleanType;
@@ -171,5 +179,42 @@ fn test_whole_call_error_fails_its_active_rows() {
             BooleanType::from_data(expected.to_vec()),
             "{text}"
         );
+    }
+}
+
+/// A call on scalars that may skip inactive rows runs once when some row is active, and not at
+/// all when none is, also when the evaluator evaluates it for some rows only.
+#[test]
+fn test_scalar_call_skips_without_active_rows() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let mut registry = FunctionRegistry::empty();
+    registry.register_passthrough_nullable_1_arg::<BooleanType, BooleanType, _>(
+        "probe",
+        |_, _| FunctionDomain::MayThrow,
+        try_vectorize_with_builder_1_arg_with_policy::<BooleanType, BooleanType, _>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |value, output, _| {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                output.push(value);
+                Err("probe failed")
+            },
+        ),
+    );
+    let expr =
+        type_check::check(&parse_raw_expr("probe(true)", &[], &registry), &registry).unwrap();
+    let block = DataBlock::empty_with_rows(4);
+    let func_ctx = FunctionContext::default();
+    let evaluator = Evaluator::new(&block, &func_ctx, &registry);
+
+    for (validity, calls) in [
+        (None, 1),
+        (Some(Bitmap::from_iter([false, true, false, false])), 1),
+        (Some(Bitmap::new_constant(false, 4)), 0),
+    ] {
+        CALLS.store(0, Ordering::Relaxed);
+        let fails = validity.as_ref().is_none_or(|v| v.true_count() > 0);
+        let result = evaluator.partial_run(&expr, validity, &mut EvaluateOptions::default(), false);
+        assert_eq!(result.is_err(), fails);
+        assert_eq!(CALLS.load(Ordering::Relaxed), calls);
     }
 }

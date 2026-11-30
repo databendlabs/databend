@@ -30,13 +30,14 @@ use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionProperty;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
-use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
@@ -465,34 +466,30 @@ fn number_to_char<I: AccessType>(
     // Cache both successful parses and errors for this evaluation only. Errors must
     // still be reported per valid row to preserve NULL and short-circuit semantics.
     let cached = fmt.as_scalar().map(|fmt| fmt.parse::<FmtCacheEntry>());
-    try_vectorize_with_builder_2_arg::<I, StringType, StringType, _>(|value, fmt, builder, ctx| {
-        if let Some(validity) = &ctx.validity
-            && !validity.get_bit(builder.len())
-        {
-            builder.commit_row();
-            return Ok(());
-        }
-
-        let result = match &cached {
-            Some(entry) => entry
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|entry| process(entry, value)),
-            None => fmt
-                .parse::<FmtCacheEntry>()
-                .and_then(|entry| process(&entry, value)),
-        };
-        match result {
-            Ok(s) => {
-                builder.put_and_commit(s);
-                Ok(())
+    try_vectorize_with_builder_2_arg_with_policy::<I, StringType, StringType, _>(
+        PartialEvalPolicy::SkipInactiveRows,
+        |value, fmt, builder, _| {
+            let result = match &cached {
+                Some(entry) => entry
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|entry| process(entry, value)),
+                None => fmt
+                    .parse::<FmtCacheEntry>()
+                    .and_then(|entry| process(&entry, value)),
+            };
+            match result {
+                Ok(s) => {
+                    builder.put_and_commit(s);
+                    Ok(())
+                }
+                Err(e) => {
+                    builder.commit_row();
+                    Err(e)
+                }
             }
-            Err(e) => {
-                builder.commit_row();
-                Err(e)
-            }
-        }
-    })(value, fmt, ctx)
+        },
+    )(value, fmt, ctx)
 }
 
 /// Compute `grouping` by `grouping_id` and `cols`.

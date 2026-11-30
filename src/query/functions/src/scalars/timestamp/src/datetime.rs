@@ -39,12 +39,14 @@ use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::error_to_null;
 use databend_common_expression::serialize::EPOCH_DAYS_FROM_CE;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
 use databend_common_expression::try_vectorize_with_builder_3_arg;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
@@ -249,14 +251,9 @@ fn register_convert_timezone(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<StringType, TimestampType, TimestampType, _, _>(
         "convert_timezone",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg::<StringType, TimestampType, TimestampType, _>(
+        try_vectorize_with_builder_2_arg_with_policy::<StringType, TimestampType, TimestampType, _>(
+            PartialEvalPolicy::SkipInactiveRows,
             |target_tz, src_timestamp, output, ctx| {
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(output.len()) {
-                        output.push(0);
-                        return Ok(());
-                    }
-                }
                 let source_tz = &ctx.func_ctx.tz;
                 let t_tz = match target_tz.parse::<Tz>() {
                     Ok(tz) => tz,

@@ -105,6 +105,55 @@ error:
 
 
 
+ast            : if(a = 1, s = 3, false)
+raw expr       : if(eq(a::Int64, 1), eq(s::String, 3), false)
+checked expr   : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(eq<Int64, Int64>(a, 1_i64) AS Boolean NULL), eq<String, UInt8>(s, 3_u8), false)
+evaluation:
++--------+-------------+---------+---------+
+|        | s           | a       | Output  |
++--------+-------------+---------+---------+
+| Type   | String      | Int64   | Boolean |
+| Domain | {"3"..="y"} | {0..=1} | Unknown |
+| Row 0  | '3'         | 1       | true    |
+| Row 1  | 'x'         | 0       | false   |
+| Row 2  | '5'         | 1       | false   |
+| Row 3  | 'y'         | 0       | false   |
++--------+-------------+---------+---------+
+evaluation (internal):
++--------+----------------------------------+
+| Column | Data                             |
++--------+----------------------------------+
+| s      | Column(StringColumn[3, x, 5, y]) |
+| a      | Column(Int64([1, 0, 1, 0]))      |
+| Output | Boolean([0b____0001])            |
++--------+----------------------------------+
+
+
+ast            : if(a = 1, s = 3::Float64, false)
+raw expr       : if(eq(a::Int64, 1), eq(s::String, CAST(3 AS Float64)), false)
+checked expr   : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(eq<Int64, Int64>(a, 1_i64) AS Boolean NULL), eq<String, Float64>(s, CAST<UInt8>(3_u8 AS Float64)), false)
+optimized expr : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(eq<Int64, Int64>(a, 1_i64) AS Boolean NULL), eq<String, Float64>(s, 3_f64), false)
+evaluation:
++--------+-------------+---------+---------+
+|        | s           | a       | Output  |
++--------+-------------+---------+---------+
+| Type   | String      | Int64   | Boolean |
+| Domain | {"3"..="y"} | {0..=1} | Unknown |
+| Row 0  | '3'         | 1       | true    |
+| Row 1  | 'x'         | 0       | false   |
+| Row 2  | '5'         | 1       | false   |
+| Row 3  | 'y'         | 0       | false   |
++--------+-------------+---------+---------+
+evaluation (internal):
++--------+----------------------------------+
+| Column | Data                             |
++--------+----------------------------------+
+| s      | Column(StringColumn[3, x, 5, y]) |
+| a      | Column(Int64([1, 0, 1, 0]))      |
+| Output | Boolean([0b____0001])            |
++--------+----------------------------------+
+
+
 ast            : []=[]
 raw expr       : eq(array(), array())
 checked expr   : eq<Array(Nothing), Array(Nothing)>(array<>(), array<>())

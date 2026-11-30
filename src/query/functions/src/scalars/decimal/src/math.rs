@@ -24,6 +24,7 @@ use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarFunction;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::types::compute_view::ComputeView;
 use databend_common_expression::types::decimal::*;
 use databend_common_expression::types::*;
@@ -32,7 +33,6 @@ use databend_common_expression::vectorize_1_arg_with_policy;
 use databend_common_expression::with_decimal_mapped_type;
 
 use crate::decimal::DecimalExt;
-use crate::vectorize::skip_inactive_with_builder_1_arg;
 
 pub fn register_decimal_math(registry: &mut FunctionRegistry) {
     let factory_rounds = |params: &[Scalar], args_type: &[DataType], round_mode: RoundMode| {
@@ -315,7 +315,8 @@ fn decimal_rounds_type<T: DecimalExt>(
             // Native arithmetic fits by the declared precision.
             let min = T::min_for_precision(precision);
             let max = T::max_for_precision(precision);
-            skip_inactive_with_builder_1_arg::<DecimalType<T>, DecimalType<T>, _>(
+            try_vectorize_with_builder_1_arg_with_policy::<DecimalType<T>, DecimalType<T>, _>(
+                PartialEvalPolicy::SkipInactiveRows,
                 move |value, out: &mut Vec<T>, _| {
                     let value = if value < T::zero() {
                         value - half

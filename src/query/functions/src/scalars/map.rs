@@ -25,6 +25,7 @@ use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
@@ -51,6 +52,7 @@ use databend_common_expression::types::map::KvColumn;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::vectorize_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
+use databend_common_expression::vectorize_with_builder_2_arg_with_policy;
 use databend_common_hashtable::StackHashSet;
 use siphasher::sip128::Hasher128;
 use siphasher::sip128::SipHasher24;
@@ -183,40 +185,38 @@ pub fn register(registry: &mut FunctionRegistry) {
                 (None, None) => None,
             })
         },
-        vectorize_with_builder_2_arg::<
+        vectorize_with_builder_2_arg_with_policy::<
             MapType<GenericType<0>, GenericType<1>>,
             MapType<GenericType<0>, GenericType<1>>,
             MapType<GenericType<0>, GenericType<1>>,
-        >(|lhs, rhs, output_map, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output_map.len())
-            {
-                output_map.push_default();
-                return;
-            }
+        >(
+            PartialEvalPolicy::SkipInactiveRows,
+            |lhs, rhs, output_map, ctx| {
+                let mut concatenated_map_builder =
+                    ArrayType::create_builder(lhs.len() + rhs.len(), ctx.generics);
+                let mut detect_dup_keys = HashSet::new();
 
-            let mut concatenated_map_builder =
-                ArrayType::create_builder(lhs.len() + rhs.len(), ctx.generics);
-            let mut detect_dup_keys = HashSet::new();
-
-            for (lhs_key, lhs_value) in lhs.iter() {
-                if let Some((_, rhs_value)) = rhs.iter().find(|(rhs_key, _)| lhs_key == *rhs_key) {
-                    detect_dup_keys.insert(lhs_key.clone());
-                    concatenated_map_builder.put_item((lhs_key.clone(), rhs_value.clone()));
-                } else {
-                    concatenated_map_builder.put_item((lhs_key.clone(), lhs_value.clone()));
+                for (lhs_key, lhs_value) in lhs.iter() {
+                    if let Some((_, rhs_value)) =
+                        rhs.iter().find(|(rhs_key, _)| lhs_key == *rhs_key)
+                    {
+                        detect_dup_keys.insert(lhs_key.clone());
+                        concatenated_map_builder.put_item((lhs_key.clone(), rhs_value.clone()));
+                    } else {
+                        concatenated_map_builder.put_item((lhs_key.clone(), lhs_value.clone()));
+                    }
                 }
-            }
 
-            for (rhs_key, rhs_value) in rhs.iter() {
-                if !detect_dup_keys.contains(&rhs_key) {
-                    concatenated_map_builder.put_item((rhs_key, rhs_value));
+                for (rhs_key, rhs_value) in rhs.iter() {
+                    if !detect_dup_keys.contains(&rhs_key) {
+                        concatenated_map_builder.put_item((rhs_key, rhs_value));
+                    }
                 }
-            }
 
-            concatenated_map_builder.commit_row();
-            output_map.append_column(&concatenated_map_builder.build());
-        }),
+                concatenated_map_builder.commit_row();
+                output_map.append_column(&concatenated_map_builder.build());
+            },
+        ),
     );
 
     registry.register_1_arg_core::<EmptyMapType, NumberType<u8>, _, _>(

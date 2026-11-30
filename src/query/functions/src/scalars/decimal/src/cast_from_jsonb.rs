@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use databend_common_expression::EvalContext;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Value;
 use databend_common_expression::serialize::read_decimal_with_size;
+use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::types::Decimal;
 use databend_common_expression::types::DecimalDataType;
 use databend_common_expression::types::DecimalSize;
@@ -28,7 +30,6 @@ use jsonb::Value as JsonbValue;
 
 use crate::cast::ScaleReduction;
 use crate::decimal::DecimalExt;
-use crate::vectorize::skip_inactive_with_builder_1_arg;
 
 pub(super) fn variant_to_decimal<T>(
     from: Value<VariantType>,
@@ -45,7 +46,8 @@ where
     let min = T::min_for_precision(size.precision());
     let max = T::max_for_precision(size.precision());
 
-    skip_inactive_with_builder_1_arg::<VariantType, NullableType<DecimalType<T>>, _>(
+    try_vectorize_with_builder_1_arg_with_policy::<VariantType, NullableType<DecimalType<T>>, _>(
+        PartialEvalPolicy::SkipInactiveRows,
         |val, builder: &mut NullableColumnBuilder<DecimalType<T>>, ctx| match cast_to_decimal(
             val,
             min,

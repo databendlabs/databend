@@ -29,6 +29,7 @@ use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
@@ -44,10 +45,11 @@ use databend_common_expression::with_number_mapped_type;
 use num_traits::AsPrimitive;
 
 pub(crate) mod typed;
+use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
+use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
+
 use crate::cast_from_jsonb::variant_to_decimal;
 use crate::decimal::DecimalExt;
-use crate::vectorize::skip_inactive_with_builder_1_arg;
-use crate::vectorize::skip_inactive_with_builder_2_arg;
 
 // int float to decimal
 pub fn register_to_decimal(registry: &mut FunctionRegistry) {
@@ -496,7 +498,8 @@ where
             let input = input.try_downcast().unwrap();
             if size.scale() == size.precision() {
                 // With no leading digits only FALSE (zero) is representable.
-                skip_inactive_with_builder_1_arg::<BooleanType, DecimalType<T>, _>(
+                try_vectorize_with_builder_1_arg_with_policy::<BooleanType, DecimalType<T>, _>(
+                    PartialEvalPolicy::SkipInactiveRows,
                     |a, out: &mut Vec<T>, _| {
                         if a {
                             out.push(T::one());
@@ -649,13 +652,13 @@ fn string_to_decimal<T: DecimalExt>(
             }
         };
     match format {
-        None => {
-            skip_inactive_with_builder_1_arg::<StringType, DecimalType<T>, _>(|source, out, ctx| {
-                parse(source, None, out, ctx)
-            })(from, ctx)
-        }
+        None => try_vectorize_with_builder_1_arg_with_policy::<StringType, DecimalType<T>, _>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |source, out, ctx| parse(source, None, out, ctx),
+        )(from, ctx),
         Some(format) => {
-            skip_inactive_with_builder_2_arg::<StringType, StringType, DecimalType<T>, _>(
+            try_vectorize_with_builder_2_arg_with_policy::<StringType, StringType, DecimalType<T>, _>(
+                PartialEvalPolicy::SkipInactiveRows,
                 |source, format, out, ctx| parse(source, Some(format), out, ctx),
             )(from, format, ctx)
         }
@@ -697,17 +700,6 @@ where
         )
     } else {
         let overflow = DecimalOverflow(size);
-        if let Value::Scalar(value) = &from {
-            let x = S::to_scalar_ref(value);
-            if let Some(x) = T::from_i128(x).and_then(|x| x.checked_mul(multiplier))
-                && range.contains(&x)
-            {
-                return Value::Scalar(x);
-            }
-            // A cast of a scalar runs once, for the whole call.
-            ctx.set_all_error(overflow);
-            return Value::Scalar(T::one());
-        }
         let f = |x: S::ScalarRef<'_>, builder: &mut Vec<T>, _: &mut EvalContext| {
             if let Some(x) = T::from_i128(x).and_then(|x| x.checked_mul(multiplier))
                 && range.contains(&x)
@@ -718,7 +710,9 @@ where
             builder.push(T::one());
             Err(overflow)
         };
-        skip_inactive_with_builder_1_arg(f)(from, ctx)
+        try_vectorize_with_builder_1_arg_with_policy(PartialEvalPolicy::SkipInactiveRows, f)(
+            from, ctx,
+        )
     }
 }
 
@@ -749,7 +743,7 @@ where
         }
     };
 
-    skip_inactive_with_builder_1_arg(f)(from, ctx)
+    try_vectorize_with_builder_1_arg_with_policy(PartialEvalPolicy::SkipInactiveRows, f)(from, ctx)
 }
 
 /// Decimal to decimal cast from storage `F` to `T`, computing in `W`, the
@@ -813,7 +807,8 @@ where
     W: DecimalExt,
     T: DecimalExt,
 {
-    skip_inactive_with_builder_1_arg::<DecimalType<F>, DecimalType<T>, _>(
+    try_vectorize_with_builder_1_arg_with_policy::<DecimalType<F>, DecimalType<T>, _>(
+        PartialEvalPolicy::SkipInactiveRows,
         move |x: F, builder: &mut Vec<T>, ctx: &mut EvalContext| match rescale(
             x.as_decimal::<W>(),
             ctx.func_ctx.rounding_mode,
@@ -993,7 +988,7 @@ fn decimal_to_int<T: Number>(arg: &Value<AnyType>, ctx: &mut EvalContext) -> Val
         |DECIMAL| match DecimalDataType::from_value(arg).unwrap().0 {
             DecimalDataType::DECIMAL(size) => {
                 let value = arg.try_downcast().unwrap();
-                skip_inactive_with_builder_1_arg::<DecimalType<DECIMAL>, NumberType<T>, _>(
+                try_vectorize_with_builder_1_arg_with_policy::<DecimalType<DECIMAL>, NumberType<T>, _>(PartialEvalPolicy::SkipInactiveRows,
                     |x, builder: &mut Vec<T>, ctx: &mut EvalContext| match x
                         .to_int(size.scale(), ctx.func_ctx.rounding_mode)
                     {
