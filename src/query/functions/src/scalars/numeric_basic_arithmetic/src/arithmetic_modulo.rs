@@ -16,8 +16,8 @@ use std::ops::Rem;
 
 use databend_common_expression::EvalContext;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::ReturnType;
-use databend_common_expression::types::ValueType;
 use databend_common_expression::types::number::*;
 use num_traits::AsPrimitive;
 use strength_reduce::StrengthReducedU8;
@@ -33,40 +33,20 @@ where
     M: Number + AsPrimitive<O> + Rem<Output = M> + RemScalar<L, R, O> + ModuloValue,
     O: Number,
 {
-    move |arg1, arg2, ctx| {
-        let apply = |lhs: &L, rhs: &R, builder: &mut Vec<O>, ctx: &mut EvalContext| {
-            push_modulo_result::<L, R, M, O>(lhs, rhs, builder, ctx);
-        };
-
-        match (arg1, arg2) {
-            (Value::Column(lhs), Value::Scalar(rhs)) => {
-                <M as RemScalar<L, R, O>>::rem_scalar(lhs.iter(), &rhs, ctx)
-            }
-            (Value::Scalar(lhs), Value::Scalar(rhs)) => {
-                let mut builder: Vec<O> = Vec::with_capacity(1);
-                apply(&lhs, &rhs, &mut builder, ctx);
-                Value::Scalar(NumberType::<O>::build_scalar(builder))
-            }
-            (Value::Scalar(arg1), Value::Column(arg2)) => {
-                let mut builder: Vec<O> = Vec::with_capacity(arg2.len());
-                for val in arg2.iter() {
-                    apply(&arg1, val, &mut builder, ctx);
-                }
-                Value::Column(builder.into())
-            }
-            (Value::Column(arg1), Value::Column(arg2)) => {
-                let mut builder: Vec<O> = Vec::with_capacity(arg2.len());
-                let iter = arg1.iter().zip(arg2.iter());
-                for (val1, val2) in iter {
-                    apply(val1, val2, &mut builder, ctx);
-                }
-                Value::Column(builder.into())
-            }
+    move |arg1, arg2, ctx| match (arg1, arg2) {
+        // A constant divisor is checked once and strength-reduced.
+        (Value::Column(lhs), Value::Scalar(rhs)) => {
+            <M as RemScalar<L, R, O>>::rem_scalar(lhs.iter(), &rhs, ctx)
+        }
+        (arg1, arg2) => {
+            try_vectorize_with_builder_2_arg::<NumberType<L>, NumberType<R>, NumberType<O>, _>(
+                |lhs, rhs, builder, _| push_modulo_result::<L, R, M, O>(&lhs, &rhs, builder),
+            )(arg1, arg2, ctx)
         }
     }
 }
 
-fn push_modulo_result<L, R, M, O>(lhs: &L, rhs: &R, output: &mut Vec<O>, ctx: &mut EvalContext)
+fn push_modulo_result<L, R, M, O>(lhs: &L, rhs: &R, output: &mut Vec<O>) -> Result<(), &'static str>
 where
     L: Number + AsPrimitive<M>,
     R: Number + AsPrimitive<M>,
@@ -74,9 +54,8 @@ where
     O: Number,
 {
     if std::intrinsics::unlikely(*rhs == R::default()) {
-        ctx.set_error(output.len(), "Division by zero");
         output.push(O::default());
-        return;
+        return Err("Division by zero");
     }
 
     let rhs: M = rhs.as_();
@@ -87,10 +66,11 @@ where
         // undefined behavior here, so spell out the value instead of letting the
         // generated code panic.
         output.push(O::default());
-        return;
+        return Ok(());
     }
 
     output.push((lhs % rhs).as_());
+    Ok(())
 }
 
 pub trait ModuloValue: Number {
@@ -111,8 +91,10 @@ pub trait RemScalar<L: Number, R: Number, O: Number>: Number {
         Self: AsPrimitive<O> + Rem<Output = Self> + ModuloValue,
     {
         let mut builder = Vec::with_capacity(left.len());
-        for lhs in left {
-            push_modulo_result::<L, R, Self, O>(lhs, other, &mut builder, ctx);
+        for (row, lhs) in left.enumerate() {
+            if let Err(err) = push_modulo_result::<L, R, Self, O>(lhs, other, &mut builder) {
+                ctx.set_error(row, err);
+            }
         }
         Value::Column(builder.into())
     }
@@ -138,7 +120,7 @@ macro_rules! impl_rem_scalar {
                 L: 'a,
             {
                 if *other == R::default() {
-                    ctx.set_error(0, "Division by zero");
+                    ctx.set_all_error("Division by zero");
                     return Value::Column(vec![O::default(); left.len()].into());
                 }
                 let other: $t = other.as_();

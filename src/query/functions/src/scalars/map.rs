@@ -29,6 +29,9 @@ use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_builder_3_arg;
+use databend_common_expression::try_vectorize_with_builder_4_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArrayType;
@@ -48,8 +51,6 @@ use databend_common_expression::types::map::KvColumn;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::vectorize_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
-use databend_common_expression::vectorize_with_builder_3_arg;
-use databend_common_expression::vectorize_with_builder_4_arg;
 use databend_common_hashtable::StackHashSet;
 use siphasher::sip128::Hasher128;
 use siphasher::sip128::SipHasher24;
@@ -65,7 +66,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, MapType<GenericType<0>, GenericType<1>>, _, _>(
         "map",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, MapType<GenericType<0>, GenericType<1>>>(
+        try_vectorize_with_builder_2_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, MapType<GenericType<0>, GenericType<1>>, _>(
             |keys, vals, output, ctx| build_map(keys, vals, false, output, ctx)
         ),
     );
@@ -80,8 +81,10 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, BooleanType, MapType<GenericType<0>, GenericType<1>>, _, _>(
         "map",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, BooleanType, MapType<GenericType<0>, GenericType<1>>>(
-            build_map
+        try_vectorize_with_builder_3_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<1>>, BooleanType, MapType<GenericType<0>, GenericType<1>>, _>(
+            |keys, vals, allow_duplicate_keys, output, ctx| {
+                build_map(keys, vals, allow_duplicate_keys, output, ctx)
+            }
         ),
     );
 
@@ -351,20 +354,18 @@ pub fn register(registry: &mut FunctionRegistry) {
                 });
             FunctionDomain::Domain(domain)
         },
-        vectorize_with_builder_3_arg::<NullableType<MapType<GenericType<0>, GenericType<1>>>, GenericType<0>, GenericType<1>, MapType<GenericType<0>, GenericType<1>>>(
+        try_vectorize_with_builder_3_arg::<NullableType<MapType<GenericType<0>, GenericType<1>>>, GenericType<0>, GenericType<1>, MapType<GenericType<0>, GenericType<1>>, _>(
             |map, key, val, output, ctx| {
                 let key_type = &ctx.generics[0];
                 if !check_valid_map_key_type(key_type) {
-                    ctx.set_error(output.len(), format!("map keys can not be {}", key_type));
                     output.commit_row();
-                    return;
+                    return Err(format!("map keys can not be {}", key_type));
                 }
                 if let Some(map) = map {
                     for (k, _) in map.iter() {
                         if k == key {
-                            ctx.set_error(output.len(), format!("map key `{}` duplicate", key));
                             output.commit_row();
-                            return;
+                            return Err(format!("map key `{}` duplicate", key));
                         }
                     }
                     for (k, v) in map.iter() {
@@ -373,6 +374,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 }
                 output.put_item((key, val));
                 output.commit_row();
+                Ok(())
         })
     );
 
@@ -390,21 +392,19 @@ pub fn register(registry: &mut FunctionRegistry) {
                 });
             FunctionDomain::Domain(domain)
         },
-        vectorize_with_builder_4_arg::<NullableType<MapType<GenericType<0>, GenericType<1>>>, GenericType<0>, GenericType<1>, BooleanType, MapType<GenericType<0>, GenericType<1>>>(
+        try_vectorize_with_builder_4_arg::<NullableType<MapType<GenericType<0>, GenericType<1>>>, GenericType<0>, GenericType<1>, BooleanType, MapType<GenericType<0>, GenericType<1>>, _>(
             |map, key, val, update_flag, output, ctx| {
                 let key_type = &ctx.generics[0];
                 if !check_valid_map_key_type(key_type) {
-                    ctx.set_error(output.len(), format!("map keys can not be {}", key_type));
                     output.commit_row();
-                    return;
+                    return Err(format!("map keys can not be {}", key_type));
                 }
                 let mut is_duplicate = false;
                 if let Some(map) = map {
                     for (k, _) in map.iter() {
                         if k == key && !update_flag {
-                            ctx.set_error(output.len(), format!("map key `{}` duplicate", key));
                             output.commit_row();
-                            return;
+                            return Err(format!("map key `{}` duplicate", key));
                         }
                     }
                     for (k, v) in map.iter() {
@@ -420,6 +420,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     output.put_item((key, val));
                 }
                 output.commit_row();
+                Ok(())
         })
     );
 
@@ -587,20 +588,18 @@ fn build_map(
     vals: Column,
     allow_duplicate_keys: bool,
     output: &mut <MapType<GenericType<0>, GenericType<1>> as ValueType>::ColumnBuilder,
-    ctx: &mut EvalContext,
-) {
+    ctx: &EvalContext,
+) -> Result<(), String> {
     let key_type = &ctx.generics[0];
+    let mut error = None;
     if !check_valid_map_key_type(key_type) {
-        ctx.set_error(output.len(), format!("map keys can not be {}", key_type));
+        error = Some(format!("map keys can not be {}", key_type));
     } else if keys.len() != vals.len() {
-        ctx.set_error(
-            output.len(),
-            format!(
-                "key list has a different size from value list ({} keys, {} values)",
-                keys.len(),
-                vals.len()
-            ),
-        );
+        error = Some(format!(
+            "key list has a different size from value list ({} keys, {} values)",
+            keys.len(),
+            vals.len()
+        ));
     } else if keys.len() <= 1 {
         for idx in 0..keys.len() {
             let key = unsafe { keys.index_unchecked(idx) };
@@ -619,7 +618,7 @@ fn build_map(
                 if allow_duplicate_keys {
                     continue;
                 }
-                ctx.set_error(output.len(), "map keys have to be unique");
+                error = Some("map keys have to be unique".to_string());
                 break;
             }
             let _ = set.set_insert(hash_key);
@@ -628,6 +627,7 @@ fn build_map(
         }
     }
     output.commit_row();
+    error.map_or(Ok(()), Err)
 }
 
 fn check_valid_map_key_type(key_type: &DataType) -> bool {

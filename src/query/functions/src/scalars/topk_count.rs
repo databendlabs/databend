@@ -140,10 +140,12 @@ impl<K: TopKCountKey> ScalarFunction for CandidateFilter<K> {
                     Value::Column(keys) => Value::Column(Self::filter_column(&set, keys)),
                 },
                 Err(err) => {
-                    ctx.set_error(0, err);
+                    ctx.set_all_error(err);
                     Value::Scalar(Scalar::Boolean(false))
                 }
             },
+            // Only a hand-written call passes candidates as a column. A candidate value that fails
+            // to decode fails the call as a whole, also when its row is not active.
             (Value::Column(candidates), keys) => {
                 let mut decoded: Option<(ScalarRef<'_>, CandidateSet<K>)> = None;
                 let mut builder = MutableBitmap::with_capacity(ctx.num_rows);
@@ -153,7 +155,7 @@ impl<K: TopKCountKey> ScalarFunction for CandidateFilter<K> {
                         match Self::decode(candidates.clone()) {
                             Ok(set) => decoded = Some((candidates, set)),
                             Err(err) => {
-                                ctx.set_error(row, err);
+                                ctx.set_all_error(err);
                                 return Value::Scalar(Scalar::Boolean(false));
                             }
                         }

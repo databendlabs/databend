@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Debug;
+use std::ops::Not;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -238,11 +239,73 @@ pub struct EvalContext<'a> {
     /// Functions evaluate all rows by default, but expensive functions may opt in to skipping
     /// inactive rows with `PartialEvalPolicy::SkipInactiveRows`.
     pub validity: Option<Bitmap>,
-    pub errors: Option<(MutableBitmap, String)>,
+    pub errors: Option<EvalErrors>,
     pub suppress_error: bool,
     /// At the top level expressions require eval to have stricter behavior
     /// to ensure that some internal complexity is not leaking out
     pub strict_eval: bool,
+}
+
+/// The rows that failed in an evaluation, with the message of the first error.
+///
+/// A failed row still has a value in the result, so that every row has one, but the value is
+/// undefined: a kernel may leave what it wrote before it failed, e.g. part of an array, of a
+/// JSONB value or of decoded bytes. A failed row is invalid: the evaluation fails for it, or it
+/// becomes NULL (e.g. `error_to_null`, `TRY_CAST`), and reading the value of an invalid row is
+/// undefined behavior.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EvalErrors {
+    /// Every row that the evaluation ran for failed: a call on scalars runs once for all of them.
+    All(String),
+    /// The rows unset in the bitmap failed.
+    Rows(MutableBitmap, String),
+}
+
+impl EvalErrors {
+    pub fn message(&self) -> &str {
+        match self {
+            EvalErrors::All(message) | EvalErrors::Rows(_, message) => message,
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            EvalErrors::All(message) | EvalErrors::Rows(_, message) => message,
+        }
+    }
+
+    pub fn is_failed(&self, row: usize) -> bool {
+        match self {
+            EvalErrors::All(_) => true,
+            EvalErrors::Rows(valids, _) => {
+                debug_assert!(row < valids.len(), "row {row} of {} rows", valids.len());
+                !valids.get(row)
+            }
+        }
+    }
+
+    /// The errors out of a call that ran for the rows of `num_rows` that `validity` enables. An
+    /// error of the whole call fails those rows only, and none without rows to run for.
+    fn scoped(self, validity: Option<&Bitmap>, num_rows: usize) -> Option<Self> {
+        match (self, validity) {
+            (EvalErrors::Rows(valids, message), _) => Some(EvalErrors::Rows(valids, message)),
+            (EvalErrors::All(_), _) if num_rows == 0 => None,
+            (EvalErrors::All(message), None) => Some(EvalErrors::All(message)),
+            (EvalErrors::All(message), Some(validity)) => match validity.null_count() {
+                0 => Some(EvalErrors::All(message)),
+                nulls if nulls == validity.len() => None,
+                _ => Some(EvalErrors::Rows(validity.not().make_mut(), message)),
+            },
+        }
+    }
+
+    /// The rows, of `num_rows`, that did not fail.
+    pub fn into_validity(self, num_rows: usize) -> Bitmap {
+        match self {
+            EvalErrors::All(_) => Bitmap::new_constant(false, num_rows),
+            EvalErrors::Rows(valids, _) => valids.into(),
+        }
+    }
 }
 
 /// `FunctionID` is a unique identifier for a function in the registry. It's used to
@@ -920,8 +983,20 @@ impl FunctionID {
 }
 
 impl EvalContext<'_> {
+    /// Records an error of the single row `row` of the call. An error of the whole call, e.g. of
+    /// a call on scalars, is [`Self::set_all_error`].
     #[inline]
     pub fn set_error(&mut self, row: usize, error_msg: impl fmt::Display) {
+        debug_assert!(
+            row < self.num_rows,
+            "error of row {row} of {} rows: {error_msg}",
+            self.num_rows
+        );
+        if row >= self.num_rows {
+            // The call has no such row to fail.
+            return;
+        }
+
         // If the row is NULL, we don't need to set error.
         if self
             .validity
@@ -933,58 +1008,92 @@ impl EvalContext<'_> {
         }
 
         match self.errors.as_mut() {
-            Some((valids, _)) => {
+            Some(EvalErrors::Rows(valids, _)) => {
                 valids.set(row, false);
             }
+            Some(EvalErrors::All(_)) => {}
             None => {
-                let mut valids = Bitmap::new_constant(true, self.num_rows.max(1)).make_mut();
+                let mut valids = Bitmap::new_constant(true, self.num_rows).make_mut();
                 valids.set(row, false);
-                self.errors = Some((valids, error_msg.to_string()));
+                self.errors = Some(EvalErrors::Rows(valids, error_msg.to_string()));
             }
         }
+    }
+
+    /// Records an error of the whole call, which fails every active row of the call, e.g. an
+    /// invalid constant argument. The first recorded message is kept.
+    pub fn set_all_error(&mut self, error_msg: impl fmt::Display) {
+        self.errors = Some(EvalErrors::All(match self.errors.take() {
+            Some(errors) => errors.into_message(),
+            None => error_msg.to_string(),
+        }));
+    }
+
+    /// Records an error of the value at `row` of a column result, or of a scalar result, which is
+    /// the value of every row of the call. For an implementation that builds both shapes with the
+    /// same loop.
+    pub fn set_output_error(
+        &mut self,
+        scalar_output: bool,
+        row: usize,
+        error_msg: impl fmt::Display,
+    ) {
+        if scalar_output {
+            self.set_all_error(error_msg);
+        } else {
+            self.set_error(row, error_msg);
+        }
+    }
+
+    /// Scopes an error of the whole call to the active rows of the call: it fails them, and no
+    /// row when none is active.
+    pub(crate) fn scope_errors(&mut self) {
+        self.errors = self
+            .errors
+            .take()
+            .and_then(|errors| errors.scoped(self.validity.as_ref(), self.num_rows));
     }
 
     pub fn has_error(&self, index: usize) -> bool {
-        if self.suppress_error {
-            return false;
-        }
-        match &self.errors {
-            Some((b, _)) if index < b.len() => !b.get(index),
-            _ => false,
-        }
+        !self.suppress_error
+            && self
+                .errors
+                .as_ref()
+                .is_some_and(|errors| errors.is_failed(index))
     }
 
+    /// Returns the error of the first failed row among the rows of `selection`, or of all the
+    /// rows without a selection.
     pub fn render_error(
         span: Span,
-        errors: &Option<(MutableBitmap, String)>,
+        errors: &Option<EvalErrors>,
         params: &[Scalar],
         args: &[Value<AnyType>],
         func_name: &str,
         expr_name: &str,
         selection: Option<&[u32]>,
     ) -> Result<()> {
-        let Some((valids, error)) = errors else {
+        let Some(errors) = errors else {
             return Ok(());
         };
 
-        let first_error_row = match selection {
-            None => {
-                let Some((row, _)) = valids.iter().enumerate().find(|(_, valid)| !valid) else {
-                    return Ok(());
-                };
-                row
-            }
-            Some(selection) if valids.len() == 1 => {
-                if valids.get(0) {
-                    return Ok(());
-                }
-
+        let first_error_row = match (errors, selection) {
+            // `EvalErrors::All` is only recorded for an evaluation that ran for some row.
+            (EvalErrors::All(_), None) => 0,
+            (EvalErrors::All(_), Some(selection)) => {
                 let Some(row) = selection.first() else {
                     return Ok(());
                 };
                 *row as usize
             }
-            Some(selection) => {
+            (EvalErrors::Rows(valids, _), None) => {
+                let Some((row, _)) = valids.iter().enumerate().find(|(_, valid)| !valid) else {
+                    return Ok(());
+                };
+                row
+            }
+            (EvalErrors::Rows(valids, _), Some(selection)) => {
+                debug_assert!(selection.iter().all(|idx| (*idx as usize) < valids.len()));
                 let Some(first_invalid) = selection.iter().find(|idx| !valids.get(**idx as usize))
                 else {
                     return Ok(());
@@ -993,6 +1102,7 @@ impl EvalContext<'_> {
                 *first_invalid as usize
             }
         };
+        let error = errors.message();
 
         let args = args
             .iter()
@@ -1018,13 +1128,14 @@ pub fn error_to_null<I1: AccessType, O: ArgType>(
     debug_assert!(!O::data_type().is_nullable_or_null());
     move |val, ctx| {
         let output = func(val, ctx);
+        ctx.scope_errors();
         match (output, ctx.errors.take()) {
-            // Scalar evaluation runs once; its error bitmap has not been broadcast yet.
+            // A scalar is the value of every active row, so it is NULL when they fail.
             (Value::Scalar(_), Some(_)) => Value::Scalar(None),
             (Value::Scalar(scalar), None) => Value::Scalar(Some(scalar)),
             (Value::Column(column), errors) => {
                 let validity = match errors {
-                    Some((validity, _)) => validity.into(),
+                    Some(errors) => errors.into_validity(ctx.num_rows),
                     None => Bitmap::new_constant(true, ctx.num_rows),
                 };
                 NullableType::<O>::wrap_value(Value::Column(column), validity, ctx.generics)
@@ -1035,36 +1146,129 @@ pub fn error_to_null<I1: AccessType, O: ArgType>(
 
 #[cfg(test)]
 mod tests {
+    use databend_common_column::bitmap::Bitmap;
     use databend_common_column::bitmap::MutableBitmap;
 
     use super::EvalContext;
+    use super::EvalErrors;
+    use super::FunctionContext;
+    use super::error_to_null;
+    use crate::types::Int32Type;
+    use crate::values::Value;
+
+    fn context(func_ctx: &FunctionContext, num_rows: usize) -> EvalContext<'_> {
+        EvalContext {
+            generics: &[],
+            num_rows,
+            func_ctx,
+            validity: None,
+            errors: None,
+            suppress_error: false,
+            strict_eval: false,
+        }
+    }
+
+    #[test]
+    fn set_all_error_keeps_the_first_message() {
+        let func_ctx = FunctionContext::default();
+        let mut ctx = context(&func_ctx, 3);
+        ctx.set_error(1, "row");
+        ctx.set_all_error("all");
+        assert_eq!(ctx.errors, Some(EvalErrors::All("row".to_string())));
+        ctx.set_error(2, "row again");
+        assert_eq!(ctx.errors, Some(EvalErrors::All("row".to_string())));
+    }
+
+    /// An error of the whole call fails the rows that the call ran for.
+    #[test]
+    fn scoped_errors_of_the_whole_call() {
+        let all = || EvalErrors::All("error".to_string());
+        let active = Bitmap::from_iter([true, false, true]);
+        let Some(EvalErrors::Rows(valids, _)) = all().scoped(Some(&active), 3) else {
+            panic!("only the active rows fail");
+        };
+        assert_eq!(valids.iter().collect::<Vec<_>>(), vec![false, true, false]);
+
+        assert_eq!(all().scoped(None, 3), Some(all()));
+        assert_eq!(
+            all().scoped(Some(&Bitmap::new_constant(true, 3)), 3),
+            Some(all())
+        );
+        assert_eq!(all().scoped(Some(&Bitmap::new_constant(false, 3)), 3), None);
+        assert_eq!(all().scoped(None, 0), None);
+    }
+
+    /// A failed call on scalars is NULL when some row is active, and runs for no row in a block
+    /// without rows or without active rows, so it fails for none.
+    #[test]
+    fn error_to_null_of_a_failed_call_on_scalars() {
+        let func_ctx = FunctionContext::default();
+        let failing = error_to_null(|value: Value<Int32Type>, ctx: &mut EvalContext| {
+            ctx.set_all_error("error");
+            value
+        });
+        for (num_rows, validity, expected) in [
+            (3, None, None),
+            (3, Some(Bitmap::from_iter([false, true, false])), None),
+            (3, Some(Bitmap::new_constant(false, 3)), Some(1)),
+            (0, None, Some(1)),
+        ] {
+            let mut ctx = context(&func_ctx, num_rows);
+            ctx.validity = validity;
+            assert_eq!(failing(Value::Scalar(1), &mut ctx), Value::Scalar(expected));
+            assert_eq!(ctx.errors, None);
+        }
+    }
+
+    fn rows(valids: MutableBitmap) -> Option<EvalErrors> {
+        Some(EvalErrors::Rows(valids, "error".to_string()))
+    }
 
     #[test]
     fn render_error_ignores_error_channel_without_invalid_rows() {
-        let errors = Some((MutableBitmap::from_len_set(2), "error".to_string()));
+        let errors = rows(MutableBitmap::from_len_set(2));
 
         assert!(EvalContext::render_error(None, &errors, &[], &[], "fn", "expr", None).is_ok());
     }
 
     #[test]
     fn render_error_ignores_empty_selection() {
-        let errors = Some((MutableBitmap::from_len_zeroed(1), "error".to_string()));
+        for errors in [
+            rows(MutableBitmap::from_len_zeroed(1)),
+            Some(EvalErrors::All("error".to_string())),
+        ] {
+            assert!(
+                EvalContext::render_error(None, &errors, &[], &[], "fn", "expr", Some(&[])).is_ok()
+            );
+        }
+    }
 
+    /// A failed row outside the selection is not an error of the selected rows.
+    #[test]
+    fn render_error_ignores_unselected_failed_rows() {
+        let mut valids = MutableBitmap::from_len_set(3);
+        valids.set(0, false);
+
+        let errors = rows(valids);
         assert!(
-            EvalContext::render_error(None, &errors, &[], &[], "fn", "expr", Some(&[])).is_ok()
+            EvalContext::render_error(None, &errors, &[], &[], "fn", "expr", Some(&[1, 2])).is_ok()
         );
     }
 
     #[test]
     fn render_error_returns_sql_error_for_invalid_row() {
-        let errors = Some((MutableBitmap::from_len_zeroed(1), "error".to_string()));
-
-        let err = EvalContext::render_error(None, &errors, &[], &[], "fn", "expr", None)
-            .expect_err("an invalid row must be reported as a SQL error");
-        assert_eq!(err.code(), 1006);
-        assert!(
-            err.message()
-                .contains("error while evaluating function `fn()`")
-        );
+        for (errors, selection) in [
+            (rows(MutableBitmap::from_len_zeroed(1)), None),
+            (Some(EvalErrors::All("error".to_string())), None),
+            (Some(EvalErrors::All("error".to_string())), Some(&[2][..])),
+        ] {
+            let err = EvalContext::render_error(None, &errors, &[], &[], "fn", "expr", selection)
+                .expect_err("an invalid row must be reported as a SQL error");
+            assert_eq!(err.code(), 1006);
+            assert!(
+                err.message()
+                    .contains("error while evaluating function `fn()`")
+            );
+        }
     }
 }

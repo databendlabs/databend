@@ -45,7 +45,7 @@ where
     let min = T::min_for_precision(size.precision());
     let max = T::max_for_precision(size.precision());
 
-    skip_inactive_with_builder_1_arg::<VariantType, NullableType<DecimalType<T>>>(
+    skip_inactive_with_builder_1_arg::<VariantType, NullableType<DecimalType<T>>, _>(
         |val, builder: &mut NullableColumnBuilder<DecimalType<T>>, ctx| match cast_to_decimal(
             val,
             min,
@@ -56,12 +56,21 @@ where
             ctx.func_ctx.rounding_mode,
             only_cast_number,
         ) {
-            Ok(Some(val)) => builder.push(val),
-            Ok(None) => builder.push_null(),
-            Err(_) if null_on_error => builder.push_null(),
-            Err(err) => {
-                ctx.set_error(builder.len(), err);
+            Ok(Some(val)) => {
+                builder.push(val);
+                Ok(())
+            }
+            Ok(None) => {
                 builder.push_null();
+                Ok(())
+            }
+            Err(_) if null_on_error => {
+                builder.push_null();
+                Ok(())
+            }
+            Err(err) => {
+                builder.push_null();
+                Err(err)
             }
         },
     )(from, ctx)

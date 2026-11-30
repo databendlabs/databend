@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+use std::fmt::Display;
 use std::io::Write;
 
 use databend_common_expression::EvalContext;
@@ -382,28 +383,24 @@ pub fn register(registry: &mut FunctionRegistry) {
 }
 
 fn eval_binary_to_string(val: Value<BinaryType>, ctx: &mut EvalContext) -> Value<StringType> {
-    vectorize_binary_to_string(
-        |col| col.total_bytes_len(),
-        |val, output, ctx| {
-            let decoded = if matches!(
-                ctx.func_ctx.binary_output_format,
-                BinaryDisplayFormat::Utf8Lossy
-            ) {
-                Cow::Owned(String::from_utf8_lossy(val).into_owned())
-            } else if let Ok(val) = simdutf8::basic::from_utf8(val) {
-                Cow::Borrowed(val)
-            } else {
-                ctx.set_error(
-                    output.len(),
-                    "invalid utf8 sequence; consider setting binary_output_format to 'utf-8-lossy'",
-                );
-                output.commit_row();
-                return;
-            };
-            output.put_str(&decoded);
+    try_vectorize_binary_to_string(|val, output, ctx| {
+        let decoded = if matches!(
+            ctx.func_ctx.binary_output_format,
+            BinaryDisplayFormat::Utf8Lossy
+        ) {
+            Cow::Owned(String::from_utf8_lossy(val).into_owned())
+        } else if let Ok(val) = simdutf8::basic::from_utf8(val) {
+            Cow::Borrowed(val)
+        } else {
             output.commit_row();
-        },
-    )(val, ctx)
+            return Err(
+                "invalid utf8 sequence; consider setting binary_output_format to 'utf-8-lossy'",
+            );
+        };
+        output.put_str(&decoded);
+        output.commit_row();
+        Ok(())
+    })(val, ctx)
 }
 
 fn eval_utf8_bytes(val: Value<StringType>) -> Value<BinaryType> {
@@ -458,8 +455,8 @@ fn resolve_charset(label: &str) -> Result<&'static Encoding, String> {
     Encoding::for_label(label.as_bytes()).ok_or_else(|| format!("unsupported charset '{label}'"))
 }
 
-/// Validation failures apply to every active row, not just row 0 (which may be NULL).
-/// Retain column shape so nullable adapters can preserve the input validity bitmap.
+/// An invalid constant argument fails the whole call. Retain column shape so nullable
+/// adapters can preserve the input validity bitmap.
 fn conversion_error<O: ReturnType>(
     is_column: bool,
     ctx: &mut EvalContext,
@@ -470,9 +467,7 @@ fn conversion_error<O: ReturnType>(
     for _ in 0..rows {
         O::push_default(&mut builder);
     }
-    for row in 0..if is_column { rows } else { ctx.num_rows.max(1) } {
-        ctx.set_error(row, message);
-    }
+    ctx.set_all_error(message);
     if is_column {
         Value::Column(O::build_column(builder))
     } else {
@@ -490,19 +485,16 @@ fn eval_decode_charset(
         Ok(encoding) => encoding,
         Err(message) => return conversion_error(matches!(val, Value::Column(_)), ctx, &message),
     };
-    vectorize_binary_to_string(
-        |col| col.total_bytes_len(),
-        |val, output, ctx| {
-            match encoding.decode_without_bom_handling_and_without_replacement(val) {
-                Some(decoded) => output.put_str(&decoded),
-                None => ctx.set_error(
-                    output.len(),
-                    format!("invalid {} byte sequence", encoding.name()),
-                ),
-            }
-            output.commit_row();
-        },
-    )(val, ctx)
+    try_vectorize_binary_to_string(|val, output, _| {
+        let decoded = encoding.decode_without_bom_handling_and_without_replacement(val);
+        if let Some(decoded) = &decoded {
+            output.put_str(decoded);
+        }
+        output.commit_row();
+        decoded
+            .map(|_| ())
+            .ok_or_else(|| format!("invalid {} byte sequence", encoding.name()))
+    })(val, ctx)
 }
 
 /// Encode a UTF-8 string into bytes in `charset`. Characters that the charset cannot represent
@@ -530,21 +522,19 @@ fn eval_encode_charset(
             ),
         );
     }
-    vectorize_string_to_binary(
+    try_vectorize_string_to_binary(
         |col| col.total_bytes_len(),
-        |val, output, ctx| {
+        |val, output, _| {
             let (encoded, _, had_unmappable) = encoding.encode(val);
-            if had_unmappable {
-                ctx.set_error(
-                    output.len(),
-                    format!(
-                        "string contains characters that cannot be encoded in {}",
-                        encoding.name()
-                    ),
-                );
-            }
             output.put_slice(&encoded);
             output.commit_row();
+            if had_unmappable {
+                return Err(format!(
+                    "string contains characters that cannot be encoded in {}",
+                    encoding.name()
+                ));
+            }
+            Ok(())
         },
     )(val, ctx)
 }
@@ -560,16 +550,15 @@ fn eval_utf8_bytes_nullable(val: Value<StringType>) -> Value<NullableType<Binary
 }
 
 fn eval_unhex(val: Value<StringType>, ctx: &mut EvalContext) -> Value<BinaryType> {
-    vectorize_string_to_binary(
+    try_vectorize_string_to_binary(
         |col| col.total_bytes_len() / 2,
-        |val, output, ctx| {
+        |val, output, _| {
             let old_len = output.data.len();
             let extra_len = val.len() / 2;
             output.data.resize(old_len + extra_len, 0);
-            if let Err(err) = hex::decode_to_slice(val, &mut output.data[old_len..]) {
-                ctx.set_error(output.len(), err.to_string());
-            }
+            let result = hex::decode_to_slice(val, &mut output.data[old_len..]);
             output.commit_row();
+            result
         },
     )(val, ctx)
 }
@@ -590,17 +579,16 @@ fn write_base64(bytes: &[u8], output: &mut StringColumnBuilder) {
 }
 
 fn eval_from_base64(val: Value<StringType>, ctx: &mut EvalContext) -> Value<BinaryType> {
-    vectorize_string_to_binary(
+    try_vectorize_string_to_binary(
         |col| col.total_bytes_len() * 4 / 3 + col.len() * 4,
-        |val, output, ctx| {
-            if let Err(err) = base64::Engine::decode_vec(
+        |val, output, _| {
+            let result = base64::Engine::decode_vec(
                 &base64::engine::general_purpose::STANDARD,
                 val,
                 &mut output.data,
-            ) {
-                ctx.set_error(output.len(), err.to_string());
-            }
+            );
             output.commit_row();
+            result
         },
     )(val, ctx)
 }
@@ -628,23 +616,54 @@ pub fn vectorize_binary_to_string(
 }
 
 /// String to Binary scalar function with estimated output column capacity.
-pub fn vectorize_string_to_binary(
+/// Like `vectorize_binary_to_string`, for a kernel that may fail. The kernel commits a row for
+/// every value and returns its error, which is the error of that row, or of the whole call for
+/// a scalar.
+fn try_vectorize_binary_to_string<E: Display>(
+    func: impl Fn(&[u8], &mut StringColumnBuilder, &mut EvalContext) -> Result<(), E> + Copy,
+) -> impl Fn(Value<BinaryType>, &mut EvalContext) -> Value<StringType> + Copy {
+    move |arg1, ctx| match arg1 {
+        Value::Scalar(val) => {
+            let mut builder = StringColumnBuilder::with_capacity(1);
+            if let Err(err) = func(&val, &mut builder, ctx) {
+                ctx.set_all_error(err);
+            }
+            Value::Scalar(builder.build_scalar())
+        }
+        Value::Column(col) => {
+            let mut builder = StringColumnBuilder::with_capacity(col.len());
+            for (row, val) in col.iter().enumerate() {
+                if let Err(err) = func(val, &mut builder, ctx) {
+                    ctx.set_error(row, err);
+                }
+            }
+            Value::Column(builder.build())
+        }
+    }
+}
+
+/// Converts each string to bytes with a kernel that may fail, as
+/// `try_vectorize_binary_to_string`.
+fn try_vectorize_string_to_binary<E: Display>(
     estimate_bytes: impl Fn(&StringColumn) -> usize + Copy,
-    func: impl Fn(&str, &mut BinaryColumnBuilder, &mut EvalContext) + Copy,
+    func: impl Fn(&str, &mut BinaryColumnBuilder, &mut EvalContext) -> Result<(), E> + Copy,
 ) -> impl Fn(Value<StringType>, &mut EvalContext) -> Value<BinaryType> + Copy {
     move |arg1, ctx| match arg1 {
         Value::Scalar(val) => {
             let mut builder = BinaryColumnBuilder::with_capacity(1, 0);
-            func(&val, &mut builder, ctx);
+            if let Err(err) = func(&val, &mut builder, ctx) {
+                ctx.set_all_error(err);
+            }
             Value::Scalar(builder.build_scalar())
         }
         Value::Column(col) => {
             let data_capacity = estimate_bytes(&col);
             let mut builder = BinaryColumnBuilder::with_capacity(col.len(), data_capacity);
-            for val in col.iter() {
-                func(val, &mut builder, ctx);
+            for (row, val) in col.iter().enumerate() {
+                if let Err(err) = func(val, &mut builder, ctx) {
+                    ctx.set_error(row, err);
+                }
             }
-
             Value::Column(builder.build())
         }
     }

@@ -20,6 +20,9 @@ use std::ops::Sub;
 use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_builder_3_arg;
 use databend_common_expression::types::ALL_SIGNED_INTEGER_TYPES;
 use databend_common_expression::types::ALL_UNSIGNED_INTEGER_TYPES;
 use databend_common_expression::types::ArrayType;
@@ -32,8 +35,6 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_expression::types::bitmap::BitmapType;
 use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
-use databend_common_expression::vectorize_with_builder_3_arg;
 use databend_common_expression::with_signed_integer_mapped_type;
 use databend_common_expression::with_unsigned_integer_mapped_type;
 use databend_common_io::HybridBitmap;
@@ -54,25 +55,27 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, BitmapType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<StringType, BitmapType>(
-            |s, builder, ctx| {
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<StringType, BitmapType, _>(|s, builder, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len())
                 {
                     builder.commit_row();
-                    return;
+                    return Ok(());
                 }
                 match parse_bitmap(s.as_bytes()) {
                     Ok(rb) => {
                         rb.serialize_into(&mut builder.data).unwrap();
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
+                        error.get_or_insert(e.to_string());
                     }
                 }
                 builder.commit_row();
-            },
-        ))
+                error.map_or(Ok(()), Err)
+            }),
+        )
         .register();
 
     registry
@@ -142,14 +145,16 @@ pub fn register(registry: &mut FunctionRegistry) {
                     .typed_1_arg::<ArrayType<NullableType<NumberType<NUM_TYPE>>>, BitmapType>()
                     .passthrough_nullable()
                     .calc_domain(|_, _| FunctionDomain::MayThrow)
-                    .vectorized(vectorize_with_builder_1_arg::<
+                    .vectorized(try_vectorize_with_builder_1_arg::<
                         ArrayType<NullableType<NumberType<NUM_TYPE>>>,
                         BitmapType,
+                        _,
                     >(|arg, builder, ctx| {
+                        let mut error = None;
                         if let Some(validity) = &ctx.validity {
                             if !validity.get_bit(builder.len()) {
                                 builder.commit_row();
-                                return;
+                                return error.map_or(Ok(()), Err);
                             }
                         }
                         let mut rb = HybridBitmap::new();
@@ -158,8 +163,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 if a >= 0 {
                                     rb.insert(a.try_into().unwrap());
                                 } else {
-                                    ctx.set_error(
-                                        builder.len(),
+                                    error.get_or_insert(
                                         "build_bitmap just support positive integer",
                                     );
                                 }
@@ -168,6 +172,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
                         rb.serialize_into(&mut builder.data).unwrap();
                         builder.commit_row();
+                        error.map_or(Ok(()), Err)
                     }))
                     .register();
             }
@@ -181,13 +186,13 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<BitmapType, UInt64Type>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::Full)
-        .vectorized(vectorize_with_builder_1_arg::<BitmapType, UInt64Type>(
-            |arg, builder, ctx| {
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<BitmapType, UInt64Type, _>(|arg, builder, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len())
                 {
                     builder.push(0_u64);
-                    return;
+                    return Ok(());
                 }
 
                 match bitmap_len(arg) {
@@ -195,12 +200,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                         builder.push(n);
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
                         builder.push(0_u64);
+                        return Err(e.to_string());
                     }
                 }
-            },
-        ))
+                Ok(())
+            }),
+        )
         .register();
 
     registry.register_aliases("bitmap_count", &["bitmap_cardinality"]);
@@ -211,13 +217,13 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<BitmapType, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<BitmapType, StringType>(
-            |b, builder, ctx| {
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<BitmapType, StringType, _>(|b, builder, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len())
                 {
                     builder.commit_row();
-                    return;
+                    return Ok(());
                 }
                 match deserialize_bitmap(b) {
                     Ok(rb) => {
@@ -226,12 +232,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                         builder.put_and_commit(s);
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
                         builder.commit_row();
+                        return Err(e.to_string());
                     }
                 }
-            },
-        ))
+                Ok(())
+            }),
+        )
         .register();
 
     registry
@@ -240,15 +247,16 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<BitmapType, ArrayType<NumberType<u64>>>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<
+        .vectorized(try_vectorize_with_builder_1_arg::<
             BitmapType,
             ArrayType<NumberType<u64>>,
+            _,
         >(|b, builder, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(builder.len())
             {
                 builder.commit_row();
-                return;
+                return Ok(());
             }
             match deserialize_bitmap(b) {
                 Ok(rb) => {
@@ -256,33 +264,35 @@ pub fn register(registry: &mut FunctionRegistry) {
                     builder.push(ids.into());
                 }
                 Err(e) => {
-                    ctx.set_error(builder.len(), e.to_string());
                     builder.commit_row();
+                    return Err(e.to_string());
                 }
             }
+            Ok(())
         }))
         .register();
 
     registry.register_passthrough_nullable_2_arg::<BitmapType, UInt64Type, BooleanType, _, _>(
         "bitmap_contains",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, UInt64Type, BooleanType>(
+        try_vectorize_with_builder_2_arg::<BitmapType, UInt64Type, BooleanType, _>(
             |b, item, builder, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len())
                 {
                     builder.push(false);
-                    return;
+                    return Ok(());
                 }
                 match bitmap_contains(b, item) {
                     Ok(found) => {
                         builder.push(found);
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
                         builder.push(false);
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -290,12 +300,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _, _>(
         "bitmap_subset_limit",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType>(
+        try_vectorize_with_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _>(
             |b, range_start, limit, builder, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len()) {
                         builder.commit_row();
-                        return;
+                        return Ok(());
                     }
                 match deserialize_bitmap(b) {
                     Ok(rb) => {
@@ -304,10 +315,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         subset_bitmap.serialize_into(&mut builder.data).unwrap();
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
+                        error.get_or_insert(e.to_string());
                     }
                 }
                 builder.commit_row();
+                error.map_or(Ok(()), Err)
             }
         ),
     );
@@ -315,12 +327,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _, _>(
         "bitmap_subset_in_range",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType>(
+        try_vectorize_with_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _>(
             |b, start, end, builder, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len()) {
                         builder.commit_row();
-                        return;
+                        return Ok(());
                     }
                 match deserialize_bitmap(b) {
                     Ok(rb) => {
@@ -329,10 +342,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         subset_bitmap.serialize_into(&mut builder.data).unwrap();
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
+                        error.get_or_insert(e.to_string());
                     }
                 }
                 builder.commit_row();
+                error.map_or(Ok(()), Err)
             }
         ),
     );
@@ -340,12 +354,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _, _>(
         "sub_bitmap",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType>(
+        try_vectorize_with_builder_3_arg::<BitmapType, UInt64Type, UInt64Type, BitmapType, _>(
             |b, offset, length, builder, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len()) {
                         builder.commit_row();
-                        return;
+                        return Ok(());
                     }
                 match deserialize_bitmap(b) {
                     Ok(rb) => {
@@ -367,10 +382,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         }
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
+                        error.get_or_insert(e.to_string());
                     }
                 }
                 builder.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -378,23 +394,24 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "bitmap_has_all",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType>(
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
             |b, items, builder, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len())
                 {
                     builder.push(false);
-                    return;
+                    return Ok(());
                 }
                 match bitmap_has_all(b, items) {
                     Ok(has_all) => {
                         builder.push(has_all);
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
                         builder.push(false);
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -402,23 +419,24 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "bitmap_has_any",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType>(
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
             |b, items, builder, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len())
                 {
                     builder.push(false);
-                    return;
+                    return Ok(());
                 }
                 match bitmap_has_any(b, items) {
                     Ok(has_any) => {
                         builder.push(has_any);
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
                         builder.push(false);
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -429,28 +447,30 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<BitmapType, UInt64Type>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<BitmapType, UInt64Type>(
-            |b, builder, ctx| {
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<BitmapType, UInt64Type, _>(|b, builder, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len())
                 {
                     builder.push(0);
-                    return;
+                    return Ok(());
                 }
                 let val = match bitmap_max(b) {
                     Ok(Some(val)) => val,
                     Ok(None) => {
-                        ctx.set_error(builder.len(), "The bitmap is empty");
+                        error.get_or_insert("The bitmap is empty".to_string());
                         0
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
+                        error.get_or_insert(e.to_string());
                         0
                     }
                 };
                 builder.push(val);
-            },
-        ))
+                error.map_or(Ok(()), Err)
+            }),
+        )
         .register();
 
     registry
@@ -459,34 +479,36 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<BitmapType, UInt64Type>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<BitmapType, UInt64Type>(
-            |b, builder, ctx| {
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<BitmapType, UInt64Type, _>(|b, builder, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(builder.len())
                 {
                     builder.push(0);
-                    return;
+                    return Ok(());
                 }
                 let val = match bitmap_min(b) {
                     Ok(Some(val)) => val,
                     Ok(None) => {
-                        ctx.set_error(builder.len(), "The bitmap is empty");
+                        error.get_or_insert("The bitmap is empty".to_string());
                         0
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
+                        error.get_or_insert(e.to_string());
                         0
                     }
                 };
                 builder.push(val);
-            },
-        ))
+                error.map_or(Ok(()), Err)
+            }),
+        )
         .register();
 
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BitmapType, _, _>(
         "bitmap_or",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BitmapType>(
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BitmapType, _>(
             |arg1, arg2, builder, ctx| bitmap_logic_operate(arg1, arg2, builder, ctx, LogicOp::Or),
         ),
     );
@@ -494,7 +516,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BitmapType, _, _>(
         "bitmap_and",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BitmapType>(
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BitmapType, _>(
             |arg1, arg2, builder, ctx| bitmap_logic_operate(arg1, arg2, builder, ctx, LogicOp::And),
         ),
     );
@@ -502,7 +524,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BitmapType, _, _>(
         "bitmap_xor",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BitmapType>(
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BitmapType, _>(
             |arg1, arg2, builder, ctx| bitmap_logic_operate(arg1, arg2, builder, ctx, LogicOp::Xor),
         ),
     );
@@ -510,7 +532,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BitmapType, _, _>(
         "bitmap_not",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BitmapType>(
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BitmapType, _>(
             |arg1, arg2, builder, ctx| bitmap_logic_operate(arg1, arg2, builder, ctx, LogicOp::Not),
         ),
     );
@@ -530,33 +552,21 @@ fn bitmap_logic_operate(
     arg1: &[u8],
     arg2: &[u8],
     builder: &mut BinaryColumnBuilder,
-    ctx: &mut EvalContext,
+    ctx: &EvalContext,
     op: LogicOp,
-) {
+) -> std::result::Result<(), String> {
     if let Some(validity) = &ctx.validity
         && !validity.get_bit(builder.len())
     {
         builder.commit_row();
-        return;
+        return Ok(());
     }
-    let Some(rb1) = deserialize_bitmap(arg1)
-        .map_err(|e| {
-            ctx.set_error(builder.len(), e.to_string());
+    let (rb1, rb2) = match (deserialize_bitmap(arg1), deserialize_bitmap(arg2)) {
+        (Ok(rb1), Ok(rb2)) => (rb1, rb2),
+        (Err(e), _) | (_, Err(e)) => {
             builder.commit_row();
-        })
-        .ok()
-    else {
-        return;
-    };
-
-    let Some(rb2) = deserialize_bitmap(arg2)
-        .map_err(|e| {
-            ctx.set_error(builder.len(), e.to_string());
-            builder.commit_row();
-        })
-        .ok()
-    else {
-        return;
+            return Err(e.to_string());
+        }
     };
 
     let rb = match op {
@@ -568,4 +578,5 @@ fn bitmap_logic_operate(
 
     rb.serialize_into(&mut builder.data).unwrap();
     builder.commit_row();
+    Ok(())
 }

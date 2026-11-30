@@ -29,6 +29,7 @@ use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::BooleanType;
@@ -486,15 +487,16 @@ fn eval_boolean_to_string(val: Value<BooleanType>, ctx: &mut EvalContext) -> Val
 }
 
 fn eval_string_to_boolean(val: Value<StringType>, ctx: &mut EvalContext) -> Value<BooleanType> {
-    vectorize_with_builder_1_arg::<StringType, BooleanType>(|val, output, ctx| {
+    try_vectorize_with_builder_1_arg::<StringType, BooleanType, _>(|val, output, _| {
         let val = val.trim();
         if val.eq_ignore_ascii_case("true") || val == "1" {
             output.push(true);
         } else if val.eq_ignore_ascii_case("false") || val == "0" {
             output.push(false);
         } else {
-            ctx.set_error(output.len(), "cannot parse to type `BOOLEAN`");
             output.push(false);
+            return Err("cannot parse to type `BOOLEAN`");
         }
+        Ok(())
     })(val, ctx)
 }

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt::Display;
+
 use databend_common_column::bitmap::Bitmap;
 
 use crate::EvalContext;
@@ -418,10 +420,190 @@ pub fn vectorize_with_builder_4_arg<
     }
 }
 
+/// Like `vectorize_with_builder_1_arg`, for a kernel that may fail. The kernel pushes a value
+/// for every input, also when it fails, and returns the error instead of reporting it: the
+/// dispatcher reports it for the row of the value, or for the whole call when the arguments are
+/// scalars. A kernel that never fails uses `vectorize_with_builder_1_arg`, which checks nothing.
+pub fn try_vectorize_with_builder_1_arg<I1: AccessType, O: ReturnType, E: Display>(
+    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn1<I1, O> {
+    move |arg1, ctx| {
+        let generics = ctx.generics;
+        match arg1 {
+            Value::Scalar(arg1) => {
+                let mut builder = O::create_builder(1, generics);
+                if let Err(err) = func(I1::to_scalar_ref(&arg1), &mut builder, ctx) {
+                    ctx.set_all_error(err);
+                }
+                Value::Scalar(O::build_scalar(builder))
+            }
+            Value::Column(arg1) => {
+                let mut builder = O::create_builder(ctx.num_rows, generics);
+                for (row, arg1) in I1::iter_column(&arg1).enumerate() {
+                    if let Err(err) = func(arg1, &mut builder, ctx) {
+                        ctx.set_error(row, err);
+                    }
+                }
+                Value::Column(O::build_column(builder))
+            }
+        }
+    }
+}
+
+/// Like `vectorize_with_builder_2_arg`, for a kernel that may fail, as
+/// `try_vectorize_with_builder_1_arg`.
+pub fn try_vectorize_with_builder_2_arg<
+    I1: AccessType,
+    I2: AccessType,
+    O: ReturnType,
+    E: Display,
+>(
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn2<I1, I2, O> {
+    move |arg1, arg2, ctx| {
+        let generics = ctx.generics;
+
+        let input_all_scalars = arg1.as_scalar().is_some() && arg2.as_scalar().is_some();
+        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
+
+        let mut builder = O::create_builder(process_rows, generics);
+        for index in 0..process_rows {
+            let arg1 = unsafe { arg1.index_unchecked(index) };
+            let arg2 = unsafe { arg2.index_unchecked(index) };
+            if let Err(err) = func(arg1, arg2, &mut builder, ctx) {
+                if input_all_scalars {
+                    ctx.set_all_error(err);
+                } else {
+                    ctx.set_error(index, err);
+                }
+            }
+        }
+        if input_all_scalars {
+            Value::Scalar(O::build_scalar(builder))
+        } else {
+            Value::Column(O::build_column(builder))
+        }
+    }
+}
+
+/// Like `vectorize_with_builder_3_arg`, for a kernel that may fail, as
+/// `try_vectorize_with_builder_1_arg`.
+pub fn try_vectorize_with_builder_3_arg<
+    I1: AccessType,
+    I2: AccessType,
+    I3: AccessType,
+    O: ReturnType,
+    E: Display,
+>(
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        I3::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn3<I1, I2, I3, O> {
+    move |arg1, arg2, arg3, ctx| {
+        let generics = ctx.generics;
+
+        let input_all_scalars =
+            arg1.as_scalar().is_some() && arg2.as_scalar().is_some() && arg3.as_scalar().is_some();
+        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
+
+        let mut builder = O::create_builder(process_rows, generics);
+        for index in 0..process_rows {
+            let arg1 = unsafe { arg1.index_unchecked(index) };
+            let arg2 = unsafe { arg2.index_unchecked(index) };
+            let arg3 = unsafe { arg3.index_unchecked(index) };
+            if let Err(err) = func(arg1, arg2, arg3, &mut builder, ctx) {
+                if input_all_scalars {
+                    ctx.set_all_error(err);
+                } else {
+                    ctx.set_error(index, err);
+                }
+            }
+        }
+        if input_all_scalars {
+            Value::Scalar(O::build_scalar(builder))
+        } else {
+            Value::Column(O::build_column(builder))
+        }
+    }
+}
+
+/// Like `vectorize_with_builder_4_arg`, for a kernel that may fail, as
+/// `try_vectorize_with_builder_1_arg`.
+pub fn try_vectorize_with_builder_4_arg<
+    I1: AccessType,
+    I2: AccessType,
+    I3: AccessType,
+    I4: AccessType,
+    O: ReturnType,
+    E: Display,
+>(
+    func: impl Fn(
+        I1::ScalarRef<'_>,
+        I2::ScalarRef<'_>,
+        I3::ScalarRef<'_>,
+        I4::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
+    move |arg1, arg2, arg3, arg4, ctx| {
+        let generics = ctx.generics;
+
+        let input_all_scalars = arg1.as_scalar().is_some()
+            && arg2.as_scalar().is_some()
+            && arg3.as_scalar().is_some()
+            && arg4.as_scalar().is_some();
+        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
+
+        let mut builder = O::create_builder(process_rows, generics);
+        for index in 0..process_rows {
+            let arg1 = unsafe { arg1.index_unchecked(index) };
+            let arg2 = unsafe { arg2.index_unchecked(index) };
+            let arg3 = unsafe { arg3.index_unchecked(index) };
+            let arg4 = unsafe { arg4.index_unchecked(index) };
+            if let Err(err) = func(arg1, arg2, arg3, arg4, &mut builder, ctx) {
+                if input_all_scalars {
+                    ctx.set_all_error(err);
+                } else {
+                    ctx.set_error(index, err);
+                }
+            }
+        }
+        if input_all_scalars {
+            Value::Scalar(O::build_scalar(builder))
+        } else {
+            Value::Column(O::build_column(builder))
+        }
+    }
+}
+
 pub fn passthrough_nullable_1_arg<I1: AccessType, O: ReturnType>(
     func: impl VectorizedFn1<I1, O>,
 ) -> impl VectorizedFn1<NullableType<I1>, NullableType<O>> {
     move |arg1, ctx| {
+        // Only a column argument has NULL rows that narrow the active rows of the call.
+        let narrows_rows = matches!(arg1, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
             args_validity = &args_validity & validity;
@@ -430,6 +612,11 @@ pub fn passthrough_nullable_1_arg<I1: AccessType, O: ReturnType>(
         match arg1.value() {
             Some(arg1) => {
                 let out = func(arg1, ctx);
+                // The call ran for the rows that are not NULL, which only the wrapper knows. On
+                // scalars these are the active rows of the caller, which scopes the errors.
+                if narrows_rows {
+                    ctx.scope_errors();
+                }
                 NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -441,6 +628,8 @@ pub fn passthrough_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>
     func: impl VectorizedFn2<I1, I2, O>,
 ) -> impl VectorizedFn2<NullableType<I1>, NullableType<I2>, NullableType<O>> {
     move |arg1, arg2, ctx| {
+        // Only a column argument has NULL rows that narrow the active rows of the call.
+        let narrows_rows = matches!(arg1, Value::Column(_)) || matches!(arg2, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
@@ -451,6 +640,11 @@ pub fn passthrough_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>
         match (arg1.value(), arg2.value()) {
             (Some(arg1), Some(arg2)) => {
                 let out = func(arg1, arg2, ctx);
+                // The call ran for the rows that are not NULL, which only the wrapper knows. On
+                // scalars these are the active rows of the caller, which scopes the errors.
+                if narrows_rows {
+                    ctx.scope_errors();
+                }
                 NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -462,6 +656,10 @@ pub fn passthrough_nullable_3_arg<I1: AccessType, I2: AccessType, I3: AccessType
     func: impl VectorizedFn3<I1, I2, I3, O>,
 ) -> impl VectorizedFn3<NullableType<I1>, NullableType<I2>, NullableType<I3>, NullableType<O>> {
     move |arg1, arg2, arg3, ctx| {
+        // Only a column argument has NULL rows that narrow the active rows of the call.
+        let narrows_rows = matches!(arg1, Value::Column(_))
+            || matches!(arg2, Value::Column(_))
+            || matches!(arg3, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         args_validity = &args_validity & &arg3.validity(ctx.num_rows);
@@ -472,6 +670,11 @@ pub fn passthrough_nullable_3_arg<I1: AccessType, I2: AccessType, I3: AccessType
         match (arg1.value(), arg2.value(), arg3.value()) {
             (Some(arg1), Some(arg2), Some(arg3)) => {
                 let out = func(arg1, arg2, arg3, ctx);
+                // The call ran for the rows that are not NULL, which only the wrapper knows. On
+                // scalars these are the active rows of the caller, which scopes the errors.
+                if narrows_rows {
+                    ctx.scope_errors();
+                }
                 NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -495,6 +698,11 @@ pub fn passthrough_nullable_4_arg<
     NullableType<O>,
 > {
     move |arg1, arg2, arg3, arg4, ctx| {
+        // Only a column argument has NULL rows that narrow the active rows of the call.
+        let narrows_rows = matches!(arg1, Value::Column(_))
+            || matches!(arg2, Value::Column(_))
+            || matches!(arg3, Value::Column(_))
+            || matches!(arg4, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         args_validity = &args_validity & &arg3.validity(ctx.num_rows);
@@ -506,6 +714,11 @@ pub fn passthrough_nullable_4_arg<
         match (arg1.value(), arg2.value(), arg3.value(), arg4.value()) {
             (Some(arg1), Some(arg2), Some(arg3), Some(arg4)) => {
                 let out = func(arg1, arg2, arg3, arg4, ctx);
+                // The call ran for the rows that are not NULL, which only the wrapper knows. On
+                // scalars these are the active rows of the caller, which scopes the errors.
+                if narrows_rows {
+                    ctx.scope_errors();
+                }
                 NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -517,6 +730,8 @@ pub fn combine_nullable_1_arg<I1: AccessType, O: ReturnType>(
     func: impl Fn(Value<I1>, &mut EvalContext) -> Value<NullableType<O>> + Copy + Send + Sync,
 ) -> impl VectorizedFn1<NullableType<I1>, NullableType<O>> {
     move |arg1, ctx| {
+        // Only a column argument has NULL rows that narrow the active rows of the call.
+        let narrows_rows = matches!(arg1, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
             args_validity = &args_validity & validity;
@@ -525,6 +740,11 @@ pub fn combine_nullable_1_arg<I1: AccessType, O: ReturnType>(
         match arg1.value() {
             Some(arg1) => {
                 let out = func(arg1, ctx);
+                // The call ran for the rows that are not NULL, which only the wrapper knows. On
+                // scalars these are the active rows of the caller, which scopes the errors.
+                if narrows_rows {
+                    ctx.scope_errors();
+                }
                 NullableType::<O>::apply_validity(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -536,6 +756,8 @@ pub fn combine_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
     func: impl Fn(Value<I1>, Value<I2>, &mut EvalContext) -> Value<NullableType<O>> + Copy + Send + Sync,
 ) -> impl VectorizedFn2<NullableType<I1>, NullableType<I2>, NullableType<O>> {
     move |arg1, arg2, ctx| {
+        // Only a column argument has NULL rows that narrow the active rows of the call.
+        let narrows_rows = matches!(arg1, Value::Column(_)) || matches!(arg2, Value::Column(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
@@ -545,6 +767,11 @@ pub fn combine_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
         match (arg1.value(), arg2.value()) {
             (Some(arg1), Some(arg2)) => {
                 let out = func(arg1, arg2, ctx);
+                // The call ran for the rows that are not NULL, which only the wrapper knows. On
+                // scalars these are the active rows of the caller, which scopes the errors.
+                if narrows_rows {
+                    ctx.scope_errors();
+                }
                 NullableType::<O>::apply_validity(out, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
@@ -557,7 +784,10 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use databend_common_column::bitmap::MutableBitmap;
+
     use super::*;
+    use crate::EvalErrors;
     use crate::FunctionContext;
 
     fn eval_context<'a>(func_ctx: &'a FunctionContext, validity: Bitmap) -> EvalContext<'a> {
@@ -662,5 +892,36 @@ mod tests {
         let empty = vectorized(Value::<BooleanType>::Scalar(false), &mut empty_ctx);
         assert_eq!(empty, Value::Scalar(false));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+    /// A failing kernel returns its error; the dispatcher reports it for the row of the value, or
+    /// for the whole call on scalars, also in a block without rows.
+    #[test]
+    fn test_try_vectorize_reports_returned_errors() {
+        let kernel = |value: bool, output: &mut MutableBitmap, _: &mut EvalContext| {
+            output.push(value);
+            if value { Err("failed") } else { Ok(()) }
+        };
+        let func_ctx = FunctionContext::default();
+
+        let mut ctx = eval_context(&func_ctx, Bitmap::new_constant(true, 3));
+        let input = Value::<BooleanType>::Column(Bitmap::from_iter([false, true, false]));
+        let output = try_vectorize_with_builder_1_arg::<BooleanType, BooleanType, _>(kernel)(
+            input, &mut ctx,
+        );
+        assert_boolean_column(output, &[false, true, false]);
+        let Some(EvalErrors::Rows(valids, message)) = ctx.errors else {
+            panic!("the error is of its row: {:?}", ctx.errors);
+        };
+        assert_eq!(message, "failed");
+        assert_eq!(valids.iter().collect::<Vec<_>>(), vec![true, false, true]);
+
+        for num_rows in [0, 3] {
+            let mut ctx = eval_context(&func_ctx, Bitmap::new_constant(true, num_rows));
+            let output = try_vectorize_with_builder_2_arg::<BooleanType, BooleanType, BooleanType, _>(
+                |a, b, output, ctx| kernel(a && b, output, ctx),
+            )(Value::Scalar(true), Value::Scalar(true), &mut ctx);
+            assert_eq!(output, Value::Scalar(true));
+            assert_eq!(ctx.errors, Some(EvalErrors::All("failed".to_string())));
+        }
     }
 }

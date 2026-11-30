@@ -315,8 +315,8 @@ fn decimal_rounds_type<T: DecimalExt>(
             // Native arithmetic fits by the declared precision.
             let min = T::min_for_precision(precision);
             let max = T::max_for_precision(precision);
-            skip_inactive_with_builder_1_arg::<DecimalType<T>, DecimalType<T>>(
-                move |value, out: &mut Vec<T>, ctx| {
+            skip_inactive_with_builder_1_arg::<DecimalType<T>, DecimalType<T>, _>(
+                move |value, out: &mut Vec<T>, _| {
                     let value = if value < T::zero() {
                         value - half
                     } else {
@@ -324,11 +324,11 @@ fn decimal_rounds_type<T: DecimalExt>(
                     };
                     let value = value / divisor * multiplier;
                     if value < min || value > max {
-                        ctx.set_error(out.len(), "Decimal round overflow");
                         out.push(T::one());
-                    } else {
-                        out.push(value);
+                        return Err("Decimal round overflow");
                     }
+                    out.push(value);
+                    Ok(())
                 },
             )(arg, ctx)
         }

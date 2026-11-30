@@ -35,6 +35,8 @@ use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
@@ -59,7 +61,6 @@ use databend_common_expression::types::number::UInt32Type;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::vectorize_2_arg;
 use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_io::number::FmtCacheEntry;
 use rand::Rng;
 use rand::SeedableRng;
@@ -274,17 +275,10 @@ fn register_inet_aton(registry: &mut FunctionRegistry) {
     );
 
     fn eval_inet_aton(val: Value<StringType>, ctx: &mut EvalContext) -> Value<UInt32Type> {
-        vectorize_with_builder_1_arg::<StringType, UInt32Type>(|addr_str, output, ctx| {
-            match addr_str.parse::<Ipv4Addr>() {
-                Ok(addr) => {
-                    let addr_binary = u32::from(addr);
-                    output.push(addr_binary);
-                }
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
-                    output.push(0);
-                }
-            }
+        try_vectorize_with_builder_1_arg::<StringType, UInt32Type, _>(|addr_str, output, _| {
+            let addr = addr_str.parse::<Ipv4Addr>();
+            output.push(addr.as_ref().map_or(0, |addr| u32::from(*addr)));
+            addr.map(|_| ())
         })(val, ctx)
     }
 }
@@ -306,18 +300,16 @@ fn register_inet_ntoa(registry: &mut FunctionRegistry) {
     );
 
     fn eval_inet_ntoa(val: Value<Int64Type>, ctx: &mut EvalContext) -> Value<StringType> {
-        vectorize_with_builder_1_arg::<Int64Type, StringType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<Int64Type, StringType, _>(|val, output, _| {
             match num_traits::cast::cast::<i64, u32>(val) {
                 Some(val) => {
                     let addr_str = Ipv4Addr::from(val.to_be_bytes()).to_string();
                     output.put_and_commit(addr_str);
+                    Ok(())
                 }
                 None => {
-                    ctx.set_error(
-                        output.len(),
-                        format!("Failed to parse '{}' into a IPV4 address", val),
-                    );
                     output.commit_row();
+                    Err(format!("Failed to parse '{}' into a IPV4 address", val))
                 }
             }
         })(val, ctx)
@@ -473,12 +465,12 @@ fn number_to_char<I: AccessType>(
     // Cache both successful parses and errors for this evaluation only. Errors must
     // still be reported per valid row to preserve NULL and short-circuit semantics.
     let cached = fmt.as_scalar().map(|fmt| fmt.parse::<FmtCacheEntry>());
-    vectorize_with_builder_2_arg::<I, StringType, StringType>(|value, fmt, builder, ctx| {
+    try_vectorize_with_builder_2_arg::<I, StringType, StringType, _>(|value, fmt, builder, ctx| {
         if let Some(validity) = &ctx.validity
             && !validity.get_bit(builder.len())
         {
             builder.commit_row();
-            return;
+            return Ok(());
         }
 
         let result = match &cached {
@@ -491,10 +483,13 @@ fn number_to_char<I: AccessType>(
                 .and_then(|entry| process(&entry, value)),
         };
         match result {
-            Ok(s) => builder.put_and_commit(s),
+            Ok(s) => {
+                builder.put_and_commit(s);
+                Ok(())
+            }
             Err(e) => {
-                ctx.set_error(builder.len(), e.to_string());
                 builder.commit_row();
+                Err(e)
             }
         }
     })(value, fmt, ctx)

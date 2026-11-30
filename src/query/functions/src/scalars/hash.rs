@@ -18,6 +18,8 @@ use std::hash::Hasher;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Scalar;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::ALL_NUMBER_CLASSES;
 use databend_common_expression::types::ArgType;
@@ -125,17 +127,14 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<StringType, StringType>(
-            |val, output, ctx| {
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<StringType, StringType, _>(|val, output, _| {
                 output.row_buffer.resize(32, 0);
-                if let Err(err) =
-                    hex::encode_to_slice(Md5Hasher::digest(val), &mut output.row_buffer)
-                {
-                    ctx.set_error(output.len(), err.to_string());
-                }
+                let result = hex::encode_to_slice(Md5Hasher::digest(val), &mut output.row_buffer);
                 output.commit_row();
-            },
-        ))
+                result
+            }),
+        )
         .register();
 
     registry
@@ -144,18 +143,17 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<StringType, StringType>(
-            |val, output, ctx| {
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<StringType, StringType, _>(|val, output, _| {
                 output.row_buffer.resize(40, 0);
                 let mut m = ::sha1::Sha1::new();
                 sha1::digest::Update::update(&mut m, val.as_bytes());
 
-                if let Err(err) = hex::encode_to_slice(m.finalize(), &mut output.row_buffer) {
-                    ctx.set_error(output.len(), err.to_string());
-                }
+                let result = hex::encode_to_slice(m.finalize(), &mut output.row_buffer);
                 output.commit_row();
-            },
-        ))
+                result
+            }),
+        )
         .register();
 
     registry
@@ -164,25 +162,24 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<StringType, StringType>(
-            |val, output, ctx| {
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<StringType, StringType, _>(|val, output, _| {
                 output.row_buffer.resize(64, 0);
-                if let Err(err) = hex::encode_to_slice(
+                let result = hex::encode_to_slice(
                     blake3::hash(val.as_bytes()).as_bytes(),
                     &mut output.row_buffer,
-                ) {
-                    ctx.set_error(output.len(), err.to_string());
-                }
+                );
                 output.commit_row();
-            },
-        ))
+                result
+            }),
+        )
         .register();
 
     registry.register_passthrough_nullable_2_arg::<StringType, NumberType<u64>, StringType, _, _>(
         "sha2",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<StringType, NumberType<u64>, StringType>(
-            |val, l, output, ctx| {
+        try_vectorize_with_builder_2_arg::<StringType, NumberType<u64>, StringType, _>(
+            |val, l, output, _| {
                 let l: u64 = l.as_();
                 let res = match l {
                     224 => {
@@ -206,17 +203,15 @@ pub fn register(registry: &mut FunctionRegistry) {
                         format!("{:x}", h.finalize())
                     }
                     v => {
-                        ctx.set_error(
-                            output.len(),
-                            format!(
-                                "Expected [0, 224, 256, 384, 512] as sha2 encode options, but got {}",
-                                v
-                            ),
-                        );
-                        String::new()
-                    },
+                        output.commit_row();
+                        return Err(format!(
+                            "Expected [0, 224, 256, 384, 512] as sha2 encode options, but got {}",
+                            v
+                        ));
+                    }
                 };
                 output.put_and_commit(res);
+                Ok(())
             },
         ),
     );
@@ -227,9 +222,11 @@ fn register_bucket(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<NumberType<u64>, StringType, NumberType<u32>, _, _>(
             "bucket",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<NumberType<u64>, StringType, NumberType<u32>>(
-                |buckets, value, output, ctx| {
-                    output.push(bucket(buckets, value.as_bytes(), output.len(), ctx));
+            try_vectorize_with_builder_2_arg::<NumberType<u64>, StringType, NumberType<u32>, _>(
+                |buckets, value, output, _| {
+                    let result = bucket(buckets, value.as_bytes());
+                    output.push(*result.as_ref().unwrap_or(&0));
+                    result.map(|_| ())
                 },
             ),
         );
@@ -237,9 +234,11 @@ fn register_bucket(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<NumberType<u64>, DateType, NumberType<u32>, _, _>(
             "bucket",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<NumberType<u64>, DateType, NumberType<u32>>(
-                |buckets, value, output, ctx| {
-                    output.push(bucket(buckets, &value.to_le_bytes(), output.len(), ctx));
+            try_vectorize_with_builder_2_arg::<NumberType<u64>, DateType, NumberType<u32>, _>(
+                |buckets, value, output, _| {
+                    let result = bucket(buckets, &value.to_le_bytes());
+                    output.push(*result.as_ref().unwrap_or(&0));
+                    result.map(|_| ())
                 },
             ),
         );
@@ -252,14 +251,11 @@ fn register_bucket(registry: &mut FunctionRegistry) {
     >(
         "bucket",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<NumberType<u64>, TimestampType, NumberType<u32>>(
-            |buckets, value, output, ctx| {
-                output.push(bucket(
-                    buckets,
-                    &value.to_le_bytes(),
-                    output.len(),
-                    ctx,
-                ));
+        try_vectorize_with_builder_2_arg::<NumberType<u64>, TimestampType, NumberType<u32>, _>(
+            |buckets, value, output, _| {
+                let result = bucket(buckets, &value.to_le_bytes());
+                output.push(*result.as_ref().unwrap_or(&0));
+                result.map(|_| ())
             },
         ),
     );
@@ -275,17 +271,15 @@ fn register_bucket(registry: &mut FunctionRegistry) {
                 >(
                     "bucket",
                     |_, _, _| FunctionDomain::MayThrow,
-                    vectorize_with_builder_2_arg::<
+                    try_vectorize_with_builder_2_arg::<
                         NumberType<u64>,
                         NumberType<NUM_TYPE>,
                         NumberType<u32>,
-                    >(|buckets, value, output, ctx| {
-                        output.push(bucket(
-                            buckets,
-                            &value.to_le_bytes(),
-                            output.len(),
-                            ctx,
-                        ));
+                        _,
+                    >(|buckets, value, output, _| {
+                        let result = bucket(buckets, &value.to_le_bytes());
+                        output.push(*result.as_ref().unwrap_or(&0));
+                        result.map(|_| ())
                     }),
                 );
             }
@@ -294,22 +288,15 @@ fn register_bucket(registry: &mut FunctionRegistry) {
     }
 }
 
-fn bucket(
-    buckets: u64,
-    value: &[u8],
-    row: usize,
-    ctx: &mut databend_common_expression::EvalContext,
-) -> u32 {
+fn bucket(buckets: u64, value: &[u8]) -> Result<u32, &'static str> {
     let Ok(buckets) = u32::try_from(buckets) else {
-        ctx.set_error(row, "bucket count must be between 1 and 4294967295");
-        return 0;
+        return Err("bucket count must be between 1 and 4294967295");
     };
     if buckets == 0 {
-        ctx.set_error(row, "bucket count must be greater than zero");
-        return 0;
+        return Err("bucket count must be greater than zero");
     }
 
-    (bucket_hash_v1(value) % buckets as u64) as u32
+    Ok((bucket_hash_v1(value) % buckets as u64) as u32)
 }
 
 fn bucket_hash_v1(value: &[u8]) -> u64 {

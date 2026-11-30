@@ -14,7 +14,6 @@
 
 use std::ops::Rem;
 
-use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Scalar;
@@ -25,6 +24,7 @@ use databend_common_expression::stat_distribution::NdvEstimate;
 use databend_common_expression::stat_distribution::OwnedDistribution;
 use databend_common_expression::stat_distribution::ReturnStat;
 use databend_common_expression::stat_distribution::StatBinaryArg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::AccessType;
@@ -411,15 +411,14 @@ pub fn divide_function<L: AsPrimitive<F64>, R: AsPrimitive<F64>>(
     a: L,
     b: R,
     output: &mut Vec<F64>,
-    ctx: &mut EvalContext,
-) {
+) -> Result<(), &'static str> {
     let b: F64 = b.as_();
     if std::intrinsics::unlikely(b == 0.0) {
-        ctx.set_error(output.len(), "divided by zero");
         output.push(F64::default());
-    } else {
-        output.push((AsPrimitive::<F64>::as_(a)) / b);
+        return Err("divided by zero");
     }
+    output.push((AsPrimitive::<F64>::as_(a)) / b);
+    Ok(())
 }
 
 pub fn register_divide<L, R>(registry: &mut FunctionRegistry)
@@ -432,8 +431,8 @@ where
         .register_passthrough_nullable_2_arg::<NumberType<L>, NumberType<R>, NumberType<T>, _, _>(
             "divide",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<NumberType<L>, NumberType<R>, NumberType<T>>(
-                |a, b, output, ctx| divide_function(a, b, output, ctx),
+            try_vectorize_with_builder_2_arg::<NumberType<L>, NumberType<R>, NumberType<T>, _>(
+                |a, b, output, _| divide_function(a, b, output),
             ),
         );
 }
@@ -472,19 +471,20 @@ where
     >(
         "div",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<
+        try_vectorize_with_builder_2_arg::<
             NumberType<L>,
             NumberType<R>,
             NumberType<IntDivResult<L, R>>,
-        >(|a, b, output, ctx| {
+            _,
+        >(|a, b, output, _| {
             let b_value: F64 = b.as_();
             if std::intrinsics::unlikely(b_value == 0.0) {
-                ctx.set_error(output.len(), "divided by zero");
                 output.push(IntDivResult::<L, R>::default());
-            } else {
-                let lhs = F64::from(AsPrimitive::<f64>::as_(a));
-                output.push(AsPrimitive::<IntDivResult<L, R>>::as_(lhs / b_value));
+                return Err("divided by zero");
             }
+            let lhs = F64::from(AsPrimitive::<f64>::as_(a));
+            output.push(AsPrimitive::<IntDivResult<L, R>>::as_(lhs / b_value));
+            Ok(())
         }),
     );
 }

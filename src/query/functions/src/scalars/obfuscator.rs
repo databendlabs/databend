@@ -128,6 +128,9 @@ pub fn register(registry: &mut FunctionRegistry) {
          move |model_arg, params_arg, seed, determinator, ctx| {
             let generics = ctx.generics.to_vec();
 
+            // `seed` is left out: a scalar model is only a literal one, as the `obfuscate` table
+            // function passes the model and the determinator as columns with a constant seed.
+            // A constant model with a seed column would run the first seed for every row.
             let input_all_scalars =
                 model_arg.is_scalar() && params_arg.is_scalar() && determinator.is_scalar();
             let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
@@ -161,8 +164,8 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 MapType::<UInt32Type, UInt32Type>::data_type(), // buckets
                             ])));
                             let got = DataType::Array(Box::new(model.data_type()));
-                            ctx.set_error(
-                                output.len(),
+                            ctx.set_output_error(input_all_scalars,
+                                index,
                                 format!("invalid model expect {expect:?}, but got {got:?}"),
                             );
                             output.commit_row();
@@ -180,17 +183,17 @@ pub fn register(registry: &mut FunctionRegistry) {
                     None => {
                         let params = unsafe { params_arg.index_unchecked(index) };
                         let Ok(params) = serde_json::from_str::<MarkovModelParameters>(params) else {
-                            ctx.set_error(output.len(), "invalid params");
+                            ctx.set_output_error(input_all_scalars, index, "invalid params");
                             output.commit_row();
                             continue;
                         };
                         if params.order == 0 {
-                            ctx.set_error(output.len(), "invalid order");
+                            ctx.set_output_error(input_all_scalars, index, "invalid order");
                             output.commit_row();
                             continue;
                         }
                         if params.sliding_window_size == 0 {
-                            ctx.set_error(output.len(), "invalid sliding_window_size");
+                            ctx.set_output_error(input_all_scalars, index, "invalid sliding_window_size");
                             output.commit_row();
                             continue;
                         }
@@ -218,7 +221,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_and_commit(std::str::from_utf8(&writer).unwrap());
                     }
                     None => {
-                        ctx.set_error(output.len(), "logical error in markov model");
+                        ctx.set_output_error(input_all_scalars, index, "logical error in markov model");
                         output.commit_row();
                     }
                 }

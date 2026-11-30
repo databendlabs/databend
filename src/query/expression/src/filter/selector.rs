@@ -580,9 +580,7 @@ impl<'a> Selector<'a> {
                     suppress_error: eval_options.suppress_error,
                     strict_eval: eval_options.strict_eval,
                 };
-                let (_, _, eval) = function.eval.as_scalar().unwrap();
-                self.evaluator.record_eval(function);
-                let result = eval.eval(&args, &mut ctx);
+                let result = self.evaluator.eval_function(function, &args, &mut ctx);
                 if !ctx.suppress_error {
                     EvalContext::render_error(
                         *span,

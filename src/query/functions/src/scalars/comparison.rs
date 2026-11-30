@@ -49,6 +49,7 @@ use databend_common_expression::scalar_evaluator;
 use databend_common_expression::stat_distribution::ArgStat;
 use databend_common_expression::stat_distribution::StatBinaryArg;
 use databend_common_expression::stat_distribution::StatEstimate;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::type_check;
 use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
@@ -1528,7 +1529,7 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         }
                     }
                     Err(_) => {
-                        ctx.set_error(0, format!("Could not convert string '{}' to number", arg1));
+                        ctx.set_all_error(format!("Could not convert string '{}' to number", arg1));
                         for _ in 0..process_rows {
                             builder.push(false);
                         }
@@ -1602,7 +1603,7 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                 }
             }
             Err(_) => {
-                ctx.set_error(0, format!("Could not convert string '{}' to number", arg1));
+                ctx.set_all_error(format!("Could not convert string '{}' to number", arg1));
                 for _ in 0..process_rows {
                     builder.push(false);
                 }
@@ -2016,20 +2017,20 @@ fn register_like(registry: &mut FunctionRegistry) {
         |_, _, _| FunctionDomain::Full,
         vectorize_regexp(
             PartialEvalPolicy::SkipInactiveRows,
-            |str, pat, builder, ctx, map, _| {
+            |str, pat, builder, _, map, _| {
                 if let Some(re) = map.get(pat) {
                     builder.push(re.is_match(str));
-                } else {
-                    // TODO error
-                    match regexp::build_regexp_from_pattern("regexp", pat, None) {
-                        Ok(re) => {
-                            builder.push(re.is_match(str));
-                            map.insert(pat.to_string(), re);
-                        }
-                        Err(e) => {
-                            ctx.set_error(builder.len(), e);
-                            builder.push(false);
-                        }
+                    return Ok(());
+                }
+                match regexp::build_regexp_from_pattern("regexp", pat, None) {
+                    Ok(re) => {
+                        builder.push(re.is_match(str));
+                        map.insert(pat.to_string(), re);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        builder.push(false);
+                        Err(e)
                     }
                 }
             },
@@ -2316,10 +2317,7 @@ fn like_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType>
         Some(Scalar::Tuple(patterns)) => patterns.clone(),
         Some(Scalar::String(pattern)) => vec![Scalar::String(pattern.clone())],
         _ => {
-            ctx.set_error(
-                1,
-                "The second parameter of `like_any` must be of Tuple or String type",
-            );
+            ctx.set_all_error("The second parameter of `like_any` must be of Tuple or String type");
             return Value::Scalar(Scalar::Boolean(Default::default()));
         }
     };
@@ -2359,8 +2357,7 @@ fn like_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType>
             })
             .collect::<Vec<_>>()
     } else {
-        ctx.set_error(
-            1,
+        ctx.set_all_error(
             "The first parameter of 'like_any' can only be of type String or Variant",
         );
         return Value::Scalar(Scalar::Boolean(Default::default()));
@@ -2389,8 +2386,7 @@ fn ilike_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType
         Some(Scalar::Tuple(patterns)) => patterns.clone(),
         Some(Scalar::String(pattern)) => vec![Scalar::String(pattern.clone())],
         _ => {
-            ctx.set_error(
-                1,
+            ctx.set_all_error(
                 "The second parameter of `ilike_any` must be of Tuple or String type",
             );
             return Value::Scalar(Scalar::Boolean(Default::default()));
@@ -2404,10 +2400,7 @@ fn ilike_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType
         .unwrap_or(Value::Scalar("".to_string()));
 
     let Ok(value) = arg.try_downcast::<StringType>() else {
-        ctx.set_error(
-            1,
-            "The first parameter of 'ilike_any' can only be of type String",
-        );
+        ctx.set_all_error("The first parameter of 'ilike_any' can only be of type String");
         return Value::Scalar(Scalar::Boolean(Default::default()));
     };
 
@@ -2509,7 +2502,7 @@ fn convert_escape_pattern(escape: &str, arg2: String) -> String {
         .unwrap_or(arg2)
 }
 
-fn vectorize_regexp(
+fn vectorize_regexp<E: std::fmt::Display>(
     policy: PartialEvalPolicy,
     func: impl Fn(
         &str,
@@ -2518,7 +2511,8 @@ fn vectorize_regexp(
         &mut EvalContext,
         &mut HashMap<String, Regex>,
         &mut HashMap<Vec<u8>, String>,
-    ) + Copy,
+    ) -> Result<(), E>
+    + Copy,
 ) -> impl Fn(Value<StringType>, Value<StringType>, &mut EvalContext) -> Value<BooleanType> + Copy {
     move |arg1, arg2, ctx| {
         let mut map = HashMap::new();
@@ -2531,10 +2525,16 @@ fn vectorize_regexp(
                     // Scalar calls apply to the whole block, not just row zero.
                     None => rows.null_count() < rows.len(),
                 });
-                if active {
-                    func(arg1, arg2, builder, ctx, &mut map, &mut string_map);
-                } else {
+                if !active {
                     builder.push(false);
+                    return;
+                }
+                if let Err(err) = func(arg1, arg2, builder, ctx, &mut map, &mut string_map) {
+                    match row {
+                        Some(row) => ctx.set_error(row, err),
+                        // The scalar arguments are those of every row of the call.
+                        None => ctx.set_all_error(err),
+                    }
                 }
             };
         match (arg1, arg2) {
@@ -2576,47 +2576,36 @@ fn register_bitmap_cmp(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "eq",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType>(
-            |lhs, rhs, builder, ctx| {
-                let row = builder.len();
-                builder.push(compare_bitmap_bytes(lhs, rhs, ctx, row));
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
+            |lhs, rhs, builder, _| {
+                let equals = compare_bitmap_bytes(lhs, rhs);
+                builder.push(*equals.as_ref().unwrap_or(&false));
+                equals.map(|_| ())
             },
         ),
     );
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "noteq",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType>(
-            |lhs, rhs, builder, ctx| {
-                let row = builder.len();
-                let equals = compare_bitmap_bytes(lhs, rhs, ctx, row);
-                builder.push(!equals);
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
+            |lhs, rhs, builder, _| {
+                let equals = compare_bitmap_bytes(lhs, rhs);
+                // A failed comparison pushes `true`, as it did when the error was reported.
+                builder.push(!*equals.as_ref().unwrap_or(&false));
+                equals.map(|_| ())
             },
         ),
     );
 }
 
-fn compare_bitmap_bytes(lhs: &[u8], rhs: &[u8], ctx: &mut EvalContext, row: usize) -> bool {
+fn compare_bitmap_bytes(lhs: &[u8], rhs: &[u8]) -> std::result::Result<bool, String> {
     if lhs == rhs {
-        return true;
+        return Ok(true);
     }
 
-    let left = match deserialize_bitmap(lhs) {
-        Ok(v) => v,
-        Err(e) => {
-            ctx.set_error(row, e.to_string());
-            return false;
-        }
-    };
-    let right = match deserialize_bitmap(rhs) {
-        Ok(v) => v,
-        Err(e) => {
-            ctx.set_error(row, e.to_string());
-            return false;
-        }
-    };
-
-    left.iter().eq(right.iter())
+    let left = deserialize_bitmap(lhs).map_err(|e| e.to_string())?;
+    let right = deserialize_bitmap(rhs).map_err(|e| e.to_string())?;
+    Ok(left.iter().eq(right.iter()))
 }
 
 #[cfg(test)]
@@ -2679,6 +2668,7 @@ mod tests {
             |_, _, builder, _, _, _| {
                 calls.fetch_add(1, AtomicOrdering::Relaxed);
                 builder.push(true);
+                Ok::<(), String>(())
             },
         );
         let func_ctx = FunctionContext::default();

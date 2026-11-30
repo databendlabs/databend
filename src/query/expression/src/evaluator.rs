@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::ops::Not;
+use std::sync::LazyLock;
 
 use databend_common_ast::Span;
 use databend_common_column::bitmap::Bitmap;
@@ -26,6 +27,7 @@ use jsonb::jsonpath::JsonPath;
 use jsonb::jsonpath::parse_json_path;
 
 use crate::BlockEntry;
+use crate::EvalErrors;
 use crate::Function;
 use crate::FunctionContext;
 use crate::FunctionEval;
@@ -76,7 +78,7 @@ use crate::visitor::ValueVisitor;
 pub struct EvaluateOptions<'a> {
     pub selection: Option<&'a [u32]>,
     pub suppress_error: bool,
-    pub errors: Option<(MutableBitmap, String)>,
+    pub errors: Option<EvalErrors>,
     pub strict_eval: bool,
 }
 
@@ -119,15 +121,6 @@ fn and_validity(bitmap: Bitmap, validity: Option<&Bitmap>) -> Bitmap {
     }
 }
 
-/// Merge a source error set into a target error set, keeping the union of
-/// error rows and the first error message. Error sets travel upward through
-/// nested calls while suppression is active, so both sibling arguments and
-/// parent calls must accumulate instead of overwrite.
-///
-/// A length-1 source bitmap comes from a scalar subexpression (evaluated in
-/// a one-row block); a scalar
-/// error applies to every row, so it is broadcast to `num_rows` instead of
-/// marking only row 0.
 /// Rows that failed in either bitmap; an unset bit is a failed row.
 fn and_failures(left: Option<Bitmap>, right: Option<Bitmap>) -> Option<Bitmap> {
     match (left, right) {
@@ -187,66 +180,25 @@ fn row_failures(offsets: &[u64], failed: Option<Bitmap>) -> Option<Bitmap> {
     (rows.null_count() > 0).then_some(rows)
 }
 
-fn merge_eval_errors(
-    target: &mut Option<(MutableBitmap, String)>,
-    source: Option<(MutableBitmap, String)>,
-    num_rows: usize,
-) {
-    let Some((src_valids, src_msg)) = source else {
+/// Adds the failed rows of `source` to `target`, which keeps its first message. Errors travel
+/// upward through nested calls while suppression is active, so both sibling arguments and
+/// parent calls accumulate instead of overwrite.
+fn merge_eval_errors(target: &mut Option<EvalErrors>, source: Option<EvalErrors>) {
+    let Some(source) = source else {
         return;
     };
-    if src_valids.len() == 1 && num_rows > 1 {
-        if !src_valids.get(0) {
-            *target = Some((Bitmap::new_constant(false, num_rows).make_mut(), src_msg));
+    *target = Some(match (target.take(), source) {
+        (None, source) => source,
+        (Some(EvalErrors::All(message)), _)
+        | (Some(EvalErrors::Rows(_, message)), EvalErrors::All(_)) => EvalErrors::All(message),
+        (Some(EvalErrors::Rows(valids, message)), EvalErrors::Rows(src_valids, _)) => {
+            debug_assert_eq!(valids.len(), src_valids.len());
+            EvalErrors::Rows(
+                (&Bitmap::from(valids) & &Bitmap::from(src_valids)).make_mut(),
+                message,
+            )
         }
-        return;
-    }
-    match target {
-        Some((valids, _)) => {
-            for (row, valid) in src_valids.iter().enumerate() {
-                if !valid && row < valids.len() {
-                    valids.set(row, false);
-                }
-            }
-        }
-        None => *target = Some((src_valids, src_msg)),
-    }
-}
-
-/// Expand the error set of an all-scalar evaluation over the rows the
-/// evaluation ran for: the rows enabled by `validity`, or every row when
-/// there is no partial selection.
-///
-/// A scalar evaluation records its error at row 0, which is
-/// indistinguishable from a row-0-only column error; expanding here, where
-/// the scalar-ness of the evaluation is still known, lets `merge_eval_errors`
-/// and `render_error` treat every incoming bitmap as row-aligned. When no
-/// row is enabled the error is dropped: the expression ran for nobody.
-fn expand_scalar_error(
-    errors: &mut Option<(MutableBitmap, String)>,
-    validity: Option<&Bitmap>,
-    num_rows: usize,
-) {
-    let Some((valids, msg)) = errors.take() else {
-        return;
-    };
-    let has_enabled_rows = match validity {
-        Some(validity) => validity.null_count() < validity.len(),
-        None => true,
-    };
-    if !has_enabled_rows {
-        return;
-    }
-    if valids.null_count() == 0 {
-        // No error recorded; keep the (empty) error set.
-        *errors = Some((valids, msg));
-        return;
-    }
-    let expanded = match validity {
-        Some(validity) => validity.not().make_mut(),
-        None => Bitmap::new_constant(false, num_rows).make_mut(),
-    };
-    *errors = Some((expanded, msg));
+    });
 }
 
 pub struct Evaluator<'a> {
@@ -268,6 +220,16 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// An evaluator of constant expressions, which have no column references. An expression
+    /// runs once, for the single value of the constant, and reports its error.
+    ///
+    /// A block without rows evaluates nothing, so its expressions fail for no row.
+    pub fn new_constant(func_ctx: &'a FunctionContext, fn_registry: &'a FunctionRegistry) -> Self {
+        static CONSTANT_INPUT: LazyLock<DataBlock> =
+            LazyLock::new(|| DataBlock::empty_with_rows(1));
+        Self::new(&CONSTANT_INPUT, func_ctx, fn_registry)
+    }
+
     pub fn data_block(&self) -> &DataBlock {
         self.data_block
     }
@@ -276,8 +238,35 @@ impl<'a> Evaluator<'a> {
         self.func_ctx
     }
 
+    /// Calls a scalar function on its evaluated arguments, for the rows of `ctx`.
+    ///
+    /// A call whose arguments are all scalars runs once for all the active rows, and not at all
+    /// when none is active, so it reports its errors with `EvalContext::set_all_error`. Out of
+    /// the call, an error of the whole call fails the active rows.
+    pub(crate) fn eval_function(
+        &self,
+        function: &Function,
+        args: &[Value<AnyType>],
+        ctx: &mut EvalContext,
+    ) -> Value<AnyType> {
+        let (_, _, eval) = function.eval.as_scalar().unwrap();
+        self.record_eval(function);
+        // Nullable wrappers narrow the active rows of the call to its non-NULL arguments.
+        let validity = ctx.validity.clone();
+        let result = eval.eval(args, ctx);
+        ctx.validity = validity;
+        debug_assert!(
+            args.iter().any(|arg| matches!(arg, Value::Column(_)))
+                || !matches!(ctx.errors, Some(EvalErrors::Rows(..))),
+            "`{}` on scalars reports the error of a row instead of the whole call",
+            function.signature.name
+        );
+        ctx.scope_errors();
+        result
+    }
+
     /// Records that a non-deterministic function computed a value valid only for this query.
-    pub(crate) fn record_eval(&self, function: &Function) {
+    fn record_eval(&self, function: &Function) {
         if self
             .fn_registry
             .properties
@@ -721,8 +710,8 @@ impl<'a> Evaluator<'a> {
     fn call_evaluated(
         &self,
         call: EvaluatedCall,
-        errors: Option<(MutableBitmap, String)>,
-        nested_errors: Option<(MutableBitmap, String)>,
+        errors: Option<EvalErrors>,
+        nested_errors: Option<EvalErrors>,
         expr_display: &impl Fn() -> String,
         options: &mut EvaluateOptions,
     ) -> Result<Value<AnyType>> {
@@ -757,13 +746,6 @@ impl<'a> Evaluator<'a> {
                 .all_equal()
         );
 
-        // A call whose arguments are all scalars is evaluated once, and an
-        // error it records applies to every row the call runs for. Strip the
-        // validity mask during eval so the error is always recorded — a
-        // scalar reports at row 0, which the validity gate in `set_error`
-        // would otherwise drop whenever row 0 is not enabled — then expand
-        // the recorded error over the enabled rows.
-        let all_scalar = args.iter().all(|arg| matches!(arg, Value::Scalar(_)));
         let dictionary = dictionary_eval
             .then(|| {
                 let Some((index, DictColumn { keys, values })) =
@@ -786,21 +768,19 @@ impl<'a> Evaluator<'a> {
             num_rows: dictionary
                 .as_ref()
                 .map_or(num_rows, |(index, _)| args[*index].len()),
-            validity: if all_scalar { None } else { validity.clone() },
+            validity,
             errors,
             func_ctx: self.func_ctx,
             suppress_error: options.suppress_error,
             strict_eval: options.strict_eval,
         };
 
-        let (_, _, eval) = function.eval.as_scalar().unwrap();
-        self.record_eval(function);
-        let mut result = eval.eval(&args, &mut ctx);
+        let mut result = self.eval_function(function, &args, &mut ctx);
         if let Some((_, keys)) = dictionary {
-            if let Some((valids, message)) = ctx.errors.take()
-                && keys.iter().any(|key| !valids.get(key as usize))
+            if let Some(errors) = ctx.errors.take()
+                && keys.iter().any(|key| errors.is_failed(key as usize))
             {
-                return Err(ErrorCode::BadArguments(message).set_span(span));
+                return Err(ErrorCode::BadArguments(errors.into_message()).set_span(span));
             }
             ctx.num_rows = num_rows;
             if let Value::Column(values) = result {
@@ -815,15 +795,11 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        if all_scalar {
-            expand_scalar_error(&mut ctx.errors, validity.as_ref(), ctx.num_rows);
-        }
-
-        merge_eval_errors(&mut ctx.errors, nested_errors, ctx.num_rows);
+        merge_eval_errors(&mut ctx.errors, nested_errors);
 
         if options.suppress_error {
             // inject errors into options, parent will handle it
-            merge_eval_errors(&mut options.errors, ctx.errors.take(), ctx.num_rows);
+            merge_eval_errors(&mut options.errors, ctx.errors.take());
         } else {
             EvalContext::render_error(
                 span,
@@ -1225,7 +1201,9 @@ impl<'a> Evaluator<'a> {
             expr_display,
             step_options,
         )?;
-        let mut failed = try_options.errors.map(|(failed, _)| failed.into());
+        let mut failed = try_options
+            .errors
+            .map(|errors| errors.into_validity(num_rows));
 
         // Only a NULL in an active row is rejected: an inactive row is not converted, and the
         // function may leave a NULL there.
@@ -1906,6 +1884,7 @@ impl<'a> Evaluator<'a> {
             strict_eval: true,
         };
         let result = (eval)(&args, &mut ctx, max_nums_per_row);
+        ctx.scope_errors();
         if !ctx.suppress_error {
             EvalContext::render_error(
                 *span,
@@ -2608,28 +2587,19 @@ impl<'a> Evaluator<'a> {
                     suppress_error: options.suppress_error,
                     strict_eval: options.strict_eval,
                 };
-                let (_, _, eval) = function.eval.as_scalar().unwrap();
-                self.record_eval(function);
-                let result = eval.eval(&args, &mut ctx);
-
-                // Same all-scalar rule as `eval_common_call`: an error from a
-                // scalar evaluation applies to every row. This path carries no
-                // branch validity mask, so expand over the whole block.
-                if args.iter().all(|arg| matches!(arg, Value::Scalar(_))) {
-                    expand_scalar_error(&mut ctx.errors, None, ctx.num_rows);
-                }
+                let result = self.eval_function(function, &args, &mut ctx);
 
                 // Non-boundary calls are transparent to suppression: errors
                 // from nested evaluations keep bubbling up so a boundary
                 // function (is_not_error) observes errors from its whole
                 // subtree, not only from its direct children.
                 if !child_suppress_error {
-                    merge_eval_errors(&mut ctx.errors, child_option.errors.take(), ctx.num_rows);
+                    merge_eval_errors(&mut ctx.errors, child_option.errors.take());
                 }
 
                 // inject errors into options, parent will handle it
                 if options.suppress_error {
-                    merge_eval_errors(&mut options.errors, ctx.errors.take(), ctx.num_rows);
+                    merge_eval_errors(&mut options.errors, ctx.errors.take());
                 } else {
                     EvalContext::render_error(
                         *span,

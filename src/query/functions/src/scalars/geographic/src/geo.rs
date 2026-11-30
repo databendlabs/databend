@@ -28,6 +28,9 @@ use databend_common_expression::FunctionSignature;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_builder_3_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
@@ -41,9 +44,6 @@ use databend_common_expression::types::number::F64;
 use databend_common_expression::types::number::Float64Type;
 use databend_common_expression::types::number::NumberColumnBuilder;
 use databend_common_expression::types::number::NumberScalar;
-use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
-use databend_common_expression::vectorize_with_builder_3_arg;
 use geo::Contains;
 use geo::Coord;
 use geo::LineString;
@@ -97,19 +97,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<NumberType<F64>, NumberType<F64>, NumberType<u8>, NumberType<u64>,_, _>(
         "geo_to_h3",
         |_, _, _, _| FunctionDomain::Full,
-        vectorize_with_builder_3_arg::<NumberType<F64>, NumberType<F64>, NumberType<u8>, NumberType<u64>>(
-            |lon, lat, r, builder, ctx| {
-                match LatLng::new(lat.into(), lon.into()).map_err(|e| e.to_string()).and_then(|coord| {
+        try_vectorize_with_builder_3_arg::<NumberType<F64>, NumberType<F64>, NumberType<u8>, NumberType<u64>, _>(
+            |lon, lat, r, builder, _| {
+                let h3_cell = LatLng::new(lat.into(), lon.into()).map_err(|e| e.to_string()).and_then(|coord| {
                     Resolution::try_from(r).map_err(|e| e.to_string()).map(|rr| coord.to_cell(rr))
-                }) {
-                    Ok(h3_cell) => {
-                        builder.push(h3_cell.into())
-                    },
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e);
-                        builder.push(0);
-                    }
-                }
+                });
+                builder.push(h3_cell.as_ref().map_or(0, |h3_cell| (*h3_cell).into()));
+                h3_cell.map(|_| ())
             }
         ),
     );
@@ -144,17 +138,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<Float64Type, Float64Type, StringType, _, _>(
         "geohash_encode",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<Float64Type, Float64Type, StringType>(
-            |lon, lat, builder, ctx| {
+        try_vectorize_with_builder_2_arg::<Float64Type, Float64Type, StringType, _>(
+            |lon, lat, builder, _| {
                 let c = Coord { x: lon.0, y: lat.0 };
-                match geohash::encode(c, 12) {
-                    Ok(r) => builder.put_str(&r),
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
-                        builder.put_str("");
-                    }
-                }
+                let r = geohash::encode(c, 12);
+                builder.put_str(r.as_deref().unwrap_or(""));
                 builder.commit_row();
+                r.map(|_| ())
             },
         ),
     );
@@ -162,18 +152,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<Float64Type, Float64Type, UInt8Type,StringType, _, _>(
         "geohash_encode",
         |_, _, _, _| FunctionDomain::Full,
-        vectorize_with_builder_3_arg::<Float64Type, Float64Type, UInt8Type,StringType>(
-            |lon, lat, precision, builder, ctx| {
+        try_vectorize_with_builder_3_arg::<Float64Type, Float64Type, UInt8Type,StringType, _>(
+            |lon, lat, precision, builder, _| {
                 let c = Coord { x: lon.0, y: lat.0 };
                 let precision = if !(1..=12).contains(&precision) {12} else {precision};
-                match geohash::encode(c, precision as usize) {
-                    Ok(r) => builder.put_str(&r),
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
-                        builder.put_str("");
-                    }
-                }
+                let r = geohash::encode(c, precision as usize);
+                builder.put_str(r.as_deref().unwrap_or(""));
                 builder.commit_row();
+                r.map(|_| ())
             },
         ),
     );
@@ -184,15 +170,19 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<StringType, KvPair<Float64Type, Float64Type>>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::Full)
-        .vectorized(vectorize_with_builder_1_arg::<
+        .vectorized(try_vectorize_with_builder_1_arg::<
             StringType,
             KvPair<Float64Type, Float64Type>,
-        >(|encoded, builder, ctx| {
+            _,
+        >(|encoded, builder, _| {
             match geohash::decode(encoded) {
-                Ok((c, _, _)) => builder.push((c.x.into(), c.y.into())),
+                Ok((c, _, _)) => {
+                    builder.push((c.x.into(), c.y.into()));
+                    Ok(())
+                }
                 Err(e) => {
-                    ctx.set_error(builder.len(), e.to_string());
-                    builder.push((F64::from(0.0), F64::from(0.0)))
+                    builder.push((F64::from(0.0), F64::from(0.0)));
+                    Err(e)
                 }
             }
         }))

@@ -14,8 +14,6 @@
 
 use std::fmt::Debug;
 use std::ops::BitAnd;
-use std::ops::BitOr;
-use std::ops::Not;
 use std::sync::Arc;
 
 use databend_common_column::bitmap::Bitmap;
@@ -185,11 +183,12 @@ impl Function {
         });
         let new_eval = Box::new(move |val: &[Value<AnyType>], ctx: &mut EvalContext| {
             let output = eval.eval(val, ctx);
+            ctx.scope_errors();
             match (output, ctx.errors.take()) {
-                // Scalar errors apply to the whole result, not just bitmap row zero.
+                // A scalar is the value of every active row, so it is NULL when they fail.
                 (Value::Scalar(_), Some(_)) => Value::Scalar(Scalar::Null),
                 (output, errors) => {
-                    output.wrap_nullable(errors.map(|(validity, _)| validity.into()))
+                    output.wrap_nullable(errors.map(|errors| errors.into_validity(ctx.num_rows)))
                 }
             }
         });
@@ -287,18 +286,10 @@ where T: ScalarFunction
         };
         ctx.validity = Some(bitmap.clone());
         let results = self.0.eval(&nonull_args, ctx);
-        if let Some((error_bitmap, _)) = ctx.errors.as_mut()
-            && bitmap.null_count() != 0
-        {
-            // If the original value is NULL, we can ignore the error. Fully
-            // valid inputs need no merge: scalar inputs have a one-bit bitmap,
-            // while a broadcast error can refer to any row in the batch.
-            let res = error_bitmap.clone().bitor(&bitmap.not());
-            if res.null_count() == 0 {
-                ctx.errors = None;
-            } else {
-                *error_bitmap = res;
-            }
+        // The inner call ran for the non-NULL rows only, and the error of a NULL row is ignored.
+        // On scalars these are the active rows of the caller, which scopes the errors.
+        if args.iter().any(|arg| matches!(arg, Value::Column(_))) {
+            ctx.scope_errors();
         }
 
         results.wrap_nullable(Some(bitmap))
@@ -349,30 +340,44 @@ impl FunctionFactoryHelper {
 #[cfg(test)]
 mod scalar_broadcast_tests {
     use super::*;
+    use crate::EvalErrors;
+    use crate::FromData;
+    use crate::types::Int64Type;
     use crate::types::NumberScalar;
 
+    /// A call on scalars fails as a whole, and its caller scopes the error. A call on a column
+    /// with NULL rows fails for its active rows that are not NULL.
     #[test]
-    fn nullable_scalar_preserves_partial_batch_error_rows() {
+    fn nullable_wrapper_scopes_errors_of_its_rows() {
         let func_ctx = FunctionContext::default();
-        let mut ctx = EvalContext {
+        let context = || EvalContext {
             generics: &[],
             num_rows: 3,
             func_ctx: &func_ctx,
-            validity: Some([false, true, false].into_iter().collect()),
+            validity: Some([false, true, true].into_iter().collect()),
             errors: None,
             suppress_error: false,
             strict_eval: false,
         };
         let function = PassthroughNullable(|_: &[Value<AnyType>], ctx: &mut EvalContext| {
-            ctx.set_error(1, "active scalar error");
+            ctx.set_all_error("error");
             Value::Scalar(Scalar::Number(NumberScalar::Int64(1)))
         });
+
+        let mut ctx = context();
         function.eval(
             &[Value::Scalar(Scalar::Number(NumberScalar::Int64(10)))],
             &mut ctx,
         );
-        let (valid, message) = ctx.errors.unwrap();
-        assert_eq!(message, "active scalar error");
-        assert_eq!(valid.iter().collect::<Vec<_>>(), vec![true, false, true]);
+        assert_eq!(ctx.errors, Some(EvalErrors::All("error".to_string())));
+
+        let mut ctx = context();
+        let column = Int64Type::from_opt_data(vec![Some(1), None, Some(3)]);
+        function.eval(&[Value::Column(column)], &mut ctx);
+        let Some(EvalErrors::Rows(valid, message)) = ctx.errors else {
+            panic!("the error must be scoped to the rows: {:?}", ctx.errors);
+        };
+        assert_eq!(message, "error");
+        assert_eq!(valid.iter().collect::<Vec<_>>(), vec![true, true, false]);
     }
 }

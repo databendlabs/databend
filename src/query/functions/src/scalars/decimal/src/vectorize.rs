@@ -13,18 +13,21 @@
 // limitations under the License.
 
 //! Builder-based vectorization that skips rows excluded by
-//! `EvalContext::validity` (`PartialEvalPolicy::SkipInactiveRows`). A scalar
-//! argument is evaluated once with the mask lifted, and its error is reported
-//! for every active row.
+//! `EvalContext::validity` (`PartialEvalPolicy::SkipInactiveRows`), for kernels that may fail.
+//! A kernel returns its error, which the dispatcher reports for the row of the value, or for
+//! the whole call when the arguments are scalars: those are evaluated once, for all the active
+//! rows.
 //!
 //! The expression framework only offers this policy for non-builder
 //! vectorizers; these belong there eventually.
 
+use std::fmt::Display;
+
 use databend_common_expression::EvalContext;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::*;
-use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
 
 // Callers must be pure. Only the masked path differs from the framework's
 // default builder loop; all-visible columns retain that loop unchanged.
@@ -41,28 +44,11 @@ fn inactive_output<O: ReturnType>(ctx: &EvalContext, scalar: bool) -> Value<O> {
     }
 }
 
-fn scalar_scope<O: ReturnType>(
-    ctx: &mut EvalContext,
-    evaluate: impl FnOnce(&mut EvalContext) -> Value<O>,
-) -> Value<O> {
-    let validity = ctx.validity.take();
-    let previous_errors = ctx.errors.take();
-    // The single value is needed by at least one active row. Its builder uses
-    // index zero, so collect its error before restoring the real row mask.
-    let output = evaluate(ctx);
-    let scalar_error = ctx.errors.take();
-    ctx.validity = validity;
-    ctx.errors = previous_errors;
-    if let Some((_, message)) = scalar_error {
-        for row in 0..ctx.num_rows {
-            ctx.set_error(row, message.as_str());
-        }
-    }
-    output
-}
-
-pub(crate) fn skip_inactive_with_builder_1_arg<I: AccessType, O: ReturnType>(
-    func: impl Fn(I::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) + Copy + Send + Sync,
+pub(crate) fn skip_inactive_with_builder_1_arg<I: AccessType, O: ReturnType, E: Display>(
+    func: impl Fn(I::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
 ) -> impl Fn(Value<I>, &mut EvalContext) -> Value<O> + Copy + Send + Sync {
     move |arg, ctx| {
         let scalar = arg.as_scalar().is_some();
@@ -75,15 +61,13 @@ pub(crate) fn skip_inactive_with_builder_1_arg<I: AccessType, O: ReturnType>(
             .filter(|v| v.null_count() != 0)
             .cloned()
         else {
-            return vectorize_with_builder_1_arg::<I, O>(func)(arg, ctx);
+            return try_vectorize_with_builder_1_arg::<I, O, E>(func)(arg, ctx);
         };
         if active.null_count() == active.len() {
             return inactive_output::<O>(ctx, scalar);
         }
         if scalar {
-            return scalar_scope(ctx, |ctx| {
-                vectorize_with_builder_1_arg::<I, O>(func)(arg, ctx)
-            });
+            return try_vectorize_with_builder_1_arg::<I, O, E>(func)(arg, ctx);
         }
         let Value::Column(column) = arg else {
             unreachable!()
@@ -91,7 +75,9 @@ pub(crate) fn skip_inactive_with_builder_1_arg<I: AccessType, O: ReturnType>(
         let mut builder = O::create_builder(ctx.num_rows, ctx.generics);
         for (row, value) in I::iter_column(&column).enumerate() {
             if active.get_bit(row) {
-                func(value, &mut builder, ctx);
+                if let Err(err) = func(value, &mut builder, ctx) {
+                    ctx.set_error(row, err);
+                }
             } else {
                 O::push_default(&mut builder);
             }
@@ -100,8 +86,18 @@ pub(crate) fn skip_inactive_with_builder_1_arg<I: AccessType, O: ReturnType>(
     }
 }
 
-pub(crate) fn skip_inactive_with_builder_2_arg<I: AccessType, J: AccessType, O: ReturnType>(
-    func: impl Fn(I::ScalarRef<'_>, J::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext)
+pub(crate) fn skip_inactive_with_builder_2_arg<
+    I: AccessType,
+    J: AccessType,
+    O: ReturnType,
+    E: Display,
+>(
+    func: impl Fn(
+        I::ScalarRef<'_>,
+        J::ScalarRef<'_>,
+        &mut O::ColumnBuilder,
+        &mut EvalContext,
+    ) -> Result<(), E>
     + Copy
     + Send
     + Sync,
@@ -117,25 +113,26 @@ pub(crate) fn skip_inactive_with_builder_2_arg<I: AccessType, J: AccessType, O: 
             .filter(|v| v.null_count() != 0)
             .cloned()
         else {
-            return vectorize_with_builder_2_arg::<I, J, O>(func)(a, b, ctx);
+            return try_vectorize_with_builder_2_arg::<I, J, O, E>(func)(a, b, ctx);
         };
         if active.null_count() == active.len() {
             return inactive_output::<O>(ctx, scalar);
         }
         if scalar {
-            return scalar_scope(ctx, |ctx| {
-                vectorize_with_builder_2_arg::<I, J, O>(func)(a, b, ctx)
-            });
+            return try_vectorize_with_builder_2_arg::<I, J, O, E>(func)(a, b, ctx);
         }
         let mut builder = O::create_builder(ctx.num_rows, ctx.generics);
         for row in 0..ctx.num_rows {
             if active.get_bit(row) {
-                func(
+                let result = func(
                     a.index(row).unwrap(),
                     b.index(row).unwrap(),
                     &mut builder,
                     ctx,
                 );
+                if let Err(err) = result {
+                    ctx.set_error(row, err);
+                }
             } else {
                 O::push_default(&mut builder);
             }

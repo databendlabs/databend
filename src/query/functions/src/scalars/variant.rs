@@ -39,6 +39,9 @@ use databend_common_expression::Value;
 use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_builder_3_arg;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArrayType;
@@ -76,8 +79,6 @@ use databend_common_expression::utils::auto_detect_datetime::parse_date_with_aut
 use databend_common_expression::utils::auto_detect_datetime::parse_timestamp_tz_with_auto;
 use databend_common_expression::utils::auto_detect_datetime::parse_timestamp_with_auto;
 use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
-use databend_common_expression::vectorize_with_builder_3_arg;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_io::Interval;
 use databend_common_timezone::components_from_timestamp;
@@ -112,17 +113,18 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "parse_json",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, VariantType>(|s, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, VariantType, _>(|s, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             if !ctx.func_ctx.enable_parse_json_variant_reparse {
                 output.put_slice(s);
                 output.commit_row();
-                return;
+                return Ok(());
             }
             // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
             // then parse.
@@ -132,32 +134,35 @@ pub fn register(registry: &mut FunctionRegistry) {
                     // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
                     output.put_slice(JSONB_NULL);
                 } else {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<StringType, VariantType, _>(
         "parse_json",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<StringType, VariantType>(|s, output, ctx| {
+        try_vectorize_with_builder_1_arg::<StringType, VariantType, _>(|s, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             if let Err(err) = parse_owned_jsonb_with_buf(s.as_bytes(), &mut output.data) {
                 if ctx.func_ctx.disable_variant_check {
                     // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
                     output.put_slice(JSONB_NULL);
                 } else {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
@@ -323,13 +328,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>>(
+        try_vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>, _>(
             |val, name, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(val).get_by_name(name, false) {
                     Ok(Some(v)) => {
@@ -339,10 +344,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.push_null();
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push_null();
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -350,13 +356,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, Int64Type, VariantType, _, _>(
         "get",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, Int64Type, NullableType<VariantType>>(
+        try_vectorize_with_builder_2_arg::<VariantType, Int64Type, NullableType<VariantType>, _>(
             |val, idx, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 if idx < 0 || idx > i32::MAX as i64 {
                     output.push_null();
@@ -369,11 +375,12 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.push_null();
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
                             output.push_null();
+                            return Err(err.to_string());
                         }
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -381,22 +388,23 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get_ignore_case",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>>(
+        try_vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>, _>(
             |val, name, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(val).get_by_name(name, true) {
                     Ok(Some(v)) => output.push(v.as_ref()),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push_null();
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -404,13 +412,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, StringType, _, _>(
         "get_string",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<StringType>>(
+        try_vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<StringType>, _>(
             |val, name, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(val).get_by_name(name, false) {
                     Ok(Some(v)) => {
@@ -428,10 +436,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.push_null();
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push_null();
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -439,13 +448,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, Int64Type, StringType, _, _>(
         "get_string",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, Int64Type, NullableType<StringType>>(
+        try_vectorize_with_builder_2_arg::<VariantType, Int64Type, NullableType<StringType>, _>(
             |val, idx, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 if idx < 0 || idx > i32::MAX as i64 {
                     output.push_null();
@@ -466,11 +475,12 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.push_null();
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
                             output.push_null();
+                            return Err(err.to_string());
                         }
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -478,13 +488,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "json_path_query_array",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>>(
+        try_vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>, _>(
             |v, path, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match parse_json_path(path.as_bytes()) {
                     Ok(json_path) => match RawJsonb::new(v).select_array_by_path(&json_path) {
@@ -492,18 +503,19 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.push(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(
-                                output.len(),
-                                format!("Select json path array failed err: {}", err),
-                            );
+                            error.get_or_insert(format!(
+                                "Select json path array failed err: {}",
+                                err
+                            ));
                             output.push_null();
                         }
                     },
                     Err(_) => {
-                        ctx.set_error(output.len(), format!("Invalid JSON Path '{path}'"));
+                        error.get_or_insert(format!("Invalid JSON Path '{path}'"));
                         output.push_null();
                     }
                 }
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -511,13 +523,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "json_path_query_first",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>>(
+        try_vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>, _>(
             |v, path, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match parse_json_path(path.as_bytes()) {
                     Ok(json_path) => match RawJsonb::new(v).select_first_by_path(&json_path) {
@@ -530,18 +543,19 @@ pub fn register(registry: &mut FunctionRegistry) {
                             }
                         },
                         Err(err) => {
-                            ctx.set_error(
-                                output.len(),
-                                format!("Select json path first failed err: {}", err),
-                            );
+                            error.get_or_insert(format!(
+                                "Select json path first failed err: {}",
+                                err
+                            ));
                             output.push_null();
                         }
                     },
                     Err(_) => {
-                        ctx.set_error(output.len(), format!("Invalid JSON Path '{path}'"));
+                        error.get_or_insert(format!("Invalid JSON Path '{path}'"));
                         output.push_null();
                     }
                 }
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -599,13 +613,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get_path",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>>(
+        try_vectorize_with_builder_2_arg::<VariantType, StringType, NullableType<VariantType>, _>(
             |v, path, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match parse_json_path(path.as_bytes()) {
                     Ok(json_path) => match RawJsonb::new(v).select_value_by_path(&json_path) {
@@ -618,18 +633,16 @@ pub fn register(registry: &mut FunctionRegistry) {
                             }
                         },
                         Err(err) => {
-                            ctx.set_error(
-                                output.len(),
-                                format!("Select json path failed err: {}", err),
-                            );
+                            error.get_or_insert(format!("Select json path failed err: {}", err));
                             output.push_null();
                         }
                     },
                     Err(_) => {
-                        ctx.set_error(output.len(), format!("Invalid JSON Path '{path}'"));
+                        error.get_or_insert(format!("Invalid JSON Path '{path}'"));
                         output.push_null();
                     }
                 }
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -637,13 +650,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<StringType, StringType, StringType, _, _>(
         "json_extract_path_text",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<StringType, StringType, NullableType<StringType>>(
+        try_vectorize_with_builder_2_arg::<StringType, StringType, NullableType<StringType>, _>(
             |s, path, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match parse_owned_jsonb(s.as_bytes()) {
                     Ok(owned_jsonb) => match parse_json_path(path.as_bytes()) {
@@ -667,24 +681,25 @@ pub fn register(registry: &mut FunctionRegistry) {
                                     }
                                 },
                                 Err(err) => {
-                                    ctx.set_error(
-                                        output.len(),
-                                        format!("Select json path text failed err: {}", err),
-                                    );
+                                    error.get_or_insert(format!(
+                                        "Select json path text failed err: {}",
+                                        err
+                                    ));
                                     output.push_null();
                                 }
                             }
                         }
                         Err(_) => {
-                            ctx.set_error(output.len(), format!("Invalid JSON Path '{path}'"));
+                            error.get_or_insert(format!("Invalid JSON Path '{path}'"));
                             output.push_null();
                         }
                     },
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                         output.push_null();
                     }
                 }
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -692,228 +707,251 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, BooleanType, _, _>(
         "as_boolean",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<BooleanType>>(|v, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match RawJsonb::new(v).as_bool() {
-                Ok(Some(res)) => output.push(res),
-                Ok(None) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<BooleanType>, _>(
+            |v, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match RawJsonb::new(v).as_bool() {
+                    Ok(Some(res)) => output.push(res),
+                    Ok(None) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, Int64Type, _, _>(
         "as_integer",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<Int64Type>>(|v, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match RawJsonb::new(v).as_i64() {
-                Ok(Some(res)) => output.push(res),
-                Ok(None) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<Int64Type>, _>(
+            |v, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match RawJsonb::new(v).as_i64() {
+                    Ok(Some(res)) => output.push(res),
+                    Ok(None) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, Float64Type, _, _>(
         "as_float",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<Float64Type>>(|v, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match RawJsonb::new(v).as_f64() {
-                Ok(Some(res)) => output.push(res.into()),
-                Ok(None) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<Float64Type>, _>(
+            |v, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match RawJsonb::new(v).as_f64() {
+                    Ok(Some(res)) => output.push(res.into()),
+                    Ok(None) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, StringType, _, _>(
         "as_string",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<StringType>>(|v, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match RawJsonb::new(v).as_str() {
-                Ok(Some(res)) => output.push(&res),
-                Ok(None) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<StringType>, _>(
+            |v, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match RawJsonb::new(v).as_str() {
+                    Ok(Some(res)) => output.push(&res),
+                    Ok(None) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_binary",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_binary() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, BinaryType, _, _>(
         "as_binary",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<BinaryType>>(|v, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match RawJsonb::new(v).as_binary() {
-                Ok(Some(res)) => output.push(&res),
-                Ok(None) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<BinaryType>, _>(
+            |v, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match RawJsonb::new(v).as_binary() {
+                    Ok(Some(res)) => output.push(&res),
+                    Ok(None) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_date",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_date() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, DateType, _, _>(
         "as_date",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<DateType>>(|v, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match RawJsonb::new(v).as_date() {
-                Ok(Some(res)) => output.push(res.value),
-                Ok(None) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<DateType>, _>(
+            |v, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match RawJsonb::new(v).as_date() {
+                    Ok(Some(res)) => output.push(res.value),
+                    Ok(None) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_timestamp",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_timestamp() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_timestamp_tz",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_timestamp_tz() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, TimestampType, _, _>(
         "as_timestamp",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<TimestampType>>(
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<TimestampType>, _>(
             |v, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(v).as_timestamp() {
                     Ok(Some(res)) => output.push(res.value),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push_null();
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -921,13 +959,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, TimestampTzType, _, _>(
         "as_timestamp_tz",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<TimestampTzType>>(
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<TimestampTzType>, _>(
             |v, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(v).as_timestamp_tz() {
                     Ok(Some(res)) => {
@@ -935,10 +973,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push_null();
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -946,33 +985,34 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_interval",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_interval() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, IntervalType, _, _>(
         "as_interval",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<IntervalType>>(
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<IntervalType>, _>(
             |v, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(v).as_interval() {
                     Ok(Some(res)) => {
@@ -980,10 +1020,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push_null();
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -991,134 +1032,144 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, VariantType, _, _>(
         "as_array",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<VariantType>>(|v, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match RawJsonb::new(v).is_array() {
-                Ok(true) => output.push(v.as_bytes()),
-                Ok(false) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<VariantType>, _>(
+            |v, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match RawJsonb::new(v).is_array() {
+                    Ok(true) => output.push(v.as_bytes()),
+                    Ok(false) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, VariantType, _, _>(
         "as_object",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<VariantType>>(|v, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match RawJsonb::new(v).is_object() {
-                Ok(true) => output.push(v.as_bytes()),
-                Ok(false) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<VariantType>, _>(
+            |v, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match RawJsonb::new(v).is_object() {
+                    Ok(true) => output.push(v.as_bytes()),
+                    Ok(false) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_null_value",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_null() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_boolean",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_boolean() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_integer",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_i64() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_float",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_f64() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_decimal",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).as_number() {
                 Ok(Some(num)) => match num {
@@ -1127,70 +1178,74 @@ pub fn register(registry: &mut FunctionRegistry) {
                 },
                 Ok(None) => output.push(false),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_string",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_string() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_array",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_array() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, BooleanType, _>(
         "is_object",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, BooleanType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, BooleanType, _>(|v, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(false);
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).is_object() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(false);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
@@ -1322,13 +1377,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, BooleanType, _, _>(
         "to_boolean",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<BooleanType>>(
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<BooleanType>, _>(
             |val, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 if RawJsonb::new(val).is_null().unwrap_or_default() {
                     output.push_null();
@@ -1336,11 +1391,12 @@ pub fn register(registry: &mut FunctionRegistry) {
                     match RawJsonb::new(val).to_bool() {
                         Ok(value) => output.push(value),
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
                             output.push_null();
+                            return Err(err.to_string());
                         }
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -1413,26 +1469,29 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, DateType, _, _>(
         "to_date",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<DateType>>(|val, output, ctx| {
-            if let Some(validity) = &ctx.validity
-                && !validity.get_bit(output.len())
-            {
-                output.push_null();
-                return;
-            }
-            match cast_to_date(
-                val,
-                &ctx.func_ctx.tz,
-                ctx.func_ctx.enable_auto_detect_datetime_format,
-            ) {
-                Ok(Some(date)) => output.push(date),
-                Ok(None) => output.push_null(),
-                Err(err) => {
-                    ctx.set_error(output.len(), format!("{}", err));
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<DateType>, _>(
+            |val, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
                     output.push_null();
+                    return Ok(());
                 }
-            }
-        }),
+                match cast_to_date(
+                    val,
+                    &ctx.func_ctx.tz,
+                    ctx.func_ctx.enable_auto_detect_datetime_format,
+                ) {
+                    Ok(Some(date)) => output.push(date),
+                    Ok(None) => output.push_null(),
+                    Err(err) => {
+                        output.push_null();
+                        return Err(format!("{}", err));
+                    }
+                }
+                Ok(())
+            },
+        ),
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, DateType, _, _>(
@@ -1459,13 +1518,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, TimestampType, _, _>(
         "to_timestamp",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<TimestampType>>(
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<TimestampType>, _>(
             |val, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match cast_to_timestamp(
                     val,
@@ -1475,10 +1534,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                     Ok(Some(ts)) => output.push(ts),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), format!("{}", err));
                         output.push_null();
+                        return Err(format!("{}", err));
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -1509,13 +1569,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, TimestampTzType, _, _>(
         "to_timestamp_tz",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<TimestampTzType>>(
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<TimestampTzType>, _>(
             |val, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match cast_to_timestamp_tz(
                     val,
@@ -1525,10 +1585,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                     Ok(Some(ts)) => output.push(ts),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), format!("{}", err));
                         output.push_null();
+                        return Err(format!("{}", err));
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -1564,19 +1625,20 @@ pub fn register(registry: &mut FunctionRegistry) {
                     .register_combine_nullable_1_arg::<VariantType, NumberType<NUM_TYPE>, _, _>(
                         &name,
                         |_, _| FunctionDomain::MayThrow,
-                        vectorize_with_builder_1_arg::<
+                        try_vectorize_with_builder_1_arg::<
                             VariantType,
                             NullableType<NumberType<NUM_TYPE>>,
+                            _,
                         >(move |val, output, ctx| {
                             if let Some(validity) = &ctx.validity {
                                 if !validity.get_bit(output.len()) {
                                     output.push_null();
-                                    return;
+                                    return Ok(());
                                 }
                             }
                             if RawJsonb::new(val).is_null().unwrap_or_default() {
                                 output.push_null();
-                                return;
+                                return Ok(());
                             }
                             type Native = <NUM_TYPE as Number>::Native;
                             let value: Option<Native> = if dest_type.is_float() {
@@ -1598,13 +1660,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                             match value {
                                 Some(value) => output.push(value.into()),
                                 None => {
-                                    ctx.set_error(
-                                        output.len(),
-                                        format!("unable to cast to type {dest_type}",),
-                                    );
                                     output.push(NUM_TYPE::default());
+                                    return Err(format!("unable to cast to type {dest_type}",));
                                 }
                             }
+                            Ok(())
                         }),
                     );
 
@@ -1663,13 +1723,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, IntervalType, _, _>(
         "to_interval",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<IntervalType>>(
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<IntervalType>, _>(
             |val, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match cast_to_interval(val) {
                     Ok(Some(interval)) => output.push(months_days_micros::new(
@@ -1679,10 +1739,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                     )),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), format!("{}", err));
                         output.push_null();
+                        return Err(format!("{}", err));
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -1713,22 +1774,23 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<VariantType, BinaryType, _, _>(
         "to_binary",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, NullableType<BinaryType>>(
+        try_vectorize_with_builder_1_arg::<VariantType, NullableType<BinaryType>, _>(
             |val, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return Ok(());
                 }
                 match cast_to_binary(val) {
                     Ok(Some(bin)) => output.push(&bin),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), format!("{}", err));
                         output.push(&[]);
+                        return Err(format!("{}", err));
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -1771,35 +1833,38 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg(
         "json_strip_nulls",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, VariantType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, VariantType, _>(|val, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             match RawJsonb::new(val).strip_nulls() {
                 Ok(owned_jsonb) => {
                     output.put_slice(owned_jsonb.as_ref());
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
     registry.register_passthrough_nullable_2_arg(
         "concat",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, VariantType, VariantType>(
+        try_vectorize_with_builder_2_arg::<VariantType, VariantType, VariantType, _>(
             |left, right, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.commit_row();
-                    return;
+                    return Ok(());
                 }
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
@@ -1808,10 +1873,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -1819,23 +1885,25 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "minus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, Int32Type, VariantType>(
+        try_vectorize_with_builder_2_arg::<VariantType, Int32Type, VariantType, _>(
             |val, index, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.commit_row();
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(val).delete_by_index(index) {
                     Ok(owned_jsonb) => {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -1843,23 +1911,25 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "minus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, StringType, VariantType>(
+        try_vectorize_with_builder_2_arg::<VariantType, StringType, VariantType, _>(
             |val, name, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.commit_row();
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(val).delete_by_name(name) {
                     Ok(owned_jsonb) => {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -1868,13 +1938,14 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_3_arg::<VariantType, Int32Type, VariantType, VariantType, _, _>(
             "array_insert",
             |_, _, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_3_arg::<VariantType, Int32Type, VariantType, VariantType>(
+            try_vectorize_with_builder_3_arg::<VariantType, Int32Type, VariantType, VariantType, _>(
                 |val, pos, new_val, output, ctx| {
+                    let mut error = None;
                     if let Some(validity) = &ctx.validity
                         && !validity.get_bit(output.len())
                     {
                         output.commit_row();
-                        return;
+                        return Ok(());
                     }
                     let new_value = RawJsonb::new(new_val);
                     match RawJsonb::new(val).array_insert(pos, &new_value) {
@@ -1882,10 +1953,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                         }
                     }
                     output.commit_row();
+                    error.map_or(Ok(()), Err)
                 },
             ),
         );
@@ -1893,35 +1965,38 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_distinct",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, VariantType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, VariantType, _>(|val, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             match RawJsonb::new(val).array_distinct() {
                 Ok(owned_jsonb) => {
                     output.put_slice(owned_jsonb.as_ref());
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
     registry.register_passthrough_nullable_2_arg::<VariantType, VariantType, VariantType, _, _>(
         "array_intersection",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, VariantType, VariantType>(
+        try_vectorize_with_builder_2_arg::<VariantType, VariantType, VariantType, _>(
             |left, right, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.commit_row();
-                    return;
+                    return Ok(());
                 }
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
@@ -1930,10 +2005,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -1941,13 +2017,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, VariantType, VariantType, _, _>(
         "array_except",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, VariantType, VariantType>(
+        try_vectorize_with_builder_2_arg::<VariantType, VariantType, VariantType, _>(
             |left, right, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.commit_row();
-                    return;
+                    return Ok(());
                 }
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
@@ -1956,10 +2033,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -1967,13 +2045,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, VariantType, BooleanType, _, _>(
         "array_overlap",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, VariantType, BooleanType>(
+        try_vectorize_with_builder_2_arg::<VariantType, VariantType, BooleanType, _>(
             |left, right, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push(false);
-                    return;
+                    return Ok(());
                 }
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
@@ -1982,10 +2060,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.push(res);
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push(false);
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -1993,13 +2072,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, GenericType<0>, BooleanType, _, _>(
         "contains",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, GenericType<0>, BooleanType>(
+        try_vectorize_with_builder_2_arg::<VariantType, GenericType<0>, BooleanType, _>(
             |val, item, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push(false);
-                    return;
+                    return error.map_or(Ok(()), Err);
                 }
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
@@ -2017,15 +2097,16 @@ pub fn register(registry: &mut FunctionRegistry) {
                         for val in vals.iter() {
                             if val.eq(&item_val) {
                                 output.push(true);
-                                return;
+                                return error.map_or(Ok(()), Err);
                             }
                         }
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.push(false);
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -2033,13 +2114,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, Int64Type, VariantType, _, _>(
         "slice",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, Int64Type, VariantType>(
+        try_vectorize_with_builder_2_arg::<VariantType, Int64Type, VariantType, _>(
             |val, start, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.commit_row();
-                    return;
+                    return error.map_or(Ok(()), Err);
                 }
                 let array_val = RawJsonb::new(val);
                 let vals = match array_val.array_values() {
@@ -2062,9 +2144,9 @@ pub fn register(registry: &mut FunctionRegistry) {
                         vec![]
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                         output.commit_row();
-                        return;
+                        return error.map_or(Ok(()), Err);
                     }
                 };
                 match OwnedJsonb::build_array(vals.iter().map(|v| v.as_raw())) {
@@ -2072,10 +2154,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -2084,13 +2167,14 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_3_arg::<VariantType, Int64Type, Int64Type, VariantType, _, _>(
             "slice",
             |_, _, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_3_arg::<VariantType, Int64Type, Int64Type, VariantType>(
+            try_vectorize_with_builder_3_arg::<VariantType, Int64Type, Int64Type, VariantType, _>(
                 |val, start, end, output, ctx| {
+                    let mut error = None;
                     if let Some(validity) = &ctx.validity
                         && !validity.get_bit(output.len())
                     {
                         output.commit_row();
-                        return;
+                        return error.map_or(Ok(()), Err);
                     }
                     let array_val = RawJsonb::new(val);
                     let vals = match array_val.array_values() {
@@ -2119,9 +2203,9 @@ pub fn register(registry: &mut FunctionRegistry) {
                             vec![]
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                             output.commit_row();
-                            return;
+                            return error.map_or(Ok(()), Err);
                         }
                     };
                     match OwnedJsonb::build_array(vals.iter().map(|v| v.as_raw())) {
@@ -2129,10 +2213,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                         }
                     }
                     output.commit_row();
+                    error.map_or(Ok(()), Err)
                 },
             ),
         );
@@ -2146,13 +2231,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, GenericType<0>, UInt64Type, _, _>(
         "array_indexof",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, GenericType<0>, NullableType<UInt64Type>>(
+        try_vectorize_with_builder_2_arg::<VariantType, GenericType<0>, NullableType<UInt64Type>, _>(
             |val, item, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push_null();
-                    return;
+                    return error.map_or(Ok(()), Err);
                 }
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
@@ -2169,16 +2255,17 @@ pub fn register(registry: &mut FunctionRegistry) {
                         for (i, val) in vals.iter().enumerate() {
                             if val.eq(&item_val) {
                                 output.push(i as u64);
-                                return;
+                                return error.map_or(Ok(()), Err);
                             }
                         }
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.push_null();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -2186,13 +2273,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, GenericType<0>, VariantType, _, _>(
         "array_remove",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, GenericType<0>, VariantType>(
+        try_vectorize_with_builder_2_arg::<VariantType, GenericType<0>, VariantType, _>(
             |val, item, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.commit_row();
-                    return;
+                    return error.map_or(Ok(()), Err);
                 }
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
@@ -2218,15 +2306,16 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 output.put_slice(owned_jsonb.as_ref());
                             }
                             Err(err) => {
-                                ctx.set_error(output.len(), err.to_string());
+                                error.get_or_insert(err.to_string());
                             }
                         }
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -2234,13 +2323,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<VariantType, VariantType, VariantType, _, _>(
         "array_concat",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, VariantType, VariantType>(
+        try_vectorize_with_builder_2_arg::<VariantType, VariantType, VariantType, _>(
             |left, right, output, ctx| {
+                let mut error = None;
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.commit_row();
-                    return;
+                    return Ok(());
                 }
 
                 let left_val = RawJsonb::new(left);
@@ -2261,10 +2351,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -2272,12 +2363,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_remove_first",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, VariantType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, VariantType, _>(|val, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             let val = RawJsonb::new(val);
             match val.array_values() {
@@ -2288,27 +2380,29 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                         }
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_remove_last",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, VariantType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, VariantType, _>(|val, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             let val = RawJsonb::new(val);
             match val.array_values() {
@@ -2320,23 +2414,25 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                         }
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
     registry.register_2_arg_core::<GenericType<0>, NullableType<VariantType>, VariantType, _, _>(
         "array_prepend",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GenericType<0>, NullableType<VariantType>, VariantType>(
+        try_vectorize_with_builder_2_arg::<GenericType<0>, NullableType<VariantType>, VariantType, _>(
             |item, arr, output, ctx| {
+                let mut error = None;
                 let mut item_buf = vec![];
                 if let Err(err) =
                     try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
@@ -2357,9 +2453,9 @@ pub fn register(registry: &mut FunctionRegistry) {
                             new_vals
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                             output.commit_row();
-                            return;
+                            return error.map_or(Ok(()), Err);
                         }
                     }
                 } else {
@@ -2371,10 +2467,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -2382,8 +2479,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_2_arg_core::<NullableType<VariantType>, GenericType<0>, VariantType, _, _>(
         "array_append",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<NullableType<VariantType>, GenericType<0>, VariantType>(
+        try_vectorize_with_builder_2_arg::<NullableType<VariantType>, GenericType<0>, VariantType, _>(
             |arr, item, output, ctx| {
+                let mut error = None;
                 let mut item_buf = vec![];
                 if let Err(err) =
                     try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
@@ -2402,9 +2500,9 @@ pub fn register(registry: &mut FunctionRegistry) {
                             new_vals
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                             output.commit_row();
-                            return;
+                            return error.map_or(Ok(()), Err);
                         }
                     }
                 } else {
@@ -2416,10 +2514,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        error.get_or_insert(err.to_string());
                     }
                 }
                 output.commit_row();
+                error.map_or(Ok(()), Err)
             },
         ),
     );
@@ -2427,12 +2526,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_compact",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, VariantType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, VariantType, _>(|val, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return error.map_or(Ok(()), Err);
             }
             let val = RawJsonb::new(val);
             match val.array_values() {
@@ -2450,33 +2550,31 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                         }
                     }
                 }
                 Ok(None) => {
-                    ctx.set_error(
-                        output.len(),
-                        "Input argument ARRAY_COMPACT is not an array".to_string(),
-                    );
+                    error.get_or_insert("Input argument ARRAY_COMPACT is not an array".to_string());
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, UInt64Type, _>(
         "array_unique",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, UInt64Type>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, UInt64Type, _>(|val, output, ctx| {
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.push(0);
-                return;
+                return Ok(());
             }
             let val = RawJsonb::new(val);
             match val.array_values() {
@@ -2491,22 +2589,24 @@ pub fn register(registry: &mut FunctionRegistry) {
                     output.push(1);
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
                     output.push(0);
+                    return Err(err.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_flatten",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, VariantType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, VariantType, _>(|val, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return error.map_or(Ok(()), Err);
             }
             let val = RawJsonb::new(val);
             match val.array_values() {
@@ -2521,14 +2621,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 }
                             }
                             Ok(None) => {
-                                ctx.set_error(
-                                    output.len(),
+                                error.get_or_insert(
                                     "Input argument ARRAY_FLATTEN is not an array of arrays"
                                         .to_string(),
                                 );
                             }
                             Err(err) => {
-                                ctx.set_error(output.len(), err.to_string());
+                                error.get_or_insert(err.to_string());
                             }
                         }
                     }
@@ -2537,33 +2636,34 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                         }
                     }
                 }
                 Ok(None) => {
-                    ctx.set_error(
-                        output.len(),
+                    error.get_or_insert(
                         "Input argument ARRAY_FLATTEN is not an array of arrays".to_string(),
                     );
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
     registry.register_passthrough_nullable_1_arg::<VariantType, VariantType, _>(
         "array_reverse",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, VariantType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, VariantType, _>(|val, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             let val = RawJsonb::new(val);
             match val.array_values() {
@@ -2574,15 +2674,16 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            error.get_or_insert(err.to_string());
                         }
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
@@ -2614,40 +2715,44 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg(
         "json_typeof",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, StringType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, StringType, _>(|v, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).type_of() {
                 Ok(result) => output.put_str(result),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
     registry.register_passthrough_nullable_1_arg(
         "typeof",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<VariantType, StringType>(|v, output, ctx| {
+        try_vectorize_with_builder_1_arg::<VariantType, StringType, _>(|v, output, ctx| {
+            let mut error = None;
             if let Some(validity) = &ctx.validity
                 && !validity.get_bit(output.len())
             {
                 output.commit_row();
-                return;
+                return Ok(());
             }
             match RawJsonb::new(v).type_of() {
                 Ok(result) => output.put_str(result),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    error.get_or_insert(err.to_string());
                 }
             }
             output.commit_row();
+            error.map_or(Ok(()), Err)
         }),
     );
 
@@ -2739,23 +2844,24 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "json_contains_in_left",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, VariantType, BooleanType>(
+        try_vectorize_with_builder_2_arg::<VariantType, VariantType, BooleanType, _>(
             |left, right, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push(false);
-                    return;
+                    return Ok(());
                 }
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
                 match left_val.contains(&right_val) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push(false);
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -2763,23 +2869,24 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "json_contains_in_right",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, VariantType, BooleanType>(
+        try_vectorize_with_builder_2_arg::<VariantType, VariantType, BooleanType, _>(
             |left, right, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push(false);
-                    return;
+                    return Ok(());
                 }
                 let left_val = RawJsonb::new(left);
                 let right_val = RawJsonb::new(right);
                 match right_val.contains(&left_val) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push(false);
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -2787,21 +2894,22 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "json_exists_any_keys",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, ArrayType<StringType>, BooleanType>(
+        try_vectorize_with_builder_2_arg::<VariantType, ArrayType<StringType>, BooleanType, _>(
             |v, keys, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push(false);
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(v).exists_any_keys(keys.iter()) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push(false);
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -2809,21 +2917,22 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "json_exists_all_keys",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, ArrayType<StringType>, BooleanType>(
+        try_vectorize_with_builder_2_arg::<VariantType, ArrayType<StringType>, BooleanType, _>(
             |v, keys, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push(false);
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(v).exists_all_keys(keys.iter()) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push(false);
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -2831,21 +2940,22 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg(
         "json_exists_key",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<VariantType, StringType, BooleanType>(
+        try_vectorize_with_builder_2_arg::<VariantType, StringType, BooleanType, _>(
             |v, key, output, ctx| {
                 if let Some(validity) = &ctx.validity
                     && !validity.get_bit(output.len())
                 {
                     output.push(false);
-                    return;
+                    return Ok(());
                 }
                 match RawJsonb::new(v).exists_all_keys(once(key)) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push(false);
+                        return Err(err.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -3036,7 +3146,7 @@ fn array_construct_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<A
                 builder.put_slice(owned_jsonb.as_ref());
             }
             Err(err) => {
-                ctx.set_error(builder.len(), err.to_string());
+                ctx.set_output_error(len.is_none(), idx, err.to_string());
             }
         }
         builder.commit_row();
@@ -3064,8 +3174,8 @@ fn object_construct_impl_fn(
     let cap = len.unwrap_or(1);
     let mut builder = BinaryColumnBuilder::with_capacity(cap, cap * 50);
     if columns.len() % 2 != 0 {
-        for i in 0..cap {
-            ctx.set_error(i, "The number of keys and values must be equal");
+        ctx.set_all_error("The number of keys and values must be equal");
+        for _ in 0..cap {
             builder.commit_row();
         }
     } else {
@@ -3088,13 +3198,13 @@ fn object_construct_impl_fn(
                     ScalarRef::String(v) => v,
                     _ => {
                         has_err = true;
-                        ctx.set_error(builder.len(), "Key must be a string value");
+                        ctx.set_output_error(len.is_none(), idx, "Key must be a string value");
                         break;
                     }
                 };
                 if set.contains(&key) {
                     has_err = true;
-                    ctx.set_error(builder.len(), "Keys have to be unique");
+                    ctx.set_output_error(len.is_none(), idx, "Keys have to be unique");
                     break;
                 }
                 set.insert(key);
@@ -3113,7 +3223,7 @@ fn object_construct_impl_fn(
                         builder.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(builder.len(), err.to_string());
+                        ctx.set_output_error(len.is_none(), idx, err.to_string());
                     }
                 }
             }
@@ -3191,7 +3301,7 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
                                 }
                                 Err(err) => {
                                     validity.push(false);
-                                    ctx.set_error(builder.len(), err.to_string());
+                                    ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
                                 }
                             }
                         }
@@ -3200,7 +3310,7 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
                 }
                 Err(err) => {
                     validity.push(false);
-                    ctx.set_error(builder.len(), err.to_string());
+                    ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
                 }
             },
             None => validity.push(false),
@@ -3295,7 +3405,7 @@ fn get_by_keypath_fn(
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err.to_string());
+                    ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
                     validity.push(false);
                 }
             },
@@ -3380,7 +3490,11 @@ fn path_predicate_fn<'a>(
                                         validity.push(false);
                                     }
                                     Err(err) => {
-                                        ctx.set_error(output.len(), err.to_string());
+                                        ctx.set_output_error(
+                                            len_opt.is_none(),
+                                            output.len(),
+                                            err.to_string(),
+                                        );
                                         output.push(false);
                                         validity.push(false);
                                     }
@@ -3393,7 +3507,11 @@ fn path_predicate_fn<'a>(
                                         validity.push(true);
                                     }
                                     Err(err) => {
-                                        ctx.set_error(output.len(), err.to_string());
+                                        ctx.set_output_error(
+                                            len_opt.is_none(),
+                                            output.len(),
+                                            err.to_string(),
+                                        );
                                         output.push(false);
                                         validity.push(false);
                                     }
@@ -3407,7 +3525,7 @@ fn path_predicate_fn<'a>(
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err);
+                    ctx.set_output_error(len_opt.is_none(), idx, err);
                     output.push(false);
                     validity.push(false);
                 }
@@ -3458,7 +3576,7 @@ fn object_insert_fn(
         let v = value.as_variant().unwrap();
         let value = RawJsonb::new(v);
         if !value.is_object().unwrap_or_default() {
-            ctx.set_error(builder.len(), "Invalid json object");
+            ctx.set_output_error(len_opt.is_none(), idx, "Invalid json object");
             builder.commit_row();
             validity.push(false);
             continue;
@@ -3525,7 +3643,7 @@ fn object_insert_fn(
             }
             Err(err) => {
                 validity.push(false);
-                ctx.set_error(builder.len(), err.to_string());
+                ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
             }
         }
         builder.commit_row();
@@ -3579,7 +3697,7 @@ fn object_pick_or_delete_fn(
         let v = value.as_variant().unwrap();
         let value = RawJsonb::new(v);
         if !value.is_object().unwrap_or_default() {
-            ctx.set_error(builder.len(), "Invalid json object");
+            ctx.set_output_error(len_opt.is_none(), idx, "Invalid json object");
             builder.commit_row();
             validity.push(false);
             continue;
@@ -3608,7 +3726,7 @@ fn object_pick_or_delete_fn(
             }
             Err(err) => {
                 validity.push(false);
-                ctx.set_error(builder.len(), err.to_string());
+                ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
             }
         }
         builder.commit_row();

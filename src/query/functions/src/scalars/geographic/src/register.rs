@@ -14,9 +14,10 @@
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::GeographyType;
 use databend_common_expression::types::GeometryType;
@@ -38,12 +39,12 @@ pub(crate) fn geometry_unary_fn<O: ArgType>(
     registry.register_passthrough_nullable_1_arg::<GeometryType, O, _>(
         name,
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<GeometryType, O>(move |ewkb, builder, ctx| {
+        try_vectorize_with_builder_1_arg::<GeometryType, O, _>(move |ewkb, builder, ctx| {
             let row = O::builder_len(builder);
             if let Some(validity) = &ctx.validity {
                 if !validity.get_bit(row) {
                     O::push_default(builder);
-                    return;
+                    return Ok(());
                 }
             }
 
@@ -52,10 +53,11 @@ pub(crate) fn geometry_unary_fn<O: ArgType>(
                     O::push_item(builder, O::to_scalar_ref(&value));
                 }
                 Err(e) => {
-                    ctx.set_error(row, e.to_string());
                     O::push_default(builder);
+                    return Err(e.to_string());
                 }
             }
+            Ok(())
         }),
     );
 }
@@ -68,23 +70,26 @@ pub(crate) fn geometry_unary_combine_fn<O: ArgType>(
     registry.register_combine_nullable_1_arg::<GeometryType, O, _, _>(
         name,
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<GeometryType, NullableType<O>>(move |ewkb, builder, ctx| {
-            if let Some(validity) = &ctx.validity {
-                if !validity.get_bit(builder.len()) {
-                    builder.push_null();
-                    return;
+        try_vectorize_with_builder_1_arg::<GeometryType, NullableType<O>, _>(
+            move |ewkb, builder, ctx| {
+                if let Some(validity) = &ctx.validity {
+                    if !validity.get_bit(builder.len()) {
+                        builder.push_null();
+                        return Ok(());
+                    }
                 }
-            }
 
-            match ewkb_to_geo(&mut Ewkb(ewkb)).and_then(|(geo, srid)| op(geo, srid)) {
-                Ok(Some(value)) => builder.push(O::to_scalar_ref(&value)),
-                Ok(None) => builder.push_null(),
-                Err(e) => {
-                    ctx.set_error(builder.len(), e.to_string());
-                    builder.push_null();
+                match ewkb_to_geo(&mut Ewkb(ewkb)).and_then(|(geo, srid)| op(geo, srid)) {
+                    Ok(Some(value)) => builder.push(O::to_scalar_ref(&value)),
+                    Ok(None) => builder.push_null(),
+                    Err(e) => {
+                        builder.push_null();
+                        return Err(e.to_string());
+                    }
                 }
-            }
-        }),
+                Ok(())
+            },
+        ),
     );
 }
 
@@ -96,13 +101,13 @@ pub(crate) fn geometry_binary_fn<O: ArgType>(
     registry.register_passthrough_nullable_2_arg::<GeometryType, GeometryType, O, _, _>(
         name,
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GeometryType, GeometryType, O>(
+        try_vectorize_with_builder_2_arg::<GeometryType, GeometryType, O, _>(
             move |l_ewkb, r_ewkb, builder, ctx| {
                 let row = O::builder_len(builder);
                 if let Some(validity) = &ctx.validity {
                     if !validity.get_bit(row) {
                         O::push_default(builder);
-                        return;
+                        return Ok(());
                     }
                 }
 
@@ -111,9 +116,9 @@ pub(crate) fn geometry_binary_fn<O: ArgType>(
                     ewkb_to_geo(&mut Ewkb(r_ewkb)),
                 ) {
                     (Ok((l_geo, l_srid)), Ok((r_geo, r_srid))) => {
-                        if !check_incompatible_srid(l_srid, r_srid, row, ctx) {
+                        if let Err(err) = check_incompatible_srid(l_srid, r_srid) {
                             O::push_default(builder);
-                            return;
+                            return Err(err);
                         }
                         op(l_geo, r_geo, l_srid)
                     }
@@ -125,10 +130,11 @@ pub(crate) fn geometry_binary_fn<O: ArgType>(
                         O::push_item(builder, O::to_scalar_ref(&result));
                     }
                     Err(e) => {
-                        ctx.set_error(row, e.to_string());
                         O::push_default(builder);
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -142,13 +148,13 @@ pub(crate) fn geometry_binary_combine_fn<O: ArgType>(
     registry.register_combine_nullable_2_arg::<GeometryType, GeometryType, O, _, _>(
         name,
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GeometryType, GeometryType, NullableType<O>>(
+        try_vectorize_with_builder_2_arg::<GeometryType, GeometryType, NullableType<O>, _>(
             move |l_ewkb, r_ewkb, builder, ctx| {
                 let row = builder.len();
                 if let Some(validity) = &ctx.validity {
                     if !validity.get_bit(row) {
                         builder.push_null();
-                        return;
+                        return Ok(());
                     }
                 }
 
@@ -157,9 +163,9 @@ pub(crate) fn geometry_binary_combine_fn<O: ArgType>(
                     ewkb_to_geo(&mut Ewkb(r_ewkb)),
                 ) {
                     (Ok((l_geo, l_srid)), Ok((r_geo, r_srid))) => {
-                        if !check_incompatible_srid(l_srid, r_srid, row, ctx) {
+                        if let Err(err) = check_incompatible_srid(l_srid, r_srid) {
                             builder.push_null();
-                            return;
+                            return Err(err);
                         }
                         op(l_geo, r_geo, l_srid)
                     }
@@ -174,10 +180,11 @@ pub(crate) fn geometry_binary_combine_fn<O: ArgType>(
                         builder.push_null();
                     }
                     Err(e) => {
-                        ctx.set_error(row, e.to_string());
                         builder.push_null();
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -191,12 +198,12 @@ pub(crate) fn geography_unary_fn<O: ArgType>(
     registry.register_passthrough_nullable_1_arg::<GeographyType, O, _>(
         name,
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<GeographyType, O>(move |ewkb, builder, ctx| {
+        try_vectorize_with_builder_1_arg::<GeographyType, O, _>(move |ewkb, builder, ctx| {
             let row = O::builder_len(builder);
             if let Some(validity) = &ctx.validity {
                 if !validity.get_bit(row) {
                     O::push_default(builder);
-                    return;
+                    return Ok(());
                 }
             }
 
@@ -209,10 +216,11 @@ pub(crate) fn geography_unary_fn<O: ArgType>(
                     O::push_item(builder, O::to_scalar_ref(&value));
                 }
                 Err(e) => {
-                    ctx.set_error(row, e.to_string());
                     O::push_default(builder);
+                    return Err(e.to_string());
                 }
             }
+            Ok(())
         }),
     );
 }
@@ -225,12 +233,12 @@ pub(crate) fn geography_unary_combine_fn<O: ArgType>(
     registry.register_combine_nullable_1_arg::<GeographyType, O, _, _>(
         name,
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<GeographyType, NullableType<O>>(
+        try_vectorize_with_builder_1_arg::<GeographyType, NullableType<O>, _>(
             move |ewkb, builder, ctx| {
                 if let Some(validity) = &ctx.validity {
                     if !validity.get_bit(builder.len()) {
                         builder.push_null();
-                        return;
+                        return Ok(());
                     }
                 }
 
@@ -242,10 +250,11 @@ pub(crate) fn geography_unary_combine_fn<O: ArgType>(
                     Ok(Some(value)) => builder.push(O::to_scalar_ref(&value)),
                     Ok(None) => builder.push_null(),
                     Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
                         builder.push_null();
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -259,13 +268,13 @@ pub(crate) fn geography_binary_fn<O: ArgType>(
     registry.register_passthrough_nullable_2_arg::<GeographyType, GeographyType, O, _, _>(
         name,
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GeographyType, GeographyType, O>(
+        try_vectorize_with_builder_2_arg::<GeographyType, GeographyType, O, _>(
             move |l_ewkb, r_ewkb, builder, ctx| {
                 let row = O::builder_len(builder);
                 if let Some(validity) = &ctx.validity {
                     if !validity.get_bit(row) {
                         O::push_default(builder);
-                        return;
+                        return Ok(());
                     }
                 }
 
@@ -284,10 +293,11 @@ pub(crate) fn geography_binary_fn<O: ArgType>(
                         O::push_item(builder, O::to_scalar_ref(&result));
                     }
                     Err(e) => {
-                        ctx.set_error(row, e.to_string());
                         O::push_default(builder);
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -301,12 +311,12 @@ pub(crate) fn geo_convert_fn<I: ArgType, O: ArgType>(
     registry.register_passthrough_nullable_1_arg::<I, O, _>(
         name,
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<I, O>(move |input, builder, ctx| {
+        try_vectorize_with_builder_1_arg::<I, O, _>(move |input, builder, ctx| {
             let row = O::builder_len(builder);
             if let Some(validity) = &ctx.validity {
                 if !validity.get_bit(row) {
                     O::push_default(builder);
-                    return;
+                    return Ok(());
                 }
             }
 
@@ -315,10 +325,11 @@ pub(crate) fn geo_convert_fn<I: ArgType, O: ArgType>(
                     O::push_item(builder, O::to_scalar_ref(&value));
                 }
                 Err(e) => {
-                    ctx.set_error(row, e.to_string());
                     O::push_default(builder);
+                    return Err(e.to_string());
                 }
             }
+            Ok(())
         }),
     );
 }
@@ -331,12 +342,12 @@ pub(crate) fn geo_convert_with_arg_fn<I: ArgType, O: ArgType>(
     registry.register_passthrough_nullable_2_arg::<I, Int32Type, O, _, _>(
         name,
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<I, Int32Type, O>(move |input, srid, builder, ctx| {
+        try_vectorize_with_builder_2_arg::<I, Int32Type, O, _>(move |input, srid, builder, ctx| {
             let row = O::builder_len(builder);
             if let Some(validity) = &ctx.validity {
                 if !validity.get_bit(row) {
                     O::push_default(builder);
-                    return;
+                    return Ok(());
                 }
             }
 
@@ -345,10 +356,11 @@ pub(crate) fn geo_convert_with_arg_fn<I: ArgType, O: ArgType>(
                     O::push_item(builder, O::to_scalar_ref(&value));
                 }
                 Err(e) => {
-                    ctx.set_error(row, e.to_string());
                     O::push_default(builder);
+                    return Err(e.to_string());
                 }
             }
+            Ok(())
         }),
     );
 }
@@ -416,15 +428,11 @@ pub(crate) fn geo_try_convert_with_arg_fn<I: ArgType, O: ArgType>(
 pub(crate) fn check_incompatible_srid(
     l_srid: Option<i32>,
     r_srid: Option<i32>,
-    len: usize,
-    ctx: &mut EvalContext,
-) -> bool {
+) -> std::result::Result<(), String> {
     let l_srid = l_srid.unwrap_or(UNKNOWN_SRID);
     let r_srid = r_srid.unwrap_or(UNKNOWN_SRID);
     if !l_srid.eq(&r_srid) {
-        ctx.set_error(len, format!("Incompatible SRID: {} and {}", l_srid, r_srid));
-        false
-    } else {
-        true
+        return Err(format!("Incompatible SRID: {} and {}", l_srid, r_srid));
     }
+    Ok(())
 }
