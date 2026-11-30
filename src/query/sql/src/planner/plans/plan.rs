@@ -174,7 +174,6 @@ use crate::plans::RevokeSharePlan;
 use crate::plans::SetObjectTagsPlan;
 use crate::plans::SetOptionsPlan;
 use crate::plans::SetPlan;
-use crate::plans::SetPriorityPlan;
 use crate::plans::SetRolePlan;
 use crate::plans::SetSecondaryRolesPlan;
 use crate::plans::SetWorkloadGroupQuotasPlan;
@@ -456,7 +455,6 @@ pub enum Plan {
     Set(Box<SetPlan>),
     Unset(Box<UnsetPlan>),
     Kill(Box<KillPlan>),
-    SetPriority(Box<SetPriorityPlan>),
     System(Box<SystemPlan>),
 
     // Data mask
