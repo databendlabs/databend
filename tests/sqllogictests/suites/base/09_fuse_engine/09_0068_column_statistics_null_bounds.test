@@ -245,6 +245,21 @@ insert into t_added values (2, null);
 statement ok
 optimize table t_added compact segment;
 
+query I
+select id from t_added where k = 7;
+----
+1
+
+query I
+select id from t_added where k is not null;
+----
+1
+
+query I
+select id from t_added where k is null;
+----
+2
+
 query II
 select min(k), max(k) from t_added;
 ----
