@@ -1004,6 +1004,21 @@ async fn test_recluster_task_kinds() -> anyhow::Result<()> {
             ReclusterTaskKind::SortBlocks,
             1,
         )]),
+        // A range with min > max was written by an unsorted block: it is sorted again
+        // instead of failing the depth calculation of its window.
+        ("inverted_range", vec![Some(1)], 1000, 100, 4, vec![(
+            ReclusterTaskKind::SortBlocks,
+            1,
+        )]),
+        // Every inverted block of the window is found at once and packed into one task.
+        (
+            "inverted_ranges_with_ordered",
+            vec![Some(1), Some(1), Some(1), Some(1)],
+            1000,
+            100,
+            1,
+            vec![(ReclusterTaskKind::SortBlocks, 2)],
+        ),
         (
             "mixed_large",
             vec![Some(0), None, Some(0), None, Some(1), Some(1)],
@@ -1034,13 +1049,22 @@ async fn test_recluster_task_kinds() -> anyhow::Result<()> {
         ("over_memory", vec![Some(0)], 1000, 1001, 4, vec![]),
     ] {
         let mut blocks = Vec::new();
-        for key_id in key_ids {
+        for (index, key_id) in key_ids.into_iter().enumerate() {
             let mut block = make_recluster_block(key_id.unwrap_or(0), 1, 100, 0, rows, bytes, 50);
             let meta = Arc::make_mut(&mut block);
             if key_id.is_none() {
                 meta.cluster_stats = None;
             } else if case == "wrong_arity" {
                 meta.cluster_stats = Some(ClusterStatistics::new(1, vec![], vec![], 0));
+            } else if case == "inverted_range"
+                || case == "inverted_ranges_with_ordered" && index < 2
+            {
+                meta.cluster_stats = Some(ClusterStatistics::new(
+                    1,
+                    vec![Scalar::from(100i32)],
+                    vec![Scalar::from(1i32)],
+                    0,
+                ));
             }
             meta.col_stats.insert(
                 0,
