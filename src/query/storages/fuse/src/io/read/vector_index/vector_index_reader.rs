@@ -157,6 +157,25 @@ impl VectorIndexReader {
         Ok(scores)
     }
 
+    /// FP16 scores of the valid rows of `rows` (one bit per row of the block).
+    /// Reads only the pages that hold them, see `refine_scores`.
+    pub async fn refine_rows(
+        &self,
+        row_count: usize,
+        location: &IndexFileLocation,
+        rows: &Bitmap,
+    ) -> Result<Vec<ScoredPointOffset>> {
+        let index = self.loader.load(row_count, location).await?;
+        let valid = match index.index().validity() {
+            Some(validity) => validity & rows,
+            None => rows.clone(),
+        };
+        let offsets: Vec<u32> = TrueIdxIter::new(row_count, Some(&valid))
+            .map(|row| row as u32)
+            .collect();
+        self.refine_scores(row_count, location, &offsets).await
+    }
+
     /// The FP16 scorer and the block's FP16 data, checked to match.
     async fn open_refine(
         &self,
@@ -320,6 +339,16 @@ mod tests {
             sq8.iter().map(|score| score.idx).collect::<Vec<_>>(),
             (5..ROWS as u32).step_by(10).collect::<Vec<_>>()
         );
+        // The same rows with FP16 scores, as a full read scores them.
+        let fp16 = index.refine_rows(ROWS, &location, &fifth).await?;
+        assert_eq!(
+            fp16.iter().map(|score| score.idx).collect::<Vec<_>>(),
+            (5..ROWS as u32).step_by(10).collect::<Vec<_>>()
+        );
+        for score in &fp16 {
+            let full = all.iter().find(|full| full.idx == score.idx).unwrap();
+            assert_eq!(full.score, score.score);
+        }
 
         // FP16 scores, sorted by row: L2 distance to [1.0; DIM] is
         // sqrt(DIM) * (1 - r * 0.01), up to FP16 rounding.

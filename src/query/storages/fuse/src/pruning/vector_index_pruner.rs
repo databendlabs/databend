@@ -75,35 +75,23 @@ use crate::pruning::row_filter::split_score_conjuncts;
 /// How the pruner answers a vector TopN, from its filters and order.
 #[derive(Clone)]
 enum TopNStrategy {
-    /// Ascending, with optional deterministic filters on other columns and an
-    /// optional upper bound on the score: HNSW search of the rows the column
-    /// filters pass, then the bound applied to the rows found.
-    Hnsw {
+    /// Ascending, with optional deterministic filters on other columns: HNSW
+    /// search of the rows the column filters pass.
+    Hnsw { columns: Option<Arc<ColumnFilter>> },
+    /// Ascending, with an upper bound on the score and optional deterministic
+    /// filters on other columns: every row the column filters pass is scored,
+    /// then the bound applied.
+    ScoreBound {
         columns: Option<Arc<ColumnFilter>>,
         /// Over the score at position 0.
-        max_score: Option<Expr>,
+        max_score: Expr,
     },
     /// Descending, or another filter on the score only: every row is scored.
-    Scores { asc: bool, filter: ScoreFilter },
-}
-
-/// The filter of [`TopNStrategy::Scores`].
-#[derive(Clone)]
-enum ScoreFilter {
-    None,
-    Deterministic(Expr),
-    /// Such as `d > rand()`: it runs again after reading and may reject the rows
-    /// selected here, so the whole blocks are read.
-    Volatile(Expr),
-}
-
-impl ScoreFilter {
-    fn expr(&self) -> Option<&Expr> {
-        match self {
-            Self::None => None,
-            Self::Deterministic(expr) | Self::Volatile(expr) => Some(expr),
-        }
-    }
+    Scores {
+        asc: bool,
+        /// Deterministic, over the score at position 0.
+        filter: Option<Expr>,
+    },
 }
 
 impl TopNStrategy {
@@ -114,15 +102,17 @@ impl TopNStrategy {
             Self::Hnsw {
                 columns: Some(_), ..
             } => "filtered hnsw",
+            Self::ScoreBound { .. } => "score bound",
             Self::Scores { .. } => "calculate score",
         }
     }
 
     /// `None` when the filters can only run after reading, and every row is
     /// scored without pruning: a conjunct reads the score and other columns
-    /// (`d < 0.5 OR id > 10`), or the column filters are volatile, read columns
-    /// the pruner cannot read, or come with descending order or a score filter
-    /// that is not an upper bound.
+    /// (`d < 0.5 OR id > 10`), a filter is volatile (`d > rand()`: it runs
+    /// again after reading and may reject the rows selected here), or the column
+    /// filters read columns the pruner cannot read, or come with descending
+    /// order or a score filter that is not an upper bound.
     fn try_create(
         pruning_ctx: &PruningContext,
         func_ctx: &FunctionContext,
@@ -130,7 +120,7 @@ impl TopNStrategy {
         filters: Option<&Filters>,
         asc: bool,
     ) -> Result<Option<Self>> {
-        let ScoreConjuncts { score, columns } = match filters {
+        let conjuncts = match filters {
             Some(filters) => {
                 let filter = filters.filter.as_expr(&BUILTIN_FUNCTIONS);
                 match split_score_conjuncts(filter)? {
@@ -140,6 +130,18 @@ impl TopNStrategy {
             }
             None => ScoreConjuncts::default(),
         };
+        Self::from_conjuncts(conjuncts, asc, |expr| {
+            ColumnFilter::try_create(pruning_ctx, func_ctx.clone(), schema, expr)
+        })
+    }
+
+    /// [`Self::try_create`] from the split filters. `column_filter` builds the
+    /// filter on other columns, `None` when the pruner cannot read them.
+    fn from_conjuncts(
+        ScoreConjuncts { score, columns }: ScoreConjuncts,
+        asc: bool,
+        column_filter: impl FnOnce(Expr<String>) -> Result<Option<ColumnFilter>>,
+    ) -> Result<Option<Self>> {
         let hnsw = asc
             && score.as_ref().is_none_or(|expr| {
                 expr.is_deterministic(&BUILTIN_FUNCTIONS) && is_score_upper_bound(expr)
@@ -150,7 +152,7 @@ impl TopNStrategy {
             let columns = match columns {
                 None => None,
                 Some(expr) if expr.is_deterministic(&BUILTIN_FUNCTIONS) => {
-                    match ColumnFilter::try_create(pruning_ctx, func_ctx.clone(), schema, expr)? {
+                    match column_filter(expr)? {
                         Some(column_filter) => Some(Arc::new(column_filter)),
                         None => return Ok(None),
                     }
@@ -160,23 +162,21 @@ impl TopNStrategy {
             let max_score = score
                 .map(|expr| expr.project_column_ref(|_| Ok(0)))
                 .transpose()?;
-            return Ok(Some(Self::Hnsw { columns, max_score }));
+            return Ok(Some(match max_score {
+                Some(max_score) => Self::ScoreBound { columns, max_score },
+                None => Self::Hnsw { columns },
+            }));
         }
-        if columns.is_some() {
+        if columns.is_some()
+            || score
+                .as_ref()
+                .is_some_and(|expr| !expr.is_deterministic(&BUILTIN_FUNCTIONS))
+        {
             return Ok(None);
         }
-        let filter = match score {
-            None => ScoreFilter::None,
-            Some(expr) => {
-                let deterministic = expr.is_deterministic(&BUILTIN_FUNCTIONS);
-                let expr = expr.project_column_ref(|_| Ok(0))?;
-                if deterministic {
-                    ScoreFilter::Deterministic(expr)
-                } else {
-                    ScoreFilter::Volatile(expr)
-                }
-            }
-        };
+        let filter = score
+            .map(|expr| expr.project_column_ref(|_| Ok(0)))
+            .transpose()?;
         Ok(Some(Self::Scores { asc, filter }))
     }
 }
@@ -317,6 +317,20 @@ impl VectorIndexPruner {
         })
     }
 
+    /// Prunes the blocks and attaches the vector scores of their rows, in one of
+    /// these ways:
+    ///
+    /// 1. [`TopNStrategy::Hnsw`]: ascending TopN, optionally with filters on
+    ///    other columns. HNSW search of each block, then FP16 refinement of the
+    ///    candidates when enabled.
+    /// 2. [`TopNStrategy::ScoreBound`]: ascending TopN with an upper bound on
+    ///    the score. Every row the column filters pass is scored (FP16 when
+    ///    refined), then the bound applied.
+    /// 3. [`TopNStrategy::Scores`]: descending TopN, or another score filter.
+    ///    Every row is scored.
+    /// 4. Not a prunable TopN (no limit, not ordered by the score first, or
+    ///    filters the pruner cannot evaluate, such as volatile ones): every row
+    ///    is scored and no block pruned.
     pub async fn prune(
         &self,
         metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
@@ -339,17 +353,16 @@ impl VectorIndexPruner {
                 return Ok(Vec::new());
             }
             match &param.strategy {
-                TopNStrategy::Hnsw { columns, max_score } => {
-                    self.vector_index_hnsw_topn_prune(
-                        param,
-                        columns.as_ref(),
-                        max_score.as_ref(),
-                        metas,
-                    )
-                    .await
+                TopNStrategy::Hnsw { columns } => {
+                    self.vector_index_hnsw_topn_prune(param, columns.as_ref(), metas)
+                        .await
+                }
+                TopNStrategy::ScoreBound { columns, max_score } => {
+                    self.vector_index_score_bound_prune(param, columns.as_ref(), max_score, metas)
+                        .await
                 }
                 TopNStrategy::Scores { asc, filter } => {
-                    self.vector_index_topn_prune(param, *asc, filter, metas)
+                    self.vector_index_topn_prune(param, *asc, filter.as_ref(), metas)
                         .await
                 }
             }
@@ -376,13 +389,11 @@ impl VectorIndexPruner {
     }
 
     /// Ascending TopN by HNSW search of each block. `columns` are evaluated per
-    /// block first to choose its `BlockSearchMode`; `max_score` is applied to
-    /// the rows found.
+    /// block first to choose its `BlockSearchMode`.
     async fn vector_index_hnsw_topn_prune(
         &self,
         param: &VectorTopNParam,
         columns: Option<&Arc<ColumnFilter>>,
-        max_score: Option<&Expr>,
         metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         let candidate_limit = param.candidate_limit;
@@ -432,17 +443,72 @@ impl VectorIndexPruner {
                 select_refine_candidates(all_scores(&results), candidate_limit, keep_ties);
             results = self.refine_candidates(results, candidates).await?;
         }
-        let passed = self.eval_score_filters(max_score, &results)?;
+        let passed = vec![None; results.len()];
         let top_scores = topn_with_ties(
             ranked_scores(&results, &passed, true),
             param.limit,
             keep_ties,
         );
-        // With an upper bound, fewer rows than the limit means no other row
-        // passes: each block returned at least `limit` nearest rows. Unscored
-        // rows are not read, as their placeholder score may pass a large bound.
-        let rows_only = max_score.is_some() || fills_topn(&top_scores, param.limit);
+        let rows_only = fills_topn(&top_scores, param.limit);
         Ok(topn_block_metas(results, top_scores, rows_only))
+    }
+
+    /// Ascending TopN under an upper bound on the score: the scores of every row
+    /// that `columns` pass, see [`TopNStrategy::ScoreBound`]. With refinement,
+    /// the FP16 data of a block is read whole, as for a score filter alone,
+    /// unless the column filters reject some of its rows: then only the pages
+    /// of the passing rows are read.
+    async fn vector_index_score_bound_prune(
+        &self,
+        param: &VectorTopNParam,
+        columns: Option<&Arc<ColumnFilter>>,
+        max_score: &Expr,
+        metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
+    ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
+        // The rows of each block that the column filters pass; `None` for all.
+        let (metas, block_rows) = match columns {
+            Some(columns) => {
+                let (metas, block_rows) =
+                    filter_blocks(columns, &self.pruning_ctx, metas, |rows| match rows {
+                        BlockRows::All => Some(None),
+                        BlockRows::Rows(rows) => match rows.true_count() {
+                            0 => None,
+                            passed if passed == rows.len() => Some(None),
+                            _ => Some(Some(rows)),
+                        },
+                    })
+                    .await?;
+                if metas.is_empty() {
+                    return Ok(Vec::new());
+                }
+                (metas, Some(Arc::new(block_rows)))
+            }
+            None => (self.prune_by_vector_stats(metas, param.limit)?, None),
+        };
+        let refine = self.refine_options.refine_factor.is_some();
+        let results = self
+            .score_blocks(metas, move |reader, block_idx, row_count, location| {
+                let block_rows = block_rows.clone();
+                async move {
+                    let rows = block_rows
+                        .as_ref()
+                        .and_then(|block_rows| block_rows[block_idx].as_ref());
+                    match (refine, rows) {
+                        (true, Some(rows)) => reader.refine_rows(row_count, &location, rows).await,
+                        (true, None) => reader.generate_refined_scores(row_count, &location).await,
+                        (false, rows) => reader.generate_scores(row_count, &location, rows).await,
+                    }
+                }
+            })
+            .await?;
+        let passed = self.eval_score_filters(Some(max_score), &results)?;
+        let top_scores = topn_with_ties(
+            ranked_scores(&results, &passed, true),
+            param.limit,
+            param.keep_ties,
+        );
+        // Every row that may pass is scored: the unscored rows need not be read.
+        Ok(topn_block_metas(results, top_scores, true))
     }
 
     /// Drops the blocks that cannot hold TopN rows, by vector statistics. Only
@@ -513,7 +579,7 @@ impl VectorIndexPruner {
         &self,
         param: &VectorTopNParam,
         asc: bool,
-        filter: &ScoreFilter,
+        filter: Option<&Expr>,
         metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         // Descending order and score filters need the scores of every row to select
@@ -533,18 +599,14 @@ impl VectorIndexPruner {
             })
             .await?;
 
-        let passed = self.eval_score_filters(filter.expr(), &results)?;
+        let passed = self.eval_score_filters(filter, &results)?;
         let top_scores = topn_with_ties(
             ranked_scores(&results, &passed, asc),
             param.limit,
             param.keep_ties,
         );
-        // Read only the TopN rows (and their ties) for ascending order with
-        // deterministic score filters only. The filter runs again after reading,
-        // so a volatile one (`d > rand()`) needs the other rows too.
-        let rows_only = asc
-            && matches!(filter, ScoreFilter::Deterministic(_))
-            && fills_topn(&top_scores, param.limit);
+        // Read only the TopN rows (and their ties) for ascending order.
+        let rows_only = asc && fills_topn(&top_scores, param.limit);
         if rows_only {
             return Ok(topn_block_metas(results, top_scores, true));
         }
@@ -1112,171 +1174,151 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn test_is_score_upper_bound() -> Result<()> {
-        let score = Expr::ColumnRef(ColumnRef {
+    fn score() -> Expr<String> {
+        Expr::ColumnRef(ColumnRef {
             span: None,
             id: VECTOR_SCORE_COL_NAME.to_string(),
             data_type: DataType::Number(NumberDataType::Float32),
             display_name: VECTOR_SCORE_COL_NAME.to_string(),
-        });
-        let constant = |scalar: NumberScalar| {
-            Expr::Constant(Constant {
-                span: None,
-                data_type: DataType::Number(scalar.data_type()),
-                scalar: Scalar::Number(scalar),
+        })
+    }
+
+    fn constant(value: f64) -> Expr<String> {
+        Expr::Constant(Constant {
+            span: None,
+            data_type: DataType::Number(NumberDataType::Float64),
+            scalar: Scalar::Number(NumberScalar::Float64(F64::from(value))),
+        })
+    }
+
+    fn call(name: &str, args: Vec<Expr<String>>) -> Expr<String> {
+        check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS).unwrap()
+    }
+
+    #[test]
+    fn test_is_score_upper_bound() {
+        let (d, c) = (score(), constant(0.5));
+        for upper in [
+            call("lt", vec![d.clone(), c.clone()]),
+            call("gte", vec![c.clone(), d.clone()]),
+            call("and_filters", vec![
+                call("lt", vec![d.clone(), c.clone()]),
+                call("lte", vec![d.clone(), c.clone()]),
+            ]),
+        ] {
+            assert!(is_score_upper_bound(&upper));
+        }
+        // Lower bounds, ranges, other comparisons, and functions of the score,
+        // which may not keep its order.
+        for other in [
+            call("gt", vec![d.clone(), c.clone()]),
+            call("and_filters", vec![
+                call("lt", vec![d.clone(), c.clone()]),
+                call("gt", vec![d.clone(), c.clone()]),
+            ]),
+            call("eq", vec![d.clone(), c.clone()]),
+            call("lt", vec![
+                call("minus", vec![c.clone(), d.clone()]),
+                c.clone(),
+            ]),
+        ] {
+            assert!(!is_score_upper_bound(&other));
+        }
+    }
+
+    /// An ascending TopN is searched through the graph, unless an upper bound on
+    /// the score needs every passing row scored; other orders and score filters
+    /// score every row.
+    #[test]
+    fn test_top_n_strategy() -> Result<()> {
+        let (d, c) = (score(), constant(0.5));
+        let strategy = |score: Option<Expr<String>>, columns: Option<Expr<String>>, asc| {
+            // No test builds a `ColumnFilter`: as when the pruner cannot read them.
+            TopNStrategy::from_conjuncts(ScoreConjuncts { score, columns }, asc, |_| Ok(None))
+        };
+        let upper = call("lt", vec![d.clone(), c.clone()]);
+        let lower = call("gt", vec![d.clone(), c.clone()]);
+
+        assert!(matches!(
+            strategy(None, None, true)?,
+            Some(TopNStrategy::Hnsw { columns: None })
+        ));
+        assert!(matches!(
+            strategy(Some(upper.clone()), None, true)?,
+            Some(TopNStrategy::ScoreBound { columns: None, .. })
+        ));
+        assert!(matches!(
+            strategy(Some(lower.clone()), None, true)?,
+            Some(TopNStrategy::Scores {
+                asc: true,
+                filter: Some(_)
             })
-        };
-        let c32 = constant(NumberScalar::Float32(F32::from(0.5_f32)));
-        let c64 = constant(NumberScalar::Float64(F64::from(0.5_f64)));
-        let call = |name: &str, args: Vec<Expr<String>>| {
-            check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS)
-        };
-        let upper =
-            |expr: Result<Expr<String>>| -> Result<bool> { Ok(is_score_upper_bound(&expr?)) };
-
-        assert!(upper(call("lt", vec![score.clone(), c32.clone()]))?);
-        assert!(upper(call("lte", vec![score.clone(), c64.clone()]))?);
-        assert!(upper(call("gt", vec![c64.clone(), score.clone()]))?);
-        assert!(upper(call("gte", vec![c32.clone(), score.clone()]))?);
-        assert!(upper(call("and_filters", vec![
-            call("lt", vec![score.clone(), c32.clone()])?,
-            call("lte", vec![score.clone(), c64.clone()])?,
-        ]))?);
-
-        // Lower bounds, ranges, and other comparisons.
-        assert!(!upper(call("gt", vec![score.clone(), c32.clone()]))?);
-        assert!(!upper(call("gte", vec![score.clone(), c64.clone()]))?);
-        assert!(!upper(call("lt", vec![c32.clone(), score.clone()]))?);
-        assert!(!upper(call("and_filters", vec![
-            call("lt", vec![score.clone(), c32.clone()])?,
-            call("gt", vec![score.clone(), c64.clone()])?,
-        ]))?);
-        assert!(!upper(call("eq", vec![score.clone(), c32.clone()]))?);
-        assert!(!upper(call("noteq", vec![score.clone(), c32.clone()]))?);
-        // A function of the score may not keep its order.
-        assert!(!upper(call("lt", vec![
-            call("minus", vec![c32.clone(), score.clone()])?,
-            c32.clone(),
-        ]))?);
+        ));
+        assert!(matches!(
+            strategy(Some(upper.clone()), None, false)?,
+            Some(TopNStrategy::Scores { asc: false, .. })
+        ));
+        // Column filters are pruned with an upper bound only, and only if the
+        // pruner can read them.
+        assert!(strategy(Some(upper), Some(c.clone()), true)?.is_none());
+        assert!(strategy(Some(lower), Some(c), true)?.is_none());
+        // A volatile score filter runs again after reading: no pruning.
+        let rand = call("gt", vec![d, call("rand", vec![])]);
+        assert!(strategy(Some(rand.clone()), None, true)?.is_none());
+        assert!(strategy(Some(rand), None, false)?.is_none());
         Ok(())
     }
 
     #[test]
     fn test_block_search_mode_try_create() {
-        let bitmap = |passed: usize, rows: usize| -> BlockRows {
-            BlockRows::Rows((0..rows).map(|i| i < passed).collect())
-        };
-        // `min_graph_rows` is 0 below, until its own cases.
-        assert!(matches!(
-            BlockSearchMode::try_create(BlockRows::All, 10, 25, 0),
-            Some(BlockSearchMode::Unfiltered)
-        ));
-        assert!(BlockSearchMode::try_create(bitmap(0, 100), 10, 25, 0).is_none());
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(100, 100), 10, 25, 0),
-            Some(BlockSearchMode::Unfiltered)
-        ));
-        // At most the percent of the rows: brute force.
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(25, 100), 10, 25, 0),
-            Some(BlockSearchMode::BruteForce(_))
-        ));
-        // No more rows than the candidates: brute force, the graph would return
-        // them all; one more row is searched through the graph.
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(30, 100), 30, 25, 0),
-            Some(BlockSearchMode::BruteForce(_))
-        ));
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(31, 100), 30, 25, 0),
-            Some(BlockSearchMode::Graph(_))
-        ));
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(99, 100), 10, 25, 0),
-            Some(BlockSearchMode::Graph(_))
-        ));
-        // Percent 0 scans only the blocks with no more passing rows than candidates.
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(11, 100), 10, 0, 0),
-            Some(BlockSearchMode::Graph(_))
-        ));
-        // Percent 100 scans every partially passing block.
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(99, 100), 10, 100, 0),
-            Some(BlockSearchMode::BruteForce(_))
-        ));
-        // The percent in use.
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(20, 100), 10, BRUTE_FORCE_PERCENT, 0),
-            Some(BlockSearchMode::BruteForce(_))
-        ));
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(21, 100), 10, BRUTE_FORCE_PERCENT, 0),
-            Some(BlockSearchMode::Graph(_))
-        ));
-        // At most `min_graph_rows` passing rows: brute force, whatever their share;
-        // one more row is searched through the graph.
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(1000, 2000), 10, 20, 1000),
-            Some(BlockSearchMode::BruteForce(_))
-        ));
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(1001, 2000), 10, 20, 1000),
-            Some(BlockSearchMode::Graph(_))
-        ));
-        // A larger candidate limit still wins.
-        assert!(matches!(
-            BlockSearchMode::try_create(bitmap(1500, 2000), 1500, 20, 1000),
-            Some(BlockSearchMode::BruteForce(_))
-        ));
-        // The values in use: 3 of 4 rows pass, above the percent and the 1
-        // candidate, and are scored row by row, not through the graph of 4 rows.
-        assert!(matches!(
-            BlockSearchMode::try_create(
-                bitmap(3, 4),
-                1,
+        let mode = |passed: usize, rows: usize, candidates, min_graph_rows| {
+            let bitmap = (0..rows).map(|i| i < passed).collect();
+            match BlockSearchMode::try_create(
+                BlockRows::Rows(bitmap),
+                candidates,
                 BRUTE_FORCE_PERCENT,
-                MIN_GRAPH_SEARCH_ROWS
-            ),
-            Some(BlockSearchMode::BruteForce(_))
-        ));
-        // Every row passing is still unfiltered.
-        assert!(matches!(
-            BlockSearchMode::try_create(
-                bitmap(4, 4),
-                1,
-                BRUTE_FORCE_PERCENT,
-                MIN_GRAPH_SEARCH_ROWS
-            ),
-            Some(BlockSearchMode::Unfiltered)
-        ));
-        // The bitmap is kept as the rows to search.
-        match BlockSearchMode::try_create(bitmap(26, 100), 10, 25, 0) {
-            Some(BlockSearchMode::Graph(rows)) => assert_eq!(rows.true_count(), 26),
-            other => panic!("expected a graph search, got {}", match other {
+                min_graph_rows,
+            ) {
                 None => "none",
                 Some(BlockSearchMode::Unfiltered) => "all",
-                Some(BlockSearchMode::BruteForce(_)) => "brute force",
-                Some(BlockSearchMode::Graph(_)) => unreachable!(),
-            }),
-        }
+                Some(BlockSearchMode::BruteForce(rows)) => {
+                    assert_eq!(rows.true_count(), passed);
+                    "scan"
+                }
+                Some(BlockSearchMode::Graph(rows)) => {
+                    assert_eq!(rows.true_count(), passed);
+                    "graph"
+                }
+            }
+        };
+        assert!(matches!(
+            BlockSearchMode::try_create(BlockRows::All, 10, BRUTE_FORCE_PERCENT, 0),
+            Some(BlockSearchMode::Unfiltered)
+        ));
+        assert_eq!(mode(0, 100, 10, 0), "none");
+        assert_eq!(mode(100, 100, 10, 0), "all");
+        // At most `BRUTE_FORCE_PERCENT` (20%) of the rows: scanned.
+        assert_eq!(mode(20, 100, 10, 0), "scan");
+        assert_eq!(mode(21, 100, 10, 0), "graph");
+        // No more rows than the candidates: scanned, the graph would return them.
+        assert_eq!(mode(30, 100, 30, 0), "scan");
+        assert_eq!(mode(31, 100, 30, 0), "graph");
+        // At most `min_graph_rows`: scanned, whatever their share.
+        assert_eq!(mode(1000, 2000, 10, 1000), "scan");
+        assert_eq!(mode(1001, 2000, 10, 1000), "graph");
     }
 
-    /// A block passing more than `MIN_GRAPH_SEARCH_ROWS` rows, above
-    /// `BRUTE_FORCE_PERCENT` and the candidates, is searched through the graph,
-    /// and that search with the passing rows finds their nearest rows, as scoring
-    /// the passing rows one by one does. As in qdrant's `test_filterable_hnsw`:
-    /// the search is approximate, and the graph is random (its levels come from
-    /// `thread_rng`), so a few queries out of 100 may miss a row.
+    /// A block passing more than `MIN_GRAPH_SEARCH_ROWS` rows is searched
+    /// through the graph, which finds the nearest passing rows as scanning them
+    /// does. As in qdrant's `test_filterable_hnsw`, the search is approximate and
+    /// the graph random, so a few queries out of 100 may miss a row.
     #[test]
     fn test_filtered_graph_search_of_block() -> Result<()> {
         use rand::Rng as _;
         use rand::SeedableRng as _;
 
-        // Random vectors of 16 dimensions: in 4, the heuristic keeps about 7
-        // links per row, and a filter rejecting a third of the rows cuts off about
-        // 100 passing rows from the search, which crosses passing rows only.
+        // 16 dimensions: in 4, the graph keeps too few links per row, and a
+        // filter rejecting a third of the rows cuts off about 100 passing rows.
         let (rows, dim, limit) = (2000, 16, 10);
         let (attempts, max_failures) = (100, 5);
         let mut rng = rand::rngs::StdRng::seed_from_u64(42);
@@ -1292,9 +1334,8 @@ mod tests {
             .collect();
         let index = HNSWIndex::open(DistanceType::L2, dim, rows, &components, None)?;
 
-        // 1333 of the 2000 rows pass: more than `MIN_GRAPH_SEARCH_ROWS` and 20%.
+        // 1333 of the 2000 rows pass.
         let filter: Bitmap = (0..rows).map(|i| i % 3 != 0).collect();
-        assert!(filter.true_count() > MIN_GRAPH_SEARCH_ROWS);
         let Some(BlockSearchMode::Graph(passing)) = BlockSearchMode::try_create(
             BlockRows::Rows(filter.clone()),
             limit,

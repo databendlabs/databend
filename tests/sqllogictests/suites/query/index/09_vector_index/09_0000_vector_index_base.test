@@ -412,6 +412,38 @@ SETTINGS (vector_refine_factor = 1) SELECT id, l2_distance(embedding,[1,0,0,0]::
 ----
 3 1.5
 
+# With refinement, an upper bound on the score is applied to the FP16 scores of
+# every row: the SQ8 candidates may rank a passing row after a failing one. The
+# row 3 outlier sets the SQ8 step to 100/127, and codes are floored: from
+# [0,0,0,0], row 1 codes as [0,0,0,0] (SQ8 distance 0) and row 2 as [1,0,0,0],
+# while with FP16 row 1 is at 1.10 and row 2 at 0.79. Refining only the 1 * 1
+# candidate, row 1, would fail `d < 0.9` and find nothing.
+statement ok
+CREATE TABLE t_refine_bound(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_refine_bound VALUES (1,[0.78,0.78,0,0]), (2,[0.79,0,0,0]), (3,[100,0,0,0])
+
+query IR
+SETTINGS (vector_refine_factor = 1) SELECT id, round(l2_distance(embedding,[0,0,0,0]::Vector(4)),2) AS d FROM t_refine_bound WHERE l2_distance(embedding,[0,0,0,0]::Vector(4)) < 0.9 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 1
+----
+2 0.79
+
+# The same with a column filter passing rows 1 and 2 only: the passing rows are
+# scored with FP16 data.
+query IR
+SETTINGS (vector_refine_factor = 1) SELECT id, round(l2_distance(embedding,[0,0,0,0]::Vector(4)),2) AS d FROM t_refine_bound WHERE id < 3 AND l2_distance(embedding,[0,0,0,0]::Vector(4)) < 0.9 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 1
+----
+2 0.79
+
+# Without refinement, SQ8 scores rank and filter alike: row 1 is at 0.
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_refine_bound WHERE l2_distance(embedding,[0,0,0,0]::Vector(4)) < 0.9 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 2
+----
+1
+2
+
 # Descending TopN and a lower-bound filter read only the refined candidates: one
 # block of 4 rows, more than the candidates (2 with the default factor, 1 with
 # factor 1). Rows that were not refined must not be returned.
@@ -475,9 +507,9 @@ SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows WHE
 5 2.0
 3 3.0
 
-# A volatile score filter runs again after reading, so the whole block is read:
-# rows that pass the first evaluation may fail the second, and the other rows of
-# the block replace them. The distances 0.5 + id / 1024 of the 30 rows (one block)
+# A volatile score filter runs again after reading, so the TopN is not pruned and
+# every row is scored: rows that pass a first evaluation may fail the second, and
+# other rows replace them. The distances 0.5 + id / 1024 of the 30 rows (one block)
 # pass `d > rand()` about half of the time.
 statement ok
 CREATE TABLE t_topn_rows_rand(id Int NOT NULL, embedding Vector(4) NOT NULL,
@@ -692,10 +724,11 @@ SELECT id FROM t_filter WHERE id % 4 <> 0 ORDER BY l2_distance(embedding,[0,0,0,
 3
 5
 
-# An upper bound on the score with filters on other columns, joined by AND: HNSW
-# search of the rows the column filters pass, then the bound kept on the rows
-# found. When fewer rows than the limit pass, only they are output. Tags: a = 1 4
-# 6 9 11, b = 2 5 8 10; the distance of a row is its id.
+# An upper bound on the score with filters on other columns, joined by AND: the
+# rows the column filters pass are scored (FP16 with refinement, as here; SQ8
+# without), then the bound kept on them. When fewer rows than the limit pass,
+# only they are output. Tags: a = 1 4 6 9 11, b = 2 5 8 10; the distance of a row
+# is its id.
 query I
 SELECT id FROM t_filter WHERE tag = 'a' AND l2_distance(embedding,[0,0,0,0]::Vector(4)) < 7.5 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 10
 ----
