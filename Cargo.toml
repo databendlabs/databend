@@ -580,11 +580,21 @@ codegen-units = 1          ## better performance see below comment
 ## select sum(number) from numbers_mt(10000000000); ~ 3x performance
 ## select max(number) from numbers_mt(10000000000); ~ 3x performance
 
+# Dev (PR) CI only. Main, nightly, release, PR images and benchmarks use `release`.
+# No ThinLTO and 16 codegen units: about 6x faster to build than `release`, and sqllogic
+# suites run 3-8% slower. LTO-only issues surface in Main after merge.
 [profile.ci]
 inherits = "release"
 overflow-checks = true
 incremental = false
 debug-assertions = true
+lto = false
+codegen-units = 16
+
+# Package entries inherited from `release` take precedence over the profile-wide value.
+[profile.ci.package]
+databend-query = { codegen-units = 16 }
+databend-binaries = { codegen-units = 16 }
 
 # Service / entrypoint crates: no hot vectorized kernels live here (those stay at
 # codegen-units = 1 above). Single-unit codegen of databend-query (~19 min) and
