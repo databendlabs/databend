@@ -1212,6 +1212,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             },
             eval: FunctionEval::Scalar {
                 calc_domain: domain_evaluator(|_, args_domain| match &args_domain[0] {
+                    domain if variant_encode_may_fail(domain) => FunctionDomain::MayThrow,
                     Domain::Nullable(nullable_domain) => {
                         FunctionDomain::Domain(Domain::Nullable(NullableDomain {
                             has_null: nullable_domain.has_null,
@@ -1265,10 +1266,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_1_arg::<GenericType<0>, VariantType, _, _>(
         "try_to_variant",
         |_, domain| {
-            let has_null = match domain {
-                Domain::Nullable(nullable_domain) => nullable_domain.has_null,
-                _ => false,
-            };
+            // Values beyond the JSONB limits become NULL.
+            let has_null = variant_encode_may_fail(domain)
+                || match domain {
+                    Domain::Nullable(nullable_domain) => nullable_domain.has_null,
+                    _ => false,
+                };
             FunctionDomain::Domain(NullableDomain {
                 has_null,
                 value: Some(Box::new(())),
@@ -2964,6 +2967,32 @@ pub fn register(registry: &mut FunctionRegistry) {
             }
         })
         .register();
+}
+
+/// Whether encoding a value in `domain` as JSONB can exceed the JSONB limits.
+/// Only fixed-size scalars and empty arrays or maps are known to fit. Domains
+/// without detail, such as variant, binary or geometry, are assumed to fail.
+fn variant_encode_may_fail(domain: &Domain) -> bool {
+    match domain {
+        Domain::Number(_)
+        | Domain::Decimal(_)
+        | Domain::Boolean(_)
+        | Domain::Timestamp(_)
+        | Domain::TimestampTz(_)
+        | Domain::Date(_)
+        | Domain::Interval(_)
+        | Domain::Array(None)
+        | Domain::Map(None) => false,
+        Domain::Nullable(nullable_domain) => nullable_domain
+            .value
+            .as_ref()
+            .is_some_and(|value| variant_encode_may_fail(value)),
+        Domain::String(_)
+        | Domain::Array(Some(_))
+        | Domain::Map(Some(_))
+        | Domain::Tuple(_)
+        | Domain::Undefined => true,
+    }
 }
 
 /// Encodes each row of `col` as JSONB. A row whose value exceeds the JSONB
