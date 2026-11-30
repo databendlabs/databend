@@ -358,10 +358,12 @@ impl RangeIndex {
 }
 
 /// The statistics that stand in for a column a block does not store when the
-/// column's default is NULL, or `None` if the default statistics do as they are.
+/// column's default is NULL, or `None` if the default statistics can be used
+/// as they are.
 ///
-/// A NULL default makes every row of the block null, which is told by the null
-/// count, so it has to be the row count of the block.
+/// With a NULL default every row of the block reads as NULL. Only a null count
+/// equal to the row count shows that, so the null count is set to the row
+/// count of the block.
 fn null_default_statistics(
     stat: &ColumnStatistics,
     row_count: Option<u64>,
@@ -378,9 +380,10 @@ fn null_default_statistics(
 /// The domain of a column over `row_count` rows, from the statistics of its
 /// leaf columns over those rows.
 ///
-/// A null bound does not restrict the domain on its side. That the rows are
-/// all NULL is told by the null count of the column being the row count,
-/// never by its bounds alone, so it takes a known `row_count` to conclude it.
+/// A null bound is an unknown bound. A null string max leaves the domain open
+/// above; any other null bound leaves the domain unrestricted. The rows are
+/// taken as all NULL only when the null count of the column equals a known
+/// `row_count`, never from null bounds alone.
 pub fn statistics_to_domain(
     mut stats: Vec<&ColumnStatistics>,
     data_type: &DataType,

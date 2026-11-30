@@ -311,7 +311,7 @@ impl RuntimeTopNBoundary {
     ///
     /// `stat` holds the statistics of the sort column over the `row_count`
     /// rows of a block or a segment. A null bound is an unknown bound, which
-    /// excludes nothing. That the rows are all NULL is told by
+    /// excludes nothing. Whether the rows are all NULL is decided by
     /// [`ColumnStatistics::is_all_null`], which takes a known `row_count`,
     /// never by null bounds alone: a segment summary may not cover the blocks
     /// that have no statistics for the column.
@@ -327,7 +327,8 @@ impl RuntimeTopNBoundary {
             return false;
         }
 
-        // The null rows left sort after the boundary, which is never null.
+        // Null rows get here only under NULLS LAST, where they sort after the
+        // boundary, which is never null.
         if row_count.is_some_and(|row_count| stat.is_all_null(row_count)) {
             return true;
         }
@@ -688,7 +689,7 @@ mod tests {
         // All-null blocks sort entirely after the boundary.
         let all_null = bounds(Scalar::Null, Scalar::Null, 7);
         assert!(nulls_last.boundary_excludes(&all_null, Some(7)));
-        // Null bounds alone do not tell that the rows are all NULL: the row
+        // Null bounds alone do not show that the rows are all NULL: the row
         // count may be unknown, or the statistics may not cover every row.
         assert!(!nulls_last.boundary_excludes(&all_null, None));
         assert!(!nulls_last.boundary_excludes(&all_null, Some(8)));

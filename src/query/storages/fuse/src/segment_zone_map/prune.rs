@@ -121,10 +121,12 @@ async fn dropped_paths(
 /// The range pruning input for statistics read from a zone map, be it a row or
 /// the bounds of a row group.
 ///
-/// The file does not record row counts. It stores null bounds only for a column
-/// that is entirely NULL, though, and the null count of such a column is the
-/// row count of its segment; over a row group it is the greatest one, which
-/// every entirely NULL column of the group shares.
+/// The file does not record row counts. Its writer stores null bounds only for
+/// a column that is entirely NULL, though, and the null count of such a column
+/// is the row count of its segment; over a row group it is the greatest one,
+/// which every entirely NULL column of the group shares. This relies on the
+/// writer: a file written before it checked null bounds against the row count
+/// is not handled.
 fn range_input(stats: &StatisticsOfColumns) -> RangeIndexInput<'_> {
     let row_count = stats
         .values()

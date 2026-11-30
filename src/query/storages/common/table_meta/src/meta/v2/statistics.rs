@@ -441,11 +441,11 @@ impl ColumnStatistics {
 
     /// Whether the `row_count` rows these statistics cover are all NULL.
     ///
-    /// Null bounds alone do not tell. They say that the rows hold no non-null
-    /// value of a leaf column, which is as true of the elements of empty
-    /// arrays and of a field of NULL tuples. The null count tells, and only
-    /// where it counts rows; the statistics of Array and Map elements count
-    /// elements instead.
+    /// Null bounds alone are not enough. They only say that the rows hold no
+    /// non-null value of a leaf column, which is also true of the elements of
+    /// empty arrays and of a field of NULL tuples. The null count decides, and
+    /// only where it counts rows; the statistics of Array and Map elements
+    /// count elements instead.
     pub fn is_all_null(&self, row_count: u64) -> bool {
         self.null_count == row_count && self.min.is_null() && self.max.is_null()
     }

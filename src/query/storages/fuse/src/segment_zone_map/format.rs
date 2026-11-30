@@ -24,7 +24,9 @@
 //! an unknown bound, i.e. a null bound of a column that has values, counts as
 //! not usable. A non-NULL `null_count_c` with NULL `min_c`/`max_c` therefore
 //! means the column is entirely NULL in that segment, and `null_count_c` is
-//! then the segment's row count.
+//! then the segment's row count. This is a guarantee of the writer: a file
+//! written before the writer checked null bounds against the row count may
+//! not follow it, and readers do not handle such a file.
 //!
 //! Rows are grouped into row groups of at most [`ROW_GROUP_ROWS`] segments so
 //! that neither the build nor a query has to hold the whole file in memory:
@@ -215,8 +217,8 @@ impl StatColumnBuilder {
     /// Push the statistics of a column over a segment of `row_count` rows.
     ///
     /// Statistics of another type than the column's are as unknown as missing
-    /// ones, and so are statistics with an unknown bound: the file stores null
-    /// bounds only for a column that is entirely NULL.
+    /// ones, and so are statistics with an unknown bound: this writer stores
+    /// null bounds only for a column that is entirely NULL.
     fn push(&mut self, stats: Option<&ColumnStatistics>, row_count: u64) {
         match stats {
             Some(s)

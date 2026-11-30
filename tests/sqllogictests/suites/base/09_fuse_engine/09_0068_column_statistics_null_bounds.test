@@ -3,8 +3,8 @@
 
 # The bounds of column statistics:
 # - a bound that is null on its own is an unknown bound;
-# - that the rows of a column are all NULL is told by its null count, not by
-#   its bounds.
+# - whether the rows of a column are all NULL is decided by its null count,
+#   not by its bounds.
 # Both write paths are exercised in addition to the default pass.
 
 statement ok
@@ -226,7 +226,7 @@ select id from t_string order by id;
 3
 9
 
-# Null bounds alone do not tell that every row is NULL. The summary of the
+# Null bounds alone do not show that every row is NULL. The summary of the
 # compacted segment has null bounds for `k`, from the block of the NULL row,
 # but does not cover the block written before `k` was added, whose row reads
 # as the default.
