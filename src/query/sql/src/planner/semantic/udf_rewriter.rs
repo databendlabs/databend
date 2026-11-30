@@ -26,17 +26,20 @@ use derive_visitor::VisitorMut as StatementVisitorMut;
 use itertools::Itertools;
 
 use crate::ColumnBindingBuilder;
+use crate::ColumnSet;
 use crate::MetadataRef;
 use crate::Symbol;
 use crate::Visibility;
 use crate::optimizer::ir::SExpr;
 use crate::plans::BoundColumnRef;
 use crate::plans::EvalScalar;
+use crate::plans::Join;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::UDFCall;
 use crate::plans::Udf;
+use crate::plans::Visitor;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
 
@@ -53,6 +56,9 @@ pub(crate) struct UdfRewriter {
     /// This is used to reuse already generated derived columns
     udf_functions_index_map: HashMap<String, Symbol>,
     script_udf: bool,
+    /// When set, only the udf functions that read just these columns are rewritten, see
+    /// `rewrite_join`.
+    input_columns: Option<ColumnSet>,
 }
 
 impl UdfRewriter {
@@ -64,6 +70,7 @@ impl UdfRewriter {
             udf_functions_map: Default::default(),
             udf_functions_index_map: Default::default(),
             script_udf,
+            input_columns: None,
         }
     }
 
@@ -103,6 +110,7 @@ impl UdfRewriter {
                 let new_expr = SExpr::create_unary(Arc::new(plan.into()), child_expr);
                 Ok(new_expr)
             }
+            RelOperator::Join(plan) => self.rewrite_join(&s_expr, plan),
             RelOperator::Mutation(mut plan) => {
                 for matched_evaluator in plan.matched_evaluators.iter_mut() {
                     if let Some(condition) = matched_evaluator.condition.as_mut() {
@@ -128,6 +136,72 @@ impl UdfRewriter {
             }
             _ => Ok(s_expr),
         }
+    }
+
+    /// Compute the udf functions of the join conditions below the join, each in the input whose
+    /// columns it reads. A join evaluates its conditions on its inputs, and its keys more than
+    /// once, so a key is then a column of an input, computed once for each row.
+    fn rewrite_join(&mut self, s_expr: &SExpr, mut join: Join) -> Result<SExpr> {
+        let mut children = Vec::with_capacity(2);
+        for child in s_expr.children() {
+            self.input_columns = Some(child.derive_relational_prop()?.output_columns.clone());
+            let result = join
+                .equi_conditions
+                .iter_mut()
+                .flat_map(|condition| [&mut condition.left, &mut condition.right])
+                .chain(join.non_equi_conditions.iter_mut())
+                .try_for_each(|scalar| self.visit(scalar));
+            self.input_columns = None;
+            result?;
+            children.push(self.create_udf_expr(Arc::new(child.clone())));
+        }
+
+        let reads_both_inputs = join
+            .equi_conditions
+            .iter()
+            .flat_map(|condition| [&condition.left, &condition.right])
+            .chain(join.non_equi_conditions.iter())
+            .any(|scalar| self.contains_udf(scalar));
+        if reads_both_inputs {
+            return Err(ErrorCode::SemanticError(
+                "a udf in a join condition must read the columns of only one side of the join",
+            ));
+        }
+        Ok(s_expr
+            .replace_plan(Arc::new(join.into()))
+            .replace_children(children))
+    }
+
+    /// Whether `scalar` still calls a udf function this rewriter computes.
+    fn contains_udf(&self, scalar: &ScalarExpr) -> bool {
+        struct ContainsUdf {
+            script_udf: bool,
+            found: bool,
+        }
+
+        impl<'a> Visitor<'a> for ContainsUdf {
+            fn visit_udf_call(&mut self, udf: &'a UDFCall) -> Result<()> {
+                self.found |= udf.udf_type.match_type(self.script_udf);
+                udf.arguments.iter().try_for_each(|arg| self.visit(arg))
+            }
+        }
+
+        let mut visitor = ContainsUdf {
+            script_udf: self.script_udf,
+            found: false,
+        };
+        visitor.visit(scalar).unwrap();
+        visitor.found
+    }
+
+    /// Whether this rewriter computes `udf` in the current operator.
+    fn is_rewritten(&self, udf: &UDFCall) -> bool {
+        udf.udf_type.match_type(self.script_udf)
+            && self.input_columns.as_ref().is_none_or(|columns| {
+                udf.arguments
+                    .iter()
+                    .all(|arg| arg.used_columns().is_subset(columns))
+            })
     }
 
     fn create_udf_expr(&mut self, mut child_expr: Arc<SExpr>) -> Arc<SExpr> {
@@ -165,7 +239,7 @@ impl<'a> VisitorMut<'a> for UdfRewriter {
         if let ScalarExpr::UDFCall(udf) = expr {
             if let Some(column_ref) = self.udf_functions_map.get(&udf.display_name) {
                 *expr = ScalarExpr::BoundColumnRef(column_ref.clone());
-            } else if udf.udf_type.match_type(self.script_udf) {
+            } else if self.is_rewritten(udf) {
                 return Err(ErrorCode::Internal("Rewrite udf function failed"));
             }
         }
@@ -173,7 +247,7 @@ impl<'a> VisitorMut<'a> for UdfRewriter {
     }
 
     fn visit_udf_call(&mut self, udf: &'a mut UDFCall) -> Result<()> {
-        if !udf.udf_type.match_type(self.script_udf) {
+        if !self.is_rewritten(udf) {
             return Ok(());
         }
         if self.udf_functions_map.contains_key(&udf.display_name) {

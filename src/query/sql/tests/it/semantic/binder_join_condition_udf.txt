@@ -1,0 +1,117 @@
+=== join_key_udf_is_computed_below_the_join ===
+description: A script UDF in a join key is computed below the join on the side it reads, so the key is a column.
+sql: SELECT * FROM l JOIN r ON add_one(l.a) = r.a
+status: ok
+EvalScalar
+├── scalars: [l.a (#0) AS (#0), l.b (#1) AS (#1), r.a (#2) AS (#2), r.b (#3) AS (#3)]
+└── Join(Inner)
+    ├── build keys: [r.a (#2)]
+    ├── probe keys: [add_one(l.a) (#4)]
+    ├── other filters: []
+    ├── Scan
+    │   ├── table: default.r (#1)
+    │   ├── filters: []
+    │   ├── order by: []
+    │   └── limit: NONE
+    └── UdfScript
+        ├── scalars: [add_one(l.a (#0)) AS (#4)]
+        └── EvalScalar
+            ├── scalars: [l.a (#0) AS (#0)]
+            └── Scan
+                ├── table: default.l (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+
+=== join_keys_udf_on_both_sides ===
+description: Each side computes the UDFs of its own keys.
+sql: SELECT * FROM l LEFT JOIN r ON add_one(l.a) = add_one(r.a)
+status: ok
+EvalScalar
+├── scalars: [l.a (#0) AS (#0), l.b (#1) AS (#1), r.a (#2) AS (#2), r.b (#3) AS (#3)]
+└── Join(Left)
+    ├── build keys: [add_one(r.a) (#5)]
+    ├── probe keys: [add_one(l.a) (#4)]
+    ├── other filters: []
+    ├── UdfScript
+    │   ├── scalars: [add_one(r.a (#2)) AS (#5)]
+    │   └── EvalScalar
+    │       ├── scalars: [r.a (#2) AS (#2)]
+    │       └── Scan
+    │           ├── table: default.r (#1)
+    │           ├── filters: []
+    │           ├── order by: []
+    │           └── limit: NONE
+    └── UdfScript
+        ├── scalars: [add_one(l.a (#0)) AS (#4)]
+        └── EvalScalar
+            ├── scalars: [l.a (#0) AS (#0)]
+            └── Scan
+                ├── table: default.l (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+
+=== join_condition_udf_of_one_side ===
+description: A UDF in another join condition that reads one side is computed below the join too.
+sql: SELECT * FROM l FULL JOIN r ON l.a = r.a AND add_one(r.b) > l.b
+status: ok
+EvalScalar
+├── scalars: [l.a (#0) AS (#0), l.b (#1) AS (#1), r.a (#2) AS (#2), r.b (#3) AS (#3)]
+└── Join(Full)
+    ├── build keys: [r.a (#2)]
+    ├── probe keys: [l.a (#0)]
+    ├── other filters: [gt(add_one(r.b) (#4), l.b (#1))]
+    ├── UdfScript
+    │   ├── scalars: [add_one(r.b (#3)) AS (#4)]
+    │   └── EvalScalar
+    │       ├── scalars: [r.b (#3) AS (#3)]
+    │       └── Scan
+    │           ├── table: default.r (#1)
+    │           ├── filters: []
+    │           ├── order by: []
+    │           └── limit: NONE
+    └── Scan
+        ├── table: default.l (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+
+=== join_condition_udf_pushed_below_the_join ===
+description: A join condition of one side moves below the join with its UDF.
+sql: SELECT * FROM l JOIN r ON l.a = r.a AND add_one(l.b) > 1
+status: ok
+EvalScalar
+├── scalars: [l.a (#0) AS (#0), l.b (#1) AS (#1), r.a (#2) AS (#2), r.b (#3) AS (#3)]
+└── Join(Inner)
+    ├── build keys: [r.a (#2)]
+    ├── probe keys: [l.a (#0)]
+    ├── other filters: []
+    ├── Scan
+    │   ├── table: default.r (#1)
+    │   ├── filters: []
+    │   ├── order by: []
+    │   └── limit: NONE
+    └── Filter
+        ├── filters: [gt(add_one(l.b) (#4), 1)]
+        └── UdfScript
+            ├── scalars: [add_one(l.b (#1)) AS (#4)]
+            └── EvalScalar
+                ├── scalars: [l.b (#1) AS (#1)]
+                └── Scan
+                    ├── table: default.l (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+
+=== join_condition_udf_of_both_sides_is_rejected ===
+description: A UDF that reads both sides of a join cannot be computed below it.
+sql: SELECT * FROM l JOIN r ON add_one(l.a + r.a) > 1
+status: error
+code: 1065
+message: a udf in a join condition must read the columns of only one side of the join
+

@@ -19,6 +19,7 @@ use databend_common_exception::Result;
 
 use crate::ColumnSet;
 use crate::ScalarExpr;
+use crate::optimizer::ir::Distribution;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
 use crate::optimizer::ir::RequiredProperty;
@@ -94,13 +95,47 @@ impl Operator for Udf {
     }
 }
 
+impl Udf {
+    /// The distribution required of the input for `required` of the output. A hash
+    /// distribution by a column this operator computes can only be enforced above it.
+    fn required_input(&self, required: &RequiredProperty) -> RequiredProperty {
+        let (Distribution::NodeToNodeHash(keys) | Distribution::GlobalHash(keys)) =
+            &required.distribution
+        else {
+            return required.clone();
+        };
+        let computed = self
+            .items
+            .iter()
+            .map(|item| item.index)
+            .collect::<ColumnSet>();
+        if keys
+            .iter()
+            .any(|key| !key.used_columns().is_disjoint(&computed))
+        {
+            return RequiredProperty::default();
+        }
+        required.clone()
+    }
+}
+
 impl PhysicalOperator for Udf {
+    fn compute_required_prop_child(
+        &self,
+        _ctx: Arc<dyn TableContext>,
+        _rel_expr: &RelExpr,
+        _child_index: usize,
+        required: &RequiredProperty,
+    ) -> Result<RequiredProperty> {
+        Ok(self.required_input(required))
+    }
+
     fn compute_required_prop_children(
         &self,
         _ctx: Arc<dyn TableContext>,
         _rel_expr: &RelExpr,
         required: &RequiredProperty,
     ) -> Result<Vec<Vec<RequiredProperty>>> {
-        Ok(vec![vec![required.clone()]])
+        Ok(vec![vec![self.required_input(required)]])
     }
 }

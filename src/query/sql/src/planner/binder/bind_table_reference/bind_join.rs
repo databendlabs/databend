@@ -965,7 +965,15 @@ impl<'a> JoinConditionResolver<'a> {
             }
         }
         self.merge_bound_virtual_columns(&join_context);
+        self.merge_udf_flags(&join_context);
         Ok(())
+    }
+
+    /// Record the UDFs bound in a copy of the join context, so that `Binder::rewrite_udf`
+    /// computes them below the join.
+    fn merge_udf_flags(&mut self, join_context: &BindContext) {
+        self.join_context.have_udf_script |= join_context.have_udf_script;
+        self.join_context.have_udf_server |= join_context.have_udf_server;
     }
 
     fn merge_bound_virtual_columns(&mut self, join_context: &BindContext) {
@@ -1130,7 +1138,7 @@ impl<'a> JoinConditionResolver<'a> {
     }
 
     fn add_other_conditions(
-        &self,
+        &mut self,
         predicate: &Expr,
         other_join_conditions: &mut Vec<ScalarExpr>,
     ) -> Result<bool> {
@@ -1148,6 +1156,7 @@ impl<'a> JoinConditionResolver<'a> {
             &[],
         );
         let (predicate, _) = scalar_binder.bind(predicate)?;
+        self.merge_udf_flags(&join_context);
         let predicate_used_columns = predicate.used_columns();
         let (left_columns, right_columns) = self.left_right_columns()?;
         match self.join_op {

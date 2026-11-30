@@ -496,3 +496,34 @@ async fn test_derived_shuffle_keys_sql_plan() -> Result<()> {
     )?;
     Ok(())
 }
+
+// A join key computed by a UDF below the join is a column of that UDF, so the exchange that
+// shuffles by it is above the UDF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_udf_shuffle_keys_sql_plan() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_table_warehouse_distribution(true);
+    ctx.set_cluster_node_num(2);
+    for setting in ["enforce_shuffle_join", "disable_join_reorder"] {
+        ctx.get_settings()
+            .set_setting(setting.to_string(), "1".to_string())?;
+    }
+    for sql in [
+        "CREATE TABLE l (a INT, b INT)",
+        "CREATE TABLE r (a INT, b INT)",
+        "CREATE FUNCTION add_one (INT) RETURNS INT LANGUAGE javascript HANDLER = 'add_one' \
+         AS $$ export function add_one(v) { return v + 1; } $$",
+    ] {
+        ctx.register_setup_sql(sql).await?;
+    }
+    let sql = "SELECT * FROM l JOIN r ON add_one(l.a) = r.a";
+    let plan = ctx.optimize_plan(ctx.bind_sql(sql).await?).await?;
+    let mut file = open_golden_file("optimizer", "shuffle_keys_udf.txt")?;
+    writeln!(file, "sql: {sql}")?;
+    writeln!(
+        file,
+        "{}",
+        plan.format_indent(Default::default(), &ctx.stat_context()?)?
+    )?;
+    Ok(())
+}

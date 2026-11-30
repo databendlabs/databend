@@ -1,0 +1,26 @@
+sql: SELECT * FROM l JOIN r ON add_one(l.a) = r.a
+Exchange(Merge)
+└── EvalScalar
+    ├── scalars: [l.a (#0) AS (#0), l.b (#1) AS (#1), r.a (#2) AS (#2), r.b (#3) AS (#3), add_one(l.a) (#4) AS (#5)]
+    └── Join(Inner)
+        ├── build keys: [r.a (#2)]
+        ├── probe keys: [add_one(l.a) (#4)]
+        ├── other filters: []
+        ├── runtime filters: [#0: r.a (#2) -> add_one(l.a) (#4)]
+        ├── Exchange(Hash)
+        │   ├── Exchange(Hash): keys: [r.a (#2)]
+        │   └── Scan
+        │       ├── table: default.r (#1)
+        │       ├── filters: []
+        │       ├── order by: []
+        │       └── limit: NONE
+        └── Exchange(Hash)
+            ├── Exchange(Hash): keys: [add_one(l.a) (#4)]
+            └── UdfScript
+                ├── scalars: [add_one(l.a (#0)) AS (#4)]
+                └── Scan
+                    ├── table: default.l (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+

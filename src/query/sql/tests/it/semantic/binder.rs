@@ -548,6 +548,48 @@ async fn test_binder_mutation_udf() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_binder_join_condition_udf() -> Result<()> {
+    let setup_sqls: &[&str] = &[
+        "CREATE TABLE l(a INT, b INT)",
+        "CREATE TABLE r(a INT, b INT)",
+        TEST_SCRIPT_UDF_SQL,
+    ];
+    let cases = [
+        SqlTestCase {
+            name: "join_key_udf_is_computed_below_the_join",
+            description: "A script UDF in a join key is computed below the join on the side it reads, so the key is a column.",
+            setup_sqls,
+            sql: "SELECT * FROM l JOIN r ON add_one(l.a) = r.a",
+        },
+        SqlTestCase {
+            name: "join_keys_udf_on_both_sides",
+            description: "Each side computes the UDFs of its own keys.",
+            setup_sqls,
+            sql: "SELECT * FROM l LEFT JOIN r ON add_one(l.a) = add_one(r.a)",
+        },
+        SqlTestCase {
+            name: "join_condition_udf_of_one_side",
+            description: "A UDF in another join condition that reads one side is computed below the join too.",
+            setup_sqls,
+            sql: "SELECT * FROM l FULL JOIN r ON l.a = r.a AND add_one(r.b) > l.b",
+        },
+        SqlTestCase {
+            name: "join_condition_udf_pushed_below_the_join",
+            description: "A join condition of one side moves below the join with its UDF.",
+            setup_sqls,
+            sql: "SELECT * FROM l JOIN r ON l.a = r.a AND add_one(l.b) > 1",
+        },
+        SqlTestCase {
+            name: "join_condition_udf_of_both_sides_is_rejected",
+            description: "A UDF that reads both sides of a join cannot be computed below it.",
+            setup_sqls,
+            sql: "SELECT * FROM l JOIN r ON add_one(l.a + r.a) > 1",
+        },
+    ];
+    run_binder_cases("binder_join_condition_udf.txt", &cases).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_binder_nested_udf_rewrite() -> Result<()> {
     let cases = [
         SqlTestCase {
