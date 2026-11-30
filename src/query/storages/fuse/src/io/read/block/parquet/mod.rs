@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::Array;
@@ -23,7 +24,6 @@ use arrow_array::StructArray;
 use databend_common_catalog::plan::Projection;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::BlockEntry;
-use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FilterVisitor;
@@ -111,6 +111,7 @@ impl BlockReader {
         files: &DataFileLookup,
         column_chunks: &HashMap<ColumnId, DataItem>,
         dictionary_chunks: &HashSet<ColumnId>,
+        selection: Option<&RowSelection>,
     ) -> databend_common_exception::Result<HashMap<ColumnId, StringLengths>> {
         let mut columns = HashMap::new();
         if self.length_only_columns.is_empty() {
@@ -137,10 +138,14 @@ impl BlockReader {
                 _ => continue,
             };
             let compression = ParquetCompression::from(files.compression_of(field.column_id));
-            if let Some(column) =
+            if let Some(lengths) =
                 read_string_lengths_chunk(chunk.clone(), compression, num_rows, nullable)?
             {
-                columns.insert(field.column_id, column);
+                let lengths = match selection {
+                    Some(s) => lengths.filter(&s.bitmap),
+                    None => lengths,
+                };
+                columns.insert(field.column_id, lengths);
             }
         }
         Ok(columns)
@@ -205,11 +210,13 @@ impl BlockReader {
         // chunks of the columns of which only the lengths are read, are read without the arrow
         // reader, see `dict_chunk` and `length_chunk`.
         let dictionary_chunks = self.dictionary_chunks(num_rows, &column_chunks);
-        let length_columns = self
-            .length_columns(num_rows, &files, &column_chunks, &dictionary_chunks)?
-            .into_iter()
-            .map(|(column_id, lengths)| Ok((column_id, lengths.column(0..num_rows)?)))
-            .collect::<databend_common_exception::Result<HashMap<_, _>>>()?;
+        let length_columns = self.length_columns(
+            num_rows,
+            &files,
+            &column_chunks,
+            &dictionary_chunks,
+            selection,
+        )?;
         let arrow_chunks;
         let arrow_chunks = if dictionary_chunks.is_empty() && length_columns.is_empty() {
             &column_chunks
@@ -236,7 +243,7 @@ impl BlockReader {
         )?;
         self.record_batch_to_block(
             &record_batch,
-            result_rows,
+            0..result_rows,
             &files,
             &column_chunks,
             &dictionary_chunks,
@@ -285,17 +292,13 @@ impl BlockReader {
         let reader_batch_rows = rows.min(batch_rows);
         // The columns of which only the lengths are read are read whole, for the selected rows,
         // and sliced as the batches of the others.
-        let lengths = self
-            .length_columns(part.nums_rows, &files, column_chunks, &HashSet::new())?
-            .into_iter()
-            .map(|(column_id, lengths)| {
-                let lengths = match selection {
-                    Some(selection) => lengths.filter(&selection.bitmap),
-                    None => lengths,
-                };
-                (column_id, lengths)
-            })
-            .collect::<HashMap<_, _>>();
+        let lengths = self.length_columns(
+            part.nums_rows,
+            &files,
+            column_chunks,
+            &HashSet::new(),
+            selection,
+        )?;
         let arrow_chunks = column_chunks
             .iter()
             .filter(|(column_id, _)| !lengths.contains_key(column_id))
@@ -333,17 +336,17 @@ impl BlockReader {
         })
     }
 
-    /// `dictionary_chunks` are decoded from `column_chunks` instead of `record_batch`, and
-    /// `length_columns` were; they hold `num_rows` rows before `selection`.
+    /// `dictionary_chunks` hold `num_rows` unfiltered rows. `length_columns` already reflect
+    /// the selection; `output_rows` is this batch's range within those selected rows.
     #[allow(clippy::too_many_arguments)]
     fn record_batch_to_block(
         &self,
         record_batch: &RecordBatch,
-        result_rows: usize,
+        output_rows: Range<usize>,
         files: &DataFileLookup,
         column_chunks: &HashMap<ColumnId, DataItem>,
         dictionary_chunks: &HashSet<ColumnId>,
-        length_columns: &HashMap<ColumnId, Column>,
+        length_columns: &HashMap<ColumnId, StringLengths>,
         num_rows: usize,
         selection: Option<&RowSelection>,
         whole_block: bool,
@@ -362,6 +365,11 @@ impl BlockReader {
             .enumerate()
             .zip(self.project_column_nodes.iter())
         {
+            // Length-only columns have no original string values to cache.
+            if let Some(lengths) = length_columns.get(&field.column_id) {
+                entries.push(lengths.column(output_rows.clone())?.into());
+                continue;
+            }
             let data_type: DataType = field.data_type().into();
             let encoding = self.column_encodings.get(&field.column_id).copied();
 
@@ -380,16 +388,6 @@ impl BlockReader {
             //  Yes, it is too obscure, we need to polish it later.
 
             let value = match column_chunks.get(&field.column_id) {
-                // Never cached: the values are not read.
-                Some(DataItem::RawData(_)) if length_columns.contains_key(&field.column_id) => {
-                    let mut value = Value::Column(length_columns[&field.column_id].clone());
-                    if let Some(selection) = selection {
-                        let mut filter_visitor = FilterVisitor::new(&selection.bitmap);
-                        filter_visitor.visit_value(value)?;
-                        value = filter_visitor.take_result().unwrap();
-                    }
-                    value
-                }
                 Some(DataItem::RawData(chunk)) if dictionary_chunks.contains(&field.column_id) => {
                     let compression =
                         ParquetCompression::from(files.compression_of(field.column_id));
@@ -489,9 +487,9 @@ impl BlockReader {
                 }
                 None => Value::Scalar(self.default_vals[i].clone()),
             };
-            entries.push(BlockEntry::new(value, || (data_type, result_rows)));
+            entries.push(BlockEntry::new(value, || (data_type, output_rows.len())));
         }
-        Ok(DataBlock::new(entries, result_rows))
+        Ok(DataBlock::new(entries, output_rows.len()))
     }
 }
 
@@ -532,24 +530,15 @@ impl ParquetBatches {
         };
         let range = self.start..self.start + rows;
         self.start += rows;
-        let lengths = match self
-            .lengths
-            .iter()
-            .map(|(column_id, lengths)| Ok((*column_id, lengths.column(range.clone())?)))
-            .collect::<databend_common_exception::Result<HashMap<_, _>>>()
-        {
-            Ok(lengths) => lengths,
-            Err(err) => return Some(Err(err)),
-        };
         let data_files = part.data_files();
         Some(self.block_reader.record_batch_to_block(
             &batch,
-            rows,
+            range,
             &DataFileLookup::new(&data_files),
             &self.column_chunks,
             // Without encodings no chunk is read as a dictionary chunk.
             &HashSet::new(),
-            &lengths,
+            &self.lengths,
             rows,
             None,
             false,
