@@ -132,6 +132,113 @@ select count(*) from t where s <> '' and id % 2 = 0
 statement ok
 unset enable_condition_cache
 
+# Blocks read in batches of 300 rows. Where the filter is true for every row of a block, the scan
+# outputs its rows without evaluating the filter, nor reading the columns only the filter reads,
+# and it still applies the runtime filters of a join.
+statement ok
+set max_block_size = 300
+
+query II
+select sum(id), count(n) from t where s <> ''
+----
+12478360 4730
+
+query IT
+select sum(id), max(n) from t where s > '' and n <> ''
+----
+11353860 w2
+
+query IITT
+select count(*), sum(id), max(s), min(n) from t where s <> ''
+----
+4980 12478360 y9 w
+
+query IT
+select id, n from t where s <> '' and id % 499 = 0 order by id
+----
+0 w0
+499 w1
+998 w2
+1497 w0
+1996 w1
+2495 w0
+2994 w1
+3493 w2
+3992 w0
+4491 w
+4990 w
+
+query II
+select count(*), sum(t.id) from t join (select number::int id from numbers(3000)) u on t.id = u.id where t.s <> ''
+----
+2980 4479360
+
+query IIT
+select count(*), sum(t.id), max(t.s) from t join (select number::int id from numbers(3000)) u on t.id = u.id where t.s <> '' and t.n <> ''
+----
+2980 4479360 x9
+
+query II
+select max(_row_id) is not null, count(*) from t where s <> '' and n <> ''
+----
+1 4730
+
+statement ok
+unset max_block_size
+
+# The strings between the bounds of a block start with their common prefix: `http://www.` in the
+# first block of `u`, `http` in the second.
+statement ok
+create or replace table u(id int, url string) row_per_block = 1000
+
+statement ok
+insert into u select number, concat('http://www.', (number % 10)::string) from numbers(1000)
+
+statement ok
+insert into u select number + 1000, if(number = 5, 'http', concat('http://www.', (number % 100)::string)) from numbers(1000)
+
+query I
+select count(*) from t where octet_length(s) >= 2
+----
+4980
+
+query I
+select count(*) from u where octet_length(url) >= 11
+----
+1999
+
+query II
+select count(*), sum(id) from u where octet_length(url) >= 12
+----
+1999 1997995
+
+query II
+select count(*), sum(id) from u where length(url) > 10 and url <> ''
+----
+1999 1997995
+
+# The blocks written before a column was added have its default value.
+statement ok
+alter table t add column c int default 5
+
+statement ok
+insert into t(id, s, n, c) select number + 5000, 'z', 'w', 6 from numbers(1000)
+
+query II
+select count(*), sum(id) from t where c = 5
+----
+5000 12497500
+
+query II
+select count(*), sum(id) from t where c > 5
+----
+1000 5499500
+
+query II
+select count(*), sum(id) from t where c >= 5 and s <> ''
+----
+5980 17977860
+
 # Every row of the block has a = 2 and d = '2020-01-01'. A constant that no value of the column
 # casts to converts to that value ('02' and 2.4 to 2, the timestamp to its date): the comparison
 # is false on every row all the same, and its negation true.

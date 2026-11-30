@@ -327,6 +327,29 @@ impl ReadState {
         prewhere_info: Option<&PrewhereInfo>,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
+        Self::new(ctx, scan_id, prewhere_info, block_reader, false)
+    }
+
+    /// The read state of the blocks where the statistics show the prewhere filter true for every
+    /// row (`BlockMetaIndex::prewhere_all_true`): without the filter, reading the columns of
+    /// `block_reader`, the output columns. The blocks are read without the other columns, so it
+    /// applies only the runtime filters on these: a runtime filter drops only rows the join
+    /// drops anyway.
+    pub fn create_all_true(
+        ctx: Arc<dyn TableContext>,
+        scan_id: usize,
+        block_reader: Arc<BlockReader>,
+    ) -> Result<Self> {
+        Self::new(ctx, scan_id, None, block_reader, true)
+    }
+
+    fn new(
+        ctx: Arc<dyn TableContext>,
+        scan_id: usize,
+        prewhere_info: Option<&PrewhereInfo>,
+        block_reader: Arc<BlockReader>,
+        runtime_filters_on_read_columns: bool,
+    ) -> Result<Self> {
         let prewhere_selectivity_threshold =
             ctx.get_settings().get_prewhere_selectivity_threshold()?;
         let use_single_prewhere_reader =
@@ -338,11 +361,11 @@ impl ReadState {
             .into_iter()
             .filter(|entry| {
                 entry.bloom.is_some()
-                    && entry
-                        .probe_expr
-                        .column_refs()
-                        .keys()
-                        .all(|name| runtime_filter_column_is_projectable(original_schema, name))
+                    && entry.probe_expr.column_refs().keys().all(|name| {
+                        runtime_filter_column_is_projectable(original_schema, name)
+                            && (!runtime_filters_on_read_columns
+                                || runtime_filter_column_is_read(&block_reader, name))
+                    })
             })
             .collect();
         let mut runtime_filter_column_names = Vec::new();
@@ -635,23 +658,21 @@ impl ReadState {
         io_skipped: bool,
     ) -> Result<ReadStateOutput> {
         // The condition cache entry of the block, looked up before it was read: the rows where
-        // the filter can select rows, or exactly the rows it selects; or every row, when the
-        // statistics of the block show the filter true for all. Without an entry of the
+        // the filter can select rows, or exactly the rows it selects. Without an entry of the
         // filter, its result is recorded, and without an entry of its leading conjunct either,
         // that of the conjunct.
-        let condition = condition.filter(|condition| {
-            self.condition_key.is_some() || matches!(condition, CachedCondition::AllByStatistics)
-        });
+        let condition = condition.filter(|_| self.condition_key.is_some());
         let record = self
             .condition_key
-            .filter(|_| !condition.is_some_and(CachedCondition::is_whole));
+            .filter(|_| !matches!(condition, Some(CachedCondition::Whole(_))));
         let record_leading = self.leading_key.filter(|_| condition.is_none());
         let exact = condition.is_some_and(CachedCondition::is_exact);
         let cached_rows = condition
             .and_then(|condition| condition_cache::rows_of(condition.condition(), part.nums_rows));
         if io_skipped {
-            // Nothing is output: the block is read only for the rows it selects.
-            debug_assert!(exact && no_output_columns);
+            // Nothing is output: the block is read only for the rows it selects, those of an
+            // exact entry, or every row without a filter (see `Self::create_all_true`).
+            debug_assert!(no_output_columns && (exact || self.prewhere_executor.is_none()));
             let rows = and_selection(cached_rows, selected_rows(part));
             let num_rows = rows
                 .as_ref()
@@ -1320,6 +1341,18 @@ fn runtime_filter_column_is_projectable(
     name: &str,
 ) -> bool {
     Projection::from_column_names(schema, &[name]).is_ok()
+}
+
+/// Whether `reader` reads the column `name` of a runtime filter.
+fn runtime_filter_column_is_read(reader: &BlockReader, name: &str) -> bool {
+    let schema = reader.original_schema.as_ref();
+    let Ok(projection) = Projection::from_column_names(schema, &[name]) else {
+        return false;
+    };
+    projection
+        .project_schema(schema)
+        .to_leaf_column_id_set()
+        .is_subset(&reader.schema().to_leaf_column_id_set())
 }
 
 /// The rows of the block that index pruning selected for output (see

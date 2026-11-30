@@ -1337,9 +1337,10 @@ fn is_utf8_continuation_byte(byte: u8) -> bool {
 }
 
 /// The lengths (by `len`) of the strings of `domain`. Its bounds do not bound the lengths of the
-/// strings between them, but a string greater than or equal to a non-empty one is not empty, and
-/// a domain of one string has its length: `length(s) > 0` holds for every row of a block whose
-/// min `s` is not empty.
+/// strings between them, but such a string starts with the common prefix of the bounds, and is
+/// not empty when the min is not: `length(s) > 0` holds for every row of a block whose min `s` is
+/// not empty, and `octet_length(s) >= 10` where every `s` starts with `http://www`. A domain of
+/// one string has its length.
 fn string_length_domain(
     domain: &StringDomain,
     len: impl Fn(&str) -> usize,
@@ -1348,16 +1349,37 @@ fn string_length_domain(
         let len = len(&domain.min) as u64;
         return FunctionDomain::Domain(SimpleDomain { min: len, max: len });
     }
+    let prefix = domain
+        .max
+        .as_ref()
+        .map_or(0, |max| len(common_prefix(&domain.min, max)));
     FunctionDomain::Domain(SimpleDomain {
-        min: u64::from(!domain.min.is_empty()),
+        min: prefix.max(usize::from(!domain.min.is_empty())) as u64,
         max: u64::MAX,
     })
 }
 
+/// The longest common prefix of `a` and `b`, at a character boundary.
+fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut end = 0;
+    for ((offset, x), y) in a.char_indices().zip(b.chars()) {
+        if x != y {
+            break;
+        }
+        end = offset + x.len_utf8();
+    }
+    &a[..end]
+}
+
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::FunctionDomain;
+    use databend_common_expression::types::number::SimpleDomain;
     use databend_common_expression::types::string::StringColumnBuilder;
+    use databend_common_expression::types::string::StringDomain;
 
+    use super::common_prefix;
+    use super::string_length_domain;
     use super::substr;
 
     fn eval_substr(input: &str, pos: i64, len: u64) -> String {
@@ -1379,5 +1401,49 @@ mod tests {
         assert_eq!(eval_substr("你好世界", 3, 1), "世");
         assert_eq!(eval_substr("a你b", 2, 1), "你");
         assert_eq!(eval_substr("こんにちは", 2, 1), "ん");
+    }
+
+    fn length_domain(min: &str, max: Option<&str>, chars: bool) -> (u64, u64) {
+        let domain = StringDomain {
+            min: min.to_string(),
+            max: max.map(str::to_string),
+        };
+        let domain = match chars {
+            true => string_length_domain(&domain, |s| s.chars().count()),
+            false => string_length_domain(&domain, str::len),
+        };
+        match domain {
+            FunctionDomain::Domain(SimpleDomain { min, max }) => (min, max),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn test_common_prefix() {
+        assert_eq!(common_prefix("http://a", "http://b"), "http://");
+        assert_eq!(common_prefix("abc", "abcd"), "abc");
+        assert_eq!(common_prefix("abcd", "abc"), "abc");
+        assert_eq!(common_prefix("", "abc"), "");
+        // At a character boundary: "é" and "ê" share their first byte.
+        assert_eq!(common_prefix("aé", "aê"), "a");
+    }
+
+    #[test]
+    fn test_string_length_domain() {
+        // Every string between the bounds starts with their common prefix.
+        assert_eq!(
+            length_domain("http://a", Some("http://z"), false),
+            (7, u64::MAX)
+        );
+        assert_eq!(length_domain("数据a", Some("数据z"), false), (6, u64::MAX));
+        assert_eq!(length_domain("数据a", Some("数据z"), true), (2, u64::MAX));
+        // A string greater than or equal to a non-empty one is not empty.
+        assert_eq!(length_domain("a", Some("b"), false), (1, u64::MAX));
+        assert_eq!(length_domain("a", None, false), (1, u64::MAX));
+        assert_eq!(length_domain("", Some("abc"), false), (0, u64::MAX));
+        assert_eq!(length_domain("", None, false), (0, u64::MAX));
+        // A domain of one string has its length.
+        assert_eq!(length_domain("数据", Some("数据"), false), (6, 6));
+        assert_eq!(length_domain("数据", Some("数据"), true), (2, 2));
     }
 }

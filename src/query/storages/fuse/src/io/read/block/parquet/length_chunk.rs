@@ -329,6 +329,9 @@ struct Lengths {
     /// Buffers reused by the pages.
     keys: Vec<u32>,
     levels: Vec<u8>,
+    /// The rows of the chunk, from its block meta: they bound the values of its pages, whose
+    /// counts come from their headers.
+    num_rows: usize,
 }
 
 impl Lengths {
@@ -339,6 +342,7 @@ impl Lengths {
             dictionary: None,
             keys: Vec::new(),
             levels: Vec::new(),
+            num_rows,
         }
     }
 
@@ -355,7 +359,7 @@ impl Lengths {
         };
         let mut payload = Payload::new(codec, payload, header.uncompressed_size, true)?;
         let data = payload.ensure(header.uncompressed_size)?;
-        let mut dictionary = Vec::with_capacity(num_values);
+        let mut dictionary = Vec::new();
         plain_lengths(data, num_values, &mut dictionary)?;
         self.dictionary = Some(dictionary);
         Ok(true)
@@ -372,6 +376,9 @@ impl Lengths {
             return Ok(false);
         };
         let page_start = self.lengths.len();
+        if num_values > self.num_rows - page_start {
+            return Err(error("more values than rows"));
+        }
         // The levels of a V2 page come before its values and are not compressed; those of a V1
         // page are the first bytes of the compressed payload.
         let (levels, values, values_len) = match header.page_type {
@@ -588,7 +595,8 @@ fn plain_lengths(data: &[u8], num_values: usize, lengths: &mut Vec<u32>) -> Resu
     // the loads of the lengths depend on each other, and the page was just decompressed out of
     // the caches.
     const PREFETCH_DISTANCE: usize = 1024;
-    lengths.reserve(num_values);
+    // Each value takes at least the 4 bytes of its length.
+    lengths.reserve(num_values.min(data.len() / 4));
     let mut pos = 0;
     for _ in 0..num_values {
         let start = pos + 4;
