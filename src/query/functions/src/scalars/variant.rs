@@ -1108,7 +1108,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 &mut buf,
                                 None,
                             ) {
-                                ctx.set_error(0, err.message());
+                                ctx.set_all_error(err.message());
                                 buf = JSONB_NULL.to_vec();
                             }
                             Value::Scalar(Scalar::Variant(buf))
@@ -1724,9 +1724,8 @@ pub fn register(registry: &mut FunctionRegistry) {
                 if let Err(err) =
                     try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
                 {
-                    ctx.set_error(output.len(), err.message());
                     output.push(false);
-                    return;
+                    return Err(err.message());
                 }
                 let item_val = OwnedJsonb::new(item_buf);
                 let result = array_val.array_values().map(|vals_opt| {
@@ -1838,9 +1837,8 @@ pub fn register(registry: &mut FunctionRegistry) {
                 if let Err(err) =
                     try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
                 {
-                    ctx.set_error(output.len(), err.message());
                     output.push_null();
-                    return;
+                    return Err(err.message());
                 }
                 let item_val = OwnedJsonb::new(item_buf);
                 let result = array_val.array_values().map(|vals_opt| {
@@ -1863,13 +1861,8 @@ pub fn register(registry: &mut FunctionRegistry) {
             |val, item, output, ctx| {
                 let array_val = RawJsonb::new(val);
                 let mut item_buf = vec![];
-                if let Err(err) =
-                    try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
-                {
-                    ctx.set_error(output.len(), err.message());
-                    output.commit_row();
-                    return;
-                }
+                try_cast_scalar_to_variant(item.clone(), &ctx.func_ctx.tz, &mut item_buf, None)
+                    .map_err(|err| err.message())?;
                 let item_val = OwnedJsonb::new(item_buf);
                 let vals_opt = array_val.array_values().map_err(|err| err.to_string())?;
                 let vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
@@ -2537,7 +2530,7 @@ fn array_construct_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<A
             let v = unsafe { column.index_unchecked(idx) };
             let mut val = vec![];
             if let Err(err) = try_cast_scalar_to_variant(v, &ctx.func_ctx.tz, &mut val, None) {
-                ctx.set_error(builder.len(), err.message());
+                ctx.set_output_error(len.is_none(), idx, err.message());
                 builder.commit_row();
                 continue 'rows;
             }
@@ -2613,7 +2606,7 @@ fn object_construct_impl_fn(
                 let mut val = vec![];
                 if let Err(err) = try_cast_scalar_to_variant(v, &ctx.func_ctx.tz, &mut val, None) {
                     has_err = true;
-                    ctx.set_error(builder.len(), err.message());
+                    ctx.set_output_error(len.is_none(), idx, err.message());
                     break;
                 }
                 kvs.push((key, val));
