@@ -297,6 +297,9 @@ pub struct ReadState {
     pub runtime_filters: Vec<BloomRuntimeFilterRef>,
     pub pre_column_ids: HashSet<ColumnId>,
     pub remain_column_ids: HashSet<ColumnId>,
+    /// The columns more than one stage reads: the leaves of a tuple that the prewhere filter
+    /// reads a field of and the scan outputs whole. Each stage takes a copy of their chunks.
+    shared_column_ids: HashSet<ColumnId>,
     pub func_ctx: FunctionContext,
     pub output_schema: DataSchema,
     pub prewhere_selectivity_threshold: u64,
@@ -554,6 +557,11 @@ impl ReadState {
             use_single_prewhere_reader,
         )?;
 
+        let shared_column_ids = shared_column_ids(
+            [&pre_column_ids, &remain_column_ids]
+                .into_iter()
+                .chain(early.as_ref().map(|early| &early.column_ids)),
+        );
         Ok(Self {
             early,
             pre_field_levels: prewhere_reader.field_levels_cache(),
@@ -563,6 +571,7 @@ impl ReadState {
             prewhere_executor,
             filters_deterministic,
             runtime_filters,
+            shared_column_ids,
             pre_column_ids,
             remain_column_ids,
             func_ctx,
@@ -652,7 +661,11 @@ impl ReadState {
                 },
             });
         }
-        let mut pre_columns_chunks = take_chunks(&mut columns_chunks, &self.pre_column_ids);
+        let mut pre_columns_chunks = take_chunks(
+            &mut columns_chunks,
+            &self.pre_column_ids,
+            &self.shared_column_ids,
+        );
         if no_output_columns
             && self.early.is_none()
             && condition.is_none()
@@ -719,7 +732,11 @@ impl ReadState {
         // these rows.
         let (candidates, retained_early) = match self.early.as_mut() {
             Some(early) => {
-                let chunks = take_chunks(&mut columns_chunks, &early.column_ids);
+                let chunks = take_chunks(
+                    &mut columns_chunks,
+                    &early.column_ids,
+                    &self.shared_column_ids,
+                );
                 let EarlyStageOutput {
                     selection,
                     retained,
@@ -844,7 +861,11 @@ impl ReadState {
             });
         }
 
-        let remain_columns_chunks = take_chunks(&mut columns_chunks, &self.remain_column_ids);
+        let remain_columns_chunks = take_chunks(
+            &mut columns_chunks,
+            &self.remain_column_ids,
+            &self.shared_column_ids,
+        );
         let remain_block = deserialize_selected(
             &self.remain_reader,
             part,
@@ -932,7 +953,11 @@ impl ReadState {
         let (stage, bytes) = match &self.plan {
             ReadPlan::Empty => unreachable!("a plan of no column is decoded whole"),
             ReadPlan::RemainOnly { output_indices } => {
-                let remain_chunks = take_chunks(&mut chunks, &self.remain_column_ids);
+                let remain_chunks = take_chunks(
+                    &mut chunks,
+                    &self.remain_column_ids,
+                    &self.shared_column_ids,
+                );
                 let assembler = RemainAssembler::RemainOnly(output_indices.clone());
                 self.remain_stage(
                     part,
@@ -974,7 +999,11 @@ impl ReadState {
                 merge_sources,
             } => {
                 let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
-                let remain_chunks = take_chunks(&mut chunks, &self.remain_column_ids);
+                let remain_chunks = take_chunks(
+                    &mut chunks,
+                    &self.remain_column_ids,
+                    &self.shared_column_ids,
+                );
 
                 // Pass 1 runs over the whole block: reading the remaining columns with a pushed
                 // down `RowSelection` needs the selection of every row up front. Only the
@@ -1117,8 +1146,9 @@ impl ReadState {
         let early = self
             .early
             .as_ref()
-            .map(|early| take_chunks(chunks, &early.column_ids));
-        (early, take_chunks(chunks, &self.pre_column_ids))
+            .map(|early| take_chunks(chunks, &early.column_ids, &self.shared_column_ids));
+        let pre = take_chunks(chunks, &self.pre_column_ids, &self.shared_column_ids);
+        (early, pre)
     }
 }
 
@@ -1368,14 +1398,34 @@ fn and_selection(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap> {
     }
 }
 
-/// Takes the chunks of `column_ids` out of `chunks`.
-fn take_chunks<V>(
+/// Takes the chunks of `column_ids` out of `chunks`, copying those of `shared`, which another
+/// stage reads too.
+fn take_chunks<V: Clone>(
     chunks: &mut HashMap<ColumnId, V>,
     column_ids: &HashSet<ColumnId>,
+    shared: &HashSet<ColumnId>,
 ) -> HashMap<ColumnId, V> {
-    chunks
-        .extract_if(|column_id, _| column_ids.contains(column_id))
-        .collect()
+    let mut taken = chunks
+        .extract_if(|column_id, _| column_ids.contains(column_id) && !shared.contains(column_id))
+        .collect::<HashMap<_, _>>();
+    taken.extend(
+        column_ids
+            .intersection(shared)
+            .filter_map(|column_id| Some((*column_id, chunks.get(column_id)?.clone()))),
+    );
+    taken
+}
+
+/// The columns that more than one of the stages reading `stages` reads.
+fn shared_column_ids<'a>(stages: impl Iterator<Item = &'a HashSet<ColumnId>>) -> HashSet<ColumnId> {
+    let mut seen = HashSet::new();
+    let mut shared = HashSet::new();
+    for column_id in stages.flatten() {
+        if !seen.insert(*column_id) {
+            shared.insert(*column_id);
+        }
+    }
+    shared
 }
 
 /// The raw chunks of `chunks` to decode in batches, or `chunks` back when one of them is a
