@@ -402,7 +402,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.push_null();
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -432,7 +432,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.push_null();
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                             output.push_null();
                         }
                     }
@@ -456,7 +456,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     Ok(Some(v)) => output.push(v.as_ref()),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -491,7 +491,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.push_null();
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -529,7 +529,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.push_null();
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                             output.push_null();
                         }
                     }
@@ -557,13 +557,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                         Err(err) => {
                             ctx.set_error(
                                 output.len(),
-                                format!("Select json path array failed err: {}", err),
+                                format_args!("Select json path array failed err: {}", err),
                             );
                             output.push_null();
                         }
                     },
                     Err(_) => {
-                        ctx.set_error(output.len(), format!("Invalid JSON Path '{path}'"));
+                        ctx.set_error(output.len(), format_args!("Invalid JSON Path '{path}'"));
                         output.push_null();
                     }
                 }
@@ -595,13 +595,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                         Err(err) => {
                             ctx.set_error(
                                 output.len(),
-                                format!("Select json path first failed err: {}", err),
+                                format_args!("Select json path first failed err: {}", err),
                             );
                             output.push_null();
                         }
                     },
                     Err(_) => {
-                        ctx.set_error(output.len(), format!("Invalid JSON Path '{path}'"));
+                        ctx.set_error(output.len(), format_args!("Invalid JSON Path '{path}'"));
                         output.push_null();
                     }
                 }
@@ -683,13 +683,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                         Err(err) => {
                             ctx.set_error(
                                 output.len(),
-                                format!("Select json path failed err: {}", err),
+                                format_args!("Select json path failed err: {}", err),
                             );
                             output.push_null();
                         }
                     },
                     Err(_) => {
-                        ctx.set_error(output.len(), format!("Invalid JSON Path '{path}'"));
+                        ctx.set_error(output.len(), format_args!("Invalid JSON Path '{path}'"));
                         output.push_null();
                     }
                 }
@@ -732,19 +732,19 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 Err(err) => {
                                     ctx.set_error(
                                         output.len(),
-                                        format!("Select json path text failed err: {}", err),
+                                        format_args!("Select json path text failed err: {}", err),
                                     );
                                     output.push_null();
                                 }
                             }
                         }
                         Err(_) => {
-                            ctx.set_error(output.len(), format!("Invalid JSON Path '{path}'"));
+                            ctx.set_error(output.len(), format_args!("Invalid JSON Path '{path}'"));
                             output.push_null();
                         }
                     },
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -766,7 +766,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(Some(res)) => output.push(res),
                 Ok(None) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -787,7 +787,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(Some(res)) => output.push(res),
                 Ok(None) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -808,7 +808,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(Some(res)) => output.push(res.into()),
                 Ok(None) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -829,7 +829,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(Some(res)) => output.push(&res),
                 Ok(None) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -849,7 +849,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_binary() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -870,7 +870,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(Some(res)) => output.push(&res),
                 Ok(None) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -890,7 +890,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_date() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -911,7 +911,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(Some(res)) => output.push(res.value),
                 Ok(None) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -931,7 +931,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_timestamp() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -951,7 +951,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_timestamp_tz() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -973,7 +973,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     Ok(Some(res)) => output.push(res.value),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -998,7 +998,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -1019,7 +1019,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_interval() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1043,7 +1043,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -1065,7 +1065,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(true) => output.push(v.as_bytes()),
                 Ok(false) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -1086,7 +1086,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(true) => output.push(v.as_bytes()),
                 Ok(false) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -1106,7 +1106,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_null() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1126,7 +1126,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_boolean() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1146,7 +1146,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_i64() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1166,7 +1166,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_f64() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1190,7 +1190,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 },
                 Ok(None) => output.push(false),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1210,7 +1210,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_string() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1230,7 +1230,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_array() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1250,7 +1250,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).is_object() {
                 Ok(res) => output.push(res),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(false);
                 }
             }
@@ -1399,7 +1399,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     match RawJsonb::new(val).to_bool() {
                         Ok(value) => output.push(value),
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                             output.push_null();
                         }
                     }
@@ -1491,7 +1491,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 Ok(Some(date)) => output.push(date),
                 Ok(None) => output.push_null(),
                 Err(err) => {
-                    ctx.set_error(output.len(), format!("{}", err));
+                    ctx.set_error(output.len(), &err);
                     output.push_null();
                 }
             }
@@ -1538,7 +1538,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     Ok(Some(ts)) => output.push(ts),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), format!("{}", err));
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -1588,7 +1588,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     Ok(Some(ts)) => output.push(ts),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), format!("{}", err));
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -1742,7 +1742,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     )),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), format!("{}", err));
+                        ctx.set_error(output.len(), &err);
                         output.push_null();
                     }
                 }
@@ -1788,7 +1788,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     Ok(Some(bin)) => output.push(&bin),
                     Ok(None) => output.push_null(),
                     Err(err) => {
-                        ctx.set_error(output.len(), format!("{}", err));
+                        ctx.set_error(output.len(), &err);
                         output.push(&[]);
                     }
                 }
@@ -1865,7 +1865,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     output.put_slice(owned_jsonb.as_ref());
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -1890,7 +1890,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -1914,7 +1914,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -1938,7 +1938,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -1964,7 +1964,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                         }
                     }
                     output.commit_row();
@@ -1987,7 +1987,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     output.put_slice(owned_jsonb.as_ref());
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -2012,7 +2012,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -2038,7 +2038,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -2064,7 +2064,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.push(res);
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push(false);
                     }
                 }
@@ -2104,7 +2104,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         }
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.push(false);
@@ -2144,7 +2144,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         vec![]
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.commit_row();
                         return;
                     }
@@ -2154,7 +2154,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -2201,7 +2201,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             vec![]
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                             output.commit_row();
                             return;
                         }
@@ -2211,7 +2211,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                         }
                     }
                     output.commit_row();
@@ -2257,7 +2257,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.push_null();
@@ -2300,12 +2300,12 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 output.put_slice(owned_jsonb.as_ref());
                             }
                             Err(err) => {
-                                ctx.set_error(output.len(), err.to_string());
+                                ctx.set_error(output.len(), &err);
                             }
                         }
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -2343,7 +2343,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -2370,12 +2370,12 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                         }
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -2402,12 +2402,12 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                         }
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -2439,7 +2439,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             new_vals
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                             output.commit_row();
                             return;
                         }
@@ -2453,7 +2453,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -2484,7 +2484,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             new_vals
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                             output.commit_row();
                             return;
                         }
@@ -2498,7 +2498,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         output.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                     }
                 }
                 output.commit_row();
@@ -2532,7 +2532,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                         }
                     }
                 }
@@ -2543,7 +2543,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     );
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -2573,7 +2573,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     output.push(1);
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                     output.push(0);
                 }
             }
@@ -2610,7 +2610,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 );
                             }
                             Err(err) => {
-                                ctx.set_error(output.len(), err.to_string());
+                                ctx.set_error(output.len(), &err);
                             }
                         }
                     }
@@ -2619,7 +2619,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                         }
                     }
                 }
@@ -2630,7 +2630,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     );
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -2656,12 +2656,12 @@ pub fn register(registry: &mut FunctionRegistry) {
                             output.put_slice(owned_jsonb.as_ref());
                         }
                         Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
+                            ctx.set_error(output.len(), &err);
                         }
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -2706,7 +2706,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).type_of() {
                 Ok(result) => output.put_str(result),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -2726,7 +2726,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             match RawJsonb::new(v).type_of() {
                 Ok(result) => output.put_str(result),
                 Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
+                    ctx.set_error(output.len(), &err);
                 }
             }
             output.commit_row();
@@ -2834,7 +2834,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 match left_val.contains(&right_val) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push(false);
                     }
                 }
@@ -2858,7 +2858,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 match right_val.contains(&left_val) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push(false);
                     }
                 }
@@ -2880,7 +2880,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 match RawJsonb::new(v).exists_any_keys(keys.iter()) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push(false);
                     }
                 }
@@ -2902,7 +2902,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 match RawJsonb::new(v).exists_all_keys(keys.iter()) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push(false);
                     }
                 }
@@ -2924,7 +2924,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 match RawJsonb::new(v).exists_all_keys(once(key)) {
                     Ok(res) => output.push(res),
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
+                        ctx.set_error(output.len(), &err);
                         output.push(false);
                     }
                 }
@@ -3095,7 +3095,7 @@ fn parse_json_text(
             // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
             output.put_slice(JSONB_NULL);
         } else {
-            ctx.set_error(output.len(), err.to_string());
+            ctx.set_error(output.len(), &err);
         }
     }
     output.commit_row();
@@ -3162,6 +3162,7 @@ fn variant_encode_may_fail(domain: &Domain) -> bool {
         | Domain::Boolean(_)
         | Domain::Timestamp(_)
         | Domain::TimestampTz(_)
+        | Domain::TimestampNtz(_)
         | Domain::Date(_)
         | Domain::Interval(_)
         | Domain::Array(None)
@@ -3219,7 +3220,7 @@ fn array_construct_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<A
                 builder.put_slice(owned_jsonb.as_ref());
             }
             Err(err) => {
-                ctx.set_error(builder.len(), err.to_string());
+                ctx.set_error(builder.len(), &err);
             }
         }
         builder.commit_row();
@@ -3296,7 +3297,7 @@ fn object_construct_impl_fn(
                         builder.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_error(builder.len(), err.to_string());
+                        ctx.set_error(builder.len(), &err);
                     }
                 }
             }
@@ -3374,7 +3375,7 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
                                 }
                                 Err(err) => {
                                     validity.push(false);
-                                    ctx.set_error(builder.len(), err.to_string());
+                                    ctx.set_error(builder.len(), &err);
                                 }
                             }
                         }
@@ -3383,7 +3384,7 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
                 }
                 Err(err) => {
                     validity.push(false);
-                    ctx.set_error(builder.len(), err.to_string());
+                    ctx.set_error(builder.len(), err);
                 }
             },
             None => validity.push(false),
@@ -3478,7 +3479,7 @@ fn get_by_keypath_fn(
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err.to_string());
+                    ctx.set_error(builder.len(), err);
                     validity.push(false);
                 }
             },
@@ -3563,7 +3564,7 @@ fn path_predicate_fn<'a>(
                                         validity.push(false);
                                     }
                                     Err(err) => {
-                                        ctx.set_error(output.len(), err.to_string());
+                                        ctx.set_error(output.len(), &err);
                                         output.push(false);
                                         validity.push(false);
                                     }
@@ -3576,7 +3577,7 @@ fn path_predicate_fn<'a>(
                                         validity.push(true);
                                     }
                                     Err(err) => {
-                                        ctx.set_error(output.len(), err.to_string());
+                                        ctx.set_error(output.len(), &err);
                                         output.push(false);
                                         validity.push(false);
                                     }
@@ -3708,7 +3709,7 @@ fn object_insert_fn(
             }
             Err(err) => {
                 validity.push(false);
-                ctx.set_error(builder.len(), err.to_string());
+                ctx.set_error(builder.len(), &err);
             }
         }
         builder.commit_row();
@@ -3791,7 +3792,7 @@ fn object_pick_or_delete_fn(
             }
             Err(err) => {
                 validity.push(false);
-                ctx.set_error(builder.len(), err.to_string());
+                ctx.set_error(builder.len(), &err);
             }
         }
         builder.commit_row();
