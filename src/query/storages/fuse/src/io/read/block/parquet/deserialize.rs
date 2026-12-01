@@ -26,6 +26,7 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_storages_common_table_meta::meta::Compression;
+use opendal::Buffer;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
@@ -210,7 +211,9 @@ pub fn column_chunks_to_record_batch_with_codecs(
         read_schema,
         field_levels,
         num_rows,
-        column_chunks,
+        column_chunks
+            .iter()
+            .filter_map(|(column_id, item)| Some((column_id, item.chunk()?))),
         default_compression,
         compression_of,
         selection,
@@ -229,36 +232,32 @@ pub fn column_chunks_to_record_batch_with_codecs(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn column_chunks_record_reader(
+pub(super) fn column_chunks_record_reader<'a>(
     original_schema: &TableSchema,
     read_schema: &ParquetReadSchema,
     field_levels: Option<&mut FieldLevelsCache>,
     num_rows: usize,
-    column_chunks: &HashMap<ColumnId, DataItem>,
+    column_chunks: impl IntoIterator<Item = (&'a ColumnId, &'a Buffer)>,
     default_compression: Compression,
     compression_of: impl Fn(ColumnId) -> Compression,
     selection: Option<RowSelection>,
     batch_size: usize,
 ) -> databend_common_exception::Result<ParquetRecordBatchReader> {
-    let mut projection_mask = Vec::with_capacity(column_chunks.len());
+    let column_chunks = column_chunks.into_iter();
+    let mut projection_mask = Vec::with_capacity(column_chunks.size_hint().0);
     let mut builder = RowGroupImplBuilder::new(
         num_rows,
         &read_schema.parquet_schema,
         ParquetCompression::from(default_compression),
     );
-    for (column_id, data_item) in column_chunks.iter() {
-        match data_item {
-            DataItem::RawData(bytes) | DataItem::GranuleData(bytes, _) => {
-                let dfs_id = read_schema.column_id_to_dfs_id[column_id];
-                projection_mask.push(dfs_id);
-                builder.add_column_chunk_with_compression(
-                    dfs_id,
-                    bytes.clone(),
-                    ParquetCompression::from(compression_of(*column_id)),
-                );
-            }
-            DataItem::ColumnArray(_) => {}
-        }
+    for (column_id, bytes) in column_chunks {
+        let dfs_id = read_schema.column_id_to_dfs_id[column_id];
+        projection_mask.push(dfs_id);
+        builder.add_column_chunk_with_compression(
+            dfs_id,
+            bytes.clone(),
+            ParquetCompression::from(compression_of(*column_id)),
+        );
     }
     projection_mask.sort_unstable();
 
@@ -536,6 +535,56 @@ mod tests {
                 decoded,
                 <databend_common_expression::types::StringType as databend_common_expression::FromData<_>>::from_data(values.clone())
             );
+        }
+        Ok(())
+    }
+
+    /// A reader of no column still yields the selected rows in batches of `batch_size`, so a
+    /// block whose projected columns are all read for their lengths is batched by it too.
+    #[test]
+    fn test_empty_projection_batches() -> databend_common_exception::Result<()> {
+        let num_rows = 4096;
+        let batch_size = 1000;
+        let schema = TableSchema::new(vec![TableField::new(
+            "n",
+            TableDataType::Number(NumberDataType::Int64),
+        )]);
+        let read_schema = ParquetReadSchema::try_new(&schema, None, None)?;
+        for selected in [
+            None,
+            Some((0..num_rows).step_by(3).collect::<Vec<_>>()),
+            Some(vec![1, 2, num_rows - 1]),
+            Some(vec![]),
+        ] {
+            let selection = selected.as_ref().map(|rows| {
+                RowSelection::from_consecutive_ranges(
+                    rows.iter().map(|&row| row..row + 1),
+                    num_rows,
+                )
+            });
+            let expected = selected.map_or(num_rows, |rows| rows.len());
+            let reader = column_chunks_record_reader(
+                &schema,
+                &read_schema,
+                None,
+                num_rows,
+                [],
+                Compression::None,
+                |_| Compression::None,
+                selection,
+                batch_size,
+            )?;
+            let mut rows = vec![];
+            for batch in reader {
+                let batch = batch?;
+                assert_eq!(batch.num_columns(), 0);
+                rows.push(batch.num_rows());
+            }
+            let want: Vec<usize> = (0..expected)
+                .step_by(batch_size)
+                .map(|start| batch_size.min(expected - start))
+                .collect();
+            assert_eq!(rows, want, "{expected} selected rows");
         }
         Ok(())
     }

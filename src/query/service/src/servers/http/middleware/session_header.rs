@@ -39,11 +39,16 @@ use crate::servers::http::middleware::ClientCapabilities;
 use crate::servers::http::middleware::json_header::decode_json_header;
 use crate::servers::http::middleware::json_header::encode_json_header;
 use crate::servers::http::v1::ClientSessionManager;
-use crate::servers::http::v1::unix_ts;
 
 const COOKIE_LAST_REFRESH_TIME: &str = "last_refresh_time";
 const COOKIE_SESSION_ID: &str = "session_id";
 const COOKIE_COOKIE_ENABLED: &str = "cookie_enabled";
+
+fn unix_ts() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("The system clock is not properly set")
+}
 
 fn make_cookie(name: impl Into<String>, value: impl Into<String>) -> Cookie {
     let mut cookie = Cookie::new_with_str(name, value);

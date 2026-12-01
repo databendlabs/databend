@@ -249,6 +249,7 @@ impl FuseBlockWriter {
             self.properties.source_schema.as_ref(),
             data_page_rows,
             write_settings.data_page_bytes,
+            write_settings.string_dictionary_page_size,
         ));
         let granule = if let Some(rows) = write_settings.index_granularity {
             let func_ctx = self.properties.ctx.get_function_context()?;

@@ -307,6 +307,13 @@ impl FuseBlockPartInfo {
         self.block_meta_index.as_ref()
     }
 
+    /// See `BlockMetaIndex::prewhere_all_true`.
+    pub fn prewhere_all_true(&self) -> bool {
+        self.block_meta_index
+            .as_ref()
+            .is_some_and(|index| index.prewhere_all_true)
+    }
+
     /// The files this part reads its column chunks from.
     pub fn data_files(&self) -> Vec<BlockDataFile<'_>> {
         PartColumnGroup::data_files(

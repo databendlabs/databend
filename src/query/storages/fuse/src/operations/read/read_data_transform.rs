@@ -76,6 +76,10 @@ pub struct ReadDataTransform {
     record_partitions: bool,
     /// The key of the prewhere filter in the condition cache, if it is cached.
     condition_keys: Option<ConditionKeys>,
+    /// Reads only the output columns, for the blocks where the statistics show the prewhere
+    /// filter true for every row (`BlockMetaIndex::prewhere_all_true`). `None` without a
+    /// prewhere filter or with virtual columns, read apart from the block.
+    all_true_read_block_context: Option<Arc<ReadBlockContext>>,
     /// Whether the scan outputs columns (or virtual columns), besides the internal ones.
     outputs_columns: bool,
 }
@@ -89,6 +93,7 @@ impl ReadDataTransform {
         table_schema: Arc<TableSchema>,
         block_reader: Arc<BlockReader>,
         read_block_context: Arc<ReadBlockContext>,
+        all_true_read_block_context: Option<Arc<ReadBlockContext>>,
         record_partitions: bool,
         prewhere_info: Option<&PrewhereInfo>,
         outputs_columns: bool,
@@ -124,6 +129,7 @@ impl ReadDataTransform {
             runtime_scan_filters,
             record_partitions,
             condition_keys,
+            all_true_read_block_context,
             outputs_columns,
         })))
     }
@@ -179,7 +185,7 @@ impl ReadDataTransform {
 
             // A granule read decodes only some rows of the block, so it neither uses nor
             // records the condition entry of the block.
-            let block = match self.block_shortcut(&part, part_info) {
+            let block = match self.block_shortcut(&part, part_info, false) {
                 BlockShortcut::Skip => continue,
                 BlockShortcut::Output(block) => block,
                 BlockShortcut::Read(_) => {
@@ -193,8 +199,28 @@ impl ReadDataTransform {
         Ok(())
     }
 
+    /// The context that reads only the output columns of `part_info`, if the statistics show
+    /// the prewhere filter true for every row of the block.
+    fn all_true_read_block_context(
+        &self,
+        part_info: &FuseBlockPartInfo,
+    ) -> Option<&Arc<ReadBlockContext>> {
+        self.all_true_read_block_context
+            .as_ref()
+            .filter(|_| part_info.prewhere_all_true())
+    }
+
     /// How a partition that survived pruning is output without reading it, if it can be.
-    fn block_shortcut(&self, part: &PartInfoPtr, part_info: &FuseBlockPartInfo) -> BlockShortcut {
+    ///
+    /// `whole_block` tells whether every granule of the block is read. The granules index
+    /// pruning dropped are not among the rows `BlockMetaIndex::selected_rows` describes, so a
+    /// block read for a part of its granules is never output as every row of the block.
+    fn block_shortcut(
+        &self,
+        part: &PartInfoPtr,
+        part_info: &FuseBlockPartInfo,
+        whole_block: bool,
+    ) -> BlockShortcut {
         // The index matches are every row this zero-column scan outputs, with
         // their scores: no Parquet read. `index_score` excludes prewhere, so this
         // never competes with the condition cache below.
@@ -209,11 +235,23 @@ impl ReadDataTransform {
             )));
         }
 
+        // A block where the statistics show the prewhere filter true for every row is not
+        // read when the scan outputs no column, and its condition entry is not looked up:
+        // the filter is not evaluated on it.
+        let all_true = whole_block && self.all_true_read_block_context(part_info).is_some();
+        if all_true && !self.outputs_columns {
+            return BlockShortcut::Output(DataBlock::empty_with_meta(DataSourceWithMeta::create(
+                vec![part.clone()],
+                vec![BlockSource::Parquet(ParquetDataSource::skipped(None))],
+            )));
+        }
+
         // A block where the prewhere filter selected no row before is not read, nor one
         // where it knows the rows when the scan outputs no column.
         let condition = self
             .condition_keys
             .as_ref()
+            .filter(|_| !all_true)
             .and_then(|keys| condition_cache::lookup_condition(keys, part_info));
         if let Some(condition) = &condition {
             if condition.selects_nothing() {
@@ -222,7 +260,7 @@ impl ReadDataTransform {
             if !self.outputs_columns && condition.is_exact() {
                 return BlockShortcut::Output(DataBlock::empty_with_meta(
                     DataSourceWithMeta::create(vec![part.clone()], vec![BlockSource::Parquet(
-                        ParquetDataSource::skipped(condition.clone()),
+                        ParquetDataSource::skipped(Some(condition.clone())),
                     )]),
                 ));
             }
@@ -250,12 +288,19 @@ impl ReadDataTransform {
             {
                 continue;
             }
-            let condition = match self.block_shortcut(&part, part_info) {
+            let condition = match self.block_shortcut(&part, part_info, true) {
                 BlockShortcut::Skip => continue,
                 BlockShortcut::Output(block) => return Ok(Some(block)),
                 BlockShortcut::Read(condition) => condition,
             };
 
+            // A block read whole, where the statistics show the prewhere filter true for every
+            // row, is read without the columns only the filter reads. A granule read evaluates
+            // the filter as on any other block.
+            let read_block_context = self
+                .all_true_read_block_context(part_info)
+                .unwrap_or(&self.read_block_context)
+                .clone();
             let mut source = match self.read_block_context.granule_groups(&part, None)? {
                 // The groups bound the rows decoded at a time. A granule read neither uses
                 // nor records the condition entry of the block.
@@ -265,10 +310,10 @@ impl ReadDataTransform {
                     )));
                 }
                 None if self.runtime_scan_filters.is_empty() => {
-                    self.read_block_context.read_full_data(part.clone()).await?
+                    read_block_context.read_full_data(part.clone()).await?
                 }
                 None => {
-                    let read = self.read_block_context.read_full_data(part.clone());
+                    let read = read_block_context.read_full_data(part.clone());
                     tokio::pin!(read);
                     loop {
                         // Subscribe before checking so a boundary update cannot be missed.

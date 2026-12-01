@@ -109,6 +109,7 @@ pub fn serialize_block_with_column_stats(
                 &schema,
                 write_settings.data_page_rows,
                 write_settings.data_page_bytes,
+                write_settings.string_dictionary_page_size,
             ));
             let mut writer = ParquetBlockWriter::new(props, schema.clone(), None);
             writer.write(block)?;

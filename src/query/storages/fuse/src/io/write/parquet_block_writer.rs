@@ -262,6 +262,7 @@ mod tests {
             &schema,
             None,
             None,
+            None,
         ));
         let mut writer = ParquetBlockWriter::new(props, schema.clone(), None);
         writer
@@ -291,6 +292,7 @@ mod tests {
             3,
             &schema,
             Some(2),
+            None,
             None,
         ));
         let granule =

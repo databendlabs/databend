@@ -178,8 +178,6 @@ fn configure_embedded_listeners(conf: &mut InnerConfig) {
     conf.query.common.mysql_handler_port = 0;
     conf.query.common.http_handler_host = "127.0.0.1".to_string();
     conf.query.common.http_handler_port = 0;
-    conf.query.common.flight_sql_handler_host = "127.0.0.1".to_string();
-    conf.query.common.flight_sql_handler_port = 0;
     conf.query.common.flight_api_address = "127.0.0.1:0".to_string();
     conf.query.common.admin_api_address = "127.0.0.1:0".to_string();
     conf.query.common.metric_api_address = "127.0.0.1:0".to_string();

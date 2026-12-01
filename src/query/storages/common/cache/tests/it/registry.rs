@@ -47,6 +47,7 @@ fn test_builtin_kinds() {
         "memory_cache_iceberg_table",
         "memory_cache_prune_partitions",
         "memory_cache_condition",
+        "memory_cache_top_n_boundary",
         "memory_cache_bloom_index_filter",
         "memory_cache_segment_zone_map_chunk",
         "memory_cache_vector_index_file",

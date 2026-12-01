@@ -233,6 +233,7 @@ fn new_payload_writer<W: databend_storages_common_blocks::BlockingWrite + 'stati
         &table_schema,
         None, // page boundaries are controlled explicitly per granule
         None,
+        None,
     ));
     BulkParquetFileWriter::create(writer, arrow_schema, props)
 }

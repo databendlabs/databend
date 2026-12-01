@@ -117,6 +117,7 @@ mod dummy {
             data_page_rows: None,
             data_page_bytes: None,
             index_granularity: None,
+            string_dictionary_page_size: None,
             col_stats_truncate_lens: std::collections::BTreeMap::new(),
         };
         let schema = Arc::new(schema);
@@ -411,6 +412,7 @@ mod runtime_bloom {
             data_page_rows: None,
             data_page_bytes: None,
             index_granularity: None,
+            string_dictionary_page_size: None,
             col_stats_truncate_lens: std::collections::BTreeMap::new(),
         };
         let (_, buffer) = serialize_block(&settings, &schema, block).unwrap();

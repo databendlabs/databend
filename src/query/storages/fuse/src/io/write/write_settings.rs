@@ -36,6 +36,7 @@ pub struct WriteSettings {
     /// Rows per sparse-index granule. `Some` only when the table sets `index_granularity` and has
     /// a cluster key; drives both the page-flush cadence and the recorded granule stride.
     pub index_granularity: Option<usize>,
+    pub string_dictionary_page_size: Option<usize>,
     pub col_stats_truncate_lens: BTreeMap<ColumnId, usize>,
 }
 
@@ -57,6 +58,7 @@ impl Default for WriteSettings {
             data_page_rows: None,
             data_page_bytes: None,
             index_granularity: None,
+            string_dictionary_page_size: None,
             col_stats_truncate_lens: BTreeMap::new(),
         }
     }

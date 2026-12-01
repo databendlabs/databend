@@ -45,6 +45,15 @@ pub const FUSE_OPT_KEY_DATA_PAGE_BYTES: &str = "data_page_bytes";
 /// page boundary every this-many rows and records a per-granule cluster-key min + page byte
 /// offsets, enabling read-time byte-range seeking to matching granules (ClickHouse-style).
 pub const FUSE_OPT_KEY_INDEX_GRANULARITY: &str = "index_granularity";
+/// Size limit of the dictionary page of a `String` column, beyond which the writer falls back to
+/// `DELTA_LENGTH_BYTE_ARRAY` pages for the rest of the column chunk. Such a page keeps the lengths
+/// of its values first, so that a scan that reads only the lengths of the values, as one for
+/// `WHERE c = ''` or `WHERE octet_length(c) > 0` does, decompresses only the start of a page.
+///
+/// A dictionary encodes a value once, so a column of a few thousand distinct values is smaller
+/// with one; the option is for columns where that is not worth the price of reading them whole.
+/// Unset keeps the limit of the other columns.
+pub const FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE: &str = "string_dictionary_page_size";
 /// Deprecated: kept only so old tables can unset this legacy option.
 pub const FUSE_OPT_KEY_ROW_AVG_DEPTH_THRESHOLD: &str = "row_avg_depth_threshold";
 

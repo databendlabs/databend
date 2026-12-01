@@ -34,6 +34,7 @@ use databend_common_pipeline::sinks::AsyncSink;
 use databend_common_pipeline::sinks::AsyncSinker;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::RangeIndexInput;
+use databend_storages_common_pruner::RangeResult;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::ColumnMetaV0;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
@@ -204,7 +205,12 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
 
                     let row_count = row_count_col[block_idx];
                     let range_input = RangeIndexInput::from_columns(&columns_stat);
-                    if !range_pruner.should_keep(&range_input, None)
+                    let range = range_pruner.evaluate(&range_input, None);
+                    let prewhere_all_true = pruning_ctx
+                        .prewhere_all_true
+                        .as_ref()
+                        .is_some_and(|prewhere| prewhere.evaluate(range, &range_input, None));
+                    if range == RangeResult::Drop
                         || runtime_scan_filters
                             .should_prune(RuntimeScanStatistics::from_columns(Some(&columns_stat)))
                     {
@@ -235,8 +241,11 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                     };
                     let bloom_filter_index_size = bloom_index_size_col[block_idx];
 
-                    // Bloom filter pruning
-                    if let Some(bloom_pruner) = bloom_pruner {
+                    // Bloom filter pruning, which keeps a block where the filters are true for
+                    // every row.
+                    if let Some(bloom_pruner) =
+                        bloom_pruner.filter(|_| range != RangeResult::KeepAll)
+                    {
                         // used to rebuild bloom index
                         let block_read_info = BlockReadInfo {
                             location: location_path.clone(),
@@ -304,6 +313,7 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                         inverted_index_matches,
                         vector_index_matches: None,
                         virtual_block_meta: None,
+                        prewhere_all_true,
                     };
 
                     // Collect column metadata

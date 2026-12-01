@@ -30,6 +30,7 @@ use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::IndexMatches;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
 use databend_storages_common_pruner::RangeIndexInput;
+use databend_storages_common_pruner::RangeResult;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::column_oriented_segment::BlockReadInfo;
@@ -267,7 +268,6 @@ impl BlockPruner {
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let pruning_semaphore = &self.pruning_ctx.pruning_semaphore;
         let limit_pruner = self.pruning_ctx.limit_pruner.clone();
-        let range_pruner = self.pruning_ctx.range_pruner.clone();
         let pruning_ctx = self.pruning_ctx.clone();
 
         let blocks_after_internal = block_meta_indexes.len();
@@ -312,12 +312,15 @@ impl BlockPruner {
                     self.pruning_ctx.virtual_predicate_refs.as_deref(),
                 );
                 let range_start = Instant::now();
-                prune_result.keep = pruning_cost.measure(PruningCostKind::BlocksRange, || {
-                    range_pruner.should_keep(&range_input, Some(&block_meta.column_metas()))
+                let range = pruning_cost.measure(PruningCostKind::BlocksRange, || {
+                    evaluate_range(&pruning_ctx, &range_input, &block_meta)
                 });
                 drop(range_input);
                 block_range_ns
                     .fetch_add(range_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                prune_result.keep = range.filters != RangeResult::Drop;
+                prune_result.filters_all_true = range.filters == RangeResult::KeepAll;
+                prune_result.prewhere_all_true = range.prewhere_all_true;
                 if !prune_result.keep {
                     continue;
                 }
@@ -414,6 +417,7 @@ impl BlockPruner {
                         inverted_index_matches: prune_result.inverted_index_matches,
                         vector_index_matches: None,
                         virtual_block_meta: prune_result.virtual_block_meta.clone(),
+                        prewhere_all_true: prune_result.prewhere_all_true,
                     },
                     block,
                 ))
@@ -484,7 +488,6 @@ impl BlockPruner {
     ) -> Result<Vec<GranulePrunedBlock>> {
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
-        let range_pruner = self.pruning_ctx.range_pruner.clone();
         let block_meta_indexes = self.internal_column_pruning(&block_metas);
         let block_num = block_metas.len();
         let start = Instant::now();
@@ -493,7 +496,7 @@ impl BlockPruner {
             blocks_after_internal: block_meta_indexes.len(),
             ..Default::default()
         };
-        let mut window: VecDeque<(usize, Arc<BlockMeta>, Option<SparsePrunePrefetch>)> =
+        let mut window: VecDeque<WindowedBlock> =
             VecDeque::with_capacity(SPARSE_PRUNE_PREFETCH_BLOCKS);
 
         for (block_idx, block_meta) in block_meta_indexes {
@@ -508,12 +511,12 @@ impl BlockPruner {
                 self.pruning_ctx.virtual_predicate_refs.as_deref(),
             );
             let range_start = Instant::now();
-            let keep_by_range = pruning_cost.measure(PruningCostKind::BlocksRange, || {
-                range_pruner.should_keep(&range_input, Some(&block_meta.col_metas))
+            let range = pruning_cost.measure(PruningCostKind::BlocksRange, || {
+                evaluate_range(&self.pruning_ctx, &range_input, &block_meta)
             });
             drop(range_input);
             diagnostics.block_range += range_start.elapsed();
-            if !keep_by_range {
+            if range.filters == RangeResult::Drop {
                 continue;
             }
             diagnostics.blocks_after_range += 1;
@@ -539,7 +542,12 @@ impl BlockPruner {
             let sparse_prefetch = Instant::now();
             let pending = Self::prefetch_sparse_mins(&self.pruning_ctx, &block_meta);
             diagnostics.sparse_prefetch += sparse_prefetch.elapsed();
-            window.push_back((block_idx, block_meta, pending));
+            window.push_back(WindowedBlock {
+                block_idx,
+                block_meta,
+                pending,
+                prewhere_all_true: range.prewhere_all_true,
+            });
 
             if window.len() >= SPARSE_PRUNE_PREFETCH_BLOCKS {
                 let entry = window.pop_front().expect("window checked non-empty");
@@ -607,7 +615,12 @@ impl BlockPruner {
     /// run the remaining granule indexes and collect the surviving block.
     fn prune_windowed_block(
         &self,
-        (block_idx, block_meta, pending): (usize, Arc<BlockMeta>, Option<SparsePrunePrefetch>),
+        WindowedBlock {
+            block_idx,
+            block_meta,
+            pending,
+            prewhere_all_true,
+        }: WindowedBlock,
         segment_location: &SegmentLocation,
         block_num: usize,
         diagnostics: &mut RangeGranulePruneDiagnostics,
@@ -641,6 +654,7 @@ impl BlockPruner {
                 inverted_index_matches: None,
                 vector_index_matches: None,
                 virtual_block_meta: None,
+                prewhere_all_true,
             },
             block_meta,
             granule_bloom_applied: outcome.granule_bloom_applied,
@@ -970,6 +984,9 @@ impl BlockPruner {
             prune_result.keep = limit_pruner.within_limit(row_count);
         }
 
+        // The Bloom and spatial indexes keep a block where the statistics show the filters true
+        // for every row: they are not read for it.
+        let filters_all_true = prune_result.filters_all_true;
         if prune_result.keep {
             if granule_bloom_applied {
                 if !limit_before_bloom {
@@ -980,20 +997,22 @@ impl BlockPruner {
                 metrics_inc_bytes_block_bloom_pruning_before(block_meta.block_size);
                 pruning_stats.set_blocks_bloom_pruning_before(1);
 
-                let index_files = BloomIndexFile::of_block(block_meta);
-                // The rebuild reads the block as a single data file.
-                let rebuild_from =
-                    (!block_meta.is_split()).then(|| BlockReadInfo::from(block_meta));
-                let keep_by_bloom = pruning_cost
-                    .measure_async(
-                        PruningCostKind::BlocksBloom,
-                        bloom_pruner.should_keep(
-                            &index_files,
-                            &block_meta.col_stats,
-                            rebuild_from.as_ref(),
-                        ),
-                    )
-                    .await;
+                let keep_by_bloom = filters_all_true || {
+                    let index_files = BloomIndexFile::of_block(block_meta);
+                    // The rebuild reads the block as a single data file.
+                    let rebuild_from =
+                        (!block_meta.is_split()).then(|| BlockReadInfo::from(block_meta));
+                    pruning_cost
+                        .measure_async(
+                            PruningCostKind::BlocksBloom,
+                            bloom_pruner.should_keep(
+                                &index_files,
+                                &block_meta.col_stats,
+                                rebuild_from.as_ref(),
+                            ),
+                        )
+                        .await
+                };
                 prune_result.keep = if limit_before_bloom {
                     keep_by_bloom
                 } else {
@@ -1053,15 +1072,21 @@ impl BlockPruner {
                 metrics_inc_bytes_block_spatial_index_pruning_before(block_meta.block_size);
                 pruning_stats.set_blocks_spatial_index_pruning_before(1);
 
-                let start = Instant::now();
-                let should_prune = pruning_cost
-                    .measure_async(
-                        PruningCostKind::BlocksSpatial,
-                        spatial_index_pruner.should_prune(block_meta),
-                    )
-                    .await?;
-                let elapsed = start.elapsed();
-                metrics_inc_block_spatial_index_pruning_milliseconds(elapsed.as_millis() as u64);
+                let should_prune = !filters_all_true
+                    && {
+                        let start = Instant::now();
+                        let should_prune = pruning_cost
+                            .measure_async(
+                                PruningCostKind::BlocksSpatial,
+                                spatial_index_pruner.should_prune(block_meta),
+                            )
+                            .await?;
+                        let elapsed = start.elapsed();
+                        metrics_inc_block_spatial_index_pruning_milliseconds(
+                            elapsed.as_millis() as u64
+                        );
+                        should_prune
+                    };
                 prune_result.keep = !should_prune;
 
                 if prune_result.keep {
@@ -1097,7 +1122,6 @@ impl BlockPruner {
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let limit_pruner = self.pruning_ctx.limit_pruner.clone();
-        let range_pruner = self.pruning_ctx.range_pruner.clone();
 
         let start = Instant::now();
 
@@ -1122,11 +1146,11 @@ impl BlockPruner {
                 projected_virtual_schema.as_deref(),
                 self.pruning_ctx.virtual_predicate_refs.as_deref(),
             );
-            let keep_by_range = pruning_cost.measure(PruningCostKind::BlocksRange, || {
-                range_pruner.should_keep(&range_input, Some(&block_meta.column_metas()))
+            let range = pruning_cost.measure(PruningCostKind::BlocksRange, || {
+                evaluate_range(&self.pruning_ctx, &range_input, &block_meta)
             });
             drop(range_input);
-            if keep_by_range && limit_pruner.within_limit(row_count) {
+            if range.filters != RangeResult::Drop && limit_pruner.within_limit(row_count) {
                 // Perf.
                 {
                     metrics_inc_blocks_range_pruning_after(1);
@@ -1160,6 +1184,7 @@ impl BlockPruner {
                         inverted_index_matches: None,
                         vector_index_matches: None,
                         virtual_block_meta: None,
+                        prewhere_all_true: range.prewhere_all_true,
                     },
                     block_meta.clone(),
                 ))
@@ -1206,6 +1231,10 @@ struct BlockPruneResult {
     block_index_elapsed: std::time::Duration,
     // granule-index pruning diagnostics of this block
     granule_diagnostics: GranulePruneDiagnostics,
+    // whether the statistics of the block show the pushed-down filters true for every row
+    filters_all_true: bool,
+    // see `BlockMetaIndex::prewhere_all_true`
+    prewhere_all_true: bool,
 }
 
 impl BlockPruneResult {
@@ -1221,6 +1250,8 @@ impl BlockPruneResult {
             granule_elapsed: std::time::Duration::ZERO,
             block_index_elapsed: std::time::Duration::ZERO,
             granule_diagnostics: GranulePruneDiagnostics::default(),
+            filters_all_true: false,
+            prewhere_all_true: false,
         }
     }
 
@@ -1236,6 +1267,8 @@ impl BlockPruneResult {
             granule_elapsed: std::time::Duration::ZERO,
             block_index_elapsed: std::time::Duration::ZERO,
             granule_diagnostics: GranulePruneDiagnostics::default(),
+            filters_all_true: false,
+            prewhere_all_true: block_meta_index.prewhere_all_true,
         }
     }
 
@@ -1350,6 +1383,38 @@ impl BlockPruneResult {
         block_meta_index.inverted_index_matches = self.inverted_index_matches;
         block_meta_index.virtual_block_meta = self.virtual_block_meta;
         block_meta_index
+    }
+}
+
+/// A block that passed range pruning, waiting in the sparse mins prefetch window.
+struct WindowedBlock {
+    block_idx: usize,
+    block_meta: Arc<BlockMeta>,
+    pending: Option<SparsePrunePrefetch>,
+    /// See `BlockMetaIndex::prewhere_all_true`.
+    prewhere_all_true: bool,
+}
+
+/// What the statistics of a block show of the pushed-down filters and the prewhere filter.
+struct BlockRange {
+    filters: RangeResult,
+    prewhere_all_true: bool,
+}
+
+fn evaluate_range(
+    pruning_ctx: &PruningContext,
+    input: &RangeIndexInput,
+    block_meta: &BlockMeta,
+) -> BlockRange {
+    let metas = block_meta.column_metas();
+    let filters = pruning_ctx.range_pruner.evaluate(input, Some(&metas));
+    let prewhere_all_true = pruning_ctx
+        .prewhere_all_true
+        .as_ref()
+        .is_some_and(|prewhere| prewhere.evaluate(filters, input, Some(&metas)));
+    BlockRange {
+        filters,
+        prewhere_all_true,
     }
 }
 

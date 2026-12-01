@@ -182,7 +182,7 @@ arrow-array = { version = "58.4.0" }
 arrow-buffer = { version = "58.4.0" }
 arrow-cast = { version = "58.4.0", features = ["prettyprint"] }
 arrow-data = { version = "58.4.0" }
-arrow-flight = { version = "58.4.0", features = ["flight-sql-experimental", "tls-ring"] }
+arrow-flight = { version = "58.4.0", features = ["tls-ring"] }
 arrow-ipc = { version = "58.4.0", features = ["lz4", "zstd"] }
 arrow-json = { version = "58.4.0" }
 arrow-ord = { version = "58.4.0" }
@@ -580,12 +580,6 @@ codegen-units = 1          ## better performance see below comment
 ## select sum(number) from numbers_mt(10000000000); ~ 3x performance
 ## select max(number) from numbers_mt(10000000000); ~ 3x performance
 
-[profile.ci]
-inherits = "release"
-overflow-checks = true
-incremental = false
-debug-assertions = true
-
 # Service / entrypoint crates: no hot vectorized kernels live here (those stay at
 # codegen-units = 1 above). Single-unit codegen of databend-query (~19 min) and
 # the ThinLTO link of databend-binaries (~15 min) dominate release build time.
@@ -602,6 +596,23 @@ tantivy-fst = { opt-level = 3 }
 tantivy-sstable = { opt-level = 3 }
 bitpacking = { opt-level = 3 }
 zstd-sys = { opt-level = 3 }
+
+# Dev (PR) CI only. Main, nightly, release, PR images and benchmarks use `release`.
+# No ThinLTO and 16 codegen units: about 6x faster to build than `release`, and sqllogic
+# suites run 3-8% slower. LTO-only issues surface in Main after merge.
+[profile.ci]
+inherits = "release"
+overflow-checks = true
+incremental = false
+debug-assertions = true
+lto = false
+codegen-units = 16
+
+# `ci` inherits the `[profile.release.package]` entries above, and they take precedence
+# over the profile-wide value, so every `codegen-units` entry there needs one here.
+[profile.ci.package]
+databend-query = { codegen-units = 16 }
+databend-binaries = { codegen-units = 16 }
 
 [profile.dev]
 # Full debuginfo roughly doubles codegen and link time of the big crates and adds ~13GB to

@@ -132,6 +132,12 @@ pub struct DeserializeDataTransform {
 
     prewhere_info: Option<PrewhereInfo>,
     read_state: Option<ReadState>,
+    /// The reader of the output columns, for the blocks where the statistics show the prewhere
+    /// filter true for every row (`BlockMetaIndex::prewhere_all_true`), and their read state
+    /// with the schema of the blocks it returns. `None` without a prewhere filter, or with
+    /// virtual columns, which `ReadDataTransform` then reads with every column.
+    all_true_reader: Option<Arc<BlockReader>>,
+    all_true_state: Option<(ReadState, DataSchema)>,
     /// The block whose batches are being output, see [`ReadState::start_batches`].
     pending: Option<PendingBlock>,
     /// The block whose granule groups are being output.
@@ -150,6 +156,9 @@ struct PendingBlock {
     reported: BlockScanStats,
     /// Time spent decoding the batches so far.
     elapsed: Duration,
+    /// Whether the read state is that of the blocks where the prewhere filter is true for
+    /// every row.
+    all_true: bool,
 }
 
 unsafe impl Send for DeserializeDataTransform {}
@@ -181,6 +190,12 @@ impl DeserializeDataTransform {
             .as_ref()
             .and_then(|p| p.prewhere.as_ref())
             .cloned();
+        let all_true_reader = match &prewhere_info {
+            Some(prewhere_info) if virtual_reader.is_none() => {
+                Some(block_reader.change_projection(prewhere_info.output_columns.clone())?)
+            }
+            _ => None,
+        };
 
         Ok(ProcessorPtr::create(Box::new(DeserializeDataTransform {
             ctx: ctx.clone(),
@@ -200,6 +215,8 @@ impl DeserializeDataTransform {
             block_meta_options: plan.block_meta_options.clone(),
             prewhere_info,
             read_state: None,
+            all_true_reader,
+            all_true_state: None,
             pending: None,
             active_granule_read: None,
             diagnostics: ExecuteScanDiagnostics::default(),
@@ -208,22 +225,9 @@ impl DeserializeDataTransform {
 }
 
 impl DeserializeDataTransform {
+    /// The read state of the blocks the prewhere filter is evaluated on.
     fn ensure_read_state(&mut self) -> Result<()> {
-        if self.read_state.is_none() {
-            let read_state = ReadState::create(
-                self.ctx.clone(),
-                self.scan_id,
-                self.prewhere_info.as_ref(),
-                self.block_reader.clone(),
-            )?;
-            // The read state leaves out the columns only its early stage reads.
-            self.src_schema = with_virtual_fields(
-                read_state.output_schema.clone(),
-                self.virtual_reader.as_ref().as_ref(),
-            );
-            self.read_state = Some(read_state);
-        }
-        Ok(())
+        self.init_read_state(false)
     }
 
     fn no_output_columns(&self) -> bool {
@@ -255,38 +259,43 @@ impl DeserializeDataTransform {
     ) -> Result<()> {
         let start = Instant::now();
         self.diagnostics.normal_parts += 1;
-        let columns_chunks = read_res.data.columns_chunks()?;
+        let mut columns_chunks = read_res.data.columns_chunks()?;
         let part = FuseBlockPartInfo::from_part(&part_info)?;
         self.diagnostics.input_rows += part.nums_rows;
 
-        self.ensure_read_state()?;
+        let all_true = self.all_true_reader.is_some() && part.prewhere_all_true();
+        self.init_read_state(all_true)?;
 
         let no_output_columns = self.no_output_columns();
-        if self.can_split_block(part)
-            && let Some(batches) = self.read_state.as_mut().unwrap().start_batches(
-                &columns_chunks,
+        let query_internal_columns = self.block_meta_options.query_internal_columns;
+        if self.can_split_block(part) {
+            match self.read_state_mut(all_true).start_batches(
+                columns_chunks,
                 part,
                 no_output_columns,
-                self.block_meta_options.query_internal_columns,
-            )?
-        {
-            // The batches own the column chunks they decode from.
-            drop(columns_chunks);
-            drop(read_res);
-            self.pending = Some(PendingBlock {
-                part: part_info,
-                batches,
-                reported: BlockScanStats::default(),
-                elapsed: start.elapsed(),
-            });
-            return self.process_pending();
+                query_internal_columns,
+            )? {
+                Ok(batches) => {
+                    // The batches own the column chunks they decode from.
+                    drop(read_res);
+                    self.pending = Some(PendingBlock {
+                        part: part_info,
+                        batches,
+                        reported: BlockScanStats::default(),
+                        elapsed: start.elapsed(),
+                        all_true,
+                    });
+                    return self.process_pending();
+                }
+                Err(chunks) => columns_chunks = chunks,
+            }
         }
 
         let ReadStateOutput {
             block: mut data_block,
             bitmap_selection,
             mut scan_stats,
-        } = self.read_state.as_mut().unwrap().deserialize_and_filter(
+        } = self.read_state_mut(all_true).deserialize_and_filter(
             columns_chunks,
             part,
             no_output_columns,
@@ -331,7 +340,7 @@ impl DeserializeDataTransform {
         self.diagnostics.normal_process += elapsed;
         self.record_scan(elapsed, scan_stats);
 
-        let data_block = data_block.resort(&self.src_schema, &self.output_schema)?;
+        let data_block = data_block.resort(self.src_schema(all_true), &self.output_schema)?;
 
         // Fill `BlockMetaIndex` as `DataBlock.meta` if query internal columns,
         // `TransformAddInternalColumns` will generate internal columns using `BlockMetaIndex` in next pipeline.
@@ -375,11 +384,15 @@ impl DeserializeDataTransform {
         let start = Instant::now();
         let part_info = pending.part.clone();
         let part = FuseBlockPartInfo::from_part(&part_info)?;
-        let read_state = self.read_state.as_mut().unwrap();
+        let all_true = pending.all_true;
+        let read_state = match all_true {
+            true => &mut self.all_true_state.as_mut().unwrap().0,
+            false => self.read_state.as_mut().unwrap(),
+        };
         let mut done = false;
         let mut batches = vec![];
         while batches.is_empty() {
-            match pending.batches.next_batches(read_state, part)? {
+            match pending.batches.next_batches(read_state)? {
                 Some(next) => batches = next,
                 None => {
                     done = true;
@@ -396,7 +409,7 @@ impl DeserializeDataTransform {
         pending.reported = scan_stats;
         self.record_scan_progress(increase);
         for ReadStateBatch { block, offsets } in batches {
-            let data_block = block.resort(&self.src_schema, &self.output_schema)?;
+            let data_block = block.resort(self.src_schema(all_true), &self.output_schema)?;
             self.output_data.push_back(add_data_block_meta(
                 data_block,
                 part,
@@ -410,6 +423,51 @@ impl DeserializeDataTransform {
             self.finish_pending();
         }
         Ok(())
+    }
+
+    /// Creates the read state of the blocks where the prewhere filter is true for every row, or
+    /// of the others, if not yet.
+    fn init_read_state(&mut self, all_true: bool) -> Result<()> {
+        if all_true {
+            if self.all_true_state.is_none() {
+                let reader = self.all_true_reader.clone().unwrap();
+                let read_state =
+                    ReadState::create_all_true(self.ctx.clone(), self.scan_id, reader)?;
+                let schema = read_state.output_schema.clone();
+                self.all_true_state = Some((read_state, schema));
+            }
+            return Ok(());
+        }
+        if self.read_state.is_none() {
+            let read_state = ReadState::create(
+                self.ctx.clone(),
+                self.scan_id,
+                self.prewhere_info.as_ref(),
+                self.block_reader.clone(),
+            )?;
+            // The read state leaves out the columns only its early stage reads.
+            self.src_schema = with_virtual_fields(
+                read_state.output_schema.clone(),
+                self.virtual_reader.as_ref().as_ref(),
+            );
+            self.read_state = Some(read_state);
+        }
+        Ok(())
+    }
+
+    fn read_state_mut(&mut self, all_true: bool) -> &mut ReadState {
+        match all_true {
+            true => &mut self.all_true_state.as_mut().unwrap().0,
+            false => self.read_state.as_mut().unwrap(),
+        }
+    }
+
+    /// The schema of the blocks the read state returns, followed by the virtual columns.
+    fn src_schema(&self, all_true: bool) -> &DataSchema {
+        match all_true {
+            true => &self.all_true_state.as_ref().unwrap().1,
+            false => &self.src_schema,
+        }
     }
 
     /// Drops the pending block, if any, and records the time spent decoding it.

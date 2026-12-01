@@ -35,7 +35,6 @@ use fastrace::func_name;
 use log::info;
 use serde::Serialize;
 
-use crate::servers::http::v1::ClientSessionManager;
 use crate::sessions::Session;
 
 pub struct AuthMgr {
@@ -44,8 +43,6 @@ pub struct AuthMgr {
 
 #[derive(Debug, Serialize)]
 pub enum CredentialType {
-    DatabendToken,
-    QueryToken,
     Jwt,
     KeyPair,
     Password,
@@ -54,13 +51,6 @@ pub enum CredentialType {
 
 #[derive(Clone)]
 pub enum Credential {
-    QueryToken {
-        query_id: String,
-        token: String,
-    },
-    DatabendToken {
-        token: String,
-    },
     Jwt {
         token: String,
         client_ip: Option<String>,
@@ -80,8 +70,6 @@ pub enum Credential {
 impl Credential {
     pub fn type_name(&self) -> CredentialType {
         match self {
-            Credential::QueryToken { .. } => CredentialType::QueryToken,
-            Credential::DatabendToken { .. } => CredentialType::DatabendToken,
             Credential::Jwt { .. } => CredentialType::Jwt,
             Credential::KeyPair { .. } => CredentialType::KeyPair,
             Credential::Password { .. } => CredentialType::Password,
@@ -91,8 +79,6 @@ impl Credential {
 
     pub fn user_name(&self) -> Option<String> {
         match self {
-            Credential::QueryToken { .. } => None,
-            Credential::DatabendToken { .. } => None,
             Credential::Jwt { .. } => None,
             Credential::KeyPair { .. } => None,
             Credential::Password { name, .. } => Some(name.clone()),
@@ -118,37 +104,14 @@ impl AuthMgr {
     }
 
     #[async_backtrace::framed]
-    pub async fn auth(
-        &self,
-        session: &mut Session,
-        credential: &Credential,
-        need_user_info: bool,
-    ) -> Result<(String, Option<String>)> {
+    pub async fn auth(&self, session: &mut Session, credential: &Credential) -> Result<String> {
         let user_api = UserApiProvider::instance();
         let global_network_policy = session
             .get_settings()
             .get_network_policy()
             .unwrap_or_default();
         match credential {
-            Credential::NoNeed => Ok(("".to_string(), None)),
-            // HTTP middleware authorizes query capabilities against a specific
-            // query object. They must never initialize ordinary SQL privileges.
-            Credential::QueryToken { .. } => Err(ErrorCode::AuthenticateFailure(
-                "Query tokens require HTTP query authorization",
-            )),
-            Credential::DatabendToken { token } => {
-                let claim = ClientSessionManager::instance().verify_token(token).await?;
-                let tenant = Tenant::new_or_err(claim.tenant.to_string(), func_name!())?;
-                // PollQuery also needs the authenticated tenant for query ownership
-                // checks, but must not fetch user info from meta.
-                session.set_current_tenant(tenant.clone())?;
-                if need_user_info {
-                    let identity = UserIdentity::new(claim.user.clone(), "%");
-                    let user_info = user_api.get_auth_user(&tenant, identity.clone()).await?;
-                    session.set_authed_user(user_info, claim.auth_role).await?;
-                }
-                Ok((claim.user, Some(claim.session_id)))
-            }
+            Credential::NoNeed => Ok(String::new()),
             Credential::Jwt {
                 token: t,
                 client_ip,
@@ -299,7 +262,7 @@ impl AuthMgr {
                 }
 
                 session.set_authed_user(user, jwt.custom.role).await?;
-                Ok((user_name, None))
+                Ok(user_name)
             }
             Credential::KeyPair {
                 token: t,
@@ -357,7 +320,7 @@ impl AuthMgr {
                 }
 
                 session.set_authed_user(user, None).await?;
-                Ok((user_name, None))
+                Ok(user_name)
             }
             Credential::Password {
                 name,
@@ -420,7 +383,7 @@ impl AuthMgr {
                 authed?;
 
                 session.set_authed_user(user, None).await?;
-                Ok((name.to_string(), None))
+                Ok(name.to_string())
             }
         }
     }

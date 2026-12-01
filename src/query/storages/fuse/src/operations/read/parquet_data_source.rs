@@ -25,17 +25,19 @@ pub struct ParquetDataSource {
     pub virtual_data: Option<VirtualBlockReadResult>,
     /// The condition cache entry of the block, see `condition_cache`.
     pub condition: Option<CachedCondition>,
-    /// Whether the block was not read, as its entry has the rows and the scan outputs no column.
+    /// Whether the block was not read, as the scan outputs no column and the rows are known:
+    /// those of its entry, or every row where the prewhere filter is true for all.
     pub io_skipped: bool,
 }
 
 impl ParquetDataSource {
-    /// A block that is not read: the scan outputs only the rows of `condition`.
-    pub fn skipped(condition: CachedCondition) -> Self {
+    /// A block that is not read: the scan outputs only the rows of `condition`, or every row
+    /// without one.
+    pub fn skipped(condition: Option<CachedCondition>) -> Self {
         ParquetDataSource {
             data: BlockReadResult::merge(vec![]),
             virtual_data: None,
-            condition: Some(condition),
+            condition,
             io_skipped: true,
         }
     }

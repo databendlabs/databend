@@ -35,6 +35,17 @@ pub enum DataItem<'a> {
     ColumnArray(&'a CacheRef<SizedColumnArray>),
 }
 
+impl DataItem<'_> {
+    /// The pages the parquet reader decodes: a whole column chunk, or those of a narrowed
+    /// granule read. A deserialized column has none.
+    pub fn chunk(&self) -> Option<&Buffer> {
+        match self {
+            DataItem::RawData(chunk) | DataItem::GranuleData(chunk, _) => Some(chunk),
+            DataItem::ColumnArray(_) => None,
+        }
+    }
+}
+
 /// The column chunks of one block: from storage, from the disk cache, and from the memory cache
 /// of deserialized columns. A split block reads from several files, one storage read each.
 pub struct BlockReadResult {

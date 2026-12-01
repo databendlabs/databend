@@ -58,9 +58,3 @@ if __name__ == "__main__":
             )
             sys.exit(1)
         print(features)
-        mycursor = mydb.cursor()
-        mycursor.execute(
-            "select count(*) from system.processes where type = 'FlightSQL';"
-        )
-        all_process = mycursor.fetchall()
-        print(all_process)
