@@ -191,7 +191,7 @@ pub fn regexp_split_to_vec(
             result
         }
         Err(e) => {
-            ctx.set_error(0, format!("Failed to compile regex: {}", e));
+            ctx.set_error(0, format_args!("Failed to compile regex: {}", e));
             vec![]
         }
     }
