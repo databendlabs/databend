@@ -71,10 +71,10 @@ impl LineageWorker {
             }
             Work::Decode(work) => {
                 let start = Instant::now();
-                let column =
-                    stream
-                        .reader
-                        .decode_field_pages(work.field, work.max_rows, &work.chunks)?;
+                let column = stream
+                    .reader
+                    .decode_field_pages(work.field, work.max_rows, &work.chunks)
+                    .map_err(|error| stream.misaligned(work.run, work.field, error.message()))?;
                 StreamMetrics::add_elapsed(&stream.metrics.decode_nanos, start);
                 StreamMetrics::add(&stream.metrics.decode_works, 1);
                 stream.commit_decoded(
@@ -137,8 +137,8 @@ impl Processor for LineageWorker {
             return Ok(());
         };
         let result = self.run(work);
-        if result.is_err() {
-            self.stream.fail();
+        if let Err(error) = &result {
+            self.stream.fail(&error.message());
         }
         result
     }
@@ -149,7 +149,7 @@ impl Processor for LineageWorker {
             Ok(Some(work)) => self.work = Some(work),
             Ok(None) => self.finished = true,
             Err(error) => {
-                self.stream.fail();
+                self.stream.fail(&error.message());
                 return Err(error);
             }
         }

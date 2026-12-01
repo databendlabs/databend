@@ -54,6 +54,7 @@ use super::stream::LeafBytes;
 use super::stream::LineageStream;
 use super::stream::StreamMetrics;
 use super::stream::WAIT_SLICE;
+use super::stream::stream_failed;
 
 /// The largest read. Large enough to amortize the round trip of a request to object storage.
 const MAX_WINDOW: usize = 8 << 20;
@@ -906,9 +907,8 @@ impl LineagePartitioner {
 
     async fn plan_round(&mut self) -> Result<()> {
         let view = self.stream.io_view();
-        if view.failed {
-            self.phase = Phase::Done;
-            return Ok(());
+        if let Some(reason) = &view.failed {
+            return Err(stream_failed(reason));
         }
         let Some(plan) = self.stream.plan().filter(|_| view.planned).cloned() else {
             return self.wait_reads(true).await;
@@ -920,11 +920,24 @@ impl LineagePartitioner {
 
     async fn stream_round(&mut self) -> Result<()> {
         let view = self.stream.io_view();
-        if view.failed {
-            self.phase = Phase::Done;
-            return Ok(());
+        if let Some(reason) = &view.failed {
+            return Err(stream_failed(reason));
         }
         if view.done {
+            // Every source row must be in exactly one output before the task may commit.
+            let rows = self
+                .stream
+                .input
+                .runs
+                .iter()
+                .map(|run| run.rows)
+                .sum::<usize>();
+            if view.gathered_rows != rows {
+                return Err(ErrorCode::Internal(format!(
+                    "recluster lineage stream gathered {} of {rows} rows",
+                    view.gathered_rows
+                )));
+            }
             self.log_finished();
             self.phase = Phase::Done;
             return Ok(());
@@ -1078,7 +1091,7 @@ impl Processor for LineagePartitioner {
 
     fn event(&mut self) -> Result<Event> {
         if self.output.is_finished() {
-            self.stream.fail();
+            self.stream.fail("the pipeline finished early");
             return Ok(Event::Finished);
         }
         if matches!(self.phase, Phase::Done) {
@@ -1103,8 +1116,8 @@ impl Processor for LineagePartitioner {
             Phase::Stream => self.stream_round().await,
             Phase::Done => Ok(()),
         };
-        if result.is_err() {
-            self.stream.fail();
+        if let Err(error) = &result {
+            self.stream.fail(&error.message());
         }
         result
     }

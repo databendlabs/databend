@@ -147,9 +147,9 @@ The arrow2 fork used before 2023-11 is not verified, and blocks may come from el
 writers are not relied on:
 
 - A decode whose page headers tell the rows checks it decoded exactly those rows.
-- A field whose pages do not tell their rows (one repeated leaf with V1 pages) checks that its
-  decodes add up to the rows of the run. A page starting inside a row decodes the part of the row
-  as one more row, so the count tells it.
+- A decode of an array or a map that starts inside a row fails in the Parquet reader itself:
+  `ListArrayReader` rejects a batch whose first repetition level is not 0. Every field also checks
+  that its decodes add up to the rows of the run.
 - A violation fails the task with an error naming the block, before anything is committed.
 
 ## Shared component
@@ -214,9 +214,11 @@ conservative for this path.
 ## Errors and abort
 
 - A waiting processor checks the abort checker every 100 ms.
-- The first error stops the stream: every waiting processor is woken and finds no more work, and
-  the error fails the query before any commit. Reads in flight are aborted when the partitioner
-  is dropped.
+- The first error stops the stream: every processor waiting or asking for work returns an error
+  too, so outputs gathered so far never pass for the whole task, and the query fails before any
+  commit. Reads in flight are aborted when the partitioner is dropped.
+- Before the task ends, the partitioner checks that the outputs gathered hold exactly the rows of
+  the inputs.
 
 ## Configuration and selection
 

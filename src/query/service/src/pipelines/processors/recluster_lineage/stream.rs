@@ -170,7 +170,10 @@ enum OutputState {
 }
 
 struct State {
-    failed: bool,
+    /// Why the stream stopped before every output was gathered.
+    failed: Option<String>,
+    /// The rows of the outputs gathered.
+    gathered_rows: usize,
     planned: bool,
     done: bool,
     key_queue: VecDeque<KeyWork>,
@@ -198,7 +201,8 @@ struct State {
 
 /// What the partitioner needs to know to read.
 pub(super) struct IoView {
-    pub(super) failed: bool,
+    pub(super) failed: Option<String>,
+    pub(super) gathered_rows: usize,
     pub(super) planned: bool,
     pub(super) done: bool,
     pub(super) hi: usize,
@@ -262,6 +266,10 @@ pub(super) struct LineageStream {
     pub(super) metrics: StreamMetrics,
 }
 
+pub(super) fn stream_failed(reason: &str) -> ErrorCode {
+    ErrorCode::Internal(format!("recluster lineage stream failed: {reason}"))
+}
+
 impl LineageStream {
     pub(super) fn try_create(
         input: Arc<TaskInput>,
@@ -300,7 +308,8 @@ impl LineageStream {
         let runs = input.runs.len();
         Ok(Arc::new(Self {
             state: Mutex::new(State {
-                failed: false,
+                failed: None,
+                gathered_rows: 0,
                 planned: false,
                 done: false,
                 key_queue: VecDeque::new(),
@@ -339,8 +348,11 @@ impl LineageStream {
     }
 
     /// Stops the stream: every processor waiting is woken and finds no more work.
-    pub(super) fn fail(&self) {
-        self.state.lock().failed = true;
+    pub(super) fn fail(&self, reason: &str) {
+        self.state
+            .lock()
+            .failed
+            .get_or_insert_with(|| reason.to_string());
         self.work.notify_waiters();
         self.events.notify_one();
     }
@@ -352,7 +364,8 @@ impl LineageStream {
     pub(super) fn io_view(&self) -> IoView {
         let state = self.state.lock();
         IoView {
-            failed: state.failed,
+            failed: state.failed.clone(),
+            gathered_rows: state.gathered_rows,
             planned: state.planned,
             done: state.done,
             hi: state.hi,
@@ -406,7 +419,8 @@ impl LineageStream {
         lagging
     }
 
-    /// Waits for work; `None` once every output is gathered or the stream failed.
+    /// Waits for work; `None` once every output is gathered. A stream that failed is an error
+    /// for every processor, so that outputs gathered so far never pass for the whole task.
     pub(super) async fn next_work(&self) -> Result<Option<Work>> {
         loop {
             let notified = self.work.notified();
@@ -414,7 +428,10 @@ impl LineageStream {
             notified.as_mut().enable();
             {
                 let mut state = self.state.lock();
-                if state.failed || state.done {
+                if let Some(reason) = &state.failed {
+                    return Err(stream_failed(reason));
+                }
+                if state.done {
                     return Ok(None);
                 }
                 if let Some(work) = self.pop(&mut state) {
@@ -704,7 +721,7 @@ impl LineageStream {
         Ok(())
     }
 
-    fn misaligned(&self, run: usize, field: usize, detail: String) -> ErrorCode {
+    pub(super) fn misaligned(&self, run: usize, field: usize, detail: String) -> ErrorCode {
         let leaves = &self.input.runs[run].fields[field];
         let file = leaves
             .first()
@@ -736,6 +753,7 @@ impl LineageStream {
         let mut state = self.state.lock();
         state.running -= 1;
         state.outputs[output] = OutputState::Done;
+        state.gathered_rows += plan.ranges[output].len();
         let outputs = state.outputs.len();
         while state.lo < outputs && state.outputs[state.lo] == OutputState::Done {
             state.lo += 1;
