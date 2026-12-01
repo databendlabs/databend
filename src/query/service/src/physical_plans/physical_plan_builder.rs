@@ -36,6 +36,7 @@ use databend_common_storages_fuse::FuseLazyPartInfo;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 
+use crate::physical_plans::PhysicalRuntimeFilter;
 use crate::physical_plans::explain::PlanStatsInfo;
 use crate::physical_plans::optimize_distributed_fuse_pruning;
 use crate::physical_plans::physical_plan::PhysicalPlan;
@@ -53,6 +54,12 @@ pub struct PhysicalPlanBuilder {
     pub cte_required_columns: HashMap<String, ColumnSet>,
     pub cte_schemas: HashMap<String, DataSchemaRef>,
     pub is_cte_required_columns_collected: bool,
+    /// Whether the plan runs on several nodes.
+    pub distributed: bool,
+    /// Planned join runtime filters that a materialized CTE producer filter needs.
+    pub cte_filter_requests: HashSet<usize>,
+    /// The physical filter that a join built for each id in `cte_filter_requests`.
+    pub cte_filter_sources: HashMap<usize, PhysicalRuntimeFilter>,
     pub build_depth: usize,
     /// Scan IDs that can use the post-pruning block metadata exchange if their finalized
     /// physical-plan fragment runs on all executors.
@@ -71,6 +78,9 @@ impl PhysicalPlanBuilder {
             cte_required_columns: HashMap::new(),
             cte_schemas: HashMap::new(),
             is_cte_required_columns_collected: false,
+            distributed: false,
+            cte_filter_requests: HashSet::new(),
+            cte_filter_sources: HashMap::new(),
             build_depth: 0,
             distributed_fuse_pruning_scans: HashSet::new(),
         }
@@ -100,6 +110,7 @@ impl PhysicalPlanBuilder {
         if is_root_build {
             self.ctx.clear_pruned_partitions_stats();
             self.distributed_fuse_pruning_scans.clear();
+            self.distributed = Self::has_exchange(s_expr);
         }
 
         if !self.is_cte_required_columns_collected {
@@ -448,6 +459,12 @@ impl PhysicalPlanBuilder {
             s_expr.plan(),
             PhysicalRelOperator::Sequence(_) | PhysicalRelOperator::MaterializedCTERef(_)
         ) || s_expr.children().any(Self::requires_cte_column_collection)
+    }
+
+    #[recursive::recursive]
+    fn has_exchange(s_expr: &PExpr) -> bool {
+        matches!(s_expr.plan(), PhysicalRelOperator::Exchange(_))
+            || s_expr.children().any(Self::has_exchange)
     }
 
     fn collect_cte_required_columns(&mut self, s_expr: &PExpr, required: ColumnSet) -> Result<()> {

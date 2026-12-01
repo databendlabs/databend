@@ -29,9 +29,11 @@ pub async fn build_and_push_down_runtime_filter(
 ) -> Result<()> {
     let overall_start = Instant::now();
 
+    let mut complete = true;
     if let Some(broadcast_id) = join.broadcast_id {
         let merge_start = Instant::now();
-        packet = get_global_runtime_filter_packet(broadcast_id, packet, &join.ctx).await?;
+        (packet, complete) =
+            get_global_runtime_filter_packet(broadcast_id, packet, &join.ctx).await?;
         let merge_time = merge_start.elapsed();
         log::info!(
             "RUNTIME-FILTER: Merged global runtime filter in {:?}",
@@ -39,6 +41,11 @@ pub async fn build_and_push_down_runtime_filter(
         );
     }
 
+    let cte_sources = join.ctx.cte_runtime_filter_sources(
+        &packet,
+        complete,
+        join.runtime_filter_desc().iter().map(|desc| desc.id),
+    );
     let runtime_filter_descs = join
         .runtime_filter_desc()
         .iter()
@@ -74,5 +81,7 @@ pub async fn build_and_push_down_runtime_filter(
 
     join.ctx.set_runtime_filter(runtime_filter_infos);
     join.set_bloom_filter_ready()?;
-    Ok(())
+    join.ctx
+        .publish_cte_runtime_filter_sources(cte_sources)
+        .await
 }

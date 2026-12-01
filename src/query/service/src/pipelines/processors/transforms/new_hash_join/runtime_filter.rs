@@ -162,6 +162,8 @@ impl RuntimeFiltersDesc {
         for ready in &self.runtime_filters_ready {
             let _ = ready.runtime_filter_watcher.send(Some(()));
         }
+        self.ctx
+            .abandon_cte_runtime_filter_sources(self.filters_desc.iter().map(|desc| desc.id));
     }
 
     pub async fn globalization(&self) -> Result<()> {
@@ -173,12 +175,20 @@ impl RuntimeFiltersDesc {
             packet.disable_all_due_to_spill
         );
 
+        let mut complete = true;
         if let Some(broadcast_id) = self.broadcast_id {
-            packet = get_global_runtime_filter_packet(broadcast_id, packet, &self.ctx).await?;
+            (packet, complete) =
+                get_global_runtime_filter_packet(broadcast_id, packet, &self.ctx).await?;
         }
 
         self.global_build_side_empty
             .store(packet.build_rows == 0, Ordering::Release);
+
+        let cte_sources = self.ctx.cte_runtime_filter_sources(
+            &packet,
+            complete,
+            self.filters_desc.iter().map(|desc| desc.id),
+        );
 
         let runtime_filter_descs = self.filters_desc.iter().map(|r| (r.id, r)).collect();
         let runtime_filter_infos = build_runtime_filter_infos(
@@ -198,7 +208,9 @@ impl RuntimeFiltersDesc {
                 .map_err(|_| ErrorCode::TokioError("watcher channel is closed"))?;
         }
 
-        Ok(())
+        self.ctx
+            .publish_cte_runtime_filter_sources(cte_sources)
+            .await
     }
 
     pub fn build_side_empty(&self) -> bool {

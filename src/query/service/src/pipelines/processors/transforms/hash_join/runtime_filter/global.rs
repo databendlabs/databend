@@ -18,13 +18,20 @@ use databend_common_exception::Result;
 use super::merge::merge_join_runtime_filter_packets;
 use super::packet::JoinRuntimeFilterPacket;
 use crate::sessions::QueryContext;
+use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
 
+/// Merges the runtime filter packets of every node that runs the join.
+///
+/// Also returns whether every node sent its packet. A short-circuited join
+/// closes its broadcast source without sending one. The merged filters still
+/// hold every key that the other nodes need, but not every key of the build
+/// side, which a materialized CTE producer filter requires.
 pub async fn get_global_runtime_filter_packet(
     broadcast_id: u32,
     local_packet: JoinRuntimeFilterPacket,
     ctx: &QueryContext,
-) -> Result<JoinRuntimeFilterPacket> {
+) -> Result<(JoinRuntimeFilterPacket, bool)> {
     let sender = ctx.broadcast_source_sender(broadcast_id);
     let receiver = ctx.broadcast_sink_receiver(broadcast_id);
     let mut received = vec![];
@@ -38,11 +45,13 @@ pub async fn get_global_runtime_filter_packet(
     while let Ok(data_block) = receiver.recv().await {
         received.push(JoinRuntimeFilterPacket::try_from(data_block)?);
     }
+    let complete = received.len() == ctx.get_cluster().nodes.len();
     let settings = ctx.get_settings();
-    merge_join_runtime_filter_packets(
+    let packet = merge_join_runtime_filter_packets(
         received,
         settings.get_inlist_runtime_filter_threshold()? as usize,
         settings.get_bloom_runtime_filter_threshold()? as usize,
         settings.get_min_max_runtime_filter_threshold()? as usize,
-    )
+    )?;
+    Ok((packet, complete))
 }

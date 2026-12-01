@@ -1192,14 +1192,17 @@ impl PhysicalPlanBuilder {
         let non_equi_conditions = self.process_non_equi_conditions(join, &merged_schema)?;
 
         // Step 11: Build runtime filter
-        let runtime_filter = build_runtime_filter(
+        let (runtime_filter, cte_source_filters) = build_runtime_filter(
             self.ctx.clone(),
             &self.metadata,
             join,
             s_expr,
             &right_join_conditions,
+            &self.cte_filter_requests,
+            self.distributed,
         )
         .await?;
+        self.cte_filter_sources.extend(cte_source_filters);
 
         // Step 12: Create and return the HashJoin
         let build_side_data_distribution = s_expr.build_side_child().get_data_distribution()?;
