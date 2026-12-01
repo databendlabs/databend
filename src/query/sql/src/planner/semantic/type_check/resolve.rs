@@ -128,21 +128,28 @@ where A: TypeCheckAdapter
         root: CoreExprId,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         self.adapter.check_core_expr_context(arena)?;
-        // Other nodes may fold values without the checks on scalar calls and casts.
-        // A map access becomes `get`-style calls or a virtual column, which do not
-        // read the session.
+        // The nodes below bind their values through the checks on scalar calls and
+        // casts, and their children are nodes of the arena checked here too. A map
+        // access becomes `get`-style calls or a virtual column, and a literal array
+        // casts its constants without the session. Other nodes may fold values of
+        // the session into constants, such as `timezone()`.
         if self.require_context_independent
             && (arena.reads_session_context
-                || !arena.nodes.iter().all(|node| {
-                    matches!(
-                        node,
-                        CoreExpr::ColumnRef { .. }
-                            | CoreExpr::Literal { .. }
-                            | CoreExpr::Call { .. }
-                            | CoreExpr::ScalarFunction { .. }
-                            | CoreExpr::Cast { .. }
-                            | CoreExpr::MapAccess { .. }
-                    )
+                || !arena.nodes.iter().all(|node| match node {
+                    CoreExpr::ColumnRef { .. }
+                    | CoreExpr::Literal { .. }
+                    | CoreExpr::Array { .. }
+                    | CoreExpr::Map { .. }
+                    | CoreExpr::Tuple { .. }
+                    | CoreExpr::Call { .. }
+                    | CoreExpr::ScalarFunction { .. }
+                    | CoreExpr::Cast { .. }
+                    | CoreExpr::MapAccess { .. }
+                    | CoreExpr::InList { .. } => true,
+                    CoreExpr::SpecialFunction { function, .. } => {
+                        function.binds_through_checked_calls()
+                    }
+                    _ => false,
                 }))
         {
             return Err(ErrorCode::SemanticError(

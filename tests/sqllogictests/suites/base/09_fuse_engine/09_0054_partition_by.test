@@ -1471,6 +1471,44 @@ EXPLAIN SELECT v FROM variant_key WHERE v:region::STRING = 'us'
 ----
 <slt:ignore>range pruning: 2 to 2<slt:ignore>
 
+# The filter above is not pruned because the stored key of a string is normalized
+# to `substr(v:region::STRING, 1, 8)`, which it does not match. A filter on the
+# normalized key is pruned.
+query T
+EXPLAIN SELECT v FROM variant_key WHERE substr(v:region::STRING, 1, 8) = 'us'
+----
+<slt:ignore>range pruning: 2 to 1<slt:ignore>
+
+# COALESCE, GREATEST, LEAST, DECODE and IN bind to scalar calls, which are checked
+# like other functions.
+statement ok
+CREATE TABLE special_key(id INT, region STRING) PARTITION BY (coalesce(region, 'unknown'), greatest(id, 0), least(id, 10), decode(id, 1, 'one', 'other'))
+
+statement ok
+CREATE TABLE in_list_key(id INT) PARTITION BY (CASE WHEN id IN (1, 2) THEN 0 ELSE 1 END) ROW_PER_BLOCK=1000 BLOCK_PER_SEGMENT=1000
+
+statement ok
+INSERT INTO in_list_key VALUES (1)
+
+statement ok
+INSERT INTO in_list_key VALUES (3)
+
+query T
+EXPLAIN SELECT id FROM in_list_key WHERE CASE WHEN id IN (1, 2) THEN 0 ELSE 1 END = 1
+----
+<slt:ignore>range pruning: 2 to 1<slt:ignore>
+
+# The IN list of a key is not turned into a subquery, which a session setting decides.
+statement ok
+SETTINGS (inlist_to_join_threshold = 2) CREATE TABLE in_list_join_key(id INT) PARTITION BY (CASE WHEN id IN (1, 2) THEN 0 ELSE 1 END)
+
+# Special functions that bind to values of the session are still rejected.
+statement error 1065
+CREATE TABLE session_key(region STRING) PARTITION BY (if(region = timezone(), 1, 0))
+
+statement error 1065
+CREATE TABLE session_key(region STRING) PARTITION BY (coalesce(region, current_user()))
+
 # Calendar functions of a DATE do not read the session.
 statement ok
 CREATE TABLE date_month(id INT, d DATE) PARTITION BY (to_yyyymm(d), date_trunc(month, d)) ROW_PER_BLOCK=1000 BLOCK_PER_SEGMENT=1000
