@@ -158,6 +158,48 @@ async fn test_recursive_cte_materialized_reference() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_recursive_cte_reference_in_anchor() -> Result<()> {
+    let case = SqlTestCase {
+        name: "recursive_cte_reference_in_anchor",
+        description: "A self reference in the anchor must not expand the CTE again.",
+        setup_sqls: &[],
+        sql: "SELECT 1",
+    };
+    let ctx = setup_context(&case).await?;
+    for anchor in [
+        "SELECT n FROM m",
+        "SELECT 0 WHERE 0 NOT IN (SELECT n FROM m)",
+        "SELECT n FROM (SELECT n FROM m) t",
+        "(WITH q AS (SELECT n FROM m) SELECT n FROM q)",
+        "SELECT x FROM (WITH RECURSIVE o(x) AS (SELECT n FROM m UNION ALL \
+         SELECT x + 1 FROM o WHERE x < 1) SELECT x FROM o) t",
+        "SELECT x FROM (WITH RECURSIVE o(x) AS (SELECT 0 UNION ALL \
+         SELECT x + 1 FROM o, m WHERE x < 1) SELECT x FROM o) t",
+    ] {
+        let sql = format!(
+            "WITH RECURSIVE m(n) AS ({anchor} UNION ALL \
+             SELECT n + 1 FROM m WHERE n < 3) SELECT n FROM m"
+        );
+        let err = ctx.bind_sql(&sql).await.unwrap_err();
+        assert_eq!(err.code(), 1065, "{sql}: {}", err.message());
+        assert_eq!(
+            err.message(),
+            "recursive reference to query 'm' must not appear within its non-recursive term",
+            "{sql}"
+        );
+    }
+
+    // Members after the first UNION ALL are bound inside the anchor's set operation,
+    // but they are recursive members and keep scanning the current generation.
+    ctx.bind_sql(
+        "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM m WHERE n < 2 \
+         UNION ALL SELECT n + 10 FROM m WHERE n = 0) SELECT n FROM m",
+    )
+    .await?;
+    Ok(())
+}
+
 #[test]
 fn test_deep_left_join_binding() -> Result<()> {
     // Leave room for AST cloning without letting the debug query runtime's larger

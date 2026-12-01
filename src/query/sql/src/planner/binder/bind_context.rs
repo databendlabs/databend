@@ -243,6 +243,17 @@ impl PartialOrd for VirtualColumnName {
     }
 }
 
+/// The recursive CTE terms enclosing the current binding position.
+#[derive(Clone, Debug, Default)]
+pub struct RecursiveCteScope {
+    /// The recursive CTE whose recursive member is being bound.
+    /// Its self references scan the current generation.
+    pub member: Option<u32>,
+    /// Recursive CTEs whose anchors are being bound, innermost last.
+    /// Their self references are rejected, because expanding them again never ends.
+    pub anchors: Vec<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ViewIdent {
     pub catalog: String,
@@ -276,9 +287,9 @@ pub struct BindContext {
 
     pub cte_context: CteContext,
 
-    /// The recursive CTE whose recursive member is currently being bound.
+    /// The recursive CTE terms being bound.
     /// Keep this in the context so scalar subqueries inherit it when creating a new binder.
-    pub recursive_cte_id: Option<u32>,
+    pub recursive_cte_scope: RecursiveCteScope,
 
     /// A copy of the binder's definition scope, for binders that the type checker
     /// creates from this context (scalar subqueries) without access to the binder.
@@ -403,7 +414,7 @@ impl BindContext {
             windows: WindowInfo::default(),
             srf_info: SetReturningInfo::default(),
             cte_context: CteContext::default(),
-            recursive_cte_id: None,
+            recursive_cte_scope: RecursiveCteScope::default(),
             definition_scope: DefinitionScope::session(),
             in_grouping: false,
             binding_views: HashSet::new(),
@@ -455,7 +466,7 @@ impl BindContext {
             windows: Default::default(),
             srf_info: Default::default(),
             cte_context: parent.cte_context.clone(),
-            recursive_cte_id: parent.recursive_cte_id,
+            recursive_cte_scope: parent.recursive_cte_scope.clone(),
             definition_scope: parent.definition_scope.clone(),
             in_grouping: false,
             binding_views: parent.binding_views.clone(),
@@ -478,7 +489,7 @@ impl BindContext {
         bind_context.parent = self.parent.clone();
         bind_context.binding_depth = self.depth();
         bind_context.cte_context = self.cte_context.clone();
-        bind_context.recursive_cte_id = self.recursive_cte_id;
+        bind_context.recursive_cte_scope = self.recursive_cte_scope.clone();
         bind_context.definition_scope = self.definition_scope.clone();
         bind_context.udf_cache = self.udf_cache.clone();
         bind_context.binding_views = self.binding_views.clone();

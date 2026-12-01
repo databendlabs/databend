@@ -116,7 +116,7 @@ impl Binder {
         bind_context: &BindContext,
         query: &Query,
     ) -> Result<()> {
-        if let Some(recursive_cte_id) = bind_context.recursive_cte_id {
+        if let Some(recursive_cte_id) = bind_context.recursive_cte_scope.member {
             // Explicit materialization runs once while binding, not once per generation.
             // Check the bound plan to respect aliases, CTE shadowing, and subquery scopes.
             let (definition, _) = self.bind_cte_definition(cte_name, bind_context, query)?;
@@ -234,7 +234,7 @@ impl Binder {
         }
         let mut cte_bind_context = BindContext {
             binding_depth: bind_context.next_depth()?,
-            recursive_cte_id: bind_context.recursive_cte_id,
+            recursive_cte_scope: bind_context.recursive_cte_scope.clone(),
             cte_context: CteContext {
                 cte_name: Some(cte_name.to_string()),
                 cte_map: prev_cte_map,

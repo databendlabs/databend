@@ -455,6 +455,35 @@ SELECT (SELECT count(*) FROM m), count(*) FROM m;
 ----
 4 4
 
+# A self reference in the anchor would expand the CTE again without end.
+statement error recursive reference to query 'm' must not appear within its non-recursive term
+WITH RECURSIVE m(n) AS (
+    SELECT n FROM m
+    UNION ALL
+    SELECT n + 1 FROM m WHERE n < 3
+)
+SELECT n FROM m;
+
+statement error recursive reference to query 'm' must not appear within its non-recursive term
+WITH RECURSIVE m(n) AS (
+    SELECT 0 WHERE 0 NOT IN (SELECT n FROM m)
+    UNION ALL
+    SELECT n + 1 FROM m WHERE n < 3
+)
+SELECT n FROM m;
+
+# The anchor stays marked inside a nested recursive CTE's recursive member.
+statement error recursive reference to query 'm' must not appear within its non-recursive term
+WITH RECURSIVE m(n) AS (
+    SELECT x FROM (
+        WITH RECURSIVE o(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM o, m WHERE x < 1)
+        SELECT x FROM o
+    ) t
+    UNION ALL
+    SELECT n + 1 FROM m WHERE n < 3
+)
+SELECT n FROM m;
+
 # recursive cte with normal cte
 statement ok
 create or replace table t1(a int);

@@ -487,13 +487,21 @@ impl Binder {
         all: &bool,
         cte_name: Option<String>,
     ) -> Result<(SExpr, BindContext)> {
-        let prev_recursive = bind_context.recursive_cte_id;
-        if cte_name.is_some() {
-            // Anchor part should not treat self references as recursive scans.
-            bind_context.recursive_cte_id = None;
+        let prev_recursive = bind_context.recursive_cte_scope.clone();
+        if let Some(cte_name) = cte_name.as_ref() {
+            // Self references in the anchor are rejected instead of expanding the CTE again.
+            bind_context.recursive_cte_scope.member = None;
+            if let Some(id) = bind_context
+                .cte_context
+                .cte_map
+                .get(cte_name)
+                .and_then(|cte_info| cte_info.logical_recursive_cte_id)
+            {
+                bind_context.recursive_cte_scope.anchors.push(id);
+            }
         }
         let left_result = self.bind_set_expr(bind_context, left, &[], None, cte_name.clone());
-        bind_context.recursive_cte_id = prev_recursive;
+        bind_context.recursive_cte_scope = prev_recursive.clone();
         let (left_expr, left_bind_context) = left_result?;
         if let Some(cte_name) = cte_name.as_ref() {
             if !all {
@@ -523,11 +531,11 @@ impl Binder {
             .merge(left_bind_context.cte_context.clone());
         if let Some(cte_name) = cte_name.as_ref() {
             // Recursive references, including those inside scalar subqueries, scan this step.
-            bind_context.recursive_cte_id =
+            bind_context.recursive_cte_scope.member =
                 bind_context.cte_context.cte_map[cte_name].logical_recursive_cte_id;
         }
         let right_result = self.bind_set_expr(bind_context, right, &[], None, None);
-        bind_context.recursive_cte_id = prev_recursive;
+        bind_context.recursive_cte_scope = prev_recursive;
         let (right_expr, right_bind_context) = right_result?;
 
         if left_bind_context.columns.len() != right_bind_context.columns.len() {
