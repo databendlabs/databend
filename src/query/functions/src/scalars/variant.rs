@@ -3200,7 +3200,7 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
                 }
                 Err(err) => {
                     validity.push(false);
-                    ctx.set_error(builder.len(), &err);
+                    ctx.set_error(builder.len(), err);
                 }
             },
             None => validity.push(false),
@@ -3295,7 +3295,7 @@ fn get_by_keypath_fn(
                     }
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), &err);
+                    ctx.set_error(builder.len(), err);
                     validity.push(false);
                 }
             },
