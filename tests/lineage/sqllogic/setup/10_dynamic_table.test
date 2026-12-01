@@ -94,3 +94,25 @@ SELECT * FROM lineage_history_dt.star_src
 
 statement ok
 ALTER TABLE lineage_history_dt.star_src ADD COLUMN b INT FIRST
+
+# The output count can stay the same while an output no longer fits its column: `SELECT *` now
+# yields (b ARRAY(INT), a) for columns (a, c). REFRESH DYNAMIC TABLE cannot write it, so the
+# stored data and its lineage still come from (a, c).
+statement ok
+CREATE TABLE lineage_history_dt.drift_src(a INT, c INT)
+
+statement ok
+INSERT INTO lineage_history_dt.drift_src VALUES (1, 2)
+
+statement ok
+CREATE DYNAMIC TABLE lineage_history_dt.drift_dt AS
+SELECT * FROM lineage_history_dt.drift_src
+
+statement ok
+ALTER TABLE lineage_history_dt.drift_src ADD COLUMN b ARRAY(INT) FIRST
+
+statement ok
+ALTER TABLE lineage_history_dt.drift_src DROP COLUMN c
+
+statement error
+REFRESH DYNAMIC TABLE lineage_history_dt.drift_dt

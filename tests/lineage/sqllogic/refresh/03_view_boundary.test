@@ -13,11 +13,13 @@ WHERE target_database = 'lineage_history_legacy'
 
 # setup/08 and setup/10 leave other_mv, other_dt, view_dt and join_dt bound to a source that was
 # dropped and recreated under the same name, as a table or as a view. Their stored queries now
-# bind a different table id, so REFRESH must not re-point the edges. star_dt keeps its source,
-# but its `SELECT *` definition no longer yields its columns, so REFRESH must not remap them.
+# bind a different table id, so REFRESH must not re-point the edges. star_dt and drift_dt keep
+# their sources, but their `SELECT *` definitions no longer yield writable outputs for their
+# columns, by count or by type, so REFRESH must not remap them.
 query TTTTTIIIT rowsort
 REFRESH LINEAGE FOR ALL VIEWS DRY RUN
 ----
+DYNAMIC_TABLE default lineage_history_dt drift_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt join_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt other_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt star_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
@@ -30,6 +32,7 @@ VIEW default lineage_history_legacy legacy_view DRY_RUN 1 1 0 NULL
 query TTTTTIIIT rowsort
 REFRESH LINEAGE FOR ALL VIEWS
 ----
+DYNAMIC_TABLE default lineage_history_dt drift_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt join_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt other_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt star_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept

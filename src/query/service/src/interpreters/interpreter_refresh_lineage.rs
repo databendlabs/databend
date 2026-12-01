@@ -25,6 +25,7 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataSchema;
 use databend_common_expression::FromData;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::StringType;
@@ -33,6 +34,7 @@ use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_app::schema::DatabaseType;
 use databend_common_meta_app::schema::is_dynamic_table_engine;
 use databend_common_meta_app::schema::is_materialized_view_engine;
+use databend_common_pipeline_transforms::blocks::build_cast_exprs;
 use databend_common_sql::DefinitionScope;
 use databend_common_sql::Planner;
 use databend_common_sql::QueryLineage;
@@ -366,9 +368,13 @@ impl RefreshLineageInterpreter {
                 }
                 // Output columns map to table columns by position. A source schema change can
                 // shift the outputs of the stored definition, e.g. `SELECT *` after
-                // `ADD COLUMN ... FIRST`; REFRESH DYNAMIC TABLE then rejects the definition, and
-                // the stored data still comes from the original columns.
-                if bind_context.columns.len() != schema.fields().len() {
+                // `ADD COLUMN ... FIRST`. Accept the outputs only if REFRESH DYNAMIC TABLE could
+                // write them: the same count, and each castable as the write path casts it.
+                // Otherwise the stored data still comes from the original columns.
+                let writable = bind_context.columns.len() == schema.fields().len()
+                    && build_cast_exprs(query_plan.schema(), Arc::new(DataSchema::from(schema)))
+                        .is_ok();
+                if !writable {
                     return Ok(ViewLineageOutcome::InvalidSourceBinding(
                         INVALID_OUTPUT_COLUMNS_REASON.to_string(),
                     ));
