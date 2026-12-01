@@ -1467,9 +1467,9 @@ statement ok
 INSERT INTO variant_key SELECT parse_json('{"region": "us"}')
 
 query T
-SELECT v FROM variant_key WHERE v:region::STRING = 'us'
+EXPLAIN SELECT v FROM variant_key WHERE v:region::STRING = 'us'
 ----
-{"region":"us"}
+<slt:ignore>range pruning: 2 to 1<slt:ignore>
 
 # Calendar functions of a DATE do not read the session.
 statement ok
