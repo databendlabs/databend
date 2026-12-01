@@ -314,7 +314,7 @@ fn project_array_tuple(
         span: None,
         name: "array_map".to_string(),
         args: vec![expr],
-        lambda_expr: Box::new(lambda_expr.as_remote_expr()),
+        lambda_expr: Box::new(lambda_expr),
         lambda_display: "x -> tuple projection".to_string(),
         return_type: array_map_return_type,
     });

@@ -263,7 +263,7 @@ where T: ScalarFunction
             match arg {
                 Value::Scalar(None) => return Value::Scalar(Scalar::Null),
                 Value::Scalar(Some(s)) => {
-                    nonull_args.push(Value::Scalar(s.clone()));
+                    nonull_args.push(Value::Scalar(s));
                 }
                 Value::Column(v) => {
                     len = v.len();

@@ -1048,11 +1048,7 @@ impl TableSchema {
                         let inner_name =
                             format!("{}:{}", field.name(), display_tuple_field_name(name));
                         collect_in_field(
-                            &TableField::new_from_column_id(
-                                &inner_name,
-                                ty.clone(),
-                                *next_column_id,
-                            ),
+                            &TableField::new_from_column_id(&inner_name, ty, *next_column_id),
                             fields,
                             next_column_id,
                         );
