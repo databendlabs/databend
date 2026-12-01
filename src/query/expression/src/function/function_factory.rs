@@ -183,9 +183,9 @@ impl Function {
         });
         let new_eval = Box::new(move |val: &[Value<AnyType>], ctx: &mut EvalContext| {
             let output = eval.eval(val, ctx);
-            ctx.scope_errors();
+            // An error of the whole call is not scoped to the active rows: it turns every row
+            // into NULL, and an inactive row may hold any value.
             match (output, ctx.errors.take()) {
-                // A scalar is the value of every active row, so it is NULL when they fail.
                 (Value::Scalar(_), Some(_)) => Value::Scalar(Scalar::Null),
                 (output, errors) => {
                     output.wrap_nullable(errors.map(|errors| errors.into_validity(ctx.num_rows)))
