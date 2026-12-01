@@ -44,7 +44,6 @@ use databend_meta_ver::MIN_METASRV_VER_FOR_QUERY;
 use databend_query::GlobalServices;
 use databend_query::clusters::ClusterDiscovery;
 use databend_query::history_tables::GlobalHistoryLog;
-use databend_query::servers::FlightSQLServer;
 use databend_query::servers::HttpHandler;
 use databend_query::servers::HttpHandlerKind;
 use databend_query::servers::MySQLHandler;
@@ -253,22 +252,6 @@ pub async fn start_services(conf: &InnerConfig) -> Result<(), MainError> {
             .with_context(make_error)?;
         shutdown_handle.add_service("AdminHTTP", srv);
         info!("Listening for Admin HTTP API: {}", listening);
-    }
-
-    // FlightSQL API service.
-    {
-        let address = format!(
-            "{}:{}",
-            conf.query.common.flight_sql_handler_host, conf.query.common.flight_sql_handler_port
-        );
-        let mut srv =
-            FlightSQLServer::create(conf.clone(), &BUILD_INFO).with_context(make_error)?;
-        let listening = srv
-            .start(address.parse().with_context(make_error)?)
-            .await
-            .with_context(make_error)?;
-        shutdown_handle.add_service("FlightSQLService", srv);
-        info!("Listening for FlightSQL API: {}", listening);
     }
 
     // Print information to users.

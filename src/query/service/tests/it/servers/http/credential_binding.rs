@@ -12,27 +12,85 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use databend_common_base::headers::HEADER_AUTH_METHOD;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_SESSION;
 use databend_common_base::headers::HEADER_TENANT;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
+use headers::HeaderMapExt;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::Method;
 use http::StatusCode;
+use poem::Endpoint;
+use poem::Request;
+use poem::Response;
 use poem::Route;
 use serde_json::json;
 
 use super::http_query_handlers::TestQueryResponse;
 use super::http_query_handlers::create_endpoint;
-use super::query_token::admin_sql;
-use super::query_token::basic_headers;
-use super::query_token::client_session_header;
-use super::query_token::request;
-use super::query_token::start;
-use super::query_token::start_query;
+use super::http_query_handlers::post_sql_to_endpoint_new_session;
+
+fn basic_headers(user: &str, password: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.typed_insert(headers::Authorization::basic(user, password));
+    headers
+}
+
+async fn request(
+    ep: &Route,
+    method: Method,
+    uri: &str,
+    headers: HeaderMap,
+    body: serde_json::Value,
+) -> Response {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri.parse().unwrap())
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&body).unwrap());
+    req.headers_mut().extend(headers);
+    ep.call(req).await.unwrap_or_else(|err| err.into_response())
+}
+
+async fn start(ep: &Route, headers: HeaderMap) -> anyhow::Result<TestQueryResponse> {
+    start_query(ep, headers, "SELECT * FROM numbers(5)").await
+}
+
+async fn start_query(
+    ep: &Route,
+    headers: HeaderMap,
+    sql: &str,
+) -> anyhow::Result<TestQueryResponse> {
+    let response = request(
+        ep,
+        Method::POST,
+        "/v1/query",
+        headers,
+        json!({
+            "sql": sql,
+            "pagination": {"wait_time_secs": 5, "max_rows_per_page": 1},
+            "session": {"settings": {"http_handler_result_timeout_secs": "60"}}
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: TestQueryResponse = response.into_body().into_json().await?;
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(result.data.len(), 1);
+    Ok(result)
+}
+
+async fn admin_sql(ep: &Route, sql: &str) -> anyhow::Result<()> {
+    let (status, result) = post_sql_to_endpoint_new_session(ep, sql, 5, HeaderMap::new()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(result.state.to_string(), "Succeeded");
+    Ok(())
+}
 
 async fn get(ep: &Route, uri: &str, headers: HeaderMap) -> StatusCode {
     request(ep, Method::GET, uri, headers, json!(null))
@@ -89,7 +147,7 @@ async fn test_credential_binding_survives_password_change() -> anyhow::Result<()
     assert_eq!(get(&ep, &state_uri, wrong).await, StatusCode::UNAUTHORIZED);
     assert_eq!(submit(&ep, new).await, StatusCode::OK);
 
-    // Like query tokens, the binding does not depend on the user still existing.
+    // A bound follow-up does not look up the user.
     admin_sql(&ep, "DROP USER binding_user").await?;
     assert_eq!(get(&ep, &state_uri, old.clone()).await, StatusCode::OK);
     let final_response = request(
@@ -134,7 +192,7 @@ async fn test_credential_binding_includes_requested_tenant() -> anyhow::Result<(
     let ep = create_endpoint()?;
     let mut headers = basic_headers("root", "");
     headers.insert(HEADER_TENANT, HeaderValue::from_static("binding-tenant"));
-    let result: TestQueryResponse = start_query(&ep, headers.clone(), 60, "SHOW SETTINGS").await?;
+    let result = start_query(&ep, headers.clone(), "SHOW SETTINGS").await?;
     let uri = format!("/v1/query/{}", result.id);
     assert_eq!(get(&ep, &uri, headers.clone()).await, StatusCode::OK);
 
@@ -183,17 +241,12 @@ fn with_session(mut headers: HeaderMap, session_id: Option<&str>) -> HeaderMap {
         HeaderValue::from_static("session_header"),
     );
     if let Some(id) = session_id {
-        headers.insert(HEADER_SESSION, client_session_header(id));
+        let json = json!({"id": id, "last_refresh_time": 1}).to_string();
+        headers.insert(
+            HEADER_SESSION,
+            HeaderValue::from_str(&URL_SAFE.encode(json)).unwrap(),
+        );
     }
-    headers
-}
-
-fn bearer(token: &str) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
-    );
     headers
 }
 
@@ -239,64 +292,28 @@ async fn test_credential_binding_stays_in_client_session() -> anyhow::Result<()>
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_credential_binding_with_session_token() -> anyhow::Result<()> {
+async fn test_query_followup_requires_credentials() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
     let ep = create_endpoint()?;
-    let login = request(
+    let headers = basic_headers("root", "");
+    let response = request(
         &ep,
         Method::POST,
-        "/v1/session/login",
-        with_session(basic_headers("root", ""), None),
-        json!({}),
+        "/v1/query",
+        headers.clone(),
+        json!({"sql": "SELECT 1"}),
     )
     .await;
-    assert_eq!(login.status(), StatusCode::OK);
-    let login: serde_json::Value = login.into_body().into_json().await?;
-    let session_id = login["session_id"].as_str().unwrap().to_string();
-    let session_token = login["tokens"]["session_token"].as_str().unwrap();
-    let refresh_token = login["tokens"]["refresh_token"].as_str().unwrap();
-    let in_session = |headers: HeaderMap| with_session(headers, Some(&session_id));
-
-    let result = start(&ep, in_session(bearer(session_token))).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("x-databend-query-token"));
+    let result: TestQueryResponse = response.into_body().into_json().await?;
+    assert!(result.error.is_none(), "{result:?}");
     let uri = format!("/v1/query/{}", result.id);
-
-    // Native session tokens are not bound: polling keeps using ordinary
-    // verification, so a refreshed token works and explicit logout revokes.
-    let refresh = request(
-        &ep,
-        Method::POST,
-        "/v1/session/refresh",
-        in_session(bearer(refresh_token)),
-        json!({}),
-    )
-    .await;
-    assert_eq!(refresh.status(), StatusCode::OK);
-    let refresh: serde_json::Value = refresh.into_body().into_json().await?;
-    let refreshed = refresh["tokens"]["session_token"].as_str().unwrap();
     assert_eq!(
-        get(&ep, &uri, in_session(bearer(refreshed))).await,
-        StatusCode::OK
-    );
-
-    // An explicit query-token request never falls back to the binding, even
-    // when Authorization equals the submission credential.
-    let mut explicit = in_session(bearer(session_token));
-    explicit.insert(HEADER_AUTH_METHOD, HeaderValue::from_static("query-token"));
-    assert_eq!(get(&ep, &uri, explicit).await, StatusCode::UNAUTHORIZED);
-
-    let logout = request(
-        &ep,
-        Method::POST,
-        "/v1/session/logout",
-        in_session(bearer(session_token)),
-        json!({}),
-    )
-    .await;
-    assert_eq!(logout.status(), StatusCode::OK);
-    assert_eq!(
-        get(&ep, &uri, in_session(bearer(session_token))).await,
+        get(&ep, &uri, HeaderMap::new()).await,
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(get(&ep, &uri, headers).await, StatusCode::OK);
     Ok(())
 }
 
@@ -379,7 +396,7 @@ async fn test_credential_binding_under_global_network_policy() -> anyhow::Result
     .await?;
     let old = basic_headers("binding_global_user", "before");
     let source = with_ip(old.clone(), "127.0.0.1");
-    let result = start_query(&ep, source.clone(), 60, "SELECT 1").await?;
+    let result = start_query(&ep, source.clone(), "SELECT 1").await?;
     let uri = format!("/v1/query/{}", result.id);
     admin_sql(&ep, "ALTER USER binding_global_user IDENTIFIED BY 'after'").await?;
 

@@ -78,6 +78,7 @@ use crate::types::opaque::OpaqueColumn;
 use crate::types::opaque::OpaqueScalarRef;
 use crate::types::string::StringDomain;
 use crate::types::timestamp::timestamp_to_string;
+use crate::types::timestamp_ntz::timestamp_ntz_to_string;
 use crate::types::vector::VectorDataType;
 use crate::values::Scalar;
 use crate::values::ScalarRef;
@@ -146,6 +147,7 @@ impl Debug for ScalarRef<'_> {
             ScalarRef::String(s) => write!(f, "{s:?}"),
             ScalarRef::Timestamp(t) => write!(f, "{t:?}"),
             ScalarRef::TimestampTz(t) => write!(f, "{t:?}"),
+            ScalarRef::TimestampNtz(t) => write!(f, "{t:?}"),
             ScalarRef::Date(d) => write!(f, "{d:?}"),
             ScalarRef::Interval(i) => {
                 let interval = interval_to_string(i);
@@ -261,6 +263,7 @@ impl Debug for Column {
             Column::String(col) => write!(f, "{col:?}"),
             Column::Timestamp(col) => f.debug_tuple("Timestamp").field(col).finish(),
             Column::TimestampTz(col) => f.debug_tuple("TimestampTz").field(col).finish(),
+            Column::TimestampNtz(col) => f.debug_tuple("TimestampNtz").field(col).finish(),
             Column::Date(col) => f.debug_tuple("Date").field(col).finish(),
             Column::Interval(col) => write!(f, "{col:?}"),
             Column::Array(col) => write!(f, "{col:?}"),
@@ -298,6 +301,7 @@ impl Display for ScalarRef<'_> {
                 write!(f, "'{}'", timestamp_to_string(*t, &Tz::UTC))
             }
             ScalarRef::TimestampTz(t) => write!(f, "'{}'", t),
+            ScalarRef::TimestampNtz(t) => write!(f, "'{}'", timestamp_ntz_to_string(*t)),
             ScalarRef::Date(d) => write!(f, "'{}'", date_to_string(*d as i64)),
             ScalarRef::Interval(interval) => write!(f, "'{}'", interval_to_string(interval)),
             ScalarRef::Array(col) => write!(f, "[{}]", col.iter().join(", ")),
@@ -471,6 +475,7 @@ pub fn scalar_ref_to_string(value: &ScalarRef) -> String {
     match value {
         ScalarRef::String(s) => s.to_string(),
         ScalarRef::Timestamp(t) => format!("{}", timestamp_to_string(*t, &Tz::UTC)),
+        ScalarRef::TimestampNtz(t) => format!("{}", timestamp_ntz_to_string(*t)),
         ScalarRef::Date(d) => format!("{}", date_to_string(*d as i64)),
         ScalarRef::Interval(interval) => format!("{}", interval_to_string(interval)),
         ScalarRef::Bitmap(bits) => {
@@ -775,6 +780,7 @@ impl Display for DataType {
             }
             DataType::StageLocation => write!(f, "StageLocation"),
             DataType::TimestampTz => write!(f, "TimestampTz"),
+            DataType::TimestampNtz => write!(f, "Timestamp_Ntz"),
         }
     }
 }
@@ -790,6 +796,7 @@ impl Display for TableDataType {
             TableDataType::Decimal(decimal) => write!(f, "{decimal}"),
             TableDataType::Timestamp => write!(f, "Timestamp"),
             TableDataType::TimestampTz => write!(f, "TimestampTz"),
+            TableDataType::TimestampNtz => write!(f, "Timestamp_Ntz"),
             TableDataType::Date => write!(f, "Date"),
             TableDataType::Null => write!(f, "NULL"),
             TableDataType::Nullable(inner) => write!(f, "{inner} NULL"),
@@ -1107,6 +1114,58 @@ enum SqlStyle {
     /// For text that is stored and parsed again: every constant rebinds to the same
     /// value.
     RoundTrip,
+    /// For error messages: like `Display`, with each constant cut to
+    /// [`MAX_ERROR_ARG_CHARS`] characters, so a huge literal or folded value
+    /// is never fully rendered.
+    Error,
+}
+
+/// The most characters of an argument or constant shown in an error message.
+pub(crate) const MAX_ERROR_ARG_CHARS: usize = 256;
+
+/// The most characters of a row error message that a function reports.
+pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 4096;
+
+/// Formats `value` for an error message, keeping the first `max_chars`
+/// characters and appending `...` when it is longer. Formatting stops at the
+/// limit, so a huge string or binary value is never fully rendered.
+pub(crate) fn truncated_display(value: &impl Display, max_chars: usize) -> String {
+    struct Truncated {
+        buf: String,
+        remaining: usize,
+        truncated: bool,
+    }
+
+    impl Write for Truncated {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            match s.char_indices().nth(self.remaining) {
+                Some((idx, _)) => {
+                    self.buf.push_str(&s[..idx]);
+                    self.remaining = 0;
+                    self.truncated = true;
+                    // Stop the `Display` impl from formatting the rest.
+                    Err(std::fmt::Error)
+                }
+                None => {
+                    self.buf.push_str(s);
+                    self.remaining -= s.chars().count();
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    let mut out = Truncated {
+        buf: String::new(),
+        remaining: max_chars,
+        truncated: false,
+    };
+    // The only error comes from reaching the limit.
+    let _ = out.write_fmt(format_args!("{value}"));
+    if out.truncated {
+        out.buf.push_str("...");
+    }
+    out.buf
 }
 
 impl<Index: ColumnIndex> Expr<Index> {
@@ -1115,6 +1174,12 @@ impl<Index: ColumnIndex> Expr<Index> {
     /// value; use [`Expr::to_sql_string`] for text that is parsed again.
     pub fn sql_display(&self) -> String {
         self.write_sql(SqlStyle::Display)
+    }
+
+    /// Renders the expression for an error message: like [`Expr::sql_display`],
+    /// with each constant cut to [`MAX_ERROR_ARG_CHARS`] characters.
+    pub fn error_display(&self) -> String {
+        self.write_sql(SqlStyle::Error)
     }
 
     /// Renders the expression as SQL that parses and binds back to the same constants,
@@ -1167,13 +1232,24 @@ impl<Index: ColumnIndex> Expr<Index> {
             match (style, scalar) {
                 (SqlStyle::RoundTrip, _) => SqlScalar(&scalar.as_ref()).to_string(),
                 (SqlStyle::Display, s @ Scalar::Binary(_)) => format!("from_hex('{s}')::string"),
-                (SqlStyle::Display, Scalar::Number(NumberScalar::Float32(v))) if !v.is_finite() => {
+                (SqlStyle::Error, s @ Scalar::Binary(_)) => {
+                    format!(
+                        "from_hex('{}')::string",
+                        truncated_display(s, MAX_ERROR_ARG_CHARS)
+                    )
+                }
+                (SqlStyle::Display | SqlStyle::Error, Scalar::Number(NumberScalar::Float32(v)))
+                    if !v.is_finite() =>
+                {
                     write_sql_float_string(**v as f64, "Float32")
                 }
-                (SqlStyle::Display, Scalar::Number(NumberScalar::Float64(v))) if !v.is_finite() => {
+                (SqlStyle::Display | SqlStyle::Error, Scalar::Number(NumberScalar::Float64(v)))
+                    if !v.is_finite() =>
+                {
                     write_sql_float_string(**v, "Float64")
                 }
                 (SqlStyle::Display, other) => other.as_ref().to_string(),
+                (SqlStyle::Error, other) => truncated_display(&other.as_ref(), MAX_ERROR_ARG_CHARS),
             }
         }
 
@@ -1465,6 +1541,7 @@ impl Display for Domain {
             Domain::String(domain) => write!(f, "{domain}"),
             Domain::Timestamp(domain) => write!(f, "{domain}"),
             Domain::TimestampTz(domain) => write!(f, "{domain}"),
+            Domain::TimestampNtz(domain) => write!(f, "{domain}"),
             Domain::Date(domain) => write!(f, "{domain}"),
             Domain::Interval(domain) => write!(f, "{:?}", domain),
             Domain::Nullable(domain) => write!(f, "{domain}"),

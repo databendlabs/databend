@@ -78,11 +78,9 @@ pub struct SessionContext {
     typ: SessionType,
     txn_mgr: Mutex<TxnManagerRef>,
     temp_tbl_mgr: Mutex<TempTblMgrRef>,
-    /// The uniq id for session from the perspective of client.
-    /// for HTTP handler, client session lives longer then the `Session` object, the id is generated in response of /v1/session/login,
-    /// and carried in session and refresh token. If token is not used, client session id is not available,
-    /// some features like temp table will be unavailable.
-    /// for mysql handler: simple use set id of `Session`
+    /// The session ID from the client's perspective. For HTTP, the client carries it
+    /// across requests in a session header or cookie. Features such as temporary
+    /// tables require a client session ID. MySQL uses the ID of the `Session` itself.
     client_session_id: RwLock<Option<String>>,
     current_warehouse: RwLock<Option<String>>,
     current_workload_group: RwLock<Option<String>>,
