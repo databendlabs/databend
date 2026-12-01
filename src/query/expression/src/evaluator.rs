@@ -847,20 +847,16 @@ impl<'a> Evaluator<'a> {
         params: &[Scalar],
         args: &[Expr],
     ) -> ErrorCode {
-        let mut has_top_level_cast = false;
+        if !args.iter().any(|arg| matches!(arg, Expr::Cast(_))) {
+            return err;
+        }
         let hint_args = args
             .iter()
             .map(|arg| match arg {
-                Expr::Cast(Cast { expr, .. }) => {
-                    has_top_level_cast = true;
-                    expr.as_ref().clone()
-                }
+                Expr::Cast(Cast { expr, .. }) => expr.as_ref().clone(),
                 _ => arg.clone(),
             })
             .collect::<Vec<_>>();
-        if !has_top_level_cast {
-            return err;
-        }
 
         let Some(hint) =
             format_function_argument_mismatch_hint(name, params, &hint_args, self.fn_registry)

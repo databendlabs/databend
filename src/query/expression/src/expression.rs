@@ -383,7 +383,7 @@ pub trait ExprVisitor<I: ColumnIndex>: Sized {
             Ok(Some(Expr::Cast(Cast {
                 span: *span,
                 is_try: *is_try,
-                expr: Box::new(inner.clone()),
+                expr: Box::new(inner),
                 dest_type: dest_type.clone(),
             })))
         } else {
@@ -781,35 +781,6 @@ impl<Index: ColumnIndex> Expr<Index> {
                 return_type,
             }),
         })
-    }
-
-    pub fn fill_const_column(&self, consts: &HashMap<Index, Scalar>) -> Expr<Index> {
-        struct FillConst<'a, Index>(&'a HashMap<Index, Scalar>);
-        impl<Index: ColumnIndex> ExprVisitor<Index> for FillConst<'_, Index> {
-            fn enter_column_ref(
-                &mut self,
-                expr: &ColumnRef<Index>,
-            ) -> Result<Option<Expr<Index>>, Self::Error> {
-                let ColumnRef {
-                    span,
-                    id,
-                    data_type,
-                    ..
-                } = expr;
-                Ok(self.0.get(id).map(|v| {
-                    Expr::Constant(Constant {
-                        span: *span,
-                        scalar: v.clone(),
-                        data_type: data_type.clone(),
-                    })
-                }))
-            }
-        }
-
-        match visit_expr(self, &mut FillConst(consts)).unwrap() {
-            Some(expr) => expr,
-            None => self.clone(),
-        }
     }
 
     pub fn visit_func(&self, func_names: &[&str], visitor: &mut impl FnMut(&FunctionCall<Index>)) {
