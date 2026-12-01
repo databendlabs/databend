@@ -315,7 +315,7 @@ fn register_inet_ntoa(registry: &mut FunctionRegistry) {
                 None => {
                     ctx.set_error(
                         output.len(),
-                        format!("Failed to parse '{}' into a IPV4 address", val),
+                        format_args!("Failed to parse '{}' into a IPV4 address", val),
                     );
                     output.commit_row();
                 }

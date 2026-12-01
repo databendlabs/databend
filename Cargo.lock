@@ -4271,6 +4271,7 @@ dependencies = [
  "tokio",
  "typetag",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -5802,7 +5803,6 @@ dependencies = [
  "hmac 0.12.1",
  "http 1.3.1",
  "humantime",
- "hyper-util",
  "itertools 0.13.0",
  "jsonb",
  "jwt-simple",
@@ -5827,7 +5827,6 @@ dependencies = [
  "pretty_assertions",
  "prometheus-client 0.22.3",
  "proptest",
- "prost 0.14.3",
  "rand 0.8.5",
  "recursive",
  "redis",
@@ -5850,7 +5849,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
- "tower",
  "typetag",
  "url",
  "uuid",

@@ -81,6 +81,11 @@ impl ReplaceIntoProcessor {
             table_schema,
             table_range_idx,
         )?;
+        // Every column of the delete-when expression is the delete column of the input blocks.
+        let delete_when = match delete_when {
+            Some((expr, column)) => Some((expr.project_column_ref(|_| Ok(column))?, column)),
+            None => None,
+        };
         let input_port = InputPort::create();
         let output_port_replace_into_action = OutputPort::create();
         let output_port_append_data = OutputPort::create();
@@ -187,11 +192,10 @@ impl Processor for ReplaceIntoProcessor {
             let mut filter = None;
             let mut all_delete = false;
             if let Some((expr, delete_column)) = &self.delete_when {
-                let expr = expr.project_column_ref(|_| Ok(*delete_column))?;
                 let func_ctx = self.ctx.get_function_context()?;
                 let evaluator = Evaluator::new(&data_block, &func_ctx, &BUILTIN_FUNCTIONS);
                 let predicates = evaluator
-                    .run(&expr)
+                    .run(expr)
                     .map_err(|e| e.add_message("eval filter failed:"))?
                     .try_downcast::<BooleanType>()
                     .unwrap();

@@ -495,6 +495,10 @@ pub struct ReclusterTask {
     #[serde(default)]
     pub input_level_stats: Vec<ClusterLevelLogStats>,
     pub kind: ReclusterTaskKind,
+    /// The most selected blocks that overlap at one key, as task selection measured it; 0
+    /// when it was not measured. A chain of blocks is shallower than its block count.
+    #[serde(default)]
+    pub overlap_depth: usize,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
     /// Index metadata in original input-block order; absent when reuse is disabled.
     #[serde(default)]

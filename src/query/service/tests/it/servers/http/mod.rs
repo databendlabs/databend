@@ -15,4 +15,3 @@
 mod credential_binding;
 mod http_query_handlers;
 mod json_block;
-mod query_token;

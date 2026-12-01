@@ -43,7 +43,6 @@ QUERY_PORTS = {
     "flight": 28813,
     "http": 28814,
     "mysql": 28815,
-    "flight_sql": 28816,
 }
 WRONG_PASSWORD = "wrong-password"
 PASSWORDS = (CURRENT_CREDENTIAL.password, WRONG_PASSWORD)
@@ -76,8 +75,6 @@ http_handler_host = "127.0.0.1"
 http_handler_port = {http}
 mysql_handler_host = "127.0.0.1"
 mysql_handler_port = {mysql}
-flight_sql_handler_host = "127.0.0.1"
-flight_sql_handler_port = {flight_sql}
 table_engine_memory_enabled = true
 
 [[query.users]]

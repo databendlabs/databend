@@ -88,7 +88,7 @@ fn register_string_to_interval(registry: &mut FunctionRegistry) {
                 Err(e) => {
                     ctx.set_error(
                         output.len(),
-                        format!("cannot parse to type `INTERVAL`. {}", e),
+                        format_args!("cannot parse to type `INTERVAL`. {}", e),
                     );
                     output.push(months_days_micros::new(0, 0, 0));
                 }

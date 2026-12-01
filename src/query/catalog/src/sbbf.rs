@@ -74,6 +74,8 @@
 //! [bf-formulae]: http://tfk.mit.edu/pdf/bloom.pdf
 
 use core::simd::Simd;
+#[cfg(not(target_arch = "x86_64"))]
+use core::simd::cmp::SimdPartialEq;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::__m256i;
 #[cfg(target_arch = "x86_64")]
@@ -92,6 +94,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use databend_common_base::runtime::Runtime;
+use databend_common_expression::types::MutableBitmap;
 
 /// Salt values as defined in the [spec](https://github.com/apache/parquet-format/blob/master/BloomFilter.md#technical-approach).
 const SALT: [u32; 8] = [
@@ -151,6 +154,24 @@ impl Block {
     }
 
     /// Returns true when every bit that is set in the result of mask is also set in the block.
+    ///
+    /// Tests all eight words at once, with no data-dependent branch. On aarch64 this is several
+    /// times faster than testing the words one by one, whose early exit mispredicts at the word
+    /// fill of runtime filters (about half the bits set).
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline]
+    fn check(&self, hash: u32) -> bool {
+        let mask = Self::mask_simd(hash);
+        (U32x8::from_array(self.0) & mask)
+            .simd_ne(U32x8::splat(0))
+            .all()
+    }
+
+    /// Returns true when every bit that is set in the result of mask is also set in the block.
+    ///
+    /// x86_64 builds target SSE4.2, which has no per-lane variable shift, so the SIMD form
+    /// compiles to scalar lane code there. Batches use `check_hash_batch_avx2` when available.
+    #[cfg(target_arch = "x86_64")]
     fn check(&self, hash: u32) -> bool {
         for (slot, salt) in self.0.iter().zip(SALT) {
             let bit_index = hash.wrapping_mul(salt) >> 27;
@@ -307,22 +328,18 @@ impl Sbbf {
         self.0[block_index].check(hash as u32)
     }
 
-    /// Check a batch of hashes. The callback is triggered for each matching hash index.
-    pub fn check_hash_batch<F>(&self, hashes: &[u64], mut on_match: F)
-    where F: FnMut(usize) {
+    /// Check a batch of hashes. Bit `i` of the result is set when `hashes[i]` may be in the filter.
+    pub fn check_hash_batch(&self, hashes: &[u64]) -> MutableBitmap {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
+            let mut bitmap = MutableBitmap::from_len_zeroed(hashes.len());
             // SAFETY: AVX2 support was checked before entering the target-feature function.
-            unsafe { self.check_hash_batch_avx2(hashes, &mut on_match) };
-            return;
+            unsafe { self.check_hash_batch_avx2(hashes, &mut |index| bitmap.set(index, true)) };
+            return bitmap;
         }
 
-        for (idx, &hash) in hashes.iter().enumerate() {
-            let block_index = self.hash_to_block_index(hash);
-            if self.0[block_index].check(hash as u32) {
-                on_match(idx);
-            }
-        }
+        // Packs 64 results per word without a branch on the result.
+        MutableBitmap::from_trusted_len_iter(hashes.iter().map(|&hash| self.check_hash(hash)))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -569,9 +586,28 @@ mod tests {
         let mut sbbf = Sbbf(vec![Block::ZERO; 1_000]);
         let hashes: Vec<u64> = (0..10_000).collect();
         sbbf.insert_hash_batch(&hashes);
-        let mut matched = 0;
-        sbbf.check_hash_batch(&hashes, |_| matched += 1);
-        assert_eq!(matched, hashes.len());
+        let bitmap = sbbf.check_hash_batch(&hashes);
+        assert_eq!(bitmap.len(), hashes.len());
+        assert_eq!(bitmap.null_count(), 0);
+    }
+
+    #[test]
+    fn test_block_check_tests_every_word() {
+        let mut populated = Block::ZERO;
+        for hash in (0..64).map(mix_hash) {
+            populated.insert(hash as u32);
+        }
+        // One word left empty: every hash must be rejected.
+        let mut one_empty_word = Block([u32::MAX; 8]);
+        one_empty_word[5] = 0;
+
+        for block in [Block::ZERO, Block([u32::MAX; 8]), populated, one_empty_word] {
+            for hash in (0..100_000).map(|i| mix_hash(i) as u32) {
+                let mask = Block::mask(hash);
+                let expected = (0..8).all(|i| block[i] & mask[i] != 0);
+                assert_eq!(block.check(hash), expected);
+            }
+        }
     }
 
     #[test]
@@ -589,15 +625,22 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        let expected = probes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &hash)| sbbf.check_hash(hash).then_some(index))
-            .collect::<Vec<_>>();
-        let mut actual = Vec::new();
-        sbbf.check_hash_batch(&probes, |index| actual.push(index));
-
-        assert_eq!(actual, expected);
+        // Lengths around the 64-row packing word.
+        for len in [0, 1, 7, 8, 63, 64, 65, 129, probes.len()] {
+            let probes = &probes[..len];
+            let expected = probes
+                .iter()
+                .map(|&hash| sbbf.check_hash(hash))
+                .collect::<Vec<_>>();
+            let bitmap = sbbf.check_hash_batch(probes);
+            assert_eq!(bitmap.len(), len);
+            assert_eq!(bitmap.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(
+                bitmap.null_count(),
+                expected.iter().filter(|hit| !**hit).count()
+            );
+        }
+        assert!(probes.iter().step_by(4).all(|&hash| sbbf.check_hash(hash)));
     }
 
     #[cfg(target_arch = "x86_64")]

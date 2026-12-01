@@ -1073,6 +1073,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("recluster_depth_reduction", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Percentage of the overlap depth a recluster MergeBlocks task must still remove when it writes several ordered runs in parallel instead of one; 0 disables parallel runs.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=100)),
+                }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),
                     desc: "Sets the seconds that recluster final will be timeout.",
@@ -1339,6 +1346,13 @@ impl DefaultSettings {
                 ("enable_auto_detect_datetime_format", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Enable auto-detection for non-ISO datetime formats (MM/DD/YYYY, DD-MON-YYYY, RFC 2822, Unix date, epoch numbers). Works across functions, COPY, and VARIANT cast. Independent of enable_strict_datetime_parser. Default: 0 (off).",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_timestamp_ntz", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Experimental: allow the TIMESTAMP_NTZ (wall-clock timestamp without timezone) type in casts and column definitions. Default: 0 (off).",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),

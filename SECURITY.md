@@ -18,7 +18,7 @@ in the release notes unless you prefer otherwise.
 
 ## Scope
 
-In scope: anything reachable by a database user over the HTTP, MySQL or Arrow Flight SQL handlers,
+In scope: anything reachable by a database user over the HTTP or MySQL handlers,
 including cross-tenant access, authentication or RBAC bypass, row access policy / data masking bypass,
 credential exposure, SSRF through stage or connection URIs, memory safety when parsing staged files or
 table metadata, and UDF sandbox escapes.

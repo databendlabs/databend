@@ -76,6 +76,7 @@ use crate::pruning::FusePruningStatistics;
 use crate::pruning::InvertedIndexPruner;
 use crate::pruning::PartitionPruner;
 use crate::pruning::PartitionPruningInfo;
+use crate::pruning::PrewhereAllTrue;
 use crate::pruning::PruningCostController;
 use crate::pruning::PruningCostKind;
 use crate::pruning::SegmentLocation;
@@ -150,6 +151,8 @@ pub struct PruningContext {
 
     pub limit_pruner: Arc<dyn Limiter + Send + Sync>,
     pub range_pruner: Arc<dyn RangePruner + Send + Sync>,
+    /// Finds the blocks where the prewhere filter is true for every row, if the scan has one.
+    pub prewhere_all_true: Option<Arc<PrewhereAllTrue>>,
     pub bloom_pruner: Option<Arc<dyn BloomPruner + Send + Sync>>,
     pub partition_pruner: Option<PartitionPruner>,
     pub internal_column_pruner: Option<Arc<InternalColumnPruner>>,
@@ -223,11 +226,12 @@ impl PruningContext {
 
         let mut default_exprs_binder = DefaultExprBinder::try_new(ctx.clone())?;
 
+        let prewhere = push_down.as_ref().and_then(|extra| extra.prewhere.as_ref());
+        let prewhere_expr = prewhere.map(|prewhere| prewhere.filter.as_expr(&BUILTIN_FUNCTIONS));
         let default_stats: StatisticsOfColumns = filter_expr
-            .as_ref()
-            .map(|f| f.column_refs())
-            .into_iter()
-            .flatten()
+            .iter()
+            .chain(prewhere_expr.iter())
+            .flat_map(|f| f.column_refs())
             .filter_map(|(name, _)| {
                 let field = table_schema.field_with_name(&name).ok()?;
                 let default_scalar = default_exprs_binder.get_scalar(field).ok()?;
@@ -244,8 +248,16 @@ impl PruningContext {
             func_ctx.clone(),
             &table_schema,
             filter_expr.as_ref(),
-            default_stats,
+            default_stats.clone(),
         )?;
+        let prewhere_all_true = PrewhereAllTrue::try_create(
+            func_ctx.clone(),
+            &table_schema,
+            prewhere,
+            filter_expr.as_ref(),
+            default_stats,
+        )?
+        .map(Arc::new);
 
         let pruning_stats = Arc::new(FusePruningStatistics::default());
         let pruning_cost = PruningCostController::new(pruning_stats.clone(), collect_pruning_cost);
@@ -338,6 +350,7 @@ impl PruningContext {
             pruning_semaphore,
             limit_pruner,
             range_pruner,
+            prewhere_all_true,
             bloom_pruner,
             partition_pruner,
             internal_column_pruner,
