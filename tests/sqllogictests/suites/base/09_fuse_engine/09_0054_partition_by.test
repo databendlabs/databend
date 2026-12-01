@@ -1377,6 +1377,15 @@ SHOW CREATE TABLE pinned_cast
 ----
 pinned_cast <slt:ignore>% 2, to_date(ts, 'UTC'))<slt:ignore>
 
+# TRY_CAST is kept, and its argument is pinned.
+statement ok
+CREATE TABLE pinned_try_cast(ts TIMESTAMP) PARTITION BY (TRY_CAST(ts AS DATE))
+
+query TT
+SHOW CREATE TABLE pinned_try_cast
+----
+pinned_try_cast <slt:ignore>PARTITION BY (TRY_CAST(to_date(ts, 'UTC') AS DATE))<slt:ignore>
+
 # A NOT NULL cast is kept, so a NULL timestamp still fails it.
 statement ok
 CREATE TABLE pinned_not_null(ts TIMESTAMP NULL) PARTITION BY (CAST(ts AS DATE NOT NULL))

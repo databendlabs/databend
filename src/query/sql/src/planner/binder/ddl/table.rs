@@ -279,6 +279,18 @@ impl PartitionKeyTimezonePinner<'_> {
                 }
                 return;
             }
+            // Keep TRY_CAST so that the key keeps its type; pin only its argument.
+            AstExpr::TryCast {
+                span,
+                expr: arg,
+                target_type,
+            } if is_date_type(target_type) => {
+                if self.is_timestamp(arg) {
+                    let ts = take_ast_expr(arg);
+                    **arg = self.pinned_call(*span, "to_date", ts);
+                }
+                return;
+            }
             AstExpr::Cast {
                 span,
                 expr: arg,
