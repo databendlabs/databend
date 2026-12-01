@@ -89,6 +89,7 @@ pub fn general_cast_rules() -> Vec<(DataType, DataType)> {
         (DataType::String, DataType::Binary),
         (DataType::String, DataType::Timestamp),
         (DataType::String, DataType::TimestampTz),
+        (DataType::String, DataType::TimestampNtz),
         (DataType::String, DataType::Date),
         (DataType::String, DataType::Interval),
         (DataType::String, DataType::Boolean),

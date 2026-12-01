@@ -206,7 +206,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 } else if pad_len <= s_len {
                     output.put_str(s.slice(..pad_len));
                 } else if pad.is_empty() {
-                    ctx.set_error(output.len(), format!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len));
+                    ctx.set_error(output.len(), format_args!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len));
                 } else {
                     let mut remain_pad_len = pad_len - s_len;
                     let p_len = pad.chars().count();
@@ -260,7 +260,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 } else if pad_len <= s_len {
                     output.put_str(s.slice(..pad_len));
                 } else if pad.is_empty() {
-                    ctx.set_error(output.len(), format!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len));
+                    ctx.set_error(output.len(), format_args!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len));
                 } else {
                     output.put_str(s);
                     let mut remain_pad_len = pad_len - s_len;
