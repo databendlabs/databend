@@ -82,6 +82,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::InterpreterFactory;
+use crate::interpreters::attach_query_hash;
 use crate::interpreters::common::QueryFinishHooks;
 use crate::interpreters::util::ScriptClient;
 use crate::meta_client_error;
@@ -1421,7 +1422,11 @@ WHERE ta.task_name = {task_name}
                 context.as_ref(),
             ))),
         );
-        let (plan, _) = planner.plan_sql(sql).await?;
+        let (plan, extras) = planner.plan_sql(sql).await?;
+        if hooks.log_lineage {
+            // The task body's lineage reports its own hash, as a top-level query does.
+            attach_query_hash(&context, &mut Some(extras.statement), sql)?;
+        }
         let executor = InterpreterFactory::get(context.clone(), &plan).await?;
         let stream = executor.execute_with_hooks(context, hooks).await?;
         stream.try_collect::<Vec<DataBlock>>().await

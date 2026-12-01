@@ -38,6 +38,7 @@ use databend_common_sql::Planner;
 use databend_common_sql::QueryLineage;
 use databend_common_sql::QueryLineageRelation;
 use databend_common_sql::QueryLineageRelationKind;
+use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::RefreshLineagePlan;
 use databend_common_sql::plans::RefreshLineageSelector;
 use databend_common_storages_basic::view_table::QUERY;
@@ -63,6 +64,8 @@ use crate::table_functions::LineageEdgeReader;
 use crate::table_functions::RawLineageEdge;
 
 const DEFAULT_CATALOG: &str = "default";
+const INVALID_SOURCE_BINDING_REASON: &str =
+    "source table was dropped or replaced; existing lineage kept";
 
 pub struct RefreshLineageInterpreter {
     ctx: Arc<QueryContext>,
@@ -340,11 +343,21 @@ impl RefreshLineageInterpreter {
                         view.database, view.name
                     ))
                 })?;
-                let lineage = query_plan.query_lineage_for_dynamic_table(target, schema)?;
-                if let Some(reason) = Self::invalid_source_binding(view, &lineage) {
-                    return Ok(ViewLineageOutcome::InvalidSourceBinding(reason));
+                // Compare every table the definition binds, as REFRESH DYNAMIC TABLE does. Lineage
+                // sources alone miss tables behind a same-name view and tables that contribute no
+                // output column, such as a join-only source.
+                let Plan::Query { metadata, .. } = &query_plan else {
+                    return Err(ErrorCode::Internal(format!(
+                        "DYNAMIC_TABLE '{}.{}' definition is not a query",
+                        view.database, view.name
+                    )));
+                };
+                if metadata.read().source_table_ids() != view.source_table_ids {
+                    return Ok(ViewLineageOutcome::InvalidSourceBinding(
+                        INVALID_SOURCE_BINDING_REASON.to_string(),
+                    ));
                 }
-                lineage
+                query_plan.query_lineage_for_dynamic_table(target, schema)?
             }
         };
 
@@ -365,10 +378,9 @@ impl RefreshLineageInterpreter {
         Ok(ViewLineageOutcome::Lineage(lineage))
     }
 
-    /// A materialized view or a dynamic table is bound to its sources by table id. When the
-    /// stored query resolves to a different table (a source was dropped and recreated under the
-    /// same name), the object is permanently invalid and its lineage must keep pointing at the
-    /// original binding.
+    /// A materialized view is bound to its source by table id. When the stored query resolves to
+    /// a different table (the source was dropped and recreated under the same name), the view is
+    /// permanently invalid and its lineage must keep pointing at the original binding.
     fn invalid_source_binding(view: &ViewEntry, lineage: &QueryLineage) -> Option<String> {
         if view.source_table_ids.is_empty() {
             return None;
@@ -384,8 +396,7 @@ impl RefreshLineageInterpreter {
                     .id
                     .is_some_and(|id| view.source_table_ids.contains(&id))
             });
-        resolves_elsewhere
-            .then(|| "source table was dropped or replaced; existing lineage kept".to_string())
+        resolves_elsewhere.then(|| INVALID_SOURCE_BINDING_REASON.to_string())
     }
 
     fn existing_edge(kind: ViewKind, edge: &RawLineageEdge) -> Option<ExistingLineageEdge> {

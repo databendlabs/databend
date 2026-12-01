@@ -239,6 +239,7 @@ pub use hook::HookOperator;
 pub use hook::TableHookScheduler;
 pub use interpreter::Interpreter;
 pub use interpreter::InterpreterPtr;
+pub(crate) use interpreter::attach_query_hash;
 pub use interpreter::interpreter_plan_sql;
 pub use interpreter_alter_database::AlterDatabaseInterpreter;
 pub use interpreter_catalog_use::UseCatalogInterpreter;

@@ -45,3 +45,40 @@ DROP TABLE lineage_history_dt.other
 
 statement ok
 CREATE TABLE lineage_history_dt.other(a INT)
+
+# The same holds when the source name now belongs to a view over another table, which lineage
+# would otherwise attribute as a VIEW source.
+statement ok
+CREATE TABLE lineage_history_dt.view_src(a INT)
+
+statement ok
+CREATE TABLE lineage_history_dt.view_other(a INT)
+
+statement ok
+CREATE DYNAMIC TABLE lineage_history_dt.view_dt AS
+SELECT a FROM lineage_history_dt.view_src
+
+statement ok
+DROP TABLE lineage_history_dt.view_src
+
+statement ok
+CREATE VIEW lineage_history_dt.view_src AS SELECT a FROM lineage_history_dt.view_other
+
+# A join-only source contributes no output column and so is no lineage source, but replacing it
+# still invalidates the dynamic table.
+statement ok
+CREATE TABLE lineage_history_dt.join_left(k INT, a INT)
+
+statement ok
+CREATE TABLE lineage_history_dt.join_right(k INT)
+
+statement ok
+CREATE DYNAMIC TABLE lineage_history_dt.join_dt AS
+SELECT l.a FROM lineage_history_dt.join_left AS l
+JOIN lineage_history_dt.join_right AS r ON l.k = r.k
+
+statement ok
+DROP TABLE lineage_history_dt.join_right
+
+statement ok
+CREATE TABLE lineage_history_dt.join_right(k INT)

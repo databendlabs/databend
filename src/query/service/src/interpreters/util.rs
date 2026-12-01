@@ -38,6 +38,7 @@ use itertools::Itertools;
 
 use crate::interpreters::InterpreterFactory;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::interpreter::attach_query_hash;
 use crate::interpreters::interpreter::auto_commit_if_not_allowed_in_transaction;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
@@ -156,6 +157,8 @@ impl Client for ScriptClient {
 
         let mut planner = Planner::new(ctx.clone());
         let extras = planner.parse_sql(query)?;
+        // The statement's lineage reports its own hash, as a top-level query does.
+        attach_query_hash(&ctx, &mut Some(extras.statement.clone()), query)?;
         auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
         let plan = planner.plan_stmt(&extras.statement, false).await?;
 

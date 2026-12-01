@@ -6,11 +6,22 @@ FROM get_lineage('lineage_history_nested.immediate_stmt_dst', 'TABLE', 'UPSTREAM
 ----
 1 lineage_history_nested src lineage_history_nested immediate_stmt_dst
 
-query ISS rowsort
+query ITTTT
+SELECT distance, source_object_database, source_object_name, target_object_database, target_object_name
+FROM get_lineage('lineage_history_nested.script_dst', 'TABLE', 'UPSTREAM', 1)
+----
+1 lineage_history_nested src lineage_history_nested script_dst
+
+query ISS
 SELECT distance, source_column_name, target_column_name
-FROM get_lineage('lineage_history_nested.script_dst', 'COLUMN', 'UPSTREAM', 1)
+FROM get_lineage('lineage_history_nested.script_dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----
 1 a x
+
+query ISS
+SELECT distance, source_column_name, target_column_name
+FROM get_lineage('lineage_history_nested.script_dst.y', 'COLUMN', 'UPSTREAM', 1)
+----
 1 b y
 
 # Statements after the first one in a script are recorded too, and chain across the script.
@@ -40,6 +51,18 @@ ORDER BY target_name
 ----
 procedure_dst DML 1
 script_dst DML 1
+
+# Each nested statement reports its own parameterized hash, as a top-level query does, so
+# different statements are distinguishable.
+query B
+SELECT count(*) = 3
+   AND count(DISTINCT query_parameterized_hash) = 3
+   AND min(length(query_parameterized_hash)) = 32
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name IN ('script_dst', 'script_ctas_dst', 'procedure_dst')
+----
+1
 
 statement ok
 DROP DATABASE lineage_history_nested

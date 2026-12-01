@@ -403,7 +403,7 @@ async fn plan_sql(
 }
 
 /// Without a statement, the query is hashed by its text `sql`, shortened.
-fn attach_query_hash(
+pub(crate) fn attach_query_hash(
     ctx: &Arc<QueryContext>,
     stmt: &mut Option<Statement>,
     sql: &str,

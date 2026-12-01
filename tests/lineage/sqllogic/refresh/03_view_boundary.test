@@ -11,13 +11,15 @@ WHERE target_database = 'lineage_history_legacy'
 ----
 0
 
-# setup/08 and setup/10 leave other_mv and other_dt bound to a source that was dropped and
-# recreated under the same name. Their stored queries now resolve to a different table id, so
-# REFRESH must not re-point the edges.
+# setup/08 and setup/10 leave other_mv, other_dt, view_dt and join_dt bound to a source that was
+# dropped and recreated under the same name, as a table or as a view. Their stored queries now
+# bind a different table id, so REFRESH must not re-point the edges.
 query TTTTTIIIT rowsort
 REFRESH LINEAGE FOR ALL VIEWS DRY RUN
 ----
+DYNAMIC_TABLE default lineage_history_dt join_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt other_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
+DYNAMIC_TABLE default lineage_history_dt view_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_legacy legacy_dt DRY_RUN 1 1 0 NULL
 MATERIALIZED_VIEW default lineage_history_legacy legacy_mv DRY_RUN 1 1 0 NULL
 MATERIALIZED_VIEW default lineage_history_mv other_mv SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
@@ -26,7 +28,9 @@ VIEW default lineage_history_legacy legacy_view DRY_RUN 1 1 0 NULL
 query TTTTTIIIT rowsort
 REFRESH LINEAGE FOR ALL VIEWS
 ----
+DYNAMIC_TABLE default lineage_history_dt join_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt other_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
+DYNAMIC_TABLE default lineage_history_dt view_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_legacy legacy_dt REFRESHED 1 1 0 NULL
 MATERIALIZED_VIEW default lineage_history_legacy legacy_mv REFRESHED 1 1 0 NULL
 MATERIALIZED_VIEW default lineage_history_mv other_mv SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
