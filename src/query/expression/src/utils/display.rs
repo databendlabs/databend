@@ -1119,16 +1119,10 @@ pub(crate) const MAX_ERROR_ARG_CHARS: usize = 256;
 /// The most characters of a row error message that a function reports.
 pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 4096;
 
-/// Formats `value` for an error message, keeping the first
-/// [`MAX_ERROR_ARG_CHARS`] characters and appending `...` when it is longer.
-/// Formatting stops at the limit, so a huge argument is never fully rendered.
-pub(crate) fn truncated_display(value: &impl Display) -> String {
-    truncated_display_to(value, MAX_ERROR_ARG_CHARS)
-}
-
-/// Formats `value`, keeping the first `max_chars` characters and appending
-/// `...` when it is longer. Formatting stops at the limit.
-pub(crate) fn truncated_display_to(value: &impl Display, max_chars: usize) -> String {
+/// Formats `value` for an error message, keeping the first `max_chars`
+/// characters and appending `...` when it is longer. Formatting stops at the
+/// limit, so a huge string or binary value is never fully rendered.
+pub(crate) fn truncated_display(value: &impl Display, max_chars: usize) -> String {
     struct Truncated {
         buf: String,
         remaining: usize,
@@ -1232,7 +1226,10 @@ impl<Index: ColumnIndex> Expr<Index> {
                 (SqlStyle::RoundTrip, _) => SqlScalar(&scalar.as_ref()).to_string(),
                 (SqlStyle::Display, s @ Scalar::Binary(_)) => format!("from_hex('{s}')::string"),
                 (SqlStyle::Error, s @ Scalar::Binary(_)) => {
-                    format!("from_hex('{}')::string", truncated_display(s))
+                    format!(
+                        "from_hex('{}')::string",
+                        truncated_display(s, MAX_ERROR_ARG_CHARS)
+                    )
                 }
                 (SqlStyle::Display | SqlStyle::Error, Scalar::Number(NumberScalar::Float32(v)))
                     if !v.is_finite() =>
@@ -1245,7 +1242,7 @@ impl<Index: ColumnIndex> Expr<Index> {
                     write_sql_float_string(**v, "Float64")
                 }
                 (SqlStyle::Display, other) => other.as_ref().to_string(),
-                (SqlStyle::Error, other) => truncated_display(&other.as_ref()),
+                (SqlStyle::Error, other) => truncated_display(&other.as_ref(), MAX_ERROR_ARG_CHARS),
             }
         }
 

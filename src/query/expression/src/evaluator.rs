@@ -63,6 +63,8 @@ use crate::types::VectorScalar;
 use crate::types::any::AnyType;
 use crate::types::array::ArrayColumn;
 use crate::types::nullable::NullableColumn;
+use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
+use crate::utils::display::truncated_display;
 use crate::utils::filter_helper::FilterHelpers;
 use crate::utils::json_path_transform::PathStep;
 use crate::utils::json_path_transform::replace_at_locations;
@@ -2310,8 +2312,14 @@ impl<'a> Evaluator<'a> {
         };
 
         fn parse_path(path_str: &str) -> Result<JsonPath<'_>> {
-            parse_json_path(path_str.as_bytes())
-                .map_err(|_| ErrorCode::BadArguments(format!("Invalid JSON Path '{path_str}'")))
+            parse_json_path(path_str.as_bytes()).map_err(|_| {
+                // Bounded like a row error, as the path can be any size.
+                let message = truncated_display(
+                    &format_args!("Invalid JSON Path '{path_str}'"),
+                    MAX_ERROR_MESSAGE_CHARS,
+                );
+                ErrorCode::BadArguments(message)
+            })
         }
 
         // A constant path is parsed lazily on the first row that needs it, so

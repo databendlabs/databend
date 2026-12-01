@@ -50,9 +50,9 @@ use crate::property::Domain;
 use crate::property::FunctionProperty;
 use crate::type_check::try_unify_signature;
 use crate::types::*;
+use crate::utils::display::MAX_ERROR_ARG_CHARS;
 use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
 use crate::utils::display::truncated_display;
-use crate::utils::display::truncated_display_to;
 use crate::values::Value;
 
 pub mod comparison;
@@ -946,7 +946,7 @@ impl EvalContext<'_> {
             None => {
                 let mut valids = Bitmap::new_constant(true, self.num_rows.max(1)).make_mut();
                 valids.set(row, false);
-                let error_msg = truncated_display_to(&error_msg, MAX_ERROR_MESSAGE_CHARS);
+                let error_msg = truncated_display(&error_msg, MAX_ERROR_MESSAGE_CHARS);
                 self.errors = Some((valids, error_msg));
             }
         }
@@ -1004,7 +1004,7 @@ impl EvalContext<'_> {
 
         let args = args
             .iter()
-            .map(|arg| truncated_display(&arg.index(first_error_row).unwrap()))
+            .map(|arg| truncated_display(&arg.index(first_error_row).unwrap(), MAX_ERROR_ARG_CHARS))
             .join(", ");
 
         let err_msg = if params.is_empty() {
@@ -1047,7 +1047,14 @@ mod tests {
 
     use super::EvalContext;
     use super::FunctionContext;
+    use crate::Constant;
+    use crate::Expr;
+    use crate::Scalar;
+    use crate::types::DataType;
+    use crate::utils::display::MAX_ERROR_ARG_CHARS;
     use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
+    use crate::utils::display::truncated_display;
+    use crate::values::Value;
 
     #[test]
     fn render_error_ignores_error_channel_without_invalid_rows() {
@@ -1079,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn set_error_truncates_long_messages() {
+    fn set_error_and_render_error_are_bounded() {
         let func_ctx = FunctionContext::default();
         let mut ctx = EvalContext {
             generics: &[],
@@ -1104,8 +1111,42 @@ mod tests {
         );
         assert_eq!(message, &expected);
 
-        let err = EvalContext::render_error(None, &ctx.errors, &[], &[], "fn", "expr", None)
+        // Each argument is cut to 256 characters, its leading quote included.
+        let args = [Value::Scalar(Scalar::String("a".repeat(1000)))];
+        let err = EvalContext::render_error(None, &ctx.errors, &[], &args, "fn", "expr", None)
             .expect_err("an invalid row must be reported as a SQL error");
-        assert!(err.message().len() < MAX_ERROR_MESSAGE_CHARS + 100);
+        let arg = format!("'{}...", "a".repeat(MAX_ERROR_ARG_CHARS - 1));
+        assert!(err.message().contains(&format!("`fn({arg})`")));
+    }
+
+    #[test]
+    fn truncated_display_cuts_at_the_char_limit() {
+        // Exactly at the limit nothing is cut; one more character is cut
+        // without splitting a multi-byte character.
+        let exact = "é".repeat(MAX_ERROR_ARG_CHARS);
+        assert_eq!(truncated_display(&exact, MAX_ERROR_ARG_CHARS), exact);
+        let long = format!("{exact}é");
+        assert_eq!(
+            truncated_display(&long, MAX_ERROR_ARG_CHARS),
+            format!("{exact}...")
+        );
+
+        // A binary value is shown as hex and cut the same way.
+        let binary = Scalar::Binary(vec![0xAB; 100_000]);
+        assert_eq!(
+            truncated_display(&binary, MAX_ERROR_ARG_CHARS),
+            format!("{}...", "AB".repeat(MAX_ERROR_ARG_CHARS / 2))
+        );
+
+        // An expression in an error cuts its constants, while EXPLAIN keeps
+        // them whole.
+        let expr: Expr = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::String("a".repeat(1000)),
+            data_type: DataType::String,
+        });
+        let cut = format!("'{}...", "a".repeat(MAX_ERROR_ARG_CHARS - 1));
+        assert_eq!(expr.error_display(), cut);
+        assert_eq!(expr.sql_display(), format!("'{}'", "a".repeat(1000)));
     }
 }
