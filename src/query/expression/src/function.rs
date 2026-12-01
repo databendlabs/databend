@@ -229,17 +229,60 @@ impl Default for FunctionContext {
     }
 }
 
+/// The state of one call of a scalar function, shared by its driver, the nullable wrappers, the
+/// dispatchers and the kernel.
+///
+/// The context is compact: one `&mut` passes through every layer of the call, and some fields
+/// mean different things at different points of the call instead of having a field each.
+///
+/// - `num_rows` is the row space of the call, which row indexes and error bitmaps refer to: the
+///   rows of the block, or the entries of the dictionary in a dictionary evaluation, which the
+///   evaluator sets for the call and resets after it. A call on scalars computes one value but
+///   keeps the `num_rows` of the block.
+/// - `validity` holds the active rows of the caller when the call starts. Inside the call, a
+///   nullable wrapper narrows it to the active rows whose arguments are not NULL and leaves it
+///   narrowed, so it then holds the rows the call runs for. Out of the call, the driver restores the rows of the
+///   caller.
+/// - `errors` is what the call reports. For `is_not_error` it is also the input: the evaluator
+///   puts there the errors of its arguments. An error of a single row is dropped when its row is
+///   not active at the time it is recorded (`Self::set_error`). An error of the whole call
+///   (`EvalErrors::All`) is scoped to the rows the call ran for only when the call ends.
+/// - Whether a call runs on scalars is not stored: each layer that needs it reads it from the
+///   arguments.
+///
+/// This works because of the rules below. They are the current design, and may change while the
+/// behaviors of an evaluation, tested in `tests/it/evaluator.rs`, stay. The tests of this module
+/// and of `register_vectorize` check the driver and the dispatchers; the other rules are kept by
+/// the code that uses the context.
+///
+/// - A wrapper only narrows `validity`, never widens it, so one field is enough for any nesting:
+///   at the end of the call it holds the rows that the innermost call ran for.
+/// - Only the driver of a call scopes the errors and restores `validity`, in that order:
+///   `Self::call_function`, and the evaluator for a set-returning function. A wrapper or a kernel
+///   only records errors and narrows the rows. Code that
+///   calls a `ScalarFunction` without the driver sees errors of the whole call that are not
+///   scoped yet.
+/// - A call only adds errors, and the first message is kept. A call that must not change the
+///   errors of its caller, e.g. a speculative conversion, runs on a context of its own.
+/// - Nothing runs two calls one after the other on the same context: the second would see the
+///   rows narrowed by the first, and its errors.
+/// - The value of an inactive row may be anything, so a dispatcher pushes the default value for
+///   a row that does not run, and `error_to_null` turns an error of the whole call into NULL for
+///   every row without scoping it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalContext<'a> {
     pub generics: &'a GenericMap,
+    /// The row space of the call (see `EvalContext`).
     pub num_rows: usize,
 
     pub func_ctx: &'a FunctionContext,
-    /// Active rows propagated by nullable and conditional partial evaluation.
-    /// Functions evaluate all rows by default, but expensive functions may opt in to skipping
-    /// inactive rows with `PartialEvalPolicy::SkipInactiveRows`. A nullable wrapper narrows it
-    /// for its call, and the driver of the call restores it (see `EvalContext::call_function`).
+    /// The active rows: of the caller when the call starts, and the rows the call runs for once a
+    /// nullable wrapper narrows them (see `EvalContext`). Functions evaluate all rows by default,
+    /// but expensive functions may opt in to skipping inactive rows with
+    /// `PartialEvalPolicy::SkipInactiveRows`.
     pub validity: Option<Bitmap>,
+    /// The errors that the call reports, and for `is_not_error` the errors of its arguments (see
+    /// `EvalContext`).
     pub errors: Option<EvalErrors>,
     pub suppress_error: bool,
     /// At the top level expressions require eval to have stricter behavior
