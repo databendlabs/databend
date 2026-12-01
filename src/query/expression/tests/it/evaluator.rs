@@ -163,6 +163,11 @@ fn test_rows_evaluate_as_if_alone() {
         ("CAST(s AS INT32)", false),
         // A call whose argument must be a scalar, given the result of a call on scalars.
         ("to_binary('ff', lower(c))", false),
+        // A call that takes as a column what it usually takes as a constant.
+        (
+            "is_topk_count_candidate(from_hex(if(x = 1, 'ff', '00')), x)",
+            false,
+        ),
         // Calls that turn their errors into NULL.
         ("TRY_CAST(s AS INT32)", false),
         ("try_inet_aton(s)", false),
