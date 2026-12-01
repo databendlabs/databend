@@ -155,6 +155,18 @@ fn fields(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|name| name.to_string()).collect()
 }
 
+/// Whether some block of `t` stores its columns in more than one file. `fuse_column` reports
+/// each column in the file that stores it.
+async fn has_split_blocks(fixture: &TestFixture) -> Result<bool> {
+    let result = query(
+        fixture,
+        "select count(distinct block_location) > \
+         (select count(*) from fuse_block('default', 't')) from fuse_column('default', 't')",
+    )
+    .await?;
+    Ok(result.contains("true"))
+}
+
 /// Each UPDATE adds a group file of the columns it sets to the blocks it changes. A column is
 /// read from the newest file that has it, and a file left with no column is dropped.
 #[tokio::test(flavor = "multi_thread")]
@@ -270,6 +282,22 @@ async fn test_partial_update_falls_back_to_whole_blocks() -> anyhow::Result<()> 
             .any(|block| block.len() == 2)
     );
     assert_same(&fixture, "select * from {t} order by id").await?;
+    Ok(())
+}
+
+/// A table that uses PARTITION BY or virtual columns takes whole-block UPDATEs: a partial
+/// UPDATE maintains neither. With PARTITION BY, a partial UPDATE of the partition column kept
+/// the old partition statistics, and pruning dropped the block of the new value.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_update_falls_back_for_unsupported_tables() -> anyhow::Result<()> {
+    for options in ["partition by (b)", "enable_virtual_column = true"] {
+        let fixture = TestFixture::setup().await?;
+        setup(&fixture, options).await?;
+        execute_on_both(&fixture, "update {t} set b = b + 100 where id < 2").await?;
+        assert!(!has_split_blocks(&fixture).await?, "{options}");
+        assert_same(&fixture, "select id from {t} where b = 101").await?;
+        assert_same(&fixture, "select * from {t} order by id").await?;
+    }
     Ok(())
 }
 

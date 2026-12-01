@@ -109,11 +109,11 @@ struct PartialUpdate {
 
 impl PartialUpdate {
     /// `None` if the UPDATE rewrites whole blocks: the table does not set
-    /// `enable_partial_update`, or the UPDATE writes every column or a cluster key column.
+    /// `enable_partial_update`, the table uses what a partial UPDATE does not maintain, or the
+    /// UPDATE writes every column or a cluster key column.
     ///
-    /// A table that sets `enable_partial_update` must not use what a partial UPDATE does not
-    /// maintain: indexes other than Bloom, computed columns, virtual columns, PARTITION BY and
-    /// column-oriented segments. That is up to the user and is not checked.
+    /// A partial UPDATE does not maintain table indexes (Bloom filters excepted), computed
+    /// columns, virtual columns, PARTITION BY statistics or column-oriented segments.
     fn try_create(
         ctx: Arc<dyn TableContext>,
         table: &dyn Table,
@@ -126,6 +126,18 @@ impl PartialUpdate {
             return Ok(None);
         };
         if !fuse_table.enable_partial_update() || update_list.is_empty() {
+            return Ok(None);
+        }
+        if !fuse_table.get_table_info().meta.indexes.is_empty()
+            || fuse_table
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.computed_expr().is_some())
+            || fuse_table.enable_virtual_column()
+            || fuse_table.partition_key_id().is_some()
+            || fuse_table.is_column_oriented()
+        {
             return Ok(None);
         }
         let schema = fuse_table.schema_with_stream();
