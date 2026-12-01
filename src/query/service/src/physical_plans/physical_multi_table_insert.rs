@@ -190,15 +190,14 @@ impl IPhysicalPlan for MultiInsertRoute {
         let max_block_size = builder.settings.get_max_block_size()? as usize;
         let func_ctx = builder.func_ctx.clone();
         let is_first = self.is_first;
-        builder.main_pipeline.add_transformer(|| {
-            TransformMultiInsertRoute::new(
-                conditions.clone(),
+        builder.main_pipeline.try_add_transformer(|| {
+            TransformMultiInsertRoute::try_create(
+                &conditions,
                 is_first,
                 func_ctx.clone(),
                 max_block_size,
             )
-        });
-        Ok(())
+        })
     }
 }
 

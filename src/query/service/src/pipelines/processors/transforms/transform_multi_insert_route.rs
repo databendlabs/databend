@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
@@ -29,7 +32,11 @@ use databend_common_pipeline_transforms::Transform;
 /// `WHERE` clause. For INSERT FIRST a condition is evaluated only for the rows that no earlier
 /// WHEN has taken, so at most one route column is true for each row.
 pub struct TransformMultiInsertRoute {
+    /// The conditions, reading the columns of `condition_columns` by their position in it.
     conditions: Vec<Expr>,
+    /// The input columns that the conditions read, in ascending order. INSERT FIRST copies
+    /// only these columns of the rows that are still unmatched.
+    condition_columns: Vec<usize>,
     executors: Vec<FilterExecutor>,
     is_first: bool,
     func_ctx: FunctionContext,
@@ -37,20 +44,40 @@ pub struct TransformMultiInsertRoute {
 }
 
 impl TransformMultiInsertRoute {
-    pub fn new(
-        conditions: Vec<Expr>,
+    /// `conditions` read the columns of the input block.
+    pub fn try_create(
+        conditions: &[Expr],
         is_first: bool,
         func_ctx: FunctionContext,
         max_block_size: usize,
-    ) -> Self {
+    ) -> Result<Self> {
+        let condition_columns: Vec<usize> = conditions
+            .iter()
+            .flat_map(|condition| condition.column_refs().into_keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let conditions = conditions
+            .iter()
+            .map(|condition| {
+                condition.project_column_ref(|id| {
+                    condition_columns.binary_search(id).map_err(|_| {
+                        ErrorCode::Internal(format!(
+                            "multi-table insert WHEN reads input column {id}, which is not projected"
+                        ))
+                    })
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let executors = build_executors(&conditions, &func_ctx, max_block_size);
-        Self {
+        Ok(Self {
             conditions,
+            condition_columns,
             executors,
             is_first,
             func_ctx,
             max_block_size,
-        }
+        })
     }
 }
 
@@ -84,30 +111,42 @@ impl Transform for TransformMultiInsertRoute {
             self.executors = build_executors(&self.conditions, &self.func_ctx, num_rows);
         }
 
+        // The conditions read only these columns. INSERT FIRST copies the still unmatched rows
+        // for every later WHEN, so it copies them from this block, not from the whole input.
+        let condition_block = DataBlock::new(
+            self.condition_columns
+                .iter()
+                .map(|column| block.get_by_offset(*column).clone())
+                .collect(),
+            num_rows,
+        );
+
         // INSERT FIRST: the rows that no earlier WHEN has taken, `None` for every row.
         let mut unmatched: Option<Vec<u32>> = None;
         let mut routes = Vec::with_capacity(self.executors.len());
         for executor in self.executors.iter_mut() {
             let mut matched = MutableBitmap::from_len_zeroed(num_rows);
+            let mut matched_count = 0;
             match &unmatched {
                 _ if num_rows == 0 => {}
                 None => {
-                    let count = executor.select(&block)?;
-                    for row in &executor.true_selection()[..count] {
+                    matched_count = executor.select(&condition_block)?;
+                    for row in &executor.true_selection()[..matched_count] {
                         matched.set(*row as usize, true);
                     }
                 }
                 Some(rows) if rows.is_empty() => {}
                 Some(rows) => {
-                    let rest = block.take(rows.as_slice())?;
-                    let count = executor.select(&rest)?;
-                    for row in &executor.true_selection()[..count] {
+                    let rest = condition_block.take(rows.as_slice())?;
+                    matched_count = executor.select(&rest)?;
+                    for row in &executor.true_selection()[..matched_count] {
                         matched.set(rows[*row as usize] as usize, true);
                     }
                 }
             }
             let matched = Bitmap::from(matched);
-            if self.is_first {
+            // A WHEN that takes no row leaves the unmatched rows as they are.
+            if self.is_first && matched_count > 0 {
                 let rows = match unmatched.take() {
                     None => (0..num_rows as u32)
                         .filter(|row| !matched.get_bit(*row as usize))

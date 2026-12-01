@@ -1037,6 +1037,68 @@ SELECT (SELECT count(*) FROM route_rand_1) > 0 AND (SELECT count(*) FROM route_r
 ----
 1 200
 
+# INSERT FIRST with WHEN conditions that read only some source columns, not the leading one,
+# and out of order. A WHEN that takes no row leaves every row to the later WHEN clauses.
+statement ok
+CREATE OR REPLACE TABLE route_wide_src(s STRING, a INT NULL, b INT)
+
+statement ok
+INSERT INTO route_wide_src VALUES ('p', NULL, 1), ('q', NULL, 0), ('r', 20, 0), ('s', 20, 1), ('t', 5, 2)
+
+statement ok
+CREATE OR REPLACE TABLE route_wide_1(s STRING, a INT NULL, b INT)
+
+statement ok
+CREATE OR REPLACE TABLE route_wide_2(s STRING, a INT NULL, b INT)
+
+statement ok
+CREATE OR REPLACE TABLE route_wide_3(s STRING, a INT NULL, b INT)
+
+statement ok
+CREATE OR REPLACE TABLE route_wide_4(s STRING, a INT NULL, b INT)
+
+query IIII
+INSERT FIRST
+    WHEN b = 2 THEN INTO route_wide_1
+    WHEN b = 3 THEN INTO route_wide_2
+    WHEN a > 10 THEN INTO route_wide_3
+    ELSE INTO route_wide_4
+SELECT s, a, b FROM route_wide_src
+----
+1 0 2 2
+
+query TII
+SELECT * FROM route_wide_1 ORDER BY s
+----
+t 5 2
+
+query TII
+SELECT * FROM route_wide_3 ORDER BY s
+----
+r 20 0
+s 20 1
+
+query TII
+SELECT * FROM route_wide_4 ORDER BY s
+----
+p NULL 1
+q NULL 0
+
+statement ok
+DROP TABLE route_wide_src
+
+statement ok
+DROP TABLE route_wide_1
+
+statement ok
+DROP TABLE route_wide_2
+
+statement ok
+DROP TABLE route_wide_3
+
+statement ok
+DROP TABLE route_wide_4
+
 statement ok
 DROP TABLE route_src
 
