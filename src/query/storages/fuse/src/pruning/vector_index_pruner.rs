@@ -454,9 +454,7 @@ impl VectorIndexPruner {
 
     /// Ascending TopN under an upper bound on the score: the scores of every row
     /// that `columns` pass, see [`TopNStrategy::ScoreBound`]. With refinement,
-    /// the FP16 data of a block is read whole, as for a score filter alone,
-    /// unless the column filters reject some of its rows: then only the pages
-    /// of the passing rows are read.
+    /// the FP16 data of each block is read whole, as for a score filter alone.
     async fn vector_index_score_bound_prune(
         &self,
         param: &VectorTopNParam,
@@ -492,10 +490,12 @@ impl VectorIndexPruner {
                     let rows = block_rows
                         .as_ref()
                         .and_then(|block_rows| block_rows[block_idx].as_ref());
-                    match (refine, rows) {
-                        (true, Some(rows)) => reader.refine_rows(row_count, &location, rows).await,
-                        (true, None) => reader.generate_refined_scores(row_count, &location).await,
-                        (false, rows) => reader.generate_scores(row_count, &location, rows).await,
+                    if refine {
+                        reader
+                            .generate_refined_scores(row_count, &location, rows)
+                            .await
+                    } else {
+                        reader.generate_scores(row_count, &location, rows).await
                     }
                 }
             })
@@ -591,7 +591,9 @@ impl VectorIndexPruner {
         let results = self
             .score_blocks(metas, move |reader, _, row_count, location| async move {
                 if refine {
-                    reader.generate_refined_scores(row_count, &location).await
+                    reader
+                        .generate_refined_scores(row_count, &location, None)
+                        .await
                 } else {
                     reader.generate_scores(row_count, &location, None).await
                 }
@@ -701,7 +703,9 @@ impl VectorIndexPruner {
         let refine = self.refine_options.refine_factor.is_some();
         let scoring = self.score_blocks(metas, move |reader, _, row_count, location| async move {
             if refine {
-                reader.generate_refined_scores(row_count, &location).await
+                reader
+                    .generate_refined_scores(row_count, &location, None)
+                    .await
             } else {
                 reader.generate_scores(row_count, &location, None).await
             }

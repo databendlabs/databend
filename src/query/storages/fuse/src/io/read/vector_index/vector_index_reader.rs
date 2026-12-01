@@ -118,17 +118,24 @@ impl VectorIndexReader {
             .generate_scores(row_count as u32, &self.query_values, filter)
     }
 
-    /// FP16 scores of every valid row, for paths that output the scores of all rows
-    /// with refinement enabled. Reads the whole FP16 data of the block page by page
-    /// (`RefineData::read_all`), bypassing the memory cache of refine pages.
+    /// FP16 scores of the valid rows of `rows` (one bit per row of the block), or
+    /// of every valid row without it, for paths that score all the rows that may
+    /// be output with refinement enabled. Reads the whole FP16 data of the block
+    /// page by page (`RefineData::read_all`), bypassing the memory cache of refine
+    /// pages.
     #[fastrace::trace]
     pub async fn generate_refined_scores(
         &self,
         row_count: usize,
         location: &IndexFileLocation,
+        rows: Option<&Bitmap>,
     ) -> Result<Vec<ScoredPointOffset>> {
         let index = self.loader.load(row_count, location).await?;
-        let offsets: Vec<u32> = TrueIdxIter::new(row_count, index.index().validity())
+        let valid = match (index.index().validity(), rows) {
+            (Some(validity), Some(rows)) => Some(validity & rows),
+            (validity, rows) => validity.or(rows).cloned(),
+        };
+        let offsets: Vec<u32> = TrueIdxIter::new(row_count, valid.as_ref())
             .map(|row| row as u32)
             .collect();
         if offsets.is_empty() {
@@ -155,25 +162,6 @@ impl VectorIndexReader {
             start.elapsed().as_millis()
         );
         Ok(scores)
-    }
-
-    /// FP16 scores of the valid rows of `rows` (one bit per row of the block).
-    /// Reads only the pages that hold them, see `refine_scores`.
-    pub async fn refine_rows(
-        &self,
-        row_count: usize,
-        location: &IndexFileLocation,
-        rows: &Bitmap,
-    ) -> Result<Vec<ScoredPointOffset>> {
-        let index = self.loader.load(row_count, location).await?;
-        let valid = match index.index().validity() {
-            Some(validity) => validity & rows,
-            None => rows.clone(),
-        };
-        let offsets: Vec<u32> = TrueIdxIter::new(row_count, Some(&valid))
-            .map(|row| row as u32)
-            .collect();
-        self.refine_scores(row_count, location, &offsets).await
     }
 
     /// The FP16 scorer and the block's FP16 data, checked to match.
@@ -323,7 +311,7 @@ mod tests {
         assert_eq!(scores.len(), 90);
         assert!(scores.iter().all(|score| !is_null(score.idx)));
         // A full read scores every valid row like page reads do.
-        let all = index.generate_refined_scores(ROWS, &location).await?;
+        let all = index.generate_refined_scores(ROWS, &location, None).await?;
         assert_eq!(all.len(), 90);
         let paged = index.refine_scores(ROWS, &location, &[1, 98, 99]).await?;
         for score in &paged {
@@ -339,8 +327,10 @@ mod tests {
             sq8.iter().map(|score| score.idx).collect::<Vec<_>>(),
             (5..ROWS as u32).step_by(10).collect::<Vec<_>>()
         );
-        // The same rows with FP16 scores, as a full read scores them.
-        let fp16 = index.refine_rows(ROWS, &location, &fifth).await?;
+        // The same rows with their FP16 scores, as without a filter.
+        let fp16 = index
+            .generate_refined_scores(ROWS, &location, Some(&fifth))
+            .await?;
         assert_eq!(
             fp16.iter().map(|score| score.idx).collect::<Vec<_>>(),
             (5..ROWS as u32).step_by(10).collect::<Vec<_>>()
