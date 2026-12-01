@@ -1395,6 +1395,15 @@ SHOW CREATE TABLE epoch_key
 ----
 epoch_key <slt:ignore>PARTITION BY (to_unix_timestamp(ts) % 2, epoch(ts))<slt:ignore>
 
+# EXTRACT, DATE_PART, LAST_DAY, PREVIOUS_DAY and NEXT_DAY are pinned like the functions they lower to.
+statement ok
+CREATE TABLE pinned_extract(ts TIMESTAMP) PARTITION BY (EXTRACT(YEAR FROM ts), DATE_PART(DAY, ts), LAST_DAY(ts, MONTH), PREVIOUS_DAY(ts, MONDAY), NEXT_DAY(ts, FRIDAY), EXTRACT(EPOCH FROM ts))
+
+query TT
+SHOW CREATE TABLE pinned_extract
+----
+pinned_extract <slt:ignore>PARTITION BY (to_year(ts, 'UTC'), to_day_of_month(ts, 'UTC'), to_last_of_month(ts, 'UTC'), to_previous_monday(ts, 'UTC'), to_next_friday(ts, 'UTC'), EXTRACT(EPOCH FROM ts))<slt:ignore>
+
 statement ok
 CREATE TABLE pinned_alter(id INT, ts TIMESTAMP)
 

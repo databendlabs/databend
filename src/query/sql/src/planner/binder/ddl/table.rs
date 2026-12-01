@@ -161,7 +161,11 @@ use crate::optimizer::ir::SExpr;
 use crate::parse_computed_expr_to_string;
 use crate::planner::binder::ddl::database::DEFAULT_STORAGE_CONNECTION;
 use crate::planner::binder::ddl::database::DEFAULT_STORAGE_PATH;
+use crate::planner::semantic::AdjacentDayFunction;
 use crate::planner::semantic::PersistedTypeCheckAdapter;
+use crate::planner::semantic::adjacent_day_function;
+use crate::planner::semantic::extract_function;
+use crate::planner::semantic::last_day_function;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::AddColumnOption;
 use crate::plans::AddTableColumnPlan;
@@ -285,9 +289,38 @@ impl PartitionKeyTimezonePinner<'_> {
                 Some(func_name) => (*span, func_name, date),
                 None => return,
             },
+            // `EXTRACT(EPOCH FROM ts)` lowers to `epoch`, which has no time zone overload
+            // and does not read the session, so it is left as is.
+            AstExpr::Extract {
+                span,
+                kind,
+                expr: arg,
+            }
+            | AstExpr::DatePart {
+                span,
+                kind,
+                expr: arg,
+            } => match extract_function(kind) {
+                Some(func_name) => (*span, func_name, arg),
+                None => return,
+            },
+            AstExpr::LastDay { span, unit, date } => match last_day_function(unit) {
+                Some(func_name) => (*span, func_name, date),
+                None => return,
+            },
+            AstExpr::PreviousDay { span, unit, date } => (
+                *span,
+                adjacent_day_function(unit, AdjacentDayFunction::Previous),
+                date,
+            ),
+            AstExpr::NextDay { span, unit, date } => (
+                *span,
+                adjacent_day_function(unit, AdjacentDayFunction::Next),
+                date,
+            ),
             _ => return,
         };
-        if !self.is_timestamp(arg) {
+        if !has_timezone_overload(func_name) || !self.is_timestamp(arg) {
             return;
         }
         // `expr` is overwritten right after its argument is moved out.
