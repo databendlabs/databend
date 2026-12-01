@@ -1588,3 +1588,37 @@ fn test_timezone_argument_functions() {
         assert!(!BUILTIN_FUNCTIONS.is_context_dependent(&call.id), "{name}");
     }
 }
+
+#[test]
+fn test_timestamp_context_dependence() {
+    use databend_common_expression::Expr;
+    use databend_common_expression::expr::ColumnRef;
+    use databend_common_expression::type_check::check_function;
+
+    // Seconds since the epoch are read from UTC microseconds, while calendar fields are
+    // read in the session time zone.
+    for (name, context_dependent) in [
+        ("to_unix_timestamp", false),
+        ("epoch", false),
+        ("to_yyyymm", true),
+        ("to_hour", true),
+    ] {
+        for data_type in [DataType::Timestamp, DataType::Timestamp.wrap_nullable()] {
+            let arg = Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                data_type: data_type.clone(),
+                display_name: String::new(),
+            });
+            let call = check_function(None, name, &[], &[arg], &BUILTIN_FUNCTIONS)
+                .unwrap_or_else(|err| panic!("{name}({data_type}): {err}"))
+                .into_function_call()
+                .unwrap_or_else(|_| panic!("{name}({data_type}) is not a function call"));
+            assert_eq!(
+                BUILTIN_FUNCTIONS.is_context_dependent(&call.id),
+                context_dependent,
+                "{name}({data_type})"
+            );
+        }
+    }
+}
