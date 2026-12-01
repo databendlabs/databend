@@ -247,12 +247,22 @@ impl RangeIndex {
                         if let Some(stat) = stats.get(column_id) {
                             column_stats.push(stat);
                         } else if column_is_default(column_id) {
-                            if let Some(stat) = self.default_stats.get(column_id) {
-                                if let Some(null_default) = null_default_statistics(stat, row_count)
-                                {
-                                    null_defaults.push((column_stats.len(), null_default));
+                            match self.default_stats.get(column_id) {
+                                Some(stat) if !(stat.min.is_null() && stat.max.is_null()) => {
+                                    column_stats.push(stat);
                                 }
-                                column_stats.push(stat);
+                                // With a NULL default every row of the block reads as
+                                // NULL: the null count is the row count of the block.
+                                // Without a row count the column has no statistics.
+                                Some(stat) => {
+                                    if let Some(row_count) = row_count {
+                                        let mut null_default = stat.clone();
+                                        null_default.null_count = row_count;
+                                        null_defaults.push((column_stats.len(), null_default));
+                                        column_stats.push(stat);
+                                    }
+                                }
+                                None => {}
                             }
                         }
                     }
@@ -355,26 +365,6 @@ impl RangeIndex {
         }
         domains
     }
-}
-
-/// The statistics that stand in for a column a block does not store when the
-/// column's default is NULL, or `None` if the default statistics can be used
-/// as they are.
-///
-/// With a NULL default every row of the block reads as NULL. Only a null count
-/// equal to the row count shows that, so the null count is set to the row
-/// count of the block.
-fn null_default_statistics(
-    stat: &ColumnStatistics,
-    row_count: Option<u64>,
-) -> Option<ColumnStatistics> {
-    let row_count = row_count?;
-    if !(stat.min.is_null() && stat.max.is_null()) {
-        return None;
-    }
-    let mut stat = stat.clone();
-    stat.null_count = row_count;
-    Some(stat)
 }
 
 /// The domain of a column over `row_count` rows, from the statistics of its

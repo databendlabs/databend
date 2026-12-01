@@ -1121,7 +1121,7 @@ fn test_range_index_default_of_absent_column() {
     let ty = TableDataType::Number(NumberDataType::Int32).wrap_nullable();
     let schema = Arc::new(TableSchema::new(vec![TableField::new("a", ty.clone())]));
     // The rows of a block that does not store the column read as its default.
-    let keeps = |text: &str, default: Scalar| {
+    let keeps_rows = |text: &str, default: Scalar, row_count: Option<u64>| {
         let expr = parse_expr(text, &[("a", (&ty).into())]);
         let default_stats = HashMap::from([(0, column_stats(default.clone(), default, 0))]);
         let index = RangeIndex::try_create(
@@ -1132,9 +1132,10 @@ fn test_range_index_default_of_absent_column() {
         )
         .unwrap();
         index
-            .apply(&HashMap::new(), Some(3), None, None, |_| true)
+            .apply(&HashMap::new(), row_count, None, None, |_| true)
             .unwrap()
     };
+    let keeps = |text: &str, default: Scalar| keeps_rows(text, default, Some(3));
 
     assert!(!keeps("a is not null", Scalar::Null));
     assert!(!keeps("is_true(a = 7)", Scalar::Null));
@@ -1143,5 +1144,14 @@ fn test_range_index_default_of_absent_column() {
     let seven = Scalar::Number(7_i32.into());
     assert!(keeps("is_true(a = 7)", seven.clone()));
     assert!(!keeps("is_true(a = 8)", seven.clone()));
-    assert!(!keeps("a is null", seven));
+    assert!(!keeps("a is null", seven.clone()));
+
+    // Without a row count a NULL default gives the column no statistics:
+    // nothing shows how many rows read as NULL, and nothing is pruned.
+    assert!(keeps_rows("a is null", Scalar::Null, None));
+    assert!(keeps_rows("a is not null", Scalar::Null, None));
+    assert!(keeps_rows("is_true(a = 7)", Scalar::Null, None));
+    // Another default bounds the column whatever the number of rows.
+    assert!(!keeps_rows("is_true(a = 8)", seven.clone(), None));
+    assert!(!keeps_rows("a is null", seven, None));
 }
