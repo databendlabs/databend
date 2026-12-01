@@ -80,6 +80,8 @@ use crate::pipelines::builders::SortPipelineBuilder;
 use crate::pipelines::processors::horizontal_recluster::HorizontalReclusterSource;
 use crate::pipelines::processors::horizontal_recluster::TransformPrepareReclusterIndex;
 use crate::pipelines::processors::horizontal_recluster::TransformReclusterOutputOrder;
+use crate::pipelines::processors::recluster_lineage::build_recluster_lineage_pipeline;
+use crate::pipelines::processors::recluster_lineage::lineage_key_fields;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextSettings;
@@ -320,10 +322,30 @@ impl Recluster {
         let blockwise_sort = task.kind == ReclusterTaskKind::SortBlocks
             && cluster_stats_gen.is_linear()
             && !is_materialized_view_engine(table.engine());
+        // Merge only the cluster keys of the ordered Parquet inputs, then stream the other
+        // columns into the output blocks. Stream columns, virtual computed columns and
+        // re-aggregation need the other merge paths.
+        let lineage_keys = (task.kind == ReclusterTaskKind::MergeBlocks
+            && !multiway_merge
+            && settings.get_enable_recluster_lineage_gather()?
+            && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
+            && cluster_stats_gen.is_linear()
+            && cluster_stats_gen.vector_operator().is_none()
+            && !is_materialized_view_engine(table.engine())
+            && !table.change_tracking_enabled()
+            && !table.schema().fields().iter().any(|field| {
+                matches!(field.data_type(), TableDataType::AggregateState { .. })
+                    || matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+            }))
+        .then(|| lineage_key_fields(&cluster_stats_gen, table.schema().fields().len()))
+        .flatten();
+        let lineage_gather = lineage_keys.is_some();
 
-        // Blockwise sort cannot spill, so recheck the worker's input budget
-        // even when sort spilling is enabled. Multiway merge manages its own budget.
-        if !multiway_merge && (blockwise_sort || !builder.ctx.get_enable_sort_spill()) {
+        // Blockwise sort and the lineage gather cannot spill, so recheck the worker's input
+        // budget even when sort spilling is enabled. Multiway merge manages its own budget.
+        if !multiway_merge
+            && (blockwise_sort || lineage_gather || !builder.ctx.get_enable_sort_spill())
+        {
             let max_memory_usage = settings.get_max_memory_usage()? as usize;
             // `max_memory_usage == 0` means memory usage is unlimited.
             if max_memory_usage != 0 {
@@ -348,6 +370,7 @@ impl Recluster {
         // Multiway merge, Hilbert, vector and re-aggregating tables keep their layouts.
         let sorted_outputs = if task.kind == ReclusterTaskKind::MergeBlocks
             && !multiway_merge
+            && !lineage_gather
             && cluster_stats_gen.is_linear()
             && !is_materialized_view_engine(table.engine())
         {
@@ -400,6 +423,7 @@ impl Recluster {
                 input_blocks = recluster_block_nums,
                 overlap_depth = task.overlap_depth,
                 sorted_outputs,
+                lineage_gather,
                 input_levels :serde = task.input_level_stats;
                 "Recluster input planned"
             );
@@ -436,6 +460,19 @@ impl Recluster {
                 &cluster_stats_gen,
                 index_merge.is_some(),
                 max_threads,
+            )?;
+        } else if let Some(key_fields) = lineage_keys {
+            build_recluster_lineage_pipeline(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                table,
+                task,
+                &cluster_stats_gen,
+                key_fields,
+                block_thresholds.recluster_output_thresholds(rows_per_block, bytes_per_block),
+                settings.get_enable_fixed_rows_sort()?,
+                max_threads,
+                max_io_requests,
             )?;
         } else {
             builder.ctx.set_partitions(plan.parts.clone())?;
@@ -519,6 +556,8 @@ impl Recluster {
             builder
                 .main_pipeline
                 .add_block_meta_transformer(|| TransformCompactBlock);
+        } else if lineage_gather {
+            // The lineage stream already ends in ordered output blocks.
         } else if cluster_stats_gen.is_hilbert() {
             Self::build_hilbert_layout_pipeline(
                 builder,

@@ -1082,6 +1082,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_recluster_lineage_gather", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Enable recluster MergeBlocks tasks to merge only the cluster keys into a row lineage, then read and decode the other columns page by page while the output blocks are gathered and written.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("recluster_depth_reduction", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Percentage of the overlap depth a recluster MergeBlocks task must still remove when it writes several ordered runs in parallel instead of one; 0 disables parallel runs.",
