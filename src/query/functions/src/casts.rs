@@ -80,6 +80,7 @@ fn register_string_casts(registry: &mut FunctionRegistry) {
         DataType::Date,
         DataType::Timestamp,
         DataType::TimestampTz,
+        DataType::TimestampNtz,
         DataType::Interval,
         DataType::Bitmap,
         DataType::Geometry,

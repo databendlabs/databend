@@ -105,6 +105,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_context_dependent(register_timestamp_to_timestamp_tz);
     registry.register_context_dependent(register_timestamp_tz_to_timestamp);
 
+    // cast(xx AS timestamp_ntz), cast(timestamp_ntz AS string)
+    crate::timestamp_ntz::register(registry);
+
     // cast(xx AS date)
     // to_date(xx)
     registry.register_context_dependent(register_string_to_date);
@@ -163,6 +166,7 @@ pub fn register_casts(registry: &mut FunctionRegistry) {
         (DataType::String, DataType::Date),
         (DataType::String, DataType::Timestamp),
         (DataType::String, DataType::TimestampTz),
+        (DataType::String, DataType::TimestampNtz),
         (DataType::Date, DataType::Timestamp),
         (DataType::Timestamp, DataType::Date),
         (DataType::Timestamp, DataType::TimestampTz),

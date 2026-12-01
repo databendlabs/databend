@@ -2979,6 +2979,7 @@ fn variant_encode_may_fail(domain: &Domain) -> bool {
         | Domain::Boolean(_)
         | Domain::Timestamp(_)
         | Domain::TimestampTz(_)
+        | Domain::TimestampNtz(_)
         | Domain::Date(_)
         | Domain::Interval(_)
         | Domain::Array(None)
