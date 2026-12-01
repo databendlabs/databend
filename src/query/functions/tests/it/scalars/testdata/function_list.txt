@@ -3513,6 +3513,8 @@ Functions overloads:
 1 parse_json(Variant NULL) :: Variant NULL
 2 parse_json(String) :: Variant
 3 parse_json(String NULL) :: Variant NULL
+4 parse_json(String, String) :: Variant
+5 parse_json(String NULL, String NULL) :: Variant NULL
 0 pi() :: Float64
 0 plus FACTORY
 1 plus(UInt8, UInt8) :: UInt16
@@ -4432,6 +4434,8 @@ Functions overloads:
 1 to_iso_year(Date NULL) :: UInt16 NULL
 2 to_iso_year(Timestamp) :: UInt16
 3 to_iso_year(Timestamp NULL) :: UInt16 NULL
+0 to_json(Variant) :: String
+1 to_json(Variant NULL) :: String NULL
 0 to_jsonb_binary(Variant) :: Binary
 1 to_jsonb_binary(Variant NULL) :: Binary NULL
 0 to_last_of_month(Date) :: Date
@@ -4868,6 +4872,8 @@ Functions overloads:
 1 try_parse_json(Variant NULL) :: Variant NULL
 2 try_parse_json(String) :: Variant NULL
 3 try_parse_json(String NULL) :: Variant NULL
+4 try_parse_json(String, String) :: Variant NULL
+5 try_parse_json(String NULL, String NULL) :: Variant NULL
 0 try_to_binary(Variant) :: Binary NULL
 1 try_to_binary(Variant NULL) :: Binary NULL
 2 try_to_binary(Bitmap) :: Binary NULL
