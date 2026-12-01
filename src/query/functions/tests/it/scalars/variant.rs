@@ -149,6 +149,7 @@ fn test_parse_json(file: &mut impl Write) {
 
     // the duplicate key parameter
     run_ast(file, "parse_json(NULL, 'd')", &[]);
+    run_ast(file, "parse_json('{\"a\":1}', NULL)", &[]);
     run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'd')", &[]);
     run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 's')", &[]);
     run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'D')", &[]);

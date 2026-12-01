@@ -137,55 +137,6 @@ pub fn register(registry: &mut FunctionRegistry) {
         }),
     );
 
-    // The two-argument forms handle NULL input themselves, so the parameter is
-    // checked even when every input is NULL. A NULL parameter matches no
-    // signature.
-    registry.register_2_arg_core::<StringType, StringType, VariantType, _, _>(
-        "parse_json",
-        |_, _, _| FunctionDomain::MayThrow,
-        |val, parameter, ctx| {
-            let options = parse_json_parameter("parse_json", &parameter, ctx);
-            vectorize_with_builder_1_arg::<StringType, VariantType>(move |s, output, ctx| {
-                if let Some(validity) = &ctx.validity
-                    && !validity.get_bit(output.len())
-                {
-                    output.commit_row();
-                    return;
-                }
-                parse_json_text(s.as_bytes(), options, output, ctx);
-            })(val, ctx)
-        },
-    );
-
-    registry.register_2_arg_core::<
-        NullableType<StringType>,
-        StringType,
-        NullableType<VariantType>,
-        _,
-        _,
-    >(
-        "parse_json",
-        |_, _, _| FunctionDomain::MayThrow,
-        |val, parameter, ctx| {
-            let options = parse_json_parameter("parse_json", &parameter, ctx);
-            vectorize_with_builder_1_arg::<NullableType<StringType>, NullableType<VariantType>>(
-                move |s, output, ctx| {
-                    let active = ctx
-                        .validity
-                        .as_ref()
-                        .is_none_or(|validity| validity.get_bit(output.len()));
-                    match s {
-                        Some(s) if active => {
-                            parse_json_text(s.as_bytes(), options, &mut output.builder, ctx);
-                            output.validity.push(true);
-                        }
-                        _ => output.push_null(),
-                    }
-                },
-            )(val, ctx)
-        },
-    );
-
     registry.register_combine_nullable_1_arg::<VariantType, VariantType, _, _>(
         "try_parse_json",
         |_, _| FunctionDomain::Full,
@@ -214,31 +165,109 @@ pub fn register(registry: &mut FunctionRegistry) {
         }),
     );
 
-    // An invalid parameter fails even in `try_parse_json`. A string input is
-    // cast to nullable, as the result is nullable anyway.
-    registry.register_2_arg_core::<
-        NullableType<StringType>,
-        StringType,
-        NullableType<VariantType>,
-        _,
-        _,
-    >(
-        "try_parse_json",
-        |_, _, _| FunctionDomain::MayThrow,
-        |val, parameter, ctx| {
-            let options = parse_json_parameter("try_parse_json", &parameter, ctx);
-            vectorize_with_builder_1_arg::<NullableType<StringType>, NullableType<VariantType>>(
-                move |s, output, ctx| {
-                    let active = ctx
-                        .validity
-                        .as_ref()
-                        .is_none_or(|validity| validity.get_bit(output.len()));
-                    match s {
-                        Some(s) if active => try_parse_json_text(s.as_bytes(), options, output),
-                        _ => output.push_null(),
-                    }
+    // The nullable forms handle NULL themselves, so the parameter is checked
+    // even when every input is NULL, and a NULL parameter fails. An invalid
+    // parameter fails even in `try_parse_json`.
+    registry.register_nullable_variants(
+        |registry| {
+            registry.register_2_arg_core::<StringType, StringType, VariantType, _, _>(
+                "parse_json",
+                |_, _, _| FunctionDomain::MayThrow,
+                |val, parameter, ctx| {
+                    let parameter = parameter.as_scalar().map(|p| Some(p.as_str()));
+                    let options = parse_json_parameter("parse_json", parameter, ctx);
+                    vectorize_with_builder_1_arg::<StringType, VariantType>(
+                        move |s, output, ctx| {
+                            if let Some(validity) = &ctx.validity
+                                && !validity.get_bit(output.len())
+                            {
+                                output.commit_row();
+                                return;
+                            }
+                            parse_json_text(s.as_bytes(), options, output, ctx);
+                        },
+                    )(val, ctx)
                 },
-            )(val, ctx)
+            );
+            registry
+                .register_2_arg_core::<StringType, StringType, NullableType<VariantType>, _, _>(
+                    "try_parse_json",
+                    |_, _, _| FunctionDomain::MayThrow,
+                    |val, parameter, ctx| {
+                        let parameter = parameter.as_scalar().map(|p| Some(p.as_str()));
+                        let options = parse_json_parameter("try_parse_json", parameter, ctx);
+                        vectorize_with_builder_1_arg::<StringType, NullableType<VariantType>>(
+                            move |s, output, ctx| {
+                                if let Some(validity) = &ctx.validity
+                                    && !validity.get_bit(output.len())
+                                {
+                                    output.push_null();
+                                    return;
+                                }
+                                try_parse_json_text(s.as_bytes(), options, output);
+                            },
+                        )(val, ctx)
+                    },
+                );
+        },
+        |registry| {
+            registry.register_2_arg_core::<
+                NullableType<StringType>,
+                NullableType<StringType>,
+                NullableType<VariantType>,
+                _,
+                _,
+            >(
+                "parse_json",
+                |_, _, _| FunctionDomain::MayThrow,
+                |val, parameter, ctx| {
+                    let parameter = parameter.as_scalar().map(|p| p.as_deref());
+                    let options = parse_json_parameter("parse_json", parameter, ctx);
+                    vectorize_with_builder_1_arg::<
+                        NullableType<StringType>,
+                        NullableType<VariantType>,
+                    >(move |s, output, ctx| {
+                        let active = ctx
+                            .validity
+                            .as_ref()
+                            .is_none_or(|validity| validity.get_bit(output.len()));
+                        match s {
+                            Some(s) if active => {
+                                parse_json_text(s.as_bytes(), options, &mut output.builder, ctx);
+                                output.validity.push(true);
+                            }
+                            _ => output.push_null(),
+                        }
+                    })(val, ctx)
+                },
+            );
+            registry.register_2_arg_core::<
+                NullableType<StringType>,
+                NullableType<StringType>,
+                NullableType<VariantType>,
+                _,
+                _,
+            >(
+                "try_parse_json",
+                |_, _, _| FunctionDomain::MayThrow,
+                |val, parameter, ctx| {
+                    let parameter = parameter.as_scalar().map(|p| p.as_deref());
+                    let options = parse_json_parameter("try_parse_json", parameter, ctx);
+                    vectorize_with_builder_1_arg::<
+                        NullableType<StringType>,
+                        NullableType<VariantType>,
+                    >(move |s, output, ctx| {
+                        let active = ctx
+                            .validity
+                            .as_ref()
+                            .is_none_or(|validity| validity.get_bit(output.len()));
+                        match s {
+                            Some(s) if active => try_parse_json_text(s.as_bytes(), options, output),
+                            _ => output.push_null(),
+                        }
+                    })(val, ctx)
+                },
+            );
         },
     );
 
@@ -3027,25 +3056,25 @@ pub fn register(registry: &mut FunctionRegistry) {
 /// `'d'` keeps the last value of a duplicate key. The parameter must be a
 /// constant and is case-sensitive.
 ///
-/// It is checked once per call, before any row. An invalid or non-constant
-/// parameter fails every active row, whatever the input, and the default
-/// options are returned.
+/// `parameter` is `None` when it is not a constant, and `Some(None)` when it is
+/// NULL. It is checked once per call, before any row. An invalid, NULL or
+/// non-constant parameter fails every active row, whatever the input, and the
+/// default options are returned.
 fn parse_json_parameter(
     func_name: &str,
-    parameter: &Value<StringType>,
+    parameter: Option<Option<&str>>,
     ctx: &mut EvalContext,
 ) -> ParseOptions {
     let error = match parameter {
-        Value::Scalar(parameter) => match parameter.as_str() {
-            "s" => return ParseOptions::new(),
-            "d" => return ParseOptions::new().allow_duplicate_keys(true),
-            parameter => format!(
-                "invalid parameter '{parameter}' to function {func_name}, expected 's' or 'd'"
-            ),
-        },
-        Value::Column(_) => {
-            format!("argument `parameter` to function {func_name} needs to be constant")
+        Some(Some("s")) => return ParseOptions::new(),
+        Some(Some("d")) => return ParseOptions::new().allow_duplicate_keys(true),
+        Some(Some(parameter)) => {
+            format!("invalid parameter '{parameter}' to function {func_name}, expected 's' or 'd'")
         }
+        Some(None) => {
+            format!("invalid parameter NULL to function {func_name}, expected 's' or 'd'")
+        }
+        None => format!("argument `parameter` to function {func_name} needs to be constant"),
     };
     for row in 0..ctx.num_rows {
         ctx.set_error(row, &error);
