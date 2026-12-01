@@ -20,15 +20,12 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::ExecutorStats;
 use databend_common_base::runtime::ExecutorStatsSnapshot;
-use databend_common_base::runtime::LimitMemGuard;
 use databend_common_base::runtime::MemStat;
 use databend_common_base::runtime::ParentMemStat;
 use databend_common_base::runtime::PerfEvent;
@@ -43,7 +40,6 @@ use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_exception::ResultExt;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::EventCause;
 use databend_common_pipeline::core::ExecutorWaker;
@@ -63,8 +59,6 @@ use fastrace::prelude::*;
 use log::debug;
 use log::trace;
 use log::warn;
-use parking_lot::Condvar;
-use parking_lot::Mutex;
 use petgraph::Direction;
 use petgraph::dot::Config;
 use petgraph::dot::Dot;
@@ -75,14 +69,10 @@ use petgraph::prelude::StableGraph;
 use crate::pipelines::executor::ExecutorTask;
 use crate::pipelines::executor::ExecutorWorkerContext;
 use crate::pipelines::executor::ProcessorAsyncTask;
-use crate::pipelines::executor::QueriesExecutorTasksQueue;
-use crate::pipelines::executor::QueriesPipelineExecutor;
 use crate::pipelines::executor::QueryExecutorTasksQueue;
 use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::executor::WorkersCondvar;
-use crate::pipelines::executor::memory_limit_diagnostics::log_memory_limit_diagnostics;
 use crate::pipelines::executor::memory_limit_diagnostics::out_of_limit_error;
-use crate::pipelines::executor::processor_async_task::ExecutorTasksQueue;
 use crate::servers::flight::v1::packets::NodePerfCounters;
 
 enum State {
@@ -209,28 +199,11 @@ impl Node {
     }
 }
 
-const POINTS_MASK: u64 = 0xFFFFFFFF00000000;
-const EPOCH_MASK: u64 = 0x00000000FFFFFFFF;
-
-// DEFAULT_POINTS is equal to Priority::MEDIUM
-const DEFAULT_POINTS: u64 = 3;
-
 struct ExecutingGraph {
     finished_nodes: AtomicUsize,
-    /// The tasks of the graph running on a worker of the queries executor.
-    running_tasks: AtomicUsize,
     graph: StableGraph<Arc<Node>, EdgeInfo>,
-    /// points store two values
-    ///
-    /// - the high 32 bit store the number of points that can be consumed
-    /// - the low 32 bit store this points belong to which epoch
-    points: AtomicU64,
-    max_points: AtomicU64,
     query_id: Arc<String>,
     should_finish: Arc<AtomicBool>,
-    finished_notify: Arc<WatchNotify>,
-    finish_condvar_notify: Option<Arc<(Mutex<bool>, Condvar)>>,
-    finished_error: Mutex<Option<ErrorCode>>,
     executor_stats: ExecutorStats,
     waker: Arc<ExecutorWaker>,
     /// Perf event groups selected for this query (only set during EXPLAIN PERF).
@@ -242,9 +215,7 @@ type StateLockGuard = ExecutingGraph;
 impl ExecutingGraph {
     pub fn create(
         mut pipeline: Pipeline,
-        init_epoch: u32,
         query_id: Arc<String>,
-        finish_condvar_notify: Option<Arc<(Mutex<bool>, Condvar)>>,
         perf_event_groups: Vec<Vec<PerfEvent>>,
     ) -> Result<ExecutingGraph> {
         let waker = pipeline.get_waker();
@@ -266,14 +237,8 @@ impl ExecutingGraph {
         Ok(ExecutingGraph {
             graph,
             finished_nodes: AtomicUsize::new(0),
-            running_tasks: AtomicUsize::new(0),
-            points: AtomicU64::new((DEFAULT_POINTS << 32) | init_epoch as u64),
-            max_points: AtomicU64::new(DEFAULT_POINTS),
             query_id,
             should_finish,
-            finished_notify: Arc::new(WatchNotify::new()),
-            finish_condvar_notify,
-            finished_error: Mutex::new(None),
             executor_stats,
             waker,
             perf_event_groups,
@@ -282,9 +247,7 @@ impl ExecutingGraph {
 
     pub fn from_pipelines(
         mut pipelines: Vec<Pipeline>,
-        init_epoch: u32,
         query_id: Arc<String>,
-        finish_condvar_notify: Option<Arc<(Mutex<bool>, Condvar)>>,
         perf_event_groups: Vec<Vec<PerfEvent>>,
     ) -> Result<ExecutingGraph> {
         // Create a shared waker at the graph level
@@ -316,15 +279,9 @@ impl ExecutingGraph {
         let executor_stats = ExecutorStats::new();
         Ok(ExecutingGraph {
             finished_nodes: AtomicUsize::new(0),
-            running_tasks: AtomicUsize::new(0),
             graph,
-            points: AtomicU64::new((DEFAULT_POINTS << 32) | init_epoch as u64),
-            max_points: AtomicU64::new(DEFAULT_POINTS),
             query_id,
             should_finish,
-            finished_notify: Arc::new(WatchNotify::new()),
-            finish_condvar_notify,
-            finished_error: Mutex::new(None),
             executor_stats,
             waker: graph_waker,
             perf_event_groups,
@@ -566,42 +523,6 @@ impl ExecutingGraph {
             Ok(())
         }
     }
-
-    /// Checks if a task can be performed in the current epoch, consuming a point if possible.
-    pub fn can_perform_task(&self, global_epoch: u32) -> bool {
-        let max_points = self.max_points.load(Ordering::SeqCst);
-        let mut expected_value = 0;
-        let mut desired_value = 0;
-
-        loop {
-            match self.points.compare_exchange_weak(
-                expected_value,
-                desired_value,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    return (desired_value & EPOCH_MASK) as u32 == global_epoch;
-                }
-                Err(new_expected) => {
-                    let remain_points = (new_expected & POINTS_MASK) >> 32;
-                    let epoch = new_expected & EPOCH_MASK;
-
-                    expected_value = new_expected;
-
-                    if epoch > global_epoch as u64 {
-                        desired_value = new_expected;
-                    } else if epoch < global_epoch as u64 {
-                        desired_value = (max_points - 1) << 32 | global_epoch as u64;
-                    } else if remain_points >= 1 {
-                        desired_value = (remain_points - 1) << 32 | epoch;
-                    } else {
-                        desired_value = max_points << 32 | (epoch + 1);
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -672,7 +593,6 @@ impl ScheduleQueue {
         global_queue: Arc<QueryExecutorTasksQueue>,
     ) {
         unsafe {
-            workers_condvar.inc_active_async_worker();
             let graph = proc.graph;
             let node_index = proc.processor.id();
             let tracking_payload = graph.get_node_tracking_payload(node_index).clone();
@@ -682,7 +602,7 @@ impl ScheduleQueue {
                 query_id,
                 wakeup_worker_id,
                 proc.processor.clone(),
-                Arc::new(ExecutorTasksQueue::QueryExecutorTasksQueue(global_queue)),
+                global_queue,
                 workers_condvar,
                 graph,
                 process_future,
@@ -714,89 +634,6 @@ impl ScheduleQueue {
 
         global.push_tasks(ctx, tasks)
     }
-
-    pub fn schedule_with_condition(
-        mut self,
-        global: &Arc<QueriesExecutorTasksQueue>,
-        context: &mut ExecutorWorkerContext,
-        executor: &Arc<QueriesPipelineExecutor>,
-    ) {
-        debug_assert!(!context.has_task());
-
-        while let Some(processor) = self.async_queue.pop_front() {
-            if processor
-                .graph
-                .can_perform_task(executor.epoch.load(Ordering::SeqCst))
-            {
-                let query_id = processor.graph.get_query_id().clone();
-                Self::schedule_async_task_with_condition(
-                    processor,
-                    query_id,
-                    executor,
-                    context.get_worker_id(),
-                    context.get_workers_condvar().clone(),
-                    global.clone(),
-                )
-            } else {
-                let mut tasks = VecDeque::with_capacity(1);
-                tasks.push_back(ExecutorTask::Async(processor));
-                global.push_tasks(context.get_worker_id(), None, tasks);
-            }
-        }
-
-        let mut tasks_to_global = VecDeque::with_capacity(self.sync_queue.len());
-
-        if let Some(processor) = self.sync_queue.pop_front() {
-            if processor
-                .graph
-                .can_perform_task(executor.epoch.load(Ordering::SeqCst))
-            {
-                context.set_task(ExecutorTask::Sync(processor));
-            } else {
-                tasks_to_global.push_back(ExecutorTask::Sync(processor));
-            }
-        }
-
-        // Add remaining tasks from sync queue to global queue
-        while let Some(processor) = self.sync_queue.pop_front() {
-            tasks_to_global.push_back(ExecutorTask::Sync(processor));
-        }
-        if !tasks_to_global.is_empty() {
-            global.push_tasks(context.get_worker_id(), None, tasks_to_global);
-        }
-    }
-
-    pub fn schedule_async_task_with_condition(
-        proc: ProcessorWrapper,
-        query_id: Arc<String>,
-        executor: &Arc<QueriesPipelineExecutor>,
-        wakeup_worker_id: usize,
-        workers_condvar: Arc<WorkersCondvar>,
-        global_queue: Arc<QueriesExecutorTasksQueue>,
-    ) {
-        unsafe {
-            workers_condvar.inc_active_async_worker();
-            let graph = proc.graph;
-            let node_index = proc.processor.id();
-            let tracking_payload = graph.get_node_tracking_payload(node_index).clone();
-            let _guard = ThreadTracker::tracking(tracking_payload.clone());
-            let process_future = proc.processor.async_process();
-            let processor_task = ProcessorAsyncTask::create(
-                query_id,
-                wakeup_worker_id,
-                proc.processor.clone(),
-                Arc::new(ExecutorTasksQueue::QueriesExecutorTasksQueue(global_queue)),
-                workers_condvar,
-                graph,
-                process_future,
-            );
-            executor.async_runtime.spawn(
-                tracking_payload.clone().tracking(processor_task).in_span(
-                    Span::enter_with_local_parent(std::any::type_name::<ProcessorAsyncTask>()),
-                ),
-            );
-        }
-    }
 }
 
 pub struct RunningGraph(ExecutingGraph);
@@ -804,36 +641,20 @@ pub struct RunningGraph(ExecutingGraph);
 impl RunningGraph {
     pub fn create(
         pipeline: Pipeline,
-        init_epoch: u32,
         query_id: Arc<String>,
-        finish_condvar_notify: Option<Arc<(Mutex<bool>, Condvar)>>,
         perf_event_groups: Vec<Vec<PerfEvent>>,
     ) -> Result<Arc<RunningGraph>> {
-        let graph_state = ExecutingGraph::create(
-            pipeline,
-            init_epoch,
-            query_id,
-            finish_condvar_notify,
-            perf_event_groups,
-        )?;
+        let graph_state = ExecutingGraph::create(pipeline, query_id, perf_event_groups)?;
         debug!("Create running graph:{:?}", graph_state);
         Ok(Arc::new(RunningGraph(graph_state)))
     }
 
     pub fn from_pipelines(
         pipelines: Vec<Pipeline>,
-        init_epoch: u32,
         query_id: Arc<String>,
-        finish_condvar_notify: Option<Arc<(Mutex<bool>, Condvar)>>,
         perf_event_groups: Vec<Vec<PerfEvent>>,
     ) -> Result<Arc<RunningGraph>> {
-        let graph_state = ExecutingGraph::from_pipelines(
-            pipelines,
-            init_epoch,
-            query_id,
-            finish_condvar_notify,
-            perf_event_groups,
-        )?;
+        let graph_state = ExecutingGraph::from_pipelines(pipelines, query_id, perf_event_groups)?;
         debug!("Create running graph:{:?}", graph_state);
         Ok(Arc::new(RunningGraph(graph_state)))
     }
@@ -969,74 +790,9 @@ impl RunningGraph {
         self.0.finished_nodes.load(Ordering::SeqCst) >= self.0.graph.node_count()
     }
 
-    /// Flag the graph should finish and no more tasks should be scheduled.
-    ///
-    /// The first call decides the result of the graph. Its error is stored before
-    /// the flag is set, so whoever sees the flag sees the error too. The waiter of
-    /// the graph is woken once no worker runs a task of it.
-    pub fn should_finish<C>(&self, cause: Result<(), C>) -> Result<()> {
-        let cause = cause.with_context(|| "should finish");
-
-        {
-            let mut finished_error = self.0.finished_error.lock();
-            if self.0.should_finish.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            *finished_error = cause.as_ref().err().cloned();
-            // It is also the interrupt flag of the processors.
-            self.0.should_finish.store(true, Ordering::SeqCst);
-        }
-
-        self.0.finished_notify.notify_waiters();
-        self.notify_finished_if_idle();
-
-        // After the notifications: the diagnostics wait for locks that other
-        // queries hold, e.g. the one of `DataExchangeManager::shutdown_query`,
-        // and may run on a thread that exceeded its memory limit.
-        if let Err(cause) = &cause {
-            let _guard = LimitMemGuard::enter_unlimited();
-            log_memory_limit_diagnostics(cause, "memory limit exceeded");
-        }
-        Ok(())
-    }
-
-    /// Counts a task of the graph as running until the guard is dropped.
-    ///
-    /// Check `is_should_finish` after this, not before: a graph that finishes in
-    /// between has woken its waiter already, which then runs concurrently with
-    /// the task.
-    pub(crate) fn track_running_task(self: &Arc<Self>) -> RunningTaskGuard {
-        self.0.running_tasks.fetch_add(1, Ordering::SeqCst);
-        RunningTaskGuard {
-            graph: self.clone(),
-        }
-    }
-
-    /// Wakes the waiter of the graph, which runs the finish callbacks of the
-    /// query, once the graph should finish and no worker runs a task of it.
-    ///
-    /// The async tasks of the graph are not waited for: they are aborted by
-    /// `finished_notify`, as on the per-query executor.
-    fn notify_finished_if_idle(&self) {
-        if !self.is_should_finish() || self.0.running_tasks.load(Ordering::SeqCst) != 0 {
-            return;
-        }
-
-        if let Some(notify) = &self.0.finish_condvar_notify {
-            let (lock, cvar) = &**notify;
-            *lock.lock() = true;
-            cvar.notify_all();
-        }
-    }
-
     /// Checks if the graph should finish and no more tasks should be scheduled.
     pub fn is_should_finish(&self) -> bool {
         self.0.should_finish.load(Ordering::SeqCst)
-    }
-
-    /// Checks if a task can be performed in the current epoch, consuming a point if possible.
-    pub fn can_perform_task(&self, global_epoch: u32) -> bool {
-        self.0.can_perform_task(global_epoch)
     }
 
     pub fn get_query_id(&self) -> Arc<String> {
@@ -1047,21 +803,8 @@ impl RunningGraph {
         self.0.waker.clone()
     }
 
-    pub fn get_error(&self) -> Option<ErrorCode> {
-        let finished_error = self.0.finished_error.lock();
-        finished_error.clone()
-    }
-
     pub fn record_node_error(&self, node_index: NodeIndex, error: NodeErrorType) {
         self.0.graph[node_index].record_error(error);
-    }
-
-    pub fn get_points(&self) -> u64 {
-        self.0.points.load(Ordering::SeqCst)
-    }
-
-    pub fn get_finished_notify(&self) -> Arc<WatchNotify> {
-        self.0.finished_notify.clone()
     }
 
     pub fn format_graph_nodes(&self, pretty: bool) -> String {
@@ -1215,11 +958,6 @@ impl RunningGraph {
         format!("{:?}", self.top_memory_plan_nodes(limit))
     }
 
-    /// Change the priority
-    pub fn change_priority(&self, priority: u64) {
-        self.0.max_points.store(priority, Ordering::SeqCst);
-    }
-
     pub fn record_process(&self, begin: SystemTime, elapsed_micros: usize, rows: usize) {
         self.0
             .executor_stats
@@ -1228,18 +966,6 @@ impl RunningGraph {
 
     pub fn get_query_execution_stats(&self) -> ExecutorStatsSnapshot {
         self.0.executor_stats.dump_snapshot()
-    }
-}
-
-/// A task of a graph running on a worker of the queries executor.
-pub(crate) struct RunningTaskGuard {
-    graph: Arc<RunningGraph>,
-}
-
-impl Drop for RunningTaskGuard {
-    fn drop(&mut self) {
-        self.graph.0.running_tasks.fetch_sub(1, Ordering::SeqCst);
-        self.graph.notify_finished_if_idle();
     }
 }
 
@@ -1316,56 +1042,5 @@ impl Debug for ScheduleQueue {
                 .field("async_queue", &async_queue)
                 .finish()
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use databend_common_base::runtime::Thread;
-    use databend_common_exception::ErrorCode;
-    use databend_common_pipeline::core::Pipeline;
-    use parking_lot::Condvar;
-    use parking_lot::Mutex;
-
-    use super::RunningGraph;
-    use crate::servers::flight::v1::exchange::DataExchangeManager;
-    use crate::test_kits::TestFixture;
-
-    /// The waiter of a graph is woken before the memory limit diagnostics, which
-    /// wait for locks that other queries hold.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn test_should_finish_notifies_before_diagnostics() -> anyhow::Result<()> {
-        let _fixture = TestFixture::setup().await?;
-        let finished = Arc::new((Mutex::new(false), Condvar::new()));
-        let graph = RunningGraph::create(
-            Pipeline::create(),
-            1,
-            Arc::new("test-notify-before-diagnostics".to_string()),
-            Some(finished.clone()),
-            vec![],
-        )?;
-
-        // Held like `DataExchangeManager::shutdown_query` does when it finishes
-        // a query; the diagnostics wait for it.
-        let exchange_manager = DataExchangeManager::instance();
-        let coordinator_guard = exchange_manager.lock_queries_coordinator_for_test();
-        let oom = Thread::spawn(move || {
-            graph.should_finish(Err(ErrorCode::MemoryExceedsLimit("test memory limit")))
-        });
-
-        let (lock, cvar) = &*finished;
-        let mut woken = lock.lock();
-        if !*woken {
-            cvar.wait_for(&mut woken, Duration::from_secs(10));
-        }
-        assert!(*woken, "the waiter must be woken before the diagnostics");
-        drop(woken);
-
-        drop(coordinator_guard);
-        oom.join().unwrap()?;
-        Ok(())
     }
 }

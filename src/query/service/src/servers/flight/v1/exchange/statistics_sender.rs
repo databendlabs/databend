@@ -31,7 +31,7 @@ use log::warn;
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 
-use crate::pipelines::executor::PipelineExecutor;
+use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::servers::flight::FlightExchange;
 use crate::servers::flight::FlightSender;
 use crate::servers::flight::v1::packets::DataPacket;
@@ -54,7 +54,7 @@ impl StatisticsSender {
         query_id: &str,
         ctx: Arc<QueryContext>,
         exchange: FlightExchange,
-        executor: Arc<PipelineExecutor>,
+        executor: Arc<QueryPipelineExecutor>,
         perf_guard: Option<CpuProfiler>,
         profile_rx: oneshot::Receiver<HashMap<u32, PlanProfile>>,
     ) -> Self {
@@ -242,7 +242,7 @@ impl StatisticsSender {
 
     #[async_backtrace::framed]
     async fn send_profile(
-        executor: &PipelineExecutor,
+        executor: &QueryPipelineExecutor,
         tx: &FlightSender,
         collect_metrics: bool,
     ) -> Result<()> {
@@ -310,7 +310,7 @@ impl StatisticsSender {
 
     async fn send_perf_counters(
         ctx: &Arc<QueryContext>,
-        executor: &Arc<PipelineExecutor>,
+        executor: &Arc<QueryPipelineExecutor>,
         flight_sender: &FlightSender,
     ) -> Result<()> {
         if ctx.get_perf_config().has_hw_counters() {

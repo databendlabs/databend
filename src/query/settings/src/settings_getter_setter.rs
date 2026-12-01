@@ -819,6 +819,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
     }
 
+    pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
+        self.try_get_u64("recluster_depth_reduction")
+    }
+
     pub fn set_recluster_block_size(&self, val: u64) -> Result<()> {
         self.try_set_u64("recluster_block_size", val)
     }
@@ -964,10 +968,6 @@ impl Settings {
 
     pub fn get_idle_transaction_timeout_secs(&self) -> Result<u64> {
         self.try_get_u64("idle_transaction_timeout_secs")
-    }
-
-    pub fn get_use_legacy_query_executor(&self) -> Result<bool> {
-        Ok(self.try_get_u64("use_legacy_query_executor")? == 1)
     }
 
     pub fn get_enable_decimal_sum_widening(&self) -> Result<bool> {

@@ -3,9 +3,10 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 ## Summary
 
 <!--
-Briefly describe what this PR aims to solve. Include background context that will help reviewers understand the purpose of the PR.
+Keep the Summary concise and clear. Avoid long blocks of prose.
 
-Write for humans, in your own words: the concrete problem, why it matters, how you validated it.
+Prefer short bullets for changes and a small table for comparisons or test results. For behavior changes, compare `main` and this PR for the same input or workload. A small ASCII diagram can help when the execution path changes.
+Explain why the change matters and how you validated it.
 Do NOT paste model transcripts, long logs, or stack traces here - link a gist or use <details>.
 The automated PR Assistant checks reject bloated, repetitive, or template-placeholder descriptions.
 
@@ -21,13 +22,26 @@ The automated PR Assistant checks reject bloated, repetitive, or template-placeh
 
 ## Type of change
 
-- [ ] Bug Fix (non-breaking change which fixes an issue)
-- [ ] New Feature (non-breaking change which adds functionality)
-- [ ] Breaking Change (fix or feature that could cause existing functionality not to work as expected)
-- [ ] Documentation Update
-- [ ] Refactoring
-- [ ] Performance Improvement
-- [ ] Other (please describe):
+<!-- Select all that apply. -->
+- [ ] Bug fix
+- [ ] Feature or behavior change
+- [ ] Performance improvement
+- [ ] Refactor or cleanup
+- [ ] Tests, CI, or build
+- [ ] Dependency or tooling update
+- [ ] Documentation
+- [ ] Other — describe in Summary
+
+## Compatibility
+
+- [ ] Breaking change — describe the impact and migration in Summary
+
+## Harden Review
+
+Before merge, review the PR using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md). Record the result below.
+
+- [ ] Passed (no open P0 or P1 issues)
+- Models: <!-- List the models used, or None for a human-only review. -->
 
 ## AI assistance
 

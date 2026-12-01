@@ -31,10 +31,7 @@ impl<'a> ExprBloomFilter<'a> {
 
     pub fn apply(&self, column: Column) -> Result<MutableBitmap> {
         let hashes = bloom_hashes(column.remove_nullable())?;
-        let mut bitmap = MutableBitmap::from_len_zeroed(hashes.len());
-        self.filter
-            .check_hash_batch(&hashes, |index| bitmap.set(index, true));
-        Ok(bitmap)
+        Ok(self.filter.check_hash_batch(&hashes))
     }
 }
 

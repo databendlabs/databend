@@ -92,7 +92,6 @@ use crate::interpreters::interpreter_row_access_policy_create::CreateRowAccessPo
 use crate::interpreters::interpreter_row_access_policy_desc::DescRowAccessPolicyInterpreter;
 use crate::interpreters::interpreter_row_access_policy_drop::DropRowAccessPolicyInterpreter;
 use crate::interpreters::interpreter_sequence_desc::DescSequenceInterpreter;
-use crate::interpreters::interpreter_set_priority::SetPriorityInterpreter;
 use crate::interpreters::interpreter_set_workload_group_quotas::SetWorkloadGroupQuotasInterpreter;
 use crate::interpreters::interpreter_show_online_nodes::ShowOnlineNodesInterpreter;
 use crate::interpreters::interpreter_show_warehouses::ShowWarehousesInterpreter;
@@ -936,10 +935,6 @@ impl InterpreterFactory {
                 *p.clone(),
             )?)),
             Plan::DescSequence(p) => Ok(Arc::new(DescSequenceInterpreter::try_create(
-                ctx,
-                *p.clone(),
-            )?)),
-            Plan::SetPriority(p) => Ok(Arc::new(SetPriorityInterpreter::try_create(
                 ctx,
                 *p.clone(),
             )?)),

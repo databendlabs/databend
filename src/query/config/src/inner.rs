@@ -156,11 +156,6 @@ impl InnerConfig {
             && !self.meta.rpc_tls_meta_service_domain_name.is_empty()
     }
 
-    pub fn flight_sql_tls_server_enabled(&self) -> bool {
-        !self.query.common.flight_sql_tls_server_key.is_empty()
-            && !self.query.common.flight_sql_tls_server_cert.is_empty()
-    }
-
     pub fn tls_rpc_server_enabled(&self) -> bool {
         !self.query.common.rpc_tls_server_key.is_empty()
             && !self.query.common.rpc_tls_server_cert.is_empty()
