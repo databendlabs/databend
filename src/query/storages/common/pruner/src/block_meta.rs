@@ -75,6 +75,11 @@ pub struct BlockMetaIndex {
     pub vector_index_matches: Option<IndexMatches>,
     // The optional meta of virtual columns.
     pub virtual_block_meta: Option<VirtualBlockMetaIndex>,
+    /// The statistics of the block show the prewhere filter true for every row: the scan
+    /// outputs its rows without evaluating the filter, nor reading the columns only the filter
+    /// reads.
+    #[serde(default)]
+    pub prewhere_all_true: bool,
 }
 
 impl BlockMetaIndex {

@@ -61,6 +61,10 @@ pub struct ReadDataTransform {
     parts: std::vec::IntoIter<PartInfoPtr>,
     /// The key of the prewhere filter in the condition cache, if it is cached.
     condition_keys: Option<ConditionKeys>,
+    /// Reads only the output columns, for the blocks where the statistics show the prewhere
+    /// filter true for every row (`BlockMetaIndex::prewhere_all_true`). `None` without a
+    /// prewhere filter or with virtual columns, read apart from the block.
+    all_true_read_block_context: Option<Arc<ReadBlockContext>>,
     /// Whether the scan outputs columns (or virtual columns), besides the internal ones.
     outputs_columns: bool,
 }
@@ -74,6 +78,7 @@ impl ReadDataTransform {
         table_schema: Arc<TableSchema>,
         block_reader: Arc<BlockReader>,
         read_block_context: Arc<ReadBlockContext>,
+        all_true_read_block_context: Option<Arc<ReadBlockContext>>,
         record_partitions: bool,
         prewhere_info: Option<&PrewhereInfo>,
         outputs_columns: bool,
@@ -108,6 +113,7 @@ impl ReadDataTransform {
                 record_partitions,
                 parts: Vec::new().into_iter(),
                 condition_keys,
+                all_true_read_block_context,
                 outputs_columns,
             },
         )))
@@ -193,11 +199,26 @@ impl AsyncBlockingTransform for ReadDataTransform {
                 )));
             }
 
+            // A block where the statistics show the prewhere filter true for every row is read
+            // without the columns only the filter reads, and not at all when the scan outputs no
+            // column.
+            let all_true_read_block_context = self
+                .all_true_read_block_context
+                .as_ref()
+                .filter(|_| part_info.prewhere_all_true());
+            if all_true_read_block_context.is_some() && !self.outputs_columns {
+                return Ok(Some(DataBlock::empty_with_meta(
+                    DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(
+                        ParquetDataSource::skipped(None),
+                    )]),
+                )));
+            }
             // A block where the prewhere filter selected no row before is not read, nor one
             // where it knows the rows when the scan outputs no column.
             let condition = self
                 .condition_keys
                 .as_ref()
+                .filter(|_| all_true_read_block_context.is_none())
                 .and_then(|keys| condition_cache::lookup_condition(keys, part_info));
             if let Some(condition) = &condition {
                 if condition.selects_nothing() {
@@ -206,16 +227,18 @@ impl AsyncBlockingTransform for ReadDataTransform {
                 if !self.outputs_columns && condition.is_exact() {
                     return Ok(Some(DataBlock::empty_with_meta(
                         DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(
-                            ParquetDataSource::skipped(condition.clone()),
+                            ParquetDataSource::skipped(Some(condition.clone())),
                         )]),
                     )));
                 }
             }
 
+            let read_block_context =
+                all_true_read_block_context.unwrap_or(&self.read_block_context);
             let mut source = if self.runtime_scan_filters.is_empty() {
-                self.read_block_context.read_data(part.clone()).await?
+                read_block_context.read_data(part.clone()).await?
             } else {
-                let read = self.read_block_context.read_data(part.clone());
+                let read = read_block_context.read_data(part.clone());
                 tokio::pin!(read);
                 loop {
                     // Subscribe before checking so a boundary update cannot be missed.

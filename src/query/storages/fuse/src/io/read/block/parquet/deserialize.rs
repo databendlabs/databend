@@ -26,6 +26,7 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_storages_common_table_meta::meta::Compression;
+use opendal::Buffer;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
@@ -39,7 +40,7 @@ use crate::io::read::block::block_reader_merge_io::DataItem;
 use crate::io::read::block::parquet::adapter::RowGroupImplBuilder;
 
 /// The sorted Parquet leaves read from a block, and the positions of the dictionary hints
-/// dropped for its column chunks that are not dictionary encoded throughout.
+/// dropped for chunks that cannot use dictionary output.
 type FieldLevelsKey = (Vec<usize>, Vec<usize>);
 
 const MAX_CACHED_FIELD_LEVEL_LAYOUTS: usize = 16;
@@ -58,12 +59,15 @@ pub struct ParquetReadSchema {
     /// Arrow fields the columns are read as if they differ from `arrow_schema`, see
     /// [`dictionary_hint_fields`].
     hint_fields: Option<Fields>,
+    /// When set, limit dictionary entries relative to the number of selected rows.
+    dictionary_ndv_ratio: Option<u64>,
 }
 
 impl ParquetReadSchema {
     pub fn try_new(
         original_schema: &TableSchema,
         hint_fields: Option<Fields>,
+        dictionary_ndv_ratio: Option<u64>,
     ) -> databend_common_exception::Result<Self> {
         let arrow_schema = Schema::from(original_schema);
         let parquet_schema = Arc::new(ArrowSchemaConverter::new().convert(&arrow_schema)?);
@@ -78,6 +82,7 @@ impl ParquetReadSchema {
             parquet_schema,
             column_id_to_dfs_id,
             hint_fields,
+            dictionary_ndv_ratio,
         })
     }
 
@@ -135,7 +140,8 @@ pub fn dictionary_hint_fields(
     for column_id in dictionary_columns {
         // The type check guards against a nested field sharing the column id of its leaf.
         let Some(index) = original_schema.fields().iter().position(|field| {
-            field.column_id() == column_id && *field.data_type() == TableDataType::String
+            field.column_id() == column_id
+                && field.data_type().remove_nullable() == TableDataType::String
         }) else {
             continue;
         };
@@ -157,19 +163,20 @@ pub fn dictionary_hint_fields(
 
 /// The returned record batch contains all deserialized columns in the same nested structure as the original schema.
 ///
-/// `hint_fields` overrides the Arrow fields the columns are read as, see
-/// [`dictionary_hint_fields`]; by default they are the fields of `original_schema`. A dictionary
-/// hint only applies to column chunks that are dictionary encoded: the others are read as their
-/// regular type, as the reader would otherwise rebuild a dictionary row by row.
+/// `dictionary_hint` pairs the fields from [`dictionary_hint_fields`] with the maximum NDV
+/// percentage of the selected rows. Plain, mixed, and over-threshold chunks use the original
+/// Arrow type.
 pub fn column_chunks_to_record_batch(
     original_schema: &TableSchema,
     num_rows: usize,
     column_chunks: &HashMap<ColumnId, DataItem>,
     compression: &Compression,
     selection: Option<RowSelection>,
-    hint_fields: Option<&Fields>,
+    dictionary_hint: Option<(Fields, u64)>,
 ) -> databend_common_exception::Result<RecordBatch> {
-    let read_schema = ParquetReadSchema::try_new(original_schema, hint_fields.cloned())?;
+    let (hint_fields, dictionary_ndv_ratio) = dictionary_hint.unzip();
+    let read_schema =
+        ParquetReadSchema::try_new(original_schema, hint_fields, dictionary_ndv_ratio)?;
     column_chunks_to_record_batch_with_codecs(
         original_schema,
         &read_schema,
@@ -204,7 +211,9 @@ pub fn column_chunks_to_record_batch_with_codecs(
         read_schema,
         field_levels,
         num_rows,
-        column_chunks,
+        column_chunks
+            .iter()
+            .filter_map(|(column_id, item)| Some((column_id, item.as_raw_data()?))),
         default_compression,
         compression_of,
         selection,
@@ -223,36 +232,32 @@ pub fn column_chunks_to_record_batch_with_codecs(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn column_chunks_record_reader(
+pub(super) fn column_chunks_record_reader<'a>(
     original_schema: &TableSchema,
     read_schema: &ParquetReadSchema,
     field_levels: Option<&mut FieldLevelsCache>,
     num_rows: usize,
-    column_chunks: &HashMap<ColumnId, DataItem>,
+    column_chunks: impl IntoIterator<Item = (&'a ColumnId, &'a Buffer)>,
     default_compression: Compression,
     compression_of: impl Fn(ColumnId) -> Compression,
     selection: Option<RowSelection>,
     batch_size: usize,
 ) -> databend_common_exception::Result<ParquetRecordBatchReader> {
-    let mut projection_mask = Vec::with_capacity(column_chunks.len());
+    let column_chunks = column_chunks.into_iter();
+    let mut projection_mask = Vec::with_capacity(column_chunks.size_hint().0);
     let mut builder = RowGroupImplBuilder::new(
         num_rows,
         &read_schema.parquet_schema,
         ParquetCompression::from(default_compression),
     );
-    for (column_id, data_item) in column_chunks.iter() {
-        match data_item {
-            DataItem::RawData(bytes) => {
-                let dfs_id = read_schema.column_id_to_dfs_id[column_id];
-                projection_mask.push(dfs_id);
-                builder.add_column_chunk_with_compression(
-                    dfs_id,
-                    bytes.clone(),
-                    ParquetCompression::from(compression_of(*column_id)),
-                );
-            }
-            DataItem::ColumnArray(_) => {}
-        }
+    for (column_id, bytes) in column_chunks {
+        let dfs_id = read_schema.column_id_to_dfs_id[column_id];
+        projection_mask.push(dfs_id);
+        builder.add_column_chunk_with_compression(
+            dfs_id,
+            bytes.clone(),
+            ParquetCompression::from(compression_of(*column_id)),
+        );
     }
     projection_mask.sort_unstable();
 
@@ -260,13 +265,18 @@ pub(super) fn column_chunks_record_reader(
     // a dictionary page. Otherwise Arrow would rebuild a dictionary of plain values row by row.
     let mut plain_hints = Vec::new();
     if let Some(hint_fields) = &read_schema.hint_fields {
+        // Arrow retains the chunk's entire dictionary even for a sparse row selection.
+        let max_dictionary_len = read_schema.dictionary_ndv_ratio.map(|ratio| {
+            let rows = selection.as_ref().map_or(num_rows, RowSelection::row_count);
+            rows as u64 * ratio / 100
+        });
         for (index, field) in hint_fields.iter().enumerate() {
             let column_id = original_schema.fields()[index].column_id();
             if matches!(field.data_type(), ArrowDataType::Dictionary(..))
                 && read_schema
                     .column_id_to_dfs_id
                     .get(&column_id)
-                    .is_some_and(|dfs_id| !builder.all_pages_dictionary_encoded(*dfs_id))
+                    .is_some_and(|dfs_id| !builder.can_read_dictionary(*dfs_id, max_dictionary_len))
             {
                 plain_hints.push(index);
             }
@@ -393,6 +403,66 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_dictionary_hint_uses_selected_rows() -> databend_common_exception::Result<()> {
+        let schema = TableSchema::new(vec![TableField::new(
+            "s",
+            TableDataType::String.wrap_nullable(),
+        )]);
+        let arrow_schema = Arc::new(Schema::from(&schema));
+        let values =
+            arrow_array::StringViewArray::from(vec![Some("a"), Some("b"), Some("a"), None]);
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(values)])?;
+        let num_rows = batch.num_rows();
+        let mut bytes = Vec::new();
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut bytes, arrow_schema, Some(properties))?;
+        writer.write(&batch)?;
+        let metadata = writer.close()?;
+        let (offset, len) = metadata.row_group(0).column(0).byte_range();
+        let chunk = Bytes::from(bytes).slice(offset as usize..(offset + len) as usize);
+        let column_id = schema.field(0).column_id();
+        let chunks = HashMap::from([(column_id, DataItem::RawData(Buffer::from(chunk)))]);
+        let hint = dictionary_hint_fields(&schema, [column_id]).unwrap();
+
+        // The same two-entry dictionary fits exactly at the threshold, but not above it.
+        for (rows, ratio, keep_dictionary) in [
+            (None, 50, true),
+            (Some(2), 100, true),
+            (Some(1), 100, false),
+            (Some(2), 50, false),
+            (Some(0), 100, false),
+        ] {
+            let selection = rows
+                .map(|n| RowSelection::from_consecutive_ranges(std::iter::once(0..n), num_rows));
+            let record = column_chunks_to_record_batch(
+                &schema,
+                num_rows,
+                &chunks,
+                &Compression::None,
+                selection,
+                Some((hint.clone(), ratio)),
+            )?;
+            assert_eq!(record.num_rows(), rows.unwrap_or(num_rows));
+            let output_type = record.column(0).data_type();
+            if keep_dictionary {
+                assert!(
+                    matches!(output_type, ArrowDataType::Dictionary(..)),
+                    "rows={rows:?}, ratio={ratio}: got {output_type:?}"
+                );
+            } else {
+                assert_eq!(
+                    output_type,
+                    &ArrowDataType::Utf8View,
+                    "rows={rows:?}, ratio={ratio}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A dictionary hint applies only to chunks encoded as dictionaries throughout, even when
     /// one [`FieldLevelsCache`] serves dictionary, plain, and fallback chunks in succession.
     #[test]
@@ -402,7 +472,7 @@ mod tests {
         let arrow_schema = Arc::new(Schema::from(&schema));
         let column_id = schema.field(0).column_id();
         let hint = dictionary_hint_fields(&schema, [column_id]).unwrap();
-        let read_schema = Arc::new(ParquetReadSchema::try_new(&schema, Some(hint))?);
+        let read_schema = Arc::new(ParquetReadSchema::try_new(&schema, Some(hint), None)?);
         let mut field_levels = FieldLevelsCache::new(read_schema.clone());
 
         for (dictionary_enabled, falls_back) in
@@ -465,6 +535,56 @@ mod tests {
                 decoded,
                 <databend_common_expression::types::StringType as databend_common_expression::FromData<_>>::from_data(values.clone())
             );
+        }
+        Ok(())
+    }
+
+    /// A reader of no column still yields the selected rows in batches of `batch_size`, so a
+    /// block whose projected columns are all read for their lengths is batched by it too.
+    #[test]
+    fn test_empty_projection_batches() -> databend_common_exception::Result<()> {
+        let num_rows = 4096;
+        let batch_size = 1000;
+        let schema = TableSchema::new(vec![TableField::new(
+            "n",
+            TableDataType::Number(NumberDataType::Int64),
+        )]);
+        let read_schema = ParquetReadSchema::try_new(&schema, None, None)?;
+        for selected in [
+            None,
+            Some((0..num_rows).step_by(3).collect::<Vec<_>>()),
+            Some(vec![1, 2, num_rows - 1]),
+            Some(vec![]),
+        ] {
+            let selection = selected.as_ref().map(|rows| {
+                RowSelection::from_consecutive_ranges(
+                    rows.iter().map(|&row| row..row + 1),
+                    num_rows,
+                )
+            });
+            let expected = selected.map_or(num_rows, |rows| rows.len());
+            let reader = column_chunks_record_reader(
+                &schema,
+                &read_schema,
+                None,
+                num_rows,
+                [],
+                Compression::None,
+                |_| Compression::None,
+                selection,
+                batch_size,
+            )?;
+            let mut rows = vec![];
+            for batch in reader {
+                let batch = batch?;
+                assert_eq!(batch.num_columns(), 0);
+                rows.push(batch.num_rows());
+            }
+            let want: Vec<usize> = (0..expected)
+                .step_by(batch_size)
+                .map(|start| batch_size.min(expected - start))
+                .collect();
+            assert_eq!(rows, want, "{expected} selected rows");
         }
         Ok(())
     }

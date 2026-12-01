@@ -367,7 +367,32 @@ impl PartitionedPayload {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use bumpalo::Bump;
+
     use super::PartitionMask;
+    use super::PartitionedPayload;
+
+    #[test]
+    fn power_of_two_page_capacity_rolls_over() {
+        // With only the group hash in each row, four rows fit in a 40-byte page.
+        let mut payload = PartitionedPayload::with_mask(
+            vec![],
+            vec![],
+            1,
+            PartitionMask::with_start_bit(1, 0),
+            vec![Arc::new(Bump::new())],
+            40,
+        );
+        assert_eq!(payload.payloads[0].row_per_page, 4);
+        payload.begin_rows(9);
+        let (_, mut rows) = payload.rows();
+        for expected_page in [0, 0, 0, 0, 1, 1, 1, 1, 2] {
+            let (_, page) = rows.reserve(0);
+            assert_eq!(page, expected_page);
+        }
+    }
 
     #[test]
     fn test_partition_mask_with_start_bit() {

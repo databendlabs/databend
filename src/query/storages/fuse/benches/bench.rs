@@ -116,6 +116,7 @@ mod dummy {
             enable_parquet_dictionary,
             data_page_rows: None,
             data_page_bytes: None,
+            string_dictionary_page_size: None,
             col_stats_truncate_lens: std::collections::BTreeMap::new(),
         };
         let schema = Arc::new(schema);
@@ -240,13 +241,7 @@ mod runtime_bloom {
     fn lookup_optimized(bencher: divan::Bencher, kind: NumberKind) {
         bencher
             .with_inputs(|| prepare_lookup(kind, REPRESENTATIVE))
-            .bench_refs(|input| {
-                let mut matches = 0;
-                input
-                    .filter
-                    .check_hash_batch(&input.hashes, |_| matches += 1);
-                black_box(matches)
-            });
+            .bench_refs(|input| black_box(input.filter.check_hash_batch(&input.hashes)));
     }
 
     #[divan::bench(args = [NumberKind::Int64, NumberKind::UInt64])]
@@ -340,13 +335,7 @@ mod runtime_bloom {
     fn lookup_scenarios_optimized(bencher: divan::Bencher, scenario: Scenario) {
         bencher
             .with_inputs(|| prepare_lookup(NumberKind::Int64, scenario))
-            .bench_refs(|input| {
-                let mut matches = 0;
-                input
-                    .filter
-                    .check_hash_batch(&input.hashes, |_| matches += 1);
-                black_box(matches)
-            });
+            .bench_refs(|input| black_box(input.filter.check_hash_batch(&input.hashes)));
     }
 
     #[divan::bench(args = [
@@ -409,6 +398,7 @@ mod runtime_bloom {
             enable_parquet_dictionary: false,
             data_page_rows: None,
             data_page_bytes: None,
+            string_dictionary_page_size: None,
             col_stats_truncate_lens: std::collections::BTreeMap::new(),
         };
         let (_, buffer) = serialize_block(&settings, &schema, block).unwrap();

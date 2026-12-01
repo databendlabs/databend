@@ -2171,6 +2171,74 @@ async fn test_builds_multiple_peaks_in_one_window() -> anyhow::Result<()> {
     let mut counts = task_part_counts(&parts);
     counts.sort_unstable();
     assert_eq!(counts, vec![2, 3]);
+    // Every block of a peak overlaps the others: the depth is the block count.
+    for task in &parts.tasks {
+        assert_eq!(task.overlap_depth, task.parts.len());
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_task_overlap_depth_of_a_chain() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings().set_recluster_block_size(1000)?;
+
+    let data_accessor = ctx.get_application_level_data_operator()?.operator();
+    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
+    let cluster_key_id = 0;
+    let thresholds = BlockThresholds::new(1000, 100, 100, 1);
+
+    // Each block overlaps only its neighbours, so no key is covered by more than two
+    // blocks, however many blocks the task selects.
+    let segment_locations = gen_recluster_segments_by_ranges(
+        &data_accessor,
+        &location_generator,
+        &[
+            vec![(0, 11)],
+            vec![(10, 21)],
+            vec![(20, 31)],
+            vec![(30, 41)],
+            vec![(40, 51)],
+            vec![(50, 61)],
+        ],
+        1000,
+        100,
+        100,
+        thresholds,
+        cluster_key_id,
+    )
+    .await?;
+
+    let schema = test_cluster_schema();
+    let ctx: Arc<dyn TableContext> = ctx.clone();
+    let compact_segments = segment_pruning(
+        &ctx,
+        schema.clone(),
+        data_accessor.clone(),
+        create_segment_location_vector(segment_locations, None),
+    )
+    .await?;
+    let mutator = new_test_mutator(
+        ctx.clone(),
+        data_accessor,
+        schema,
+        thresholds,
+        cluster_key_id,
+        1,
+        ReclusterMode::Conservative,
+    );
+
+    let mut segment_windows = mutator.select_segments(&compact_segments, 1000)?;
+    assert_eq!(segment_windows.len(), 1);
+    let (_, parts) = materialize_candidate_window(&mutator, segment_windows.remove(0), 1).await?;
+
+    assert_eq!(parts.tasks.len(), 1);
+    let task = &parts.tasks[0];
+    assert_eq!(task.kind, ReclusterTaskKind::MergeBlocks);
+    assert!(task.parts.len() > 2, "selected {} blocks", task.parts.len());
+    assert_eq!(task.overlap_depth, 2);
 
     Ok(())
 }

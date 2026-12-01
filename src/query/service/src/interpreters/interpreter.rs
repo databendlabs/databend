@@ -91,7 +91,7 @@ pub trait Interpreter: Sync + Send {
         false
     }
 
-    /// Top-level entry point for user-facing queries (HTTP/MySQL/FlightSQL handlers).
+    /// Top-level entry point for user-facing queries (HTTP and MySQL handlers).
     /// Logs Start/Finish, runs hooks, collects profiles.
     /// Internal callers should use `execute_with_hooks()` with the appropriate `QueryFinishHooks`.
     #[async_backtrace::framed]

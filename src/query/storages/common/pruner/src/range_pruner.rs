@@ -156,46 +156,67 @@ fn build_virtual_col_stats(
     (!stats.is_empty()).then_some(stats)
 }
 
+/// What the statistics of a segment or block show of a filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeResult {
+    /// The filter is false for every row: the target is pruned.
+    Drop,
+    /// The filter may be true for some rows.
+    KeepSome,
+    /// The filter is true for every row.
+    KeepAll,
+}
+
 pub trait RangePruner {
+    /// What the statistics show of the filter. `KeepSome` when they show nothing.
+    fn evaluate(
+        &self,
+        input: &RangeIndexInput,
+        metas: Option<&HashMap<ColumnId, ColumnMeta>>,
+    ) -> RangeResult;
+
     // returns true, if target should NOT be pruned (false positive allowed)
     fn should_keep(
         &self,
         input: &RangeIndexInput,
         metas: Option<&HashMap<ColumnId, ColumnMeta>>,
-    ) -> bool;
+    ) -> bool {
+        self.evaluate(input, metas) != RangeResult::Drop
+    }
 }
 
+/// The pruner without a filter.
 struct KeepTrue;
 
 impl RangePruner for KeepTrue {
-    fn should_keep(
+    fn evaluate(
         &self,
         _input: &RangeIndexInput,
         _metas: Option<&HashMap<ColumnId, ColumnMeta>>,
-    ) -> bool {
-        true
+    ) -> RangeResult {
+        RangeResult::KeepSome
     }
 }
 
 struct KeepFalse;
 
 impl RangePruner for KeepFalse {
-    fn should_keep(
+    fn evaluate(
         &self,
         _input: &RangeIndexInput,
         _metas: Option<&HashMap<ColumnId, ColumnMeta>>,
-    ) -> bool {
-        false
+    ) -> RangeResult {
+        RangeResult::Drop
     }
 }
 
 impl RangePruner for RangeIndex {
-    fn should_keep(
+    fn evaluate(
         &self,
         input: &RangeIndexInput,
         metas: Option<&HashMap<ColumnId, ColumnMeta>>,
-    ) -> bool {
-        let apply = self.apply(
+    ) -> RangeResult {
+        let fold = self.fold(
             input.col_stats,
             input.row_count,
             input.spatial_stats,
@@ -209,12 +230,14 @@ impl RangePruner for RangeIndex {
             },
         );
 
-        match apply {
-            Ok(r) => r,
+        match fold {
+            Ok(Some(false)) => RangeResult::Drop,
+            Ok(Some(true)) => RangeResult::KeepAll,
+            Ok(None) => RangeResult::KeepSome,
             Err(e) => {
                 // swallow exceptions intentionally, corrupted index should not prevent execution
                 warn!("failed to range filter, returning true. {}", e);
-                true
+                RangeResult::KeepSome
             }
         }
     }
