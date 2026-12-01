@@ -180,6 +180,17 @@ fn row_failures(offsets: &[u64], failed: Option<Bitmap>) -> Option<Bitmap> {
     (rows.null_count() > 0).then_some(rows)
 }
 
+/// The errors of nested values as errors of their rows, which `offsets` gives: a row fails when
+/// one of its values fails, and a row without values fails for none.
+fn row_errors(errors: Option<EvalErrors>, offsets: &[u64]) -> Option<EvalErrors> {
+    let errors = errors?;
+    let rows = offsets
+        .windows(2)
+        .map(|row| (row[0]..row[1]).all(|idx| !errors.is_failed(idx as usize)))
+        .collect::<MutableBitmap>();
+    (rows.null_count() > 0).then(|| EvalErrors::Rows(rows, errors.into_message()))
+}
+
 /// Adds the failed rows of `source` to `target`, which keeps its first message. Errors travel
 /// upward through nested calls while suppression is active, so both sibling arguments and
 /// parent calls accumulate instead of overwrite.
@@ -895,6 +906,47 @@ impl<'a> Evaluator<'a> {
             };
         }
 
+        // The rows of the value, for a step on its nested values.
+        let rows_validity = validity.clone();
+        let num_rows = match &value {
+            Value::Column(column) => column.len(),
+            Value::Scalar(_) => validity
+                .as_ref()
+                .map_or(self.data_block.num_rows(), Bitmap::len),
+        };
+        // Runs a step on the nested values of the value, whose rows `$offsets` gives. The errors
+        // that the step reports for the values, when they are suppressed, become errors of the
+        // rows that the caller gets: of a row of a column, or of every active row of a scalar.
+        macro_rules! nested {
+            ($plan:expr, $values:expr, $validity:expr, $offsets:expr, $is_scalar:expr) => {{
+                if options.suppress_error {
+                    let mut nested_options = options.with_suppress_error(true);
+                    let result = self.run_cast_plan(
+                        span,
+                        $plan,
+                        $values,
+                        $validity,
+                        is_try,
+                        expr_display,
+                        &mut nested_options,
+                    )?;
+                    let errors = row_errors(nested_options.errors, $offsets);
+                    let errors = if $is_scalar {
+                        errors.and_then(|errors| {
+                            EvalErrors::All(errors.into_message())
+                                .scoped(rows_validity.as_ref(), num_rows)
+                        })
+                    } else {
+                        errors
+                    };
+                    merge_eval_errors(&mut options.errors, errors);
+                    result
+                } else {
+                    run!($plan, $values, $validity)?
+                }
+            }};
+        }
+
         let (value, failed) = match &plan.step {
             CastStep::Identity => (value, None),
             CastStep::Null if is_try && !dest_type.is_nullable_or_null() => {
@@ -1029,7 +1081,13 @@ impl<'a> Evaluator<'a> {
                         let validity = validity.map(|validity| {
                             Bitmap::new_constant(validity.null_count() != validity.len(), len)
                         });
-                        let (values, failed) = run!(inner, Value::Column(values), validity)?;
+                        let (values, failed) = nested!(
+                            inner,
+                            Value::Column(values),
+                            validity,
+                            &[0, len as u64],
+                            true
+                        );
                         let values = values.into_column().unwrap();
                         let value = if is_map {
                             Scalar::Map(values)
@@ -1051,10 +1109,15 @@ impl<'a> Evaluator<'a> {
                             }
                             inner_validity.into()
                         });
-                        let (values, failed) =
-                            run!(inner, Value::Column(col.underlying_column()), validity)?;
                         // The underlying values start at 0, unlike the offsets of a slice.
                         let offsets = col.underlying_offsets();
+                        let (values, failed) = nested!(
+                            inner,
+                            Value::Column(col.underlying_column()),
+                            validity,
+                            &offsets,
+                            false
+                        );
                         let failed = row_failures(&offsets, failed);
                         let col =
                             Box::new(ArrayColumn::new(values.into_column().unwrap(), offsets));
@@ -1098,7 +1161,8 @@ impl<'a> Evaluator<'a> {
                 let validity = scalar_row_validity(validity, is_scalar);
                 let (elements, offsets, invalid_rows) =
                     Self::variant_array_elements(&col, validity.as_ref(), is_try)?;
-                let (values, failed) = run!(inner, Value::Column(elements), None)?;
+                let (values, failed) =
+                    nested!(inner, Value::Column(elements), None, &offsets, is_scalar);
                 let failed = and_failures(invalid_rows, row_failures(&offsets, failed));
                 let col = Column::Array(Box::new(ArrayColumn::new(
                     values.into_column().unwrap(),
@@ -1111,7 +1175,8 @@ impl<'a> Evaluator<'a> {
                 let validity = scalar_row_validity(validity, is_scalar);
                 let (keys, values, offsets, invalid_rows) =
                     Self::variant_object_entries(&col, validity.as_ref(), is_try)?;
-                let (values, failed) = run!(inner, Value::Column(values), None)?;
+                let (values, failed) =
+                    nested!(inner, Value::Column(values), None, &offsets, is_scalar);
                 let failed = and_failures(invalid_rows, row_failures(&offsets, failed));
                 let col = Column::Map(Box::new(ArrayColumn::new(
                     Column::Tuple(vec![keys, values.into_column().unwrap()]),

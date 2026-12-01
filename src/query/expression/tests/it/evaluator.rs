@@ -227,6 +227,37 @@ fn check_rows_alone(block: &DataBlock, call: &str, strict: bool, null_rows: &[bo
     }
 }
 
+/// `is_not_error` of a cast whose nested values fail tells the rows of the block that fail: a
+/// row of a column fails when one of its values fails, and a scalar fails every row, also with
+/// the errors of another argument of the same rows.
+#[test]
+fn test_is_not_error_of_nested_cast_values() {
+    let block = DataBlock::new(
+        vec![
+            Int32Type::from_data(vec![0, 1, 2]).into(),
+            Int32Type::from_opt_data(vec![Some(1), None, Some(1)]).into(),
+            StringType::from_data(vec!["1", "a", "3"]).into(),
+        ],
+        3,
+    );
+    for (text, expected) in [
+        ("CAST(['bad', '2'] AS ARRAY(INT32))", [false, false, false]),
+        ("tuple(CAST(['bad', '2'] AS ARRAY(INT32)), 1 / x)", [
+            false, false, false,
+        ]),
+        ("CAST([s, '1'] AS ARRAY(INT32))", [true, false, true]),
+        ("tuple(CAST([s, '1'] AS ARRAY(INT32)), 1 / x)", [
+            false, false, true,
+        ]),
+    ] {
+        let result = run_on(&format!("is_not_error({text})"), &block).unwrap();
+        let result = (0..3)
+            .map(|row| scalar_at(&result, row))
+            .collect::<Vec<_>>();
+        assert_eq!(result, expected.map(Scalar::Boolean), "{text}");
+    }
+}
+
 /// A block without rows evaluates nothing, so no call fails. A constant is evaluated by an
 /// evaluator of constants instead, which reports the error.
 #[test]

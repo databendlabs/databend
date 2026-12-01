@@ -330,7 +330,7 @@ impl EvalErrors {
 
     /// The errors out of a call that ran for the rows of `num_rows` that `validity` enables. An
     /// error of the whole call fails those rows only, and none without rows to run for.
-    fn scoped(self, validity: Option<&Bitmap>, num_rows: usize) -> Option<Self> {
+    pub(crate) fn scoped(self, validity: Option<&Bitmap>, num_rows: usize) -> Option<Self> {
         match (self, validity) {
             (EvalErrors::Rows(valids, message), _) => Some(EvalErrors::Rows(valids, message)),
             (EvalErrors::All(_), _) if num_rows == 0 => None,
