@@ -576,7 +576,7 @@ impl<Index: ColumnIndex> RawExpr<Index> {
     }
 
     pub fn project_column_ref<ToIndex: ColumnIndex>(
-        &self,
+        self,
         f: impl Fn(&Index) -> ToIndex + Copy,
     ) -> RawExpr<ToIndex> {
         match self {
@@ -585,9 +585,9 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 scalar,
                 data_type,
             } => RawExpr::Constant {
-                span: *span,
-                scalar: scalar.clone(),
-                data_type: data_type.clone(),
+                span,
+                scalar,
+                data_type,
             },
             RawExpr::ColumnRef {
                 span,
@@ -595,10 +595,10 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 data_type,
                 display_name,
             } => RawExpr::ColumnRef {
-                span: *span,
-                id: f(id),
-                data_type: data_type.clone(),
-                display_name: display_name.clone(),
+                span,
+                id: f(&id),
+                data_type,
+                display_name,
             },
             RawExpr::Cast {
                 span,
@@ -606,10 +606,10 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 expr,
                 dest_type,
             } => RawExpr::Cast {
-                span: *span,
-                is_try: *is_try,
+                span,
+                is_try,
                 expr: Box::new(expr.project_column_ref(f)),
-                dest_type: dest_type.clone(),
+                dest_type,
             },
             RawExpr::FunctionCall {
                 span,
@@ -617,10 +617,13 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 params,
                 args,
             } => RawExpr::FunctionCall {
-                span: *span,
-                name: name.clone(),
-                params: params.clone(),
-                args: args.iter().map(|expr| expr.project_column_ref(f)).collect(),
+                span,
+                name,
+                params,
+                args: args
+                    .into_iter()
+                    .map(|expr| expr.project_column_ref(f))
+                    .collect(),
             },
             RawExpr::LambdaFunctionCall {
                 span,
@@ -630,12 +633,15 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 lambda_display,
                 return_type,
             } => RawExpr::LambdaFunctionCall {
-                span: *span,
-                name: name.clone(),
-                args: args.iter().map(|expr| expr.project_column_ref(f)).collect(),
-                lambda_expr: lambda_expr.clone(),
-                lambda_display: lambda_display.clone(),
-                return_type: return_type.clone(),
+                span,
+                name,
+                args: args
+                    .into_iter()
+                    .map(|expr| expr.project_column_ref(f))
+                    .collect(),
+                lambda_expr,
+                lambda_display,
+                return_type,
             },
         }
     }
@@ -712,41 +718,38 @@ impl<Index: ColumnIndex> Expr<Index> {
 
     #[recursive::recursive]
     pub fn project_column_ref<ToIndex: ColumnIndex>(
-        &self,
+        self,
         col_index_mapper: impl Fn(&Index) -> databend_common_exception::Result<ToIndex> + Copy,
     ) -> databend_common_exception::Result<Expr<ToIndex>> {
-        match self {
-            Expr::Constant(Constant {
-                span,
-                scalar,
-                data_type,
-            }) => Ok(Expr::Constant(Constant {
-                span: *span,
-                scalar: scalar.clone(),
-                data_type: data_type.clone(),
-            })),
+        let project_args = |args: Vec<Expr<Index>>| {
+            args.into_iter()
+                .map(|expr| expr.project_column_ref(col_index_mapper))
+                .collect::<Result<_, _>>()
+        };
+        Ok(match self {
+            Expr::Constant(constant) => Expr::Constant(constant),
             Expr::ColumnRef(ColumnRef {
                 span,
                 id,
                 data_type,
                 display_name,
-            }) => Ok(Expr::ColumnRef(ColumnRef {
-                span: *span,
-                id: col_index_mapper(id)?,
-                data_type: data_type.clone(),
-                display_name: display_name.clone(),
-            })),
+            }) => Expr::ColumnRef(ColumnRef {
+                span,
+                id: col_index_mapper(&id)?,
+                data_type,
+                display_name,
+            }),
             Expr::Cast(Cast {
                 span,
                 is_try,
                 expr,
                 dest_type,
-            }) => Ok(Expr::Cast(Cast {
-                span: *span,
-                is_try: *is_try,
+            }) => Expr::Cast(Cast {
+                span,
+                is_try,
                 expr: Box::new(expr.project_column_ref(col_index_mapper)?),
-                dest_type: dest_type.clone(),
-            })),
+                dest_type,
+            }),
             Expr::FunctionCall(FunctionCall {
                 span,
                 id,
@@ -754,17 +757,14 @@ impl<Index: ColumnIndex> Expr<Index> {
                 generics,
                 args,
                 return_type,
-            }) => Ok(Expr::FunctionCall(FunctionCall {
-                span: *span,
-                id: id.clone(),
-                function: function.clone(),
-                generics: generics.clone(),
-                args: args
-                    .iter()
-                    .map(|expr| expr.project_column_ref(col_index_mapper))
-                    .collect::<Result<_, _>>()?,
-                return_type: return_type.clone(),
-            })),
+            }) => Expr::FunctionCall(FunctionCall {
+                span,
+                id,
+                function,
+                generics,
+                args: project_args(args)?,
+                return_type,
+            }),
             Expr::LambdaFunctionCall(LambdaFunctionCall {
                 span,
                 name,
@@ -772,18 +772,15 @@ impl<Index: ColumnIndex> Expr<Index> {
                 lambda_expr,
                 lambda_display,
                 return_type,
-            }) => Ok(Expr::LambdaFunctionCall(LambdaFunctionCall {
-                span: *span,
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|expr| expr.project_column_ref(col_index_mapper))
-                    .collect::<Result<_, _>>()?,
-                lambda_expr: lambda_expr.clone(),
-                lambda_display: lambda_display.clone(),
-                return_type: return_type.clone(),
-            })),
-        }
+            }) => Expr::LambdaFunctionCall(LambdaFunctionCall {
+                span,
+                name,
+                args: project_args(args)?,
+                lambda_expr,
+                lambda_display,
+                return_type,
+            }),
+        })
     }
 
     pub fn fill_const_column(&self, consts: &HashMap<Index, Scalar>) -> Expr<Index> {

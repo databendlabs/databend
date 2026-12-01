@@ -430,6 +430,7 @@ mod tests {
             &BUILTIN_FUNCTIONS,
         )
         .0
+        .into_owned()
         .project_column_ref(|_| Ok(id))
         .unwrap()
     }
