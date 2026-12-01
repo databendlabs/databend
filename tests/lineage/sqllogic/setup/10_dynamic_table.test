@@ -1,0 +1,47 @@
+# Dynamic table boundary: like a materialized view, a dynamic table is defined by a stored query
+# and is read-only for user DML, so it is a CREATE_DYNAMIC_TABLE target of its sources and a
+# distinct hop for readers. It is a Fuse table pinned to its source table ids, so both the object
+# and its columns are id-addressed.
+
+statement ok
+DROP DATABASE IF EXISTS lineage_history_dt
+
+statement ok
+CREATE DATABASE lineage_history_dt
+
+statement ok
+CREATE TABLE lineage_history_dt.src(a INT, b INT)
+
+statement ok
+INSERT INTO lineage_history_dt.src VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE DYNAMIC TABLE lineage_history_dt.dt AS
+SELECT a, a + b AS v FROM lineage_history_dt.src
+
+# REFRESH rewrites the contents with the same definition and records no DML edge.
+statement ok
+INSERT INTO lineage_history_dt.src VALUES (3, 30)
+
+statement ok
+REFRESH DYNAMIC TABLE lineage_history_dt.dt
+
+# Reads stop at the dynamic table rather than looking through to its sources.
+statement ok
+CREATE TABLE lineage_history_dt.from_dt AS
+SELECT v FROM lineage_history_dt.dt
+
+# Dropping and recreating a source under the same name permanently invalidates the dynamic table
+# because its binding is pinned to the old table id. REFRESH LINEAGE must keep the old edge.
+statement ok
+CREATE TABLE lineage_history_dt.other(a INT)
+
+statement ok
+CREATE DYNAMIC TABLE lineage_history_dt.other_dt AS
+SELECT a FROM lineage_history_dt.other
+
+statement ok
+DROP TABLE lineage_history_dt.other
+
+statement ok
+CREATE TABLE lineage_history_dt.other(a INT)
