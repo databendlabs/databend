@@ -1116,10 +1116,19 @@ enum SqlStyle {
 /// The most characters of an argument or constant shown in an error message.
 pub(crate) const MAX_ERROR_ARG_CHARS: usize = 256;
 
+/// The most characters of a row error message that a function reports.
+pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 4096;
+
 /// Formats `value` for an error message, keeping the first
 /// [`MAX_ERROR_ARG_CHARS`] characters and appending `...` when it is longer.
 /// Formatting stops at the limit, so a huge argument is never fully rendered.
 pub(crate) fn truncated_display(value: &impl Display) -> String {
+    truncated_display_to(value, MAX_ERROR_ARG_CHARS)
+}
+
+/// Formats `value`, keeping the first `max_chars` characters and appending
+/// `...` when it is longer. Formatting stops at the limit.
+pub(crate) fn truncated_display_to(value: &impl Display, max_chars: usize) -> String {
     struct Truncated {
         buf: String,
         remaining: usize,
@@ -1147,7 +1156,7 @@ pub(crate) fn truncated_display(value: &impl Display) -> String {
 
     let mut out = Truncated {
         buf: String::new(),
-        remaining: MAX_ERROR_ARG_CHARS,
+        remaining: max_chars,
         truncated: false,
     };
     // The only error comes from reaching the limit.

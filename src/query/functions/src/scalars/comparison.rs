@@ -1528,7 +1528,10 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         }
                     }
                     Err(_) => {
-                        ctx.set_error(0, format!("Could not convert string '{}' to number", arg1));
+                        ctx.set_error(
+                            0,
+                            format_args!("Could not convert string '{}' to number", arg1),
+                        );
                         for _ in 0..process_rows {
                             builder.push(false);
                         }
@@ -1553,7 +1556,7 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         Err(_) => {
                             ctx.set_error(
                                 builder.len(),
-                                format!("Could not convert string '{}' to number", val1),
+                                format_args!("Could not convert string '{}' to number", val1),
                             );
                             builder.push(false);
                         }
@@ -1602,7 +1605,10 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                 }
             }
             Err(_) => {
-                ctx.set_error(0, format!("Could not convert string '{}' to number", arg1));
+                ctx.set_error(
+                    0,
+                    format_args!("Could not convert string '{}' to number", arg1),
+                );
                 for _ in 0..process_rows {
                     builder.push(false);
                 }
@@ -1620,7 +1626,7 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                     Err(_) => {
                         ctx.set_error(
                             builder.len(),
-                            format!("Could not convert string '{}' to number", val1),
+                            format_args!("Could not convert string '{}' to number", val1),
                         );
                         builder.push(false);
                     }

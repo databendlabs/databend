@@ -50,7 +50,9 @@ use crate::property::Domain;
 use crate::property::FunctionProperty;
 use crate::type_check::try_unify_signature;
 use crate::types::*;
+use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
 use crate::utils::display::truncated_display;
+use crate::utils::display::truncated_display_to;
 use crate::values::Value;
 
 pub mod comparison;
@@ -922,6 +924,10 @@ impl FunctionID {
 
 impl EvalContext<'_> {
     #[inline]
+    /// Marks `row` as failed. Only the message of the first failed row is
+    /// kept, cut to [`MAX_ERROR_MESSAGE_CHARS`] characters; it is formatted only
+    /// then, so a caller that passes `format_args!` or an error value instead
+    /// of a `String` never formats a huge input in full.
     pub fn set_error(&mut self, row: usize, error_msg: impl fmt::Display) {
         // If the row is NULL, we don't need to set error.
         if self
@@ -940,7 +946,8 @@ impl EvalContext<'_> {
             None => {
                 let mut valids = Bitmap::new_constant(true, self.num_rows.max(1)).make_mut();
                 valids.set(row, false);
-                self.errors = Some((valids, error_msg.to_string()));
+                let error_msg = truncated_display_to(&error_msg, MAX_ERROR_MESSAGE_CHARS);
+                self.errors = Some((valids, error_msg));
             }
         }
     }
@@ -1039,6 +1046,8 @@ mod tests {
     use databend_common_column::bitmap::MutableBitmap;
 
     use super::EvalContext;
+    use super::FunctionContext;
+    use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
 
     #[test]
     fn render_error_ignores_error_channel_without_invalid_rows() {
@@ -1067,5 +1076,36 @@ mod tests {
             err.message()
                 .contains("error while evaluating function `fn()`")
         );
+    }
+
+    #[test]
+    fn set_error_truncates_long_messages() {
+        let func_ctx = FunctionContext::default();
+        let mut ctx = EvalContext {
+            generics: &[],
+            num_rows: 2,
+            func_ctx: &func_ctx,
+            validity: None,
+            errors: None,
+            suppress_error: false,
+            strict_eval: true,
+        };
+        let path = "[".repeat(2 * MAX_ERROR_MESSAGE_CHARS);
+        ctx.set_error(0, format_args!("Invalid JSON Path '{path}'"));
+        // Only the first message is kept.
+        ctx.set_error(1, "second");
+
+        let (valids, message) = ctx.errors.as_ref().unwrap();
+        assert!(!valids.get(0) && !valids.get(1));
+        let prefix = "Invalid JSON Path '";
+        let expected = format!(
+            "{prefix}{}...",
+            "[".repeat(MAX_ERROR_MESSAGE_CHARS - prefix.len())
+        );
+        assert_eq!(message, &expected);
+
+        let err = EvalContext::render_error(None, &ctx.errors, &[], &[], "fn", "expr", None)
+            .expect_err("an invalid row must be reported as a SQL error");
+        assert!(err.message().len() < MAX_ERROR_MESSAGE_CHARS + 100);
     }
 }
