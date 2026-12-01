@@ -32,7 +32,6 @@ use crate::FunctionEval;
 use crate::FunctionID;
 use crate::FunctionRegistry;
 use crate::LikePattern;
-use crate::RemoteExpr;
 use crate::ScalarRef;
 use crate::SelectOp;
 use crate::block::DataBlock;
@@ -2017,14 +2016,12 @@ impl<'a> Evaluator<'a> {
         func_name: &str,
         args: Vec<Value<AnyType>>,
         data_types: Vec<DataType>,
-        lambda_expr: &RemoteExpr,
+        expr: &Expr,
         return_type: &DataType,
         validity: Option<Bitmap>,
     ) -> Result<Value<AnyType>> {
-        let expr = lambda_expr.as_expr(self.fn_registry);
-
         if func_name == "json_path_transform" {
-            return self.run_json_path_transform(args, data_types, &expr, return_type, validity);
+            return self.run_json_path_transform(args, data_types, expr, return_type, validity);
         }
 
         // array_reduce differs
@@ -2047,7 +2044,7 @@ impl<'a> Evaluator<'a> {
                 let scalar = unsafe { args[lambda_idx].index_unchecked(idx) };
                 match scalar {
                     ScalarRef::Array(col) => {
-                        let result = self.run_array_reduce(entries, &col, &expr)?;
+                        let result = self.run_array_reduce(entries, &col, expr)?;
                         builder.push(result.as_ref());
                     }
                     ScalarRef::Null => {
@@ -2105,7 +2102,7 @@ impl<'a> Evaluator<'a> {
                     vec![key_col.clone().into(), value_col.clone().into()],
                     inner_col.len(),
                 );
-                let result_col = self.eval_lambda_block(&block, &expr)?;
+                let result_col = self.eval_lambda_block(&block, expr)?;
 
                 let map_col = match func_name {
                     "map_filter" => {
@@ -2134,7 +2131,7 @@ impl<'a> Evaluator<'a> {
             } else {
                 let entry = inner_col.clone().into();
                 let block = DataBlock::new(vec![entry], inner_col.len());
-                let result_col = self.eval_lambda_block(&block, &expr)?;
+                let result_col = self.eval_lambda_block(&block, expr)?;
 
                 let array_col = if func_name == "array_filter" {
                     let result_col = result_col.remove_nullable();
@@ -2177,7 +2174,7 @@ impl<'a> Evaluator<'a> {
                         .collect();
 
                     let block = DataBlock::new(entries, col_len);
-                    let result_col = self.eval_lambda_block(&block, &expr)?;
+                    let result_col = self.eval_lambda_block(&block, expr)?;
 
                     let val = if func_name == "array_filter" {
                         let result_col = result_col.remove_nullable();
@@ -2204,7 +2201,7 @@ impl<'a> Evaluator<'a> {
                         .collect();
 
                     let block = DataBlock::new(entries, col_len);
-                    let result_col = self.eval_lambda_block(&block, &expr)?;
+                    let result_col = self.eval_lambda_block(&block, expr)?;
                     let val = match func_name {
                         "map_filter" => {
                             let result_col = result_col.remove_nullable();

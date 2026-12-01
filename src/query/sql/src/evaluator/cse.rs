@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn test_cse_remaps_lambda_args_not_local_columns() {
-        let body = dependent_expr("a + 1", 1).as_remote_expr();
+        let body = dependent_expr("a + 1", 1);
         let mut lambda = Expr::LambdaFunctionCall(expr::LambdaFunctionCall {
             span: None,
             name: "array_transform".to_string(),
