@@ -575,6 +575,8 @@ pub struct TypeChecker<'a, A> {
     // innermost last, see `lambda.rs`.
     lambda_params: Vec<Vec<ColumnBinding>>,
     require_context_independent: bool,
+    // Whether a persisted table key is being bound, see `set_binding_table_key`.
+    binding_table_key: bool,
 }
 
 #[cfg(test)]

@@ -50,6 +50,7 @@ pub struct ScalarBinder<'a, A = FullTypeCheckAdapter> {
     apply_masking_policy: bool,
     masking_where_aliases: Option<MaskingWhereAliases<'a>>,
     require_context_independent: bool,
+    binding_table_key: bool,
 }
 
 impl<'a> ScalarBinder<'a, FullTypeCheckAdapter> {
@@ -70,6 +71,7 @@ impl<'a> ScalarBinder<'a, FullTypeCheckAdapter> {
             apply_masking_policy: true,
             masking_where_aliases: None,
             require_context_independent: false,
+            binding_table_key: false,
         }
     }
 
@@ -99,6 +101,7 @@ impl<'a, A: TypeCheckAdapter> ScalarBinder<'a, A> {
             apply_masking_policy: true,
             masking_where_aliases: None,
             require_context_independent: false,
+            binding_table_key: false,
         }
     }
 
@@ -114,6 +117,11 @@ impl<'a, A: TypeCheckAdapter> ScalarBinder<'a, A> {
     /// Reject expressions whose value may depend on the session, such as its time zone.
     pub fn set_require_context_independent(&mut self, require: bool) {
         self.require_context_independent = require;
+    }
+
+    /// Bind a persisted partition or cluster key, see `TypeChecker::set_binding_table_key`.
+    pub fn set_binding_table_key(&mut self, binding: bool) {
+        self.binding_table_key = binding;
     }
 
     /// Let WHERE aliases stand for the expressions at their nodes in `arena`,
@@ -162,6 +170,7 @@ impl<'a, A: TypeCheckAdapter> ScalarBinder<'a, A> {
         }
         type_checker.set_forbid_virtual_computed_column(self.forbid_virtual_computed_column);
         type_checker.set_require_context_independent(self.require_context_independent);
+        type_checker.set_binding_table_key(self.binding_table_key);
         if let Some(items) = select_items {
             type_checker.set_select_items(items);
         }

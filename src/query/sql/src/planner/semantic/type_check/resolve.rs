@@ -84,6 +84,7 @@ where A: TypeCheckAdapter
             grouping_key_memo: Default::default(),
             lambda_params: Vec::new(),
             require_context_independent: false,
+            binding_table_key: false,
         })
     }
 
@@ -110,6 +111,13 @@ where A: TypeCheckAdapter
     /// parts already folded to constants while binding.
     pub(crate) fn set_require_context_independent(&mut self, require: bool) {
         self.require_context_independent = require;
+    }
+
+    /// Bind a persisted partition or cluster key. The key is evaluated on each
+    /// written block without a query plan, so it must bind the same way in every
+    /// session and never to a subquery.
+    pub(crate) fn set_binding_table_key(&mut self, binding: bool) {
+        self.binding_table_key = binding;
     }
 
     pub(super) fn core_expr_arena(&self) -> CoreExprArena<'a> {

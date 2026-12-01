@@ -3073,6 +3073,7 @@ impl Binder {
             metadata,
             &[],
         );
+        scalar_binder.set_binding_table_key(true);
 
         let timezone = self.ctx.get_settings().get_timezone()?;
         let mut normalizer = StoredKeyNormalizer::new(&self.name_resolution_ctx);

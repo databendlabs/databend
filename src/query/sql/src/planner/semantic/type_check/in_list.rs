@@ -82,13 +82,13 @@ where A: super::TypeCheckAdapter
         // an effect that matching must not have.
         let in_grouping_key = self.grouping_key_input_scope().is_some()
             || matches!(self.bind_context.expr_context, ExprContext::GroupClaue);
-        // A key that must not depend on the session keeps the list too: the
-        // threshold is a session setting, and the subquery casts the list in the
-        // session.
+        // A persisted table key keeps the list too: it is evaluated on written
+        // blocks, where a subquery cannot run, and the threshold is a setting of
+        // the session that binds it.
         if list.len() >= inlist_to_join_threshold
             && !in_lambda
             && !in_grouping_key
-            && !self.require_context_independent
+            && !self.binding_table_key
         {
             let deref!((expr_scalar, expr_ty)) = self.resolve_core(arena, expr)?;
             let deref!((subquery, data_type)) =

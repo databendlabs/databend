@@ -549,6 +549,7 @@ fn bind_key_exprs<T>(
     // SELECT WHERE authorization. Keep the permissive runtime adapter for old keys.
     checker.set_apply_masking_policy(false);
     checker.set_require_context_independent(require_context_independent);
+    checker.set_binding_table_key(true);
     let mut bind = |ast: &AExpr| -> Result<Expr<usize>> {
         let (scalar, _) = *checker.resolve(ast)?;
         scalar
@@ -576,6 +577,7 @@ pub fn analyze_cluster_keys(
         metadata,
         &[],
     )?;
+    type_checker.set_binding_table_key(true);
 
     let mut normalizer = StoredKeyNormalizer::new(name_resolution_ctx);
     let mut exprs = Vec::with_capacity(ast_exprs.len());

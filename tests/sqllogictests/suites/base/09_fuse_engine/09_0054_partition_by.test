@@ -1508,8 +1508,55 @@ EXPLAIN SELECT id FROM in_list_key WHERE CASE WHEN id IN (1, 2) THEN 0 ELSE 1 EN
 <slt:ignore>range pruning: 2 to 1<slt:ignore>
 
 # The IN list of a key is not turned into a subquery, which a session setting decides.
+# Writes bind the stored key again and keep the list too.
 statement ok
-SETTINGS (inlist_to_join_threshold = 2) CREATE TABLE in_list_join_key(id INT) PARTITION BY (CASE WHEN id IN (1, 2) THEN 0 ELSE 1 END)
+SETTINGS (inlist_to_join_threshold = 2) CREATE TABLE in_list_join_key(id INT) PARTITION BY (CASE WHEN id IN (1, 2) THEN 0 ELSE 1 END) ROW_PER_BLOCK=1000 BLOCK_PER_SEGMENT=1000
+
+statement ok
+SETTINGS (inlist_to_join_threshold = 2) INSERT INTO in_list_join_key VALUES (1), (3)
+
+query I
+SELECT id FROM in_list_join_key ORDER BY id
+----
+1
+3
+
+query T
+EXPLAIN SELECT id FROM in_list_join_key WHERE CASE WHEN id IN (1, 2) THEN 0 ELSE 1 END = 1
+----
+<slt:ignore>range pruning: 2 to 1<slt:ignore>
+
+statement ok
+ALTER TABLE in_list_join_key SET OPTIONS (write_distribution_mode='hash')
+
+statement ok
+SETTINGS (inlist_to_join_threshold = 2) INSERT INTO in_list_join_key VALUES (2), (4)
+
+query I
+SELECT id FROM in_list_join_key ORDER BY id
+----
+1
+2
+3
+4
+
+# Cluster keys are persisted keys too and keep the list in the same way.
+statement ok
+SETTINGS (inlist_to_join_threshold = 2) CREATE TABLE in_list_cluster_key(id INT) CLUSTER BY (CASE WHEN id IN (1, 2) THEN 0 ELSE 1 END)
+
+statement ok
+SETTINGS (inlist_to_join_threshold = 2) INSERT INTO in_list_cluster_key VALUES (1), (3)
+
+query I
+SELECT id FROM in_list_cluster_key ORDER BY id
+----
+1
+3
+
+# HEX_DECODE_STRING casts the decoded binary to a string, and that cast reads
+# binary_output_format: invalid UTF-8 fails or is replaced, as the session decides.
+statement error depends on session settings
+CREATE TABLE session_key(h STRING) PARTITION BY (hex_decode_string(h))
 
 # Special functions that bind to values of the session are still rejected.
 statement error 1065
