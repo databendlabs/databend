@@ -222,7 +222,14 @@ mod window_partition {
     const BLOCKS: usize = 8;
     const BLOCK_ROWS: usize = 65_536;
     const PARTITION_ROWS: usize = 1_000;
-    const SHAPES: [&str; 4] = ["short", "url", "distinct", "int64"];
+    const SHAPES: [&str; 6] = [
+        "short",
+        "url",
+        "distinct",
+        "int64",
+        "two_columns",
+        "nullable",
+    ];
 
     /// The key of partition `p`. `short`: inlined strings sharing a 4-byte prefix. `url`: long
     /// strings sharing a long prefix. `distinct`: long strings whose first 4 bytes differ.
@@ -235,27 +242,42 @@ mod window_partition {
         }
     }
 
+    /// `two_columns`: `PARTITION BY tenant, k` with one tenant, so only the second column ends
+    /// partitions. `nullable`: a nullable `short` key without nulls.
     fn blocks(shape: &str) -> Vec<DataBlock> {
         (0..BLOCKS)
             .map(|b| {
-                let partitions = (0..BLOCK_ROWS).map(|r| (b * BLOCK_ROWS + r) / PARTITION_ROWS);
-                let keys: Column = match shape {
-                    "int64" => Int64Type::from_data(partitions.map(|p| p as i64).collect()),
-                    shape => StringType::from_data(partitions.map(|p| key(shape, p)).collect()),
+                let partitions = (0..BLOCK_ROWS)
+                    .map(|r| (b * BLOCK_ROWS + r) / PARTITION_ROWS)
+                    .collect::<Vec<_>>();
+                let keys = |shape| -> Column {
+                    StringType::from_data(partitions.iter().map(|&p| key(shape, p)).collect())
                 };
-                DataBlock::new_from_columns(vec![keys])
+                let columns = match shape {
+                    "int64" => vec![Int64Type::from_data(
+                        partitions.iter().map(|&p| p as i64).collect(),
+                    )],
+                    "two_columns" => vec![
+                        StringType::from_data(vec!["tenant"; BLOCK_ROWS]),
+                        keys("short"),
+                    ],
+                    "nullable" => vec![keys("short").wrap_nullable(None)],
+                    shape => vec![keys(shape)],
+                };
+                DataBlock::new_from_columns(columns)
             })
             .collect()
     }
 
     fn run(blocks: Vec<DataBlock>) -> usize {
+        let partition_by = (0..blocks[0].num_columns()).collect();
         let input = InputPort::create();
         let output = OutputPort::create();
         let mut transform = TransformWindow::try_create_rows(
             input.clone(),
             output.clone(),
             WindowFunctionInfo::RowNumber,
-            vec![0],
+            partition_by,
             vec![],
             (FrameBound::Preceding(None), FrameBound::CurrentRow),
             FunctionContext::default(),

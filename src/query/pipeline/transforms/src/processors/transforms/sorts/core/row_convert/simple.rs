@@ -113,7 +113,9 @@ impl SimpleRowsType for StringType {
         Self::Column::equal(a, i, b, j)
     }
 
-    /// Takes the view of row `j` once, so each row is compared with it in place.
+    /// Takes the view and bytes of row `j` once. The merge scans this way only after the last
+    /// row of `a` was found greater than row `j`, so the scan usually runs into ties on the
+    /// prefix, and resolving row `j` up front measured faster than resolving it per row.
     #[inline]
     fn leading_rows(
         a: &Self::Column,
@@ -127,10 +129,12 @@ impl SimpleRowsType for StringType {
             .count()
     }
 
+    /// Compares each row with row `j` in place, so the bytes of either side are read only when
+    /// their lengths and first bytes tie.
     #[inline]
     fn leading_rows_eq(a: &Self::Column, rows: Range<usize>, b: &Self::Column, j: usize) -> usize {
-        let probe = b.probe(j);
-        rows.take_while(|&i| a.equal_probe(i, &probe)).count()
+        rows.take_while(|&i| Self::Column::equal(a, i, b, j))
+            .count()
     }
 
     /// Prepares `bound` once, so each row is compared with it by view.

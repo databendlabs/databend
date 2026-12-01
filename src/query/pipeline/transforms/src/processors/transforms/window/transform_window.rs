@@ -43,6 +43,7 @@ use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::NumberType;
+use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_expression::with_number_type;
@@ -255,28 +256,36 @@ impl TransformWindow {
         };
 
         // STEP 1: The partition goes on while every partition column equals its value at `index`,
-        // so it ends at the first row where any column changes.
-        let start = self.partition_end.row;
-        let mut len = block_rows - start;
-        for &offset in &self.partition_indices {
-            if len == 0 {
-                break;
+        // so it ends at the first row where any column changes. The rows are scanned in chunks
+        // that double in size, so each column compares at most about twice as many rows as the
+        // partition holds: a column that never changes does not scan the rest of the block
+        // before the next column ends the partition.
+        let mut chunk = 1;
+        while self.partition_end.row < block_rows {
+            let begin = self.partition_end.row;
+            let end = (begin + chunk).min(block_rows);
+            let mut len = end - begin;
+            for &offset in &self.partition_indices {
+                if len == 0 {
+                    break;
+                }
+                len = leading_entries_eq(
+                    self.entry_at(&index, offset),
+                    index.row,
+                    self.entry_at(&self.partition_end, offset),
+                    begin..begin + len,
+                );
             }
-            len = leading_entries_eq(
-                self.entry_at(&index, offset),
-                index.row,
-                self.entry_at(&self.partition_end, offset),
-                start..start + len,
-            );
-        }
-        self.partition_end.row += len;
-        self.partition_size += len;
+            self.partition_end.row += len;
+            self.partition_size += len;
 
-        // STEP 2: If a partition column has changed in this block, we have reached the end of
-        // the partition.
-        if self.partition_end.row < block_rows {
-            self.partition_ended = true;
-            return;
+            // STEP 2: If a partition column has changed in this block, we have reached the end
+            // of the partition.
+            if begin + len < end {
+                self.partition_ended = true;
+                return;
+            }
+            chunk *= 2;
         }
 
         assert_eq!(self.partition_end.row, block_rows);
@@ -1649,8 +1658,8 @@ fn leading_entries_eq(
 /// The number of rows at the start of `rows` of `column` that equal row `start_row` of `start`,
 /// as `ScalarRef` equality decides: nulls equal each other, and so do NaNs.
 ///
-/// Strings compare by view against a probe of the start value, and numbers, dates and
-/// timestamps compare their native values, so no row builds a `ScalarRef`.
+/// Strings compare by view, reading their bytes only when the length and the first bytes tie, and
+/// numbers, dates and timestamps compare their native values, so no row builds a `ScalarRef`.
 fn leading_rows_eq(start: &Column, start_row: usize, column: &Column, rows: Range<usize>) -> usize {
     fn leading_values_eq<T: PartialEq>(start: &[T], start_row: usize, values: &[T]) -> usize {
         let value = &start[start_row];
@@ -1658,10 +1667,9 @@ fn leading_rows_eq(start: &Column, start_row: usize, column: &Column, rows: Rang
     }
 
     match (start, column) {
-        (Column::String(start), Column::String(column)) => {
-            let probe = start.probe(start_row);
-            rows.take_while(|&i| column.equal_probe(i, &probe)).count()
-        }
+        (Column::String(start), Column::String(column)) => rows
+            .take_while(|&i| StringColumn::equal(column, i, start, start_row))
+            .count(),
         (Column::Number(start), Column::Number(column)) => {
             with_number_type!(|NUM_TYPE| match (start, column) {
                 (NumberColumn::NUM_TYPE(start), NumberColumn::NUM_TYPE(column)) => {
@@ -1686,13 +1694,12 @@ fn leading_rows_eq(start: &Column, start_row: usize, column: &Column, rows: Rang
             if !start.validity().get_bit(start_row) {
                 return rows.take_while(|&i| !validity.get_bit(i)).count();
             }
-            let valid = rows.clone().take_while(|&i| validity.get_bit(i)).count();
-            leading_rows_eq(
-                start.column(),
-                start_row,
-                column.column(),
-                rows.start..rows.start + valid,
-            )
+            // Compare the values first and count the valid rows only among the equal ones, so
+            // the validity scan stops where the values change.
+            let equal = leading_rows_eq(start.column(), start_row, column.column(), rows.clone());
+            (rows.start..rows.start + equal)
+                .take_while(|&i| validity.get_bit(i))
+                .count()
         }
         (start, column) => leading_scalars_eq(start, start_row, column, rows),
     }
@@ -3016,5 +3023,102 @@ mod tests {
         assert_leading_eq_matches_scalars(
             &Int32Type::from_data(vec![1, 1, 1, 2, 2, 2, 2]).wrap_nullable(Some(validity)),
         );
+    }
+
+    /// Runs `row_number() OVER (PARTITION BY <every column>)` over `blocks`.
+    fn run_row_number(blocks: Vec<DataBlock>) -> Result<Vec<u64>> {
+        let partition_by = (0..blocks[0].num_columns()).collect();
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        let mut transform = TransformWindow::try_create_rows(
+            input.clone(),
+            output.clone(),
+            WindowFunctionInfo::RowNumber,
+            partition_by,
+            vec![],
+            (FrameBound::Preceding(None), FrameBound::CurrentRow),
+            FunctionContext::default(),
+        )?;
+        let upstream = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+        downstream.set_need_data();
+        let mut blocks = blocks.into_iter();
+        let mut numbers = Vec::new();
+        loop {
+            match transform.event()? {
+                Event::NeedData => match blocks.next() {
+                    Some(block) => upstream.push_data(Ok(block)),
+                    None => upstream.finish(),
+                },
+                Event::Sync => transform.process()?,
+                Event::NeedConsume => {
+                    let block = downstream.pull_data().unwrap()?;
+                    let column = block.get_last_column();
+                    for row in 0..column.len() {
+                        let ScalarRef::Number(NumberScalar::UInt64(n)) =
+                            (unsafe { column.index_unchecked(row) })
+                        else {
+                            unreachable!()
+                        };
+                        numbers.push(n);
+                    }
+                    downstream.set_need_data();
+                }
+                Event::Finished => return Ok(numbers),
+                Event::Async => unreachable!(),
+            }
+        }
+    }
+
+    /// Partitions that span blocks, end inside a block, and are ended by either partition
+    /// column, including nullable string keys, against numbering the rows directly.
+    #[test]
+    fn test_row_number_over_multi_column_partitions() -> Result<()> {
+        use databend_common_column::bitmap::Bitmap;
+        use databend_common_expression::types::StringType;
+
+        // Sorted by (tenant, key); runs of different lengths, so some partitions are longer
+        // than a block and some end after one row.
+        let mut rows: Vec<(i32, Option<String>)> = Vec::new();
+        for tenant in 0..3 {
+            for key in 0..12 {
+                let run = [1, 2, 7, 40][(tenant * 12 + key) % 4];
+                let value = (key % 5 != 0).then(|| format!("https://example.com/{key:02}"));
+                rows.extend(std::iter::repeat_n((tenant as i32, value), run));
+            }
+        }
+        let mut expected = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let n = if i > 0 && rows[i - 1] == *row {
+                expected[i - 1] + 1
+            } else {
+                1
+            };
+            expected.push(n);
+        }
+
+        for block_rows in [1, 3, 16, 64, rows.len()] {
+            let blocks = rows
+                .chunks(block_rows)
+                .map(|chunk| {
+                    let tenants = Int32Type::from_data(chunk.iter().map(|r| r.0).collect());
+                    let validity: Bitmap = chunk.iter().map(|r| r.1.is_some()).collect();
+                    let keys = StringType::from_data(
+                        chunk
+                            .iter()
+                            .map(|r| r.1.clone().unwrap_or_default())
+                            .collect::<Vec<_>>(),
+                    )
+                    .wrap_nullable(Some(validity));
+                    DataBlock::new_from_columns(vec![tenants, keys])
+                })
+                .collect();
+            assert_eq!(run_row_number(blocks)?, expected, "block rows {block_rows}");
+        }
+        Ok(())
     }
 }
