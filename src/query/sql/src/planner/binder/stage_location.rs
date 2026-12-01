@@ -37,7 +37,8 @@ use databend_common_users::UserApiProvider;
 use log::LevelFilter;
 use log::debug;
 
-use crate::binder::insert::STAGE_PLACEHOLDER;
+use crate::binder::insert::LEGACY_STREAMING_LOAD_PLACEHOLDER;
+use crate::binder::insert::streaming_load_placeholder_error;
 use crate::binder::location::apply_uri_connection;
 use crate::binder::location::get_storage_params_from_options;
 use crate::binder::location::parse_storage_params_from_uri;
@@ -73,10 +74,8 @@ pub fn parse_stage_location(location: &str) -> Result<(String, String)> {
             "stage path must include a stage name".to_string(),
         ));
     }
-    if names[0] == STAGE_PLACEHOLDER {
-        return Err(ErrorCode::BadArguments(
-            "placeholder @_databend_upload as location: should be used in streaming_load handler or replaced in client.",
-        ));
+    if names[0] == LEGACY_STREAMING_LOAD_PLACEHOLDER {
+        return Err(streaming_load_placeholder_error(names[0]));
     }
 
     let path = names.get(1).unwrap_or(&"").trim_start_matches('/');
@@ -97,10 +96,8 @@ pub fn parse_stage_name(location: &str) -> Result<String> {
             "stage path must include a stage name".to_string(),
         ));
     }
-    if stage_name == STAGE_PLACEHOLDER {
-        return Err(ErrorCode::BadArguments(
-            "placeholder @_databend_upload as location: should be used in streaming_load handler or replaced in client.".to_string(),
-        ));
+    if stage_name == LEGACY_STREAMING_LOAD_PLACEHOLDER {
+        return Err(streaming_load_placeholder_error(stage_name));
     }
     if stage_name.contains('/') {
         return Err(ErrorCode::BadArguments(format!(
@@ -287,7 +284,7 @@ where
         usage: &str,
     ) -> Result<StorageParams> {
         self.resolve_uri_connection(uri).await?;
-        Ok(parse_storage_params_from_uri(uri, usage).await?)
+        parse_storage_params_from_uri(uri, usage, self.storage_allow_insecure).await
     }
 
     #[async_backtrace::framed]
@@ -300,7 +297,7 @@ where
         } else {
             None
         };
-        get_storage_params_from_options(options, connection).await
+        get_storage_params_from_options(options, connection, self.storage_allow_insecure).await
     }
 
     #[async_backtrace::framed]
@@ -309,7 +306,7 @@ where
         uri: &mut UriLocation,
     ) -> Result<(StorageParams, String)> {
         self.resolve_uri_connection(uri).await?;
-        Ok(parse_uri_location(uri).await?)
+        parse_uri_location(uri, self.storage_allow_insecure).await
     }
 
     async fn resolve_uri_connection(&self, uri: &mut UriLocation) -> Result<()> {
@@ -332,14 +329,8 @@ where
             FileLocation::Stage(location) => self.resolve_stage_location(&location, access).await,
             FileLocation::Uri(mut uri) => {
                 let (storage_params, path) = self.resolve_uri_location(&mut uri).await?;
-                if !storage_params.is_secure() && !self.storage_allow_insecure {
-                    Err(ErrorCode::StorageInsecure(
-                        "copy from insecure storage is not allowed",
-                    ))
-                } else {
-                    let stage_info = StageInfo::new_external_stage(storage_params, true);
-                    Ok((stage_info, path))
-                }
+                let stage_info = StageInfo::new_external_stage(storage_params, true);
+                Ok((stage_info, path))
             }
         }
     }

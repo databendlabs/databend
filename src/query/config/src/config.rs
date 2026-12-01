@@ -942,6 +942,7 @@ impl TryInto<InnerStorageGcsConfig> for GcsStorageConfig {
             bucket: self.gcs_bucket,
             root: self.gcs_root,
             credential: self.credential,
+            allow_credential_chain: None,
             network_config: None,
         })
     }
@@ -1178,6 +1179,7 @@ impl TryInto<InnerStorageAzblobConfig> for AzblobStorageConfig {
             account_name: self.account_name,
             account_key: self.account_key,
             root: self.azblob_root,
+            allow_credential_chain: None,
             network_config: None,
         })
     }
@@ -1741,12 +1743,6 @@ pub struct QueryConfig {
     #[clap(long, value_name = "VALUE", default_value = "14400")]
     pub http_session_timeout_secs: u64,
 
-    #[clap(long, value_name = "VALUE", default_value = "127.0.0.1")]
-    pub flight_sql_handler_host: String,
-
-    #[clap(long, value_name = "VALUE", default_value = "8900")]
-    pub flight_sql_handler_port: u16,
-
     #[clap(long, value_name = "VALUE", default_value = "127.0.0.1:9090")]
     pub flight_api_address: String,
 
@@ -1767,12 +1763,6 @@ pub struct QueryConfig {
 
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub http_handler_tls_server_root_ca_cert: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub flight_sql_tls_server_cert: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub flight_sql_tls_server_key: String,
 
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub api_tls_server_cert: String,
@@ -2042,9 +2032,6 @@ pub struct QueryConfig {
 
     #[clap(skip)]
     pub resources_management: Option<ResourcesManagementConfig>,
-
-    #[clap(long, value_name = "VALUE", default_value = "false")]
-    pub enable_queries_executor: bool,
 
     /// Controls how table hooks after write are executed. Supported values: sync, async.
     #[clap(long, value_name = "VALUE", default_value = "sync")]
@@ -3172,8 +3159,9 @@ impl Default for LocalConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
 pub struct CacheConfig {
-    /// Deprecated: name `ownership` in `meta_service_caches` instead. When true, it enables
-    /// [`MetaServiceCache::Ownership`] as that name does.
+    /// Deprecated, kept for backward compatibility: name `ownership` in `meta_service_caches`
+    /// instead. When true, it enables [`MetaServiceCache::Ownership`] as that name does, and the
+    /// node logs a warning at startup.
     #[clap(long = "cache-enable-meta-service-ownership", default_value = "false")]
     #[serde(default = "bool_false")]
     pub meta_service_ownership_cache: bool,
@@ -3689,6 +3677,15 @@ impl CacheConfig {
         self.meta_service_caches.contains(&cache)
             || (cache == MetaServiceCache::Ownership && self.meta_service_ownership_cache)
     }
+
+    /// The warning to log at startup when this config sets the deprecated
+    /// `meta_service_ownership_cache`.
+    pub fn deprecated_ownership_cache_warning(&self) -> Option<&'static str> {
+        self.meta_service_ownership_cache.then_some(
+            "`cache.meta_service_ownership_cache` is deprecated but still enables the ownership \
+             cache; add `ownership` to `cache.meta_service_caches` instead",
+        )
+    }
 }
 
 /// A watched copy of meta-service data, enabled by its snake_case name, such as
@@ -3697,10 +3694,9 @@ impl CacheConfig {
 #[serde(rename_all = "snake_case")]
 #[value(rename_all = "snake_case")]
 pub enum MetaServiceCache {
-    /// The users of the tenant, read by the HTTP password and key-pair logins, by the MySQL and
-    /// FlightSQL logins, and by the HTTP requests authenticated by a session token. A stale copy
-    /// can keep a `DROP USER`, a password or key change, `DISABLED`, a revoked grant or role, or
-    /// a new network policy of the user from taking effect for these on this node.
+    /// The users of the tenant, read by HTTP password and key-pair authentication and MySQL
+    /// logins. A stale copy can delay a `DROP USER`, a password or key change, `DISABLED`, a
+    /// revoked grant or role, or a new user network policy from taking effect on this node.
     User,
     /// The global settings of the tenant, read by every new session. A stale copy can keep a
     /// change of a global setting, such as the `network_policy` that logins enforce, from taking

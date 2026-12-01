@@ -148,6 +148,7 @@ use crate::FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE;
 use crate::FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN;
 use crate::FUSE_OPT_KEY_FILE_SIZE;
 use crate::FUSE_OPT_KEY_ROW_PER_BLOCK;
+use crate::FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
 use crate::FuseSegmentFormat;
@@ -411,6 +412,12 @@ impl FuseTable {
             .get(FUSE_OPT_KEY_DATA_PAGE_BYTES)
             .and_then(|v| v.parse::<usize>().ok());
 
+        let string_dictionary_page_size = self
+            .table_info
+            .options()
+            .get(FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE)
+            .and_then(|v| v.parse::<usize>().ok());
+
         WriteSettings {
             storage_format: self.storage_format,
             table_compression: self.table_compression,
@@ -419,6 +426,7 @@ impl FuseTable {
             enable_parquet_dictionary: enable_parquet_dictionary_encoding,
             data_page_rows,
             data_page_bytes,
+            string_dictionary_page_size,
             col_stats_truncate_lens: self
                 .table_info
                 .meta
@@ -919,6 +927,32 @@ impl FuseTable {
         self.storage_format
     }
 
+    /// Read one recluster branch with a share of the node's concurrency, without
+    /// overriding session settings or bypassing the ordinary read checks.
+    pub fn read_data_with_parallelism(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+        pipeline: &mut Pipeline,
+        cache_policy: CachePolicy,
+        max_threads: usize,
+        max_io_requests: usize,
+    ) -> Result<()> {
+        self.check_data_sharing_license(ctx.as_ref())?;
+        self.check_format_supported()?;
+        if max_threads == 0 || max_io_requests == 0 {
+            return Err(ErrorCode::BadArguments("Read parallelism must be positive"));
+        }
+        self.do_read_data_with_parallelism(
+            ctx,
+            plan,
+            pipeline,
+            cache_policy,
+            max_threads,
+            max_io_requests,
+        )
+    }
+
     /// Reject any data-touching operation on a table whose storage format is no
     /// longer supported (e.g. the removed `native` format). Such tables can
     /// still be listed and dropped, but cannot be read from, written to, or
@@ -1287,7 +1321,6 @@ impl Table for FuseTable {
         update_stream_meta: Vec<UpdateStreamMetaReq>,
         overwrite: bool,
         prev_snapshot_id: Option<SnapshotId>,
-        deduplicated_label: Option<String>,
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
         self.do_commit(
@@ -1297,7 +1330,6 @@ impl Table for FuseTable {
             update_stream_meta,
             overwrite,
             prev_snapshot_id,
-            deduplicated_label,
             table_meta_timestamps,
         )
     }

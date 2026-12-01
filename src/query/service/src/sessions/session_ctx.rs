@@ -78,11 +78,9 @@ pub struct SessionContext {
     typ: SessionType,
     txn_mgr: Mutex<TxnManagerRef>,
     temp_tbl_mgr: Mutex<TempTblMgrRef>,
-    /// The uniq id for session from the perspective of client.
-    /// for HTTP handler, client session lives longer then the `Session` object, the id is generated in response of /v1/session/login,
-    /// and carried in session and refresh token. If token is not used, client session id is not available,
-    /// some features like temp table will be unavailable.
-    /// for mysql handler: simple use set id of `Session`
+    /// The session ID from the client's perspective. For HTTP, the client carries it
+    /// across requests in a session header or cookie. Features such as temporary
+    /// tables require a client session ID. MySQL uses the ID of the `Session` itself.
     client_session_id: RwLock<Option<String>>,
     current_warehouse: RwLock<Option<String>>,
     current_workload_group: RwLock<Option<String>>,
@@ -339,17 +337,16 @@ impl SessionContext {
 
     pub fn update_query_ids_results(&self, query_id: String, value: Option<String>) {
         let mut lock = self.query_ids_results.write();
-        // Here we use reverse iteration, as it is not common to modify elements from earlier.
-        for (idx, (qid, _)) in (*lock).iter().rev().enumerate() {
-            if qid.eq_ignore_ascii_case(&query_id) {
-                // update value iff value is some.
-                if let Some(v) = value {
-                    (*lock)[idx] = (query_id, Some(v))
-                }
-                return;
-            }
+        // Search from the end, because the entry to update is usually a recent one.
+        let pos = lock
+            .iter()
+            .rposition(|(qid, _)| qid.eq_ignore_ascii_case(&query_id));
+        match (pos, value) {
+            (Some(idx), Some(v)) => lock[idx] = (query_id, Some(v)),
+            // `None` never clears a value that is already set.
+            (Some(_), None) => {}
+            (None, value) => lock.push((query_id, value)),
         }
-        lock.push((query_id, value))
     }
 
     pub fn get_last_query_id(&self, index: i32) -> Option<String> {

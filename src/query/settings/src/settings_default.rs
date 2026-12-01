@@ -922,13 +922,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
-                ("deduplicate_label", DefaultSettingValue {
-                    value: UserSettingValue::String("".to_owned()),
-                    desc: "Sql duplicate label for deduplication.",
-                    mode: SettingMode::Write,
-                    scope: SettingScope::Both,
-                    range: None,
-                }),
                 ("enable_distributed_copy_into", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables distributed execution for the 'COPY INTO'.",
@@ -1125,13 +1118,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("enable_recluster_task_selection_v2", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Enables experimental v2 task selection for aggressive linear RECLUSTER FINAL; disable to use v1.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("enable_parquet_page_index", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables parquet page index",
@@ -1205,7 +1191,7 @@ impl DefaultSettings {
                 }),
                 ("enable_encoded_columns", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
-                    desc: "Experimental. Fuse scans keep columns in compact encoded forms (frame of reference for integers, Date, Timestamp and Decimal; dictionary, reusing the Parquet dictionary for String) in memory and in the column array cache. Intended for use with the deserialized column cache (config `cache.table_data_deserialized_data_bytes` or `cache.table_data_deserialized_memory_ratio`): without it, every scan encodes the columns again and may be slower.",
+                    desc: "Experimental. Fuse scans keep columns in compact encoded forms (frame of reference for integers, Date, Timestamp and Decimal; dictionary, reusing the Parquet dictionary for String) in memory and in the column array cache. Intended for use with the deserialized column cache; without it, only the Parquet dictionaries of String columns are kept, as building the other encodings for a single use costs more than it saves.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1406,13 +1392,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u64::MAX)),
-                }),
-                ("use_legacy_query_executor", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Fallback to legacy query executor",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("enable_decimal_sum_widening", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
@@ -1683,6 +1662,13 @@ impl DefaultSettings {
                     scope: SettingScope::Session,
                     range: None,
                 }),
+                ("enable_condition_cache", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Enable to cache the granules of a block where a prewhere filter selects rows",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_prune_cache", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enable to cache the pruning result",
@@ -1812,10 +1798,10 @@ impl DefaultSettings {
                 }),
                 ("queries_queue_retry_timeout", DefaultSettingValue {
                     value: UserSettingValue::UInt64(5 * 60),
-                    desc: "The retry interval for query queue timeout. 0 if never retry.",
+                    desc: "Seconds that a query waits for a slot on one attempt, in a queue kept in meta-service such as a workload group queue, before it gives up its place and enters the queue again at the back. 0 means 365 days.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("enable_experimental_new_join", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),

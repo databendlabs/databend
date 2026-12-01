@@ -24,6 +24,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::TableDataType;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::EmptySource;
 use databend_storages_common_cache::CachePolicy;
@@ -57,14 +58,33 @@ impl FuseTable {
         plan: &DataSourcePlan,
         policy: CachePolicy,
     ) -> Result<Arc<BlockReader>> {
-        self.create_block_reader(
+        let block_reader = self.create_block_reader(
             ctx,
             PushDownInfo::projection_of_push_downs(
                 &self.schema_with_stream(),
                 plan.push_downs.as_ref(),
             ),
             policy,
-        )
+        )?;
+        // The columns the plan above the scan reads only the lengths of.
+        let length_only = plan
+            .push_downs
+            .as_ref()
+            .map_or(&[][..], |push_downs| &push_downs.length_only_columns);
+        if length_only.is_empty() {
+            return Ok(block_reader);
+        }
+        let columns = block_reader
+            .schema()
+            .fields()
+            .iter()
+            .filter(|field| {
+                length_only.contains(field.name())
+                    && field.data_type().remove_nullable() == TableDataType::String
+            })
+            .map(|field| field.column_id())
+            .collect();
+        Ok(block_reader.with_length_only_columns(columns))
     }
 
     pub(crate) fn adjust_io_request(&self, ctx: &Arc<dyn TableContext>) -> Result<usize> {
@@ -88,10 +108,10 @@ impl FuseTable {
                     VirtualColumnReader::try_create(
                         ctx,
                         self.operator.clone(),
-                        block_reader.schema(),
                         virtual_column.clone(),
                         self.table_compression,
                         block_reader.policy,
+                        block_reader.dictionary_ndv_ratio,
                     )
                 })
                 .transpose()?,
@@ -159,6 +179,27 @@ impl FuseTable {
         pipeline: &mut Pipeline,
         policy: CachePolicy,
     ) -> Result<()> {
+        let max_threads = ctx.get_settings().get_max_threads()? as usize;
+        let max_io_requests = self.adjust_io_request(&ctx)?;
+        self.do_read_data_with_parallelism(
+            ctx,
+            plan,
+            pipeline,
+            policy,
+            max_threads,
+            max_io_requests,
+        )
+    }
+
+    pub(crate) fn do_read_data_with_parallelism(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+        pipeline: &mut Pipeline,
+        policy: CachePolicy,
+        max_threads: usize,
+        max_io_requests: usize,
+    ) -> Result<()> {
         let snapshot_loc = plan.statistics.snapshot.clone();
         let mut lazy_init_segments = Vec::with_capacity(plan.parts.len());
 
@@ -173,7 +214,6 @@ impl FuseTable {
         }
 
         let (block_reader, virtual_reader) = self.build_data_readers(ctx.clone(), plan, policy)?;
-        let max_io_requests = self.adjust_io_request(&ctx)?;
 
         let enable_prune_pipeline = ctx.get_settings().get_enable_prune_pipeline()?;
         let rx = if !enable_prune_pipeline && !lazy_init_segments.is_empty() {
@@ -230,7 +270,6 @@ impl FuseTable {
             self.pruned_result_receiver.lock().take()
         };
 
-        let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let table_schema = self.schema_with_stream();
         build_fuse_source_pipeline(
             ctx.clone(),

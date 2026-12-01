@@ -94,6 +94,7 @@ impl UninitializedArrowWriter {
             self.table_schema.as_ref(),
             write_settings.data_page_rows,
             write_settings.data_page_bytes,
+            write_settings.string_dictionary_page_size,
         ));
         Ok(BlockParquetWriter::new(
             self.arrow_schema.clone(),
@@ -355,7 +356,7 @@ impl StreamBlockBuilder {
                 }
             }
         }
-        let col_stats = self.column_stats_state.finalize(column_distinct_count)?;
+        let col_stats = self.column_stats_state.finalize(column_distinct_count);
 
         let mut written_inverted = Vec::with_capacity(self.inverted_index_writers.len());
         for (i, (location, writer)) in std::mem::take(&mut self.inverted_index_writers)

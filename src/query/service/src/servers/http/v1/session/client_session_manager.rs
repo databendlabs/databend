@@ -16,17 +16,11 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::SystemTime;
 
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GlobalControlRuntime;
-use databend_common_cache::Cache;
-use databend_common_cache::LruCache;
 use databend_common_config::InnerConfig;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_meta_app::principal::user_token::QueryTokenInfo;
-use databend_common_meta_app::principal::user_token::TokenType;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_users::UserApiProvider;
 use databend_storages_common_session::TempTblMgrRef;
@@ -35,27 +29,13 @@ use log::error;
 use log::info;
 use log::warn;
 use parking_lot::Mutex;
-use parking_lot::RwLock;
-use sha2::Digest;
-use sha2::Sha256;
 use tokio::time::Instant;
 
-use crate::servers::http::v1::SessionClaim;
-use crate::servers::http::v1::session::consts::TOMBSTONE_TTL;
-use crate::servers::http::v1::session::consts::TTL_GRACE_PERIOD_META;
-use crate::servers::http::v1::session::consts::TTL_GRACE_PERIOD_QUERY;
 use crate::sessions::Session;
-use crate::sessions::SessionPrivilegeManager;
 use crate::sessions::temporary_table_session_prefix;
 
-pub struct TokenPair {
-    pub refresh: String,
-    pub session: String,
-}
-
-fn hash_token(token: &[u8]) -> String {
-    hex::encode_upper(Sha256::digest(token))
-}
+// Allow time for a query node to clean up idle state before the meta handle expires.
+const TTL_GRACE_PERIOD_META: Duration = Duration::from_secs(300);
 
 struct SessionState {
     pub last_refresh_time: Instant,
@@ -63,14 +43,6 @@ struct SessionState {
 }
 
 pub struct ClientSessionManager {
-    /// cache of tokens to avoid request for MetaServer on each auth.
-    ///
-    /// store hash only for hit ratio with limited memory, feasible because:
-    /// - token contain all info in itself.
-    /// - for eviction, LRU itself is enough, no need to check expired tokens specifically.
-    session_tokens: RwLock<LruCache<String, Option<String>>>,
-    refresh_tokens: RwLock<LruCache<String, Option<String>>>,
-
     /// state that
     /// 1. lives across query
     /// 2. only in memory
@@ -101,19 +73,9 @@ impl ClientSessionManager {
         temporary_table_session_prefix(tenant, user_name, client_session_id)
     }
 
-    fn refresh_token_ttl(&self) -> Duration {
-        self.max_idle_time
-    }
-
-    fn session_token_ttl(&self) -> Duration {
-        self.max_idle_time / 4
-    }
-
     #[async_backtrace::framed]
     pub async fn init(cfg: &InnerConfig) -> Result<()> {
         let mgr = Arc::new(Self {
-            session_tokens: RwLock::new(LruCache::with_items_capacity(1024)),
-            refresh_tokens: RwLock::new(LruCache::with_items_capacity(1024)),
             max_idle_time: Duration::from_secs(cfg.query.common.http_session_timeout_secs),
             min_refresh_interval: Duration::from_secs(
                 (cfg.query.common.http_session_timeout_secs / 10).min(300),
@@ -201,144 +163,6 @@ impl ClientSessionManager {
         Ok(())
     }
 
-    /// used for both issue token for new session and renew token for existing session.
-    /// currently, when renewing, always return a new refresh token instead of update the TTL,
-    /// since now we include expire time in token, which can not be updated.
-    pub async fn new_token_pair(
-        &self,
-        session: &Arc<Session>,
-        client_session_id: String,
-        old_refresh_token: Option<String>,
-        old_session_token: Option<String>,
-    ) -> Result<(String, TokenPair)> {
-        // those infos are set when the request is authed
-        let tenant = session.get_current_tenant();
-        let tenant_name = tenant.tenant_name().to_string();
-        let user = session.get_current_user()?.name;
-        let auth_role = session.privilege_mgr().get_auth_role();
-        let client_session_api = UserApiProvider::instance().client_session_api(&tenant);
-
-        // new refresh token
-        let now = SystemTime::now();
-        let mut claim = SessionClaim::new(
-            client_session_id.clone(),
-            &tenant_name,
-            &user,
-            &auth_role,
-            self.refresh_token_ttl() + TTL_GRACE_PERIOD_META,
-        );
-        let refresh_token = claim.encode(TokenType::Refresh);
-        let refresh_token_hash = hash_token(refresh_token.as_bytes());
-        let token_info = QueryTokenInfo {
-            token_type: TokenType::Refresh,
-            parent: None,
-        };
-        client_session_api
-            .upsert_token(
-                &refresh_token_hash,
-                token_info.clone(),
-                self.refresh_token_ttl() + TTL_GRACE_PERIOD_META,
-                false,
-            )
-            .await?;
-        if let Some(old) = old_refresh_token {
-            client_session_api
-                .upsert_token(&old, token_info, TOMBSTONE_TTL, true)
-                .await?;
-        };
-        self.refresh_tokens
-            .write()
-            .insert(refresh_token_hash.clone(), None);
-
-        // session token
-        claim.expire_at_in_secs = (now + self.session_token_ttl())
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        claim.nonce = uuid::Uuid::new_v4().to_string();
-
-        let session_token = claim.encode(TokenType::Session);
-        let session_token_hash = hash_token(session_token.as_bytes());
-        let token_info = QueryTokenInfo {
-            token_type: TokenType::Session,
-            parent: Some(refresh_token_hash.clone()),
-        };
-        client_session_api
-            .upsert_token(
-                &session_token_hash,
-                token_info.clone(),
-                self.session_token_ttl() + TTL_GRACE_PERIOD_META,
-                false,
-            )
-            .await?;
-        self.session_tokens
-            .write()
-            .insert(session_token_hash, Some(refresh_token_hash));
-        if let Some(old) = old_session_token {
-            client_session_api
-                .upsert_token(&old, token_info, TOMBSTONE_TTL, true)
-                .await?;
-        };
-
-        // client session id
-        client_session_api
-            .upsert_client_session_id(
-                &claim.user,
-                &client_session_id,
-                self.max_idle_time + self.min_refresh_interval + TTL_GRACE_PERIOD_META,
-            )
-            .await?;
-
-        Ok((client_session_id, TokenPair {
-            refresh: refresh_token,
-            session: session_token,
-        }))
-    }
-
-    pub(crate) async fn verify_token(self: &Arc<Self>, token: &str) -> Result<SessionClaim> {
-        let (claim, token_type) = SessionClaim::decode(token)?;
-        if SystemTime::now() > claim.expire_at() + TTL_GRACE_PERIOD_QUERY {
-            return match token_type {
-                TokenType::Refresh => Err(ErrorCode::RefreshTokenExpired(
-                    "Authentication failed: refresh token has expired",
-                )),
-                TokenType::Session => Err(ErrorCode::SessionTokenExpired(
-                    "Authentication failed: session token has expired",
-                )),
-            };
-        }
-
-        let hash = hash_token(token.as_bytes());
-        let cache = match token_type {
-            TokenType::Refresh => &self.refresh_tokens,
-            TokenType::Session => &self.session_tokens,
-        };
-
-        if !cache.read().contains(&hash) {
-            let tenant = Tenant::new_literal(&claim.tenant);
-            match UserApiProvider::instance()
-                .client_session_api(&tenant)
-                .get_token(&hash)
-                .await?
-            {
-                Some(info) if info.token_type == token_type => {
-                    cache.write().insert(hash, info.parent.clone())
-                }
-                _ => {
-                    return match token_type {
-                        TokenType::Refresh => Err(ErrorCode::RefreshTokenNotFound(
-                            "Authentication failed: refresh token not found in database",
-                        )),
-                        TokenType::Session => Err(ErrorCode::SessionTokenNotFound(
-                            "Authentication failed: session token not found in database",
-                        )),
-                    };
-                }
-            };
-        };
-        Ok(claim)
-    }
-
     pub async fn drop_client_session_state(
         self: &Arc<Self>,
         tenant: &Tenant,
@@ -355,35 +179,6 @@ impl ClientSessionManager {
         if let Some(state) = state {
             drop_all_temp_tables_with_logging(&state_key, state.temp_tbl_mgr, "closed").await;
         }
-        Ok(())
-    }
-
-    pub async fn drop_client_session_token(self: &Arc<Self>, session_token: &str) -> Result<()> {
-        let (claim, _) = SessionClaim::decode(session_token)?;
-        let client_session_api =
-            UserApiProvider::instance().client_session_api(&Tenant::new_literal(&claim.tenant));
-
-        if SystemTime::now() < claim.expire_at() {
-            let session_token_hash = hash_token(session_token.as_bytes());
-            // should exist after `verify_token`
-            let refresh_token_hash =
-                if let Some(Some(hash)) = self.session_tokens.write().pop(&session_token_hash) {
-                    self.refresh_tokens.write().pop(&hash);
-                    Some(hash)
-                } else {
-                    None
-                };
-            if let Some(refresh_token_hash) = refresh_token_hash {
-                client_session_api
-                    .drop_token(&refresh_token_hash)
-                    .await
-                    .ok();
-            }
-            client_session_api
-                .drop_token(&session_token_hash)
-                .await
-                .ok();
-        };
         Ok(())
     }
 

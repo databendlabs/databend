@@ -76,6 +76,7 @@ use crate::pruning::FusePruningStatistics;
 use crate::pruning::InvertedIndexPruner;
 use crate::pruning::PartitionPruner;
 use crate::pruning::PartitionPruningInfo;
+use crate::pruning::PrewhereAllTrue;
 use crate::pruning::PruningCostController;
 use crate::pruning::PruningCostKind;
 use crate::pruning::SegmentLocation;
@@ -91,15 +92,14 @@ use databend_common_catalog::plan::VirtualPredicateRef;
 use databend_storages_common_cache::CachePolicy;
 
 /// Where the batch pruning paths (`FusePruner::pruning`, bloom / inverted /
-/// vector index block pruning, recluster) of a query run. It follows the
-/// pipeline executor of the query, see `ExecutorSettings`.
+/// vector index block pruning, recluster) of a query run.
 enum PruningRuntime {
-    /// The query runs on the global queries executor, and prunes on the global
-    /// pruning runtime.
+    /// The process-wide pruning runtime, set up with the global services.
     Global(Arc<Runtime>),
-    /// The query has an executor of its own, and a pruning runtime of its own,
-    /// both of `max_threads` threads. The runtime is created on first use: the
-    /// pipeline based pruning without index pruners never touches it.
+    /// A runtime of `max_threads` threads for this query, where the global
+    /// services are not set up or the query may use fewer threads than the
+    /// global runtime has. It is created on first use: the pipeline based
+    /// pruning without index pruners never touches it.
     Query {
         threads: usize,
         runtime: Mutex<Option<Arc<Runtime>>>,
@@ -108,15 +108,18 @@ enum PruningRuntime {
 
 impl PruningRuntime {
     fn create(ctx: &Arc<dyn TableContext>) -> Result<Self> {
-        let settings = ctx.get_settings();
-        // The global pruning runtime exists where the global queries executor does.
-        if !settings.get_use_legacy_query_executor()?
-            && let Some(runtime) = GlobalPruningRuntime::try_instance()
+        let threads = ctx.get_settings().get_max_threads()? as usize;
+        // On the global runtime only the I/O limit (`pruning_semaphore`) bounds the
+        // pruning tasks of a query, and they also search indexes on the CPU. A query
+        // limited to fewer threads, e.g. by a workload group, keeps its own runtime
+        // so that this work stays within `max_threads`.
+        if let Some(runtime) = GlobalPruningRuntime::try_instance()
+            && threads >= runtime.inner().metrics().num_workers()
         {
             return Ok(PruningRuntime::Global(runtime));
         }
         Ok(PruningRuntime::Query {
-            threads: settings.get_max_threads()? as usize,
+            threads,
             runtime: Mutex::new(None),
         })
     }
@@ -148,6 +151,8 @@ pub struct PruningContext {
 
     pub limit_pruner: Arc<dyn Limiter + Send + Sync>,
     pub range_pruner: Arc<dyn RangePruner + Send + Sync>,
+    /// Finds the blocks where the prewhere filter is true for every row, if the scan has one.
+    pub prewhere_all_true: Option<Arc<PrewhereAllTrue>>,
     pub bloom_pruner: Option<Arc<dyn BloomPruner + Send + Sync>>,
     pub partition_pruner: Option<PartitionPruner>,
     pub internal_column_pruner: Option<Arc<InternalColumnPruner>>,
@@ -221,11 +226,12 @@ impl PruningContext {
 
         let mut default_exprs_binder = DefaultExprBinder::try_new(ctx.clone())?;
 
+        let prewhere = push_down.as_ref().and_then(|extra| extra.prewhere.as_ref());
+        let prewhere_expr = prewhere.map(|prewhere| prewhere.filter.as_expr(&BUILTIN_FUNCTIONS));
         let default_stats: StatisticsOfColumns = filter_expr
-            .as_ref()
-            .map(|f| f.column_refs())
-            .into_iter()
-            .flatten()
+            .iter()
+            .chain(prewhere_expr.iter())
+            .flat_map(|f| f.column_refs())
             .filter_map(|(name, _)| {
                 let field = table_schema.field_with_name(&name).ok()?;
                 let default_scalar = default_exprs_binder.get_scalar(field).ok()?;
@@ -242,8 +248,16 @@ impl PruningContext {
             func_ctx.clone(),
             &table_schema,
             filter_expr.as_ref(),
-            default_stats,
+            default_stats.clone(),
         )?;
+        let prewhere_all_true = PrewhereAllTrue::try_create(
+            func_ctx.clone(),
+            &table_schema,
+            prewhere,
+            filter_expr.as_ref(),
+            default_stats,
+        )?
+        .map(Arc::new);
 
         let pruning_stats = Arc::new(FusePruningStatistics::default());
         let pruning_cost = PruningCostController::new(pruning_stats.clone(), collect_pruning_cost);
@@ -336,6 +350,7 @@ impl PruningContext {
             pruning_semaphore,
             limit_pruner,
             range_pruner,
+            prewhere_all_true,
             bloom_pruner,
             partition_pruner,
             internal_column_pruner,

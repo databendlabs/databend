@@ -32,10 +32,14 @@ use databend_common_config::UserConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::PasswordHashMethod;
+use databend_common_meta_app::principal::StageInfo;
+use databend_common_storages_basic::gen_result_cache_meta_key;
+use databend_common_storages_basic::gen_result_cache_prefix;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::BUILTIN_ROLE_PUBLIC;
 use databend_common_users::CustomClaims;
 use databend_common_users::EnsureUser;
+use databend_common_users::UserApiProvider;
 use databend_common_version::DATABEND_SEMVER;
 use databend_query::servers::HttpHandler;
 use databend_query::servers::HttpHandlerKind;
@@ -115,9 +119,6 @@ struct TestHttpQueryRequest {
 #[derive(Deserialize, Debug, Clone)]
 pub struct TestQueryResponse {
     pub id: String,
-    /// Test-only credential captured from HTTP headers, never the JSON body.
-    #[serde(skip)]
-    pub query_token: Option<String>,
     pub session_id: Option<String>,
     pub node_id: String,
 
@@ -449,6 +450,32 @@ async fn test_query_error_is_returned_unscrubbed() -> anyhow::Result<()> {
         let message = result.error.map(|e| e.message).unwrap_or_default();
         assert!(message.contains(kept), "{sql}: {message}");
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_legacy_deduplication_header_has_no_effect() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let table = format!("{}.writes", fixture.default_db_name());
+    fixture
+        .execute_command(&format!("CREATE TABLE {table}(id INT) ENGINE=FUSE"))
+        .await?;
+    let ep = create_endpoint()?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-databend-deduplicate-label",
+        HeaderValue::from_static("legacy"),
+    );
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    for _ in 0..2 {
+        let (_, result) =
+            post_sql_to_endpoint_new_session(&ep, &insert, 10, headers.clone()).await?;
+        assert_eq!(result.state, ExecuteStateKind::Succeeded, "{result:?}");
+    }
+    let (_, result) =
+        post_sql_to_endpoint(&ep, &format!("SELECT count() FROM {table}"), 10).await?;
+    assert_eq!(result.data, [[Some("2".to_string())]]);
     Ok(())
 }
 
@@ -1362,6 +1389,72 @@ async fn post_json_to_endpoint(
     check_response(response).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_upload_to_existing_streaming_load_stage() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    // Seed metadata directly to simulate a stage created before the name was reserved.
+    UserApiProvider::instance()
+        .add_stage(
+            &fixture.default_tenant(),
+            StageInfo::new_internal_stage("_streaming_load"),
+            false,
+            Some(BUILTIN_ROLE_ACCOUNT_ADMIN),
+        )
+        .await?;
+
+    let db = fixture.default_db_name();
+    let table = format!("{db}.uploaded_data");
+    fixture
+        .execute_command(&format!("create database {db}"))
+        .await?;
+    fixture
+        .execute_command(&format!("create table {table}(id int)"))
+        .await?;
+
+    let ep = create_endpoint()?;
+    let response = ep
+        .call(
+            Request::builder()
+                .uri("/v1/upload_to_stage".parse()?)
+                .method(Method::PUT)
+                .typed_header(headers::Authorization::basic("root", ""))
+                .header("x-databend-stage-name", "_streaming_load")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                .body(concat!(
+                    "--test\r\n",
+                    "Content-Disposition: form-data; name=\"upload\"; filename=\"data.csv\"\r\n\r\n",
+                    "42\n",
+                    "\r\n--test--\r\n"
+                )),
+        )
+        .await?;
+    let status = response.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        response.into_body().into_string().await?
+    );
+
+    fixture.execute_command("list @_streaming_load").await?;
+    fixture
+        .execute_command(&format!(
+            "copy into {table} from @_streaming_load FILE_FORMAT = (TYPE = CSV) PURGE = FALSE"
+        ))
+        .await?;
+    fixture
+        .execute_command(&format!(
+            "insert into {table} from @_streaming_load FILE_FORMAT = (TYPE = CSV)"
+        ))
+        .await?;
+
+    let sql = format!("select id, count(*) from {table} group by id");
+    let (_, result) = post_sql_to_endpoint(&ep, &sql, 10).await?;
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(unwrap_data(&result.data, "NULL"), vec![vec!["42", "2"]]);
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn test_auth_jwt() -> anyhow::Result<()> {
     let user_name = "test_user";
@@ -2114,7 +2207,6 @@ async fn test_txn_timeout() -> anyhow::Result<()> {
     let session = last.session.unwrap();
     sleep(Duration::from_secs(3)).await;
 
-    let session = session.clone();
     let last_query_id = session
         .internal
         .as_ref()
@@ -2129,14 +2221,171 @@ async fn test_txn_timeout() -> anyhow::Result<()> {
         "pagination": {"wait_time_secs": wait_time_secs}
     });
     let reply = TestHttpQueryRequest::new(json).fetch_total().await?;
-    assert_eq!(reply.last().1.error.unwrap().code, 4003u16);
+    let response = reply.last().1;
+    let error = response.error.unwrap();
+    assert_eq!(error.code, 4051);
     assert_eq!(
-        reply.last().1.error.unwrap().message,
-        format!(
-            "Transaction timeout: last_query_id {} not found on this server",
-            last_query_id
-        )
+        error.message,
+        format!("Cannot resume transaction: no stored state for last_query_id {last_query_id}")
     );
+    let session = response.session.unwrap();
+    assert_eq!(session.txn_state, Some(TxnState::Fail));
+
+    let json = serde_json::json!({
+        "sql": "select 1",
+        "session": session,
+        "pagination": {"wait_time_secs": wait_time_secs}
+    });
+    let response = TestHttpQueryRequest::new(json)
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    assert_eq!(response.error.unwrap().code, 4050);
+
+    let json = serde_json::json!({
+        "sql": "rollback",
+        "session": response.session.unwrap(),
+        "pagination": {"wait_time_secs": wait_time_secs}
+    });
+    let response = TestHttpQueryRequest::new(json)
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    assert!(response.error.is_none());
+    let session = response.session.unwrap();
+    assert_eq!(session.txn_state, Some(TxnState::AutoCommit));
+
+    let json = serde_json::json!({
+        "sql": "select 1",
+        "session": session,
+        "pagination": {"wait_time_secs": wait_time_secs}
+    });
+    let response = TestHttpQueryRequest::new(json)
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    assert!(response.error.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_result_scan_cache_key_from_session() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let tenant = fixture.default_tenant();
+    let tenant = tenant.tenant_name();
+
+    async fn run(
+        sql: &str,
+        session: serde_json::Value,
+        (user, password): (&str, &str),
+    ) -> Result<TestHttpQueryFetchReply> {
+        let json = serde_json::json!({
+            "sql": sql,
+            "session": session,
+            "pagination": {"wait_time_secs": 5}
+        });
+        TestHttpQueryRequest::new(json)
+            .with_basic_auth(user, password)
+            .fetch_total()
+            .await
+    }
+
+    fn assert_no_cache_key(reply: &TestHttpQueryFetchReply, case: &str) {
+        let error = reply.error();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("No cache key found in current session")),
+            "{case}: error={error:?}, data={:?}",
+            reply.data()
+        );
+    }
+
+    let root = ("root", "");
+    let other_user = ("result_scan_user", "result_scan_password");
+
+    let settings = serde_json::json!({"settings": {
+        "enable_query_result_cache": "1",
+        "query_result_cache_min_execute_secs": "0"
+    }});
+    for sql in [
+        "create table t_result_scan(a int)",
+        "insert into t_result_scan values (1), (2)",
+        "create user result_scan_user identified by 'result_scan_password'",
+        // Passes the privilege check on `system.result_scan`, so that only the cache key decides
+        // whether this user can read a cached result.
+        "grant select on *.* to result_scan_user",
+    ] {
+        let reply = run(sql, settings.clone(), root).await?;
+        assert!(reply.error().is_none(), "{sql}: {:?}", reply.error());
+    }
+
+    let reply = run("select a from t_result_scan order by a", settings, root).await?;
+    assert!(reply.error().is_none(), "{:?}", reply.error());
+    let session = reply.last().1.session.unwrap();
+    let cache_key = session
+        .internal
+        .clone()
+        .unwrap()
+        .last_query_result_cache_key;
+    assert!(
+        cache_key.starts_with(&gen_result_cache_prefix(tenant)),
+        "{cache_key}"
+    );
+
+    let result_scan = "select a from result_scan(last_query_id()) order by a";
+    let expected = vec![vec![Some("1".to_string())], vec![Some("2".to_string())]];
+
+    let with_key = |key: &str| -> anyhow::Result<serde_json::Value> {
+        let mut session = session.clone();
+        session
+            .internal
+            .as_mut()
+            .unwrap()
+            .last_query_result_cache_key = key.to_string();
+        Ok(serde_json::to_value(&session)?)
+    };
+
+    // The session state returned by the server works.
+    let reply = run(result_scan, serde_json::to_value(&session)?, root).await?;
+    assert!(reply.error().is_none(), "{:?}", reply.error());
+    assert_eq!(reply.data(), expected);
+
+    // The client's copy of the key only says that the last query has one: the server reads the
+    // key from its own record, so a key changed by the client is not used.
+    let digest = cache_key.rsplit('/').next().unwrap();
+    for key in [
+        format!("__fd_database/{tenant}/default"),
+        gen_result_cache_meta_key("other_tenant", digest),
+        format!("{cache_key}/x"),
+    ] {
+        let reply = run(result_scan, with_key(&key)?, root).await?;
+        assert!(reply.error().is_none(), "key={key}: {:?}", reply.error());
+        assert_eq!(reply.data(), expected, "key={key}");
+    }
+
+    // An empty key says that the last query has none.
+    let reply = run(result_scan, with_key("")?, root).await?;
+    assert_no_cache_key(&reply, "empty key");
+
+    // A query with no record, such as one that ran on a node of an older version, has no key,
+    // whatever key the client sends.
+    let mut no_record = session.clone();
+    no_record.internal.as_mut().unwrap().last_query_ids = vec!["query_without_record".to_string()];
+    let reply = run(result_scan, serde_json::to_value(&no_record)?, root).await?;
+    assert_no_cache_key(&reply, "no record");
+
+    // The record belongs to the user who ran the query: another user who sends the same session
+    // state cannot read the cached result.
+    let mut session = session.clone();
+    session.role = None;
+    session.secondary_roles = None;
+    let reply = run(result_scan, serde_json::to_value(&session)?, other_user).await?;
+    assert_no_cache_key(&reply, "another user");
+
     Ok(())
 }
 
@@ -2581,7 +2830,7 @@ async fn test_login_with_catalog() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_login_returns_server_max_arrow_result_version() -> anyhow::Result<()> {
+async fn test_login_negotiates_arrow_without_issuing_tokens() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
 
     let ep = create_endpoint()?;
@@ -2593,10 +2842,15 @@ async fn test_login_returns_server_max_arrow_result_version() -> anyhow::Result<
     let response = post_uri(&ep, "/v1/session/login", &serde_json::json!({}), headers).await?;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let login: TestLoginResponse =
-        serde_json::from_str(&response.into_body().into_string().await?)?;
+    let session_id = response.headers()["x-databend-session-id"]
+        .to_str()?
+        .to_string();
+    assert!(!session_id.is_empty());
+    let body: serde_json::Value = response.into_body().into_json().await?;
+    assert!(body.get("tokens").is_none(), "{body}");
+    let login: TestLoginResponse = serde_json::from_value(body)?;
     assert_eq!(login.version, DATABEND_SEMVER.to_string());
-    assert!(!login.session_id.is_empty());
+    assert_eq!(login.session_id, session_id);
     assert!(login.server_max_arrow_result_version >= 1);
     if login.server_max_arrow_result_version >= 3 {
         assert_eq!(
@@ -2607,6 +2861,32 @@ async fn test_login_returns_server_max_arrow_result_version() -> anyhow::Result<
         );
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_login_ignores_legacy_token_parameters_and_unknown_settings() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let ep = create_endpoint()?;
+    let body = serde_json::json!({"settings": {"unknown_client_setting": "1"}});
+
+    for param in [
+        "disable_session_token=true",
+        "disable_session_token=false",
+        "dsable_session_token=true",
+    ] {
+        let uri = format!("/v1/session/login?{param}");
+        let response = post_uri(&ep, &uri, &body, HeaderMap::new()).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{param}");
+        let login: serde_json::Value = response.into_body().into_json().await?;
+        assert!(login.get("session_id").is_none(), "{login}");
+        assert!(login.get("tokens").is_none(), "{login}");
+    }
+
+    // Like /v1/query, login still rejects invalid values for known settings.
+    let invalid = serde_json::json!({"settings": {"max_threads": "not-a-number"}});
+    let response = post_uri(&ep, "/v1/session/login", &invalid, HeaderMap::new()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -2841,7 +3121,7 @@ async fn test_client_query_id_retry_checks_tenant_owner() -> anyhow::Result<()> 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_query_owner_tenant_and_token() -> anyhow::Result<()> {
+async fn test_query_owner_tenant_isolation() -> anyhow::Result<()> {
     let config = ConfigBuilder::create().with_management_mode().config();
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
@@ -2849,38 +3129,14 @@ async fn test_query_owner_tenant_and_token() -> anyhow::Result<()> {
     let mut headers = HeaderMap::new();
     headers.insert("x-databend-tenant", "owner-tenant".parse()?);
     headers.insert(header::COOKIE, cookie.parse()?);
-    let mut owner = TestHttpQueryRequest::new(serde_json::json!({})).with_headers(headers.clone());
-    let login = owner
-        .do_request_raw(Method::POST, "/v1/session/login")
-        .await?;
-    assert_eq!(login.status(), StatusCode::OK);
-    let login: serde_json::Value = login.into_body().into_json().await?;
-    let token = login["tokens"]["session_token"].as_str().unwrap();
-
-    owner.json = serde_json::json!({
+    let mut owner = TestHttpQueryRequest::new(serde_json::json!({
         "sql": "show settings",
         "pagination": {"wait_time_secs": 1, "max_rows_per_page": 1},
-    });
+    }))
+    .with_headers(headers.clone());
     let (status, query, _) = owner.fetch_begin().await?;
     assert_eq!(status, StatusCode::OK);
     assert!(query.error.is_none(), "{query:?}");
-
-    // A token polling request must use the claim's tenant without looking up
-    // user info, even if no tenant header is supplied (or it is misleading).
-    let mut token_owner = TestHttpQueryRequest::new(serde_json::json!({}));
-    token_owner.auth_header = format!("Bearer {token}").parse()?;
-    token_owner.headers.insert(header::COOKIE, cookie.parse()?);
-    for tenant in [None, Some("other-tenant")] {
-        if let Some(tenant) = tenant {
-            token_owner
-                .headers
-                .insert("x-databend-tenant", tenant.parse()?);
-        }
-        let response = token_owner
-            .do_request_raw(Method::GET, &format!("/v1/query/{}", query.id))
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
 
     // Same username and same client session ID, but a different tenant.
     headers.insert("x-databend-tenant", "other-tenant".parse()?);
@@ -2912,7 +3168,7 @@ async fn test_query_owner_tenant_and_token() -> anyhow::Result<()> {
     assert_eq!(body["queries_to_remove"], serde_json::json!([query.id]));
 
     // The denied close requests did not close the original query.
-    let response = token_owner
+    let response = owner
         .do_request_raw(Method::GET, &make_page_uri(&query.id, 0))
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2949,7 +3205,7 @@ async fn test_query_owner_tenant_and_token() -> anyhow::Result<()> {
         .do_request_raw(Method::POST, &format!("/v1/query/{}/kill", query.id))
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
-    let response = token_owner
+    let response = owner
         .do_request_raw(Method::POST, query.final_uri.as_ref().unwrap())
         .await?;
     assert_eq!(response.status(), StatusCode::OK);

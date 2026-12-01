@@ -466,6 +466,7 @@ mod tests {
             inverted_index_matches,
             vector_index_matches: None,
             virtual_block_meta: None,
+            prewhere_all_true: false,
         };
 
         (index, Arc::new(block_meta))

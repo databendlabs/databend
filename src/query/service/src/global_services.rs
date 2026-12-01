@@ -57,7 +57,7 @@ use crate::clusters::ClusterDiscovery;
 use crate::history_tables::GlobalHistoryLog;
 use crate::interpreters::TableHookScheduler;
 use crate::locks::CoordinationManager;
-use crate::pipelines::executor::GlobalQueriesExecutor;
+use crate::pipelines::executor::QueryWorkerPool;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::http::v1::ClientSessionManager;
 use crate::servers::http::v1::HttpQueryManager;
@@ -134,6 +134,11 @@ impl GlobalServices {
         );
         log_labels.insert("node_id".to_string(), config.query.node_id.clone());
         GlobalLogger::init(&app_name_shuffle, &config.log, log_labels);
+        // The config is loaded before logging is set up: a warning about it logged while loading
+        // reaches no log, so log it now.
+        if let Some(warning) = config.cache.deprecated_ownership_cache_warning() {
+            log::warn!("{warning}");
+        }
 
         // 3. runtime init.
         GlobalIORuntime::init(config.storage.num_cpus as usize)?;
@@ -227,11 +232,13 @@ impl GlobalServices {
             DummyResourcesManagement::init()?;
         }
 
-        if config.query.common.enable_queries_executor {
-            GlobalQueriesExecutor::init()?;
-            // The queries of the global executor prune on a global runtime too.
-            GlobalPruningRuntime::init(num_cpus::get())?;
-        }
+        // Bound only the idle reserve, not the width or number of concurrent queries.
+        GlobalInstance::set(QueryWorkerPool::new(
+            num_cpus::get() * 4,
+            std::time::Duration::from_secs(10),
+        ));
+        // Queries prune on a global runtime, so they do not spawn and join pruning threads.
+        GlobalPruningRuntime::init(num_cpus::get())?;
 
         Self::init_workload_mgr(config).await?;
 

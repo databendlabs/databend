@@ -39,8 +39,7 @@ use databend_query::pipelines::executor::CompletedAsyncTask;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::ExecutorTask;
 use databend_query::pipelines::executor::ExecutorWorkerContext;
-use databend_query::pipelines::executor::QueriesExecutorTasksQueue;
-use databend_query::pipelines::executor::QueriesPipelineExecutor;
+use databend_query::pipelines::executor::QueryExecutorTasksQueue;
 use databend_query::pipelines::executor::QueryPipelineExecutor;
 use databend_query::pipelines::executor::RunningGraph;
 use databend_query::pipelines::executor::WorkersCondvar;
@@ -192,108 +191,30 @@ async fn test_resize_pipeline_init_queue() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A waker may carry a worker id that is not one of the shared executor's, as
-/// the fuse sources do with `max_storage_io_requests` above the worker count.
-/// It must not panic: a panic finishes the executor of all the queries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_queries_executor_completed_async_task_of_foreign_worker() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    let graph = create_simple_pipeline(ctx)?;
+async fn test_query_queue_accepts_foreign_worker_id() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let graph = RunningGraph::create(
+        Pipeline::create(),
+        Arc::new("foreign-worker".into()),
+        vec![],
+    )?;
+    let condvar = WorkersCondvar::create(1);
+    let queue = QueryExecutorTasksQueue::create(1);
+    let mut worker = ExecutorWorkerContext::create(0, condvar.clone());
 
-    let workers = 2;
-    let condvar = WorkersCondvar::create(workers);
-    let queue = QueriesExecutorTasksQueue::create(workers);
-    for worker_id in [workers, 2 * workers + 1] {
-        condvar.inc_active_async_worker();
+    // Fuse source wakers can outnumber the query's pipeline workers.
+    for worker_id in [1, 7] {
         queue.completed_async_task(
             condvar.clone(),
             CompletedAsyncTask::create(NodeIndex::new(0), worker_id, Ok(()), graph.clone()),
         );
+        queue.steal_task_to_context(&graph, &mut worker);
+        let ExecutorTask::AsyncCompleted(task) = worker.take_task() else {
+            panic!("worker 0 did not receive the completion from worker {worker_id}");
+        };
+        assert_eq!(task.worker_id, worker_id);
     }
-    assert!(!condvar.has_waiting_async_task());
-
-    // Both tasks are still handed to the workers of the executor.
-    let executor = QueriesPipelineExecutor::create(workers)?;
-    let mut received = vec![];
-    for _ in 0..16 {
-        let mut context = ExecutorWorkerContext::create(0, condvar.clone());
-        queue.steal_task_to_context(&mut context, &executor);
-        if let ExecutorTask::AsyncCompleted(task) = context.take_task() {
-            received.push(task.worker_id);
-        }
-        if received.len() == 2 {
-            break;
-        }
-    }
-    received.sort();
-    assert_eq!(received, vec![workers, 2 * workers + 1]);
-
-    Ok(())
-}
-
-/// A processor whose `event` panics fails its own query only: the shared
-/// executor keeps its workers, and runs the next query.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_queries_executor_survives_event_panic() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-
-    type Finished = Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>;
-    let create_graph = |panic_event: Option<usize>| -> Result<(Arc<RunningGraph>, Finished)> {
-        let mut pipeline = Pipeline::create();
-        pipeline.add_pipe(Pipe::create(0, 1, vec![PipeItem::create(
-            ProcessorPtr::create(Box::new(SecondEventSource {
-                events: 0,
-                panic_event,
-            })),
-            vec![],
-            vec![OutputPort::create()],
-        )]));
-        let finished = Finished::default();
-        let query_id = Arc::new(format!("test-event-panic-{panic_event:?}"));
-        let graph = RunningGraph::create(pipeline, 1, query_id, Some(finished.clone()), vec![])?;
-        Ok((graph, finished))
-    };
-    let wait = |finished: &Finished| {
-        let (lock, cvar) = &**finished;
-        let mut finished = lock.lock();
-        if !*finished {
-            cvar.wait_for(&mut finished, std::time::Duration::from_secs(10));
-        }
-        *finished
-    };
-
-    let executor = QueriesPipelineExecutor::create(1)?;
-    let workers = databend_common_base::runtime::Thread::spawn({
-        let executor = executor.clone();
-        move || executor.execute()
-    });
-
-    // The first event runs when the graph is sent, the next ones on a worker.
-    let (graph, _finished) = create_graph(Some(1))?;
-    let error = executor.send_graph(graph).unwrap_err();
-    assert_eq!(error.code(), ErrorCode::UNWIND_ERROR);
-    assert!(!executor.is_finished());
-
-    let (graph, finished) = create_graph(Some(2))?;
-    executor.send_graph(graph.clone())?;
-    assert!(wait(&finished), "the query of the panic must finish");
-    let error = graph.get_error().expect("the query of the panic must fail");
-    assert_eq!(error.code(), ErrorCode::UNWIND_ERROR);
-    assert!(!executor.is_finished());
-
-    let (graph, finished) = create_graph(None)?;
-    executor.send_graph(graph.clone())?;
-    assert!(wait(&finished), "the next query must still be executed");
-    assert!(graph.get_error().is_none());
-
-    // Once the executor is finished, a query fails instead of waiting forever.
-    executor.finish(Some(ErrorCode::Internal("test finish")));
-    workers.join().unwrap().unwrap_err();
-    let (graph, _finished) = create_graph(None)?;
-    let error = executor.send_graph(graph).unwrap_err();
-    assert_eq!(error.message(), "test finish");
-
     Ok(())
 }
 
@@ -515,9 +436,7 @@ async fn test_sync_process_observes_graph_interrupt() -> anyhow::Result<()> {
 
     let graph = RunningGraph::create(
         pipeline,
-        1,
         Arc::new("test-sync-process-interrupt".to_string()),
-        None,
         vec![],
     )?;
     let mut queue = unsafe { graph.clone().init_schedule_queue(0)? };
@@ -530,7 +449,7 @@ async fn test_sync_process_observes_graph_interrupt() -> anyhow::Result<()> {
 
     let mut context = ExecutorWorkerContext::create(0, WorkersCondvar::create(1));
     context.set_task(ExecutorTask::Sync(processor));
-    let error = unsafe { context.execute_task(None) }
+    let error = unsafe { context.execute_task() }
         .expect_err("sync process should observe the graph interrupt handle");
 
     assert_eq!(
@@ -538,70 +457,6 @@ async fn test_sync_process_observes_graph_interrupt() -> anyhow::Result<()> {
         ErrorCode::ABORTED_QUERY,
         "process must run with the node tracking payload installed"
     );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_schedule_point_simple() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    let graph = create_simple_pipeline(ctx)?;
-    let points = graph.get_points();
-    assert_eq!(points, (3 << 32) | 1);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, (2 << 32) | 1);
-    assert!(res);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, (1 << 32) | 1);
-    assert!(res);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, 1);
-    assert!(res);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, (3 << 32) | 2);
-    assert!(!res);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, (3 << 32) | 2);
-    assert!(!res);
-
-    let res = graph.can_perform_task(2);
-    let points = graph.get_points();
-    assert_eq!(points, (2 << 32) | 2);
-    assert!(res);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_schedule_point_complex() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    let graph = create_simple_pipeline(ctx)?;
-
-    let res = graph.can_perform_task(2);
-    let points = graph.get_points();
-    assert_eq!(points, (2 << 32) | 2);
-    assert!(res);
-
-    for _ in 0..5 {
-        let _ = graph.can_perform_task(2);
-    }
-
-    let res = graph.can_perform_task(3);
-    let points = graph.get_points();
-    assert_eq!(points, (2 << 32) | 3);
-    assert!(res);
-
     Ok(())
 }
 
@@ -619,9 +474,7 @@ async fn test_format_top_memory_plan_nodes() -> anyhow::Result<()> {
             create_memory_tracking_pipeline(10, "left-plan", "left title", &[(4096, 3584)])?,
             create_memory_tracking_pipeline(20, "right-plan", "right title", &[(2048, 0)])?,
         ],
-        1,
         Arc::new("test-top-memory-plan-nodes".to_string()),
-        None,
         vec![],
     )?;
 
@@ -629,7 +482,7 @@ async fn test_format_top_memory_plan_nodes() -> anyhow::Result<()> {
     let mut queue = unsafe { graph.clone().init_schedule_queue(0)? };
     while let Some(processor) = queue.sync_queue.pop_front() {
         context.set_task(ExecutorTask::Sync(processor));
-        if let Err(error) = unsafe { context.execute_task(None) } {
+        if let Err(error) = unsafe { context.execute_task() } {
             panic!(
                 "execute memory tracking task failed: {}",
                 error.get_error_code().message()
@@ -666,7 +519,7 @@ fn create_simple_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<RunningGraph>> {
     pipeline.add_pipe(create_transform_pipe(1)?);
     pipeline.add_pipe(sink_pipe);
 
-    RunningGraph::create(pipeline, 1, Arc::new("".to_string()), None, vec![])
+    RunningGraph::create(pipeline, Arc::new("".to_string()), vec![])
 }
 
 fn create_parallel_simple_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<RunningGraph>> {
@@ -678,7 +531,7 @@ fn create_parallel_simple_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<Running
     pipeline.add_pipe(create_transform_pipe(2)?);
     pipeline.add_pipe(sink_pipe);
 
-    RunningGraph::create(pipeline, 1, Arc::new("".to_string()), None, vec![])
+    RunningGraph::create(pipeline, Arc::new("".to_string()), vec![])
 }
 
 fn create_resize_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<RunningGraph>> {
@@ -694,7 +547,7 @@ fn create_resize_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<RunningGraph>> {
     pipeline.try_resize(2)?;
     pipeline.add_pipe(sink_pipe);
 
-    RunningGraph::create(pipeline, 1, Arc::new("".to_string()), None, vec![])
+    RunningGraph::create(pipeline, Arc::new("".to_string()), vec![])
 }
 
 fn create_memory_tracking_pipeline(
@@ -741,38 +594,6 @@ struct MemoryTrackingSource {
 }
 
 struct InterruptCheckingSource;
-
-/// A source that is processed once, then finishes. It panics in the
-/// `panic_event`-th call of `event`, if any.
-struct SecondEventSource {
-    events: usize,
-    panic_event: Option<usize>,
-}
-
-impl Processor for SecondEventSource {
-    fn name(&self) -> String {
-        "SecondEventSource".to_string()
-    }
-
-    fn as_any(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn event(&mut self) -> Result<Event> {
-        self.events += 1;
-        if self.panic_event == Some(self.events) {
-            panic!("event panic");
-        }
-        match self.events {
-            1 => Ok(Event::Sync),
-            _ => Ok(Event::Finished),
-        }
-    }
-
-    fn process(&mut self) -> Result<()> {
-        Ok(())
-    }
-}
 
 impl Processor for InterruptCheckingSource {
     fn name(&self) -> String {
@@ -890,7 +711,6 @@ async fn create_executor_with_simple_pipeline(
     let settings = ExecutorSettings {
         query_id: Arc::new("".to_string()),
         max_execute_time_in_seconds: Default::default(),
-        enable_queries_executor: false,
         max_threads: 8,
         executor_node_id: "".to_string(),
         perf_event_groups: vec![],

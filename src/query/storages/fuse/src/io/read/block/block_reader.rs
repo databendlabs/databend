@@ -14,10 +14,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::Field;
-use arrow_schema::Fields;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_config::GlobalConfig;
@@ -37,7 +37,10 @@ use databend_storages_common_cache::CachePolicy;
 use opendal::Operator;
 
 use crate::BlockReadResult;
+use crate::io::FuseCaches;
 use crate::io::read::block::parquet::ColumnEncoding;
+use crate::io::read::block::parquet::ParquetReadSchema;
+use crate::io::read::block::parquet::column_name_paths;
 use crate::io::read::block::parquet::dictionary_hint_fields;
 
 // TODO: make BlockReader as a trait.
@@ -58,9 +61,20 @@ pub struct BlockReader {
     pub(crate) column_encodings: Arc<HashMap<ColumnId, ColumnEncoding>>,
     /// Config `cache.table_data_encoded_dictionary_ndv_ratio`, read once here.
     pub(crate) dictionary_ndv_ratio: u64,
-    /// Arrow fields the Parquet columns are read as, if they differ from the original schema,
-    /// see [`dictionary_hint_fields`]. Fixed per reader, so computed once here.
-    pub(crate) parquet_hint_fields: Option<Fields>,
+    /// Whether encoding may build encodings from the data (frame of reference, dictionaries of
+    /// regular columns), see [`ColumnEncoding::encode`]. Only with the column array cache on:
+    /// without it an encoded column is used once, and building it costs more than it saves.
+    pub(crate) build_encodings: bool,
+    /// Schema forms the Parquet column chunks are read with, including the Arrow fields the
+    /// columns are read as (see [`dictionary_hint_fields`]). Fixed per reader, so built once
+    /// here instead of per block.
+    pub(crate) parquet_read_schema: Arc<ParquetReadSchema>,
+    /// Name path of each projected column in the record batches read, by projection order.
+    pub(crate) parquet_name_paths: Arc<Vec<Vec<String>>>,
+    /// The projected `String` columns of which only the byte lengths of the values are read:
+    /// their columns hold strings of NUL bytes of those lengths. See
+    /// [`BlockReader::with_length_only_columns`].
+    pub(crate) length_only_columns: Arc<HashSet<ColumnId>>,
 
     pub original_schema: TableSchemaRef,
 }
@@ -142,6 +156,7 @@ impl BlockReader {
         all_field_default_vals: Vec<Scalar>,
         projection: Projection,
         policy: CachePolicy,
+        length_only_columns: Arc<HashSet<ColumnId>>,
     ) -> Result<Arc<BlockReader>> {
         let arrow_schema = Arc::new(original_schema.as_ref().into());
         let (projected_schema, default_vals) = Self::project_schema_and_default_vals(
@@ -174,6 +189,7 @@ impl BlockReader {
                 Some((field.column_id, encoding))
             })
             .collect::<HashMap<_, _>>();
+        let build_encodings = FuseCaches::instance().column_arrays.is_enabled();
         let dictionary_ndv_ratio = if encode_columns {
             GlobalConfig::instance()
                 .cache
@@ -198,6 +214,13 @@ impl BlockReader {
                 .map(|field| field.column_id),
         );
 
+        let parquet_read_schema = Arc::new(ParquetReadSchema::try_new(
+            &original_schema,
+            parquet_hint_fields,
+            None,
+        )?);
+        let parquet_name_paths = Arc::new(column_name_paths(&projection, &original_schema));
+
         Ok(Arc::new(BlockReader {
             ctx,
             operator,
@@ -210,9 +233,28 @@ impl BlockReader {
             policy,
             column_encodings: Arc::new(column_encodings),
             dictionary_ndv_ratio,
-            parquet_hint_fields,
+            build_encodings,
+            parquet_read_schema,
+            parquet_name_paths,
+            length_only_columns,
             original_schema,
         }))
+    }
+
+    /// The columns of which this reader reads only the byte lengths of the values.
+    pub fn length_only_columns(&self) -> &HashSet<ColumnId> {
+        &self.length_only_columns
+    }
+
+    /// This reader, reading only the byte lengths of the values of `columns`, projected
+    /// `String` or `Nullable(String)` columns, when their chunks are not cached as columns: their
+    /// columns hold strings of NUL bytes of the lengths of the values. Only for columns whose
+    /// values are read by nothing but functions of their lengths, such as `octet_length`.
+    pub fn with_length_only_columns(&self, columns: HashSet<ColumnId>) -> Arc<BlockReader> {
+        Arc::new(BlockReader {
+            length_only_columns: Arc::new(columns),
+            ..self.clone()
+        })
     }
 
     pub fn create(
@@ -235,9 +277,11 @@ impl BlockReader {
             all_field_default_vals,
             projection,
             policy,
+            Default::default(),
         )
     }
 
+    /// A reader of `projection`, which reads only the lengths of the columns this reader does.
     pub fn change_projection(&self, projection: Projection) -> Result<Arc<BlockReader>> {
         Self::build_reader(
             self.ctx.clone(),
@@ -246,6 +290,7 @@ impl BlockReader {
             self.all_field_default_vals.clone(),
             projection,
             self.policy,
+            self.length_only_columns.clone(),
         )
     }
 
