@@ -23,8 +23,8 @@ async fn query(fixture: &TestFixture, sql: &str) -> anyhow::Result<String> {
     Ok(pretty_format_blocks(&blocks)?)
 }
 
-/// A table with a computed column or a table index takes whole-block UPDATEs: a partial UPDATE
-/// maintains neither. Each case runs the same statements on `t`, which sets
+/// A table with a computed column or a table index rewrites whole blocks on UPDATE: a partial
+/// UPDATE maintains neither. Each case runs the same statements on `t`, which sets
 /// `enable_partial_update`, and on `t_ref`, which does not, and compares the results.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_update_falls_back_for_computed_columns_and_indexes() -> anyhow::Result<()> {

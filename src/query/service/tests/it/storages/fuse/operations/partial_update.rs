@@ -285,9 +285,9 @@ async fn test_partial_update_falls_back_to_whole_blocks() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A table that uses PARTITION BY or virtual columns takes whole-block UPDATEs: a partial
-/// UPDATE maintains neither. With PARTITION BY, a partial UPDATE of the partition column kept
-/// the old partition statistics, and pruning dropped the block of the new value.
+/// A table that uses PARTITION BY or virtual columns rewrites whole blocks on UPDATE: a
+/// partial UPDATE maintains neither. With PARTITION BY, a partial UPDATE of the partition
+/// column kept the old partition statistics, and pruning dropped the block of the new value.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_update_falls_back_for_unsupported_tables() -> anyhow::Result<()> {
     for options in ["partition by (b)", "enable_virtual_column = true"] {
