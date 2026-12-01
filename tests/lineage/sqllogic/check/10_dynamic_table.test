@@ -38,12 +38,13 @@ query TTI rowsort
 SELECT target_name, lineage_kind, count(*)
 FROM system_history.lineage_history
 WHERE target_database = 'lineage_history_dt'
-  AND target_name IN ('dt', 'other_dt', 'view_dt', 'join_dt')
+  AND target_name IN ('dt', 'other_dt', 'view_dt', 'join_dt', 'star_dt')
 GROUP BY target_name, lineage_kind
 ----
 dt CREATE_DYNAMIC_TABLE 1
 join_dt CREATE_DYNAMIC_TABLE 1
 other_dt CREATE_DYNAMIC_TABLE 1
+star_dt CREATE_DYNAMIC_TABLE 1
 view_dt CREATE_DYNAMIC_TABLE 1
 
 # REFRESH LINEAGE skipped the invalid dynamic tables, so their edges still name the original
@@ -56,6 +57,17 @@ WHERE target_database = 'lineage_history_dt'
 ----
 join_dt TABLE join_left 1
 view_dt TABLE view_src 1
+
+# star_dt keeps its original column mapping a -> a.
+query TTB
+SELECT column_lineage['mappings'][0]['sources'][0]['name']::STRING,
+       column_lineage['mappings'][0]['target']['name']::STRING,
+       query_info['backfilled_at'] IS NULL
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_dt'
+  AND target_name = 'star_dt'
+----
+a a 1
 
 # Sources are pinned by table id and the columns are the table schema, so both ends and their
 # columns are id-addressed.
@@ -71,7 +83,7 @@ FROM system_history.lineage_history
 WHERE target_database = 'lineage_history_dt'
   AND lineage_kind = 'CREATE_DYNAMIC_TABLE'
 ----
-4
+5
 
 # The source of other_dt was dropped and recreated under the same name, which permanently
 # invalidates the dynamic table. The id-addressed edge follows the binding and goes inactive

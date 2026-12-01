@@ -66,6 +66,8 @@ use crate::table_functions::RawLineageEdge;
 const DEFAULT_CATALOG: &str = "default";
 const INVALID_SOURCE_BINDING_REASON: &str =
     "source table was dropped or replaced; existing lineage kept";
+const INVALID_OUTPUT_COLUMNS_REASON: &str =
+    "definition output no longer matches the table columns; existing lineage kept";
 
 pub struct RefreshLineageInterpreter {
     ctx: Arc<QueryContext>,
@@ -346,7 +348,12 @@ impl RefreshLineageInterpreter {
                 // Compare every table the definition binds, as REFRESH DYNAMIC TABLE does. Lineage
                 // sources alone miss tables behind a same-name view and tables that contribute no
                 // output column, such as a join-only source.
-                let Plan::Query { metadata, .. } = &query_plan else {
+                let Plan::Query {
+                    metadata,
+                    bind_context,
+                    ..
+                } = &query_plan
+                else {
                     return Err(ErrorCode::Internal(format!(
                         "DYNAMIC_TABLE '{}.{}' definition is not a query",
                         view.database, view.name
@@ -355,6 +362,15 @@ impl RefreshLineageInterpreter {
                 if metadata.read().source_table_ids() != view.source_table_ids {
                     return Ok(ViewLineageOutcome::InvalidSourceBinding(
                         INVALID_SOURCE_BINDING_REASON.to_string(),
+                    ));
+                }
+                // Output columns map to table columns by position. A source schema change can
+                // shift the outputs of the stored definition, e.g. `SELECT *` after
+                // `ADD COLUMN ... FIRST`; REFRESH DYNAMIC TABLE then rejects the definition, and
+                // the stored data still comes from the original columns.
+                if bind_context.columns.len() != schema.fields().len() {
+                    return Ok(ViewLineageOutcome::InvalidSourceBinding(
+                        INVALID_OUTPUT_COLUMNS_REASON.to_string(),
                     ));
                 }
                 query_plan.query_lineage_for_dynamic_table(target, schema)?
