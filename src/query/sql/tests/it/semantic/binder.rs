@@ -200,6 +200,51 @@ async fn test_recursive_cte_reference_in_anchor() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_recursive_cte_reference_in_nested_recursive_cte() -> Result<()> {
+    let case = SqlTestCase {
+        name: "recursive_cte_reference_in_nested_recursive_cte",
+        description: "A nested recursive CTE must not expand the enclosing recursive CTE again.",
+        setup_sqls: &[],
+        sql: "SELECT 1",
+    };
+    let ctx = setup_context(&case).await?;
+    for inner in [
+        // Reference from the nested member.
+        "WITH RECURSIVE o(x) AS (SELECT 0 UNION ALL \
+         SELECT o.x + 1 FROM o, m WHERE o.x < m.n) SELECT x FROM o",
+        // Reference from the nested anchor.
+        "WITH RECURSIVE o(x) AS (SELECT n FROM m UNION ALL \
+         SELECT x + 1 FROM o WHERE x < 1) SELECT x FROM o",
+        // Reference from a subquery in the nested member.
+        "WITH RECURSIVE o(x) AS (SELECT 0 UNION ALL \
+         SELECT x + 1 FROM o WHERE x < (SELECT max(n) FROM m)) SELECT x FROM o",
+    ] {
+        let sql = format!(
+            "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+             SELECT n + 1 FROM m WHERE n < 3 AND n IN ({inner})) SELECT n FROM m"
+        );
+        let err = ctx.bind_sql(&sql).await.unwrap_err();
+        assert_eq!(err.code(), 1002, "{sql}: {}", err.message());
+        assert_eq!(
+            err.message(),
+            "recursive reference to query 'm' inside a nested recursive CTE is not supported",
+            "{sql}"
+        );
+    }
+
+    // The nested recursive CTE still scans its own generation, and the outer member
+    // scans its own generation after the nested CTE is bound.
+    ctx.bind_sql(
+        "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+         SELECT n + 1 FROM m WHERE n < 3 AND n IN (WITH RECURSIVE o(x) AS \
+         (SELECT 0 UNION ALL SELECT x + 1 FROM o WHERE x < 3) SELECT x FROM o) \
+         AND n IN (SELECT n FROM m)) SELECT n FROM m",
+    )
+    .await?;
+    Ok(())
+}
+
 #[test]
 fn test_deep_left_join_binding() -> Result<()> {
     // Leave room for AST cloning without letting the debug query runtime's larger

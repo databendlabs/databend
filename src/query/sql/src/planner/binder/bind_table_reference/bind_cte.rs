@@ -116,7 +116,7 @@ impl Binder {
         bind_context: &BindContext,
         query: &Query,
     ) -> Result<()> {
-        if let Some(recursive_cte_id) = bind_context.recursive_cte_scope.member {
+        if let Some(recursive_cte_id) = bind_context.recursive_cte_scope.active_member() {
             // Explicit materialization runs once while binding, not once per generation.
             // Check the bound plan to respect aliases, CTE shadowing, and subquery scopes.
             let (definition, _) = self.bind_cte_definition(cte_name, bind_context, query)?;

@@ -243,15 +243,73 @@ impl PartialOrd for VirtualColumnName {
     }
 }
 
+/// The part of a recursive CTE definition being bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecursiveCteTerm {
+    Anchor,
+    Member,
+}
+
+/// How a reference to a recursive CTE binds at the current position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecursiveCteReference {
+    /// The CTE is not being defined here, so bind its whole definition.
+    Expand,
+    /// The reference is in the innermost recursive member of this CTE,
+    /// so it scans the current generation.
+    Scan,
+    /// The reference is in the anchor of this CTE. Expanding it again never ends.
+    InAnchor,
+    /// The reference is in the member of this CTE, but inside a nested recursive CTE.
+    /// The nested recursive CTE runs as a whole and cannot follow the outer generation.
+    InNestedRecursiveCte,
+}
+
 /// The recursive CTE terms enclosing the current binding position.
 #[derive(Clone, Debug, Default)]
 pub struct RecursiveCteScope {
-    /// The recursive CTE whose recursive member is being bound.
-    /// Its self references scan the current generation.
-    pub member: Option<u32>,
-    /// Recursive CTEs whose anchors are being bound, innermost last.
-    /// Their self references are rejected, because expanding them again never ends.
-    pub anchors: Vec<u32>,
+    /// Recursive CTE terms being bound, innermost last.
+    terms: Vec<(u32, RecursiveCteTerm)>,
+}
+
+impl RecursiveCteScope {
+    pub fn enter_anchor(&mut self, recursive_cte_id: u32) {
+        self.terms
+            .push((recursive_cte_id, RecursiveCteTerm::Anchor));
+    }
+
+    pub fn enter_member(&mut self, recursive_cte_id: u32) {
+        self.terms
+            .push((recursive_cte_id, RecursiveCteTerm::Member));
+    }
+
+    /// The recursive CTE whose member is the innermost term being bound.
+    pub fn active_member(&self) -> Option<u32> {
+        match self.terms.last() {
+            Some((id, RecursiveCteTerm::Member)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub fn resolve(&self, recursive_cte_id: u32) -> RecursiveCteReference {
+        let innermost = self.terms.len().saturating_sub(1);
+        // The innermost term defining this CTE decides. A member nested in the anchor's
+        // set operation (`a UNION ALL b UNION ALL c`) still scans the current generation.
+        match self
+            .terms
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (id, _))| *id == recursive_cte_id)
+        {
+            None => RecursiveCteReference::Expand,
+            Some((_, (_, RecursiveCteTerm::Anchor))) => RecursiveCteReference::InAnchor,
+            Some((pos, (_, RecursiveCteTerm::Member))) if pos == innermost => {
+                RecursiveCteReference::Scan
+            }
+            Some((_, (_, RecursiveCteTerm::Member))) => RecursiveCteReference::InNestedRecursiveCte,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

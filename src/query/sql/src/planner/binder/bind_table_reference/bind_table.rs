@@ -45,6 +45,7 @@ use crate::Symbol;
 use crate::ViewLineageSourceColumn;
 use crate::Visibility;
 use crate::binder::Binder;
+use crate::binder::RecursiveCteReference;
 use crate::binder::ViewIdent;
 use crate::binder::lineage_enabled;
 use crate::binder::util::TableIdentifier;
@@ -129,18 +130,27 @@ impl Binder {
                 cte_suffix_name = Some(self.ctx.get_id().replace("-", ""));
             } else {
                 return if cte_info.recursive {
-                    let scope = &bind_context.recursive_cte_scope;
-                    match cte_info.logical_recursive_cte_id {
-                        Some(id) if scope.member == Some(id) => {
+                    let reference = cte_info
+                        .logical_recursive_cte_id
+                        .map(|id| bind_context.recursive_cte_scope.resolve(id))
+                        .unwrap_or(RecursiveCteReference::Expand);
+                    match reference {
+                        RecursiveCteReference::Scan => {
                             self.bind_r_cte_scan(bind_context, cte_info, &table_name, alias)
                         }
-                        Some(id) if scope.anchors.contains(&id) => {
-                            Err(ErrorCode::SemanticError(format!(
-                                "recursive reference to query '{table_name}' must not appear within its non-recursive term"
+                        RecursiveCteReference::InAnchor => Err(ErrorCode::SemanticError(format!(
+                            "recursive reference to query '{table_name}' must not appear within its non-recursive term"
+                        ))
+                        .set_span(*span)),
+                        RecursiveCteReference::InNestedRecursiveCte => {
+                            Err(ErrorCode::Unimplemented(format!(
+                                "recursive reference to query '{table_name}' inside a nested recursive CTE is not supported"
                             ))
                             .set_span(*span))
                         }
-                        _ => self.bind_r_cte(*span, bind_context, cte_info, &table_name, alias),
+                        RecursiveCteReference::Expand => {
+                            self.bind_r_cte(*span, bind_context, cte_info, &table_name, alias)
+                        }
                     }
                 } else {
                     self.bind_cte(*span, bind_context, &table_name, alias, cte_info)

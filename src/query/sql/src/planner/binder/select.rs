@@ -488,17 +488,16 @@ impl Binder {
         cte_name: Option<String>,
     ) -> Result<(SExpr, BindContext)> {
         let prev_recursive = bind_context.recursive_cte_scope.clone();
-        if let Some(cte_name) = cte_name.as_ref() {
-            // Self references in the anchor are rejected instead of expanding the CTE again.
-            bind_context.recursive_cte_scope.member = None;
-            if let Some(id) = bind_context
+        let recursive_cte_id = cte_name.as_ref().and_then(|cte_name| {
+            bind_context
                 .cte_context
                 .cte_map
                 .get(cte_name)
                 .and_then(|cte_info| cte_info.logical_recursive_cte_id)
-            {
-                bind_context.recursive_cte_scope.anchors.push(id);
-            }
+        });
+        if let Some(id) = recursive_cte_id {
+            // Self references in the anchor are rejected instead of expanding the CTE again.
+            bind_context.recursive_cte_scope.enter_anchor(id);
         }
         let left_result = self.bind_set_expr(bind_context, left, &[], None, cte_name.clone());
         bind_context.recursive_cte_scope = prev_recursive.clone();
@@ -529,10 +528,10 @@ impl Binder {
         bind_context
             .cte_context
             .merge(left_bind_context.cte_context.clone());
-        if let Some(cte_name) = cte_name.as_ref() {
+        if let Some(id) = recursive_cte_id {
             // Recursive references, including those inside scalar subqueries, scan this step.
-            bind_context.recursive_cte_scope.member =
-                bind_context.cte_context.cte_map[cte_name].logical_recursive_cte_id;
+            // Keep the enclosing terms so references to an outer recursive CTE are detected.
+            bind_context.recursive_cte_scope.enter_member(id);
         }
         let right_result = self.bind_set_expr(bind_context, right, &[], None, None);
         bind_context.recursive_cte_scope = prev_recursive;
