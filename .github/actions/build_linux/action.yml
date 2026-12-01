@@ -34,7 +34,7 @@ runs:
       uses: ./.github/actions/setup_build_tool
       with:
         target: ${{ inputs.target }}
-        bypass_env_vars: RUSTFLAGS,RUST_LOG,DATABEND_RELEASE_VERSION,DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,DATABEND_ENTERPRISE_LICENSE_EMBEDDED,DATABEND_TELEMETRY_ENDPOINT,DATABEND_TELEMETRY_API_KEY,DATABEND_TELEMETRY_SOURCE,CARGO_PROFILE_RELEASE_OPT_LEVEL
+        bypass_env_vars: RUSTFLAGS,CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS,CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS,RUST_LOG,DATABEND_RELEASE_VERSION,DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,DATABEND_ENTERPRISE_LICENSE_EMBEDDED,DATABEND_TELEMETRY_ENDPOINT,DATABEND_TELEMETRY_API_KEY,DATABEND_TELEMETRY_SOURCE,CARGO_PROFILE_RELEASE_OPT_LEVEL
 
     - name: Cross setup
       if: startsWith(inputs.target, 'aarch64-')
@@ -62,8 +62,11 @@ runs:
             flags=""
             ;;
         esac
+        # Per-target rustflags are joined with the `cfg(target_os = "linux")` rustflags in
+        # .cargo/config.toml (mold, -flto=thin). RUSTFLAGS would replace them instead.
         if [[ ! -z "${flags}" ]]; then
-          echo "RUSTFLAGS=${flags}" >> $GITHUB_ENV
+          target_env=$(echo "${{ inputs.target }}" | tr 'a-z-' 'A-Z_')
+          echo "CARGO_TARGET_${target_env}_RUSTFLAGS=${flags}" >> $GITHUB_ENV
         fi
         target=${{ inputs.target }}
         echo "BUILD_ARCH=${target/-unknown-linux-*}" >> $GITHUB_ENV
@@ -84,10 +87,16 @@ runs:
       if: inputs.artifacts != 'all'
       shell: bash
       run: |
+        # One cargo invocation so the binaries compile and link in parallel. Each binary
+        # still gets the same features and profile as when built on its own.
         artifacts="${{ inputs.artifacts }}"
+        binaries=""
         for artifact in ${artifacts//,/ }; do
-          echo "==> building databend-$artifact ..."
-          cargo build --target ${{ inputs.target }} --features ${{ inputs.features }} --profile ${{ env.BUILD_PROFILE }} --bin databend-$artifact
+          binaries="${binaries} --bin databend-$artifact"
+        done
+        echo "==> building${binaries} ..."
+        cargo build --target ${{ inputs.target }} --features ${{ inputs.features }} --profile ${{ env.BUILD_PROFILE }} ${binaries}
+        for artifact in ${artifacts//,/ }; do
           ls -lh ./target/${{ inputs.target }}/${{ env.BUILD_PROFILE }}/databend-$artifact
         done
 
