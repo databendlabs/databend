@@ -3147,6 +3147,7 @@ dependencies = [
  "databend-common-meta-api",
  "databend-common-meta-app",
  "databend-common-meta-store",
+ "databend-common-metrics",
  "databend-common-pipeline",
  "databend-common-settings",
  "databend-common-statistics",
