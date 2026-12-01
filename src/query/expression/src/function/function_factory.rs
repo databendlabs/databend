@@ -289,7 +289,10 @@ where T: ScalarFunction
         ctx.validity = Some(bitmap.clone());
         let results = self.0.eval(&nonull_args, ctx);
 
-        results.wrap_nullable(Some(bitmap))
+        // A call on scalars keeps its value as a scalar for every row, as the caller reads only
+        // its active rows (see `passthrough_output` of the vectorized wrappers).
+        let on_scalars = args.iter().all(|arg| matches!(arg, Value::Scalar(_)));
+        results.wrap_nullable((!on_scalars).then_some(bitmap))
     }
 }
 

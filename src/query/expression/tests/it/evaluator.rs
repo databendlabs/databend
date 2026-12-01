@@ -88,6 +88,7 @@ fn run_on(text: &str, block: &DataBlock) -> Result<Value<AnyType>> {
         ),
         ("s", DataType::String),
         ("t", DataType::Nullable(Box::new(DataType::String))),
+        ("c", DataType::Nullable(Box::new(DataType::String))),
     ];
     let raw_expr = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
     let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
@@ -125,12 +126,22 @@ fn row_alone(block: &DataBlock, row: usize, as_constants: bool) -> DataBlock {
 /// `is_not_error` tells the rows that fail, and a block without rows fails for none.
 #[test]
 fn test_rows_evaluate_as_if_alone() {
-    let block = DataBlock::new_from_columns(vec![
-        Int32Type::from_data(vec![0, 1, 2, 3]),
-        Int32Type::from_opt_data(vec![Some(0), None, Some(2), None]),
-        StringType::from_data(vec!["1", "a", "3", "b"]),
-        StringType::from_opt_data(vec![Some("1"), None, Some("b"), None]),
-    ]);
+    // `c` is a constant of the block, which a call takes as a scalar.
+    let c = BlockEntry::new_const_column(
+        DataType::Nullable(Box::new(DataType::String)),
+        Scalar::String("HEX".to_string()),
+        4,
+    );
+    let block = DataBlock::new(
+        vec![
+            Int32Type::from_data(vec![0, 1, 2, 3]).into(),
+            Int32Type::from_opt_data(vec![Some(0), None, Some(2), None]).into(),
+            StringType::from_data(vec!["1", "a", "3", "b"]).into(),
+            StringType::from_opt_data(vec![Some("1"), None, Some("b"), None]).into(),
+            c,
+        ],
+        4,
+    );
     // The rows of `y` and of `t` that are NULL.
     let null_rows = [false, true, false, true];
     // Each call, and whether it is strict on a NULL argument of `y` or `t`.
@@ -150,62 +161,69 @@ fn test_rows_evaluate_as_if_alone() {
         ("to_bitmap(s)", false),
         ("to_bitmap(t)", true),
         ("CAST(s AS INT32)", false),
+        // A call whose argument must be a scalar, given the result of a call on scalars.
+        ("to_binary('ff', lower(c))", false),
         // Calls that turn their errors into NULL.
         ("TRY_CAST(s AS INT32)", false),
         ("try_inet_aton(s)", false),
     ];
     for (call, strict) in calls {
-        if strict {
-            for (row, null) in null_rows.iter().enumerate() {
-                if *null {
-                    let value = run_on(call, &row_alone(&block, row, false));
-                    assert_eq!(
-                        value.map(|v| scalar_at(&v, 0)).ok(),
-                        Some(Scalar::Null),
-                        "{call}"
-                    );
-                }
-            }
-        }
+        check_rows_alone(&block, call, strict, &null_rows);
+    }
+}
 
-        for text in [
-            call.to_string(),
-            format!("if(x > 1, {call}, NULL)"),
-            format!("if(x > 1, is_not_error({call}), true)"),
-        ] {
-            let alone = (0..block.num_rows())
-                .map(|row| {
-                    let [column, constant] = [false, true].map(|as_constants| {
-                        run_on(&text, &row_alone(&block, row, as_constants))
-                            .map(|v| scalar_at(&v, 0))
-                    });
-                    assert_eq!(column.is_ok(), constant.is_ok(), "{text}: row {row}");
-                    if let (Ok(column), Ok(constant)) = (&column, &constant) {
-                        assert_eq!(column, constant, "{text}: row {row}");
-                    }
-                    column
-                })
-                .collect::<Vec<_>>();
-
-            assert_eq!(
-                run_on(&text, &block).is_err(),
-                alone.iter().any(|row| row.is_err()),
-                "{text}"
-            );
-            let not_error = run_on(&format!("is_not_error({text})"), &block).unwrap();
-            let value = run_on(&format!("if(is_not_error({text}), {text}, NULL)"), &block).unwrap();
-            for (row, alone) in alone.iter().enumerate() {
+/// Checks `call` on the rows of `block`, of which those of `null_rows` are NULL in the columns
+/// of a strict call (see `test_rows_evaluate_as_if_alone`).
+fn check_rows_alone(block: &DataBlock, call: &str, strict: bool, null_rows: &[bool]) {
+    if strict {
+        for (row, null) in null_rows.iter().enumerate() {
+            if *null {
+                let value = run_on(call, &row_alone(block, row, false));
                 assert_eq!(
-                    scalar_at(&not_error, row),
-                    Scalar::Boolean(alone.is_ok()),
-                    "{text}: row {row}"
+                    value.map(|v| scalar_at(&v, 0)).ok(),
+                    Some(Scalar::Null),
+                    "{call}"
                 );
-                let expected = alone.as_ref().map_or(Scalar::Null, Scalar::clone);
-                assert_eq!(scalar_at(&value, row), expected, "{text}: row {row}");
             }
-
-            assert!(run_on(&text, &block.slice(0..0)).is_ok(), "{text}");
         }
+    }
+
+    for text in [
+        call.to_string(),
+        format!("if(x > 1, {call}, NULL)"),
+        format!("if(x > 1, is_not_error({call}), true)"),
+    ] {
+        let alone = (0..block.num_rows())
+            .map(|row| {
+                let [column, constant] = [false, true].map(|as_constants| {
+                    run_on(&text, &row_alone(block, row, as_constants)).map(|v| scalar_at(&v, 0))
+                });
+                assert_eq!(column.is_ok(), constant.is_ok(), "{text}: row {row}");
+                if let (Ok(column), Ok(constant)) = (&column, &constant) {
+                    assert_eq!(column, constant, "{text}: row {row}");
+                }
+                column
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            run_on(&text, block).is_err(),
+            alone.iter().any(|row| row.is_err()),
+            "{text}"
+        );
+        let not_error = run_on(&format!("is_not_error({text})"), block).unwrap();
+        let value = run_on(&format!("if(is_not_error({text}), {text}, NULL)"), block).unwrap();
+        for (row, alone) in alone.iter().enumerate() {
+            assert_eq!(
+                scalar_at(&not_error, row),
+                Scalar::Boolean(alone.is_ok()),
+                "{text}: row {row}"
+            );
+            let expected = alone.as_ref().map_or(Scalar::Null, Scalar::clone);
+            assert_eq!(scalar_at(&value, row), expected, "{text}: row {row}");
+        }
+
+        assert!(run_on(&text, &block.slice(0..0)).is_ok(), "{text}");
     }
 }
 

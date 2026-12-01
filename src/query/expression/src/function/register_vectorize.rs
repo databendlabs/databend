@@ -873,10 +873,40 @@ pub fn try_vectorize_with_row_builder_4_arg<
     )
 }
 
+/// The output of a passthrough nullable wrapper whose call returned `out` for the rows of
+/// `validity`: the active rows whose arguments are not NULL. A call on columns is NULL in the
+/// other rows. A call on scalars keeps its value as a scalar for every row: the caller reads only
+/// its active rows, and the value stays a scalar argument of the calls that take it.
+fn passthrough_output<O: ReturnType>(
+    out: Value<O>,
+    on_scalars: bool,
+    validity: Bitmap,
+    generics: &GenericMap,
+) -> Value<NullableType<O>> {
+    match out {
+        Value::Scalar(scalar) if on_scalars => Value::Scalar(Some(scalar)),
+        out => NullableType::<O>::wrap_value(out, validity, generics),
+    }
+}
+
+/// Like `passthrough_output`, for a combine nullable wrapper, whose call returns a nullable value.
+fn combine_output<O: ReturnType>(
+    out: Value<NullableType<O>>,
+    on_scalars: bool,
+    validity: Bitmap,
+    generics: &GenericMap,
+) -> Value<NullableType<O>> {
+    match out {
+        Value::Scalar(scalar) if on_scalars => Value::Scalar(scalar),
+        out => NullableType::<O>::apply_validity(out, validity, generics),
+    }
+}
+
 pub fn passthrough_nullable_1_arg<I1: AccessType, O: ReturnType>(
     func: impl VectorizedFn1<I1, O>,
 ) -> impl VectorizedFn1<NullableType<I1>, NullableType<O>> {
     move |arg1, ctx| {
+        let on_scalars = matches!(arg1, Value::Scalar(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
             args_validity = &args_validity & validity;
@@ -885,7 +915,7 @@ pub fn passthrough_nullable_1_arg<I1: AccessType, O: ReturnType>(
         match arg1.value() {
             Some(arg1) => {
                 let out = func(arg1, ctx);
-                NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
+                passthrough_output(out, on_scalars, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
         }
@@ -896,6 +926,7 @@ pub fn passthrough_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>
     func: impl VectorizedFn2<I1, I2, O>,
 ) -> impl VectorizedFn2<NullableType<I1>, NullableType<I2>, NullableType<O>> {
     move |arg1, arg2, ctx| {
+        let on_scalars = matches!(arg1, Value::Scalar(_)) && matches!(arg2, Value::Scalar(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
@@ -906,7 +937,7 @@ pub fn passthrough_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>
         match (arg1.value(), arg2.value()) {
             (Some(arg1), Some(arg2)) => {
                 let out = func(arg1, arg2, ctx);
-                NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
+                passthrough_output(out, on_scalars, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
         }
@@ -917,6 +948,9 @@ pub fn passthrough_nullable_3_arg<I1: AccessType, I2: AccessType, I3: AccessType
     func: impl VectorizedFn3<I1, I2, I3, O>,
 ) -> impl VectorizedFn3<NullableType<I1>, NullableType<I2>, NullableType<I3>, NullableType<O>> {
     move |arg1, arg2, arg3, ctx| {
+        let on_scalars = matches!(arg1, Value::Scalar(_))
+            && matches!(arg2, Value::Scalar(_))
+            && matches!(arg3, Value::Scalar(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         args_validity = &args_validity & &arg3.validity(ctx.num_rows);
@@ -927,7 +961,7 @@ pub fn passthrough_nullable_3_arg<I1: AccessType, I2: AccessType, I3: AccessType
         match (arg1.value(), arg2.value(), arg3.value()) {
             (Some(arg1), Some(arg2), Some(arg3)) => {
                 let out = func(arg1, arg2, arg3, ctx);
-                NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
+                passthrough_output(out, on_scalars, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
         }
@@ -950,6 +984,10 @@ pub fn passthrough_nullable_4_arg<
     NullableType<O>,
 > {
     move |arg1, arg2, arg3, arg4, ctx| {
+        let on_scalars = matches!(arg1, Value::Scalar(_))
+            && matches!(arg2, Value::Scalar(_))
+            && matches!(arg3, Value::Scalar(_))
+            && matches!(arg4, Value::Scalar(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         args_validity = &args_validity & &arg3.validity(ctx.num_rows);
@@ -961,7 +999,7 @@ pub fn passthrough_nullable_4_arg<
         match (arg1.value(), arg2.value(), arg3.value(), arg4.value()) {
             (Some(arg1), Some(arg2), Some(arg3), Some(arg4)) => {
                 let out = func(arg1, arg2, arg3, arg4, ctx);
-                NullableType::<O>::wrap_value(out, args_validity, ctx.generics)
+                passthrough_output(out, on_scalars, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
         }
@@ -972,6 +1010,7 @@ pub fn combine_nullable_1_arg<I1: AccessType, O: ReturnType>(
     func: impl Fn(Value<I1>, &mut EvalContext) -> Value<NullableType<O>> + Copy + Send + Sync,
 ) -> impl VectorizedFn1<NullableType<I1>, NullableType<O>> {
     move |arg1, ctx| {
+        let on_scalars = matches!(arg1, Value::Scalar(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
             args_validity = &args_validity & validity;
@@ -980,7 +1019,7 @@ pub fn combine_nullable_1_arg<I1: AccessType, O: ReturnType>(
         match arg1.value() {
             Some(arg1) => {
                 let out = func(arg1, ctx);
-                NullableType::<O>::apply_validity(out, args_validity, ctx.generics)
+                combine_output(out, on_scalars, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
         }
@@ -991,6 +1030,7 @@ pub fn combine_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
     func: impl Fn(Value<I1>, Value<I2>, &mut EvalContext) -> Value<NullableType<O>> + Copy + Send + Sync,
 ) -> impl VectorizedFn2<NullableType<I1>, NullableType<I2>, NullableType<O>> {
     move |arg1, arg2, ctx| {
+        let on_scalars = matches!(arg1, Value::Scalar(_)) && matches!(arg2, Value::Scalar(_));
         let mut args_validity = arg1.validity(ctx.num_rows);
         args_validity = &args_validity & &arg2.validity(ctx.num_rows);
         if let Some(validity) = ctx.validity.as_ref() {
@@ -1000,7 +1040,7 @@ pub fn combine_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
         match (arg1.value(), arg2.value()) {
             (Some(arg1), Some(arg2)) => {
                 let out = func(arg1, arg2, ctx);
-                NullableType::<O>::apply_validity(out, args_validity, ctx.generics)
+                combine_output(out, on_scalars, args_validity, ctx.generics)
             }
             _ => Value::Scalar(None),
         }
