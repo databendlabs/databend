@@ -63,6 +63,8 @@ use crate::types::VectorScalar;
 use crate::types::any::AnyType;
 use crate::types::array::ArrayColumn;
 use crate::types::nullable::NullableColumn;
+use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
+use crate::utils::display::truncated_display;
 use crate::utils::filter_helper::FilterHelpers;
 use crate::utils::json_path_transform::PathStep;
 use crate::utils::json_path_transform::replace_at_locations;
@@ -317,7 +319,7 @@ impl<'a> Evaluator<'a> {
 
     /// Adds the expression to an error of evaluating it, like [`Self::run`] does.
     pub fn map_err(err: ErrorCode, expr: &Expr) -> ErrorCode {
-        let expr_str = format!("`{}`", expr.sql_display());
+        let expr_str = format!("`{}`", expr.error_display());
         if err.message().contains(expr_str.as_str()) {
             err
         } else {
@@ -368,7 +370,7 @@ impl<'a> Evaluator<'a> {
                     dest_type,
                     value,
                     validity,
-                    &|| expr.sql_display(),
+                    &|| expr.error_display(),
                     options,
                 )?
             }
@@ -394,7 +396,7 @@ impl<'a> Evaluator<'a> {
             }
 
             Expr::FunctionCall(call) => {
-                self.eval_common_call(call, validity, &|| expr.sql_display(), options)?
+                self.eval_common_call(call, validity, &|| expr.error_display(), options)?
             }
             Expr::LambdaFunctionCall(LambdaFunctionCall {
                 name,
@@ -1913,7 +1915,7 @@ impl<'a> Evaluator<'a> {
                 id.params(),
                 &args,
                 &function.signature.name,
-                &Expr::from(call.clone()).sql_display(),
+                &Expr::from(call.clone()).error_display(),
                 None,
             )?;
         }
@@ -1951,7 +1953,7 @@ impl<'a> Evaluator<'a> {
                     &col_type,
                     result,
                     None,
-                    &|| expr.sql_display(),
+                    &|| expr.error_display(),
                     &mut eval_options,
                 )?
                 .into_scalar()
@@ -2310,8 +2312,14 @@ impl<'a> Evaluator<'a> {
         };
 
         fn parse_path(path_str: &str) -> Result<JsonPath<'_>> {
-            parse_json_path(path_str.as_bytes())
-                .map_err(|_| ErrorCode::BadArguments(format!("Invalid JSON Path '{path_str}'")))
+            parse_json_path(path_str.as_bytes()).map_err(|_| {
+                // Bounded like a row error, as the path can be any size.
+                let message = truncated_display(
+                    &format_args!("Invalid JSON Path '{path_str}'"),
+                    MAX_ERROR_MESSAGE_CHARS,
+                );
+                ErrorCode::BadArguments(message)
+            })
         }
 
         // A constant path is parsed lazily on the first row that needs it, so
@@ -2527,7 +2535,7 @@ impl<'a> Evaluator<'a> {
                     dest_type,
                     value,
                     None,
-                    &|| expr.sql_display(),
+                    &|| expr.error_display(),
                     options,
                 )?;
                 Ok((value, dest_type.clone()))
@@ -2637,7 +2645,7 @@ impl<'a> Evaluator<'a> {
                         id.params(),
                         &args,
                         &function.signature.name,
-                        &expr.sql_display(),
+                        &expr.error_display(),
                         options.selection,
                     )?
                 }
