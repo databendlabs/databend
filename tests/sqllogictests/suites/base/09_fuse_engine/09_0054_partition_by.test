@@ -1430,6 +1430,14 @@ CREATE TABLE session_key(ts TIMESTAMP) PARTITION BY (date_trunc(week, ts))
 statement error depends on session settings
 CREATE TABLE session_key(v VARIANT) PARTITION BY (to_timestamp(v:ts))
 
+# The string key of a map access is cast to a timestamp in the session time zone.
+statement error depends on session settings
+CREATE TABLE session_key(m MAP(TIMESTAMP, INT)) PARTITION BY (m['2024-02-01'])
+
+# Other binding errors are reported as they are.
+statement error 1065
+CREATE TABLE session_key(ts TIMESTAMP) PARTITION BY (missing_column)
+
 # Reading a variant path does not depend on the session.
 statement ok
 CREATE TABLE variant_key(v VARIANT) PARTITION BY (v:region::STRING) ROW_PER_BLOCK=1000 BLOCK_PER_SEGMENT=1000

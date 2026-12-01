@@ -3076,17 +3076,23 @@ impl Binder {
                     timezone: &timezone,
                     data_type: &mut |expr| scalar_binder.bind(expr).ok().map(|(_, ty)| ty),
                 });
-                // The check runs before constant folding.
-                scalar_binder.set_require_context_independent(true);
-                let checked = scalar_binder.bind(&stored_key);
-                scalar_binder.set_require_context_independent(false);
-                if checked.is_err() {
+            }
+            // The check runs before constant folding.
+            scalar_binder.set_require_context_independent(require_context_independent);
+            let bound = scalar_binder.bind(&stored_key);
+            scalar_binder.set_require_context_independent(false);
+            let (table_key, _) = match bound {
+                Ok(bound) => bound,
+                // Only the check failed if the key binds without it.
+                Err(_)
+                    if require_context_independent && scalar_binder.bind(&stored_key).is_ok() =>
+                {
                     return Err(ErrorCode::InvalidClusterKeys(format!(
                         "{key_name} expression `{key_expr:#}` depends on session settings"
                     )));
                 }
-            }
-            let (table_key, _) = scalar_binder.bind(&stored_key)?;
+                Err(err) => return Err(err),
+            };
             if table_key.used_columns().len() != 1 || !table_key.evaluable() {
                 return Err(ErrorCode::InvalidClusterKeys(format!(
                     "{key_name} expression `{key_expr:#}` is invalid"
@@ -3094,6 +3100,14 @@ impl Binder {
             }
 
             let expr = table_key.as_expr()?;
+            // Also check the final expression, as runtime pruning does: binding may build
+            // calls without the check, such as `get` of a map access, and the casts that
+            // `as_expr` adds to their arguments.
+            if require_context_independent && !expr.is_context_independent(&BUILTIN_FUNCTIONS) {
+                return Err(ErrorCode::InvalidClusterKeys(format!(
+                    "{key_name} expression `{key_expr:#}` depends on session settings"
+                )));
+            }
             if !expr.is_deterministic(&BUILTIN_FUNCTIONS) {
                 return Err(ErrorCode::InvalidClusterKeys(format!(
                     "{key_name} expression `{key_expr:#}` is not deterministic"
