@@ -140,7 +140,8 @@ impl CastPlan {
     /// conversions conservative until their context independence is established.
     pub(crate) fn is_context_independent(&self, registry: &FunctionRegistry) -> bool {
         match &self.step {
-            CastStep::Identity => true,
+            // A NULL cast does not read the function context.
+            CastStep::Identity | CastStep::Null => true,
             CastStep::Function { call, value_call } => {
                 !registry.is_context_dependent(&call.id)
                     && !registry.is_context_dependent(&value_call.id)

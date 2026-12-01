@@ -1438,6 +1438,24 @@ CREATE TABLE session_key(m MAP(TIMESTAMP, INT)) PARTITION BY (m['2024-02-01'])
 statement error 1065
 CREATE TABLE session_key(ts TIMESTAMP) PARTITION BY (missing_column)
 
+# A NULL branch is cast to the result type, which does not read the session.
+statement ok
+CREATE TABLE null_branch_key(id INT) PARTITION BY (CASE WHEN id > 0 THEN id END)
+
+statement ok
+CREATE TABLE null_if_key(id INT) PARTITION BY (if(id > 0, id, NULL)) ROW_PER_BLOCK=1000 BLOCK_PER_SEGMENT=1000
+
+statement ok
+INSERT INTO null_if_key VALUES (1)
+
+statement ok
+INSERT INTO null_if_key VALUES (2)
+
+query T
+EXPLAIN SELECT id FROM null_if_key WHERE if(id > 0, id, NULL) = 2
+----
+<slt:ignore>range pruning: 2 to 1<slt:ignore>
+
 # Reading a variant path does not depend on the session.
 statement ok
 CREATE TABLE variant_key(v VARIANT) PARTITION BY (v:region::STRING) ROW_PER_BLOCK=1000 BLOCK_PER_SEGMENT=1000

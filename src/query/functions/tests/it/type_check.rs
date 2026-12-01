@@ -76,6 +76,13 @@ fn test_cast_plan_context_independence() {
             false,
         ),
         (DataType::String, DataType::Variant, false),
+        // A NULL cast, such as the implicit one of `if(c, id, NULL)`, reads no settings.
+        (
+            DataType::Null,
+            DataType::Number(NumberDataType::Int32).wrap_nullable(),
+            true,
+        ),
+        (DataType::Null, DataType::Timestamp.wrap_nullable(), true),
     ] {
         let arg = Expr::ColumnRef(ColumnRef {
             span: None,
