@@ -35,6 +35,7 @@ mod insert_multi_table;
 mod join_cardinality;
 mod late_split_aggregate;
 mod materialized_cte_distribution;
+mod materialized_cte_runtime_filter;
 mod mutation;
 mod non_broadcast;
 mod normalize_scalar;

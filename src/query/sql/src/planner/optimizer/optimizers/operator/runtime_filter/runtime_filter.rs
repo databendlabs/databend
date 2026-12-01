@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
 
+use super::cte::plan_cte_runtime_filters;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::ir::SExpr;
@@ -59,6 +63,11 @@ const PUSH_DOWN_RULES: [RuleID; 8] = [
 /// rewrite that join's conditions, so a join creates its own runtime filters
 /// only after the filters of the joins above it are placed.
 ///
+/// A predicate that reaches a `MaterializedCTERef` is recorded on that
+/// consumer. After the consumers of a CTE are planned, filters that cover every
+/// consumer become runtime filters on the producer (see [`plan_cte_runtime_filters`]),
+/// which are pushed into the producer the same way.
+///
 /// The physical hash join decides which filters are actually built.
 pub struct RuntimeFilterOptimizer {
     opt_ctx: Arc<OptimizerContext>,
@@ -72,6 +81,15 @@ impl RuntimeFilterOptimizer {
     }
 
     pub fn optimize_sync(&self, s_expr: SExpr) -> Result<SExpr> {
+        let enable_cte_filters = self
+            .opt_ctx
+            .get_table_ctx()
+            .get_settings()
+            .get_enable_materialized_cte_runtime_filter()?;
+        let mut ctes = HashMap::new();
+        if enable_cte_filters {
+            collect_ctes(&s_expr, &mut ctes)?;
+        }
         let mut rules = Vec::with_capacity(PUSH_DOWN_RULES.len());
         for rule_id in PUSH_DOWN_RULES {
             let rule = RuleFactory::create_rule(rule_id, self.opt_ctx.clone())?;
@@ -82,6 +100,8 @@ impl RuntimeFilterOptimizer {
         RuntimeFilterPlanner {
             opt_ctx: &self.opt_ctx,
             rules,
+            enable_cte_filters,
+            ctes: RefCell::new(ctes),
         }
         .optimize_expr(s_expr)
     }
@@ -90,17 +110,70 @@ impl RuntimeFilterOptimizer {
 struct RuntimeFilterPlanner<'a> {
     opt_ctx: &'a OptimizerContext,
     rules: Vec<RulePtr>,
+    enable_cte_filters: bool,
+    /// The `MaterializedCTE` expression of every CTE by name. A CTE is
+    /// replaced by its planned expression once its producer is planned.
+    ctes: RefCell<HashMap<String, SExpr>>,
 }
 
 impl RuntimeFilterPlanner<'_> {
     #[recursive::recursive]
     fn optimize_expr(&self, s_expr: SExpr) -> Result<SExpr> {
+        if self.enable_cte_filters
+            && matches!(s_expr.plan(), RelOperator::Sequence(_))
+            && matches!(s_expr.child(0)?.plan(), RelOperator::MaterializedCTE(_))
+        {
+            return self.optimize_sequence(s_expr);
+        }
         let s_expr = self.add_join_runtime_filters(s_expr)?;
         let mut children = Vec::with_capacity(s_expr.arity());
         for child in s_expr.children() {
             children.push(Arc::new(self.optimize_expr(child.clone())?));
         }
         Ok(s_expr.replace_children(children))
+    }
+
+    /// Plans the consumers of a CTE before its producer, so that the producer
+    /// receives the filters that cover every consumer before its own joins
+    /// create theirs.
+    fn optimize_sequence(&self, s_expr: SExpr) -> Result<SExpr> {
+        let cte_expr = s_expr.child(0)?;
+        let RelOperator::MaterializedCTE(cte) = cte_expr.plan() else {
+            unreachable!("checked by the caller");
+        };
+        let main = self.optimize_expr(s_expr.child(1)?.clone())?;
+
+        let mut cte = cte.clone();
+        cte.runtime_filters = plan_cte_runtime_filters(
+            &self.opt_ctx.get_metadata(),
+            self.opt_ctx.get_stat_context(),
+            &cte.cte_name,
+            &main,
+            &self.ctes.borrow(),
+        )?;
+        let mut producer = cte_expr.child(0)?.clone();
+        if !cte.runtime_filters.is_empty() {
+            let predicates = cte
+                .runtime_filters
+                .iter()
+                .map(|filter| runtime_filter_predicate(filter.id, filter.probe_key.clone()))
+                .collect();
+            producer = self.push_down(predicates, producer)?;
+            // A filter that reached no producer scan cannot drop a row.
+            let mut placed = HashSet::new();
+            collect_scan_filter_ids(&producer, &mut placed);
+            cte.runtime_filters
+                .retain(|filter| placed.contains(&filter.id));
+        }
+        let producer = self.optimize_expr(producer)?;
+
+        let cte_name = cte.cte_name.clone();
+        let cte_expr = SExpr::create_unary(
+            Arc::new(RelOperator::MaterializedCTE(cte)),
+            Arc::new(producer),
+        );
+        self.ctes.borrow_mut().insert(cte_name, cte_expr.clone());
+        Ok(s_expr.replace_children([Arc::new(cte_expr), Arc::new(main)]))
     }
 
     fn add_join_runtime_filters(&self, s_expr: SExpr) -> Result<SExpr> {
@@ -163,6 +236,19 @@ impl RuntimeFilterPlanner<'_> {
                     }
                 }
                 return Ok(child.replace_plan(Arc::new(RelOperator::Scan(scan))));
+            }
+            // A consumer keeps the filters for its producer.
+            RelOperator::MaterializedCTERef(cte_ref) if self.enable_cte_filters => {
+                let mut cte_ref = cte_ref.clone();
+                for predicate in predicates.iter() {
+                    if let Some((id, probe_key)) = as_runtime_filter_predicate(predicate) {
+                        cte_ref.runtime_filters.push(ScanRuntimeFilter {
+                            id,
+                            probe_key: probe_key.clone(),
+                        });
+                    }
+                }
+                return Ok(child.replace_plan(Arc::new(RelOperator::MaterializedCTERef(cte_ref))));
             }
             // Runtime filters commute with an ordinary filter, under the same conditions as
             // `RuleMergeFilter`.
@@ -228,6 +314,29 @@ impl RuntimeFilterPlanner<'_> {
         }
         Ok(wrap_filter(remaining, operator.replace_children(children)))
     }
+}
+
+/// Collects the ids of the runtime filters that reached a scan.
+#[recursive::recursive]
+fn collect_scan_filter_ids(s_expr: &SExpr, ids: &mut HashSet<usize>) {
+    if let RelOperator::Scan(scan) = s_expr.plan() {
+        ids.extend(scan.runtime_filters.iter().map(|filter| filter.id));
+    }
+    for child in s_expr.children() {
+        collect_scan_filter_ids(child, ids);
+    }
+}
+
+/// Collects the `MaterializedCTE` expression of every CTE by name.
+#[recursive::recursive]
+fn collect_ctes(s_expr: &SExpr, ctes: &mut HashMap<String, SExpr>) -> Result<()> {
+    if let RelOperator::MaterializedCTE(cte) = s_expr.plan() {
+        ctes.insert(cte.cte_name.clone(), s_expr.clone());
+    }
+    for child in s_expr.children() {
+        collect_ctes(child, ctes)?;
+    }
+    Ok(())
 }
 
 /// Join types whose probe side may drop rows that have no match on the build side.

@@ -190,6 +190,7 @@ impl Binder {
                 def: s_expr,
                 column_mapping,
                 stat_info: None,
+                runtime_filters: vec![],
             },
         )));
         Ok((s_expr, new_bind_context))

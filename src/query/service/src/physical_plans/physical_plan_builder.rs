@@ -549,6 +549,7 @@ mod tests {
             def: databend_common_sql::optimizer::ir::SExpr::create_leaf(DummyTableScan::new()),
             column_mapping: HashMap::new(),
             stat_info: None,
+            runtime_filters: vec![],
         });
         assert!(PhysicalPlanBuilder::requires_cte_column_collection(
             &cte_ref

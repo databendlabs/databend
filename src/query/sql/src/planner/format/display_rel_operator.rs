@@ -62,7 +62,7 @@ impl OperatorHumanizer<RelOperator> for DefaultOperatorHumanizer {
             RelOperator::ConstantTableScan(op) => constant_scan_to_format_tree(ids, op),
             RelOperator::UnionAll(op) => union_all_to_format_tree(ids, op),
             RelOperator::Mutation(op) => merge_into_to_format_tree(ids, op),
-            RelOperator::MaterializedCTE(op) => materialized_cte_to_format_tree(op),
+            RelOperator::MaterializedCTE(op) => materialized_cte_to_format_tree(ids, op),
             RelOperator::MaterializedCTERef(op) => materialized_cte_ref_to_format_tree(ids, op),
             RelOperator::DummyTableScan(_)
             | RelOperator::ProjectSet(_)
@@ -101,7 +101,7 @@ impl OperatorHumanizer<PhysicalRelOperator> for DefaultOperatorHumanizer {
             PhysicalRelOperator::ConstantTableScan(op) => constant_scan_to_format_tree(ids, op),
             PhysicalRelOperator::UnionAll(op) => union_all_to_format_tree(ids, op),
             PhysicalRelOperator::Mutation(op) => merge_into_to_format_tree(ids, op),
-            PhysicalRelOperator::MaterializedCTE(op) => materialized_cte_to_format_tree(op),
+            PhysicalRelOperator::MaterializedCTE(op) => materialized_cte_to_format_tree(ids, op),
             PhysicalRelOperator::MaterializedCTERef(op) => {
                 materialized_cte_ref_to_format_tree(ids, op)
             }
@@ -607,12 +607,30 @@ fn union_all_to_format_tree<I: IdHumanizer>(id_humanizer: &I, op: &UnionAll) -> 
     FormatTreeNode::with_children(format!("{:?}", op.rel_op()), children)
 }
 
-fn materialized_cte_to_format_tree(op: &MaterializedCTE) -> FormatTreeNode {
-    FormatTreeNode::with_children("MaterializedCTE".to_string(), vec![
+fn materialized_cte_to_format_tree<I: IdHumanizer>(
+    id_humanizer: &I,
+    op: &MaterializedCTE,
+) -> FormatTreeNode {
+    let mut children = vec![
         FormatTreeNode::new(format!("cte_name: {}", op.cte_name)),
         FormatTreeNode::new(format!("ref_count: {}", op.ref_count)),
         FormatTreeNode::new(format!("channel_size: {:?}", op.channel_size)),
-    ])
+    ];
+    if !op.runtime_filters.is_empty() {
+        children.push(FormatTreeNode::new(format!(
+            "runtime filters: [{}]",
+            op.runtime_filters
+                .iter()
+                .map(|rf| format!(
+                    "#{}: union of [{}] -> {}",
+                    rf.id,
+                    rf.sources.iter().map(|id| format!("#{id}")).join(", "),
+                    format_scalar(id_humanizer, &rf.probe_key)
+                ))
+                .join(", ")
+        )));
+    }
+    FormatTreeNode::with_children("MaterializedCTE".to_string(), children)
 }
 
 fn materialized_cte_ref_to_format_tree<I: IdHumanizer>(
@@ -638,11 +656,21 @@ fn materialized_cte_ref_to_format_tree<I: IdHumanizer>(
         })
         .join(", ");
 
-    FormatTreeNode::with_children("MaterializedCTERef".to_string(), vec![
+    let mut children = vec![
         FormatTreeNode::new(format!("cte_name: {}", op.cte_name)),
         FormatTreeNode::new(format!("output columns: [{}]", output_columns)),
         FormatTreeNode::new(format!("column mapping: [{}]", column_mapping)),
-    ])
+    ];
+    if !op.runtime_filters.is_empty() {
+        children.push(FormatTreeNode::new(format!(
+            "runtime filters: [{}]",
+            op.runtime_filters
+                .iter()
+                .map(|rf| format!("#{}: {}", rf.id, format_scalar(id_humanizer, &rf.probe_key)))
+                .join(", ")
+        )));
+    }
+    FormatTreeNode::with_children("MaterializedCTERef".to_string(), children)
 }
 
 fn merge_into_to_format_tree<I: IdHumanizer>(

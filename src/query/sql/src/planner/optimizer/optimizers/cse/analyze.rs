@@ -100,6 +100,7 @@ fn process_candidate_expressions(
             def: expr.clone(),
             column_mapping,
             stat_info: None,
+            runtime_filters: vec![],
         };
         let cte_ref_expr = Arc::new(SExpr::create_leaf(Arc::new(
             RelOperator::MaterializedCTERef(cte_ref),

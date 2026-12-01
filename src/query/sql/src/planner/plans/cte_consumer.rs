@@ -35,6 +35,7 @@ use crate::optimizer::ir::StatInfo;
 use crate::plans::Operator;
 use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
+use crate::plans::ScanRuntimeFilter;
 
 #[derive(Clone)]
 pub struct MaterializedCTERef {
@@ -43,6 +44,10 @@ pub struct MaterializedCTERef {
     pub def: SExpr,
     pub column_mapping: HashMap<Symbol, Symbol>,
     pub stat_info: Option<Arc<StatInfo>>,
+    /// Join runtime filters that reached this consumer, over its output
+    /// columns. They are never applied here; `RuntimeFilterOptimizer` turns
+    /// them into filters on the producer when every consumer has one.
+    pub runtime_filters: Vec<ScanRuntimeFilter>,
 }
 
 impl fmt::Debug for MaterializedCTERef {
@@ -59,6 +64,7 @@ impl fmt::Debug for MaterializedCTERef {
             .field("def", &self.def)
             .field("column_mapping", &column_mapping)
             .field("stat_info", &self.stat_info)
+            .field("runtime_filters", &self.runtime_filters)
             .finish()
     }
 }
@@ -69,6 +75,7 @@ impl PartialEq for MaterializedCTERef {
             && self.output_columns == other.output_columns
             && self.def == other.def
             && self.column_mapping == other.column_mapping
+            && self.runtime_filters == other.runtime_filters
     }
 }
 
