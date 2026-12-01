@@ -19,8 +19,6 @@
 //! with another tree type can apply the same decision to its own nodes. Only
 //! [`FoldRules::eval_constant`] takes an expression, which must be free of columns.
 
-use databend_common_column::bitmap::MutableBitmap;
-
 use super::monotonicity::calculate_monotonicity_domain;
 use super::monotonicity::is_monotonic;
 use crate::ColumnIndex;
@@ -36,7 +34,6 @@ use crate::cast_plan::CastCall;
 use crate::cast_plan::CastPlan;
 use crate::cast_plan::CastStep;
 use crate::cast_plan::resolve_cast_plan;
-use crate::evaluator::EvaluateOptions;
 use crate::evaluator::Evaluator;
 use crate::expression::ColumnRef;
 use crate::expression::Expr;
@@ -311,15 +308,8 @@ impl FoldRules {
         let evaluator = Evaluator::new(&block, func_ctx, fn_registry);
         // Without column references, the column index type can be changed freely.
         let projected_expr: Expr = expr.project_column_ref(|_| unreachable!()).ok()?;
-        // A failed evaluation is left for runtime, so collect row errors
-        // instead of rendering them: the message is discarded, and rendering
-        // it formats every argument and the whole expression.
-        let mut options = EvaluateOptions {
-            suppress_error: true,
-            ..EvaluateOptions::default()
-        };
-        match evaluator.partial_run(&projected_expr, None, &mut options, false) {
-            Ok(Value::Scalar(scalar)) if !has_error_rows(&options.errors) => Some(scalar),
+        match evaluator.run(&projected_expr) {
+            Ok(Value::Scalar(scalar)) => Some(scalar),
             _ => None,
         }
     }
@@ -563,12 +553,4 @@ fn needs_input<Index: ColumnIndex>(expr: &Expr<Index>) -> bool {
     let mut visitor = NeedsInput(false);
     visit_expr(expr, &mut visitor).unwrap();
     visitor.0
-}
-
-/// Whether suppressed evaluation reported an error for any row. An error
-/// channel may exist without failed rows, see `EvalContext::render_error`.
-fn has_error_rows(errors: &Option<(MutableBitmap, String)>) -> bool {
-    errors
-        .as_ref()
-        .is_some_and(|(valids, _)| valids.iter().any(|valid| !valid))
 }
