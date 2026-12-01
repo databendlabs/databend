@@ -1228,4 +1228,16 @@ mod tests {
         };
         assert_eq!(valids.iter().collect::<Vec<_>>(), vec![true, false, true]);
     }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the kernel must push one value for row 0")]
+    fn test_try_vectorize_rejects_a_kernel_that_pushes_no_value() {
+        let func_ctx = FunctionContext::default();
+        let mut ctx = eval_context(&func_ctx, Bitmap::new_constant(true, 2));
+        let input = Value::<BooleanType>::Column(Bitmap::new_constant(true, 2));
+        try_vectorize_with_builder_1_arg::<BooleanType, BooleanType, &str>(|_, _, _| Err("failed"))(
+            input, &mut ctx,
+        );
+    }
 }

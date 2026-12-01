@@ -1179,8 +1179,17 @@ mod tests {
     use super::EvalContext;
     use super::EvalErrors;
     use super::FunctionContext;
-    use super::error_to_null;
-    use crate::types::Int32Type;
+    use super::ScalarFunction;
+    use crate::FromData;
+    use crate::Scalar;
+    use crate::combine_nullable_1_arg;
+    use crate::function::function_factory::PassthroughNullable;
+    use crate::passthrough_nullable_1_arg;
+    use crate::scalar_evaluator;
+    use crate::types::AnyType;
+    use crate::types::Int64Type;
+    use crate::types::NullableType;
+    use crate::types::NumberScalar;
     use crate::values::Value;
 
     fn context(func_ctx: &FunctionContext, num_rows: usize) -> EvalContext<'_> {
@@ -1206,53 +1215,105 @@ mod tests {
         assert_eq!(ctx.errors, Some(EvalErrors::All("row".to_string())));
     }
 
-    /// An error of the whole call fails the rows that the call ran for.
-    #[test]
-    fn scoped_errors_of_the_whole_call() {
-        let all = || EvalErrors::All("error".to_string());
-        let active = Bitmap::from_iter([true, false, true]);
-        let Some(EvalErrors::Rows(valids, _)) = all().scoped(Some(&active), 3) else {
-            panic!("only the active rows fail");
-        };
-        assert_eq!(valids.iter().collect::<Vec<_>>(), vec![false, true, false]);
-
-        assert_eq!(all().scoped(None, 3), Some(all()));
-        assert_eq!(
-            all().scoped(Some(&Bitmap::new_constant(true, 3)), 3),
-            Some(all())
-        );
-        assert_eq!(all().scoped(Some(&Bitmap::new_constant(false, 3)), 3), None);
-        assert_eq!(all().scoped(None, 0), None);
+    fn failed_rows(ctx: &EvalContext) -> Vec<bool> {
+        (0..ctx.num_rows)
+            .map(|row| {
+                ctx.errors
+                    .as_ref()
+                    .is_some_and(|errors| errors.is_failed(row))
+            })
+            .collect()
     }
 
-    /// An error of the whole call is NULL for every active row, and takes the error out of the
-    /// call. The inactive rows may hold any value, so they are not told apart.
+    /// The driver of a call scopes an error of the whole call to the rows the call ran for,
+    /// which the nullable wrappers narrow to the rows that are not NULL, and restores the active
+    /// rows of the caller.
     #[test]
-    fn error_to_null_of_an_error_of_the_whole_call() {
+    fn call_function_scopes_errors_to_the_rows_that_ran() {
+        let wrappers: [(&str, Box<dyn ScalarFunction>); 3] = [
+            (
+                "PassthroughNullable",
+                Box::new(PassthroughNullable(
+                    |_: &[Value<AnyType>], ctx: &mut EvalContext| {
+                        ctx.set_all_error("error");
+                        Value::Scalar(Scalar::Number(NumberScalar::Int64(1)))
+                    },
+                )),
+            ),
+            (
+                "passthrough_nullable_1_arg",
+                scalar_evaluator(|args, ctx| {
+                    let arg = args[0].try_downcast::<NullableType<Int64Type>>().unwrap();
+                    passthrough_nullable_1_arg::<Int64Type, Int64Type>(|value, ctx| {
+                        ctx.set_all_error("error");
+                        value
+                    })(arg, ctx)
+                    .upcast()
+                }),
+            ),
+            (
+                "combine_nullable_1_arg",
+                scalar_evaluator(|args, ctx| {
+                    let arg = args[0].try_downcast::<NullableType<Int64Type>>().unwrap();
+                    combine_nullable_1_arg::<Int64Type, Int64Type>(|_, ctx| {
+                        ctx.set_all_error("error");
+                        Value::Scalar(Some(1))
+                    })(arg, ctx)
+                    .upcast()
+                }),
+            ),
+        ];
+        let scalar = || Value::Scalar(Scalar::Number(NumberScalar::Int64(10)));
+        let column = || Value::Column(Int64Type::from_opt_data(vec![Some(1), None, Some(3)]));
         let func_ctx = FunctionContext::default();
-        let failing = error_to_null(|value: Value<Int32Type>, ctx: &mut EvalContext| {
-            ctx.set_all_error("error");
-            value
-        });
-        for validity in [None, Some(Bitmap::from_iter([false, true, false]))] {
-            let mut ctx = context(&func_ctx, 3);
-            ctx.validity = validity.clone();
-            assert_eq!(failing(Value::Scalar(1), &mut ctx), Value::Scalar(None));
-            assert_eq!(ctx.errors, None);
-
-            let mut ctx = context(&func_ctx, 3);
-            ctx.validity = validity.clone();
-            let Value::Column(column) = failing(Value::Column(vec![1, 2, 3].into()), &mut ctx)
-            else {
-                unreachable!("a column call returns a column")
-            };
-            for row in 0..3 {
-                if validity.as_ref().is_none_or(|v| v.get_bit(row)) {
-                    assert_eq!(column.index(row), Some(None), "row {row}");
+        for (name, function) in &wrappers {
+            for (arg, not_null) in [(scalar(), [true; 3]), (column(), [true, false, true])] {
+                for validity in [
+                    None,
+                    Some(Bitmap::from_iter([false, true, true])),
+                    Some(Bitmap::new_constant(false, 3)),
+                ] {
+                    let mut ctx = context(&func_ctx, 3);
+                    ctx.validity = validity.clone();
+                    ctx.call_function(function.as_ref(), name, std::slice::from_ref(&arg));
+                    let expected = (0..3)
+                        .map(|row| {
+                            not_null[row] && validity.as_ref().is_none_or(|v| v.get_bit(row))
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(failed_rows(&ctx), expected, "{name}: {arg:?} {validity:?}");
+                    assert_eq!(ctx.validity, validity, "{name}");
                 }
             }
-            assert_eq!(ctx.errors, None);
+
+            let mut ctx = context(&func_ctx, 0);
+            ctx.call_function(function.as_ref(), name, &[scalar()]);
+            assert_eq!(
+                ctx.errors, None,
+                "{name}: a call without rows fails for none"
+            );
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "error of row 3 of 3 rows")]
+    fn set_error_rejects_a_row_out_of_the_call() {
+        let func_ctx = FunctionContext::default();
+        context(&func_ctx, 3).set_error(3, "error");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "on scalars reports the error of a row")]
+    fn call_function_rejects_a_row_error_of_a_call_on_scalars() {
+        let func_ctx = FunctionContext::default();
+        let function = scalar_evaluator(|_, ctx| {
+            ctx.set_error(0, "error");
+            Value::Scalar(Scalar::Null)
+        });
+        context(&func_ctx, 3)
+            .call_function(function.as_ref(), "fails", &[Value::Scalar(Scalar::Null)]);
     }
 
     fn rows(valids: MutableBitmap) -> Option<EvalErrors> {

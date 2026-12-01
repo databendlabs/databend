@@ -2691,3 +2691,40 @@ impl CheckStrictValue {
         DecimalDataType::from_value(value).unwrap().0.is_strict()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use databend_common_column::bitmap::MutableBitmap;
+
+    use super::merge_eval_errors;
+    use crate::EvalErrors;
+
+    fn rows(failed: &[bool], message: &str) -> Option<EvalErrors> {
+        Some(EvalErrors::Rows(
+            MutableBitmap::from_iter(failed.iter().map(|failed| !failed)),
+            message.to_string(),
+        ))
+    }
+
+    /// Merged errors fail the rows that failed in either, an error of the whole call fails all
+    /// of them, and the first message is kept.
+    #[test]
+    fn merge_eval_errors_keeps_every_failed_row() {
+        let all = |message: &str| Some(EvalErrors::All(message.to_string()));
+        for (target, source, expected) in [
+            (None, rows(&[true, false], "b"), rows(&[true, false], "b")),
+            (rows(&[true, false], "a"), None, rows(&[true, false], "a")),
+            (
+                rows(&[true, false, false], "a"),
+                rows(&[false, false, true], "b"),
+                rows(&[true, false, true], "a"),
+            ),
+            (rows(&[true, false], "a"), all("b"), all("a")),
+            (all("a"), rows(&[true, false], "b"), all("a")),
+        ] {
+            let mut merged = target;
+            merge_eval_errors(&mut merged, source);
+            assert_eq!(merged, expected);
+        }
+    }
+}
