@@ -1386,6 +1386,15 @@ SHOW CREATE TABLE pinned_not_null
 ----
 pinned_not_null <slt:ignore>PARTITION BY (CAST(to_date(ts, 'UTC') AS DATE NOT NULL))<slt:ignore>
 
+# Seconds since the epoch do not read the session.
+statement ok
+CREATE TABLE epoch_key(ts TIMESTAMP) PARTITION BY (to_unix_timestamp(ts) % 2, epoch(ts))
+
+query TT
+SHOW CREATE TABLE epoch_key
+----
+epoch_key <slt:ignore>PARTITION BY (to_unix_timestamp(ts) % 2, epoch(ts))<slt:ignore>
+
 statement ok
 CREATE TABLE pinned_alter(id INT, ts TIMESTAMP)
 

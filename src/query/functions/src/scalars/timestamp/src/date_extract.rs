@@ -501,6 +501,23 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
             ToNumberImpl::eval_date::<ToWeekOfYear>(val)
         }),
     );
+    // timestamp: seconds since the epoch are read from UTC microseconds, not the session.
+    registry.register_1_arg::<TimestampType, Int64Type, _>(
+        "to_unix_timestamp",
+        |_, _| FunctionDomain::Full,
+        |val, _| val.div_euclid(MICROS_PER_SEC),
+    );
+    registry.register_1_arg::<TimestampType, Float64Type, _>(
+        "epoch",
+        |_, domain| {
+            FunctionDomain::Domain(SimpleDomain::<F64> {
+                min: (domain.min as f64 / 1_000_000f64).into(),
+                max: (domain.max as f64 / 1_000_000f64).into(),
+            })
+        },
+        |val, _| (val as f64 / 1_000_000f64).into(),
+    );
+
     // timestamp: calendar fields are read in the session time zone.
     registry.register_context_dependent(register_timestamp);
 
@@ -597,23 +614,6 @@ fn register_timestamp(registry: &mut FunctionRegistry) {
         |_, _| FunctionDomain::Full,
         |val, ctx| ToNumberImpl::eval_timestamp::<ToWeekOfYear>(val, &ctx.func_ctx.tz),
     );
-    registry.register_1_arg::<TimestampType, Int64Type, _>(
-        "to_unix_timestamp",
-        |_, _| FunctionDomain::Full,
-        |val, _| val.div_euclid(MICROS_PER_SEC),
-    );
-
-    registry.register_1_arg::<TimestampType, Float64Type, _>(
-        "epoch",
-        |_, domain| {
-            FunctionDomain::Domain(SimpleDomain::<F64> {
-                min: (domain.min as f64 / 1_000_000f64).into(),
-                max: (domain.max as f64 / 1_000_000f64).into(),
-            })
-        },
-        |val, _| (val as f64 / 1_000_000f64).into(),
-    );
-
     registry.register_passthrough_nullable_1_arg::<TimestampType, UInt8Type, _>(
         "to_hour",
         |_, _| FunctionDomain::Full,
