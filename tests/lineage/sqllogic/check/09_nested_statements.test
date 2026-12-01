@@ -1,0 +1,45 @@
+# Nested statement coverage corresponds to setup/09_nested_statements.test.
+
+query ITTTT
+SELECT distance, source_object_database, source_object_name, target_object_database, target_object_name
+FROM get_lineage('lineage_history_nested.immediate_stmt_dst', 'TABLE', 'UPSTREAM', 1)
+----
+1 lineage_history_nested src lineage_history_nested immediate_stmt_dst
+
+query ISS rowsort
+SELECT distance, source_column_name, target_column_name
+FROM get_lineage('lineage_history_nested.script_dst', 'COLUMN', 'UPSTREAM', 1)
+----
+1 a x
+1 b y
+
+# Statements after the first one in a script are recorded too, and chain across the script.
+query ITSTS rowsort
+SELECT distance, source_object_name, source_column_name, target_object_name, target_column_name
+FROM get_lineage('lineage_history_nested.script_ctas_dst.z', 'COLUMN', 'UPSTREAM', 2)
+----
+1 script_dst x script_ctas_dst z
+1 script_dst y script_ctas_dst z
+2 src a script_dst x
+2 src b script_dst y
+
+query ISS
+SELECT distance, source_column_name, target_column_name
+FROM get_lineage('lineage_history_nested.procedure_dst.x', 'COLUMN', 'UPSTREAM', 1)
+----
+1 b x
+
+# The process of a nested edge is the statement itself rather than the outer EXECUTE IMMEDIATE or
+# CALL, so each edge names the statement that wrote its target.
+query TTB
+SELECT target_name, lineage_kind, query_info['query_text']::STRING LIKE 'INSERT INTO%'
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name IN ('script_dst', 'procedure_dst')
+ORDER BY target_name
+----
+procedure_dst DML 1
+script_dst DML 1
+
+statement ok
+DROP DATABASE lineage_history_nested

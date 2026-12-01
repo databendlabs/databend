@@ -242,6 +242,8 @@ async fn build_pipeline_before_execute(
     if build_res.main_pipeline.is_empty() {
         if hooks.log_finished {
             log_query_finished(&ctx, None);
+        }
+        if hooks.log_lineage {
             log_query_lineage(&ctx);
         }
         return Ok(BuiltPipeline::Finished(Box::pin(DataBlockStream::create(

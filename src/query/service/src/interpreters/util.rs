@@ -160,8 +160,12 @@ impl Client for ScriptClient {
         let plan = planner.plan_stmt(&extras.statement, false).await?;
 
         let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
+        // Each script statement is a query of its own, so it emits its own lineage.
         let stream = interpreter
-            .execute_with_hooks(ctx.clone(), QueryFinishHooks::nested_with_hooks())
+            .execute_with_hooks(
+                ctx.clone(),
+                QueryFinishHooks::nested_with_hooks().with_lineage(),
+            )
             .await?;
         let blocks = stream.try_collect::<Vec<_>>().await?;
         let mut schema = plan.schema();

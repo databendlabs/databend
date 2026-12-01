@@ -765,7 +765,15 @@ impl TaskService {
 
         match &task.task_sql {
             TaskSql::Sql(sql) => {
-                task_service.execute_sql_in_context(context, sql).await?;
+                // The task body is a user statement, so it emits lineage like a script
+                // statement does. Task bookkeeping SQL keeps lineage off.
+                task_service
+                    .execute_sql_in_context(
+                        context,
+                        sql,
+                        QueryFinishHooks::nested_with_hooks().with_lineage(),
+                    )
+                    .await?;
             }
             TaskSql::Script(sqls) => {
                 task_service
@@ -853,7 +861,11 @@ impl TaskService {
         };
         let context = task_service.create_task_context(user.clone(), task).await?;
         let result = task_service
-            .execute_sql_in_context(context, &format!("SELECT {when_condition}"))
+            .execute_sql_in_context(
+                context,
+                &format!("SELECT {when_condition}"),
+                QueryFinishHooks::nested_with_hooks(),
+            )
             .await?;
         Ok(result
             .first()
@@ -1393,13 +1405,15 @@ WHERE ta.task_name = {task_name}
 
     async fn execute_sql(&self, other_user: Option<UserInfo>, sql: &str) -> Result<Vec<DataBlock>> {
         let context = self.create_context(other_user).await?;
-        self.execute_sql_in_context(context, sql).await
+        self.execute_sql_in_context(context, sql, QueryFinishHooks::nested_with_hooks())
+            .await
     }
 
     async fn execute_sql_in_context(
         &self,
         context: Arc<QueryContext>,
         sql: &str,
+        hooks: QueryFinishHooks,
     ) -> Result<Vec<DataBlock>> {
         let mut planner = Planner::new_with_query_executor(
             context.clone(),
@@ -1409,9 +1423,7 @@ WHERE ta.task_name = {task_name}
         );
         let (plan, _) = planner.plan_sql(sql).await?;
         let executor = InterpreterFactory::get(context.clone(), &plan).await?;
-        let stream = executor
-            .execute_with_hooks(context, QueryFinishHooks::nested_with_hooks())
-            .await?;
+        let stream = executor.execute_with_hooks(context, hooks).await?;
         stream.try_collect::<Vec<DataBlock>>().await
     }
 
