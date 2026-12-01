@@ -1107,6 +1107,55 @@ enum SqlStyle {
     /// For text that is stored and parsed again: every constant rebinds to the same
     /// value.
     RoundTrip,
+    /// For error messages: like `Display`, with each constant cut to
+    /// [`MAX_ERROR_ARG_CHARS`] characters, so a huge literal or folded value
+    /// is never fully rendered.
+    Error,
+}
+
+/// The most characters of an argument or constant shown in an error message.
+pub(crate) const MAX_ERROR_ARG_CHARS: usize = 256;
+
+/// Formats `value` for an error message, keeping the first
+/// [`MAX_ERROR_ARG_CHARS`] characters and appending `...` when it is longer.
+/// Formatting stops at the limit, so a huge argument is never fully rendered.
+pub(crate) fn truncated_display(value: &impl Display) -> String {
+    struct Truncated {
+        buf: String,
+        remaining: usize,
+        truncated: bool,
+    }
+
+    impl Write for Truncated {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            match s.char_indices().nth(self.remaining) {
+                Some((idx, _)) => {
+                    self.buf.push_str(&s[..idx]);
+                    self.remaining = 0;
+                    self.truncated = true;
+                    // Stop the `Display` impl from formatting the rest.
+                    Err(std::fmt::Error)
+                }
+                None => {
+                    self.buf.push_str(s);
+                    self.remaining -= s.chars().count();
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    let mut out = Truncated {
+        buf: String::new(),
+        remaining: MAX_ERROR_ARG_CHARS,
+        truncated: false,
+    };
+    // The only error comes from reaching the limit.
+    let _ = out.write_fmt(format_args!("{value}"));
+    if out.truncated {
+        out.buf.push_str("...");
+    }
+    out.buf
 }
 
 impl<Index: ColumnIndex> Expr<Index> {
@@ -1115,6 +1164,12 @@ impl<Index: ColumnIndex> Expr<Index> {
     /// value; use [`Expr::to_sql_string`] for text that is parsed again.
     pub fn sql_display(&self) -> String {
         self.write_sql(SqlStyle::Display)
+    }
+
+    /// Renders the expression for an error message: like [`Expr::sql_display`],
+    /// with each constant cut to [`MAX_ERROR_ARG_CHARS`] characters.
+    pub fn error_display(&self) -> String {
+        self.write_sql(SqlStyle::Error)
     }
 
     /// Renders the expression as SQL that parses and binds back to the same constants,
@@ -1167,13 +1222,21 @@ impl<Index: ColumnIndex> Expr<Index> {
             match (style, scalar) {
                 (SqlStyle::RoundTrip, _) => SqlScalar(&scalar.as_ref()).to_string(),
                 (SqlStyle::Display, s @ Scalar::Binary(_)) => format!("from_hex('{s}')::string"),
-                (SqlStyle::Display, Scalar::Number(NumberScalar::Float32(v))) if !v.is_finite() => {
+                (SqlStyle::Error, s @ Scalar::Binary(_)) => {
+                    format!("from_hex('{}')::string", truncated_display(s))
+                }
+                (SqlStyle::Display | SqlStyle::Error, Scalar::Number(NumberScalar::Float32(v)))
+                    if !v.is_finite() =>
+                {
                     write_sql_float_string(**v as f64, "Float32")
                 }
-                (SqlStyle::Display, Scalar::Number(NumberScalar::Float64(v))) if !v.is_finite() => {
+                (SqlStyle::Display | SqlStyle::Error, Scalar::Number(NumberScalar::Float64(v)))
+                    if !v.is_finite() =>
+                {
                     write_sql_float_string(**v, "Float64")
                 }
                 (SqlStyle::Display, other) => other.as_ref().to_string(),
+                (SqlStyle::Error, other) => truncated_display(&other.as_ref()),
             }
         }
 

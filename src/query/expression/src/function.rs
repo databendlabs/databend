@@ -50,6 +50,7 @@ use crate::property::Domain;
 use crate::property::FunctionProperty;
 use crate::type_check::try_unify_signature;
 use crate::types::*;
+use crate::utils::display::truncated_display;
 use crate::values::Value;
 
 pub mod comparison;
@@ -996,7 +997,7 @@ impl EvalContext<'_> {
 
         let args = args
             .iter()
-            .map(|arg| arg.index(first_error_row).unwrap().to_string())
+            .map(|arg| truncated_display(&arg.index(first_error_row).unwrap()))
             .join(", ");
 
         let err_msg = if params.is_empty() {
