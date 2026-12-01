@@ -1524,6 +1524,8 @@ fn register_array_aggr(registry: &mut FunctionRegistry) {
 }
 
 /// Pushes the values from `start` up to `end`, exclusive, by `step`, as the `range` function.
+/// The values are written into the output in place, so the largest allowed range holds its values
+/// once.
 fn push_range(
     start: i64,
     end: i64,
@@ -1531,10 +1533,10 @@ fn push_range(
     output: &mut ArrayColumnBuilder<NumberType<i64>>,
 ) -> std::result::Result<(), String> {
     const MAX: u64 = 500000000;
-    let values = if step == 0 {
+    let result = if step == 0 {
         Err("step cannot be zero".to_string())
     } else if (step > 0 && start >= end) || (step < 0 && start <= end) {
-        Ok(vec![])
+        Ok(())
     } else {
         let len = start.abs_diff(end).div_ceil(step.unsigned_abs());
         if len > MAX {
@@ -1544,26 +1546,18 @@ fn push_range(
                 MAX, len
             ))
         } else {
-            let mut vals = Vec::with_capacity(len as usize);
+            output.builder.reserve(len as usize);
             let mut num = start;
             while (step > 0 && num < end) || (step < 0 && num > end) {
-                vals.push(num);
+                output.builder.push(num);
                 let Some(next) = num.checked_add(step) else {
                     break;
                 };
                 num = next;
             }
-            Ok(vals)
-        }
-    };
-    match values {
-        Ok(values) => {
-            output.push(values.into());
             Ok(())
         }
-        Err(err) => {
-            output.push(vec![].into());
-            Err(err)
-        }
-    }
+    };
+    output.commit_row();
+    result
 }
