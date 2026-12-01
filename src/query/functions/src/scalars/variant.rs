@@ -82,12 +82,12 @@ use databend_common_expression::with_number_mapped_type;
 use databend_common_io::Interval;
 use databend_common_timezone::components_from_timestamp;
 use jsonb::OwnedJsonb;
+use jsonb::ParseOptions;
 use jsonb::RawJsonb;
 use jsonb::Value as JsonbValue;
 use jsonb::jsonpath::parse_json_path;
 use jsonb::keypath::parse_key_paths;
 use jsonb::parse_owned_jsonb;
-use jsonb::parse_owned_jsonb_with_buf;
 
 pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("to_string", &["json_to_string"]);
@@ -119,23 +119,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 output.commit_row();
                 return;
             }
-            if !ctx.func_ctx.enable_parse_json_variant_reparse {
-                output.put_slice(s);
-                output.commit_row();
-                return;
-            }
-            // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
-            // then parse.
-            let val = RawJsonb::new(s).to_string();
-            if let Err(err) = parse_owned_jsonb_with_buf(val.as_bytes(), &mut output.data) {
-                if ctx.func_ctx.disable_variant_check {
-                    // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
-                    output.put_slice(JSONB_NULL);
-                } else {
-                    ctx.set_error(output.len(), err.to_string());
-                }
-            }
-            output.commit_row();
+            reparse_variant(s, ParseOptions::new(), output, ctx);
         }),
     );
 
@@ -149,16 +133,34 @@ pub fn register(registry: &mut FunctionRegistry) {
                 output.commit_row();
                 return;
             }
-            if let Err(err) = parse_owned_jsonb_with_buf(s.as_bytes(), &mut output.data) {
-                if ctx.func_ctx.disable_variant_check {
-                    // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
-                    output.put_slice(JSONB_NULL);
-                } else {
-                    ctx.set_error(output.len(), err.to_string());
-                }
-            }
-            output.commit_row();
+            parse_json_text(s.as_bytes(), ParseOptions::new(), output, ctx);
         }),
+    );
+
+    registry.register_passthrough_nullable_2_arg::<StringType, StringType, VariantType, _, _>(
+        "parse_json",
+        |_, _, _| FunctionDomain::MayThrow,
+        |val, parameter, ctx| {
+            let is_constant = parameter.as_scalar().is_some();
+            vectorize_with_builder_2_arg::<StringType, StringType, VariantType>(
+                move |s, parameter, output, ctx| {
+                    if let Some(validity) = &ctx.validity
+                        && !validity.get_bit(output.len())
+                    {
+                        output.commit_row();
+                        return;
+                    }
+                    match json_parse_options("parse_json", parameter, is_constant) {
+                        Ok(options) => parse_json_text(s.as_bytes(), options, output, ctx),
+                        Err(err) => {
+                            ctx.set_error(output.len(), err);
+                            output.put_slice(JSONB_NULL);
+                            output.commit_row();
+                        }
+                    }
+                },
+            )(val, parameter, ctx)
+        },
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, VariantType, _, _>(
@@ -171,20 +173,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 output.push_null();
                 return;
             }
-            if !ctx.func_ctx.enable_parse_json_variant_reparse {
-                output.push(s);
-                return;
-            }
-            // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
-            // then parse.
-            let val = RawJsonb::new(s).to_string();
-            match parse_owned_jsonb_with_buf(val.as_bytes(), &mut output.builder.data) {
-                Ok(_) => {
-                    output.validity.push(true);
-                    output.builder.commit_row();
-                }
-                Err(_) => output.push_null(),
-            }
+            try_reparse_variant(s, ParseOptions::new(), output, ctx);
         }),
     );
 
@@ -198,14 +187,34 @@ pub fn register(registry: &mut FunctionRegistry) {
                 output.push_null();
                 return;
             }
-            match parse_owned_jsonb_with_buf(s.as_bytes(), &mut output.builder.data) {
-                Ok(_) => {
-                    output.validity.push(true);
-                    output.builder.commit_row();
-                }
-                Err(_) => output.push_null(),
-            }
+            try_parse_json_text(s.as_bytes(), ParseOptions::new(), output);
         }),
+    );
+
+    // An invalid parameter fails even in `try_parse_json`, as in Snowflake.
+    registry.register_combine_nullable_2_arg::<StringType, StringType, VariantType, _, _>(
+        "try_parse_json",
+        |_, _, _| FunctionDomain::MayThrow,
+        |val, parameter, ctx| {
+            let is_constant = parameter.as_scalar().is_some();
+            vectorize_with_builder_2_arg::<StringType, StringType, NullableType<VariantType>>(
+                move |s, parameter, output, ctx| {
+                    if let Some(validity) = &ctx.validity
+                        && !validity.get_bit(output.len())
+                    {
+                        output.push_null();
+                        return;
+                    }
+                    match json_parse_options("try_parse_json", parameter, is_constant) {
+                        Ok(options) => try_parse_json_text(s.as_bytes(), options, output),
+                        Err(err) => {
+                            ctx.set_error(output.len(), err);
+                            output.push_null();
+                        }
+                    }
+                },
+            )(val, parameter, ctx)
+        },
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, StringType, _, _>(
@@ -1768,6 +1777,23 @@ pub fn register(registry: &mut FunctionRegistry) {
         }),
     );
 
+    // Unlike `to_string`, a JSON string keeps its quotes and a JSON null is
+    // the text `null`, so the result is JSON text that `parse_json` reads back.
+    registry.register_passthrough_nullable_1_arg::<VariantType, StringType, _>(
+        "to_json",
+        |_, _| FunctionDomain::Full,
+        vectorize_with_builder_1_arg::<VariantType, StringType>(|val, output, ctx| {
+            if let Some(validity) = &ctx.validity
+                && !validity.get_bit(output.len())
+            {
+                output.commit_row();
+                return;
+            }
+            output.put_str(&RawJsonb::new(val).to_string());
+            output.commit_row();
+        }),
+    );
+
     registry.register_passthrough_nullable_1_arg(
         "json_strip_nulls",
         |_, _| FunctionDomain::MayThrow,
@@ -2967,6 +2993,99 @@ pub fn register(registry: &mut FunctionRegistry) {
             }
         })
         .register();
+}
+
+/// The parse options for the `parameter` argument of `parse_json` and
+/// `try_parse_json`: `'s'`, the default, rejects a duplicate object key, and
+/// `'d'` keeps the last value of a duplicate key. As in Snowflake, the
+/// parameter must be a constant and is case-sensitive.
+fn json_parse_options(
+    func_name: &str,
+    parameter: &str,
+    is_constant: bool,
+) -> std::result::Result<ParseOptions, String> {
+    if !is_constant {
+        return Err(format!(
+            "argument `parameter` to function {func_name} needs to be constant"
+        ));
+    }
+    match parameter {
+        "s" => Ok(ParseOptions::new()),
+        "d" => Ok(ParseOptions::new().allow_duplicate_keys(true)),
+        _ => Err(format!(
+            "invalid parameter '{parameter}' to function {func_name}, expected 's' or 'd'"
+        )),
+    }
+}
+
+/// Parses JSON text into a row of `output`. A failure is a row error, or JSON
+/// null when variant checks are disabled.
+fn parse_json_text(
+    s: &[u8],
+    options: ParseOptions,
+    output: &mut BinaryColumnBuilder,
+    ctx: &mut EvalContext,
+) {
+    if let Err(err) = options.parse_owned_jsonb_with_buf(s, &mut output.data) {
+        if ctx.func_ctx.disable_variant_check {
+            // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
+            output.put_slice(JSONB_NULL);
+        } else {
+            ctx.set_error(output.len(), err.to_string());
+        }
+    }
+    output.commit_row();
+}
+
+/// `parse_json` of a variant: the value is kept, unless reparsing is enabled.
+fn reparse_variant(
+    s: &[u8],
+    options: ParseOptions,
+    output: &mut BinaryColumnBuilder,
+    ctx: &mut EvalContext,
+) {
+    if !ctx.func_ctx.enable_parse_json_variant_reparse {
+        output.put_slice(s);
+        output.commit_row();
+        return;
+    }
+    // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
+    // then parse.
+    let val = RawJsonb::new(s).to_string();
+    parse_json_text(val.as_bytes(), options, output, ctx);
+}
+
+/// Parses JSON text into a row of `output`, or pushes NULL on failure.
+fn try_parse_json_text(
+    s: &[u8],
+    options: ParseOptions,
+    output: &mut NullableColumnBuilder<VariantType>,
+) {
+    match options.parse_owned_jsonb_with_buf(s, &mut output.builder.data) {
+        Ok(_) => {
+            output.validity.push(true);
+            output.builder.commit_row();
+        }
+        Err(_) => output.push_null(),
+    }
+}
+
+/// `try_parse_json` of a variant: the value is kept, unless reparsing is
+/// enabled.
+fn try_reparse_variant(
+    s: &[u8],
+    options: ParseOptions,
+    output: &mut NullableColumnBuilder<VariantType>,
+    ctx: &EvalContext,
+) {
+    if !ctx.func_ctx.enable_parse_json_variant_reparse {
+        output.push(s);
+        return;
+    }
+    // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
+    // then parse.
+    let val = RawJsonb::new(s).to_string();
+    try_parse_json_text(val.as_bytes(), options, output);
 }
 
 /// Whether encoding a value in `domain` as JSONB can exceed the JSONB limits.

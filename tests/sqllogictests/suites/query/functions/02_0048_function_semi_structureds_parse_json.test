@@ -116,12 +116,8 @@ statement error 1065
 select parse_json()
 
 
-statement error 1065
+statement error 1006
 select parse_json('a', 'aa')
-
-
-statement error 1065
-select get(parse_json('a', 'aa'))
 
 query T
 select '==try_parse_json=='
@@ -298,6 +294,114 @@ select parse_json(v) = v and try_parse_json(v) = v from t4 where v is not null
 
 statement ok
 unset enable_parse_json_variant_reparse
+
+# The optional parameter: 's' rejects duplicate keys, 'd' keeps the last value.
+statement error 1006
+select parse_json('{"a":1,"b":2,"a":3}')
+
+statement error 1006
+select parse_json('{"a":1,"b":2,"a":3}', 's')
+
+query T
+select parse_json('{"a":1,"b":2,"a":3}', 'd')
+----
+{"a":3,"b":2}
+
+query T
+select parse_json('{"a":{"x":1,"x":2},"b":[{"k":1,"k":2}]}', 'd')
+----
+{"a":{"x":2},"b":[{"k":2}]}
+
+query T
+select parse_json(NULL, 'd')
+----
+NULL
+
+statement error 1006
+select parse_json('{"a":1}', 'D')
+
+statement error 1006
+select parse_json('{"a":1}', '')
+
+query T
+select try_parse_json('{"a":1,"b":2,"a":3}')
+----
+NULL
+
+query T
+select try_parse_json('{"a":1,"b":2,"a":3}', 'd')
+----
+{"a":3,"b":2}
+
+query T
+select try_parse_json('not json', 'd')
+----
+NULL
+
+statement error 1006
+select try_parse_json('{"a":1}', 'x')
+
+statement ok
+CREATE TABLE t5(s STRING, p STRING)
+
+statement ok
+INSERT INTO t5 VALUES ('{"a":1,"a":2}', 'd'), ('[1,2]', 's')
+
+query T
+select parse_json(s, 'd') from t5 order by s
+----
+[1,2]
+{"a":2}
+
+statement error 1006
+select parse_json(s, p) from t5
+
+statement error 1006
+select try_parse_json(s, p) from t5
+
+query T
+select parse_json(to_string(to_variant('{"a":1,"a":2}')), 'd')
+----
+{"a":2}
+
+query T
+select try_parse_json(to_string(to_variant('{"a":1,"a":2}')))
+----
+NULL
+
+statement ok
+CREATE TABLE t6(v VARIANT)
+
+statement ok
+INSERT INTO t6 SELECT to_variant(s) FROM t5
+
+query TT
+select v, parse_json(to_string(v), 'd') from t6 order by to_string(v)
+----
+"[1,2]" [1,2]
+"{\"a\":1,\"a\":2}" {"a":2}
+
+# to_json returns JSON text, which parse_json reads back.
+query TTTT
+select to_json(NULL), to_json(parse_json('null')), to_json(to_variant('null')), to_json(parse_json('"abc"'))
+----
+NULL null "null" "abc"
+
+query TT
+select to_string(parse_json('"abc"')), to_string(parse_json('null'))
+----
+abc NULL
+
+query T
+select to_json(parse_json('{"b":1,"a":[1,"x",null,{"c":true}]}'))
+----
+{"a":[1,"x",null,{"c":true}],"b":1}
+
+query B
+select parse_json(to_json(v)) = v from (select parse_json(s, 'd') as v from t5)
+----
+1
+1
 
 statement ok
 DROP DATABASE db1
