@@ -14,6 +14,7 @@
 
 mod column_hash;
 mod deletion_accumulator;
+mod key_range;
 mod replace_into_mutator;
 mod replace_into_operation_agg;
 

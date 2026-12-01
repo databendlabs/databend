@@ -265,5 +265,15 @@ select min(k), max(k) from t_added;
 ----
 7 7
 
+# REPLACE finds the row that reads as the default.
+statement ok
+replace into t_added on (k) values (99, 7);
+
+query II
+select id, k from t_added order by id;
+----
+2 NULL
+99 7
+
 statement ok
 drop database db_column_statistics_null_bounds;
