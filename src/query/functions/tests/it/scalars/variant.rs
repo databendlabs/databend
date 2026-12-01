@@ -148,6 +148,7 @@ fn test_parse_json(file: &mut impl Write) {
     run_ast(file, "parse_json('{ 123 :\"val\" }')", &[]);
 
     // the duplicate key parameter
+    run_ast(file, "parse_json(NULL, 'd')", &[]);
     run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'd')", &[]);
     run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 's')", &[]);
     run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'D')", &[]);
@@ -202,6 +203,7 @@ fn test_try_parse_json(file: &mut impl Write) {
     )]);
 
     // the duplicate key parameter
+    run_ast(file, "try_parse_json(NULL, 'x')", &[]);
     run_ast(
         file,
         "try_parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'd')",
@@ -1197,6 +1199,9 @@ fn test_json_pretty(file: &mut impl Write) {
 
 fn test_to_json(file: &mut impl Write) {
     run_ast(file, "to_json(NULL)", &[]);
+    // A date, timestamp or binary value is written as a JSON string.
+    run_ast(file, "to_json(to_variant(to_date('2024-01-02')))", &[]);
+    run_ast(file, "to_json(to_variant(from_hex('616263')))", &[]);
     run_ast(file, "to_json(parse_json('-1.25'))", &[]);
     run_ast(file, "to_json(parse_json('\"a\\\\nb测试\"'))", &[]);
     run_ast(file, "to_json(parse_json('[1, \"a\", null]'))", &[]);

@@ -137,29 +137,52 @@ pub fn register(registry: &mut FunctionRegistry) {
         }),
     );
 
-    registry.register_passthrough_nullable_2_arg::<StringType, StringType, VariantType, _, _>(
+    // The two-argument forms handle NULL input themselves, so the parameter is
+    // checked even when every input is NULL. A NULL parameter matches no
+    // signature.
+    registry.register_2_arg_core::<StringType, StringType, VariantType, _, _>(
         "parse_json",
         |_, _, _| FunctionDomain::MayThrow,
         |val, parameter, ctx| {
-            let is_constant = parameter.as_scalar().is_some();
-            vectorize_with_builder_2_arg::<StringType, StringType, VariantType>(
-                move |s, parameter, output, ctx| {
-                    if let Some(validity) = &ctx.validity
-                        && !validity.get_bit(output.len())
-                    {
-                        output.commit_row();
-                        return;
-                    }
-                    match json_parse_options("parse_json", parameter, is_constant) {
-                        Ok(options) => parse_json_text(s.as_bytes(), options, output, ctx),
-                        Err(err) => {
-                            ctx.set_error(output.len(), err);
-                            output.put_slice(JSONB_NULL);
-                            output.commit_row();
+            let options = parse_json_parameter("parse_json", &parameter, ctx);
+            vectorize_with_builder_1_arg::<StringType, VariantType>(move |s, output, ctx| {
+                if let Some(validity) = &ctx.validity
+                    && !validity.get_bit(output.len())
+                {
+                    output.commit_row();
+                    return;
+                }
+                parse_json_text(s.as_bytes(), options, output, ctx);
+            })(val, ctx)
+        },
+    );
+
+    registry.register_2_arg_core::<
+        NullableType<StringType>,
+        StringType,
+        NullableType<VariantType>,
+        _,
+        _,
+    >(
+        "parse_json",
+        |_, _, _| FunctionDomain::MayThrow,
+        |val, parameter, ctx| {
+            let options = parse_json_parameter("parse_json", &parameter, ctx);
+            vectorize_with_builder_1_arg::<NullableType<StringType>, NullableType<VariantType>>(
+                move |s, output, ctx| {
+                    let active = ctx
+                        .validity
+                        .as_ref()
+                        .is_none_or(|validity| validity.get_bit(output.len()));
+                    match s {
+                        Some(s) if active => {
+                            parse_json_text(s.as_bytes(), options, &mut output.builder, ctx);
+                            output.validity.push(true);
                         }
+                        _ => output.push_null(),
                     }
                 },
-            )(val, parameter, ctx)
+            )(val, ctx)
         },
     );
 
@@ -191,29 +214,31 @@ pub fn register(registry: &mut FunctionRegistry) {
         }),
     );
 
-    // An invalid parameter fails even in `try_parse_json`, as in Snowflake.
-    registry.register_combine_nullable_2_arg::<StringType, StringType, VariantType, _, _>(
+    // An invalid parameter fails even in `try_parse_json`. A string input is
+    // cast to nullable, as the result is nullable anyway.
+    registry.register_2_arg_core::<
+        NullableType<StringType>,
+        StringType,
+        NullableType<VariantType>,
+        _,
+        _,
+    >(
         "try_parse_json",
         |_, _, _| FunctionDomain::MayThrow,
         |val, parameter, ctx| {
-            let is_constant = parameter.as_scalar().is_some();
-            vectorize_with_builder_2_arg::<StringType, StringType, NullableType<VariantType>>(
-                move |s, parameter, output, ctx| {
-                    if let Some(validity) = &ctx.validity
-                        && !validity.get_bit(output.len())
-                    {
-                        output.push_null();
-                        return;
-                    }
-                    match json_parse_options("try_parse_json", parameter, is_constant) {
-                        Ok(options) => try_parse_json_text(s.as_bytes(), options, output),
-                        Err(err) => {
-                            ctx.set_error(output.len(), err);
-                            output.push_null();
-                        }
+            let options = parse_json_parameter("try_parse_json", &parameter, ctx);
+            vectorize_with_builder_1_arg::<NullableType<StringType>, NullableType<VariantType>>(
+                move |s, output, ctx| {
+                    let active = ctx
+                        .validity
+                        .as_ref()
+                        .is_none_or(|validity| validity.get_bit(output.len()));
+                    match s {
+                        Some(s) if active => try_parse_json_text(s.as_bytes(), options, output),
+                        _ => output.push_null(),
                     }
                 },
-            )(val, parameter, ctx)
+            )(val, ctx)
         },
     );
 
@@ -1778,7 +1803,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     );
 
     // Unlike `to_string`, a JSON string keeps its quotes and a JSON null is
-    // the text `null`, so the result is JSON text that `parse_json` reads back.
+    // the text `null`. `parse_json` reads the result back as the same value
+    // for JSON values. A date, timestamp, interval or binary value is written
+    // as a JSON string, so it reads back as that string.
     registry.register_passthrough_nullable_1_arg::<VariantType, StringType, _>(
         "to_json",
         |_, _| FunctionDomain::Full,
@@ -2997,25 +3024,33 @@ pub fn register(registry: &mut FunctionRegistry) {
 
 /// The parse options for the `parameter` argument of `parse_json` and
 /// `try_parse_json`: `'s'`, the default, rejects a duplicate object key, and
-/// `'d'` keeps the last value of a duplicate key. As in Snowflake, the
-/// parameter must be a constant and is case-sensitive.
-fn json_parse_options(
+/// `'d'` keeps the last value of a duplicate key. The parameter must be a
+/// constant and is case-sensitive.
+///
+/// It is checked once per call, before any row. An invalid or non-constant
+/// parameter fails every active row, whatever the input, and the default
+/// options are returned.
+fn parse_json_parameter(
     func_name: &str,
-    parameter: &str,
-    is_constant: bool,
-) -> std::result::Result<ParseOptions, String> {
-    if !is_constant {
-        return Err(format!(
-            "argument `parameter` to function {func_name} needs to be constant"
-        ));
+    parameter: &Value<StringType>,
+    ctx: &mut EvalContext,
+) -> ParseOptions {
+    let error = match parameter {
+        Value::Scalar(parameter) => match parameter.as_str() {
+            "s" => return ParseOptions::new(),
+            "d" => return ParseOptions::new().allow_duplicate_keys(true),
+            parameter => format!(
+                "invalid parameter '{parameter}' to function {func_name}, expected 's' or 'd'"
+            ),
+        },
+        Value::Column(_) => {
+            format!("argument `parameter` to function {func_name} needs to be constant")
+        }
+    };
+    for row in 0..ctx.num_rows {
+        ctx.set_error(row, &error);
     }
-    match parameter {
-        "s" => Ok(ParseOptions::new()),
-        "d" => Ok(ParseOptions::new().allow_duplicate_keys(true)),
-        _ => Err(format!(
-            "invalid parameter '{parameter}' to function {func_name}, expected 's' or 'd'"
-        )),
-    }
+    ParseOptions::new()
 }
 
 /// Parses JSON text into a row of `output`. A failure is a row error, or JSON

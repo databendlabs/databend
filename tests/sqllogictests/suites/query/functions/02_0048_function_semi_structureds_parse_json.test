@@ -392,6 +392,12 @@ select to_string(parse_json('"abc"')), to_string(parse_json('null'))
 ----
 abc NULL
 
+# A date is written as a JSON string, so parse_json reads it back as a string.
+query TT
+select to_json(to_variant('2024-01-02'::date)), json_typeof(parse_json(to_json(to_variant('2024-01-02'::date))))
+----
+"2024-01-02" STRING
+
 query T
 select to_json(parse_json('{"b":1,"a":[1,"x",null,{"c":true}]}'))
 ----
