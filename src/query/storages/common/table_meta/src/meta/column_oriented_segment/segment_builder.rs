@@ -423,3 +423,57 @@ impl LocationsWithOption {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bound may be null in a column that is not nullable: the max of a
+    /// string that has no truncated upper bound is unknown.
+    #[test]
+    fn test_col_stat_builder_takes_null_bounds() {
+        let string = |value: &str| Scalar::String(value.to_string());
+        let mut builder = ColStatBuilder::new(&TableDataType::String, 3);
+        builder.push(&ColumnStatistics::new(
+            string("b"),
+            string("c"),
+            0,
+            8,
+            Some(2),
+        ));
+        builder.push(&ColumnStatistics::new(
+            string("a"),
+            Scalar::Null,
+            1,
+            8,
+            Some(1),
+        ));
+        builder.push(&ColumnStatistics::new(
+            Scalar::Null,
+            Scalar::Null,
+            3,
+            0,
+            Some(0),
+        ));
+
+        // The summary keeps the upper bound unknown.
+        let summary = ColumnStatistics::new(string("a"), Scalar::Null, 4, 16, Some(3));
+        assert_eq!(builder.summary, summary);
+
+        let scalars = |column: Column| -> Vec<Scalar> {
+            (0..column.len())
+                .map(|row| column.index(row).unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(scalars(builder.min.build()), vec![
+            string("b"),
+            string("a"),
+            Scalar::Null
+        ]);
+        assert_eq!(scalars(builder.max.build()), vec![
+            string("c"),
+            Scalar::Null,
+            Scalar::Null
+        ]);
+    }
+}
