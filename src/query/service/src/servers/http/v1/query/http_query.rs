@@ -64,7 +64,6 @@ use super::ExecuteStateKind;
 use super::Executor;
 use super::HttpQueryContext;
 use super::PageManager;
-use super::QueryToken;
 use super::ResponseData;
 use super::Wait;
 use super::blocks_serializer::BlocksSerializer;
@@ -82,6 +81,7 @@ use crate::servers::http::v1::QueryResponse;
 use crate::servers::http::v1::QueryStats;
 use crate::servers::http::v1::http_query_handlers::ArrowFeatures;
 use crate::servers::http::v1::http_query_handlers::QueryResponseSettings;
+use crate::servers::http::v1::session::apply_session_settings;
 use crate::sessions::QueryAffect;
 use crate::sessions::Session;
 use crate::sessions::TableContextCluster;
@@ -474,19 +474,7 @@ impl HttpSessionConf {
         let query_id = &http_ctx.query_id;
         let http_query_manager = HttpQueryManager::instance();
         if let Some(conf_settings) = &self.settings {
-            let settings = session.get_settings();
-            for (k, v) in conf_settings {
-                settings
-                    .set_setting(k.to_string(), v.to_string())
-                    .or_else(|e| {
-                        if e.code() == ErrorCode::UNKNOWN_VARIABLE {
-                            warn!("Unknown session setting ignored: {}", k);
-                            Ok(())
-                        } else {
-                            Err(e)
-                        }
-                    })?;
-            }
+            apply_session_settings(&session.get_settings(), conf_settings)?;
         }
         if let Some(catalog) = &self.catalog {
             if !catalog.is_empty() {
@@ -627,7 +615,6 @@ pub struct ResponseState {
 }
 
 pub struct HttpQueryResponseInternal {
-    pub query_token: Option<QueryToken>,
     pub data: Option<ResponseData>,
     pub session_id: String,
     pub session: Option<HttpSessionConf>,
@@ -689,7 +676,6 @@ pub enum TimeoutResult {
 pub struct HttpQuery {
     pub(crate) id: String,
     pub(crate) owner_tenant: Tenant,
-    pub(crate) query_token: QueryToken,
     pub(crate) credential_binding: Option<CredentialBinding>,
     pub(crate) user_name: String,
     pub(crate) client_session_id: Option<String>,
@@ -800,7 +786,6 @@ impl HttpQuery {
         Ok(HttpQuery {
             id: query_id,
             owner_tenant: http_ctx.authenticated_tenant.clone(),
-            query_token: QueryToken::new(),
             credential_binding: http_ctx.credential_binding.clone(),
             user_name: http_ctx.user_name.clone(),
             client_session_id: http_ctx.client_session_id.clone(),
@@ -840,7 +825,6 @@ impl HttpQuery {
         };
 
         Ok(HttpQueryResponseInternal {
-            query_token: None,
             data,
             state,
             session,
@@ -854,7 +838,6 @@ impl HttpQuery {
         let state = self.get_state();
 
         Ok(HttpQueryResponseInternal {
-            query_token: None,
             data: None,
             session_id: self.client_session_id.clone().unwrap_or_default(),
             node_id: HttpQueryManager::instance().server_info.id.clone(),

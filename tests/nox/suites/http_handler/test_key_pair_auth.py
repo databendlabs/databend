@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 
-import time
-import json
 import base64
+import time
 
 import jwt
 import requests
-from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 query_url = "http://localhost:8000/v1/query"
 login_url = "http://localhost:8000/v1/session/login"
@@ -64,35 +63,29 @@ def test_key_pair_auth():
     try:
         token = sign_jwt(private_key, username)
 
-        # Login with key-pair JWT
-        resp = requests.post(
-            login_url,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {token}",
-                "X-DATABEND-AUTH-METHOD": "keypair",
-                "X-DATABEND-CLIENT-CAPS": "session_header",
-            },
-            json={},
-        )
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-DATABEND-AUTH-METHOD": "keypair",
+            "X-DATABEND-CLIENT-CAPS": "session_header",
+        }
+        resp = requests.post(login_url, headers=headers, json={})
         assert resp.status_code == 200, f"login failed: {resp.status_code} {resp.text}"
         login_resp = resp.json()
-        assert "tokens" in login_resp, f"no tokens in login response: {login_resp}"
-        session_token = login_resp["tokens"]["session_token"]
+        assert "tokens" not in login_resp, login_resp
+        assert login_resp["session_id"] == resp.headers["X-DATABEND-SESSION-ID"]
+        headers["X-DATABEND-SESSION"] = resp.headers["X-DATABEND-SESSION"]
 
-        # Execute a query with the session token
+        # Continue the session using the key-pair JWT on the query itself.
         resp = requests.post(
             query_url,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {session_token}",
-            },
+            headers=headers,
             json={"sql": "SELECT current_user()", "pagination": {"wait_time_secs": 11}},
         )
         assert resp.status_code == 200, f"query failed: {resp.status_code} {resp.text}"
         result = resp.json()
         assert result.get("error") is None, f"query error: {result['error']}"
         assert result["data"][0][0] == f"'{username}'@'%'"
+        assert result["session_id"] == login_resp["session_id"]
 
         # Query directly with key-pair JWT (no login)
         token2 = sign_jwt(private_key, username)
@@ -105,7 +98,9 @@ def test_key_pair_auth():
             },
             json={"sql": "SELECT 42", "pagination": {"wait_time_secs": 11}},
         )
-        assert resp.status_code == 200, f"direct query failed: {resp.status_code} {resp.text}"
+        assert resp.status_code == 200, (
+            f"direct query failed: {resp.status_code} {resp.text}"
+        )
         result = resp.json()
         assert result.get("error") is None, f"direct query error: {result['error']}"
         assert result["data"][0][0] == "42"

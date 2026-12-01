@@ -160,7 +160,6 @@ petgraph = { workspace = true }
 pin-project-lite = { workspace = true }
 poem = { workspace = true }
 prometheus-client = { workspace = true }
-prost = { workspace = true }
 rand = { workspace = true }
 recursive = { workspace = true }
 redis = { workspace = true }
@@ -194,7 +193,6 @@ databend-common-sql-test-support = { workspace = true }
 databend-enterprise-query = { workspace = true }
 databend-storages-common-pruner = { workspace = true }
 goldenfile = { workspace = true }
-hyper-util = { workspace = true }
 maplit = { workspace = true }
 mysql_async = { workspace = true }
 p256 = { workspace = true }
@@ -202,7 +200,6 @@ paimon = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 temp-env = { workspace = true }
-tower = { workspace = true }
 wiremock = { workspace = true }
 
 [build-dependencies]

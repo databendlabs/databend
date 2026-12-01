@@ -126,12 +126,6 @@ impl HttpQueryContext {
         if let Some(query) = &self.authenticated_query {
             self.check_node_id(&query.id)?;
             query.check_owner(self)?;
-            // Query credentials remain session-bound on every follow-up. Legacy
-            // credentials may inspect/cancel their own query across sessions;
-            // page/final handlers still enforce session ownership separately.
-            if matches!(&self.credential, Credential::QueryToken { .. }) {
-                query.check_client_session_id(&self.client_session_id)?;
-            }
         }
         Ok(())
     }
@@ -147,11 +141,8 @@ impl HttpQueryContext {
     }
 
     pub(crate) fn check_query_access(&self, query: &Arc<HttpQuery>) -> poem::Result<()> {
-        // Preserve the middleware's missing-query result for ordinary credentials;
-        // do not operate on a query inserted after that authorization snapshot.
-        if self.authenticated_query.is_none()
-            && !matches!(&self.credential, Credential::QueryToken { .. })
-        {
+        // Do not operate on a query inserted after the middleware authorization snapshot.
+        if self.authenticated_query.is_none() {
             return Err(poem::Error::from_string(
                 format!("Query ID {} not found on node {}", query.id, self.node_id),
                 StatusCode::NOT_FOUND,
@@ -171,9 +162,8 @@ impl HttpQueryContext {
     }
 
     pub async fn try_refresh_worksheet_session(&self) -> databend_common_exception::Result<()> {
-        // A query capability must not extend session/temporary-table lifetimes
-        // or introduce Meta accesses on the follow-up authentication path.
-        if matches!(&self.credential, Credential::QueryToken { .. }) || self.authorized_by_binding {
+        // A bound follow-up must not extend session or temporary-table lifetimes.
+        if self.authorized_by_binding {
             return Ok(());
         }
         if let Some(client_session) = self.client_session.as_ref() {
