@@ -87,7 +87,6 @@ echo "Started 2-node cluster with history tables enabled..."
 sed -e 's/:9093"/:9094"/' -e 's/:8083"/:8084"/' -e 's/:7073"/:7074"/' \
     -e 's/mysql_handler_port = 3309/mysql_handler_port = 3310/' \
     -e 's/http_handler_port = 8003/http_handler_port = 8004/' \
-    -e 's/flight_sql_handler_port = 8903/flight_sql_handler_port = 8904/' \
     -e 's/cluster_id = "test_cluster"/cluster_id = "history_etl_observer"/' \
     -e 's/warehouse_id = "test_warehouse"/warehouse_id = "history_etl_observer"/' \
     -e 's/logs_3/logs_observer/' -e 's/structlog_3/structlog_observer/' \

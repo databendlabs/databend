@@ -160,6 +160,24 @@ pub(crate) fn build_fuse_read_transform_pipeline(
         block_format,
         virtual_reader.clone(),
     )?;
+    let prewhere_info = plan
+        .push_downs
+        .as_ref()
+        .and_then(|push_downs| push_downs.prewhere.as_ref());
+    // The output columns, read where the prewhere filter is true for every row. Virtual columns
+    // are read apart from the block, see `DeserializeDataTransform`.
+    let all_true_read_block_context = match prewhere_info {
+        Some(prewhere_info) if virtual_reader.is_none() => Some(ReadBlockContext::create(
+            ctx.clone(),
+            storage_format,
+            block_reader
+                .change_projection(prewhere_info.output_columns.clone())?
+                .read_context(),
+            FuseParquetBlockFormat::create(),
+            virtual_reader.clone(),
+        )?),
+        _ => None,
+    };
 
     let outputs_columns = virtual_reader.is_some() || {
         let mut output_schema = plan.schema().as_ref().clone();
@@ -190,10 +208,9 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             table_schema.clone(),
             block_reader.clone(),
             read_block_context.clone(),
+            all_true_read_block_context.clone(),
             record_partitions,
-            plan.push_downs
-                .as_ref()
-                .and_then(|push_downs| push_downs.prewhere.as_ref()),
+            prewhere_info,
             outputs_columns,
             input,
             output,

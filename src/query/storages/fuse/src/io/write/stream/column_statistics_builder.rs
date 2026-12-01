@@ -15,8 +15,6 @@
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 
-use databend_common_exception::ErrorCode;
-use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::SELECTIVITY_THRESHOLD;
 use databend_common_expression::Scalar;
@@ -35,6 +33,7 @@ use databend_common_expression::types::Int32Type;
 use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
+use databend_common_expression::types::TimestampNtzType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::UInt8Type;
 use databend_common_expression::types::UInt16Type;
@@ -68,6 +67,7 @@ pub enum ColumnStatisticsBuilder {
     Date(CommonBuilder<DateType>),
     Timestamp(CommonBuilder<TimestampType>),
     TimestampTz(CommonBuilder<TimestampTzType>),
+    TimestampNtz(CommonBuilder<TimestampNtzType>),
     Decimal64(DecimalBuilder<Decimal64Type>),
     Decimal128(DecimalBuilder<Decimal128Type>),
     Decimal256(DecimalBuilder<Decimal256Type>),
@@ -77,7 +77,7 @@ pub enum ColumnStatisticsBuilder {
 pub trait ColumnStatsOps {
     fn update_column(&mut self, column: &Column);
     fn update_scalar(&mut self, scalar: &ScalarRef, num_rows: usize, data_type: &DataType);
-    fn finalize(self) -> Result<ColumnStatistics>;
+    fn finalize(self) -> ColumnStatistics;
 }
 
 impl<T, A> ColumnStatsOps for GenericColumnStatisticsBuilder<T, A>
@@ -95,7 +95,7 @@ where
         GenericColumnStatisticsBuilder::update_scalar(self, scalar, num_rows, data_type);
     }
 
-    fn finalize(self) -> Result<ColumnStatistics> {
+    fn finalize(self) -> ColumnStatistics {
         GenericColumnStatisticsBuilder::finalize(self)
     }
 }
@@ -133,6 +133,11 @@ pub fn create_column_stats_builder(
         DataType::TimestampTz => ColumnStatisticsBuilder::TimestampTz(CommonBuilder::<
             TimestampTzType,
         >::create(inner_type)),
+        DataType::TimestampNtz => {
+            ColumnStatisticsBuilder::TimestampNtz(CommonBuilder::<TimestampNtzType>::create(
+                inner_type,
+            ))
+        }
         DataType::Decimal(size) => {
             if size.can_carried_by_64() {
                 ColumnStatisticsBuilder::Decimal64(DecimalBuilder::<Decimal64Type>::create(
@@ -347,7 +352,7 @@ where
         self.add(val.clone(), val);
     }
 
-    fn finalize(self) -> Result<ColumnStatistics> {
+    fn finalize(self) -> ColumnStatistics {
         let raw_min = if let Some(v) = self.min {
             let v = A::value_to_scalar(v);
             T::upcast_scalar_with_type(v, &self.data_type)
@@ -360,20 +365,14 @@ where
         } else {
             Scalar::Null
         };
-        let (min, max) =
-            trim_column_min_max(raw_min, raw_max, self.string_col_len).ok_or_else(|| {
-                ErrorCode::Internal(
-                    "Unable to trim string: retained prefix is at the end of the Unicode range"
-                        .to_string(),
-                )
-            })?;
+        let (min, max) = trim_column_min_max(raw_min, raw_max, self.string_col_len);
 
-        Ok(ColumnStatistics::new(
+        ColumnStatistics::new(
             min,
             max,
             self.null_count as u64,
             self.in_memory_size as u64,
             None,
-        ))
+        )
     }
 }

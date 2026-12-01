@@ -1266,6 +1266,8 @@ pub enum TokenKind {
     SNAPPY,
     #[token("SNAPSHOT", ignore(ascii_case))]
     SNAPSHOT,
+    #[token("SORTED_BY_CLUSTER_KEY", ignore(ascii_case))]
+    SORTED_BY_CLUSTER_KEY,
     #[token("SPLIT_SIZE", ignore(ascii_case))]
     SPLIT_SIZE,
     #[token("STAGE", ignore(ascii_case))]
@@ -1360,6 +1362,8 @@ pub enum TokenKind {
     TIME,
     #[token("TIMESTAMP", ignore(ascii_case))]
     TIMESTAMP,
+    #[token("TIMESTAMP_NTZ", ignore(ascii_case))]
+    TIMESTAMP_NTZ,
     #[token("TIMESTAMP_TZ", ignore(ascii_case))]
     TIMESTAMP_TZ,
     #[token("TIMEZONE_HOUR", ignore(ascii_case))]

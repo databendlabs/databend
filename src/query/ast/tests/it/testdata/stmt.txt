@@ -17516,6 +17516,93 @@ CreateTable(
 
 
 ---------- Input ----------
+CREATE TABLE t (a TIMESTAMP_NTZ, b TIMESTAMP_NTZ(0), c TIMESTAMP_NTZ(6) NOT NULL);
+---------- Output ---------
+CREATE TABLE t (a TIMESTAMP_NTZ, b TIMESTAMP_NTZ, c TIMESTAMP_NTZ NOT NULL)
+---------- AST ------------
+CreateTable(
+    CreateTableStmt {
+        create_option: Create,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                13..14,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        source: Some(
+            Columns {
+                columns: [
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                16..17,
+                            ),
+                            name: "a",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: TimestampNtz,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                33..34,
+                            ),
+                            name: "b",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: TimestampNtz,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                53..54,
+                            ),
+                            name: "c",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: NotNull(
+                            TimestampNtz,
+                        ),
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                ],
+                opt_table_indexes: None,
+                opt_column_constraints: None,
+                opt_table_constraints: None,
+            },
+        ),
+        engine: None,
+        uri_location: None,
+        cluster_by: None,
+        ttl: None,
+        table_options: {},
+        partition_by: None,
+        table_properties: None,
+        as_query: None,
+        table_type: Normal,
+    },
+)
+
+
+---------- Input ----------
 CREATE TABLE t (ttl int);
 ---------- Output ---------
 CREATE TABLE t (ttl Int32)
@@ -22434,6 +22521,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -22776,6 +22864,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -22847,6 +22936,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -22917,6 +23007,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -22996,6 +23087,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -23075,6 +23167,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -23158,6 +23251,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -23241,6 +23335,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -23678,6 +23773,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -23736,6 +23832,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -23806,6 +23903,64 @@ CopyIntoTable(
                     ),
                 },
             ),
+            sorted_by_cluster_key: false,
+            size_limit: 0,
+            split_size: 0,
+            validation_mode: "",
+        },
+    },
+)
+
+
+---------- Input ----------
+COPY INTO mytable
+    FROM @my_stage
+    FILE_FORMAT = (type = CSV)
+    SORTED_BY_CLUSTER_KEY = TRUE;
+---------- Output ---------
+COPY INTO mytable FROM '@my_stage' FILE_FORMAT = (type = CSV)  PURGE = false FORCE = false DISABLE_VARIANT_CHECK = false ON_ERROR = abort RETURN_FAILED_ONLY = false SORTED_BY_CLUSTER_KEY = true
+---------- AST ------------
+CopyIntoTable(
+    CopyIntoTableStmt {
+        with: None,
+        src: Location(
+            Stage(
+                "my_stage",
+            ),
+        ),
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                10..17,
+            ),
+            name: "mytable",
+            quote: None,
+            ident_type: None,
+        },
+        dst_columns: None,
+        hints: None,
+        file_format: FileFormatOptions {
+            options: {
+                "type": Keyword(
+                    "CSV",
+                ),
+            },
+        },
+        files: None,
+        pattern: None,
+        options: CopyIntoTableOptions {
+            on_error: AbortNum(
+                1,
+            ),
+            max_files: 0,
+            force: false,
+            purge: false,
+            disable_variant_check: false,
+            return_failed_only: false,
+            column_match_mode: None,
+            schema_evolution: None,
+            sorted_by_cluster_key: true,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -23880,6 +24035,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -24217,6 +24373,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -24278,6 +24435,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -24363,6 +24521,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -24433,6 +24592,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -24503,6 +24663,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -24573,6 +24734,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -24652,6 +24814,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -24725,6 +24888,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -32333,6 +32497,7 @@ CreatePipe(
                 return_failed_only: false,
                 column_match_mode: None,
                 schema_evolution: None,
+                sorted_by_cluster_key: false,
                 size_limit: 0,
                 split_size: 0,
                 validation_mode: "",
@@ -32397,6 +32562,7 @@ CreatePipe(
                 return_failed_only: false,
                 column_match_mode: None,
                 schema_evolution: None,
+                sorted_by_cluster_key: false,
                 size_limit: 0,
                 split_size: 0,
                 validation_mode: "",

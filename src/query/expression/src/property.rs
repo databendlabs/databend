@@ -44,6 +44,7 @@ use crate::types::number::NumberDomain;
 use crate::types::number::NumberScalar;
 use crate::types::number::SimpleDomain;
 use crate::types::string::StringDomain;
+use crate::types::timestamp_ntz::TimestampNtzType;
 use crate::types::timestamp_tz::TimestampTzType;
 use crate::with_decimal_mapped_type;
 use crate::with_decimal_type;
@@ -139,8 +140,18 @@ pub enum FunctionKind {
 /// evaluation of the function if possible.
 #[derive(Debug, Clone, PartialEq, EnumAsInner)]
 pub enum FunctionDomain<T: AccessType> {
-    /// The function may return error.
+    /// The function may return error, and the value of a row that does not can be any valid
+    /// value the type can represent.
     MayThrow,
+    /// The function may return error, and the value of a row that does not is in the domain.
+    ///
+    /// A call counts it as `MayThrow`: a row that fails is an error, so the call has no domain.
+    /// The domain is used by a cast step under `TRY_CAST`, and by `error_to_null`, where a failed
+    /// row is NULL. Only the number casts and `to_date(String)` return it. Other functions that
+    /// compute a domain but may fail still return `MayThrow`, e.g. the decimal casts, and the
+    /// nullable variants of `register_passthrough_nullable_2_arg` and wider lose it through
+    /// `normalize`; neither is changed for now.
+    MayThrowDomain(T::Domain),
     /// The function must not return error, and the return value can be
     /// any valid value the type can represent.
     Full,
@@ -160,6 +171,7 @@ pub enum Domain {
     String(StringDomain),
     Timestamp(SimpleDomain<i64>),
     TimestampTz(SimpleDomain<timestamp_tz>),
+    TimestampNtz(SimpleDomain<i64>),
     Date(SimpleDomain<i32>),
     Interval(SimpleDomain<months_days_micros>),
     Nullable(NullableDomain<AnyType>),
@@ -176,6 +188,7 @@ impl<T: AccessType> FunctionDomain<T> {
     pub fn map<U: AccessType>(self, f: impl Fn(T::Domain) -> U::Domain) -> FunctionDomain<U> {
         match self {
             FunctionDomain::MayThrow => FunctionDomain::MayThrow,
+            FunctionDomain::MayThrowDomain(domain) => FunctionDomain::MayThrowDomain(f(domain)),
             FunctionDomain::Full => FunctionDomain::Full,
             FunctionDomain::Domain(domain) => FunctionDomain::Domain(f(domain)),
         }
@@ -188,7 +201,7 @@ impl<T: ArgType> FunctionDomain<T> {
     /// Return `None` if the function may return error.
     pub fn normalize(self) -> Option<T::Domain> {
         match self {
-            FunctionDomain::MayThrow => None,
+            FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_) => None,
             FunctionDomain::Full => Some(T::full_domain()),
             FunctionDomain::Domain(domain) => Some(domain),
         }
@@ -262,6 +275,7 @@ impl Domain {
             | (Domain::String(_), DataType::String)
             | (Domain::Timestamp(_), DataType::Timestamp)
             | (Domain::TimestampTz(_), DataType::TimestampTz)
+            | (Domain::TimestampNtz(_), DataType::TimestampNtz)
             | (Domain::Date(_), DataType::Date)
             | (Domain::Interval(_), DataType::Interval) => true,
             (Domain::Array(None), DataType::EmptyArray | DataType::Array(_)) => true,
@@ -332,6 +346,7 @@ impl Domain {
             }
             DataType::Timestamp => Domain::Timestamp(TimestampType::full_domain()),
             DataType::TimestampTz => Domain::TimestampTz(TimestampTzType::full_domain()),
+            DataType::TimestampNtz => Domain::TimestampNtz(TimestampNtzType::full_domain()),
             DataType::Date => Domain::Date(DateType::full_domain()),
             DataType::Interval => Domain::Interval(IntervalType::full_domain()),
             DataType::Null => Domain::Nullable(NullableDomain {
@@ -400,6 +415,12 @@ impl Domain {
             }),
             (Domain::Timestamp(this), Domain::Timestamp(other)) => {
                 Domain::Timestamp(SimpleDomain {
+                    min: this.min.min(other.min),
+                    max: this.max.max(other.max),
+                })
+            }
+            (Domain::TimestampNtz(this), Domain::TimestampNtz(other)) => {
+                Domain::TimestampNtz(SimpleDomain {
                     min: this.min.min(other.min),
                     max: this.max.max(other.max),
                 })
@@ -551,6 +572,9 @@ impl Domain {
             Domain::TimestampTz(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::TimestampTz(*min))
             }
+            Domain::TimestampNtz(SimpleDomain { min, max }) if min == max => {
+                Some(Scalar::TimestampNtz(*min))
+            }
             Domain::Date(SimpleDomain { min, max }) if min == max => Some(Scalar::Date(*min)),
             Domain::Interval(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::Interval(*min))
@@ -646,6 +670,9 @@ impl Domain {
             }
             Domain::TimestampTz(SimpleDomain { min, max }) => {
                 (Scalar::TimestampTz(*min), Scalar::TimestampTz(*max))
+            }
+            Domain::TimestampNtz(SimpleDomain { min, max }) => {
+                (Scalar::TimestampNtz(*min), Scalar::TimestampNtz(*max))
             }
             Domain::Date(SimpleDomain { min, max }) => (Scalar::Date(*min), Scalar::Date(*max)),
             Domain::Interval(SimpleDomain { min, max }) => {

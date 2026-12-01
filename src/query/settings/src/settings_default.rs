@@ -1073,6 +1073,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("recluster_depth_reduction", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Percentage of the overlap depth a recluster MergeBlocks task must still remove when it writes several ordered runs in parallel instead of one; 0 disables parallel runs.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=100)),
+                }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),
                     desc: "Sets the seconds that recluster final will be timeout.",
@@ -1343,6 +1350,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_timestamp_ntz", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Experimental: allow the TIMESTAMP_NTZ (wall-clock timestamp without timezone) type in casts and column definitions. Default: 0 (off).",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("disable_variant_check", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Disable variant check to allow insert invalid JSON values",
@@ -1392,13 +1406,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u64::MAX)),
-                }),
-                ("use_legacy_query_executor", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Fallback to legacy query executor",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("enable_decimal_sum_widening", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
@@ -1805,10 +1812,10 @@ impl DefaultSettings {
                 }),
                 ("queries_queue_retry_timeout", DefaultSettingValue {
                     value: UserSettingValue::UInt64(5 * 60),
-                    desc: "The retry interval for query queue timeout. 0 if never retry.",
+                    desc: "Seconds that a query waits for a slot on one attempt, in a queue kept in meta-service such as a workload group queue, before it gives up its place and enters the queue again at the back. 0 means 365 days.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("enable_experimental_new_join", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),

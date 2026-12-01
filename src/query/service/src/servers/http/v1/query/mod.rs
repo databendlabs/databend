@@ -16,6 +16,7 @@
 databend_common_tracing::register_module_tag!("[HTTP-QUERY]");
 
 pub mod blocks_serializer;
+mod credential_binding;
 pub mod execute_state;
 pub mod expirable;
 pub mod expiring_map;
@@ -23,9 +24,10 @@ mod http_query;
 mod http_query_context;
 mod http_query_manager;
 mod page_manager;
-mod query_token;
+mod result_cache_owner;
 pub mod sized_spsc;
 
+pub use credential_binding::CredentialBinding;
 pub(crate) use execute_state::ExecuteState;
 pub use execute_state::ExecuteStateKind;
 pub(crate) use execute_state::Executor;
@@ -43,5 +45,4 @@ pub(crate) use http_query_manager::CloseReason;
 pub use http_query_manager::HttpQueryManager;
 pub use page_manager::PageManager;
 pub use page_manager::ResponseData;
-pub use query_token::QueryToken;
 pub use sized_spsc::Wait;

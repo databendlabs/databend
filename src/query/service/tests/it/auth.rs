@@ -98,14 +98,10 @@ async fn test_auth_mgr_with_jwt_multi_sources() -> anyhow::Result<()> {
         let token1 = pair1.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token: token1,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token: token1,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_ok());
 
@@ -128,14 +124,10 @@ async fn test_auth_mgr_with_jwt_multi_sources() -> anyhow::Result<()> {
             .with_subject(user2.to_string());
         let token2 = pair2.sign(claims)?;
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token: token2,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token: token2,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_ok());
 
@@ -166,14 +158,10 @@ async fn test_auth_mgr_with_jwt_multi_sources() -> anyhow::Result<()> {
             )
             .await?;
         let res2 = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token: token2,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token: token2,
+                client_ip: None,
+            })
             .await;
         assert!(res2.is_ok());
         assert_eq!(session.get_current_user().unwrap(), user2_info);
@@ -190,14 +178,10 @@ async fn test_auth_mgr_with_jwt_multi_sources() -> anyhow::Result<()> {
             .with_subject(user3.to_string());
         let token3 = pair3.sign(claims)?;
         let res3 = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token: token3,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token: token3,
+                client_ip: None,
+            })
             .await;
         assert!(res3.is_err());
         assert!(
@@ -250,14 +234,10 @@ async fn test_auth_mgr_with_jwt() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_err());
 
@@ -275,14 +255,10 @@ async fn test_auth_mgr_with_jwt() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_err());
         assert!(
@@ -301,14 +277,10 @@ async fn test_auth_mgr_with_jwt() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_err());
         assert!(
@@ -327,14 +299,10 @@ async fn test_auth_mgr_with_jwt() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
         let user_info = session.get_current_user()?;
         assert_eq!(user_info.grants.roles().len(), 0);
@@ -351,14 +319,10 @@ async fn test_auth_mgr_with_jwt() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
         let user_info = session.get_current_user()?;
         assert!(user_info.grants.roles().contains("role1"));
@@ -378,14 +342,10 @@ async fn test_auth_mgr_with_jwt() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
 
         let user_info = session.get_current_user()?;
@@ -409,14 +369,10 @@ async fn test_auth_mgr_with_jwt() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_ok());
 
@@ -436,14 +392,10 @@ async fn test_auth_mgr_with_jwt() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_err());
     }
@@ -492,14 +444,10 @@ async fn test_auth_mgr_with_jwt_es256() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_err());
         assert!(
@@ -516,14 +464,10 @@ async fn test_auth_mgr_with_jwt_es256() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_err());
         assert!(
@@ -542,14 +486,10 @@ async fn test_auth_mgr_with_jwt_es256() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_err());
         assert!(
@@ -568,14 +508,10 @@ async fn test_auth_mgr_with_jwt_es256() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
         let user_info = session.get_current_user()?;
         assert_eq!(user_info.grants.roles().len(), 0);
@@ -592,14 +528,10 @@ async fn test_auth_mgr_with_jwt_es256() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
         let user_info = session.get_current_user()?;
         assert!(user_info.grants.roles().contains("role1"));
@@ -619,14 +551,10 @@ async fn test_auth_mgr_with_jwt_es256() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
         let user_info = session.get_current_user()?;
         assert_eq!(user_info.name, user_name);
@@ -649,14 +577,10 @@ async fn test_auth_mgr_with_jwt_es256() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_ok());
 
@@ -676,14 +600,10 @@ async fn test_auth_mgr_with_jwt_es256() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         let res = auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await;
         assert!(res.is_err());
     }
@@ -733,14 +653,10 @@ async fn test_jwt_auth_mgr_with_management() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
         let user_info = session.get_current_user()?;
         let current_tenant = session.get_current_tenant();
@@ -779,14 +695,10 @@ async fn test_jwt_tenant_override_requires_management_mode() -> anyhow::Result<(
 
     let mut session = TestFixture::create_dummy_session().await;
     let res = AuthMgr::instance()
-        .auth(
-            &mut session,
-            &Credential::Jwt {
-                token,
-                client_ip: None,
-            },
-            true,
-        )
+        .auth(&mut session, &Credential::Jwt {
+            token,
+            client_ip: None,
+        })
         .await;
 
     assert!(res.is_err());
@@ -836,14 +748,10 @@ async fn test_auth_mgr_ensure_roles() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
 
         let user_info = session.get_current_user()?;
@@ -867,14 +775,10 @@ async fn test_auth_mgr_ensure_roles() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
 
         let user_info = session.get_current_user()?;
@@ -930,14 +834,10 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
 
         let user_info = session.get_current_user()?;
@@ -959,14 +859,10 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
 
         let user_info = session.get_current_user()?;
@@ -985,14 +881,10 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
 
         let user_info = session.get_current_user()?;
@@ -1011,14 +903,10 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
 
         let user_info = session.get_current_user()?;
@@ -1037,14 +925,10 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         let token = key_pair.sign(claims)?;
 
         auth_mgr
-            .auth(
-                &mut session,
-                &Credential::Jwt {
-                    token,
-                    client_ip: None,
-                },
-                true,
-            )
+            .auth(&mut session, &Credential::Jwt {
+                token,
+                client_ip: None,
+            })
             .await?;
 
         let user_info = session.get_current_user()?;

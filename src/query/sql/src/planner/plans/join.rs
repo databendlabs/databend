@@ -312,7 +312,7 @@ fn unwrap_integer_to_string_cast<'a>(
     let common_type = common_super_type(
         integer_type.clone(),
         source_type.clone(),
-        &BUILTIN_FUNCTIONS.default_cast_rules,
+        BUILTIN_FUNCTIONS.default_cast_rules(),
     );
     let Some(common_type @ DataType::Number(_)) = common_type else {
         return None;
@@ -939,7 +939,8 @@ fn shuffle_key_has_exact_equality(data_type: &DataType) -> bool {
         | DataType::String
         | DataType::Decimal(_)
         | DataType::Date
-        | DataType::Timestamp => true,
+        | DataType::Timestamp
+        | DataType::TimestampNtz => true,
         DataType::Number(number) => number.is_integer(),
         _ => false,
     }

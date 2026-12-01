@@ -54,9 +54,8 @@ struct Observed {
 }
 
 /// Run `sql` on a fresh `QueryContext` created and executed *without* any
-/// tracking payload carrying `io_stats`, the way `FlightSQL` and other
-/// handlers that do not install one call the interpreter. The interpreter
-/// itself must bind the query's counter so the IO is attributed.
+/// tracking payload carrying `io_stats`. The interpreter itself must bind
+/// the query's counter so the IO is attributed.
 async fn run_and_observe(fixture: &TestFixture, sql: &str) -> Result<Observed> {
     let ctx = fixture.new_query_ctx().await?;
     assert!(
@@ -370,8 +369,7 @@ async fn execute_like_prepared_query(
         tracking_payload.io_stats = Some(ctx.get_local_io_stats());
         let _guard = ThreadTracker::tracking(tracking_payload);
 
-        let mut settings = ExecutorSettings::try_create(ctx.clone())?;
-        settings.enable_queries_executor = false;
+        let settings = ExecutorSettings::try_create(ctx.clone())?;
         PipelineCompleteExecutor::from_pipelines(pipelines, settings)?
     };
     ctx.set_executor(executor.get_inner())?;

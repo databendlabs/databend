@@ -516,12 +516,6 @@ impl Session {
         self.session_ctx.get_settings().get_trace_sample_rate()
     }
 
-    pub fn set_query_priority(&self, priority: u8) {
-        if let Some(context_shared) = self.session_ctx.get_query_context_shared() {
-            context_shared.set_priority(priority);
-        }
-    }
-
     pub fn get_query_profiles(&self) -> Vec<PlanProfile> {
         match self.session_ctx.get_query_context_shared() {
             None => vec![],
