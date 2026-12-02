@@ -67,6 +67,7 @@ enum ObjectDomain {
     Table,
     View,
     MaterializedView,
+    DynamicTable,
     Stage,
     Column,
 }
@@ -77,10 +78,11 @@ impl ObjectDomain {
             "TABLE" => Ok(Self::Table),
             "VIEW" => Ok(Self::View),
             "MATERIALIZED_VIEW" => Ok(Self::MaterializedView),
+            "DYNAMIC_TABLE" => Ok(Self::DynamicTable),
             "STAGE" => Ok(Self::Stage),
             "COLUMN" => Ok(Self::Column),
             other => Err(ErrorCode::BadArguments(format!(
-                "unsupported object_domain '{other}', expected TABLE, VIEW, MATERIALIZED_VIEW, STAGE, or COLUMN"
+                "unsupported object_domain '{other}', expected TABLE, VIEW, MATERIALIZED_VIEW, DYNAMIC_TABLE, STAGE, or COLUMN"
             ))),
         }
     }
