@@ -399,6 +399,18 @@ impl SpecialFunction {
         }
     }
 
+    /// Whether the function binds only to scalar calls that are type checked, so
+    /// that it reads the session nowhere else, unlike `timezone()` or `array_sort`
+    /// without a NULL order.
+    pub(super) fn binds_through_checked_calls(&self) -> bool {
+        matches!(
+            self,
+            SpecialFunction::Coalesce { .. }
+                | SpecialFunction::Decode { .. }
+                | SpecialFunction::GreatestOrLeast { .. }
+        )
+    }
+
     pub(super) fn resolve<'tc, A>(
         &self,
         type_checker: &mut TypeChecker<'tc, A>,

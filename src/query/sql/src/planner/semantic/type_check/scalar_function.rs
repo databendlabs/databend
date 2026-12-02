@@ -322,6 +322,7 @@ where A: TypeCheckAdapter
             dest_type: DataType::from(&resolve_type_name(target_type, true)?),
         };
         let checked_expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        self.check_context_independent(&checked_expr)?;
         let data_type = &child.data_type;
 
         // cast variant to other type should nest wrap nullable,
@@ -647,6 +648,7 @@ where A: TypeCheckAdapter
             },
         };
         let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        self.check_context_independent(&expr)?;
         match type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS) {
             EExpr::FunctionCall(call) => self.fold_bound_call(span, func_name, params, call, args),
             EExpr::Cast(cast) => {
@@ -666,6 +668,16 @@ where A: TypeCheckAdapter
                 Ok(self.bind_derived(scalar, return_type))
             }
         }
+    }
+
+    /// Check before constant folding, including implicit casts of arguments.
+    fn check_context_independent(&self, expr: &EExpr) -> Result<()> {
+        if self.require_context_independent && !expr.is_context_independent(&BUILTIN_FUNCTIONS) {
+            return Err(ErrorCode::SemanticError(
+                "The expression may depend on the session context",
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -22,6 +22,8 @@ use argminmax::NaNArgMinMax;
 use argminmax::NaNArgMinMaxMasked;
 use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
+use databend_common_column::binview::ViewProbe;
+use databend_common_column::bitmap::TrueIdxIter;
 use databend_common_exception::Result;
 use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
@@ -36,6 +38,8 @@ use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::BuilderExt;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
+use databend_common_expression::types::Decimal;
+use databend_common_expression::types::DecimalType;
 use databend_common_expression::types::EmptyArrayType;
 use databend_common_expression::types::EmptyMapType;
 use databend_common_expression::types::F32;
@@ -43,6 +47,7 @@ use databend_common_expression::types::F64;
 use databend_common_expression::types::NullType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
+use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
@@ -145,7 +150,7 @@ where
 impl<A, V, const CMP_TYPE: u8> ArgMinMaxState<A, V, CMP_TYPE>
 where
     A: ValueType,
-    V: ArgMinMaxValue,
+    V: ExtremeValue,
     A::Scalar: BorshSerialize + BorshDeserialize,
     V::Scalar: BorshSerialize + BorshDeserialize,
     for<'a, 'b> V::ScalarRef<'a>: PartialOrd<V::ScalarRef<'b>>,
@@ -169,9 +174,13 @@ where
     }
 
     fn add_batch(&mut self, args: ColumnView<A>, values: ColumnView<V>, validity: Option<&Bitmap>) {
-        let candidate = match (simd_extreme_row::<V, CMP_TYPE>(&values, validity), validity) {
-            (Some(row), _) => Some((row, values.index(row).unwrap())),
-            (None, Some(validity)) => values
+        let candidate = match (
+            batch_extreme_row::<V, CMP_TYPE>(&values, validity),
+            validity,
+        ) {
+            (ExtremeRow::Row(row), _) => Some((row, values.index(row).unwrap())),
+            (ExtremeRow::NoValidRow, _) => None,
+            (ExtremeRow::Fallback, Some(validity)) => values
                 .iter()
                 .enumerate()
                 .zip(validity.iter())
@@ -183,13 +192,15 @@ where
                         current
                     }
                 }),
-            (None, None) => values.iter().enumerate().reduce(|current, (row, value)| {
-                if should_change::<V, CMP_TYPE>(&current.1, &value) {
-                    (row, value)
-                } else {
-                    current
-                }
-            }),
+            (ExtremeRow::Fallback, None) => {
+                values.iter().enumerate().reduce(|current, (row, value)| {
+                    if should_change::<V, CMP_TYPE>(&current.1, &value) {
+                        (row, value)
+                    } else {
+                        current
+                    }
+                })
+            }
         };
         // Read and copy the argument only for the batch winner, and retain the
         // existing argument on ties, just as in the row and merge paths.
@@ -241,33 +252,77 @@ where
     }
 }
 
-/// Batch extreme-row selection for the value types chosen by the builder.
-/// Types without a SIMD implementation leave the batch to the generic loop.
-pub(super) trait ArgMinMaxValue: ValueType {
-    fn simd_extreme_row(
-        _values: &Self::Column,
-        _validity: Option<&Bitmap>,
-        _max: bool,
-    ) -> Option<usize> {
-        None
+/// The result of a batch extreme-row kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtremeRow {
+    /// The first row holding the minimum, or the maximum.
+    Row(usize),
+    /// No row of the batch is valid, so the batch changes nothing.
+    NoValidRow,
+    /// The kernel does not handle this type or batch: use the generic loop.
+    Fallback,
+}
+
+/// Batch extreme-row selection for the value types of `min`, `max`, `arg_min` and `arg_max`.
+/// Types without a batch kernel leave the batch to the generic loop.
+pub(super) trait ExtremeValue: ValueType {
+    fn extreme_row(_values: &Self::Column, _validity: Option<&Bitmap>, _max: bool) -> ExtremeRow {
+        ExtremeRow::Fallback
     }
 }
 
-impl ArgMinMaxValue for StringType {}
-impl ArgMinMaxValue for BooleanType {}
-impl ArgMinMaxValue for NullType {}
-impl ArgMinMaxValue for EmptyArrayType {}
-impl ArgMinMaxValue for EmptyMapType {}
-impl ArgMinMaxValue for AnyType {}
+impl ExtremeValue for StringType {
+    fn extreme_row(values: &Self::Column, validity: Option<&Bitmap>, max: bool) -> ExtremeRow {
+        if max {
+            string_extreme_row::<true>(values, validity)
+        } else {
+            string_extreme_row::<false>(values, validity)
+        }
+    }
+}
+
+/// The first row holding the minimum, or the maximum if `MAX`, of a string column among the
+/// rows set in `validity`.
+///
+/// The running extreme is kept as a probe, so each row is compared by its view and reads its
+/// bytes only when the length and the first bytes do not decide. A row that replaces the extreme
+/// rebuilds the probe from its bytes: copying the column's view instead, or comparing both rows
+/// in place, measured 13-18% slower for `min` on long values.
+fn string_extreme_row<const MAX: bool>(
+    values: &StringColumn,
+    validity: Option<&Bitmap>,
+) -> ExtremeRow {
+    let mut rows = TrueIdxIter::new(values.len(), validity);
+    let Some(mut best) = rows.next() else {
+        return ExtremeRow::NoValidRow;
+    };
+    // SAFETY: `TrueIdxIter` yields rows below `values.len()`.
+    let mut probe = ViewProbe::new(unsafe { values.index_unchecked_bytes(best) });
+    for row in rows {
+        let order = values.compare_probe(row, &probe);
+        if if MAX { order.is_gt() } else { order.is_lt() } {
+            best = row;
+            probe = ViewProbe::new(unsafe { values.index_unchecked_bytes(row) });
+        }
+    }
+    ExtremeRow::Row(best)
+}
+
+impl ExtremeValue for BooleanType {}
+impl ExtremeValue for NullType {}
+impl ExtremeValue for EmptyArrayType {}
+impl ExtremeValue for EmptyMapType {}
+impl ExtremeValue for AnyType {}
+impl<D: Decimal> ExtremeValue for DecimalType<D> {}
 
 macro_rules! impl_int_extreme_row {
     ($($t:ty),* $(,)?) => {$(
-        impl ArgMinMaxValue for $t {
-            fn simd_extreme_row(
+        impl ExtremeValue for $t {
+            fn extreme_row(
                 values: &Self::Column,
                 validity: Option<&Bitmap>,
                 max: bool,
-            ) -> Option<usize> {
+            ) -> ExtremeRow {
                 int_extreme_row(values.as_slice(), validity, max)
             }
         }
@@ -289,12 +344,12 @@ impl_int_extreme_row!(
 
 macro_rules! impl_float_extreme_row {
     ($($ordered:ty => $float:ty),* $(,)?) => {$(
-        impl ArgMinMaxValue for NumberType<$ordered> {
-            fn simd_extreme_row(
+        impl ExtremeValue for NumberType<$ordered> {
+            fn extreme_row(
                 values: &Self::Column,
                 validity: Option<&Bitmap>,
                 max: bool,
-            ) -> Option<usize> {
+            ) -> ExtremeRow {
                 // SAFETY: OrderedFloat is #[repr(transparent)].
                 let values = unsafe {
                     std::mem::transmute::<&[$ordered], &[$float]>(values.as_slice())
@@ -307,49 +362,47 @@ macro_rules! impl_float_extreme_row {
 
 impl_float_extreme_row!(F32 => f32, F64 => f64);
 
-/// The row of the first minimum (`TYPE_MIN`) or maximum, if SIMD can select it.
-/// Constants, encoded columns and empty batches use the generic loop.
-fn simd_extreme_row<V: ArgMinMaxValue, const CMP_TYPE: u8>(
+/// The row of the first minimum (`TYPE_MIN`) or maximum, if a batch kernel can select it.
+/// Constants and encoded columns use the generic loop.
+pub(super) fn batch_extreme_row<V: ExtremeValue, const CMP_TYPE: u8>(
     values: &ColumnView<V>,
     validity: Option<&Bitmap>,
-) -> Option<usize> {
+) -> ExtremeRow {
     match values {
-        ColumnView::Column(col) if !values.is_empty() => {
-            V::simd_extreme_row(col, validity, CMP_TYPE == TYPE_MAX)
-        }
-        _ => None,
+        _ if values.is_empty() => ExtremeRow::NoValidRow,
+        ColumnView::Column(col) => V::extreme_row(col, validity, CMP_TYPE == TYPE_MAX),
+        _ => ExtremeRow::Fallback,
     }
 }
 
-fn int_extreme_row<T>(values: &[T], validity: Option<&Bitmap>, max: bool) -> Option<usize>
+fn int_extreme_row<T>(values: &[T], validity: Option<&Bitmap>, max: bool) -> ExtremeRow
 where for<'a> &'a [T]: ArgMinMax + ArgMinMaxMasked {
-    match (validity.map(Bitmap::as_slice), max) {
+    let row = match (validity.map(Bitmap::as_slice), max) {
         (None, false) => Some(values.argmin()),
         (None, true) => Some(values.argmax()),
         (Some((bytes, offset, _)), false) => values.argmin_masked(bytes, offset),
         (Some((bytes, offset, _)), true) => values.argmax_masked(bytes, offset),
-    }
+    };
+    row.map_or(ExtremeRow::NoValidRow, ExtremeRow::Row)
 }
 
 /// F32 and F64 treat -0.0 as equal to 0.0, as argminmax does, and put NaN above every
 /// number. So the minimum skips NaN (`argmin`), and the maximum is a NaN when there
 /// is one (`nanargmax`). A NaN row goes to the generic loop: with NaNs of different
 /// bits, `nanargmax` can return a NaN after the first one.
-fn float_extreme_row<T: Float>(
-    values: &[T],
-    validity: Option<&Bitmap>,
-    max: bool,
-) -> Option<usize>
-where
-    for<'a> &'a [T]: ArgMinMax + ArgMinMaxMasked + NaNArgMinMax + NaNArgMinMaxMasked,
-{
+fn float_extreme_row<T: Float>(values: &[T], validity: Option<&Bitmap>, max: bool) -> ExtremeRow
+where for<'a> &'a [T]: ArgMinMax + ArgMinMaxMasked + NaNArgMinMax + NaNArgMinMaxMasked {
     let row = match (validity.map(Bitmap::as_slice), max) {
-        (None, false) => values.argmin(),
-        (None, true) => values.nanargmax(),
-        (Some((bytes, offset, _)), false) => values.argmin_masked(bytes, offset)?,
-        (Some((bytes, offset, _)), true) => values.nanargmax_masked(bytes, offset)?,
+        (None, false) => Some(values.argmin()),
+        (None, true) => Some(values.nanargmax()),
+        (Some((bytes, offset, _)), false) => values.argmin_masked(bytes, offset),
+        (Some((bytes, offset, _)), true) => values.nanargmax_masked(bytes, offset),
     };
-    (!values[row].is_nan()).then_some(row)
+    match row {
+        None => ExtremeRow::NoValidRow,
+        Some(row) if values[row].is_nan() => ExtremeRow::Fallback,
+        Some(row) => ExtremeRow::Row(row),
+    }
 }
 
 impl ArgMinMaxBuilder {
@@ -448,7 +501,7 @@ impl ArgMinMaxBuilder {
     where
         A: ValueType,
         A::Scalar: BorshSerialize + BorshDeserialize,
-        V: ArgMinMaxValue,
+        V: ExtremeValue,
         V::Scalar: BorshSerialize + BorshDeserialize,
         for<'a, 'b> V::ScalarRef<'a>: PartialOrd<V::ScalarRef<'b>>,
     {
@@ -481,7 +534,7 @@ impl<A, V, const CMP_TYPE: u8> AggregateEval for ArgMinMaxEval<A, V, CMP_TYPE>
 where
     A: ValueType,
     A::Scalar: BorshSerialize + BorshDeserialize,
-    V: ArgMinMaxValue,
+    V: ExtremeValue,
     V::Scalar: BorshSerialize + BorshDeserialize,
     for<'a, 'b> V::ScalarRef<'a>: PartialOrd<V::ScalarRef<'b>>,
 {
@@ -661,7 +714,7 @@ mod tests {
     fn check_batch_matches_generic<T, const CMP: u8>(values: &[T], validity: Option<&Bitmap>)
     where
         T: Number + BorshSerialize + BorshDeserialize,
-        for<'a> NumberType<T>: ArgMinMaxValue<Column = Buffer<T>, Scalar = T, ScalarRef<'a> = T>,
+        for<'a> NumberType<T>: ExtremeValue<Column = Buffer<T>, Scalar = T, ScalarRef<'a> = T>,
     {
         let expected = generic_extreme_row::<T, CMP>(values, validity).map(|row| row as i64);
         let args = ColumnView::Column((0..values.len() as i64).collect::<Vec<_>>().into());
@@ -681,8 +734,8 @@ mod tests {
         macro_rules! check_integer {
             ($($t:ty),* $(,)?) => {$(
                 let values = ColumnView::<$t>::Column(vec![1, 3, 3].into());
-                assert_eq!(simd_extreme_row::<_, TYPE_MIN>(&values, None), Some(0));
-                assert_eq!(simd_extreme_row::<_, TYPE_MAX>(&values, None), Some(1));
+                assert_eq!(batch_extreme_row::<_, TYPE_MIN>(&values, None), ExtremeRow::Row(0));
+                assert_eq!(batch_extreme_row::<_, TYPE_MAX>(&values, None), ExtremeRow::Row(1));
             )*};
         }
         check_integer!(
@@ -699,12 +752,24 @@ mod tests {
         );
         let f32s =
             ColumnView::<NumberType<F32>>::Column(vec![F32::from(1.0), F32::from(3.0)].into());
-        assert_eq!(simd_extreme_row::<_, TYPE_MIN>(&f32s, None), Some(0));
-        assert_eq!(simd_extreme_row::<_, TYPE_MAX>(&f32s, None), Some(1));
+        assert_eq!(
+            batch_extreme_row::<_, TYPE_MIN>(&f32s, None),
+            ExtremeRow::Row(0)
+        );
+        assert_eq!(
+            batch_extreme_row::<_, TYPE_MAX>(&f32s, None),
+            ExtremeRow::Row(1)
+        );
         let f64s =
             ColumnView::<NumberType<F64>>::Column(vec![F64::from(1.0), F64::from(3.0)].into());
-        assert_eq!(simd_extreme_row::<_, TYPE_MIN>(&f64s, None), Some(0));
-        assert_eq!(simd_extreme_row::<_, TYPE_MAX>(&f64s, None), Some(1));
+        assert_eq!(
+            batch_extreme_row::<_, TYPE_MIN>(&f64s, None),
+            ExtremeRow::Row(0)
+        );
+        assert_eq!(
+            batch_extreme_row::<_, TYPE_MAX>(&f64s, None),
+            ExtremeRow::Row(1)
+        );
     }
 
     #[test]
@@ -759,6 +824,60 @@ mod tests {
             check_batch_matches_generic::<F64, TYPE_MAX>(&floats, validity);
             check_batch_matches_generic::<F32, TYPE_MIN>(&floats32, validity);
             check_batch_matches_generic::<F32, TYPE_MAX>(&floats32, validity);
+        }
+    }
+
+    /// The first valid row holding the minimum, or the maximum if `max`, compared as `&str`.
+    fn model_extreme_row(values: &[String], validity: Option<&Bitmap>, max: bool) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (row, value) in values.iter().enumerate() {
+            if validity.is_some_and(|v| !v.get_bit(row)) {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some(b) if max => value.as_str() > values[b].as_str(),
+                Some(b) => value.as_str() < values[b].as_str(),
+            };
+            if replace {
+                best = Some(row);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn string_extreme_row_matches_model() {
+        use rand::Rng;
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+
+        // Values around the 12-byte inline limit that share prefixes and hold `\0`, so rows tie
+        // on their views and on their whole value.
+        const PREFIXES: [&str; 4] = ["", "ab", "abcd", "https://www.example.com/"];
+        let mut rng = StdRng::seed_from_u64(0x5EED);
+        for _ in 0..2000 {
+            let len = rng.gen_range(0..40);
+            let values: Vec<String> = (0..len)
+                .map(|_| {
+                    let mut value = PREFIXES[rng.gen_range(0..PREFIXES.len())].to_string();
+                    let tail = rng.gen_range(0..=14);
+                    value.extend((0..tail).map(|_| ['\0', 'a', 'b', 'z'][rng.gen_range(0..4)]));
+                    value
+                })
+                .collect();
+            let offset = rng.gen_range(0..9);
+            let validity: Option<Bitmap> = rng.gen_bool(0.5).then(|| {
+                let bits: Bitmap = (0..offset + len).map(|_| rng.gen_bool(0.6)).collect();
+                bits.sliced(offset, len)
+            });
+            let column = StringType::column_from_iter(values.iter().cloned(), &[]);
+            for max in [false, true] {
+                let expected = model_extreme_row(&values, validity.as_ref(), max);
+                let expected = expected.map_or(ExtremeRow::NoValidRow, ExtremeRow::Row);
+                let actual = StringType::extreme_row(&column, validity.as_ref(), max);
+                assert_eq!(actual, expected, "max = {max}, values = {values:?}");
+            }
         }
     }
 }
