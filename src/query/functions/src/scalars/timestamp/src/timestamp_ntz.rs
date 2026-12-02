@@ -24,6 +24,7 @@ use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Value;
 use databend_common_expression::error_to_null;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::NullableType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampNtzType;
@@ -31,7 +32,6 @@ use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::types::string::StringDomain;
 use databend_common_expression::types::timestamp_ntz::string_to_timestamp_ntz;
 use databend_common_expression::types::timestamp_ntz::timestamp_ntz_to_string;
-use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::vectorize_with_builder_1_arg;
 
 pub(crate) fn register(registry: &mut FunctionRegistry) {

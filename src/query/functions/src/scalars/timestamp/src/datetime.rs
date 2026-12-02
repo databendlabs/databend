@@ -1541,7 +1541,11 @@ fn build_timestamp_parts(
             match tz_str.parse::<Tz>() {
                 Ok(tz) => tz,
                 Err(e) => {
-                    ctx.set_output_error(len.is_none(), idx, format_args!("cannot parse timezone: {e}"));
+                    ctx.set_output_error(
+                        len.is_none(),
+                        idx,
+                        format_args!("cannot parse timezone: {e}"),
+                    );
                     ts_values.push(0);
                     offset_values.push(0);
                     continue;
