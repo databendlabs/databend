@@ -149,11 +149,6 @@ impl ExchangeQueueReceiver {
         close_queue(&self.receiver);
     }
 
-    /// Whether no queued blocks remain and no more can arrive.
-    pub fn is_closed(&self) -> bool {
-        self.receiver.is_empty() && self.receiver.is_closed()
-    }
-
     /// Wait for the next block, returning `None` after the queue is drained and closed.
     pub async fn recv_block(&self) -> Result<Option<DataBlock>, ErrorCode> {
         match self.receiver.recv().await {
@@ -280,7 +275,6 @@ mod tests {
             senders[0].send_block(DataBlock::empty()).await.unwrap();
             drop(senders);
 
-            assert!(!receiver.is_closed());
             assert!(
                 receiver
                     .recv_block()
@@ -289,7 +283,6 @@ mod tests {
                     .unwrap()
                     .is_some()
             );
-            assert!(receiver.is_closed());
             assert!(
                 receiver
                     .recv_block()
