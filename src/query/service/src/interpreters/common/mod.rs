@@ -31,6 +31,7 @@ pub use column::*;
 pub use finish_hook::QueryFinishHooks;
 pub use grant::validate_grant_object_exists;
 pub(crate) use lineage_log::LineageEdgeIdentity;
+pub use lineage_log::LineageOrigin;
 pub(crate) use lineage_log::LineageProcessMetadata;
 pub(crate) use lineage_log::LineageQueryInfo;
 pub(crate) use lineage_log::SemanticLineageEdge;

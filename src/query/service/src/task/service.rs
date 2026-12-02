@@ -83,6 +83,7 @@ use tokio_util::sync::CancellationToken;
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::InterpreterFactory;
 use crate::interpreters::attach_query_hash;
+use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
 use crate::interpreters::util::ScriptClient;
 use crate::meta_client_error;
@@ -562,7 +563,9 @@ impl TaskService {
                 runtime.spawn(async move {
                     let mut fn_work = async move || {
                         while task_run.attempt_number >= 0 {
-                            let task_result = Self::spawn_task(task.clone(), owner.clone()).await;
+                            let task_result =
+                                Self::spawn_task(task.clone(), owner.clone(), task_run.run_id)
+                                    .await;
 
                             match task_result {
                                 Ok(()) => {
@@ -757,9 +760,15 @@ impl TaskService {
             .await
     }
 
-    async fn spawn_task(task: Task, user: UserInfo) -> Result<()> {
+    async fn spawn_task(task: Task, user: UserInfo, run_id: u64) -> Result<()> {
         let task_service = TaskService::instance();
         let context = task_service.create_task_context(user, &task).await?;
+        // The task body is no query that query_history records, so its lineage names the run.
+        context.attach_lineage_origin(LineageOrigin {
+            task_name: Some(task.task_name.clone()),
+            task_run_id: Some(run_id),
+            ..Default::default()
+        });
         // Task ownership remains on this node, while the SQL planner must see the complete
         // warehouse before constructing a distributed physical plan.
         context.set_cluster(context.get_warehouse_cluster().await?);

@@ -64,5 +64,44 @@ WHERE target_database = 'lineage_history_nested'
 ----
 1
 
+# A nested statement runs as a query of its own that query_history does not record, so its edge
+# names the top-level query as parent_query_id. Statements of one script share it, and a
+# single statement bound in place of EXECUTE IMMEDIATE is that top-level query and has none.
+# The runner checks that parent_query_id is the id of the outer EXECUTE IMMEDIATE.
+query TBB rowsort
+SELECT target_name,
+       query_info['parent_query_id'] IS NOT NULL,
+       query_info['parent_query_id']::STRING <> query_info['query_id']::STRING
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name IN ('script_dst', 'script_ctas_dst', 'procedure_dst')
+----
+procedure_dst 1 1
+script_ctas_dst 1 1
+script_dst 1 1
+
+query B
+SELECT count(DISTINCT query_info['parent_query_id']::STRING) = 1
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name IN ('script_dst', 'script_ctas_dst')
+----
+1
+
+query B
+SELECT query_info['parent_query_id'] IS NULL
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name = 'immediate_stmt_dst'
+----
+1
+
+# GET_LINEAGE reports the origin in its process.
+query B
+SELECT parse_json(process)['parent_query_id'] IS NOT NULL
+FROM get_lineage('lineage_history_nested.procedure_dst', 'TABLE', 'UPSTREAM', 1)
+----
+1
+
 statement ok
 DROP DATABASE lineage_history_nested

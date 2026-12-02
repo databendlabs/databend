@@ -150,6 +150,20 @@ if [ "$(echo "$suspend_response" | jq -r '.state')" != "Succeeded" ]; then
     exit 1
 fi
 
+# A nested statement names the top-level query that query_history records. Capture the id of an
+# outer EXECUTE IMMEDIATE, which the sqllogic runner cannot, and wait for its nested edge.
+parent_response=$(execute_query 8000 \
+    "EXECUTE IMMEDIATE \$\$ BEGIN INSERT INTO lineage_history_nested.parent_dst SELECT a FROM lineage_history_nested.src; RETURN 1; END; \$\$")
+if [ "$(echo "$parent_response" | jq -r '.state')" != "Succeeded" ]; then
+    echo "Failed to run the parent query of a nested statement"
+    echo "$parent_response"
+    exit 1
+fi
+parent_query_id=$(echo "$parent_response" | jq -r '.id')
+wait_for_lineage \
+    "SELECT count(*) FROM system_history.lineage_history WHERE target_database = 'lineage_history_nested' AND target_name = 'parent_dst' AND query_info['parent_query_id']::STRING = '$parent_query_id' AND query_info['query_id']::STRING <> '$parent_query_id'" \
+    "Nested statement parent query id"
+
 sentinel_response=$(execute_query 8000 \
     "INSERT INTO lineage_history_readiness.dst SELECT a FROM lineage_history_readiness.src")
 if [ "$(echo "$sentinel_response" | jq -r '.state')" != "Succeeded" ]; then

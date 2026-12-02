@@ -77,6 +77,7 @@ use uuid::Uuid;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::access_log::ObjectDomain;
+use crate::interpreters::common::LineageOrigin;
 use crate::pipelines::executor::PlanNodeMemoryUsage;
 use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
@@ -131,6 +132,7 @@ pub struct QueryContextShared {
     running_query_text_hash: Arc<RwLock<Option<String>>>,
     running_query_parameterized_hash: Arc<RwLock<Option<String>>>,
     query_lineage: Arc<RwLock<Option<QueryLineage>>>,
+    lineage_origin: Arc<RwLock<LineageOrigin>>,
     pending_lineage_logs: Arc<RwLock<Vec<String>>>,
     pub(super) audited_named_objects: Mutex<HashMap<ObjectDomain, HashSet<String>>>,
     /// The coordinator's role for audit attribution only, never for authorization.
@@ -276,6 +278,7 @@ impl QueryContextShared {
             running_query_text_hash: Arc::new(RwLock::new(None)),
             running_query_parameterized_hash: Arc::new(RwLock::new(None)),
             query_lineage: Arc::new(RwLock::new(None)),
+            lineage_origin: Arc::new(RwLock::new(LineageOrigin::default())),
             audited_named_objects: Mutex::default(),
             remote_audit_role: OnceLock::new(),
             pending_lineage_logs: Arc::new(RwLock::new(Vec::new())),
@@ -825,6 +828,14 @@ impl QueryContextShared {
 
     pub fn get_query_lineage(&self) -> Option<QueryLineage> {
         self.query_lineage.read().clone()
+    }
+
+    pub fn attach_lineage_origin(&self, origin: LineageOrigin) {
+        *self.lineage_origin.write() = origin;
+    }
+
+    pub fn get_lineage_origin(&self) -> LineageOrigin {
+        self.lineage_origin.read().clone()
     }
 
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {

@@ -54,3 +54,8 @@ CALL PROCEDURE lineage_history_nested_proc(1)
 
 statement ok
 DROP PROCEDURE lineage_history_nested_proc(INT)
+
+# The lineage runner writes this table from a script it runs itself, to compare the nested edge's
+# parent_query_id with the id of the outer EXECUTE IMMEDIATE.
+statement ok
+CREATE TABLE lineage_history_nested.parent_dst(x INT)

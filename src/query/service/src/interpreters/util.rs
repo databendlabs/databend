@@ -37,11 +37,13 @@ use futures_util::TryStreamExt;
 use itertools::Itertools;
 
 use crate::interpreters::InterpreterFactory;
+use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
 use crate::interpreters::interpreter::attach_query_hash;
 use crate::interpreters::interpreter::auto_commit_if_not_allowed_in_transaction;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
+use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 
 pub fn check_system_history(
@@ -124,6 +126,20 @@ pub struct ScriptClient {
 }
 
 impl ScriptClient {
+    /// The origin of a statement run by this script. A nested script, e.g. a procedure called
+    /// from a script or a task, keeps the origin of the outermost one, which is the query or task
+    /// run that history records.
+    fn nested_lineage_origin(parent: &Arc<QueryContext>) -> LineageOrigin {
+        let origin = parent.get_lineage_origin();
+        if !origin.is_empty() {
+            return origin;
+        }
+        LineageOrigin {
+            parent_query_id: Some(parent.get_id()),
+            ..Default::default()
+        }
+    }
+
     fn inherit_query_ctx(parent: &Arc<QueryContext>, child: &Arc<QueryContext>) {
         child.set_ua(parent.get_ua());
 
@@ -154,6 +170,7 @@ impl Client for ScriptClient {
             .get_current_session()
             .create_query_context_with_cluster(self.ctx.get_cluster(), &BUILD_INFO, None)?;
         Self::inherit_query_ctx(&self.ctx, &ctx);
+        ctx.attach_lineage_origin(Self::nested_lineage_origin(&self.ctx));
 
         let mut planner = Planner::new(ctx.clone());
         let extras = planner.parse_sql(query)?;

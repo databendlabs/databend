@@ -168,6 +168,7 @@ use uuid::Uuid;
 use crate::catalogs::Catalog;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterHelper;
+use crate::interpreters::common::LineageOrigin;
 use crate::locks::CoordinationManager;
 use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
@@ -596,6 +597,15 @@ impl QueryContext {
 
     pub fn get_query_lineage(&self) -> Option<QueryLineage> {
         self.shared.get_query_lineage()
+    }
+
+    /// Record where this nested statement comes from, for its lineage process.
+    pub fn attach_lineage_origin(&self, origin: LineageOrigin) {
+        self.shared.attach_lineage_origin(origin);
+    }
+
+    pub fn get_lineage_origin(&self) -> LineageOrigin {
+        self.shared.get_lineage_origin()
     }
 
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {
