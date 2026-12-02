@@ -85,6 +85,7 @@ use crate::interpreters::InterpreterFactory;
 use crate::interpreters::attach_query_hash;
 use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::nested_lineage_enabled;
 use crate::interpreters::util::ScriptClient;
 use crate::meta_client_error;
 use crate::meta_service_error;
@@ -763,12 +764,14 @@ impl TaskService {
     async fn spawn_task(task: Task, user: UserInfo, run_id: u64) -> Result<()> {
         let task_service = TaskService::instance();
         let context = task_service.create_task_context(user, &task).await?;
-        // The task body is no query that query_history records, so its lineage names the run.
-        context.attach_lineage_origin(LineageOrigin {
-            task_name: Some(task.task_name.clone()),
-            task_run_id: Some(run_id),
-            ..Default::default()
-        });
+        if nested_lineage_enabled(&context) {
+            // The task body is no query that query_history records, so its lineage names the run.
+            context.attach_lineage_origin(LineageOrigin {
+                task_name: Some(task.task_name.clone()),
+                task_run_id: Some(run_id),
+                ..Default::default()
+            });
+        }
         // Task ownership remains on this node, while the SQL planner must see the complete
         // warehouse before constructing a distributed physical plan.
         context.set_cluster(context.get_warehouse_cluster().await?);
@@ -1432,7 +1435,7 @@ WHERE ta.task_name = {task_name}
             ))),
         );
         let (plan, extras) = planner.plan_sql(sql).await?;
-        if hooks.log_lineage {
+        if hooks.log_lineage && nested_lineage_enabled(&context) {
             // The task body's lineage reports its own hash, as a top-level query does.
             attach_query_hash(&context, &mut Some(extras.statement), sql)?;
         }

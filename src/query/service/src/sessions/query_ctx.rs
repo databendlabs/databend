@@ -608,6 +608,17 @@ impl QueryContext {
         self.shared.get_lineage_origin()
     }
 
+    /// Stop statements that this query runs as queries of their own, e.g. statements of a
+    /// procedure it calls, from emitting lineage. Diagnostic executions such as EXPLAIN PERF
+    /// use it, as they do not record lineage for what they run.
+    pub fn suppress_lineage(&self, suppressed: bool) {
+        self.shared.suppress_lineage(suppressed);
+    }
+
+    pub fn is_lineage_suppressed(&self) -> bool {
+        self.shared.is_lineage_suppressed()
+    }
+
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {
         self.shared.attach_pending_lineage_logs(logs);
     }

@@ -233,8 +233,14 @@ pub fn log_lineage_object_deletion(ctx: &Arc<QueryContext>, object_id: u64) {
     }
 }
 
-fn lineage_enabled() -> bool {
+pub(crate) fn lineage_enabled() -> bool {
     GlobalConfig::instance().lineage.enabled()
+}
+
+/// Whether a statement that `ctx` runs as a query of its own, e.g. a statement of a script, a
+/// procedure, or a task, captures lineage. Its lineage metadata is only prepared in that case.
+pub(crate) fn nested_lineage_enabled(ctx: &QueryContext) -> bool {
+    lineage_enabled() && !ctx.is_lineage_suppressed()
 }
 
 #[cfg(test)]

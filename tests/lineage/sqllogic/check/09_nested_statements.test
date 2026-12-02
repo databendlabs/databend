@@ -96,6 +96,15 @@ WHERE target_database = 'lineage_history_nested'
 ----
 1
 
+# Both EXPLAIN PERF runs wrote perf_dst without emitting lineage.
+query II
+SELECT
+  (SELECT count(*) FROM lineage_history_nested.perf_dst),
+  (SELECT count(*) FROM system_history.lineage_history
+   WHERE target_database = 'lineage_history_nested' AND target_name = 'perf_dst')
+----
+2 0
+
 # GET_LINEAGE reports the origin in its process.
 query B
 SELECT parse_json(process)['parent_query_id'] IS NOT NULL
