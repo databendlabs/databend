@@ -31,18 +31,18 @@ SELECT target_object_type, coalesce(target_catalog, ''), target_name
 FROM system_history.lineage_history
 WHERE source_database = 'lineage_history_txn'
   AND source_name = 'src'
-  AND (target_object_type = 'STAGE' OR target_catalog = 'lineage_history_iceberg_catalog')
+  AND (target_object_type = 'STAGE' OR target_catalog = 'lineage_history_txn_catalog')
 ----
 STAGE (empty) lineage_history_txn_fail_stage
 STAGE (empty) lineage_history_txn_mixed_stage
 STAGE (empty) lineage_history_txn_rollback_stage
-TABLE lineage_history_iceberg_catalog txn_dst
+TABLE lineage_history_txn_catalog txn_dst
 
 query I rowsort
 SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_rollback_stage')
 UNION ALL SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_fail_stage')
 UNION ALL SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_mixed_stage')
-UNION ALL SELECT count(*) = 1 FROM lineage_history_iceberg_catalog.lineage_db.txn_dst
+UNION ALL SELECT count(*) = 1 FROM lineage_history_txn_catalog.lineage_txn_db.txn_dst
 ----
 1
 1
@@ -59,7 +59,19 @@ statement ok
 DROP STAGE lineage_history_txn_mixed_stage
 
 statement ok
-DROP TABLE lineage_history_iceberg_catalog.lineage_db.txn_dst
+USE CATALOG lineage_history_txn_catalog
+
+statement ok
+DROP TABLE lineage_txn_db.txn_dst
+
+statement ok
+DROP DATABASE lineage_txn_db
+
+statement ok
+USE CATALOG default
+
+statement ok
+DROP CATALOG lineage_history_txn_catalog
 
 statement ok
 DROP DATABASE lineage_history_txn

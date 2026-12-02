@@ -130,15 +130,35 @@ FILE_FORMAT = (TYPE = CSV)
 statement ok
 ROLLBACK
 
-# An Iceberg write commits in its own catalog at once. setup/06 creates the catalog.
+# An Iceberg write commits in its own catalog at once. The catalog is this suite's own, so its
+# lifetime does not depend on the other suites.
 statement ok
-USE CATALOG lineage_history_iceberg_catalog
+DROP CATALOG IF EXISTS lineage_history_txn_catalog
 
 statement ok
-DROP TABLE IF EXISTS lineage_db.txn_dst
+CREATE CATALOG lineage_history_txn_catalog
+TYPE = ICEBERG
+CONNECTION = (
+    TYPE = 'rest'
+    ADDRESS = 'http://127.0.0.1:8181'
+    WAREHOUSE = 's3://iceberg-tpch/'
+    "s3.region" = 'us-east-1'
+    "s3.endpoint" = 'http://127.0.0.1:9002'
+    "s3.access-key-id" = 'admin'
+    "s3.secret-access-key" = 'password'
+)
 
 statement ok
-CREATE TABLE lineage_db.txn_dst(x INT)
+USE CATALOG lineage_history_txn_catalog
+
+statement ok
+DROP DATABASE IF EXISTS lineage_txn_db
+
+statement ok
+CREATE DATABASE lineage_txn_db
+
+statement ok
+CREATE TABLE lineage_txn_db.txn_dst(x INT)
 
 statement ok
 USE CATALOG default
@@ -147,7 +167,7 @@ statement ok
 BEGIN
 
 statement ok
-INSERT INTO lineage_history_iceberg_catalog.lineage_db.txn_dst SELECT a FROM lineage_history_txn.src
+INSERT INTO lineage_history_txn_catalog.lineage_txn_db.txn_dst SELECT a FROM lineage_history_txn.src
 
 statement ok
 ROLLBACK
