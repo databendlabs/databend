@@ -325,7 +325,9 @@ fn object_type_name(kind: &QueryLineageRelationKind) -> &'static str {
         QueryLineageRelationKind::Table => "TABLE",
         QueryLineageRelationKind::View => "VIEW",
         QueryLineageRelationKind::MaterializedView => "MATERIALIZED_VIEW",
-        QueryLineageRelationKind::DynamicTable => "DYNAMIC_TABLE",
+        // A dynamic table is persisted as a table, the type older versions sharing the history
+        // already record and read for it. Readers tell it apart by its engine.
+        QueryLineageRelationKind::DynamicTable => "TABLE",
         QueryLineageRelationKind::Stage => "STAGE",
     }
 }
@@ -630,6 +632,42 @@ mod tests {
             1, "a", 1, "a",
         )]);
         assert!(build_log_entries(lineage, process("query-1", 1)).is_empty());
+    }
+
+    #[test]
+    fn test_dynamic_table_is_persisted_as_table() {
+        let dynamic_table =
+            || relation_with_kind("dt", Some(20), QueryLineageRelationKind::DynamicTable);
+        let definition = lineage(
+            QueryLineageKind::CreateDynamicTable,
+            relation("src", Some(10)),
+            dynamic_table(),
+            vec![edge(1, "a", 1, "x")],
+        );
+        let entries = build_log_entries(definition, process("query-1", 1));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].lineage_kind, "CREATE_DYNAMIC_TABLE");
+        assert_eq!(entries[0].target.object_type, "TABLE");
+        assert_eq!(entries[0].target.lineage_key, "TABLE::ID::20");
+        assert_eq!(
+            entries[0]
+                .column_lineage
+                .as_ref()
+                .map(|lineage| lineage.target_column_address_kind),
+            Some("ID")
+        );
+
+        // A query reading the dynamic table records the same key as older versions did.
+        let read = lineage(
+            QueryLineageKind::Ctas,
+            dynamic_table(),
+            relation("dst", Some(30)),
+            vec![edge(1, "x", 1, "x")],
+        );
+        let entries = build_log_entries(read, process("query-2", 2));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source.object_type, "TABLE");
+        assert_eq!(entries[0].source.lineage_key, "TABLE::ID::20");
     }
 
     #[test]

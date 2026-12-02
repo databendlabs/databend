@@ -86,11 +86,21 @@ enum ViewKind {
 }
 
 impl ViewKind {
+    /// The object type shown in results and messages.
     fn object_type(self) -> &'static str {
         match self {
             Self::View => "VIEW",
             Self::MaterializedView => "MATERIALIZED_VIEW",
             Self::DynamicTable => "DYNAMIC_TABLE",
+        }
+    }
+
+    /// The object type in the lineage key. A dynamic table is persisted as a table, see
+    /// `object_type_name` in `lineage_log.rs`.
+    fn persisted_object_type(self) -> &'static str {
+        match self {
+            Self::DynamicTable => "TABLE",
+            kind => kind.object_type(),
         }
     }
 
@@ -148,7 +158,11 @@ enum ViewLineageOutcome {
 
 impl ViewEntry {
     fn target_key(&self) -> String {
-        format!("{}::ID::{}", self.kind.object_type(), self.table_id)
+        format!(
+            "{}::ID::{}",
+            self.kind.persisted_object_type(),
+            self.table_id
+        )
     }
 }
 
