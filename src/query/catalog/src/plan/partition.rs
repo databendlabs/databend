@@ -197,10 +197,12 @@ impl Partitions {
             .cloned()
             .collect::<Vec<_>>();
 
-        let partitions = match self.kind {
-            PartitionsShuffleKind::Seq => regular_partitions,
-            // Placed by `affinity_positions` below, once the single part case is handled.
-            PartitionsShuffleKind::Mod if cache_affinity.is_some() => regular_partitions,
+        // `homes`: the home of each part, for `Mod` parts sorted by home, counted by
+        // `cluster_partition_placement_count`. Other kinds are not hashed for it.
+        let (partitions, homes) = match self.kind {
+            PartitionsShuffleKind::Seq => (regular_partitions, None),
+            // Placed by `affinity_positions` below.
+            PartitionsShuffleKind::Mod if cache_affinity.is_some() => (regular_partitions, None),
             PartitionsShuffleKind::Mod => {
                 // Sort by hash%executor_nums.
                 let mut parts = regular_partitions
@@ -208,7 +210,8 @@ impl Partitions {
                     .map(|p| (home_position(p.hash(), num_executors), p))
                     .collect::<Vec<_>>();
                 parts.sort_by_key(|a| a.0);
-                parts.into_iter().map(|x| x.1).collect()
+                let (homes, parts): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+                (parts, Some(homes))
             }
             PartitionsShuffleKind::ConsistentHash => {
                 let mut scale = 0;
@@ -265,14 +268,13 @@ impl Partitions {
                         }
                     }
                 }
-                record_placement("consistent_hash", &executor_part, &executors_sorted);
                 return Ok(executor_part);
             }
             PartitionsShuffleKind::Rand => {
                 let mut rng = thread_rng();
                 let mut parts = regular_partitions;
                 parts.shuffle(&mut rng);
-                parts
+                (parts, None)
             }
             // the executors will be all nodes in the warehouse if a query is BroadcastWarehouse.
             PartitionsShuffleKind::BroadcastCluster | PartitionsShuffleKind::BroadcastWarehouse => {
@@ -322,7 +324,7 @@ impl Partitions {
                 placement.add(&part, home_position(hash, num_executors) == position);
                 assigned[position].push(part);
             }
-            placement.record("mod");
+            placement.record("affinity");
 
             return Ok(executors_sorted
                 .iter()
@@ -344,7 +346,13 @@ impl Partitions {
             let mut executor_part = HashMap::default();
 
             let local_id = &GlobalConfig::instance().query.node_id;
-            for executor in executors_sorted.iter() {
+            let mut placement = PlacementCounts::default();
+            for (position, executor) in executors_sorted.iter().enumerate() {
+                if let Some(homes) = &homes
+                    && &executor.id == local_id
+                {
+                    placement.add(&partitions[0], homes[0] == position);
+                }
                 let parts = match &executor.id == local_id {
                     true => headers
                         .iter()
@@ -360,7 +368,7 @@ impl Partitions {
                 );
             }
 
-            record_placement("local", &executor_part, &executors_sorted);
+            placement.record("local");
             return Ok(executor_part);
         }
 
@@ -373,9 +381,15 @@ impl Partitions {
         //     remain             |   parts_per_executor + 1
         let num_parts = partitions.len();
         let mut executor_part = HashMap::default();
+        let mut placement = PlacementCounts::default();
         for (idx, executor) in executors_sorted.iter().enumerate() {
             let begin = num_parts * idx / num_executors;
             let end = num_parts * (idx + 1) / num_executors;
+            if let Some(homes) = &homes {
+                for (part, home) in partitions[begin..end].iter().zip(&homes[begin..end]) {
+                    placement.add(part, *home == idx);
+                }
+            }
             let parts = if begin == end {
                 // reach here only when num_executors > num_parts
                 vec![]
@@ -393,12 +407,9 @@ impl Partitions {
             );
         }
 
-        let shuffle = match self.kind {
-            PartitionsShuffleKind::Rand => "rand",
-            PartitionsShuffleKind::Mod => "mod",
-            _ => "seq",
-        };
-        record_placement(shuffle, &executor_part, &executors_sorted);
+        if homes.is_some() {
+            placement.record("mod");
+        }
         Ok(executor_part)
     }
 
@@ -549,25 +560,6 @@ impl PlacementCounts {
             metrics_inc_partition_placement(shuffle, name, self.home[level], self.away[level]);
         }
     }
-}
-
-/// Counts where the parts of `executor_part`, headers aside, were placed, see `home_position`.
-fn record_placement(
-    shuffle: &'static str,
-    executor_part: &HashMap<String, Partitions>,
-    executors_sorted: &[Arc<NodeInfo>],
-) {
-    let num_executors = executors_sorted.len();
-    let mut placement = PlacementCounts::default();
-    for (position, executor) in executors_sorted.iter().enumerate() {
-        let Some(parts) = executor_part.get(&executor.id) else {
-            continue;
-        };
-        for part in parts.partitions.iter().filter(|p| !p.is_reshuffle_header()) {
-            placement.add(part, home_position(part.hash(), num_executors) == position);
-        }
-    }
-    placement.record(shuffle);
 }
 
 /// StealablePartitions is used for cache affinity

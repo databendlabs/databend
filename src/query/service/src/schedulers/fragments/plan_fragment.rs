@@ -275,8 +275,8 @@ impl PlanFragment {
             .ok_or_else(|| ErrorCode::Internal("No mutation source found in exchange sink plan"))?;
 
         let partitions: &Partitions = &mutation_source.partitions;
-        // Parts rewritten by a mutation are kept to an even share: no more than one round of
-        // them is piled on their homes.
+        // Parts rewritten by a mutation go to their homes only within an even share
+        // (`parts_per_round: 0`): mutations are heavy, so they are not piled on one node.
         let affinity = ctx
             .get_settings()
             .get_enable_partition_cache_affinity()?

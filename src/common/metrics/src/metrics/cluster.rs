@@ -37,10 +37,13 @@ struct PartitionPlacementLabels {
 static CLUSTER_PARTITION_PLACEMENT_COUNT: LazyLock<FamilyCounter<PartitionPlacementLabels>> =
     LazyLock::new(|| register_counter_family("cluster_partition_placement_count"));
 
-/// Counts partitions sent to executors by how they were routed (`shuffle`), whether they read
-/// blocks or segments (`level`), and whether each went to its home executor, the one at
-/// `hash % executors` in cache id order, or another (`placement`). A partition read away from
-/// its home does not find in the disk cache what earlier reads of it cached on its home.
+/// Counts partitions routed by hash, by how (`shuffle`): `mod`, sorted by home and cut into even
+/// slices; `affinity`, placed on homes (`enable_partition_cache_affinity`); `local`, a single
+/// part read on the node that planned the query; `exchange`, blocks sent by
+/// `FusePartFlightScatter`. Then by whether they read blocks or segments (`level`), and whether
+/// each went to its home executor, the one at `hash % executors` in cache id order, or another
+/// (`placement`). A partition read away from its home does not find in the disk cache what
+/// earlier reads of it cached on its home.
 pub fn metrics_inc_partition_placement(
     shuffle: &'static str,
     level: &'static str,

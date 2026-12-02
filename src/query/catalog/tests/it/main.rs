@@ -16,6 +16,5 @@
 
 mod cache_policy;
 mod partitions;
-mod placement_sim;
 mod projection;
 mod pushdown;
