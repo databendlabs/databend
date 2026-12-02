@@ -807,6 +807,8 @@ pub(super) struct LineagePartitioner {
     /// Rounds in which the budget of bytes waiting for a decode held a read back.
     budget_holds: u64,
     peak_reads_in_flight: usize,
+    /// Times nothing was read, queued or decoding while outputs waited.
+    idle_rounds: u64,
 }
 
 impl LineagePartitioner {
@@ -838,6 +840,7 @@ impl LineagePartitioner {
             cut_nanos: 0,
             budget_holds: 0,
             peak_reads_in_flight: 0,
+            idle_rounds: 0,
         })
     }
 
@@ -923,7 +926,27 @@ impl LineagePartitioner {
         let Some(plan) = self.stream.plan().filter(|_| view.planned).cloned() else {
             return self.wait_reads(true).await;
         };
-        self.cut = Some(StreamCut::new(&self.stream.input, &plan.bounds));
+        let cut = StreamCut::new(&self.stream.input, &plan.bounds);
+        log::info!(
+            event = "recluster.lineage_stream_started",
+            elapsed :? = self.stream.started.elapsed(),
+            key_reads = self.keys.reads.len(),
+            key_fields :? = self
+                .stream
+                .input
+                .key_fields
+                .iter()
+                .map(|field| self.stream.spec.field_names[*field].as_str())
+                .collect::<Vec<_>>(),
+            stream_fields = cut.fields.len(),
+            read_units = cut.units.len(),
+            windowed_units = cut.units.iter().filter(|unit| unit.windowed).count(),
+            stream_bytes = cut.units.iter().map(|unit| unit.len).sum::<usize>(),
+            io_limit = self.io_limit,
+            decode_budget = self.budget;
+            "Recluster lineage stream started"
+        );
+        self.cut = Some(cut);
         self.phase = Phase::Stream;
         Ok(())
     }
@@ -955,23 +978,7 @@ impl LineagePartitioner {
         self.issue_reads(&view);
         if self.last_progress.elapsed() >= PROGRESS_INTERVAL {
             self.last_progress = Instant::now();
-            log::info!(
-                event = "recluster.lineage_stream_progress",
-                elapsed :? = self.stream.started.elapsed(),
-                outputs = view.outputs,
-                gathered = view.lo,
-                window_end = view.hi,
-                reads = StreamMetrics::get(&self.stream.metrics.reads),
-                read_bytes = StreamMetrics::get(&self.stream.metrics.read_bytes),
-                reads_in_flight = self.reads.inner.len(),
-                peak_reads_in_flight = self.peak_reads_in_flight,
-                budget_holds = self.budget_holds,
-                decode_bytes_waiting = view.fetched,
-                decodes_queued = view.queued_decodes,
-                works_running = view.running,
-                decodes = StreamMetrics::get(&self.stream.metrics.decode_works);
-                "Recluster lineage stream progress"
-            );
+            self.log_progress(&view);
         }
         if self.reads.inner.is_empty() && view.idle {
             self.on_idle()?;
@@ -1044,6 +1051,7 @@ impl LineagePartitioner {
         let stream = self.stream.clone();
         let plan = stream.plan().expect("stream idle before the plan");
         let input = &stream.input;
+        self.idle_rounds += 1;
         let cut = self.cut.as_mut().expect("stream idle before the plan");
         let mut progress = false;
         for (run, field) in stream.lagging_fields() {
@@ -1073,9 +1081,135 @@ impl LineagePartitioner {
         Ok(())
     }
 
+    /// One line for a table field over every run: how its pages are split into decodes, the
+    /// bytes read of its chunks, and the pages cut that wait for a decode.
+    fn field_report(&self, field: usize) -> String {
+        let Some(cut) = &self.cut else {
+            return String::new();
+        };
+        let (mut pages, mut aligned, mut whole) = (0, 0, 0);
+        let (mut read, mut total, mut uncut, mut held_pages, mut held_bytes) = (0, 0, 0, 0, 0);
+        let mut decodes = 0u64;
+        for field_cut in cut.fields.iter().filter(|cut| cut.field == field) {
+            match field_cut.mode {
+                CutMode::Pages => pages += 1,
+                CutMode::Aligned => aligned += 1,
+                CutMode::Whole => whole += 1,
+            }
+            decodes += field_cut.next_seq as u64;
+            for leaf in &field_cut.leaves {
+                let unit = &cut.units[leaf.unit];
+                let issued = unit.fetched.saturating_sub(leaf.unit_offset).min(leaf.len);
+                read += issued;
+                total += leaf.len;
+                uncut += leaf.arrived.values().map(Bytes::len).sum::<usize>();
+                held_pages += leaf.pages.len();
+                held_bytes += leaf.pages.iter().map(|page| page.len).sum::<usize>();
+            }
+        }
+        format!(
+            "{}: by_page={pages} by_aligned_rows={aligned} whole={whole} read_issued={read}/{total} \
+             arrived_uncut={uncut} pages_held={held_pages} page_bytes_held={held_bytes} decodes_formed={decodes}",
+            self.stream.spec.field_names[field]
+        )
+    }
+
+    fn log_progress(&self, view: &IoView) {
+        let stream = &self.stream;
+        let metrics = &stream.metrics;
+        let millis = |nanos: u64| nanos / 1_000_000;
+        let progress = stream.progress();
+        let (mut uncut, mut held_pages, mut held_bytes, mut unread) = (0, 0, 0, 0);
+        let (mut candidates, mut parked) = (0, 0);
+        if let Some(cut) = &self.cut {
+            for leaf in cut.fields.iter().flat_map(|field| field.leaves.iter()) {
+                uncut += leaf.arrived.values().map(Bytes::len).sum::<usize>();
+                held_pages += leaf.pages.len();
+                held_bytes += leaf.pages.iter().map(|page| page.len).sum::<usize>();
+            }
+            unread = cut
+                .units
+                .iter()
+                .map(|unit| unit.len - unit.fetched)
+                .sum::<usize>();
+            candidates = cut.candidates.len();
+            parked = cut.parked.len();
+        }
+        // The fields most runs of the earliest waiting output have not decoded.
+        let blocked_fields = progress
+            .blocked_fields
+            .iter()
+            .take(6)
+            .map(|(field, runs)| format!("[lagging_runs={runs} {}]", self.field_report(*field)))
+            .collect::<Vec<_>>();
+        log::info!(
+            event = "recluster.lineage_stream_progress",
+            elapsed :? = stream.started.elapsed(),
+            outputs = progress.outputs,
+            outputs_done = progress.done,
+            outputs_gathering = progress.gathering,
+            outputs_ready = progress.ready,
+            outputs_waiting = progress.waiting,
+            window_end = view.hi,
+            blocked_output :? = progress.blocked_output,
+            blocked_runs = progress.blocked_runs,
+            blocked_fields :? = blocked_fields,
+            reads = StreamMetrics::get(&metrics.reads),
+            read_bytes = StreamMetrics::get(&metrics.read_bytes),
+            unread_bytes = unread,
+            reads_in_flight = self.reads.inner.len(),
+            peak_reads_in_flight = self.peak_reads_in_flight,
+            read_candidates = candidates,
+            reads_parked = parked,
+            budget_holds = self.budget_holds,
+            idle_rounds = self.idle_rounds,
+            arrived_uncut_bytes = uncut,
+            pages_held = held_pages,
+            page_bytes_held = held_bytes,
+            decode_bytes_waiting = view.fetched,
+            decodes_queued = view.queued_decodes,
+            decodes_out_of_order = progress.decodes_out_of_order,
+            decodes = StreamMetrics::get(&metrics.decode_works),
+            works_running = view.running,
+            workers_waiting = StreamMetrics::get(&metrics.workers_waiting),
+            workers_holding_block = StreamMetrics::get(&metrics.workers_holding),
+            decoded_bytes = progress.decoded_bytes,
+            cut_ms = millis(self.cut_nanos),
+            decode_ms = millis(StreamMetrics::get(&metrics.decode_nanos)),
+            gather_ms = millis(StreamMetrics::get(&metrics.gather_nanos)),
+            worker_wait_ms = millis(StreamMetrics::get(&metrics.wait_nanos)),
+            push_wait_ms = millis(StreamMetrics::get(&metrics.push_wait_nanos));
+            "Recluster lineage stream progress"
+        );
+    }
+
     fn log_finished(&self) {
         let metrics = &self.stream.metrics;
         let millis = |nanos: u64| nanos / 1_000_000;
+        // The fields that took the most decode time.
+        let mut by_time = (0..self.stream.spec.field_names.len())
+            .map(|field| {
+                (
+                    StreamMetrics::get(&metrics.field_decode_nanos[field]),
+                    field,
+                )
+            })
+            .filter(|(nanos, _)| *nanos > 0)
+            .collect::<Vec<_>>();
+        by_time.sort_unstable_by_key(|(nanos, _)| Reverse(*nanos));
+        let slowest_fields = by_time
+            .iter()
+            .take(8)
+            .map(|(nanos, field)| {
+                format!(
+                    "[decode_ms={} decodes={} decode_bytes={} {}]",
+                    millis(*nanos),
+                    StreamMetrics::get(&metrics.field_decodes[*field]),
+                    StreamMetrics::get(&metrics.field_decode_bytes[*field]),
+                    self.field_report(*field)
+                )
+            })
+            .collect::<Vec<_>>();
         let fields_in = |mode: CutMode| {
             self.cut.as_ref().map_or(0, |cut| {
                 cut.fields.iter().filter(|field| field.mode == mode).count()
@@ -1090,6 +1224,9 @@ impl LineagePartitioner {
             read_bytes = StreamMetrics::get(&metrics.read_bytes),
             peak_reads_in_flight = self.peak_reads_in_flight,
             budget_holds = self.budget_holds,
+            idle_rounds = self.idle_rounds,
+            push_wait_ms = millis(StreamMetrics::get(&metrics.push_wait_nanos)),
+            slowest_fields :? = slowest_fields,
             key_decode_ms = millis(StreamMetrics::get(&metrics.key_nanos)),
             plan_ms = millis(StreamMetrics::get(&metrics.plan_nanos)),
             cut_ms = millis(self.cut_nanos),

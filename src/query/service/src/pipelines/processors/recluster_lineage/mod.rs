@@ -139,6 +139,11 @@ pub fn build_recluster_lineage_pipeline(
             .iter()
             .map(|field| DataType::from(field.data_type()))
             .collect(),
+        field_names: schema
+            .fields()
+            .iter()
+            .map(|field| field.name().to_string())
+            .collect(),
         // One output more than the serializers keeps them busy while an output gathers.
         window: workers + 1,
     };

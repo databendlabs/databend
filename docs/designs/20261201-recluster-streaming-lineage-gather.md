@@ -231,12 +231,18 @@ conservative for this path.
 
 ## Observability
 
-`recluster.lineage_planned` (runs, rows, outputs, window, key phase time),
-`recluster.lineage_stream_progress` every 10 s (outputs gathered, reads done and in flight, bytes
-and decodes waiting, works running) and, per task,
-`recluster.lineage_stream_finished`: elapsed time, time to the first ready output, reads and
-bytes read, key decode, plan, cut, decode and gather times, decodes, dictionary bytes decoded
-again, worker wait time, peak decoded bytes.
+| Event | When | What it tells |
+|---|---|---|
+| `recluster.lineage_planned` | After the key merge | Runs, rows, outputs, window, key phase time. |
+| `recluster.lineage_stream_started` | Before the first window | Key fields, read units and how many are windowed, bytes to read, the read limit and the decode budget. |
+| `recluster.lineage_stream_progress` | Every 10 s | Outputs by state; the earliest output not ready, the runs it waits for and, for the fields they lag on, how the field is split, the bytes read and the pages held; reads done, in flight, parked, held by the budget; bytes that arrived and are not cut, pages held, decodes queued, running and out of order; workers waiting and workers holding a block; times so far. |
+| `recluster.lineage_output_gathered` | Per output | Rows, bytes, when it was ready, when it was gathered, the gather time. |
+| `recluster.lineage_stream_finished` | Per task | Totals of the above, and the fields with the most decode time. |
+
+Reading the progress event: workers waiting with few reads in flight points at the partitioner
+(`budget_holds`, `reads_parked`, `idle_rounds`); many reads in flight and no decode queued points
+at storage; `pages_held` growing on a blocked field points at decodes that cannot split;
+`workers_holding_block` points at the serializers.
 
 ## Tests
 

@@ -197,6 +197,27 @@ struct State {
     /// Bytes of the decodes queued or running.
     fetched: usize,
     first_ready: Option<Duration>,
+    /// Per output: when its rows were all decoded.
+    ready_at: Vec<Option<Duration>>,
+}
+
+/// Where the stream stands, see [`LineageStream::progress`].
+pub(super) struct StreamProgress {
+    pub(super) outputs: usize,
+    pub(super) done: usize,
+    pub(super) gathering: usize,
+    /// Outputs whose rows are all decoded, waiting for a worker.
+    pub(super) ready: usize,
+    pub(super) waiting: usize,
+    /// Bytes of the decoded slots in memory.
+    pub(super) decoded_bytes: usize,
+    /// Decodes done that wait for an earlier one of their field.
+    pub(super) decodes_out_of_order: usize,
+    /// The earliest output not ready, the runs it waits for, and `(field, runs)` for the
+    /// fields those runs have not decoded, most runs first.
+    pub(super) blocked_output: Option<usize>,
+    pub(super) blocked_runs: usize,
+    pub(super) blocked_fields: Vec<(usize, usize)>,
 }
 
 /// What the partitioner needs to know to read.
@@ -205,9 +226,7 @@ pub(super) struct IoView {
     pub(super) gathered_rows: usize,
     pub(super) planned: bool,
     pub(super) done: bool,
-    pub(super) lo: usize,
     pub(super) hi: usize,
-    pub(super) outputs: usize,
     pub(super) queued_decodes: usize,
     pub(super) running: usize,
     pub(super) fetched: usize,
@@ -226,6 +245,15 @@ pub(super) struct StreamMetrics {
     pub(super) reads: AtomicU64,
     pub(super) read_bytes: AtomicU64,
     pub(super) peak_slot_bytes: AtomicU64,
+    /// Time gathered blocks waited for their serializer to take them.
+    pub(super) push_wait_nanos: AtomicU64,
+    /// Workers waiting for work, and workers holding a block their serializer cannot take yet.
+    pub(super) workers_waiting: AtomicU64,
+    pub(super) workers_holding: AtomicU64,
+    /// Per field: the decodes, their time and the bytes they read.
+    pub(super) field_decodes: Vec<AtomicU64>,
+    pub(super) field_decode_nanos: Vec<AtomicU64>,
+    pub(super) field_decode_bytes: Vec<AtomicU64>,
 }
 
 impl StreamMetrics {
@@ -240,6 +268,20 @@ impl StreamMetrics {
     pub(super) fn get(counter: &AtomicU64) -> u64 {
         counter.load(Ordering::Relaxed)
     }
+
+    pub(super) fn sub(counter: &AtomicU64, value: u64) {
+        counter.fetch_sub(value, Ordering::Relaxed);
+    }
+
+    fn with_fields(fields: usize) -> Self {
+        let counters = || (0..fields).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
+        Self {
+            field_decodes: counters(),
+            field_decode_nanos: counters(),
+            field_decode_bytes: counters(),
+            ..Default::default()
+        }
+    }
 }
 
 /// How the output blocks are completed after they are gathered.
@@ -251,6 +293,7 @@ pub(super) struct OutputSpec {
     pub(super) operators: Vec<BlockOperator>,
     pub(super) func_ctx: FunctionContext,
     pub(super) data_types: Vec<DataType>,
+    pub(super) field_names: Vec<String>,
     /// Outputs in flight at once.
     pub(super) window: usize,
 }
@@ -310,6 +353,7 @@ impl LineageStream {
             fields.push(run_fields);
         }
         let runs = input.runs.len();
+        let fields_len = spec.data_types.len();
         Ok(Arc::new(Self {
             state: Mutex::new(State {
                 failed: None,
@@ -330,6 +374,7 @@ impl LineageStream {
                 hi: 0,
                 fetched: 0,
                 first_ready: None,
+                ready_at: vec![],
             }),
             input,
             reader,
@@ -339,7 +384,7 @@ impl LineageStream {
             events: Notify::new(),
             abort,
             started: Instant::now(),
-            metrics: StreamMetrics::default(),
+            metrics: StreamMetrics::with_fields(fields_len),
         }))
     }
 
@@ -372,9 +417,7 @@ impl LineageStream {
             gathered_rows: state.gathered_rows,
             planned: state.planned,
             done: state.done,
-            lo: state.lo,
             hi: state.hi,
-            outputs: state.outputs.len(),
             queued_decodes: state.decode.len(),
             running: state.running,
             fetched: state.fetched,
@@ -405,6 +448,70 @@ impl LineageStream {
         state.decode.extend(works.into_iter().map(Queued));
         drop(state);
         self.work.notify_waiters();
+    }
+
+    /// Where the stream stands, for the progress log.
+    pub(super) fn progress(&self) -> StreamProgress {
+        let state = self.state.lock();
+        let count = |wanted: OutputState| state.outputs.iter().filter(|s| **s == wanted).count();
+        let mut progress = StreamProgress {
+            outputs: state.outputs.len(),
+            done: count(OutputState::Done),
+            gathering: count(OutputState::Gathering),
+            ready: count(OutputState::Queued),
+            waiting: count(OutputState::Waiting),
+            decoded_bytes: state
+                .fields
+                .iter()
+                .flatten()
+                .flat_map(|field| field.slots.iter())
+                .filter(|slot| !slot.default)
+                .map(|slot| slot.column.memory_size(false))
+                .sum(),
+            decodes_out_of_order: state
+                .fields
+                .iter()
+                .flatten()
+                .map(|field| field.pending.len())
+                .sum(),
+            blocked_output: None,
+            blocked_runs: 0,
+            blocked_fields: vec![],
+        };
+        let (Some(plan), Some(output)) = (
+            self.plan(),
+            state
+                .outputs
+                .iter()
+                .position(|s| *s == OutputState::Waiting),
+        ) else {
+            return progress;
+        };
+        // The earliest output not ready: the runs it waits for, and per field, how many of
+        // them have not decoded its rows.
+        let mut fields = vec![0usize; self.spec.data_types.len()];
+        for (run, run_fields) in state.fields.iter().enumerate() {
+            let (start, end) = (plan.bounds[run][output], plan.bounds[run][output + 1]);
+            if start == end || state.ready_rows[run] >= end as usize {
+                continue;
+            }
+            progress.blocked_runs += 1;
+            for (field, field_state) in run_fields.iter().enumerate() {
+                if field_state.rows < end as usize {
+                    fields[field] += 1;
+                }
+            }
+        }
+        progress.blocked_output = Some(output);
+        progress.blocked_fields = fields
+            .into_iter()
+            .enumerate()
+            .filter(|(_, runs)| *runs > 0)
+            .collect();
+        progress
+            .blocked_fields
+            .sort_by_key(|(_, runs)| std::cmp::Reverse(*runs));
+        progress
     }
 
     /// The fields of runs that have not decoded the rows the outputs in flight need.
@@ -445,7 +552,9 @@ impl LineageStream {
                 }
             }
             let start = Instant::now();
+            StreamMetrics::add(&self.metrics.workers_waiting, 1);
             let _ = tokio::time::timeout(WAIT_SLICE, notified).await;
+            StreamMetrics::sub(&self.metrics.workers_waiting, 1);
             StreamMetrics::add_elapsed(&self.metrics.wait_nanos, start);
             self.check_aborting()?;
         }
@@ -606,6 +715,7 @@ impl LineageStream {
         state.outputs = vec![OutputState::Waiting; outputs];
         state.hi = self.spec.window.clamp(1, outputs.max(1)).min(outputs);
         state.pending = vec![0; outputs];
+        state.ready_at = vec![None; outputs];
         for run in 0..self.input.runs.len() {
             let ready = state.fields[run]
                 .iter()
@@ -648,9 +758,9 @@ impl LineageStream {
         {
             state.outputs[output] = OutputState::Queued;
             state.gather.push_back(output);
-            state
-                .first_ready
-                .get_or_insert_with(|| self.started.elapsed());
+            let now = self.started.elapsed();
+            state.first_ready.get_or_insert(now);
+            state.ready_at[output] = Some(now);
         }
     }
 
@@ -754,11 +864,12 @@ impl LineageStream {
     }
 
     /// Marks an output gathered, moves the window and frees the rows no output reads anymore.
-    pub(super) fn commit_gathered(&self, output: usize) {
+    pub(super) fn commit_gathered(&self, output: usize) -> Option<Duration> {
         let plan = self.plan().expect("gather before the plan").clone();
         let mut state = self.state.lock();
         state.running -= 1;
         state.outputs[output] = OutputState::Done;
+        let ready_at = state.ready_at[output];
         state.gathered_rows += plan.ranges[output].len();
         let outputs = state.outputs.len();
         while state.lo < outputs && state.outputs[state.lo] == OutputState::Done {
@@ -787,5 +898,6 @@ impl LineageStream {
         drop(state);
         self.work.notify_waiters();
         self.events.notify_one();
+        ready_at
     }
 }

@@ -41,6 +41,8 @@ pub(super) struct LineageWorker {
     stream: Arc<LineageStream>,
     work: Option<Work>,
     block: Option<DataBlock>,
+    /// Since when `block` waits for the serializer.
+    block_since: Option<Instant>,
     finished: bool,
 }
 
@@ -54,6 +56,7 @@ impl LineageWorker {
             stream,
             work: None,
             block: None,
+            block_since: None,
             finished: false,
         })
     }
@@ -75,8 +78,15 @@ impl LineageWorker {
                     .reader
                     .decode_field_pages(work.field, work.max_rows, &work.chunks)
                     .map_err(|error| stream.misaligned(work.run, work.field, error.message()))?;
-                StreamMetrics::add_elapsed(&stream.metrics.decode_nanos, start);
+                let nanos = start.elapsed().as_nanos() as u64;
+                StreamMetrics::add(&stream.metrics.decode_nanos, nanos);
                 StreamMetrics::add(&stream.metrics.decode_works, 1);
+                StreamMetrics::add(&stream.metrics.field_decodes[work.field], 1);
+                StreamMetrics::add(&stream.metrics.field_decode_nanos[work.field], nanos);
+                StreamMetrics::add(
+                    &stream.metrics.field_decode_bytes[work.field],
+                    work.bytes as u64,
+                );
                 stream.commit_decoded(
                     work.run, work.field, work.seq, work.last, work.rows, work.bytes, column,
                 )?;
@@ -88,7 +98,19 @@ impl LineageWorker {
                 StreamMetrics::add_elapsed(&stream.metrics.gather_nanos, start);
                 // The block owns its rows: commit before pushing, so that the slots it read
                 // are freed while it waits for the serializer.
-                stream.commit_gathered(output);
+                let ready_at = stream.commit_gathered(output);
+                log::info!(
+                    event = "recluster.lineage_output_gathered",
+                    output,
+                    rows = block.num_rows(),
+                    bytes = block.memory_size(),
+                    ready_at :? = ready_at,
+                    gathered_at :? = stream.started.elapsed(),
+                    gather_elapsed :? = start.elapsed();
+                    "Recluster lineage output gathered"
+                );
+                StreamMetrics::add(&stream.metrics.workers_holding, 1);
+                self.block_since = Some(Instant::now());
                 self.block = Some(block);
             }
         }
@@ -116,6 +138,10 @@ impl Processor for LineageWorker {
                 return Ok(Event::NeedConsume);
             }
             self.output.push_data(Ok(block));
+            if let Some(since) = self.block_since.take() {
+                StreamMetrics::sub(&self.stream.metrics.workers_holding, 1);
+                StreamMetrics::add_elapsed(&self.stream.metrics.push_wait_nanos, since);
+            }
         }
         if self.work.is_some() {
             return Ok(Event::Sync);
