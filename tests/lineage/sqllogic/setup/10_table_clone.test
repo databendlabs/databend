@@ -1,0 +1,27 @@
+# CREATE TABLE ... CLONE copies the source as of one snapshot, so it is recorded as CTAS from the
+# source. The clone keeps that snapshot's schema and column ids.
+
+statement ok
+DROP DATABASE IF EXISTS lineage_history_clone
+
+statement ok
+CREATE DATABASE lineage_history_clone
+
+statement ok
+CREATE TABLE lineage_history_clone.src(a INT, b INT)
+
+statement ok
+INSERT INTO lineage_history_clone.src VALUES (1, 10)
+
+statement ok
+SETTINGS (enable_experimental_clone_table = 1)
+CREATE TABLE lineage_history_clone.cloned CLONE lineage_history_clone.src
+
+# Renaming a source column after the clone keeps the edge, since columns are id-addressed.
+statement ok
+ALTER TABLE lineage_history_clone.src RENAME COLUMN b TO b_renamed
+
+# A clone of a clone records the direct source only.
+statement ok
+SETTINGS (enable_experimental_clone_table = 1)
+CREATE TABLE lineage_history_clone.cloned_twice CLONE lineage_history_clone.cloned

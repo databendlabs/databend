@@ -73,6 +73,7 @@ pub const CONVERSION_FUNCTIONS: &[(&str, DataType)] = &[
     ("to_date", DataType::Date),
     ("to_timestamp", DataType::Timestamp),
     ("to_timestamp_tz", DataType::TimestampTz),
+    ("to_timestamp_ntz", DataType::TimestampNtz),
     ("to_interval", DataType::Interval),
     ("to_variant", DataType::Variant),
     ("to_bitmap", DataType::Bitmap),

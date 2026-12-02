@@ -292,6 +292,9 @@ fn write_variant(
             value: ts_tz.timestamp(),
             offset: ts_tz.seconds_offset(),
         }),
+        ScalarRef::TimestampNtz(ts) => {
+            jsonb::Value::TimestampNtz(jsonb::TimestampNtz { value: ts })
+        }
         ScalarRef::Date(d) => jsonb::Value::Date(jsonb::Date { value: d }),
         ScalarRef::Interval(i) => {
             let interval = jsonb::Interval {

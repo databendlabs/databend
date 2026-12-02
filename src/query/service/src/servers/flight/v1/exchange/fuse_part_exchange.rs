@@ -15,10 +15,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::home_position;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
+use databend_common_metrics::cluster::metrics_inc_partition_placement;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_settings::FlightCompression;
 use databend_common_storages_fuse::FuseBlockPartInfo;
@@ -171,12 +173,16 @@ impl FlightScatter for FusePartFlightScatter {
             ErrorCode::Internal("Fuse block partition exchange received unexpected metadata")
         })?;
 
-        let mut partitions = vec![Vec::new(); self.bucket_to_output.len()];
+        let num_buckets = self.bucket_to_output.len();
+        let mut partitions = vec![Vec::new(); num_buckets];
+        let num_parts = meta.part_ptr.len() as u64;
         for part in meta.part_ptr {
             FuseBlockPartInfo::from_part(&part)?;
-            let bucket = (part.hash() % self.bucket_to_output.len() as u64) as usize;
+            let bucket = home_position(part.hash(), num_buckets);
             partitions[self.bucket_to_output[bucket]].push(part);
         }
+        // Each block goes to its home, see `Partitions::reshuffle`.
+        metrics_inc_partition_placement("exchange", "block", num_parts, 0);
 
         Ok(partitions
             .into_iter()

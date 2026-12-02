@@ -245,7 +245,8 @@ jobs:
         with:
           sha: ${{ github.sha }}
           target: ${{ matrix.target }}
-          artifacts: sqllogictests,metactl,meta,query
+          # docker_service and the PR/release benchmarks download only these from `docker`.
+          artifacts: metactl,meta,query
           features: python-udf
           category: docker
 

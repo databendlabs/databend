@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use async_channel::Receiver;
 use async_channel::Sender;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::plan::DataSourcePlan;
@@ -112,6 +111,7 @@ use crate::pruning_pipeline::AsyncBlockIndexPruneTransform;
 use crate::pruning_pipeline::AsyncBlockPruneTransform;
 use crate::pruning_pipeline::ColumnOrientedBlockPruneSink;
 use crate::pruning_pipeline::ExtractSegmentTransform;
+use crate::pruning_pipeline::LazySegmentQueue;
 use crate::pruning_pipeline::LazySegmentReceiverSource;
 use crate::pruning_pipeline::PrunedColumnOrientedSegmentMeta;
 use crate::pruning_pipeline::PrunedCompactSegmentMeta;
@@ -566,13 +566,6 @@ impl FuseTable {
             partitions_total = plan_stats.segments_zone_map_pruning_before;
         }
 
-        // The channel holds every lazy segment location at once, so the whole
-        // list can be handed over synchronously when the pipeline is initialized.
-        // The locations are already materialized in `lazy_init_segments`; this
-        // only moves them, and avoids a dedicated runtime (and its threads) per
-        // table scan just to feed a bounded channel.
-        let (segment_tx, segment_rx) = async_channel::bounded(lazy_init_segments.len());
-
         match segment_format {
             FuseSegmentFormat::Row => {
                 self.prune_segments_with_pipeline(
@@ -580,7 +573,7 @@ impl FuseTable {
                     &mut prune_pipeline,
                     ctx.clone(),
                     plan.scan_id,
-                    segment_rx,
+                    lazy_init_segments,
                     part_info_tx,
                     derterministic_cache_key.clone(),
                     partitions_total,
@@ -593,29 +586,14 @@ impl FuseTable {
                     &mut prune_pipeline,
                     ctx.clone(),
                     plan.scan_id,
-                    segment_rx,
+                    lazy_init_segments,
                     part_info_tx,
                     derterministic_cache_key.clone(),
                     table_schema.clone(),
                     internal_column_names.clone(),
-                    partitions_total,
                 )?;
             }
         }
-        prune_pipeline.set_on_init(move || {
-            for segment in lazy_init_segments {
-                // Capacity equals the number of segments and this is the only
-                // sender, so the channel is never full here. Closed means the
-                // receivers are gone (query killed or early stopped).
-                if segment_tx.try_send(segment).is_err() {
-                    break;
-                }
-            }
-            // Dropping the last sender closes the channel; buffered segments
-            // are still delivered before the sources observe the close.
-            drop(segment_tx);
-            Ok(())
-        });
 
         Ok(Some(prune_pipeline))
     }
@@ -774,25 +752,26 @@ impl FuseTable {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prune_segments_with_pipeline(
         &self,
         pruner: Arc<FusePruner>,
         prune_pipeline: &mut Pipeline,
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
-        segment_rx: Receiver<SegmentLocation>,
+        segments: Vec<SegmentLocation>,
         part_info_tx: Sender<Result<PartInfoPtr>>,
         derterministic_cache_key: Option<String>,
         partitions_total: usize,
         plan_id: u32,
     ) -> Result<()> {
         // Every stage of this pipeline works on whole segments, so there is no
-        // point in having more processors than segments to prune on this node
-        // (`partitions_total` bounds the number of lazy segments handed to it):
+        // point in having more processors than segments to prune on this node:
         // the surplus would only add processors to the executor graph.
-        let (max_threads, max_io_requests) = self.prune_pipeline_widths(&ctx, partitions_total)?;
+        let (max_threads, max_io_requests) = self.prune_pipeline_widths(&ctx, segments.len())?;
+        let segments = LazySegmentQueue::new(segments);
         prune_pipeline.add_source(
-            |output| LazySegmentReceiverSource::create(ctx.clone(), segment_rx.clone(), output),
+            |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
             max_threads,
         )?;
         let segment_pruner = SegmentPruner::create(
@@ -1032,14 +1011,13 @@ impl FuseTable {
         prune_pipeline: &mut Pipeline,
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
-        segment_rx: Receiver<SegmentLocation>,
+        segments: Vec<SegmentLocation>,
         part_info_tx: Sender<Result<PartInfoPtr>>,
         _derterministic_cache_key: Option<String>,
         table_schema: TableSchemaRef,
         internal_column_names: HashSet<String>,
-        num_segments: usize,
     ) -> Result<()> {
-        let (max_threads, _) = self.prune_pipeline_widths(&ctx, num_segments)?;
+        let (max_threads, _) = self.prune_pipeline_widths(&ctx, segments.len())?;
         let push_down = &pruner.push_down;
         let block_pruner = Arc::new(BlockPruner::create(pruner.pruning_ctx.clone())?);
         let runtime_filter_prune_context =
@@ -1139,8 +1117,9 @@ impl FuseTable {
             segment_column_projection.clone(),
         )?;
 
+        let segments = LazySegmentQueue::new(segments);
         prune_pipeline.add_source(
-            |output| LazySegmentReceiverSource::create(ctx.clone(), segment_rx.clone(), output),
+            |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
             max_threads,
         )?;
         prune_pipeline.add_transform(|input, output| {
@@ -1582,6 +1561,10 @@ impl FuseTable {
             },
         };
 
+        // Top-k parts keep their order (`Seq`) and carry their sort keys in `sort_min_max`.
+        // With `enable_partition_cache_affinity`, `scan_cache_affinity` (plan_fragment.rs) places
+        // `Seq` fuse blocks by home unless they carry sort keys: a new `Seq` producer of fuse
+        // blocks that needs its order must set them too, or be excluded there.
         if top_k.is_some() {
             partitions.kind = PartitionsShuffleKind::Seq;
         }

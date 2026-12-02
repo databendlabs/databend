@@ -28,6 +28,11 @@ on:
         type: string
         required: false
         default: "pr-test"
+      release_opt_level:
+        description: "Override `opt-level` of the release profile; empty keeps Cargo.toml"
+        type: string
+        required: false
+        default: ""
 
 env:
   BUILD_PROFILE: ${{ inputs.build_profile }}
@@ -82,6 +87,9 @@ jobs:
         with:
           # fetch all tags, metasrv and meta client need tag as its version.
           fetch-depth: 0
+      - name: Set release opt-level
+        if: inputs.release_opt_level != ''
+        run: echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=${{ inputs.release_opt_level }}" >> $GITHUB_ENV
       - uses: ./.github/actions/build_linux
         timeout-minutes: 90
         env:

@@ -38,6 +38,7 @@ pub use async_block_prune_transform::AsyncBlockPruneTransform;
 pub use column_oriented_block_prune::ColumnOrientedBlockPruneSink;
 pub use extract_segment_transform::ExtractSegmentTransform;
 pub use lazy_segment_meta::LazySegmentMeta;
+pub use lazy_segment_receiver_source::LazySegmentQueue;
 pub use lazy_segment_receiver_source::LazySegmentReceiverSource;
 pub use mutation_block_prune_transform::AsyncMutationBlockPruneTransform;
 pub use mutation_block_prune_transform::MutationBlockPruneTransform;

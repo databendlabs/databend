@@ -158,7 +158,7 @@ pub fn check<Index: ColumnIndex>(
                 span: *span,
                 name: name.clone(),
                 args,
-                lambda_expr: lambda_expr.clone(),
+                lambda_expr: Box::new(lambda_expr.as_expr(fn_registry)),
                 lambda_display: lambda_display.clone(),
                 return_type: return_type.clone(),
             }
@@ -998,22 +998,16 @@ pub fn common_super_type(
         {
             Some(DataType::Number(num_ty))
         }
-        (ty1, ty2) => {
-            let ty1_can_cast_to = auto_cast_rules
-                .iter()
-                .filter(|(src, _)| *src == ty1)
-                .map(|(_, dest)| dest)
-                .collect::<Vec<_>>();
-            let ty2_can_cast_to = auto_cast_rules
-                .iter()
-                .filter(|(src, _)| *src == ty2)
-                .map(|(_, dest)| dest)
-                .collect::<Vec<_>>();
-            ty1_can_cast_to
-                .into_iter()
-                .find(|ty| ty2_can_cast_to.contains(ty))
-                .cloned()
-        }
+        (ty1, ty2) => auto_cast_rules
+            .iter()
+            .filter(|(src, _)| *src == ty1)
+            .map(|(_, dest)| dest)
+            .find(|dest| {
+                auto_cast_rules
+                    .iter()
+                    .any(|(src, other)| *src == ty2 && other == *dest)
+            })
+            .cloned(),
     }
 }
 

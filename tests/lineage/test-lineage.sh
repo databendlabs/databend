@@ -95,6 +95,11 @@ cp ./scripts/ci/deploy/config/databend-query-node-1.toml \
     ./.databend/config/databend-query-node-1.toml
 cat ./tests/lineage/config/lineage.toml \
     >> ./.databend/config/databend-query-node-1.toml
+# Private tasks run only on node 1, so task bodies execute with lineage enabled. They need no
+# cloud control service.
+sed -i '/^cloud_control_grpc_server_address/d' ./.databend/config/databend-query-node-1.toml
+printf '\n' >>./.databend/config/databend-query-node-1.toml
+cat ./tests/task/private_task.toml >>./.databend/config/databend-query-node-1.toml
 
 # Node 2 intentionally has no lineage configuration. Views created through its HTTP port
 # model objects that predate lineage capture while both nodes continue to share the same Meta.
@@ -129,6 +134,35 @@ python3 scripts/ci/wait_tcp.py --timeout 50 --port 8002
 
 run_lineage_suite legacy 8002
 run_lineage_suite setup 8000
+
+# setup/11 starts private tasks. Wait for one executed run and one run skipped by its WHEN
+# condition before the readiness sentinel, so their lineage, if any, is ingested before it.
+wait_for_lineage \
+    "SELECT (count(*) > 0)::UInt8 FROM system_task.task_run WHERE task_name = 'lineage_history_task_insert' AND state = 'SUCCEEDED'" \
+    "Private task run"
+wait_for_lineage \
+    "SELECT (count(*) > 0)::UInt8 FROM system_task.task_run WHERE task_name = 'lineage_history_task_when_false' AND state = 'SKIPPED'" \
+    "Skipped private task run"
+suspend_response=$(execute_query 8000 "ALTER TASK lineage_history_task_when_false SUSPEND")
+if [ "$(echo "$suspend_response" | jq -r '.state')" != "Succeeded" ]; then
+    echo "Failed to suspend the skipped private task"
+    echo "$suspend_response"
+    exit 1
+fi
+
+# A nested statement names the top-level query that query_history records. Capture the id of an
+# outer EXECUTE IMMEDIATE, which the sqllogic runner cannot, and wait for its nested edge.
+parent_response=$(execute_query 8000 \
+    "EXECUTE IMMEDIATE \$\$ BEGIN INSERT INTO lineage_history_nested.parent_dst SELECT a FROM lineage_history_nested.src; RETURN 1; END; \$\$")
+if [ "$(echo "$parent_response" | jq -r '.state')" != "Succeeded" ]; then
+    echo "Failed to run the parent query of a nested statement"
+    echo "$parent_response"
+    exit 1
+fi
+parent_query_id=$(echo "$parent_response" | jq -r '.id')
+wait_for_lineage \
+    "SELECT count(*) FROM system_history.lineage_history WHERE target_database = 'lineage_history_nested' AND target_name = 'parent_dst' AND query_info['parent_query_id']::STRING = '$parent_query_id' AND query_info['query_id']::STRING <> '$parent_query_id'" \
+    "Nested statement parent query id"
 
 sentinel_response=$(execute_query 8000 \
     "INSERT INTO lineage_history_readiness.dst SELECT a FROM lineage_history_readiness.src")

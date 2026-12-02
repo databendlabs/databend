@@ -228,13 +228,19 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
                 let format = prepare_format_string(format, &ctx.func_ctx.date_format_style);
                 let items = StrftimeItems::new(&format).collect::<Vec<_>>();
                 if items.iter().any(|item| matches!(item, Item::Error)) {
-                    ctx.set_error(output.len(), format!("{format} is invalid time format"));
+                    ctx.set_error(
+                        output.len(),
+                        format_args!("{format} is invalid time format"),
+                    );
                     output.builder.commit_row();
                     output.validity.push(true);
                 } else {
                     let mut rendered = String::new();
                     if write!(rendered, "{}", ts.format_with_items(items.iter())).is_err() {
-                        ctx.set_error(output.len(), format!("{format} is invalid time format"));
+                        ctx.set_error(
+                            output.len(),
+                            format_args!("{format} is invalid time format"),
+                        );
                         output.builder.commit_row();
                     } else {
                         output.builder.put_and_commit(rendered);
