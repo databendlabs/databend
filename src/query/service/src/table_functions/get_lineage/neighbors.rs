@@ -719,7 +719,7 @@ fn build_neighbor_row(
         object_domain: neighbor.object_type.as_str().to_string(),
         catalog,
         database,
-        object_name: neighbor.name.clone(),
+        object_name: neighbor.name,
         column_neighbors,
         process: process_json(&edge),
     }))

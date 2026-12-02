@@ -66,7 +66,7 @@ impl TableHookScheduler {
         let core = SchedulerCore::create(max_concurrency, runner, spawner);
         let scheduler = Arc::new(Self { core });
 
-        GlobalInstance::set(scheduler.clone());
+        GlobalInstance::set(scheduler);
         Ok(())
     }
 

@@ -376,7 +376,7 @@ impl PhysicalPlanBuilder {
             let (mutation_expr, computed_expr, mutation_kind) =
                 if let Some(update_list) = &matched_evaluators[0].update {
                     let (database, table_name) = match table_name_alias {
-                        None => (Some(database_name.as_str()), table_name.clone()),
+                        None => (Some(database_name.as_str()), table_name),
                         Some(table_name_alias) => (None, table_name_alias.to_lowercase()),
                     };
                     let mutation_expr = mutation_update_expr(
@@ -507,7 +507,7 @@ impl PhysicalPlanBuilder {
                 metadata.clone(),
                 mutation_input_schema.clone(),
                 strategy.clone(),
-                lazy_columns.clone(),
+                lazy_columns,
                 *target_table_index,
                 row_id_offset,
             );
@@ -634,7 +634,7 @@ impl PhysicalPlanBuilder {
             strategy: strategy.clone(),
             row_id_idx: row_id_offset,
             can_try_update_column_only: *can_try_update_column_only,
-            unmatched_schema: mutation_input_schema.clone(),
+            unmatched_schema: mutation_input_schema,
             meta: PhysicalPlanMeta::new("MutationManipulate"),
             target_table_index: *target_table_index,
         });
@@ -657,7 +657,7 @@ impl PhysicalPlanBuilder {
             input: plan,
             table_info: table_info.clone(),
             unmatched,
-            segments: segments.clone(),
+            segments,
             distributed: *distributed,
             strategy: strategy.clone(),
             target_table_index: *target_table_index,
@@ -907,10 +907,11 @@ pub fn generate_update_list(
                 }
 
                 let right = right.ok_or_else(|| {
-                    ErrorCode::Internal(
-                        format!("Can not find column {} in table {}", field.name(), table)
-                            .to_string(),
-                    )
+                    ErrorCode::Internal(format!(
+                        "Can not find column {} in table {}",
+                        field.name(),
+                        table
+                    ))
                 })?;
 
                 // If right is nullable, left must also be wrapped in nullable to ensure both have the same type.
@@ -1001,9 +1002,11 @@ pub fn mutation_update_expr(
                 }
             }
             let right = right.ok_or_else(|| {
-                ErrorCode::Internal(
-                    format!("Can not find column {} in table {}", field.name(), table).to_string(),
-                )
+                ErrorCode::Internal(format!(
+                    "Can not find column {} in table {}",
+                    field.name(),
+                    table
+                ))
             })?;
 
             // If right is nullable, left must also be wrapped in nullable to ensure both have the same type.

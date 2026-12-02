@@ -219,7 +219,7 @@ impl UnionAll {
             |output_port| {
                 TransformRecursiveCteSource::try_create(
                     builder.ctx.clone(),
-                    output_port.clone(),
+                    output_port,
                     self.clone(),
                 )
             },

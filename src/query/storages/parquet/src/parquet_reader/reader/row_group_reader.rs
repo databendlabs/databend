@@ -413,7 +413,7 @@ impl RowGroupReader {
                     let scalar_expr = Expr::Constant(Constant {
                         span: None,
                         scalar: scala.to_owned(),
-                        data_type: scalar_ty.clone(),
+                        data_type: scalar_ty,
                     });
                     let eq_expr = check_function(
                         None,

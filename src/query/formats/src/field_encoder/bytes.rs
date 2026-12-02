@@ -93,7 +93,7 @@ impl FieldEncoderBytes {
                 null_bytes: params.null_display.as_bytes().to_vec(),
                 nan_bytes: params.nan_display.as_bytes().to_vec(),
                 inf_bytes: INF_BYTES_LONG.as_bytes().to_vec(),
-                settings: settings.clone(),
+                settings,
             },
             escape_char: 0, // not used
             quote_char: 0,  // not used
@@ -108,7 +108,7 @@ impl FieldEncoderBytes {
                 null_bytes: params.null_display.as_bytes().to_vec(),
                 nan_bytes: params.nan_display.as_bytes().to_vec(),
                 inf_bytes: INF_BYTES_LONG.as_bytes().to_vec(),
-                settings: settings.clone(),
+                settings,
             },
             escape_char: 0, // not used
             quote_char: 0,  // not used

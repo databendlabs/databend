@@ -203,12 +203,10 @@ impl PhysicalPlanBuilder {
             let right_exchange = s_expr.right_child().get_data_distribution()?;
             let left_distribution = RelExpr::with_p_expr(s_expr.left_child())
                 .derive_physical_prop()?
-                .distribution
-                .clone();
+                .distribution;
             let right_distribution = RelExpr::with_p_expr(s_expr.right_child())
                 .derive_physical_prop()?
-                .distribution
-                .clone();
+                .distribution;
             let is_merge = |distribution: &Option<Exchange>| {
                 matches!(distribution, Some(Exchange::Merge | Exchange::MergeSort))
             };

@@ -50,7 +50,7 @@ impl DefaultExprEvaluator {
                 RemoteDefaultExpr::RemoteExpr(remote_expr) => {
                     let expr = remote_expr.as_expr(&BUILTIN_FUNCTIONS);
                     if let Expr::Constant(Constant { scalar, .. }) = expr {
-                        default_exprs.push(DefaultExpr::Constant(scalar.clone()));
+                        default_exprs.push(DefaultExpr::Constant(scalar));
                     } else {
                         default_exprs.push(DefaultExpr::Expr(expr));
                     }

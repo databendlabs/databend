@@ -386,13 +386,7 @@ fn project_tuple(
 
     if from_data_type.is_nullable() && to_data_type.is_nullable() {
         // add if function to cast null value
-        let is_not_null = check_function(
-            None,
-            "is_not_null",
-            &[],
-            vec![expr.clone()],
-            &BUILTIN_FUNCTIONS,
-        )?;
+        let is_not_null = check_function(None, "is_not_null", &[], vec![expr], &BUILTIN_FUNCTIONS)?;
         let null_scalar = Expr::Constant(Constant {
             span: None,
             scalar: Scalar::Null,

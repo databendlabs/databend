@@ -214,7 +214,7 @@ impl InsertMultiTableInterpreter {
                 serializable_tables.clone(),
             );
             let remote_commit_input = PhysicalPlan::new(ChunkMerge {
-                group_ids: group_ids.clone(),
+                group_ids,
                 input: remote_write_plan,
                 meta: PhysicalPlanMeta::new("ChunkMerge"),
             });

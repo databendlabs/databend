@@ -289,9 +289,7 @@ async fn resolve_role_object(
         .get_role(tenant, target.role_name.clone())
         .await
     {
-        Ok(role) => Ok(Some(TaggableObject::Role {
-            name: role.name.clone(),
-        })),
+        Ok(role) => Ok(Some(TaggableObject::Role { name: role.name })),
         Err(e) if e.code() == ErrorCode::UNKNOWN_ROLE && target.if_exists => Ok(None),
         Err(e) => Err(e),
     }

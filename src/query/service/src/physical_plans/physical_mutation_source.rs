@@ -170,7 +170,7 @@ impl IPhysicalPlan for MutationSource {
                     snapshot_loc: None,
                 });
             }
-            let projection = Projection::Columns(read_partition_columns.clone());
+            let projection = Projection::Columns(read_partition_columns);
             if builder.ctx.get_settings().get_enable_prune_pipeline()? {
                 // Prune the segments while the query is running and stream the deletion tasks.
                 let (prune_pipeline, partition_receiver) = table.build_mutation_prune_pipeline(

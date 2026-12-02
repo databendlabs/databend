@@ -66,7 +66,7 @@ pub fn register_decimal_math(registry: &mut FunctionRegistry) {
             .iter()
             .map(DataType::remove_nullable)
             .collect::<Vec<_>>();
-        sig_args_type[0] = from_type.clone();
+        sig_args_type[0] = from_type;
         let signature = FunctionSignature {
             name,
             args_type: sig_args_type,
@@ -171,7 +171,7 @@ pub fn register_decimal_math(registry: &mut FunctionRegistry) {
     registry.register_1_arg_core::<NullType, NullType, _, _>(
         "min_scale",
         |_, _| FunctionDomain::Domain(()),
-        |val, _| val.to_owned(),
+        |val, _| val,
     );
 }
 

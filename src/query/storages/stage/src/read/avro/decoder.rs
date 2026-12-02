@@ -152,7 +152,7 @@ impl AvroDecoder {
                 self.error_handler.on_error(
                     FileParseError::InvalidRow {
                         format: "AVRO".to_string(),
-                        message: e.reason.unwrap_or_default().to_string(),
+                        message: e.reason.unwrap_or_default(),
                     }
                     .with_row(row),
                     None,
@@ -599,7 +599,7 @@ impl AvroDecoder {
                     ));
                 };
                 for (key, val) in obj.into_iter() {
-                    let key = Value::String(key.to_string());
+                    let key = Value::String(key);
                     let string_builder = map_builder[KEY].as_string_mut().unwrap();
                     self.read_string(string_builder, key)?;
                     self.read_field(&mut map_builder[VALUE], val, value_matched_schema)?;

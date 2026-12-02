@@ -125,7 +125,7 @@ impl<SP: SpawnApi> HttpService<SP> {
                 }))
             })
             .at("/v1/metrics", {
-                let mh = mh.clone();
+                let mh = mh;
                 get(poem::endpoint::make(move |_req: Request| {
                     let mh = mh.clone();
                     async move { Self::metrics_handler(mh).await }

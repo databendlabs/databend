@@ -317,7 +317,7 @@ pub(crate) fn build_semantic_edges(lineage: QueryLineage) -> Vec<SemanticLineage
 
             entries.push(SemanticLineageEdge {
                 lineage_kind,
-                source: source.clone(),
+                source,
                 target: target.clone(),
                 column_lineage_hash: column_lineage_hash(column_lineage.as_ref(), &column_pairs),
                 column_lineage,

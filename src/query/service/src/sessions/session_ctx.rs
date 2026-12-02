@@ -417,7 +417,7 @@ impl SessionContext {
     }
 
     pub fn set_client_session_id(&mut self, id: String) {
-        *self.client_session_id.write() = Some(id.to_string());
+        *self.client_session_id.write() = Some(id);
     }
 
     pub fn get_current_workload_group(&self) -> Option<String> {

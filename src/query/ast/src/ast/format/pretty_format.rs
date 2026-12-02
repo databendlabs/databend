@@ -50,8 +50,8 @@ where T: Display + Clone
         if let Some((last_child, children)) = self.children.split_last() {
             for child in children {
                 child.format_pretty_impl(
-                    (child_prefix.clone() + REGULAR_PREFIX).clone(),
-                    (child_prefix.clone() + CHILD_PREFIX).clone(),
+                    child_prefix.clone() + REGULAR_PREFIX,
+                    child_prefix.clone() + CHILD_PREFIX,
                     f,
                 )?;
             }

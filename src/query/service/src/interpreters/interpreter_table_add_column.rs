@@ -261,7 +261,7 @@ where
                 prev.clone(),
                 fuse_tbl.cluster_key_info(),
                 Some(fuse_tbl.get_table_info().ident.seq),
-                ctx.get_table_meta_timestamps(fuse_tbl, Some(prev.clone()))?,
+                ctx.get_table_meta_timestamps(fuse_tbl, Some(prev))?,
             )?)
         } else {
             info!("Snapshot not found, no need to generate new snapshot");

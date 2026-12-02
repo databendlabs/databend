@@ -307,7 +307,7 @@ impl ShowCreateTableInterpreter {
                     let field = schema.field_of_column_id(*column_id)?;
                     column_names.push(field.name().to_string());
                 }
-                let column_names_str = column_names.join(", ").to_string();
+                let column_names_str = column_names.join(", ");
                 let mut options = Vec::with_capacity(index_field.options.len());
                 for (key, value) in index_field.options.iter() {
                     if is_internal_table_index_option(key) {
@@ -329,7 +329,7 @@ impl ShowCreateTableInterpreter {
                     column_names_str
                 );
                 if !options.is_empty() {
-                    let options_str = options.join(", ").to_string();
+                    let options_str = options.join(", ");
                     index_str.push(' ');
                     index_str.push_str(&options_str);
                 }

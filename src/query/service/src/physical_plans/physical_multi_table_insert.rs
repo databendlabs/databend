@@ -568,7 +568,7 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                         if new_default_schema != new_default_schema_no_cast {
                             plan.cast_builder =
                                 Some(Box::new(builder.cast_schema_transform_builder(
-                                    new_default_schema_no_cast.clone(),
+                                    new_default_schema_no_cast,
                                     new_default_schema.clone(),
                                 )?));
                         }
@@ -576,7 +576,7 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                         plan.resort_builder =
                             Some(Box::new(builder.fill_and_reorder_transform_builder(
                                 table.clone(),
-                                new_default_schema.clone(),
+                                new_default_schema,
                                 default_schema.clone(),
                             )));
                     } else {
@@ -584,7 +584,7 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                         plan.resort_builder =
                             Some(Box::new(builder.fill_and_reorder_transform_builder(
                                 table.clone(),
-                                source_schema.clone(),
+                                source_schema,
                                 default_schema.clone(),
                             )));
                     }

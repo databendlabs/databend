@@ -1208,7 +1208,7 @@ impl BloomIndexBuilder {
         }
         let filter_schema = Arc::new(TableSchema::new(filter_fields));
         Ok(Some(BloomIndex {
-            func_ctx: self.func_ctx.clone(),
+            func_ctx: self.func_ctx,
             version: BlockFilter::VERSION,
             filter_schema,
             filters,

@@ -312,7 +312,7 @@ fn prune_by_statistics(
             let domain = statistics_to_domain(stats, ty);
 
             let mut input_domains = HashMap::new();
-            input_domains.insert(name.to_string(), domain.clone());
+            input_domains.insert(name.to_string(), domain);
 
             let (new_expr, _) = ConstantFolder::fold_with_domain(
                 Cow::Borrowed(filter),

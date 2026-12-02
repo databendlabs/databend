@@ -291,7 +291,7 @@ impl Processor for AvroFileWriter {
                     self.flush_file()?;
                     return Ok(());
                 }
-                self.current_partition = Some(partition.clone());
+                self.current_partition = Some(partition);
             }
 
             let rows = block.num_rows();

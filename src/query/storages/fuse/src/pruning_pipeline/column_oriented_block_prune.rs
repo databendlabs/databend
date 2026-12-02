@@ -156,7 +156,6 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
             let inverted_index_pruner = inverted_index_pruner.clone();
             let inverted_index_metas = segment.inverted_index_metas(block_idx)?;
             let sender = self.sender.as_ref().unwrap().clone();
-            let location_path = location_path.clone();
             let compression_col = compression_col.clone();
             let block_size_col = block_size_col.clone();
             let row_count_col = row_count_col.clone();

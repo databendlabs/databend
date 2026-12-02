@@ -218,9 +218,9 @@ fn build_regexp_split_to_table(
                 },
                 eval: FunctionEval::SRF {
                     eval: Box::new(|args, ctx, max_nums_per_row| {
-                        let arg = args[0].clone().to_owned();
-                        let delimiter = args[1].clone().to_owned();
-                        let flag = args[2].clone().to_owned();
+                        let arg = args[0].clone();
+                        let delimiter = args[1].clone();
+                        let flag = args[2].clone();
                         (0..ctx.num_rows)
                             .map(|row| {
                                 match (
@@ -253,8 +253,8 @@ fn build_regexp_split_to_table(
             },
             eval: FunctionEval::SRF {
                 eval: Box::new(|args, ctx, max_nums_per_row| {
-                    let arg = args[0].clone().to_owned();
-                    let delimiter = args[1].clone().to_owned();
+                    let arg = args[0].clone();
+                    let delimiter = args[1].clone();
                     (0..ctx.num_rows)
                         .map(
                             |row| match (arg.index(row).unwrap(), delimiter.index(row).unwrap()) {

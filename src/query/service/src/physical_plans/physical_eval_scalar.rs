@@ -246,7 +246,7 @@ impl PhysicalPlanBuilder {
                 .union(self.metadata.read().get_retained_column())
                 .cloned()
                 .collect();
-            let column_projections = column_projections.clone().into_iter().collect::<Vec<_>>();
+            let column_projections = column_projections.into_iter().collect::<Vec<_>>();
             let eval_scalar = databend_common_sql::plans::EvalScalar { items: used };
             self.create_eval_scalar(&eval_scalar, column_projections, input, stat_info)
         }

@@ -293,7 +293,7 @@ impl IPhysicalPlan for HashJoin {
 
         // Build both phases of the Hash Join
         self.build_right(builder, state.clone())?;
-        self.build_left(builder, state.clone())?;
+        self.build_left(builder, state)?;
 
         // In the case of spilling, we need to share state among multiple threads
         // Quickly fetch all data from this round to quickly start the next round
@@ -348,7 +348,7 @@ impl HashJoin {
         let probe_state = Arc::new(HashJoinProbeState::create(
             builder.ctx.clone(),
             builder.func_ctx.clone(),
-            state.clone(),
+            state,
             &self.probe_projections,
             &self.build_projections,
             &self.probe_keys,
@@ -385,7 +385,7 @@ impl HashJoin {
             builder.func_ctx.clone(),
             &self.build_keys,
             &self.build_projections,
-            state.clone(),
+            state,
             output_len,
             self.broadcast_id,
         )?;
@@ -983,7 +983,7 @@ impl PhysicalPlanBuilder {
     fn create_output_schema(
         &self,
         join: &Join,
-        probe_fields: Vec<DataField>,
+        mut probe_fields: Vec<DataField>,
         build_fields: Vec<DataField>,
         column_projections: &[Symbol],
     ) -> Result<(Vec<DataField>, DataSchemaRef, BTreeSet<usize>)> {
@@ -999,9 +999,8 @@ impl PhysicalPlanBuilder {
             | JoinType::RightAny
             | JoinType::RightSingle
             | JoinType::Full => {
-                let mut result = probe_fields.clone();
-                result.extend(build_fields);
-                result
+                probe_fields.extend(build_fields);
+                probe_fields
             }
             JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightSemi | JoinType::RightAnti => {
                 let (result_fields, dropped_fields) = if join.join_type == JoinType::LeftSemi
@@ -1028,7 +1027,7 @@ impl PhysicalPlanBuilder {
                                     unexpected_column.name()
                                 )
                             } else {
-                                unexpected_column.name().to_string()
+                                unexpected_column.name()
                             };
                         return Err(ErrorCode::SemanticError(format!(
                             "cannot access the {} in ANTI or SEMI join",

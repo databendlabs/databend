@@ -1081,7 +1081,7 @@ impl FuseTable {
                 // update table meta options
                 table_info
                     .options_mut()
-                    .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), location.clone());
+                    .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), location);
 
                 // tweak schema
                 if let Some(ids_string) = table_info

@@ -477,7 +477,7 @@ impl Compiler {
                     span: variable.span,
                     lateral: false,
                     name: Identifier::from_name(variable.span, "generate_series"),
-                    params: vec![start.clone(), end.clone(), Expr::Literal {
+                    params: vec![start, end, Expr::Literal {
                         span: variable.span,
                         value: Literal::Decimal256 {
                             value: step.into(),
@@ -538,7 +538,7 @@ impl Compiler {
         output.append(&mut self.compile(body)?);
 
         // NEXT for_index_iter
-        output.push(ScriptIR::Next { iter: iter.clone() });
+        output.push(ScriptIR::Next { iter });
 
         // GOTO LOOP
         output.push(ScriptIR::Goto {
@@ -595,7 +595,7 @@ impl Compiler {
         output.append(&mut self.compile(body)?);
 
         // NEXT iter
-        output.push(ScriptIR::Next { iter: iter.clone() });
+        output.push(ScriptIR::Next { iter });
 
         // GOTO LOOP
         output.push(ScriptIR::Goto {
@@ -818,9 +818,7 @@ impl Compiler {
         }
 
         // Label IF_END
-        output.push(ScriptIR::Label {
-            label: end_label.clone(),
-        });
+        output.push(ScriptIR::Label { label: end_label });
 
         self.pop_scope();
 
@@ -988,9 +986,9 @@ impl Compiler {
             &mut self.ref_allocator,
         );
         let loop_item = LoopItem {
-            name: Some(name.clone()),
-            continue_label: continue_label.clone(),
-            break_label: break_label.clone(),
+            name: Some(name),
+            continue_label,
+            break_label,
         };
         self.scopes.last_mut().unwrap().loop_item = Some(loop_item.clone());
         Ok(loop_item)
@@ -1001,8 +999,8 @@ impl Compiler {
         let break_label = LabelRef::new_internal(span, "LOOP_END", &mut self.ref_allocator);
         let loop_item = LoopItem {
             name: None,
-            continue_label: continue_label.clone(),
-            break_label: break_label.clone(),
+            continue_label,
+            break_label,
         };
         self.scopes.last_mut().unwrap().loop_item = Some(loop_item.clone());
         Ok(loop_item)

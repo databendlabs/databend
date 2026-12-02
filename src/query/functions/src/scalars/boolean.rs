@@ -110,7 +110,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             })
         },
         |lhs, rhs, _| match (lhs, rhs) {
-            (Value::Scalar(true), other) | (other, Value::Scalar(true)) => other.to_owned(),
+            (Value::Scalar(true), other) | (other, Value::Scalar(true)) => other,
             (Value::Scalar(false), _) | (_, Value::Scalar(false)) => Value::Scalar(false),
             (Value::Column(a), Value::Column(b)) => Value::Column(&a & &b),
         },
@@ -126,7 +126,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         },
         |lhs, rhs, _| match (lhs, rhs) {
             (Value::Scalar(true), _) | (_, Value::Scalar(true)) => Value::Scalar(true),
-            (Value::Scalar(false), other) | (other, Value::Scalar(false)) => other.to_owned(),
+            (Value::Scalar(false), other) | (other, Value::Scalar(false)) => other,
             (Value::Column(a), Value::Column(b)) => Value::Column(&a | &b),
         },
     );
@@ -241,7 +241,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             | (Value::Scalar(other), Value::Scalar(true)) => Value::Scalar(!other),
             (Value::Scalar(true), Value::Column(other))
             | (Value::Column(other), Value::Scalar(true)) => Value::Column(!&other),
-            (Value::Scalar(false), other) | (other, Value::Scalar(false)) => other.to_owned(),
+            (Value::Scalar(false), other) | (other, Value::Scalar(false)) => other,
             (Value::Column(a), Value::Column(b)) => Value::Column(boolean::xor(&a, &b)),
         },
     );
@@ -282,7 +282,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             registry.register_1_arg_core::<BooleanType, BooleanType, _, _>(
                 "is_true",
                 |_, domain| FunctionDomain::Domain(*domain),
-                |val, _| val.to_owned(),
+                |val, _| val,
             );
         },
         |registry| {

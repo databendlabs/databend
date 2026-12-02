@@ -269,7 +269,7 @@ impl HashJoinProbeState {
             None
         };
 
-        let result_block = self.merge_eq_block(probe_block.clone(), build_block, matched_idx);
+        let result_block = self.merge_eq_block(probe_block, build_block, matched_idx);
         self.update_row_state(
             &result_block,
             &probe_indexes[0..matched_idx],

@@ -199,7 +199,7 @@ fn collect_small_file_parts(
     let max_files = 8;
 
     for (i, (path, size, dedup_key, meta)) in small_files.into_iter().enumerate() {
-        small_part.push((path.clone(), size, dedup_key, meta));
+        small_part.push((path, size, dedup_key, meta));
         stats.read_bytes += size as usize;
         part_size += size;
         let is_last = i + 1 == total_len;

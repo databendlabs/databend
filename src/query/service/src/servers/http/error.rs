@@ -43,7 +43,7 @@ impl QueryError {
             detail: if e.detail().is_empty() {
                 None
             } else {
-                Some(e.detail().clone())
+                Some(e.detail())
             },
         }
     }

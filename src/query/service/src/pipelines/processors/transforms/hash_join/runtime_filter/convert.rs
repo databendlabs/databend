@@ -250,7 +250,7 @@ async fn build_bloom_filter(
 
     if total_items < 3_000_000 {
         let mut filter = Sbbf::new_with_ndv_fpp(total_items as u64, RUNTIME_BLOOM_FILTER_FPP)
-            .map_err(|e| ErrorCode::Internal(e.to_string()))?;
+            .map_err(ErrorCode::Internal)?;
         filter.insert_hash_batch(&bloom);
         filter.fold_to_target_fpp(RUNTIME_BLOOM_FILTER_FPP);
         return Ok(RuntimeFilterBloom {
@@ -260,7 +260,7 @@ async fn build_bloom_filter(
 
     let start = std::time::Instant::now();
     let builder = SbbfAtomic::new_with_ndv_fpp(total_items as u64, RUNTIME_BLOOM_FILTER_FPP)
-        .map_err(|e| ErrorCode::Internal(e.to_string()))?
+        .map_err(ErrorCode::Internal)?
         .insert_hash_batch_parallel(bloom, max_threads);
     let mut filter = builder.finish();
     let unfolded_size = filter.estimated_memory_size();

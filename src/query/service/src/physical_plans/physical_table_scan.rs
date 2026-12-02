@@ -420,10 +420,10 @@ impl PhysicalPlanBuilder {
                 // if there is a prewhere optimization,
                 // we can prune `PhysicalScan`'s output schema.
                 if prewhere.output_columns.contains(index) {
-                    name_mapping.insert(column.name().to_string(), index.to_string());
+                    name_mapping.insert(column.name(), index.to_string());
                 }
             } else {
-                name_mapping.insert(column.name().to_string(), index.to_string());
+                name_mapping.insert(column.name(), index.to_string());
             }
         }
 

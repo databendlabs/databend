@@ -427,7 +427,7 @@ impl IcebergTable {
                 ctx.clone(),
                 op.clone(),
                 table_schema.clone(),
-                arrow_schema.clone(),
+                arrow_schema,
             )?
             .with_options(read_options)
             .with_schema_resolver(schema_resolver)

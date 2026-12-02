@@ -811,7 +811,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                             {
                                 Ok(tables) => {
                                     for table in tables.into_iter().flatten() {
-                                        tables_names.insert(table.clone());
+                                        tables_names.insert(table);
                                     }
                                 }
                                 Err(err) => {
