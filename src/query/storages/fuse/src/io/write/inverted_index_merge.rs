@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Instant;
@@ -23,6 +25,7 @@ use databend_common_metrics::storage::metrics_inc_block_inverted_index_generate_
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_write_nums;
+use databend_storages_common_index::FieldCostTable;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::MergeInterruptCheck;
 use databend_storages_common_index::MergeSource;
@@ -31,24 +34,50 @@ use databend_storages_common_index::OutputSlice;
 use databend_storages_common_index::OutputWriteContext;
 use databend_storages_common_index::OutputWriter;
 use databend_storages_common_index::RowMapping;
+use databend_storages_common_index::StreamHead;
 use databend_storages_common_index::TermWindow;
 use databend_storages_common_index::checkpoint_bytes_for;
 use databend_storages_common_index::merge_window;
-use databend_storages_common_index::open_merge_source;
+use databend_storages_common_index::open_merge_source_with_tail;
 use databend_storages_common_index::plan_index_windows;
 use databend_storages_common_index::scan_source_costs;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use opendal::Buffer;
 use tantivy::IndexSettings;
+use tantivy::schema::Field;
 use tantivy::schema::Schema;
 
 use super::block_index::BlockIndexMergeContext;
 use super::block_index::BlockIndexMergeSource;
 use super::block_index::BlockIndexMergeWriter;
+use super::block_index::BlockIndexMerged;
 use super::block_index::BlockIndexMerger;
+use super::block_index::BlockIndexOpenedSource;
 use super::block_index::BlockIndexSlice;
 use super::block_index::WrittenInvertedIndex;
 use super::inverted_index_writer::InvertedIndexBuilder;
 use super::inverted_index_writer::create_index_schema;
+
+/// The bundle of `builder`'s index in `input`, if it has a mergeable one.
+pub(super) fn merge_source(
+    builder: &InvertedIndexBuilder,
+    input: &BlockIndexMergeSource<'_>,
+) -> Option<MergeSource> {
+    for meta in input.indexes {
+        if meta.index_name == builder.name
+            && meta.index_version == builder.version
+            && meta.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
+            && meta.size > 0
+        {
+            return Some(MergeSource {
+                location: meta.location.0.clone(),
+                bundle_size: meta.size,
+                num_rows: input.num_rows,
+            });
+        }
+    }
+    None
+}
 
 /// The bundles of `builder`'s index in every source, if each source has a mergeable one.
 pub(super) fn merge_sources(
@@ -60,25 +89,23 @@ pub(super) fn merge_sources(
     }
     let mut sources = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let mut matched = None;
-        for meta in input.indexes {
-            if meta.index_name == builder.name
-                && meta.index_version == builder.version
-                && meta.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
-                && meta.size > 0
-            {
-                matched = Some(meta);
-                break;
-            }
-        }
-        let meta = matched?;
-        sources.push(MergeSource {
-            location: meta.location.0.clone(),
-            bundle_size: meta.size,
-            num_rows: input.num_rows,
-        });
+        sources.push(merge_source(builder, input)?);
     }
     Some(sources)
+}
+
+/// One source of an inverted index merge whose postings and positions are not started: its
+/// reader, and where the first chunk of every stream is that the tail did not hold.
+struct OpeningSource {
+    reader: MergeSourceReader,
+    heads: Vec<StreamHead>,
+}
+
+/// One source of an inverted index merge: its reader, and the cost of its terms by field,
+/// which the windows are cut from.
+struct OpenedSource {
+    reader: MergeSourceReader,
+    costs: BTreeMap<Field, FieldCostTable>,
 }
 
 /// Merge of one inverted index: a partition is a [`TermWindow`], a slice an [`OutputSlice`].
@@ -91,21 +118,100 @@ pub(super) struct InvertedIndexMerger {
     check_interrupt: MergeInterruptCheck,
     sources: Vec<MergeSourceReader>,
     windows: Vec<TermWindow>,
+    created: Instant,
 }
 
 impl InvertedIndexMerger {
-    /// Opens every source and cuts the term space into windows.
-    pub(super) fn try_create(
+    /// Opens one source. `tail` is the range `merge_source_tail_range` names, fetched ahead.
+    ///
+    /// A window merger walks the sources one after another, and the first read of a source's
+    /// postings or positions waits for storage. Starting every stream here, while the sources
+    /// open side by side, keeps the first windows from fetching them one at a time.
+    pub(super) fn open_source(
         builder: &InvertedIndexBuilder,
-        inputs: &[BlockIndexMergeSource<'_>],
+        input: &BlockIndexMergeSource<'_>,
+        tail: Option<Buffer>,
         context: &BlockIndexMergeContext,
-    ) -> Result<Arc<dyn BlockIndexMerger>> {
-        let Some(sources) = merge_sources(builder, inputs) else {
+    ) -> Result<BlockIndexOpenedSource> {
+        let Some(source) = merge_source(builder, input) else {
             return Err(ErrorCode::Internal(format!(
-                "inverted index {} cannot be merged from these sources",
+                "inverted index {} cannot be merged from this source",
                 builder.name
             )));
         };
+        context.abort_checker.try_check_aborting()?;
+        let (schema, _) = create_index_schema(Arc::new(builder.schema.clone()), &builder.options)?;
+        let tail = tail.map(|tail| tail.to_vec());
+        let reader =
+            open_merge_source_with_tail(context.operator.clone(), &source, Some(&schema), tail)
+                .map_err(|error| {
+                    ErrorCode::StorageOther(format!(
+                        "open inverted index source {} failed: {error}",
+                        source.location
+                    ))
+                })?;
+        let heads = reader
+            .directory
+            .stream_heads()
+            .map_err(|error| ErrorCode::StorageOther(error.to_string()))?;
+        Ok(BlockIndexOpenedSource::new(OpeningSource { reader, heads }))
+    }
+
+    /// The first chunk of the streams of a source that are not started.
+    pub(super) fn source_warmup(
+        opening: &BlockIndexOpenedSource,
+    ) -> Result<Vec<(String, Range<u64>)>> {
+        let opening: &OpeningSource = opening.downcast_ref()?;
+        let mut ranges = Vec::with_capacity(opening.heads.len());
+        for head in &opening.heads {
+            ranges.push((head.object.clone(), head.range.clone()));
+        }
+        Ok(ranges)
+    }
+
+    /// Starts the streams of a source with their first chunks and scans the cost of its
+    /// terms.
+    pub(super) fn finish_source(
+        builder: &InvertedIndexBuilder,
+        opening: BlockIndexOpenedSource,
+        warmup: Vec<Buffer>,
+        context: &BlockIndexMergeContext,
+    ) -> Result<BlockIndexOpenedSource> {
+        let OpeningSource { reader, heads } = opening.downcast()?;
+        if warmup.len() != heads.len() {
+            return Err(ErrorCode::Internal(format!(
+                "inverted index {} source got {} of {} stream heads",
+                builder.name,
+                warmup.len(),
+                heads.len()
+            )));
+        }
+        for (head, bytes) in heads.iter().zip(warmup) {
+            reader
+                .directory
+                .seed_stream(&head.path, bytes.to_vec())
+                .map_err(|error| ErrorCode::StorageOther(error.to_string()))?;
+        }
+        context.abort_checker.try_check_aborting()?;
+        let (schema, _) = create_index_schema(Arc::new(builder.schema.clone()), &builder.options)?;
+        let checkpoint_bytes = checkpoint_bytes_for(context.partition_bytes);
+        let costs = scan_source_costs(&reader, &schema, checkpoint_bytes)
+            .map_err(|error| ErrorCode::StorageOther(error.to_string()))?;
+        Ok(BlockIndexOpenedSource::new(OpenedSource { reader, costs }))
+    }
+
+    /// Cuts the term space of the opened sources, in source order, into windows.
+    pub(super) fn try_create(
+        builder: &InvertedIndexBuilder,
+        opened: Vec<BlockIndexOpenedSource>,
+        context: &BlockIndexMergeContext,
+    ) -> Result<Arc<dyn BlockIndexMerger>> {
+        if opened.is_empty() {
+            return Err(ErrorCode::Internal(format!(
+                "inverted index {} has no source to merge",
+                builder.name
+            )));
+        }
         let (schema, _) = create_index_schema(Arc::new(builder.schema.clone()), &builder.options)?;
         let abort_checker = context.abort_checker.clone();
         let check_interrupt: MergeInterruptCheck = Arc::new(move || -> io::Result<()> {
@@ -116,30 +222,20 @@ impl InvertedIndexMerger {
         });
 
         let start = Instant::now();
-        let checkpoint_bytes = checkpoint_bytes_for(context.partition_bytes);
-        let mut readers = Vec::with_capacity(sources.len());
-        let mut tables = Vec::with_capacity(sources.len());
-        for source in &sources {
-            context.abort_checker.try_check_aborting()?;
-            let reader = open_merge_source(context.operator.clone(), source, Some(&schema))
-                .map_err(|error| {
-                    ErrorCode::StorageOther(format!(
-                        "open inverted index source {} failed: {error}",
-                        source.location
-                    ))
-                })?;
-            let costs = scan_source_costs(&reader, &schema, checkpoint_bytes)
-                .map_err(|error| ErrorCode::StorageOther(error.to_string()))?;
-            readers.push(reader);
-            tables.push(costs);
+        let mut readers = Vec::with_capacity(opened.len());
+        let mut tables = Vec::with_capacity(opened.len());
+        for source in opened {
+            let source: OpenedSource = source.downcast()?;
+            readers.push(source.reader);
+            tables.push(source.costs);
         }
         let windows = plan_index_windows(&schema, &tables, context.partition_bytes, 0, 0);
         let settings = readers[0].index.settings().clone();
         log::info!(
-            "inverted index merge of {} opened {} sources and cut {} partitions in {:?}",
+            "inverted index merge of {} cut {} partitions over {} sources in {:?}",
             builder.name,
-            readers.len(),
             windows.len(),
+            readers.len(),
             start.elapsed()
         );
         Ok(Arc::new(Self {
@@ -151,7 +247,34 @@ impl InvertedIndexMerger {
             check_interrupt,
             sources: readers,
             windows,
+            created: Instant::now(),
         }))
+    }
+}
+
+impl Drop for InvertedIndexMerger {
+    /// The merger goes away with its last partition, so this is where the read counters of
+    /// its source streams are complete.
+    fn drop(&mut self) {
+        let mut totals = [0u64; 4];
+        for source in &self.sources {
+            for (total, value) in totals.iter_mut().zip(source.directory.streaming_totals()) {
+                *total += value;
+            }
+        }
+        log::info!(
+            "inverted index merge of {} read its partitions in {:?}: sources={}, partitions={}, \
+             stream_fetches={}, stream_fetched_bytes={}, reads_behind_stream={}, \
+             stream_resident_peak_bytes={}",
+            self.name,
+            self.created.elapsed(),
+            self.sources.len(),
+            self.windows.len(),
+            totals[0],
+            totals[1],
+            totals[2],
+            totals[3]
+        );
     }
 }
 
@@ -181,7 +304,11 @@ impl BlockIndexMerger for InvertedIndexMerger {
         })?;
         let mut result = Vec::with_capacity(slices.len());
         for slice in slices {
-            result.push(BlockIndexSlice::new(slice.output, slice));
+            result.push(BlockIndexSlice::new(
+                slice.output,
+                slice.memory_size(),
+                slice,
+            ));
         }
         Ok(result)
     }
@@ -243,7 +370,7 @@ impl BlockIndexMergeWriter for InvertedIndexMergeWriter {
         Ok(())
     }
 
-    fn finish(mut self: Box<Self>, block: &mut BlockMeta) -> Result<()> {
+    fn finish(mut self: Box<Self>) -> Result<Box<dyn BlockIndexMerged>> {
         self.writer.close();
         match self.writer.poll() {
             Poll::Ready(Ok(())) => {}
@@ -271,14 +398,19 @@ impl BlockIndexMergeWriter for InvertedIndexMergeWriter {
         metrics_inc_block_inverted_index_write_milliseconds(elapsed_ms);
         metrics_inc_block_inverted_index_write_nums(1);
         metrics_inc_block_inverted_index_write_bytes(total_size);
-        let written = WrittenInvertedIndex {
+        Ok(Box::new(WrittenInvertedIndex {
             index_name: self.name,
             index_version: self.version,
             location: (self.location, INVERTED_INDEX_FILE_FORMAT_VERSION),
             bundle_size: sizes.bundle,
             total_size,
-        };
-        apply_written(block, written)
+        }))
+    }
+}
+
+impl BlockIndexMerged for WrittenInvertedIndex {
+    fn apply(self: Box<Self>, block: &mut BlockMeta) -> Result<()> {
+        apply_written(block, *self)
     }
 }
 

@@ -23,8 +23,10 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_pipeline_transforms::Transform;
 
+use super::partition::IndexMerger;
 use super::partition::IndexPartition;
 use super::state::ReclusterIndexMergeState;
+use super::state::ReclusterIndexMergeStats;
 use crate::io::block_index::BlockIndexSlice;
 
 /// The slices of one partition. Out of the reader they cover every output in output order;
@@ -33,6 +35,9 @@ use crate::io::block_index::BlockIndexSlice;
 pub struct IndexPartitionSlices {
     pub id: u32,
     pub index: u16,
+    /// Partitions over every index.
+    pub total: u32,
+    pub merger: IndexMerger,
     pub slices: Vec<BlockIndexSlice>,
 }
 
@@ -62,9 +67,19 @@ impl Transform for TransformReclusterIndexSlice {
             return Err(ErrorCode::Internal("unexpected recluster index partition"));
         };
         let start = Instant::now();
-        let merger = self.state.merger(partition.index as usize)?;
-        let mapping = self.state.mapping()?;
-        let slices = merger.partition(&mapping, partition.partition as usize)?;
+        let mapping = self.state.expect_mapping()?;
+        let slices = partition
+            .merger
+            .0
+            .partition(&mapping, partition.partition as usize)?;
+        let stats = &self.state.stats;
+        let nanos = start.elapsed().as_nanos() as u64;
+        ReclusterIndexMergeStats::add(&stats.partitions_read, 1);
+        ReclusterIndexMergeStats::add(&stats.partition_nanos, nanos);
+        stats
+            .partition_max_nanos
+            .fetch_max(nanos, std::sync::atomic::Ordering::Relaxed);
+        stats.slices_read(slices.iter().map(|slice| slice.bytes as u64).sum());
         log::debug!(
             "recluster index merge read partition {} of index {} in {:?}",
             partition.partition,
@@ -74,6 +89,8 @@ impl Transform for TransformReclusterIndexSlice {
         Ok(DataBlock::empty_with_meta(Box::new(IndexPartitionSlices {
             id: partition.id,
             index: partition.index,
+            total: partition.total,
+            merger: partition.merger,
             slices,
         })))
     }

@@ -54,6 +54,14 @@ const STREAMED_EXTENSIONS: [&str; 2] = ["idx", "pos"];
 /// and the term dictionary of a typical block bundle arrive in one request.
 pub const SOURCE_OPEN_TAIL_READ_SIZE: u64 = 4 * 1024 * 1024;
 
+/// Where the first chunk of a streamed component of a source is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamHead {
+    pub path: PathBuf,
+    pub object: String,
+    pub range: Range<u64>,
+}
+
 /// One source of a merge, as the block metadata describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeSource {
@@ -77,8 +85,34 @@ pub fn open_merge_source(
     source: &MergeSource,
     expected_schema: Option<&Schema>,
 ) -> tantivy::Result<MergeSourceReader> {
-    let directory =
-        MergeSourceDirectory::open(operator, source.location.clone(), source.bundle_size)?;
+    open_merge_source_with_tail(operator, source, expected_schema, None)
+}
+
+/// Range of the bundle [`open_merge_source_with_tail`] takes as its tail, so a caller can
+/// fetch it ahead, off the thread that opens the source.
+pub fn merge_source_tail_range(bundle_size: u64) -> Range<u64> {
+    bundle_size.saturating_sub(SOURCE_OPEN_TAIL_READ_SIZE)..bundle_size
+}
+
+/// [`open_merge_source`] with the bytes of [`merge_source_tail_range`] already fetched. The
+/// streamed components that start within the tail are seeded from it; the others are listed
+/// by [`MergeSourceDirectory::stream_heads`] for the caller to fetch and seed as well, so that
+/// the window mergers, which walk the sources one after another, find every source started.
+pub fn open_merge_source_with_tail(
+    operator: Operator,
+    source: &MergeSource,
+    expected_schema: Option<&Schema>,
+    tail: Option<Vec<u8>>,
+) -> tantivy::Result<MergeSourceReader> {
+    let directory = MergeSourceDirectory::open_with(
+        operator,
+        source.location.clone(),
+        source.bundle_size,
+        STREAMING_CHUNK_SIZE,
+        SOURCE_OPEN_TAIL_READ_SIZE,
+        tail,
+        true,
+    )?;
     let index = directory.open_index()?;
     let searcher = index.reader()?.searcher();
     if searcher.segment_readers().len() != 1 {
@@ -190,6 +224,8 @@ impl MergeSourceDirectory {
             bundle_size,
             chunk_size,
             SOURCE_OPEN_TAIL_READ_SIZE,
+            None,
+            false,
         )
     }
 
@@ -199,12 +235,20 @@ impl MergeSourceDirectory {
         bundle_size: u64,
         chunk_size: u64,
         initial_tail: u64,
+        fetched_tail: Option<Vec<u8>>,
+        seed_streams: bool,
     ) -> tantivy::Result<Self> {
-        let (footer, tail) = read_footer(&operator, &location, bundle_size, initial_tail)
-            .map_err(|error| tantivy::TantivyError::IoError(Arc::new(error)))?;
+        let (footer, tail) = read_footer(
+            &operator,
+            &location,
+            bundle_size,
+            initial_tail,
+            fetched_tail,
+        )
+        .map_err(|error| tantivy::TantivyError::IoError(Arc::new(error)))?;
         let handles = read_whole_files(&operator, &location, &footer, &tail)
             .map_err(|error| tantivy::TantivyError::IoError(Arc::new(error)))?;
-        Ok(Self {
+        let directory = Self {
             inner: Arc::new(MergeSourceInner {
                 operator,
                 location,
@@ -213,7 +257,83 @@ impl MergeSourceDirectory {
                 handles: Mutex::new(handles),
                 streams: Mutex::new(HashMap::new()),
             }),
-        })
+        };
+        if seed_streams {
+            directory
+                .seed_streams_from(&tail)
+                .map_err(|error| tantivy::TantivyError::IoError(Arc::new(error)))?;
+        }
+        Ok(directory)
+    }
+
+    /// The handle of a streamed component, opened if it was not yet.
+    fn stream(&self, path: &Path) -> io::Result<Arc<StreamingFileHandle>> {
+        self.get_file_handle(path)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let streams = self.inner.streams.lock().unwrap();
+        streams
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::Error::other(format!("{} is not streamed", path.display())))
+    }
+
+    /// Where the first chunk of every streamed component is stored.
+    fn all_stream_heads(&self) -> io::Result<Vec<(Arc<StreamingFileHandle>, StreamHead)>> {
+        let footer = &self.inner.footer;
+        let mut heads = Vec::new();
+        for path in footer
+            .file_ranges
+            .files
+            .keys()
+            .chain(footer.external_files.files.keys())
+        {
+            if !Self::is_streamed(path) {
+                continue;
+            }
+            let Some((object, range)) = self.locate(path) else {
+                continue;
+            };
+            let stream = self.stream(path)?;
+            let head = stream.head_range();
+            if head.is_empty() {
+                continue;
+            }
+            heads.push((stream, StreamHead {
+                path: path.clone(),
+                object,
+                range: range.start + head.start..range.start + head.end,
+            }));
+        }
+        Ok(heads)
+    }
+
+    fn seed_streams_from(&self, tail: &ObjectTail) -> io::Result<()> {
+        for (stream, head) in self.all_stream_heads()? {
+            if head.object != self.inner.location {
+                continue;
+            }
+            if let Some(bytes) = tail.slice(&head.range) {
+                stream.seed(bytes.to_vec())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The streamed components nothing was read of yet, with where their first chunk is
+    /// stored: what [`Self::seed_stream`] takes.
+    pub fn stream_heads(&self) -> io::Result<Vec<StreamHead>> {
+        let mut heads = Vec::new();
+        for (stream, head) in self.all_stream_heads()? {
+            if !stream.is_started() {
+                heads.push(head);
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Hands a streamed component its first chunk, the bytes of its [`StreamHead`].
+    pub fn seed_stream(&self, path: &Path, head: Vec<u8>) -> io::Result<()> {
+        self.stream(path)?.seed(head)
     }
 
     /// Opens the index. Reads Tantivy issues while opening come from the footer's open slices;
@@ -227,6 +347,21 @@ impl MergeSourceDirectory {
 
     pub fn footer(&self) -> &InvertedIndexBundleFooter {
         &self.inner.footer
+    }
+
+    /// Read counters summed over the streamed components opened so far: fetches, fetched
+    /// bytes, reads behind the stream, and the peak resident bytes of every stream added up.
+    pub fn streaming_totals(&self) -> [u64; 4] {
+        let streams = self.inner.streams.lock().unwrap();
+        let mut totals = [0u64; 4];
+        for stream in streams.values() {
+            let stats = stream.stats();
+            totals[0] += stats.fetches();
+            totals[1] += stats.fetched_bytes();
+            totals[2] += stats.behind_reads();
+            totals[3] += stats.peak_resident();
+        }
+        totals
     }
 
     /// Read counters of a streamed component, once it has been opened.
@@ -430,9 +565,23 @@ fn read_footer(
     location: &str,
     bundle_size: u64,
     initial_tail: u64,
+    fetched_tail: Option<Vec<u8>>,
 ) -> io::Result<(InvertedIndexBundleFooter, ObjectTail)> {
     let tail_start = bundle_size.saturating_sub(initial_tail);
-    let tail = read_range(operator, location, tail_start..bundle_size)?;
+    let tail = match fetched_tail {
+        Some(tail) if tail.len() as u64 == bundle_size - tail_start => tail,
+        Some(tail) => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "{location} tail has {} bytes, expected {}",
+                    tail.len(),
+                    bundle_size - tail_start
+                ),
+            ));
+        }
+        None => read_range(operator, location, tail_start..bundle_size)?,
+    };
     let footer_start =
         InvertedIndexBundleFooter::footer_start_from_tail(&tail, bundle_size, tail_start)?;
     if footer_start >= tail_start {
@@ -476,7 +625,7 @@ pub(super) mod tests {
 
     const ROWS: usize = 3000;
 
-    fn schema() -> Schema {
+    pub(super) fn schema() -> Schema {
         let indexing = TextFieldIndexing::default()
             .set_tokenizer("default")
             .set_index_option(IndexRecordOption::WithFreqsAndPositions);
@@ -494,11 +643,11 @@ pub(super) mod tests {
         builder.build()
     }
 
-    fn add_documents(index: Index) -> Index {
+    pub(super) fn add_documents(index: Index) -> Index {
         add_rows(index, ROWS)
     }
 
-    fn add_rows(index: Index, rows: usize) -> Index {
+    pub(super) fn add_rows(index: Index, rows: usize) -> Index {
         let schema = index.schema();
         let title = schema.get_field("title").unwrap();
         let meta = schema.get_field("meta").unwrap();
@@ -513,14 +662,14 @@ pub(super) mod tests {
         writer.finalize().unwrap()
     }
 
-    fn settings() -> IndexSettings {
+    pub(super) fn settings() -> IndexSettings {
         IndexSettings {
             docstore_compress_dedicated_thread: false,
             ..Default::default()
         }
     }
 
-    fn write_bundle(threshold: usize) -> (Operator, u64) {
+    pub(super) fn write_bundle(threshold: usize) -> (Operator, u64) {
         write_bundle_with_rows(threshold, ROWS)
     }
 
@@ -658,8 +807,18 @@ mod record_option_tests {
 
 #[cfg(test)]
 mod open_request_tests {
+    use databend_common_base::runtime::GlobalIORuntime;
+    use tantivy::directory::RamDirectory;
+    use tantivy::index::SegmentComponent;
+
+    use super::tests::add_documents;
+    use super::tests::add_rows;
+    use super::tests::schema;
+    use super::tests::settings;
+    use super::tests::write_bundle;
     use super::tests::write_bundle_with_rows;
     use super::*;
+    use crate::inverted_index::merge::test_util::walk;
 
     fn requests<T>(work: impl FnOnce() -> T) -> (T, u64) {
         let before = WHOLE_READS.with(|reads| reads.get());
@@ -693,8 +852,16 @@ mod open_request_tests {
         // file lies before it.
         let (operator, bundle_size) = write_bundle_with_rows(usize::MAX, 3000);
         let (source, requests) = requests(|| {
-            MergeSourceDirectory::open_with(operator, "t/h1.index".into(), bundle_size, 4096, 4096)
-                .unwrap()
+            MergeSourceDirectory::open_with(
+                operator,
+                "t/h1.index".into(),
+                bundle_size,
+                4096,
+                4096,
+                None,
+                false,
+            )
+            .unwrap()
         });
         let footer = source.footer();
         for (path, range) in &footer.file_ranges.files {
@@ -714,5 +881,109 @@ mod open_request_tests {
             "footer reads plus one for the rest"
         );
         assert_eq!(source.inner.handles.lock().unwrap().len(), 4);
+    }
+
+    fn read_object(operator: &Operator, object: &str, range: Range<u64>) -> Vec<u8> {
+        let operator = operator.clone();
+        let object = object.to_string();
+        GlobalIORuntime::instance()
+            .block_on(async move { Ok(operator.read_with(&object).range(range).await?.to_vec()) })
+            .unwrap()
+    }
+
+    #[test]
+    fn test_fetched_tail_starts_the_streams_it_holds() {
+        let (operator, bundle_size) = write_bundle_with_rows(usize::MAX, 200);
+        let tail = read_object(
+            &operator,
+            "t/h1.index",
+            merge_source_tail_range(bundle_size),
+        );
+        let (source, requests) = requests(|| {
+            MergeSourceDirectory::open_with(
+                operator,
+                "t/h1.index".into(),
+                bundle_size,
+                STREAMING_CHUNK_SIZE,
+                SOURCE_OPEN_TAIL_READ_SIZE,
+                Some(tail),
+                true,
+            )
+            .unwrap()
+        });
+        assert_eq!(requests, 0, "everything comes from the fetched tail");
+        assert!(source.stream_heads().unwrap().is_empty());
+
+        let index = source.open_index().unwrap();
+        let reference = add_rows(
+            Index::create(RamDirectory::default(), schema(), settings()).unwrap(),
+            200,
+        );
+        assert_eq!(walk(&index), walk(&reference));
+        let segment = index.searchable_segment_metas().unwrap().remove(0);
+        for component in [SegmentComponent::Postings, SegmentComponent::Positions] {
+            let path = segment.relative_path(component);
+            let stats = source.streaming_stats(&path).unwrap();
+            assert_eq!(stats.fetches(), 0, "{path:?}");
+            assert_eq!(stats.behind_reads(), 0, "{path:?}");
+            assert_eq!(
+                stats.fetched_bytes(),
+                source.footer().file_len(&path).unwrap()
+            );
+        }
+
+        // A tail of another size is not the tail of this bundle.
+        let (operator, bundle_size) = write_bundle_with_rows(usize::MAX, 200);
+        let source = MergeSource {
+            location: "t/h1.index".into(),
+            bundle_size,
+            num_rows: 200,
+        };
+        assert!(open_merge_source_with_tail(operator, &source, None, Some(vec![0; 8])).is_err());
+    }
+
+    #[test]
+    fn test_streams_outside_the_tail_start_from_their_heads() {
+        const CHUNK: u64 = 64 * 1024;
+        let (operator, bundle_size) = write_bundle(4096);
+        let tail = read_object(
+            &operator,
+            "t/h1.index",
+            merge_source_tail_range(bundle_size),
+        );
+        let source = MergeSourceDirectory::open_with(
+            operator.clone(),
+            "t/h1.index".into(),
+            bundle_size,
+            CHUNK,
+            SOURCE_OPEN_TAIL_READ_SIZE,
+            Some(tail),
+            true,
+        )
+        .unwrap();
+        // Postings and positions are sibling objects, which the tail of the bundle lacks.
+        let heads = source.stream_heads().unwrap();
+        assert_eq!(heads.len(), 2);
+        for head in &heads {
+            assert_ne!(head.object, "t/h1.index");
+            assert_eq!(head.range.start, 0);
+            let bytes = read_object(&operator, &head.object, head.range.clone());
+            assert!(source.seed_stream(&head.path, vec![0; 1]).is_err());
+            source.seed_stream(&head.path, bytes).unwrap();
+        }
+        assert!(source.stream_heads().unwrap().is_empty());
+
+        let index = source.open_index().unwrap();
+        let reference =
+            add_documents(Index::create(RamDirectory::default(), schema(), settings()).unwrap());
+        assert_eq!(walk(&index), walk(&reference));
+        for head in &heads {
+            let len = source.footer().file_len(&head.path).unwrap();
+            let stats = source.streaming_stats(&head.path).unwrap();
+            assert_eq!(stats.behind_reads(), 0, "{:?}", head.path);
+            assert_eq!(stats.fetched_bytes(), len, "{:?}", head.path);
+            // The stream opens behind the head it was handed.
+            assert_eq!(stats.fetches(), len.div_ceil(CHUNK) - 1, "{:?}", head.path);
+        }
     }
 }

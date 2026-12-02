@@ -14,38 +14,54 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
-use databend_common_metrics::storage::metrics_inc_recluster_write_block_nums;
+use databend_common_expression::local_block_meta_serde;
 use databend_common_pipeline_transforms::AccumulatingTransform;
-use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 
+use super::partition::IndexMerger;
 use super::slice::IndexPartitionSlices;
 use super::state::ReclusterIndexMergeState;
+use super::state::ReclusterIndexMergeStats;
 use crate::io::block_index::BlockIndexMergeWriter;
+use crate::io::block_index::BlockIndexMerged;
 use crate::io::block_index::BlockIndexSlice;
-use crate::operations::common::MutationLogEntry;
-use crate::operations::common::MutationLogs;
 
-/// One output while its slices arrive: the open writer of every index, and the block metadata
-/// the finished writers record themselves in.
+/// The merged indexes of one output, written, in index order.
+#[derive(Debug)]
+pub struct ReclusterIndexMerged {
+    pub output: usize,
+    pub indexes: Vec<Box<dyn BlockIndexMerged>>,
+}
+
+local_block_meta_serde!(ReclusterIndexMerged);
+#[typetag::serde(name = "recluster_index_merged")]
+impl BlockMetaInfo for ReclusterIndexMerged {}
+
+/// One output while its slices arrive: the open writer of every index, and the indexes
+/// already written.
 struct OutputWriters {
     writers: BTreeMap<u16, Box<dyn BlockIndexMergeWriter>>,
-    meta: Option<ExtendedBlockMeta>,
+    merged: Vec<Box<dyn BlockIndexMerged>>,
 }
 
 /// Replays the partitions, which arrive in order, into the writers of the outputs this
 /// processor owns (`output % writers == writer`). When the input ends, finishes them and emits
-/// the final block metadata as `MutationLogs`.
+/// the [`ReclusterIndexMerged`] of every output. The outputs' blocks may still be written
+/// then; the join at the end of the task brings the two together.
 pub struct TransformReclusterIndexWriter {
     state: Arc<ReclusterIndexMergeState>,
     writer: usize,
     writers: usize,
     outputs: BTreeMap<usize, OutputWriters>,
     next_partition: u32,
+    /// Partitions over every index, as the partitions report it.
+    total: Option<u32>,
 }
 
 impl TransformReclusterIndexWriter {
@@ -56,10 +72,11 @@ impl TransformReclusterIndexWriter {
             writers: writers.max(1),
             outputs: BTreeMap::new(),
             next_partition: 0,
+            total: None,
         }
     }
 
-    fn append(&mut self, index: u16, slice: BlockIndexSlice) -> Result<()> {
+    fn append(&mut self, index: u16, merger: &IndexMerger, slice: BlockIndexSlice) -> Result<()> {
         let output = slice.output as usize;
         if output % self.writers != self.writer {
             return Err(ErrorCode::Internal(
@@ -69,7 +86,7 @@ impl TransformReclusterIndexWriter {
         let state = self.state.clone();
         let writers = self.outputs.entry(output).or_insert_with(|| OutputWriters {
             writers: BTreeMap::new(),
-            meta: None,
+            merged: Vec::new(),
         });
         // Indexes arrive one after another: a partition of a later index means the earlier
         // index received all of its partitions.
@@ -77,50 +94,49 @@ impl TransformReclusterIndexWriter {
             if open >= index {
                 break;
             }
-            Self::finish_index(&state, output, writers, open)?;
+            Self::finish_index(&state, writers, open)?;
         }
         if !writers.writers.contains_key(&index) {
-            let merger = state.merger(index as usize)?;
-            let writer = merger.merge_writer(state.mapping()?, output)?;
+            let writer = merger.0.merge_writer(state.expect_mapping()?, output)?;
             writers.writers.insert(index, writer);
         }
         let writer = writers.writers.get_mut(&index).expect("inserted above");
-        writer.append(slice)
+        let bytes = slice.bytes as u64;
+        let start = Instant::now();
+        let result = writer.append(slice);
+        ReclusterIndexMergeStats::add_elapsed(&state.stats.write_nanos, start);
+        state.stats.slice_written(bytes);
+        result
     }
 
-    /// Finishes the writer of `index` for `output`; it records itself in the block metadata.
+    /// Finishes the writer of `index` for an output.
     fn finish_index(
         state: &ReclusterIndexMergeState,
-        output: usize,
         writers: &mut OutputWriters,
         index: u16,
     ) -> Result<()> {
         let Some(writer) = writers.writers.remove(&index) else {
             return Ok(());
         };
-        let meta = match writers.meta.as_mut() {
-            Some(meta) => meta,
-            None => writers.meta.insert(state.take_output_meta(output)?),
-        };
-        writer.finish(&mut meta.block_meta)
+        let start = Instant::now();
+        let merged = writer.finish()?;
+        ReclusterIndexMergeStats::add_elapsed(&state.stats.finish_nanos, start);
+        writers.merged.push(merged);
+        Ok(())
     }
 
     /// Every partition arrived: finish the remaining writers and emit one block per output.
     fn finish(&mut self) -> Result<Vec<DataBlock>> {
         let state = self.state.clone();
-        let Some(total) = state.partitions_total() else {
-            return Err(ErrorCode::Internal(
-                "recluster index partitions were never listed",
-            ));
-        };
-        if self.next_partition != total {
+        if self.next_partition != self.total.unwrap_or(0) {
             return Err(ErrorCode::Internal(format!(
-                "recluster index writer saw {} of {total} partitions",
-                self.next_partition
+                "recluster index writer saw {} of {:?} partitions",
+                self.next_partition, self.total
             )));
         }
+        let indexes = state.inputs.specs().len();
         let mut owned = 0usize;
-        for output in 0..state.num_outputs()? {
+        for output in 0..state.expect_mapping()?.num_outputs() {
             if output % self.writers == self.writer {
                 owned += 1;
             }
@@ -134,18 +150,17 @@ impl TransformReclusterIndexWriter {
         let mut blocks = Vec::with_capacity(self.outputs.len());
         for (output, mut writers) in std::mem::take(&mut self.outputs) {
             while let Some((&open, _)) = writers.writers.first_key_value() {
-                Self::finish_index(&state, output, &mut writers, open)?;
+                Self::finish_index(&state, &mut writers, open)?;
             }
-            let Some(meta) = writers.meta else {
-                return Err(ErrorCode::Internal("recluster index output meta missing"));
-            };
-            metrics_inc_recluster_write_block_nums();
-            blocks.push(DataBlock::empty_with_meta(Box::new(MutationLogs {
-                entries: vec![MutationLogEntry::AppendBlock {
-                    block_meta: Arc::new(meta),
-                    merge_hll: false,
-                }],
-                ..Default::default()
+            if writers.merged.len() != indexes {
+                return Err(ErrorCode::Internal(format!(
+                    "recluster index output {output} merged {} of {indexes} indexes",
+                    writers.merged.len()
+                )));
+            }
+            blocks.push(DataBlock::empty_with_meta(Box::new(ReclusterIndexMerged {
+                output,
+                indexes: writers.merged,
             })));
         }
         Ok(blocks)
@@ -173,8 +188,9 @@ impl AccumulatingTransform for TransformReclusterIndexWriter {
             )));
         }
         self.next_partition += 1;
+        self.total = Some(slices.total);
         for slice in slices.slices {
-            self.append(slices.index, slice)?;
+            self.append(slices.index, &slices.merger, slice)?;
         }
         Ok(vec![])
     }

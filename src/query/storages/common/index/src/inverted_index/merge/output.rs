@@ -29,6 +29,8 @@ use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
+use std::time::Duration;
+use std::time::Instant;
 
 use databend_storages_common_io::BLOCKING_WRITE_MAX_CHUNKS;
 use databend_storages_common_io::BlockingWrite;
@@ -215,8 +217,13 @@ async fn write_output(
     let mut segment = index.new_segment();
     let num_rows = mapping.output_rows(output);
     let origins = output_row_addrs(&mapping, output);
+    let started = Instant::now();
 
     write_fieldnorms(&mut segment, &schema, &sources, &origins, &check_interrupt)?;
+    let fieldnorms = started.elapsed();
+    let mut postings = Duration::ZERO;
+    let mut slices = 0usize;
+    let mut slice_bytes = 0usize;
     let fieldnorm_readers =
         FieldNormReaders::open(segment.open_read(SegmentComponent::FieldNorms)?)?;
 
@@ -248,7 +255,12 @@ async fn write_output(
                 total_num_tokens,
                 fieldnorm_readers.get_field(field)?,
             )?;
+            let write_start = Instant::now();
+            slices += 1;
+            slice_bytes += first.memory_size();
             write_slice(&mut field_serializer, &first, &check_interrupt)?;
+            drop(first);
+            postings += write_start.elapsed();
             loop {
                 let Some(slice) = NextSlice(&queue).await else {
                     closed = true;
@@ -259,26 +271,52 @@ async fn write_output(
                     break;
                 }
                 check_interrupt()?;
+                let write_start = Instant::now();
+                slices += 1;
+                slice_bytes += slice.memory_size();
                 write_slice(&mut field_serializer, &slice, &check_interrupt)?;
+                drop(slice);
+                postings += write_start.elapsed();
             }
+            let close_start = Instant::now();
             field_serializer.close()?;
+            postings += close_start.elapsed();
         }
+        let close_start = Instant::now();
         serializer.close()?;
+        postings += close_start.elapsed();
     }
 
     check_interrupt()?;
+    let fast_start = Instant::now();
     write_fast_fields(&mut segment, &sources, origins)?;
+    let fast_fields = fast_start.elapsed();
     check_interrupt()?;
+    let store_start = Instant::now();
     write_stores(&mut segment, &schema, &settings, num_rows, &check_interrupt)?;
     write_metas(&mut segment, &index, &schema, num_rows)?;
+    let stores = store_start.elapsed();
     check_interrupt()?;
+    let bundle_start = Instant::now();
 
     let external_files = directory.external_files();
     let builder = InvertedIndexBundleBuilder::try_create(directory, index, external_files)?;
-    let mut sink = create_blocking_write(operator, location, BLOCKING_WRITE_MAX_CHUNKS);
+    let mut sink = create_blocking_write(operator, location.clone(), BLOCKING_WRITE_MAX_CHUNKS);
     let sizes = builder.write_to(&mut sink)?;
     sink.close()
         .map_err(|error| io::Error::other(error.to_string()))?;
+    // The stages of one output run on the thread that polls it; `elapsed` also covers the
+    // waits for the windows in between.
+    log::info!(
+        "inverted index merge output {output} written to {location}: rows={num_rows}, \
+         slices={slices}, slice_bytes={slice_bytes}, fieldnorms={fieldnorms:?}, \
+         postings={postings:?}, fast_fields={fast_fields:?}, stores={stores:?}, bundle={:?}, \
+         bundle_bytes={}, sibling_bytes={}, elapsed={:?}",
+        bundle_start.elapsed(),
+        sizes.bundle,
+        sizes.siblings,
+        started.elapsed()
+    );
     Ok(sizes)
 }
 

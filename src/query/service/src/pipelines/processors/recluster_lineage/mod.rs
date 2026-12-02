@@ -62,6 +62,7 @@ use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::BlockReader;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 
 use self::input::TaskInput;
@@ -97,7 +98,9 @@ pub fn lineage_key_fields(stats: &ClusterStatsGenerator, num_fields: usize) -> O
 }
 
 /// Builds the sources of a MergeBlocks task that end in `max_threads` outputs of ordered output
-/// blocks with the extra cluster key columns, as the serializers take them.
+/// blocks with the extra cluster key columns, as the serializers take them. With `index_merge`,
+/// the stream publishes its lineage to the index merge of the task as soon as the keys are
+/// merged, and every block carries where its rows come from.
 #[allow(clippy::too_many_arguments)]
 pub fn build_recluster_lineage_pipeline(
     ctx: Arc<QueryContext>,
@@ -110,6 +113,7 @@ pub fn build_recluster_lineage_pipeline(
     enable_fixed_rows: bool,
     max_threads: usize,
     max_io_requests: usize,
+    index_merge: Option<Arc<ReclusterIndexMergeState>>,
 ) -> Result<()> {
     let schema = table.schema();
     let num_fields = schema.fields().len();
@@ -147,7 +151,13 @@ pub fn build_recluster_lineage_pipeline(
         // One output more than the serializers keeps them busy while an output gathers.
         window: workers + 1,
     };
-    let stream = LineageStream::try_create(input, reader, spec, ctx.clone().get_abort_checker())?;
+    let stream = LineageStream::try_create(
+        input,
+        reader,
+        spec,
+        index_merge,
+        ctx.clone().get_abort_checker(),
+    )?;
     if stream.input.runs.is_empty() {
         stream.build_plan()?;
     }

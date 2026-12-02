@@ -153,6 +153,56 @@ impl StreamingFileHandle {
         self.stats.clone()
     }
 
+    /// The first chunk of the file, as the stream would fetch it.
+    pub fn head_range(&self) -> Range<u64> {
+        0..self.chunk_size.min(self.len)
+    }
+
+    /// Whether the file has been read, or seeded, already.
+    pub fn is_started(&self) -> bool {
+        let ring = self.ring.lock().unwrap();
+        ring.reader.is_some() || !ring.chunks.is_empty() || ring.stream_at != 0
+    }
+
+    /// Hands the file the bytes of [`Self::head_range`], fetched ahead, so that the first
+    /// read does not wait for storage; the stream then opens behind them. A file that has
+    /// already started keeps what it has.
+    pub fn seed(&self, head: Vec<u8>) -> io::Result<()> {
+        let range = self.head_range();
+        if head.len() as u64 != range.end {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "{} head has {} bytes, expected {}",
+                    self.path.display(),
+                    head.len(),
+                    range.end
+                ),
+            ));
+        }
+        let mut ring = self.ring.lock().unwrap();
+        if range.is_empty()
+            || ring.reader.is_some()
+            || !ring.chunks.is_empty()
+            || ring.stream_at != 0
+        {
+            return Ok(());
+        }
+        self.stats
+            .fetched_bytes
+            .fetch_add(range.end, Ordering::Relaxed);
+        ring.chunks.push_back(Chunk {
+            start: 0,
+            data: Buffer::from(head),
+        });
+        ring.resident += range.end;
+        ring.stream_at = range.end;
+        self.stats
+            .peak_resident
+            .fetch_max(ring.resident, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn physical(&self, logical: &Range<u64>) -> Range<u64> {
         self.base + logical.start..self.base + logical.end
     }

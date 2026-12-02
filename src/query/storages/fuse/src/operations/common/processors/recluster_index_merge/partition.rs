@@ -14,59 +14,80 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
+use databend_common_expression::local_block_meta_serde;
 use databend_common_pipeline::core::Event;
+use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 
+use super::open::IndexSourceOpened;
 use super::state::ReclusterIndexMergeState;
+use super::state::ReclusterIndexMergeStats;
+use crate::io::block_index::BlockIndexMerger;
+use crate::io::block_index::BlockIndexOpenedSource;
+
+/// The merger of one index, as the stages hand it on with the partitions.
+#[derive(Clone)]
+pub struct IndexMerger(pub Arc<dyn BlockIndexMerger>);
+
+impl fmt::Debug for IndexMerger {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IndexMerger")
+            .field("partitions", &self.0.num_partitions())
+            .finish()
+    }
+}
 
 /// One partition of one index. Ids run through the indexes in order, so a later index's
 /// partitions all follow an earlier index's.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
 pub struct IndexPartition {
     pub id: u32,
     pub index: u16,
     pub partition: u32,
+    /// Partitions over every index.
+    pub total: u32,
+    pub merger: IndexMerger,
 }
 
+local_block_meta_serde!(IndexPartition);
 #[typetag::serde(name = "recluster_index_partition")]
-impl BlockMetaInfo for IndexPartition {
-    fn equals(&self, info: &Box<dyn BlockMetaInfo>) -> bool {
-        IndexPartition::downcast_ref_from(info) == Some(self)
-    }
+impl BlockMetaInfo for IndexPartition {}
 
-    fn clone_self(&self) -> Box<dyn BlockMetaInfo> {
-        Box::new(self.clone())
-    }
-}
-
-/// Start of the index pipeline. Creates the merger of every index, which opens the sources
-/// and cuts the partitions, waits for the data pipeline to publish the lineage, then hands the
-/// partitions out in id order to whichever reader can take one, the way the k-way merge sort
-/// partitioner hands out its tasks. Each reader therefore sees increasing ids, which is what
-/// the scatter relies on. Finishing the outputs tells the stages downstream that every
-/// partition was sent.
+/// Collects the sources the openers opened. Once every source arrived, creates the merger of
+/// every index, which cuts its partitions, then waits for the lineage and hands the partitions
+/// out in id order to whichever reader can take one, the way the k-way merge sort partitioner
+/// hands out its tasks. Each reader therefore sees increasing ids, which is what the scatter
+/// relies on. Finishing the outputs tells the stages downstream that every partition was sent.
 pub struct ReclusterIndexPartitioner {
+    inputs: Vec<Arc<InputPort>>,
     outputs: Vec<Arc<OutputPort>>,
     state: Arc<ReclusterIndexMergeState>,
     phase: Phase,
+    /// `opened[index][source]`.
+    opened: Vec<Vec<Option<BlockIndexOpenedSource>>>,
     partitions: VecDeque<IndexPartition>,
     next_output: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Mergers not yet created.
-    Starting,
-    /// Partitions known; the lineage from the data pipeline not yet seen.
+    /// Sources still arrive.
+    Collecting,
+    /// Every source arrived; mergers not yet created.
+    Planning,
+    /// Partitions known; the lineage not yet seen.
     WaitingLineage,
     /// Handing out partitions.
     Dispatching,
@@ -74,13 +95,23 @@ enum Phase {
 
 impl ReclusterIndexPartitioner {
     pub fn create(
+        inputs: Vec<Arc<InputPort>>,
         outputs: Vec<Arc<OutputPort>>,
         state: Arc<ReclusterIndexMergeState>,
     ) -> ProcessorPtr {
+        let sources = state.inputs.source_rows().len();
+        let mut opened = Vec::with_capacity(state.inputs.specs().len());
+        for _ in 0..state.inputs.specs().len() {
+            let mut slots = Vec::with_capacity(sources);
+            slots.resize_with(sources, || None);
+            opened.push(slots);
+        }
         ProcessorPtr::create(Box::new(Self {
+            inputs,
             outputs,
             state,
-            phase: Phase::Starting,
+            phase: Phase::Collecting,
+            opened,
             partitions: VecDeque::new(),
             next_output: 0,
         }))
@@ -100,31 +131,79 @@ impl ReclusterIndexPartitioner {
         None
     }
 
-    /// Opens the sources of every index and lists the partitions.
-    fn start(&mut self) -> Result<()> {
-        let inputs = &self.state.inputs;
-        let sources = inputs.merge_sources();
-        let mut next_id = 0u32;
-        for (index, spec) in inputs.specs().iter().enumerate() {
-            self.state.context.abort_checker.try_check_aborting()?;
-            let merger = spec.new_merger(&sources, &self.state.context)?;
-            let num_partitions = merger.num_partitions();
-            if num_partitions > u32::MAX as usize {
-                return Err(ErrorCode::Internal(
-                    "recluster index has too many partitions",
-                ));
+    /// Takes the sources the openers pushed; true once every opener finished.
+    fn collect(&mut self) -> Result<bool> {
+        let mut finished = true;
+        for input in &self.inputs {
+            if input.has_data() {
+                let mut block = input.pull_data().unwrap()?;
+                let opened = block
+                    .take_meta()
+                    .and_then(IndexSourceOpened::downcast_from)
+                    .ok_or_else(|| ErrorCode::Internal("unexpected recluster index source"))?;
+                let slot = self
+                    .opened
+                    .get_mut(opened.index)
+                    .and_then(|sources| sources.get_mut(opened.source))
+                    .ok_or_else(|| ErrorCode::Internal("unknown recluster index source"))?;
+                if slot.replace(opened.opened).is_some() {
+                    return Err(ErrorCode::Internal("recluster index source opened twice"));
+                }
             }
-            for partition in 0..num_partitions as u32 {
+            if !input.is_finished() {
+                input.set_need_data();
+                finished = false;
+            }
+        }
+        Ok(finished)
+    }
+
+    /// Creates the merger of every index over its opened sources and lists the partitions.
+    fn plan(&mut self) -> Result<()> {
+        let state = self.state.clone();
+        let mut mergers = Vec::with_capacity(self.opened.len());
+        let mut total = 0u32;
+        for (index, opened) in std::mem::take(&mut self.opened).into_iter().enumerate() {
+            state.context.abort_checker.try_check_aborting()?;
+            let mut sources = Vec::with_capacity(opened.len());
+            for source in opened {
+                sources.push(source.ok_or_else(|| {
+                    ErrorCode::Internal("recluster index source was never opened")
+                })?);
+            }
+            let merger = state.inputs.specs()[index].new_merger(sources, &state.context)?;
+            let partitions = u32::try_from(merger.num_partitions())
+                .ok()
+                .and_then(|partitions| total.checked_add(partitions).map(|_| partitions))
+                .ok_or_else(|| ErrorCode::Internal("recluster index has too many partitions"))?;
+            mergers.push((IndexMerger(merger), total, partitions));
+            total += partitions;
+        }
+        for (index, (merger, first, partitions)) in mergers.into_iter().enumerate() {
+            for partition in 0..partitions {
                 self.partitions.push_back(IndexPartition {
-                    id: next_id,
+                    id: first + partition,
                     index: index as u16,
                     partition,
+                    total,
+                    merger: merger.clone(),
                 });
-                next_id += 1;
             }
-            self.state.set_merger(index, merger)?;
         }
-        self.state.set_partitions_total(next_id);
+        let stats = &state.stats;
+        let _ = stats.partitions_total.set(total);
+        stats.mark(&stats.planned_nanos);
+        log::info!(
+            "recluster index merge opened {} sources of {} indexes and cut {total} partitions \
+             after {:?}: prefetches={}, prefetch={:?}, prefetched_bytes={}, open={:?}",
+            ReclusterIndexMergeStats::get(&stats.sources_opened),
+            state.inputs.specs().len(),
+            stats.started.elapsed(),
+            ReclusterIndexMergeStats::get(&stats.prefetches),
+            ReclusterIndexMergeStats::duration(&stats.prefetch_nanos),
+            ReclusterIndexMergeStats::get(&stats.prefetched_bytes),
+            ReclusterIndexMergeStats::duration(&stats.open_nanos),
+        );
         self.phase = Phase::WaitingLineage;
         Ok(())
     }
@@ -148,11 +227,20 @@ impl Processor for ReclusterIndexPartitioner {
             }
         }
         if all_finished {
+            for input in &self.inputs {
+                input.finish();
+            }
             return Ok(Event::Finished);
         }
         match self.phase {
-            // Opening the sources is blocking IO plus CPU.
-            Phase::Starting => Ok(Event::Sync),
+            Phase::Collecting => {
+                if !self.collect()? {
+                    return Ok(Event::NeedData);
+                }
+                self.phase = Phase::Planning;
+                Ok(Event::Sync)
+            }
+            Phase::Planning => Ok(Event::Sync),
             Phase::WaitingLineage => Ok(Event::Async),
             Phase::Dispatching => {
                 if self.partitions.is_empty() {
@@ -173,15 +261,20 @@ impl Processor for ReclusterIndexPartitioner {
     }
 
     fn process(&mut self) -> Result<()> {
-        if self.phase == Phase::Starting {
-            self.start()?;
+        if self.phase == Phase::Planning {
+            self.plan()?;
         }
         Ok(())
     }
 
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
-        self.state.wait_lineage().await;
+        let start = Instant::now();
+        self.state.wait_mapping().await;
+        log::info!(
+            "recluster index merge waited {:?} for the lineage after its partitions were cut",
+            start.elapsed()
+        );
         self.phase = Phase::Dispatching;
         Ok(())
     }

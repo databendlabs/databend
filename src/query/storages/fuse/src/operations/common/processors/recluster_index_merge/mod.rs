@@ -14,25 +14,32 @@
 
 //! Merging the block indexes of a recluster task's source blocks into its output blocks.
 //!
-//! Index kinds take part through [`BlockIndexSpec::can_merge`] and [`BlockIndexSpec::new_merger`];
-//! the stages here only schedule. Two pipelines share one [`ReclusterIndexMergeState`]:
+//! Index kinds take part through [`BlockIndexSpec`]; the stages here only schedule. The merge
+//! is a branch of its own next to the branch that writes the blocks, in one pipeline:
 //!
 //! ```text
-//! data:  ... → SerializeBlock(N) → resize(1) → LineageSink              ─ lineage ─┐
-//! index: Partitioner(→W) → Slice(W) → SliceScatter(W→N) → Writer(N) → [CommitSink] ◂┘
+//! data:  ... → SerializeBlock(N) ───────────────────────────────────────────────────┐
+//!                  └─ lineage, as soon as it is known ─┐                             ├→ Join
+//! index: SourceOpen(W) → Partitioner(W→W) → Slice(W) → SliceScatter(W→W) → Writer(W) ┘
 //! ```
 //!
-//! The partitioner creates the mergers (which open the sources and cut the partitions) while
-//! the data pipeline still writes, then waits for the lineage before it hands out partitions.
-//! Partitioner, slice readers and scatter follow the k-way merge sort: partitions go to
-//! whichever reader is free, each reader sees increasing ids, and the scatter holds one block
-//! per reader and replays them in id order, so the partitions in flight stay bounded by the
-//! ports. The end of the partitions travels as port finish, stage by stage.
+//! The openers open the sources of every index side by side from the start of the task. The
+//! partitioner collects them, creates the mergers, which cut the partitions, then waits for
+//! the lineage: where the rows of every output come from. A data branch that knows it before
+//! it writes publishes it through [`ReclusterIndexMergeState::set_lineage`], and the merge
+//! then runs while the blocks are written; otherwise the join publishes it when the data
+//! branch ends. Partitioner, slice readers and scatter follow the k-way merge sort:
+//! partitions go to whichever reader is free, each reader sees increasing ids, and the scatter
+//! holds one block per reader and replays them in id order, so the partitions in flight stay
+//! bounded by the ports. The end of the partitions travels as port finish, stage by stage.
+//! The join records the merged indexes of every output in its block metadata.
 //!
-//! [`BlockIndexSpec::can_merge`]: crate::io::block_index::BlockIndexSpec::can_merge
-//! [`BlockIndexSpec::new_merger`]: crate::io::block_index::BlockIndexSpec::new_merger
+//! The branches share only the [`ReclusterIndexMergeState`]: what is merged, and the lineage.
+//!
+//! [`BlockIndexSpec`]: crate::io::block_index::BlockIndexSpec
 
-mod lineage;
+mod join;
+mod open;
 mod partition;
 mod scatter;
 mod slice;
@@ -55,13 +62,12 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Pipeline;
-use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline::sinks::Sinker;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 
 pub use self::state::ReclusterIndexMergeState;
+pub use self::state::ReclusterIndexMergeStats;
 use crate::FuseBlockPartInfo;
 use crate::FuseTable;
 use crate::io::block_index::BLOCK_INDEX_MERGE_PARTITION_BYTES;
@@ -152,6 +158,14 @@ impl ReclusterIndexMergeInputs {
         &self.source_rows
     }
 
+    /// Source `source` as the index kinds see it.
+    pub fn merge_source(&self, source: usize) -> BlockIndexMergeSource<'_> {
+        BlockIndexMergeSource {
+            num_rows: self.source_rows[source],
+            indexes: &self.source_indexes[source],
+        }
+    }
+
     /// The sources as the index kinds see them.
     pub fn merge_sources(&self) -> Vec<BlockIndexMergeSource<'_>> {
         let mut sources = Vec::with_capacity(self.source_rows.len());
@@ -173,51 +187,61 @@ impl ReclusterIndexMergeInputs {
     }
 }
 
-/// Ends `data_pipeline`, whose blocks carry the [`ReclusterIndexOutput`] of every written
-/// block, with the lineage sink, and builds the index merge into `pipeline`, which must be
-/// empty and ends `threads` wide, emitting one `MutationLogs` block per output. Both pipelines
-/// must run in the same executor.
-pub fn build_recluster_index_merge_pipeline(
-    data_pipeline: &mut Pipeline,
-    pipeline: &mut Pipeline,
-    ctx: Arc<dyn TableContext>,
-    table: &FuseTable,
-    inputs: ReclusterIndexMergeInputs,
-    threads: usize,
-) -> Result<()> {
-    let context = BlockIndexMergeContext {
-        operator: table.get_operator(),
-        locations: table.meta_location_generator().clone(),
-        abort_checker: ctx.get_abort_checker(),
-        partition_bytes: BLOCK_INDEX_MERGE_PARTITION_BYTES,
-    };
-    let state = Arc::new(ReclusterIndexMergeState::new(inputs, context, threads));
-    build_recluster_index_merge_pipeline_with_state(data_pipeline, pipeline, state)
+impl ReclusterIndexMergeState {
+    /// The state of the merge of `inputs` on `threads` threads.
+    pub fn create(
+        ctx: Arc<dyn TableContext>,
+        table: &FuseTable,
+        inputs: ReclusterIndexMergeInputs,
+        threads: usize,
+    ) -> Arc<Self> {
+        let context = BlockIndexMergeContext {
+            operator: table.get_operator(),
+            locations: table.meta_location_generator().clone(),
+            abort_checker: ctx.get_abort_checker(),
+            partition_bytes: BLOCK_INDEX_MERGE_PARTITION_BYTES,
+        };
+        Arc::new(Self::new(inputs, context, threads))
+    }
 }
 
-/// [`build_recluster_index_merge_pipeline`] with a prepared state, so tests can shrink the
-/// partitions and inspect the run afterwards.
-pub fn build_recluster_index_merge_pipeline_with_state(
-    data_pipeline: &mut Pipeline,
+/// Adds the index merge of a task to `pipeline`, which ends in the data branch: its blocks
+/// carry the [`ReclusterIndexOutput`] of every written block. The pipeline then ends in one
+/// output that emits a `MutationLogs` block per output block of the task.
+pub fn build_recluster_index_merge_pipeline(
     pipeline: &mut Pipeline,
     state: Arc<ReclusterIndexMergeState>,
 ) -> Result<()> {
     let threads = state.threads;
+    // The index branch starts from its own sources; set the data branch aside meanwhile.
+    let data_sinks = pipeline.take_sinks();
+    if data_sinks.is_empty() {
+        return Err(ErrorCode::Internal(
+            "recluster index merge needs the pipeline that writes the blocks",
+        ));
+    }
 
-    data_pipeline.try_resize(1)?;
-    let lineage_state = state.clone();
-    data_pipeline.add_sink(move |input| {
-        Ok(ProcessorPtr::create(Sinker::create(
-            input,
-            lineage::ReclusterIndexLineageSink::new(lineage_state.clone()),
-        )))
-    })?;
+    let mut items = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let output = OutputPort::create();
+        items.push(PipeItem::create(
+            open::ReclusterIndexSourceOpen::create(output.clone(), state.clone()),
+            vec![],
+            vec![output],
+        ));
+    }
+    pipeline.add_pipe(Pipe::create(0, threads, items));
 
+    let inputs: Vec<_> = (0..threads).map(|_| InputPort::create()).collect();
     let outputs: Vec<_> = (0..threads).map(|_| OutputPort::create()).collect();
-    let partitioner = partition::ReclusterIndexPartitioner::create(outputs.clone(), state.clone());
-    pipeline.add_pipe(Pipe::create(0, threads, vec![PipeItem::create(
+    let partitioner = partition::ReclusterIndexPartitioner::create(
+        inputs.clone(),
+        outputs.clone(),
+        state.clone(),
+    );
+    pipeline.add_pipe(Pipe::create(threads, threads, vec![PipeItem::create(
         partitioner,
-        vec![],
+        inputs,
         outputs,
     )]));
 
@@ -232,9 +256,32 @@ pub fn build_recluster_index_merge_pipeline_with_state(
     )]));
 
     let writer = AtomicUsize::new(0);
+    let writer_state = state.clone();
     pipeline.add_accumulating_transformer(move || {
         let index = writer.fetch_add(1, Ordering::Relaxed);
-        writer::TransformReclusterIndexWriter::new(state.clone(), index, threads)
+        writer::TransformReclusterIndexWriter::new(writer_state.clone(), index, threads)
     });
+
+    let index_sinks = pipeline.take_sinks();
+    let data_inputs: Vec<_> = (0..data_sinks.len()).map(|_| InputPort::create()).collect();
+    let index_inputs: Vec<_> = (0..index_sinks.len())
+        .map(|_| InputPort::create())
+        .collect();
+    let output = OutputPort::create();
+    let join = join::ReclusterIndexJoin::create(
+        data_inputs.clone(),
+        index_inputs.clone(),
+        output.clone(),
+        state,
+    );
+    let mut inputs = data_inputs;
+    inputs.extend(index_inputs);
+    pipeline.extend_sinks(data_sinks);
+    pipeline.extend_sinks(index_sinks);
+    pipeline.add_pipe(Pipe::create(inputs.len(), 1, vec![PipeItem::create(
+        join,
+        inputs,
+        vec![output],
+    )]));
     Ok(())
 }

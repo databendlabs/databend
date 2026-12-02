@@ -94,7 +94,14 @@ impl LineageWorker {
             Work::Gather(work) => {
                 let start = Instant::now();
                 let output = work.output;
-                let block = gather(stream, work)?;
+                let mut block = gather(stream, work)?;
+                if let Some(merge) = &stream.index_merge {
+                    let plan = stream
+                        .plan()
+                        .ok_or_else(|| ErrorCode::Internal("recluster gather before the plan"))?;
+                    let input = merge.output_input(output, plan.ranges[output].start as u64)?;
+                    block = block.add_meta(Some(Box::new(input)))?;
+                }
                 StreamMetrics::add_elapsed(&stream.metrics.gather_nanos, start);
                 // The block owns its rows: commit before pushing, so that the slots it read
                 // are freed while it waits for the serializer.

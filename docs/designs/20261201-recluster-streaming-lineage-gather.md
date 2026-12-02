@@ -201,6 +201,34 @@ serializers slow
   → the task waits at bounded memory until the serializers drain
 ```
 
+## Index merge
+
+Rebuilding an inverted index tokenizes every row of an output block on the thread that
+serializes it. A task whose source blocks all carry the index merges it instead
+(`enable_recluster_inverted_index_merge`), in a branch next to the one that writes the blocks:
+
+```text
+data:  stream ─► SerializeBlock(N) ────────────────────────────────────────────────┐
+          └─ lineage, when the keys are merged ─┐                                   ├─► Join
+index: SourceOpen(W) ─► Partitioner ─► Slice(W) ─► SliceScatter ─► Writer(W) ──────┘
+```
+
+- **SourceOpen** opens the sources of every index side by side from the start of the task: the
+  tail of each bundle is fetched asynchronously, then parsed and its term costs scanned on an
+  executor thread.
+- **Partitioner** collects the opened sources, cuts the term space into partitions, and waits
+  for the lineage. The stream publishes it when the key merge ends, before the first output is
+  read, so the merge runs while the outputs are read and written.
+- **Slice**, **SliceScatter** and **Writer** read the partitions in parallel and replay them in
+  order into one writer per output. A writer finishes its index without the block's metadata.
+- **Join** takes the written blocks and the merged indexes, checks that the blocks are the
+  outputs of the lineage, and records the indexes in the block metadata.
+
+The branches share the row mapping only. Sources are numbered by the parts of the task, which
+also count blocks without rows, so a run carries its part. The serializers skip the merged
+indexes: the stream attaches the merged names and the rows of the output to every block. A task
+with a source that lacks the index rebuilds that index as before.
+
 ## Memory
 
 | Data | Bound |
@@ -244,6 +272,12 @@ Reading the progress event: workers waiting with few reads in flight points at t
 at storage; `pages_held` growing on a blocked field points at decodes that cannot split;
 `workers_holding_block` points at the serializers.
 
+The index merge logs `recluster.index_merge_finished` per task: when the sources were opened
+and when the lineage arrived, the prefetch and open time, the partitions and their read time,
+the slice bytes in flight at their peak, and the write and finish time of the outputs. Every
+output logs the time of its fieldnorms, postings, fast fields, stores and bundle, and every
+merger the fetches and resident bytes of its source streams.
+
 ## Tests
 
 - `page_header.rs`: `cut_page` on every prefix of V1 and V2 chunks in pieces.
@@ -253,7 +287,8 @@ at storage; `pages_held` growing on a blocked field points at decodes that canno
 - `plan.rs`: the key merge, the output cut, and the output bounds.
 - sqllogictest `09_0056`: fully overlapping inputs of wide rows in 97-row pages with `VARIANT`,
   `ARRAY`, `MAP`, `TUPLE`, `NULL`s and dictionary encoded strings, two workers for four outputs;
-  schema evolution defaults, a computed cluster key, change tracking falling back.
+  schema evolution defaults, a computed cluster key, change tracking falling back. A text and a JSON
+  inverted index merged from interleaved sources, and a source without the index.
 
 ## Limitations
 

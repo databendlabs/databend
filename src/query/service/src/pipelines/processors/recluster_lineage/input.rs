@@ -36,6 +36,9 @@ pub(super) struct LeafChunk {
 
 /// One input block of the task, an ordered run.
 pub(super) struct RunInput {
+    /// Index of the block among the parts of the task, which also count the blocks without
+    /// rows.
+    pub(super) part: u32,
     pub(super) files: Vec<String>,
     pub(super) rows: usize,
     /// The leaf chunks of every field of the table schema, by field; none for a field the
@@ -67,7 +70,7 @@ impl TaskInput {
             compressed => task.total_bytes as f64 / compressed as f64,
         };
         let mut runs = Vec::with_capacity(task.parts.len());
-        for part in &task.parts.partitions {
+        for (part_index, part) in task.parts.partitions.iter().enumerate() {
             let part = FuseBlockPartInfo::from_part(part)?;
             if part.nums_rows == 0 {
                 continue;
@@ -107,6 +110,8 @@ impl TaskInput {
                 fields.push(chunks);
             }
             runs.push(RunInput {
+                part: u32::try_from(part_index)
+                    .map_err(|_| ErrorCode::Internal("too many recluster input blocks"))?,
                 files: files.iter().map(|file| file.location.to_string()).collect(),
                 rows: part.nums_rows,
                 fields,

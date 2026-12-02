@@ -213,6 +213,8 @@ impl Processor for ReclusterIndexSliceScatter {
             parts.push(IndexPartitionSlices {
                 id: result.id,
                 index: result.index,
+                total: result.total,
+                merger: result.merger.clone(),
                 slices: Vec::new(),
             });
         }

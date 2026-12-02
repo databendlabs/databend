@@ -43,6 +43,10 @@ use databend_common_expression::types::DataType;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_storages_fuse::io::BlockReader;
+use databend_common_storages_fuse::operations::ReclusterIndexInput;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
+use databend_storages_common_index::RowMapping;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
 use parking_lot::Mutex;
@@ -298,10 +302,49 @@ pub(super) struct OutputSpec {
     pub(super) window: usize,
 }
 
+/// The index merge of the task, which reads the source indexes while the stream writes the
+/// output blocks.
+pub(super) struct IndexMerge {
+    pub(super) state: Arc<ReclusterIndexMergeState>,
+    /// Indexes the serializers leave to the merge.
+    pub(super) merged_names: Vec<String>,
+    /// The lineage as the merge takes it, once the plan is built.
+    mapping: OnceLock<Arc<RowMapping>>,
+}
+
+impl IndexMerge {
+    pub(super) fn new(state: Arc<ReclusterIndexMergeState>) -> Self {
+        Self {
+            merged_names: state.inputs.merged_names(),
+            state,
+            mapping: OnceLock::new(),
+        }
+    }
+
+    /// What the serializer of `output` needs to leave the merged indexes out and to report
+    /// where the block's rows come from.
+    pub(super) fn output_input(
+        &self,
+        output: usize,
+        output_row: u64,
+    ) -> Result<ReclusterIndexInput> {
+        let mapping = self
+            .mapping
+            .get()
+            .ok_or_else(|| ErrorCode::Internal("recluster index lineage is not published"))?;
+        Ok(ReclusterIndexInput {
+            rows: mapping.output_lineage(output).to_vec(),
+            output_row,
+            merged_names: self.merged_names.clone(),
+        })
+    }
+}
+
 pub(super) struct LineageStream {
     pub(super) input: Arc<TaskInput>,
     pub(super) reader: Arc<BlockReader>,
     pub(super) spec: OutputSpec,
+    pub(super) index_merge: Option<IndexMerge>,
     plan: OnceLock<Arc<LineagePlan>>,
     state: Mutex<State>,
     /// Wakes the workers waiting for work.
@@ -322,6 +365,7 @@ impl LineageStream {
         input: Arc<TaskInput>,
         reader: Arc<BlockReader>,
         spec: OutputSpec,
+        index_merge: Option<Arc<ReclusterIndexMergeState>>,
         abort: AbortChecker,
     ) -> Result<Arc<Self>> {
         let mut fields = Vec::with_capacity(input.runs.len());
@@ -379,6 +423,7 @@ impl LineageStream {
             input,
             reader,
             spec,
+            index_merge: index_merge.map(IndexMerge::new),
             plan: OnceLock::new(),
             work: Notify::new(),
             events: Notify::new(),
@@ -710,6 +755,12 @@ impl LineageStream {
         drop(blocks);
         let outputs = plan.ranges.len();
         let plan = self.plan.get_or_init(|| Arc::new(plan)).clone();
+        // The lineage is all the index merge waits for: publish it before the first output
+        // is read, so that the merge runs while the outputs are read and written.
+        if let Some(merge) = &self.index_merge {
+            let mapping = merge.state.set_lineage(self.source_rows(&plan))?;
+            let _ = merge.mapping.set(mapping);
+        }
 
         let mut state = self.state.lock();
         state.outputs = vec![OutputState::Waiting; outputs];
@@ -749,6 +800,28 @@ impl LineageStream {
         self.work.notify_waiters();
         self.events.notify_one();
         Ok(())
+    }
+
+    /// Where the rows of every output come from, as consecutive rows of the task's parts.
+    fn source_rows(&self, plan: &LineagePlan) -> Vec<Vec<ReclusterIndexRowRange>> {
+        let mut outputs = Vec::with_capacity(plan.ranges.len());
+        for range in &plan.ranges {
+            let mut rows: Vec<ReclusterIndexRowRange> = Vec::new();
+            for (run, row) in &plan.lineage[range.clone()] {
+                let source = self.input.runs[*run as usize].part;
+                match rows.last_mut() {
+                    Some(last) if last.source == source && last.rows.end == *row => {
+                        last.rows.end = row + 1;
+                    }
+                    _ => rows.push(ReclusterIndexRowRange {
+                        source,
+                        rows: *row..row + 1,
+                    }),
+                }
+            }
+            outputs.push(rows);
+        }
+        outputs
     }
 
     fn queue_if_ready(&self, state: &mut State, output: usize) {

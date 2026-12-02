@@ -207,6 +207,82 @@ SELECT count(), count(DISTINCT (_origin_block_id, _origin_block_row_num)), count
 ----
 4 4 4
 
+# Inverted indexes are merged from the source blocks while the output blocks are written:
+# interleaved sources, outputs spanning many sources, a text and a JSON index.
+statement ok
+CREATE TABLE indexed(k int, content string, attrs variant, inverted index text_idx(content), inverted index attrs_idx(attrs)) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO indexed SELECT number*4, concat('word',to_string(number*4),' common phrase'), parse_json(concat('{"id":', to_string(number*4), ',"kind":"a"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+1, concat('word',to_string(number*4+1),' common phrase'), parse_json(concat('{"id":', to_string(number*4+1), ',"kind":"b"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+2, concat('word',to_string(number*4+2),' common phrase'), parse_json(concat('{"id":', to_string(number*4+2), ',"kind":"c"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+3, concat('word',to_string(number*4+3),' common phrase'), parse_json(concat('{"id":', to_string(number*4+3), ',"kind":"d"}')) FROM numbers(6000)
+
+statement ok
+ALTER TABLE indexed RECLUSTER FINAL
+
+query III
+SELECT count(), count(DISTINCT k), sum(k) FROM indexed WHERE match(content,'common')
+----
+24000 24000 287988000
+
+query I
+SELECT k FROM indexed WHERE match(content,'word12345')
+----
+12345
+
+query I
+SELECT count() FROM indexed WHERE match(content,'"common phrase"')
+----
+24000
+
+query II
+SELECT count(), sum(k) FROM indexed WHERE query('attrs.kind:b')
+----
+6000 71994000
+
+query I
+SELECT k FROM indexed WHERE query('attrs.id:12345')
+----
+12345
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0056_lineage','indexed')
+----
+1
+
+# Sources missing a newly added index rebuild that index and merge the other.
+statement ok
+CREATE TABLE partial(k int, content string, other string, inverted index existing_idx(content)) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO partial VALUES (3,'alpha','delta'),(1,'alpha','gamma')
+
+statement ok
+INSERT INTO partial VALUES (4,'beta','delta'),(2,'beta','gamma')
+
+statement ok
+CREATE INVERTED INDEX late_idx ON partial(other)
+
+statement ok
+ALTER TABLE partial RECLUSTER FINAL
+
+query I
+SELECT count() FROM partial WHERE match(content,'alpha')
+----
+2
+
+query I
+SELECT count() FROM partial WHERE match(other,'gamma')
+----
+2
+
 statement ok
 unset enable_recluster_lineage_gather
 

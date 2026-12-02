@@ -1327,7 +1327,7 @@ mod tests {
         use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
         use databend_common_storages_fuse::operations::ReclusterIndexOutput;
         use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
-        use databend_common_storages_fuse::operations::build_recluster_index_merge_pipeline_with_state;
+        use databend_common_storages_fuse::operations::build_recluster_index_merge_pipeline;
 
         use crate::pipelines::PipelineBuildResult;
         use crate::pipelines::executor::ExecutorSettings;
@@ -1361,12 +1361,15 @@ mod tests {
             }
             written
         };
+        // `early` publishes the lineage before the blocks are written, as a data branch that
+        // knows it ahead does; otherwise the join publishes it once every block arrived.
         let run_merge = async |ctx: Arc<QueryContext>,
-                               written: VecDeque<DataBlock>|
+                               written: VecDeque<DataBlock>,
+                               early: bool|
                -> Result<(Vec<DataBlock>, Arc<ReclusterIndexMergeState>)> {
-            let mut data_pipeline = Pipeline::create();
+            let mut pipeline = Pipeline::create();
             let written = Arc::new(std::sync::Mutex::new(written));
-            data_pipeline.add_source(
+            pipeline.add_source(
                 |output| BlocksSource::create(ctx.get_scan_progress(), output, written.clone()),
                 1,
             )?;
@@ -1379,16 +1382,22 @@ mod tests {
                 partition_bytes: 1,
             };
             let state = Arc::new(ReclusterIndexMergeState::new(inputs.clone(), context, 2));
-            let mut pipeline = Pipeline::create();
-            build_recluster_index_merge_pipeline_with_state(
-                &mut data_pipeline,
-                &mut pipeline,
-                state.clone(),
-            )?;
-            data_pipeline.set_max_threads(2);
+            if early {
+                let lineage = (0..2)
+                    .map(|source_row| {
+                        (0..2)
+                            .map(|source| ReclusterIndexRowRange {
+                                source,
+                                rows: source_row..source_row + 1,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                state.set_lineage(lineage)?;
+            }
+            build_recluster_index_merge_pipeline(&mut pipeline, state.clone())?;
             pipeline.set_max_threads(2);
             let mut result = PipelineBuildResult::create();
-            result.sources_pipelines.push(data_pipeline);
             result.main_pipeline = pipeline;
             let mut executor_settings = ExecutorSettings::try_create(ctx.clone())?;
             executor_settings.max_threads = 2;
@@ -1400,10 +1409,14 @@ mod tests {
             }
             Ok((outputs, state))
         };
-        let (outputs, state) = run_merge(admission_ctx.clone(), written()).await?;
-        assert_eq!(outputs.len(), 2);
-        // Many more partitions than readers, replayed in order by every output.
-        assert!(state.partitions_total().unwrap() > 2 * state.threads as u32);
+        let mut outputs = Vec::new();
+        for early in [false, true] {
+            let (merged, state) = run_merge(admission_ctx.clone(), written(), early).await?;
+            assert_eq!(merged.len(), 2);
+            // Many more partitions than readers, replayed in order by every output.
+            assert!(state.partitions_total().unwrap() > 2 * state.threads as u32);
+            outputs.extend(merged);
+        }
         for mut output in outputs {
             let logs = MutationLogs::downcast_from(output.take_meta().unwrap()).unwrap();
             let MutationLogEntry::AppendBlock { block_meta, .. } = &logs.entries[0] else {
@@ -1425,7 +1438,7 @@ mod tests {
         }
         let cancelled_ctx = fixture.new_query_ctx().await?;
         cancelled_ctx.kill(ErrorCode::aborting());
-        assert!(run_merge(cancelled_ctx, written()).await.is_err());
+        assert!(run_merge(cancelled_ctx, written(), false).await.is_err());
         let source_metas = task.inverted_index_sources.clone();
         task.inverted_index_sources[0].clear();
         assert!(ReclusterIndexMergeInputs::try_create(fuse, &task)?.is_none());

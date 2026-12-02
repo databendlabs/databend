@@ -63,6 +63,7 @@ use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::HilbertRangeExchange;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::ReclusterTaskBudget;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
@@ -428,9 +429,9 @@ impl Recluster {
                 "Recluster input planned"
             );
         }
-        // The index merge pipeline ends the data pipeline with a sink, which a sequential
+        // The index merge opens its sources as soon as the pipeline starts, which a sequential
         // node batch cannot hold back, so such a batch rebuilds the indexes instead.
-        let index_merge = match multiway_merge && index_merge_allowed {
+        let index_merge = match (multiway_merge || lineage_gather) && index_merge_allowed {
             true if settings.get_enable_recluster_inverted_index_merge()?
                 && !table.schema().fields().iter().any(|field| {
                     matches!(field.data_type(), TableDataType::AggregateState { .. })
@@ -440,12 +441,10 @@ impl Recluster {
             }
             _ => None,
         };
-        // With an index merge, the written blocks end in a sink of their own pipeline, and the
-        // index merge continues the main pipeline, which may already hold the other tasks of
-        // the node batch.
-        let main_pipeline = index_merge
-            .as_ref()
-            .map(|_| std::mem::replace(&mut builder.main_pipeline, Pipeline::create()));
+        // The merge is a branch next to the one that writes the blocks; the two share this.
+        let index_merge = index_merge.map(|inputs| {
+            ReclusterIndexMergeState::create(builder.ctx.clone(), table, inputs, max_threads)
+        });
         if multiway_merge {
             if !cluster_stats_gen.is_linear() {
                 return Err(ErrorCode::Internal(
@@ -473,6 +472,7 @@ impl Recluster {
                 settings.get_enable_fixed_rows_sort()?,
                 max_threads,
                 max_io_requests,
+                index_merge.clone(),
             )?;
         } else {
             builder.ctx.set_partitions(plan.parts.clone())?;
@@ -523,7 +523,9 @@ impl Recluster {
                 });
             }
         }
-        if index_merge.is_some() {
+        // The multiway merge learns where the rows of a block come from only once the block
+        // is cut, from lineage columns; the lineage stream attaches it to its blocks itself.
+        if multiway_merge && index_merge.is_some() {
             builder
                 .main_pipeline
                 .add_transformer(|| TransformReclusterOutputOrder { next_row: 0 });
@@ -599,8 +601,8 @@ impl Recluster {
             }
         }
 
-        if let Some(index_merge) = &index_merge {
-            let merged_names = index_merge.merged_names();
+        if let Some(index_merge) = index_merge.as_ref().filter(|_| multiway_merge) {
+            let merged_names = index_merge.inputs.merged_names();
             builder
                 .main_pipeline
                 .add_transformer(move || TransformPrepareReclusterIndex {
@@ -611,7 +613,6 @@ impl Recluster {
         let query_ctx = builder.ctx.clone();
         // All layouts share the ordinary block statistics and serialization path after
         // they have formed output blocks and removed layout-only temporary columns.
-        let index_merge_table = table.clone();
         builder.main_pipeline.add_transform(
             move |transform_input_port, transform_output_port| {
                 let proc = match &virtual_column_layout {
@@ -638,17 +639,8 @@ impl Recluster {
                 proc.into_processor()
             },
         )?;
-        if let (Some(index_merge), Some(main_pipeline)) = (index_merge, main_pipeline) {
-            let mut data_pipeline = std::mem::replace(&mut builder.main_pipeline, main_pipeline);
-            build_recluster_index_merge_pipeline(
-                &mut data_pipeline,
-                &mut builder.main_pipeline,
-                builder.ctx.clone(),
-                &index_merge_table,
-                index_merge,
-                max_threads,
-            )?;
-            builder.pipelines.push(data_pipeline);
+        if let Some(index_merge) = index_merge {
+            build_recluster_index_merge_pipeline(&mut builder.main_pipeline, index_merge)?;
         }
         Ok(())
     }
