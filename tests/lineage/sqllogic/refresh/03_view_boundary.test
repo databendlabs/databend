@@ -11,7 +11,7 @@ WHERE target_database = 'lineage_history_legacy'
 ----
 0
 
-# setup/08 and setup/10 leave other_mv, other_dt, view_dt and join_dt bound to a source that was
+# setup/08 and setup/12 leave other_mv, other_dt, view_dt and join_dt bound to a source that was
 # dropped and recreated under the same name, as a table or as a view. Their stored queries now
 # bind a different table id, so REFRESH must not re-point the edges. star_dt and drift_dt keep
 # their sources, but their `SELECT *` definitions no longer yield writable outputs for their
