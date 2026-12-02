@@ -194,7 +194,7 @@ struct State {
     /// pages of rows from output `hi` on are not read.
     lo: usize,
     hi: usize,
-    /// Bytes read and not decoded yet.
+    /// Bytes of the decodes queued or running.
     fetched: usize,
     first_ready: Option<Duration>,
 }
@@ -205,7 +205,11 @@ pub(super) struct IoView {
     pub(super) gathered_rows: usize,
     pub(super) planned: bool,
     pub(super) done: bool,
+    pub(super) lo: usize,
     pub(super) hi: usize,
+    pub(super) outputs: usize,
+    pub(super) queued_decodes: usize,
+    pub(super) running: usize,
     pub(super) fetched: usize,
     /// No work is queued or running.
     pub(super) idle: bool,
@@ -368,18 +372,17 @@ impl LineageStream {
             gathered_rows: state.gathered_rows,
             planned: state.planned,
             done: state.done,
+            lo: state.lo,
             hi: state.hi,
+            outputs: state.outputs.len(),
+            queued_decodes: state.decode.len(),
+            running: state.running,
             fetched: state.fetched,
             idle: state.key_queue.is_empty()
                 && state.decode.is_empty()
                 && state.gather.is_empty()
                 && state.running == 0,
         }
-    }
-
-    /// Counts bytes the partitioner read; [`Self::commit_decoded`] releases them.
-    pub(super) fn add_fetched(&self, bytes: usize) {
-        self.state.lock().fetched += bytes;
     }
 
     pub(super) fn first_ready(&self) -> Option<Duration> {
@@ -396,6 +399,9 @@ impl LineageStream {
             return;
         }
         let mut state = self.state.lock();
+        // Only bytes a worker can decode count: bytes of a page that has not all arrived, or
+        // of pages kept for a larger decode, are freed by more reads, not by fewer.
+        state.fetched += works.iter().map(|work| work.bytes).sum::<usize>();
         state.decode.extend(works.into_iter().map(Queued));
         drop(state);
         self.work.notify_waiters();

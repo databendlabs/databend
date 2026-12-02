@@ -24,6 +24,7 @@ use std::collections::BinaryHeap;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -64,6 +65,8 @@ const MIN_WINDOW: usize = 1 << 20;
 const DECODE_BYTES: usize = 4 << 20;
 /// A decode reads at least this many times the bytes of the dictionary it decodes again.
 const DICTIONARY_FACTOR: usize = 4;
+/// How often a running stream logs its progress.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 enum ReadTag {
     Key(usize),
@@ -792,14 +795,18 @@ pub(super) struct LineagePartitioner {
     stream: Arc<LineageStream>,
     operator: Operator,
     io_limit: usize,
-    /// Bytes read and not decoded the partitioner lets wait for workers.
+    /// Bytes read that may wait for a decode before the partitioner reads no more.
     budget: usize,
+    last_progress: Instant,
     reads: ReadTasks,
     phase: Phase,
     keys: KeyReads,
     cut: Option<StreamCut>,
     started: bool,
     cut_nanos: u64,
+    /// Rounds in which the budget of bytes waiting for a decode held a read back.
+    budget_holds: u64,
+    peak_reads_in_flight: usize,
 }
 
 impl LineagePartitioner {
@@ -820,6 +827,7 @@ impl LineagePartitioner {
             operator,
             io_limit,
             budget: (io_limit * MAX_WINDOW).max(256 << 20),
+            last_progress: Instant::now(),
             reads: ReadTasks {
                 inner: FuturesUnordered::new(),
             },
@@ -828,6 +836,8 @@ impl LineagePartitioner {
             cut: None,
             started: false,
             cut_nanos: 0,
+            budget_holds: 0,
+            peak_reads_in_flight: 0,
         })
     }
 
@@ -943,6 +953,26 @@ impl LineagePartitioner {
             return Ok(());
         }
         self.issue_reads(&view);
+        if self.last_progress.elapsed() >= PROGRESS_INTERVAL {
+            self.last_progress = Instant::now();
+            log::info!(
+                event = "recluster.lineage_stream_progress",
+                elapsed :? = self.stream.started.elapsed(),
+                outputs = view.outputs,
+                gathered = view.lo,
+                window_end = view.hi,
+                reads = StreamMetrics::get(&self.stream.metrics.reads),
+                read_bytes = StreamMetrics::get(&self.stream.metrics.read_bytes),
+                reads_in_flight = self.reads.inner.len(),
+                peak_reads_in_flight = self.peak_reads_in_flight,
+                budget_holds = self.budget_holds,
+                decode_bytes_waiting = view.fetched,
+                decodes_queued = view.queued_decodes,
+                works_running = view.running,
+                decodes = StreamMetrics::get(&self.stream.metrics.decode_works);
+                "Recluster lineage stream progress"
+            );
+        }
         if self.reads.inner.is_empty() && view.idle {
             self.on_idle()?;
         } else {
@@ -967,7 +997,8 @@ impl LineagePartitioner {
                 cut.push_candidate(unit, input, &plan.bounds);
             }
         }
-        let mut fetched = view.fetched;
+        // Bytes waiting for a decode. The reads in flight are bounded by their number.
+        let fetched = view.fetched;
         let mut issued = Vec::new();
         while self.reads.inner.len() + issued.len() < self.io_limit {
             let Some(Reverse((_, _, unit))) = cut.candidates.pop() else {
@@ -982,19 +1013,16 @@ impl LineagePartitioner {
             }
             let read_unit = &mut cut.units[unit];
             let forced = read_unit.always || read_unit.once;
-            let len = window.range.len();
-            // One read past the budget keeps a page split across windows from waiting forever.
-            if !forced
-                && fetched + len > self.budget
-                && !(self.reads.inner.is_empty() && issued.is_empty())
-            {
+            // Decodes behind: the bytes read wait in memory, so read no more until the workers
+            // catch up; a commit of theirs wakes the partitioner.
+            if !forced && fetched > self.budget {
                 cut.candidates
                     .push(Reverse((window.priority, read_unit.run, unit)));
+                self.budget_holds += 1;
                 break;
             }
             read_unit.fetched = window.range.end;
             read_unit.once = false;
-            fetched += len;
             let offset = read_unit.offset;
             issued.push((
                 read_unit.run,
@@ -1005,9 +1033,9 @@ impl LineagePartitioner {
             cut.push_candidate(unit, input, &plan.bounds);
         }
         for (run, file, range, tag) in issued {
-            stream.add_fetched((range.end - range.start) as usize);
             self.spawn_read(run, file, range, tag);
         }
+        self.peak_reads_in_flight = self.peak_reads_in_flight.max(self.reads.inner.len());
     }
 
     /// Nothing is read, queued or decoding, and outputs still wait: hand the lagging fields the
@@ -1060,6 +1088,8 @@ impl LineagePartitioner {
             first_output_ready :? = self.stream.first_ready(),
             reads = StreamMetrics::get(&metrics.reads),
             read_bytes = StreamMetrics::get(&metrics.read_bytes),
+            peak_reads_in_flight = self.peak_reads_in_flight,
+            budget_holds = self.budget_holds,
             key_decode_ms = millis(StreamMetrics::get(&metrics.key_nanos)),
             plan_ms = millis(StreamMetrics::get(&metrics.plan_nanos)),
             cut_ms = millis(self.cut_nanos),

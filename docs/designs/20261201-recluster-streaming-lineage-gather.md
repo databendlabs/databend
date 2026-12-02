@@ -110,8 +110,9 @@ its tasks in turn does not start the later ones early.
   tell them, plus the rest in proportion to the bytes; without cut pages, all in proportion.
 - **Order and bounds.** Windows are read by the output they serve first, then by run. A window
   waits while it starts past `read_pos[run] = bounds[run][hi]`. Reads in flight stay within
-  `max_io_requests`, and bytes read but not decoded within `max(256 MiB, max_io_requests × 8 MiB)`,
-  except for one read when nothing is in flight.
+  `max_io_requests`. No window is read while the bytes of the decodes queued or running exceed
+  `max(256 MiB, max_io_requests × 8 MiB)`. Bytes that cannot be decoded yet, of a page that has
+  not all arrived or of pages kept for a larger decode, do not count: more reads free them.
 - **Idle.** When nothing is read, queued or decoding while outputs wait, the estimates fell short:
   the partitioner hands the lagging fields the pages they hold back, or reads their next window
   past the estimate. If neither is possible it fails the task as stalled.
@@ -204,7 +205,8 @@ serializers slow
 
 | Data | Bound |
 |---|---|
-| Bytes read, not decoded | The budget, plus one read |
+| Bytes waiting for a decode | The budget, plus the reads in flight |
+| Bytes of pages not all arrived, or kept for a larger decode | Per chunk, a window and a decode; a field decoded whole, its chunks |
 | Decoded slots | Rows from `bounds[run][lo]` to about `bounds[run][hi]` of every field, plus a window and a decode of overshoot per chunk; key fields, and fields decoded whole, for the whole run |
 | Gathered blocks | One per worker waiting on its port |
 
@@ -229,7 +231,9 @@ conservative for this path.
 
 ## Observability
 
-`recluster.lineage_planned` (runs, rows, outputs, window, key phase time) and, per task,
+`recluster.lineage_planned` (runs, rows, outputs, window, key phase time),
+`recluster.lineage_stream_progress` every 10 s (outputs gathered, reads done and in flight, bytes
+and decodes waiting, works running) and, per task,
 `recluster.lineage_stream_finished`: elapsed time, time to the first ready output, reads and
 bytes read, key decode, plan, cut, decode and gather times, decodes, dictionary bytes decoded
 again, worker wait time, peak decoded bytes.
