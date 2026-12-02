@@ -39,7 +39,7 @@ use itertools::Itertools;
 use crate::interpreters::InterpreterFactory;
 use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
-use crate::interpreters::common::nested_lineage_enabled;
+use crate::interpreters::common::lineage_enabled_for_nested;
 use crate::interpreters::interpreter::attach_query_hash;
 use crate::interpreters::interpreter::auto_commit_if_not_allowed_in_transaction;
 use crate::sessions::QueryContext;
@@ -171,7 +171,7 @@ impl Client for ScriptClient {
             .get_current_session()
             .create_query_context_with_cluster(self.ctx.get_cluster(), &BUILD_INFO, None)?;
         Self::inherit_query_ctx(&self.ctx, &ctx);
-        let capture_lineage = nested_lineage_enabled(&self.ctx);
+        let capture_lineage = lineage_enabled_for_nested(&self.ctx);
         // A suppression covers every statement nested under it, e.g. in a procedure it calls.
         ctx.suppress_lineage(self.ctx.is_lineage_suppressed());
         if capture_lineage {
