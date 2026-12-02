@@ -697,9 +697,7 @@ impl ReclusterTableInterpreter {
                 let (scalar, _) = *type_checker.resolve(expr)?;
                 // prepare the filter expression
                 let filter = cast_expr_to_non_null_boolean(
-                    scalar
-                        .as_expr()?
-                        .project_column_ref(|col| Ok(col.column_name.clone()))?,
+                    scalar.as_expr_with(&|col| col.column_name.clone())?,
                 )?;
                 // prepare the inverse filter expression
                 let inverted_filter =

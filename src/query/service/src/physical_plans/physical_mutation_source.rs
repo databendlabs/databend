@@ -332,10 +332,7 @@ pub fn create_push_down_filters(
 ) -> Result<Filters> {
     let predicates = predicates
         .iter()
-        .map(|p| {
-            p.as_expr()?
-                .project_column_ref(|col| Ok(col.column_name.clone()))
-        })
+        .map(|p| p.as_expr_with(&|col| col.column_name.clone()))
         .collect::<Result<Vec<_>>>()?;
 
     let expr = predicates

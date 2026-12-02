@@ -165,7 +165,7 @@ impl<ColumnID: ColumnIndex> TypeCheck<ColumnID> for RawExpr<ColumnID> {
 
 impl TypeCheck<Symbol> for &ScalarExpr {
     fn type_check(self, type_provider: &impl TypeProvider<Symbol>) -> Result<Expr<Symbol>> {
-        let raw_expr = self.as_raw_expr().project_column_ref(|col| col.index);
+        let raw_expr = self.as_raw_expr_with(&|col| col.index);
         let raw_expr = update_column_type(raw_expr, type_provider)?;
         type_check::check(raw_expr, &BUILTIN_FUNCTIONS)
     }
@@ -174,12 +174,21 @@ impl TypeCheck<Symbol> for &ScalarExpr {
 impl ScalarExpr {
     /// Lowering `Scalar` into `RawExpr` to utilize with `common_expression::types::type_check`.
     /// Specific variants will be replaced with a `RawExpr::ColumnRef` with a dummy name.
-    #[recursive::recursive]
     pub fn as_raw_expr(&self) -> RawExpr<ColumnBinding> {
+        self.as_raw_expr_with(&ColumnBinding::clone)
+    }
+
+    /// `as_raw_expr` with the column references identified by `column_id`, without
+    /// lowering to `RawExpr<ColumnBinding>` and projecting it afterwards.
+    #[recursive::recursive]
+    pub fn as_raw_expr_with<Index: ColumnIndex>(
+        &self,
+        column_id: &impl Fn(&ColumnBinding) -> Index,
+    ) -> RawExpr<Index> {
         match self {
             ScalarExpr::BoundColumnRef(column_ref) => RawExpr::ColumnRef {
                 span: column_ref.span,
-                id: column_ref.column.clone(),
+                id: column_id(&column_ref.column),
                 data_type: *column_ref.column.data_type.clone(),
                 display_name: format!(
                     "{}{} (#{})",
@@ -204,28 +213,32 @@ impl ScalarExpr {
             },
             ScalarExpr::WindowFunction(win) => RawExpr::ColumnRef {
                 span: None,
-                id: ColumnBinding::new_dummy_column(
+                id: column_id(&ColumnBinding::new_dummy_column(
                     win.display_name.clone(),
                     Box::new(win.func.return_type()),
                     DummyColumnType::WindowFunction,
-                ),
+                )),
                 data_type: win.func.return_type(),
                 display_name: win.display_name.clone(),
             },
             ScalarExpr::AggregateFunction(agg) => RawExpr::ColumnRef {
                 span: None,
-                id: ColumnBinding::new_dummy_column(
+                id: column_id(&ColumnBinding::new_dummy_column(
                     agg.display_name.clone(),
                     Box::new((*agg.return_type).clone()),
                     DummyColumnType::AggregateFunction,
-                ),
+                )),
                 data_type: (*agg.return_type).clone(),
                 display_name: agg.display_name.clone(),
             },
             ScalarExpr::LambdaFunction(func) => RawExpr::LambdaFunctionCall {
                 span: None,
                 name: func.func_name.clone(),
-                args: func.args.iter().map(ScalarExpr::as_raw_expr).collect(),
+                args: func
+                    .args
+                    .iter()
+                    .map(|arg| arg.as_raw_expr_with(column_id))
+                    .collect(),
                 lambda_expr: func.lambda_expr.clone(),
                 lambda_display: func.lambda_display.clone(),
                 return_type: (*func.return_type).clone(),
@@ -234,58 +247,62 @@ impl ScalarExpr {
                 span: func.span,
                 name: func.func_name.clone(),
                 params: func.params.clone(),
-                args: func.arguments.iter().map(ScalarExpr::as_raw_expr).collect(),
+                args: func
+                    .arguments
+                    .iter()
+                    .map(|arg| arg.as_raw_expr_with(column_id))
+                    .collect(),
             },
             ScalarExpr::CastExpr(cast) => RawExpr::Cast {
                 span: cast.span,
                 is_try: cast.is_try,
-                expr: Box::new(cast.argument.as_raw_expr()),
+                expr: Box::new(cast.argument.as_raw_expr_with(column_id)),
                 dest_type: (*cast.target_type).clone(),
             },
             ScalarExpr::SubqueryExpr(subquery) => RawExpr::ColumnRef {
                 span: subquery.span,
-                id: ColumnBinding::new_dummy_column(
+                id: column_id(&ColumnBinding::new_dummy_column(
                     "DUMMY_SUBQUERY".to_string(),
                     Box::new(subquery.output_data_type()),
                     DummyColumnType::Subquery,
-                ),
+                )),
                 data_type: subquery.output_data_type(),
                 display_name: "DUMMY_SUBQUERY".to_string(),
             },
             ScalarExpr::UDFCall(udf) => RawExpr::ColumnRef {
                 span: None,
-                id: ColumnBinding::new_dummy_column(
+                id: column_id(&ColumnBinding::new_dummy_column(
                     udf.display_name.clone(),
                     Box::new((*udf.return_type).clone()),
                     DummyColumnType::UDF,
-                ),
+                )),
                 data_type: (*udf.return_type).clone(),
                 display_name: udf.display_name.clone(),
             },
 
             ScalarExpr::UDFLambdaCall(udf) => {
                 let scalar = &udf.scalar;
-                scalar.as_raw_expr()
+                scalar.as_raw_expr_with(column_id)
             }
 
             ScalarExpr::UDAFCall(udaf) => RawExpr::ColumnRef {
                 span: None,
-                id: ColumnBinding::new_dummy_column(
+                id: column_id(&ColumnBinding::new_dummy_column(
                     udaf.display_name.clone(),
                     Box::new(udaf.return_type.as_ref().clone()),
                     DummyColumnType::UDF,
-                ),
+                )),
                 data_type: udaf.return_type.as_ref().clone(),
                 display_name: udaf.display_name.clone(),
             },
 
             ScalarExpr::AsyncFunctionCall(async_func) => RawExpr::ColumnRef {
                 span: None,
-                id: ColumnBinding::new_dummy_column(
+                id: column_id(&ColumnBinding::new_dummy_column(
                     async_func.display_name.clone(),
                     Box::new(async_func.return_type.as_ref().clone()),
                     DummyColumnType::AsyncFunction,
-                ),
+                )),
                 data_type: async_func.return_type.as_ref().clone(),
                 display_name: async_func.display_name.clone(),
             },
@@ -320,19 +337,20 @@ impl ScalarExpr {
         }
     }
 
+    /// `as_expr` with the column references identified by `column_id`.
+    pub fn as_expr_with<Index: ColumnIndex>(
+        &self,
+        column_id: &impl Fn(&ColumnBinding) -> Index,
+    ) -> Result<Expr<Index>> {
+        type_check::check(self.as_raw_expr_with(column_id), &BUILTIN_FUNCTIONS)
+    }
+
     pub fn as_symbol_expr(&self) -> Result<Expr<Symbol>> {
-        type_check::check(
-            self.as_raw_expr().project_column_ref(|col| col.index),
-            &BUILTIN_FUNCTIONS,
-        )
+        self.as_expr_with(&|col| col.index)
     }
 
     pub fn as_field_index_expr(&self) -> Result<Expr<FieldIndex>> {
-        type_check::check(
-            self.as_raw_expr()
-                .project_column_ref(|col| col.index.as_field_index()),
-            &BUILTIN_FUNCTIONS,
-        )
+        self.as_expr_with(&|col| col.index.as_field_index())
     }
 
     pub fn is_column_ref(&self) -> bool {

@@ -592,13 +592,9 @@ where A: TypeCheckAdapter
                 scalar: constant.value.clone(),
                 data_type: Some(data_type.clone()),
             },
-            _ if facts.column_free => {
-                child
-                    .as_raw_expr()
-                    .project_column_ref(|_: &ColumnBinding| -> usize {
-                        unreachable!("a column-free expression has no column reference")
-                    })
-            }
+            _ if facts.column_free => child.as_raw_expr_with(&|_: &ColumnBinding| -> usize {
+                unreachable!("a column-free expression has no column reference")
+            }),
             ScalarExpr::CastExpr(cast) => RawExpr::Cast {
                 span: cast.span,
                 is_try: cast.is_try,

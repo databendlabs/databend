@@ -937,9 +937,7 @@ pub fn generate_update_list(
                     return_type: Box::new(target_type),
                 })
             };
-            let expr = scalar
-                .as_expr()?
-                .project_column_ref(|col| Ok(col.index.to_string()))?;
+            let expr = scalar.as_expr_with(&|col| col.index.to_string())?;
             let (expr, _) = ConstantFolder::fold(
                 Cow::Owned(expr),
                 &ctx.get_function_context()?,
