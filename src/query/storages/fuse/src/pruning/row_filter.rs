@@ -187,10 +187,10 @@ impl ColumnFilter {
             Projection::Columns(indices),
             pruning_ctx.ctx.cache_policy(),
         )?;
+        let inverse = check_function(None, "not", &[], &[filter.clone()], &BUILTIN_FUNCTIONS)?;
         let data_schema = reader.data_schema();
         let expr = filter.project_column_ref(|name| data_schema.index_of(name))?;
         let read_settings = ReadSettings::from_ctx(&pruning_ctx.ctx)?;
-        let inverse = check_function(None, "not", &[], &[filter.clone()], &BUILTIN_FUNCTIONS)?;
         let inverse_range_index = RangeIndex::try_create(
             func_ctx.clone(),
             &inverse,
