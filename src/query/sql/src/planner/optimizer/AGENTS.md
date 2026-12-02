@@ -5,14 +5,19 @@ query and SQL-area guidance for general development and validation rules.
 
 ## Rule Testing
 
-- Use [`eager_aggregation.rs`](../../../tests/it/optimizer/eager_aggregation.rs)
+- Use [`push_down_filter_window.rs`](../../../tests/it/optimizer/push_down_filter_window.rs)
   as the reference pattern for optimizer rule tests.
-- Start rule behavior tests from SQL. Bind the SQL into the raw plan, run the
-  production optimizer pipeline, and record both the raw and optimized plans
-  in a module-local golden file.
-- Treat the raw plan as part of the test evidence: it confirms that preceding
-  optimizer phases in the current codebase can actually produce the pattern
-  consumed by the rule.
+- Start rule behavior tests from SQL and run the production optimizer
+  pipeline. Record in a module-local golden file the plans that show the
+  optimizer's overall effect for each case, and decide per case rather than
+  emitting a fixed set of plans. The optimized plan is usually enough: if
+  preceding phases stop producing the rule's pattern, the rewrite disappears
+  from it and the golden changes. Add the raw plan or another plan only when
+  it shows something the optimized plan does not.
+- The raw plan is binder output, not the rule's input, so it does not by
+  itself show that preceding phases produce the pattern. A plan printed from a
+  partial pipeline rebuilt in the test repeats the production pass order and
+  can drift from it; weigh that cost before relying on one.
 - Review the complete optimized-plan golden. A rule test should cover the
   intended rewrite together with its interaction with subsequent rules, not
   only assert the presence of one operator.
