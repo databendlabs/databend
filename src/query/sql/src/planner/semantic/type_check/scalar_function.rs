@@ -626,7 +626,7 @@ where A: TypeCheckAdapter
         {
             let argument = args.pop().unwrap();
             if !argument.facts.deterministic {
-                self.adapter.set_result_cache_uncacheable();
+                self.mark_non_deterministic(None, [&argument.scalar]);
             }
             return Ok(argument);
         }

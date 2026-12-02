@@ -411,5 +411,57 @@ select * from tt;
 statement ok
 SET enable_query_result_cache = 0;
 
+# A query calling functions that depend only on the current date, such as today(), is cached
+# for that date: the date is part of the cache key. A query calling now() is not cached.
+
+statement ok
+CREATE TABLE t_current_date (a INT);
+
+statement ok
+INSERT INTO t_current_date VALUES (1), (2), (3);
+
+statement ok
+SET enable_query_result_cache = 1;
+
+statement ok
+SET query_result_cache_min_execute_secs = 0;
+
+query I
+SELECT count(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
+----
+2
+
+# The second run reuses the cached plan, which must restore the date of the cache key.
+query I
+SELECT count(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
+----
+2
+
+query T
+EXPLAIN SELECT count(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
+----
+ReadQueryResultCache
+├── SQL: SELECT COUNT(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date() > '2020-01-01'
+├── Number of rows: 1
+└── Result size: 8
+
+query I
+SELECT count(*) FROM t_current_date WHERE a > 1 AND now() > '2020-01-01'::TIMESTAMP;
+----
+2
+
+# The queries above read the same partitions. Only the first one wrote to the cache.
+query IB
+SELECT count(), max(cache_key_extras) = 'current_date:' || today()::STRING FROM system.query_cache
+WHERE partitions_sha IN (SELECT partitions_sha FROM system.query_cache WHERE cache_key_extras LIKE 'current_date:%');
+----
+1 1
+
+statement ok
+SET enable_query_result_cache = 0;
+
+statement ok
+DROP TABLE t_current_date;
+
 statement ok
 DROP DATABASE db20_13;

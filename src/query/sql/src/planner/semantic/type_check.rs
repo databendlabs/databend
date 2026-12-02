@@ -508,6 +508,10 @@ pub trait TypeCheckAdapter: Clone + Sized {
 
     fn set_result_cache_uncacheable(&self) {}
 
+    /// The query result depends on `today`, the date the query started on, e.g. through
+    /// `today()`; see `ResultCacheState::set_current_date`.
+    fn set_result_cache_current_date(&self, _today: i32) {}
+
     fn resolve_data_mask_policy(
         &self,
         _policy_id: u64,

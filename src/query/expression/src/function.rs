@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use chrono::DateTime;
@@ -31,6 +31,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_io::GeometryDataType;
 use databend_common_io::prelude::BinaryDisplayFormat;
+use databend_common_timezone::local_datetime_at;
 use enum_as_inner::EnumAsInner;
 use itertools::Itertools;
 use serde::Deserialize;
@@ -53,6 +54,7 @@ use crate::types::*;
 use crate::utils::display::MAX_ERROR_ARG_CHARS;
 use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
 use crate::utils::display::truncated_display;
+use crate::utils::serialize::uniform_date;
 use crate::values::Value;
 
 pub mod comparison;
@@ -168,26 +170,51 @@ pub struct FunctionContext {
 /// evaluating `now()` or `rand()`. The planner cache does not store a logical plan built while
 /// such a value was computed.
 ///
+/// A value of a function that depends only on the current date, such as `today()`, is recorded
+/// apart: it is the same for every query that starts on that date, so a plan built with it can
+/// be reused on that date. See `FunctionProperty::depends_on_current_date`.
+///
 /// Clones share one record, and the record is never cleared within a query. Comparisons
 /// ignore it.
 #[derive(Debug, Clone, Default)]
-pub struct QuerySpecificValues(Option<Arc<AtomicBool>>);
+pub struct QuerySpecificValues(Option<Arc<AtomicU8>>);
 
 impl QuerySpecificValues {
+    const QUERY: u8 = 1;
+    const CURRENT_DATE: u8 = 2;
+
     pub fn tracked() -> Self {
-        Self(Some(Arc::new(AtomicBool::new(false))))
+        Self(Some(Arc::new(AtomicU8::new(0))))
     }
 
     pub fn record(&self) {
+        self.set(Self::QUERY);
+    }
+
+    pub fn record_current_date(&self) {
+        self.set(Self::CURRENT_DATE);
+    }
+
+    /// Whether a value valid only for this query was computed.
+    pub fn recorded(&self) -> bool {
+        self.get() & Self::QUERY != 0
+    }
+
+    /// Whether a value valid for the queries that start on the current date was computed.
+    pub fn current_date_recorded(&self) -> bool {
+        self.get() & Self::CURRENT_DATE != 0
+    }
+
+    fn set(&self, bit: u8) {
         if let Some(recorded) = &self.0 {
-            recorded.store(true, Ordering::Relaxed);
+            recorded.fetch_or(bit, Ordering::Relaxed);
         }
     }
 
-    pub fn recorded(&self) -> bool {
+    fn get(&self) -> u8 {
         self.0
             .as_ref()
-            .is_some_and(|recorded| recorded.load(Ordering::Relaxed))
+            .map_or(0, |recorded| recorded.load(Ordering::Relaxed))
     }
 }
 
@@ -198,6 +225,15 @@ impl PartialEq for QuerySpecificValues {
 }
 
 impl FunctionContext {
+    /// The date the query started on in the session time zone, as days since the epoch: the
+    /// value of `today()`.
+    pub fn today(&self) -> i32 {
+        let Some((local, _)) = local_datetime_at(&self.tz, self.now.timestamp()) else {
+            return 0;
+        };
+        uniform_date(local.date())
+    }
+
     /// A copy whose evaluations are not recorded, for values used only in estimates.
     pub fn untracked(&self) -> Self {
         Self {

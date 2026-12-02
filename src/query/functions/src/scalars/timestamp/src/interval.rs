@@ -47,7 +47,6 @@ use databend_common_timezone::resolve_local_datetime;
 
 use crate::date_arithmetic::timestamp_tz_components_via_lut;
 use crate::date_conversion::calc_date_to_timestamp;
-use crate::date_conversion::today_date;
 
 pub fn register(registry: &mut FunctionRegistry) {
     // cast(xx AS interval)
@@ -433,7 +432,7 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                 let mut is_negative = false;
                 let tz = &ctx.func_ctx.tz;
 
-                let today_date = today_date(&ctx.func_ctx.now, &ctx.func_ctx.tz);
+                let today_date = ctx.func_ctx.today();
                 match calc_date_to_timestamp(today_date, tz) {
                     Ok(t) => {
                         let mut t1 = t;

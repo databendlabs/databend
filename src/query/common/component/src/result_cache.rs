@@ -16,9 +16,13 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use databend_common_expression::types::date::date_to_string;
+
 pub struct ResultCacheState {
     partitions_shas: RwLock<Vec<String>>,
     cache_key_extras: RwLock<Vec<String>>,
+    /// The date the query started on, as days since the epoch, when the result depends on it.
+    current_date: RwLock<Option<i32>>,
     cacheable: AtomicBool,
 }
 
@@ -27,6 +31,7 @@ impl Default for ResultCacheState {
         Self {
             partitions_shas: Default::default(),
             cache_key_extras: Default::default(),
+            current_date: Default::default(),
             cacheable: AtomicBool::new(true),
         }
     }
@@ -55,8 +60,22 @@ impl ResultCacheState {
 
     pub fn cache_key_extras(&self) -> Vec<String> {
         let mut extras = self.cache_key_extras.read().unwrap().clone();
+        if let Some(date) = self.current_date() {
+            extras.push(format!("current_date:{}", date_to_string(date)));
+        }
         extras.sort();
         extras
+    }
+
+    /// Records that the result depends on `today`, the date the query started on in the session
+    /// time zone, e.g. through `today()`. The date becomes part of the cache key, so the result
+    /// is reused only by the queries that start on the same date.
+    pub fn set_current_date(&self, today: i32) {
+        *self.current_date.write().unwrap() = Some(today);
+    }
+
+    pub fn current_date(&self) -> Option<i32> {
+        *self.current_date.read().unwrap()
     }
 
     pub fn cacheable(&self) -> bool {

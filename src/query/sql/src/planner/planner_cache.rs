@@ -61,6 +61,14 @@ pub struct PlanCacheItem {
     /// Binding marked the query result cache unusable, for example because the statement calls
     /// `now()`. A plan cache hit skips binding, so the flag is kept here and applied on hit.
     pub(crate) result_cache_uncacheable: bool,
+    /// Binding found that the query result depends on the date the query starts on, for
+    /// example because the statement calls `today()`. Applied on hit with the date of the query
+    /// that hits.
+    pub(crate) result_cache_current_date: bool,
+    /// Planning computed a value that depends on the date the query started on, such as that
+    /// of `today()`, and the plan may hold it: the plan is reused only on this date, as days
+    /// since the epoch in the session time zone.
+    pub(crate) planned_for_date: Option<i32>,
 }
 
 static PLAN_CACHE: LazyLock<InMemoryLruCache<PlanCacheItem>> =
@@ -234,29 +242,41 @@ impl Planner {
             return None;
         }
 
+        let result_cache_state = self.ctx.result_cache_state();
+        if plan_item.planned_for_date.is_some() || plan_item.result_cache_current_date {
+            let today = self.ctx.get_function_context().ok()?.today();
+            if plan_item.planned_for_date.is_some_and(|date| date != today) {
+                return None;
+            }
+            if plan_item.result_cache_current_date {
+                result_cache_state.set_current_date(today);
+            }
+        }
         if plan_item.result_cache_uncacheable {
-            self.ctx.result_cache_state().set_cacheable(false);
+            result_cache_state.set_cacheable(false);
         }
         Some(plan_item.as_ref().clone())
     }
 
     pub(crate) fn set_cache(&self, cache_ctx: PlanCacheContext, plan: Plan) -> Result<()> {
-        if self
-            .ctx
-            .get_function_context()?
-            .query_specific_values
-            .recorded()
-        {
+        let func_ctx = self.ctx.get_function_context()?;
+        if func_ctx.query_specific_values.recorded() {
             // Planning computed a value valid only for this query, such as the value of
             // `VALUES (now())`, and the plan may hold it.
             return Ok(());
         }
 
+        let result_cache_state = self.ctx.result_cache_state();
         let plan_item = PlanCacheItem {
             plan,
             setting_changes: self.setting_changes(),
             variables: self.ctx.get_all_variables(),
-            result_cache_uncacheable: !self.ctx.result_cache_state().cacheable(),
+            result_cache_uncacheable: !result_cache_state.cacheable(),
+            result_cache_current_date: result_cache_state.current_date().is_some(),
+            planned_for_date: func_ctx
+                .query_specific_values
+                .current_date_recorded()
+                .then(|| func_ctx.today()),
         };
         let cache = LazyLock::force(&PLAN_CACHE);
         cache.insert(cache_ctx.cache_key, plan_item);

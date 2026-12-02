@@ -58,6 +58,11 @@ pub type MonotonicityCheck = fn(&FunctionContext, &[Domain]) -> Option<usize>;
 #[derive(Debug, Clone)]
 pub struct FunctionProperty {
     pub non_deterministic: bool,
+    /// The function is non-deterministic only through the date the query started on, in the
+    /// session time zone, e.g. `today()`: queries that start on the same date get the same
+    /// value. Caches keyed by that date may reuse what such a value went into. Implies
+    /// `non_deterministic`.
+    pub depends_on_current_date: bool,
     /// The result for a row also depends on the other rows of the input block, e.g. on the
     /// preceding rows. Removing input rows before the function is evaluated can change its
     /// result for the rows that remain, so a filter must not be moved below it.
@@ -87,6 +92,12 @@ impl FunctionProperty {
 
     pub fn non_deterministic(mut self) -> Self {
         self.non_deterministic = true;
+        self
+    }
+
+    pub fn depends_on_current_date(mut self) -> Self {
+        self.non_deterministic = true;
+        self.depends_on_current_date = true;
         self
     }
 
@@ -120,6 +131,7 @@ impl Default for FunctionProperty {
     fn default() -> Self {
         FunctionProperty {
             non_deterministic: false,
+            depends_on_current_date: false,
             depends_on_other_rows: false,
             dictionary_eval: false,
             monotonicity: false,

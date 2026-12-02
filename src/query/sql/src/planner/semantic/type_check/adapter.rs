@@ -428,6 +428,10 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
         self.ctx.result_cache_state().set_cacheable(false);
     }
 
+    fn set_result_cache_current_date(&self, today: i32) {
+        self.ctx.result_cache_state().set_current_date(today);
+    }
+
     fn resolve_data_mask_policy(
         &self,
         policy_id: u64,

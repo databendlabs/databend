@@ -277,14 +277,15 @@ impl<'a> Evaluator<'a> {
         self.func_ctx
     }
 
-    /// Records that a non-deterministic function computed a value valid only for this query.
+    /// Records that a non-deterministic function computed a value valid only for this query, or
+    /// for the queries that start on the current date.
     pub(crate) fn record_eval(&self, function: &Function) {
-        if self
-            .fn_registry
-            .properties
-            .get(&function.signature.name)
-            .is_some_and(|property| property.non_deterministic)
-        {
+        let Some(property) = self.fn_registry.properties.get(&function.signature.name) else {
+            return;
+        };
+        if property.depends_on_current_date {
+            self.func_ctx.query_specific_values.record_current_date();
+        } else if property.non_deterministic {
             self.func_ctx.query_specific_values.record();
         }
     }

@@ -1438,6 +1438,9 @@ impl Display for FunctionProperty {
         if self.non_deterministic {
             properties.push("non_deterministic");
         }
+        if self.depends_on_current_date {
+            properties.push("depends_on_current_date");
+        }
         if self.depends_on_other_rows {
             properties.push("depends_on_other_rows");
         }
