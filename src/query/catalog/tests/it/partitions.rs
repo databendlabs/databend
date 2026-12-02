@@ -21,6 +21,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use databend_base::uniq_id::GlobalUniq;
+use databend_common_catalog::plan::CacheAffinity;
 use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
@@ -127,10 +128,20 @@ fn location_hash(id: usize) -> u64 {
     s.finish()
 }
 
-/// The ids of the parts each executor got, executors in `executors` order.
+/// The ids of the parts each executor got with cache affinity, executors in `executors` order.
 fn placed_ids(parts: Vec<PartInfoPtr>, executors: &[Arc<NodeInfo>]) -> Vec<Vec<usize>> {
+    placed_ids_with(parts, executors, 0)
+}
+
+/// As `placed_ids`, executors reading `parts_per_round` parts in one round.
+fn placed_ids_with(
+    parts: Vec<PartInfoPtr>,
+    executors: &[Arc<NodeInfo>],
+    parts_per_round: usize,
+) -> Vec<Vec<usize>> {
+    let affinity = CacheAffinity { parts_per_round };
     let shuffle = Partitions::create(PartitionsShuffleKind::Mod, parts)
-        .reshuffle_with(executors.to_vec(), true)
+        .reshuffle_with(executors.to_vec(), Some(affinity))
         .unwrap();
     executors
         .iter()
@@ -148,13 +159,7 @@ fn gen_parts(kind: PartitionsShuffleKind, size: usize) -> Partitions {
 }
 
 fn create_node(cache_id: String) -> Arc<NodeInfo> {
-    create_node_with_cpus(cache_id, 0)
-}
-
-/// `NodeInfo::create` takes the CPUs of the host: tests set them, for placements that do not
-/// depend on the host.
-fn create_node_with_cpus(cache_id: String, cpu_nums: u64) -> Arc<NodeInfo> {
-    let mut node = NodeInfo::create(
+    Arc::new(NodeInfo::create(
         GlobalUniq::unique(),
         String::new(),
         String::new(),
@@ -162,9 +167,7 @@ fn create_node_with_cpus(cache_id: String, cpu_nums: u64) -> Arc<NodeInfo> {
         String::new(),
         String::new(),
         cache_id,
-    );
-    node.cpu_nums = cpu_nums;
-    Arc::new(node)
+    ))
 }
 
 #[test]
@@ -405,10 +408,10 @@ fn test_mod_reshuffle_reads_few_parts_on_their_homes() {
     // Executors reading 8 parts at once: up to 8 parts per executor are read in one round, so
     // a query left with few parts reads them all on their homes, even if they share a home.
     let executors = (1..=3)
-        .map(|i| create_node_with_cpus(format!("node-{i}"), 8))
+        .map(|i| create_node(format!("node-{i}")))
         .collect::<Vec<_>>();
     let parts = (0..6).map(|id| hash_part(id, 3 * id as u64)).collect();
-    assert_eq!(placed_ids(parts, &executors), vec![
+    assert_eq!(placed_ids_with(parts, &executors, 8), vec![
         (0..6).collect::<Vec<_>>(),
         vec![],
         vec![]
@@ -416,7 +419,7 @@ fn test_mod_reshuffle_reads_few_parts_on_their_homes() {
 
     // Past 8 parts, the room is 8 and the rest move.
     let parts = (0..10).map(|id| hash_part(id, 3 * id as u64)).collect();
-    let placed = placed_ids(parts, &executors);
+    let placed = placed_ids_with(parts, &executors, 8);
     assert_eq!(placed[0], (0..8).collect::<Vec<_>>());
     assert_eq!(placed[1].len() + placed[2].len(), 2);
 }
@@ -427,7 +430,7 @@ fn test_mod_reshuffle_moves_parts_to_the_same_executor() {
         .map(|i| create_node(format!("node-{i}")))
         .collect::<Vec<_>>();
     // 8 parts with home 0 and 8 spread over the other homes: room 4, 4 parts of home 0 move.
-    // Queries reading them with other parts that leave every executor room move them to the
+    // Queries reading them with other parts, the same number on each home, move them to the
     // same executors.
     let crowded = (0..8)
         .map(|id| hash_part(id, 4 * id as u64))
@@ -451,7 +454,8 @@ fn test_mod_reshuffle_moves_parts_to_the_same_executor() {
     };
     let first = moved_to(0);
     assert_eq!(first.len(), 4);
-    assert_eq!(moved_to(0), first);
+    assert_eq!(moved_to(8), first);
+    assert_eq!(moved_to(16), first);
 }
 
 #[test]
@@ -531,7 +535,10 @@ fn test_mod_reshuffle_sends_headers_with_parts() {
     // nothing.
     let parts = vec![header, hash_part(0, 0), hash_part(1, 3)];
     let shuffle = Partitions::create(PartitionsShuffleKind::Mod, parts)
-        .reshuffle_with(executors.clone(), true)
+        .reshuffle_with(
+            executors.clone(),
+            Some(CacheAffinity { parts_per_round: 0 }),
+        )
         .unwrap();
 
     let mut placed = executors
@@ -583,4 +590,37 @@ fn test_mod_reshuffle_without_cache_affinity_cuts_even_slices() {
         (6..13).collect(),
         (13..20).collect()
     ]);
+}
+
+#[test]
+fn test_mod_reshuffle_sends_a_single_part_to_its_home() {
+    let executors = (1..=4)
+        .map(|i| create_node(format!("node-{i}")))
+        .collect::<Vec<_>>();
+    // As two parts are: a single one is not read on whichever node planned the query.
+    for home in 0..4 {
+        let placed = placed_ids(vec![hash_part(0, 4 * 10 + home as u64)], &executors);
+        let expected = (0..4)
+            .map(|p| match p == home {
+                true => vec![0],
+                false => vec![],
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(placed, expected);
+    }
+}
+
+#[test]
+fn test_mod_reshuffle_spreads_parts_of_one_hash() {
+    // The splits of one large file share the file's hash: those past the room of their home
+    // spread over the other executors, as an even split would place them.
+    let executors = (1..=8)
+        .map(|i| create_node(format!("node-{i}")))
+        .collect::<Vec<_>>();
+    let parts = (0..32).map(|id| hash_part(id, 7)).collect();
+    let loads = placed_ids(parts, &executors)
+        .iter()
+        .map(Vec::len)
+        .collect::<Vec<_>>();
+    assert_eq!(loads, vec![4; 8]);
 }

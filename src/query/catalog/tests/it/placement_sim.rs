@@ -24,6 +24,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::CacheAffinity;
 use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
@@ -88,7 +89,7 @@ impl Cluster {
     fn new(capacity: usize) -> Self {
         let executors = (0..NODES)
             .map(|i| {
-                let mut node = NodeInfo::create(
+                Arc::new(NodeInfo::create(
                     format!("node-{i}"),
                     String::new(),
                     String::new(),
@@ -96,10 +97,7 @@ impl Cluster {
                     String::new(),
                     String::new(),
                     format!("cache-{i:02}"),
-                );
-                // Each node reads `THREADS` parts at once.
-                node.cpu_nums = THREADS as u64;
-                Arc::new(node)
+                ))
             })
             .collect::<Vec<_>>();
         Cluster {
@@ -108,16 +106,13 @@ impl Cluster {
         }
     }
 
-    /// The parts each executor reads, executors in cache id order. A single part is read on
-    /// the coordinator, executor 0, under every placement.
+    /// The parts each executor reads, executors in cache id order. Before this change, a
+    /// single part is read on the coordinator, a fixed node, executor 0.
     fn place(&self, placement: Placement, ids: &[usize]) -> Vec<Vec<usize>> {
         let n = self.executors.len();
         let mut placed = vec![Vec::new(); n];
-        if ids.len() == 1 {
-            placed[0] = ids.to_vec();
-            return placed;
-        }
         match placement {
+            Placement::Before if ids.len() == 1 => placed[0] = ids.to_vec(),
             Placement::Before => {
                 let mut parts = ids
                     .iter()
@@ -136,7 +131,13 @@ impl Cluster {
                     .map(|id| Arc::new(Box::new(SimPart { id: *id }) as Box<dyn PartInfo>))
                     .collect::<Vec<PartInfoPtr>>();
                 let shuffle = Partitions::create(PartitionsShuffleKind::Mod, parts)
-                    .reshuffle_with(self.executors.clone(), true)
+                    // Each node reads `THREADS` parts at once.
+                    .reshuffle_with(
+                        self.executors.clone(),
+                        Some(CacheAffinity {
+                            parts_per_round: THREADS as usize,
+                        }),
+                    )
                     .unwrap();
                 for (position, executor) in self.executors.iter().enumerate() {
                     placed[position] = shuffle[&executor.id]
@@ -181,7 +182,9 @@ impl Cluster {
             stats.reads += query.ids.len() as u64;
             stats.misses += misses;
             stats.latencies.push(latency);
-            stats.load += most as f64 / share as f64;
+            let load = most as f64 / share as f64;
+            stats.load += load;
+            stats.max_load = stats.max_load.max(load);
         }
     }
 }
@@ -234,6 +237,8 @@ struct Stats {
     latencies: Vec<f64>,
     /// Sum over queries of the most parts one executor read, over the even share.
     load: f64,
+    /// The most of these.
+    max_load: f64,
 }
 
 impl Stats {
@@ -243,10 +248,11 @@ impl Stats {
         let avg = self.latencies.iter().sum::<f64>() / n as f64;
         let p99 = self.latencies[(n * 99 / 100).min(n - 1)];
         format!(
-            "{} | {:.1}% | {avg:.1} | {p99:.1} | {:.2}",
+            "{} | {:.1}% | {avg:.1} | {p99:.1} | {:.2} | {:.2}",
             self.misses,
             100.0 * (self.reads - self.misses) as f64 / self.reads.max(1) as f64,
             self.load / n as f64,
+            self.max_load,
         )
     }
 }
@@ -362,8 +368,10 @@ fn simulate(title: &str, capacity: usize, queries: &[Query], placements: &[Place
         }
     }
     println!("\n### {title}\n");
-    println!("| placement | query | storage reads | hit rate | avg ms | p99 ms | max load |");
-    println!("|---|---|---|---|---|---|---|");
+    println!(
+        "| placement | query | storage reads | hit rate | avg ms | p99 ms | avg load | max load |"
+    );
+    println!("|---|---|---|---|---|---|---|---|");
     for placement in placements {
         let mut cluster = Cluster::new(capacity);
         let mut stats = kinds
@@ -384,7 +392,7 @@ fn simulate(title: &str, capacity: usize, queries: &[Query], placements: &[Place
 #[ignore]
 fn placement_sim() {
     let placements = [Placement::Before, Placement::Reshuffle, Placement::Home];
-    for k in [2, 4, 8, 16] {
+    for k in [1, 2, 4, 8, 16] {
         let title = format!("point lookups of {k} parts, caches of 1,000 parts each");
         simulate(&title, 1_000, &point_lookups(k), &placements);
     }
