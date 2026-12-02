@@ -69,6 +69,13 @@ skips. The shared-data group checks a rollback and a roll forward:
 
 VACUUM needs the enterprise license in `QUERY_DATABEND_ENTERPRISE_LICENSE`.
 
+Without dual-write, a partial UPDATE leaves blocks whose legacy fields do not
+describe their data, and their segment is written as segment version 5, which
+the older query does not know. The shared-data group
+`partial_update_split_blocks_forward` → `partial_update_split_blocks_rewrite`
+checks that the older query fails to read, update, delete or vacuum such a
+table, and that the current query then reads it intact.
+
 ## Usage
 
 Run all cases (CI mode):

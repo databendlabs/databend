@@ -1,0 +1,32 @@
+# Written by the current query: partial UPDATE statements without
+# enable_partial_update_dual_write. The changed blocks keep their columns only
+# in column group files, which an older query would misread, so their segment
+# is written as segment version 5.
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
+statement ok
+DROP TABLE IF EXISTS compat_split_blocks
+
+statement ok
+CREATE TABLE compat_split_blocks(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO compat_split_blocks SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300)
+
+statement ok
+UPDATE compat_split_blocks SET a = a + 1000, s = 'u' || id::STRING WHERE id % 7 = 0
+
+statement ok
+UPDATE compat_split_blocks SET a = a + 1 WHERE id < 50
+
+query I
+SELECT count(*) FROM fuse_block('default', 'compat_split_blocks') WHERE position('/_cg/' IN block_location) > 0
+----
+3
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM compat_split_blocks
+----
+300 87900 300
