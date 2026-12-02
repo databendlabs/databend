@@ -349,11 +349,11 @@ impl DefaultExprBinder {
         if async_func_descs.is_empty() {
             Ok(None)
         } else {
-            let mut fields = input_schema.fields().to_vec();
+            let mut fields = input_schema.fields().clone();
             fields.extend_from_slice(&async_fields_no_cast);
             let schema_no_cast = Arc::new(DataSchema::new(fields));
 
-            let mut fields = input_schema.fields().to_vec();
+            let mut fields = input_schema.fields().clone();
             fields.extend_from_slice(&async_fields);
             let schema = Arc::new(DataSchema::new(fields));
             Ok(Some((async_func_descs, schema, schema_no_cast)))

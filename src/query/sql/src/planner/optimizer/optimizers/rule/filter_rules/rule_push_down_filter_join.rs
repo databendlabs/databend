@@ -372,7 +372,7 @@ fn try_push_down_filter_join(
     }
     join.non_equi_conditions.extend(non_equi_predicates);
     if !all_push_down.is_empty() {
-        left_push_down.extend(all_push_down.to_vec());
+        left_push_down.extend(all_push_down.clone());
         right_push_down.extend(all_push_down);
     }
 

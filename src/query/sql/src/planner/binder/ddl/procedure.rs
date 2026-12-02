@@ -150,7 +150,7 @@ impl Binder {
 
         Ok(Plan::CreateProcedure(Box::new(CreateProcedurePlan {
             create_option: create_option.clone().into(),
-            tenant: tenant.to_owned(),
+            tenant: tenant.clone(),
             name: generate_procedure_name_ident(&tenant, name)?,
             meta,
         })))
@@ -162,7 +162,7 @@ impl Binder {
         let tenant = self.ctx.get_tenant();
         Ok(Plan::DropProcedure(Box::new(DropProcedurePlan {
             if_exists: *if_exists,
-            tenant: tenant.to_owned(),
+            tenant: tenant.clone(),
             name: generate_procedure_name_ident(&tenant, name)?,
             old_name: ProcedureNameIdent::new(tenant, ProcedureIdentity::from(name.clone())),
         })))
@@ -173,7 +173,7 @@ impl Binder {
 
         let tenant = self.ctx.get_tenant();
         Ok(Plan::DescProcedure(Box::new(DescProcedurePlan {
-            tenant: tenant.to_owned(),
+            tenant: tenant.clone(),
             name: generate_procedure_name_ident(&tenant, name)?,
         })))
     }
