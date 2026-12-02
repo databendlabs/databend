@@ -503,6 +503,13 @@ SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM
 5
 1
 
+# A column filter passing only NULL vectors in the first block (ids 2 and 4):
+# that block has no row to output, so only id 5 is returned, not 5, 2 and 4.
+query I
+SELECT id FROM t_topn_rows WHERE id IN (2, 4, 5) ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5
+----
+5
+
 # Without a TopN every row with a vector is scored, and the rows with a NULL
 # vector are not output either. A block of NULL vectors only outputs nothing.
 statement ok
