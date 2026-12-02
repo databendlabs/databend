@@ -46,6 +46,7 @@ use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::LineageEdgeIdentity;
+use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::LineageProcessMetadata;
 use crate::interpreters::common::LineageQueryInfo;
 use crate::interpreters::common::SemanticLineageEdge;
@@ -169,6 +170,7 @@ struct ExistingProcess {
     query_duration_ms: Option<i64>,
     written_rows: Option<u64>,
     scan_rows: Option<u64>,
+    origin: LineageOrigin,
 }
 
 impl ExistingProcess {
@@ -362,6 +364,11 @@ impl RefreshLineageInterpreter {
                 query_duration_ms: edge.query_info.query_duration_ms,
                 written_rows: edge.query_info.written_rows,
                 scan_rows: edge.query_info.scan_rows,
+                origin: LineageOrigin {
+                    parent_query_id: edge.query_info.parent_query_id.clone(),
+                    task_name: edge.query_info.task_name.clone(),
+                    task_run_id: edge.query_info.task_run_id,
+                },
             },
         })
     }
@@ -456,6 +463,9 @@ impl RefreshLineageInterpreter {
                 written_rows: seed.and_then(|process| process.written_rows),
                 scan_rows: seed.and_then(|process| process.scan_rows),
                 backfilled_at: Some(backfilled_at.to_string()),
+                origin: seed
+                    .map(|process| process.origin.clone())
+                    .unwrap_or_default(),
             },
         }
     }

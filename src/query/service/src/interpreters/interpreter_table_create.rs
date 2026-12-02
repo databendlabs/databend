@@ -49,6 +49,9 @@ use databend_common_meta_app::tenant::Tenant;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::DefaultExprBinder;
+use databend_common_sql::QueryLineage;
+use databend_common_sql::QueryLineageRelation;
+use databend_common_sql::QueryLineageRelationKind;
 use databend_common_sql::plans::CLONE_EXPERIMENTAL_DISABLED_MESSAGE;
 use databend_common_sql::plans::CloneTableSource;
 use databend_common_sql::plans::CreateTablePlan;
@@ -90,6 +93,7 @@ use log::info;
 
 use crate::interpreters::InsertInterpreter;
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::lineage_enabled;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_count_min_sketch_error_rate;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_frequency_columns;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_histogram_algorithm;
@@ -640,6 +644,24 @@ impl CreateTableInterpreter {
             orphan_table_name: reply.orphan_table_name.clone(),
         };
         catalog.commit_table_meta(commit_req).await?;
+        if lineage_enabled() {
+            // A clone copies the source as of one snapshot, so it is recorded as CTAS. The
+            // published schema is that snapshot's, which is what the target columns hold.
+            let relation = |database: &str, name: &str, id| QueryLineageRelation {
+                catalog: self.plan.catalog.clone(),
+                database: database.to_string(),
+                name: name.to_string(),
+                id: Some(id),
+                catalog_type: Some(CatalogType::Default),
+                kind: QueryLineageRelationKind::Table,
+            };
+            self.ctx
+                .attach_query_lineage(Some(QueryLineage::for_table_clone(
+                    relation(&clone.source_database, &source_info.name, source_table_id),
+                    relation(&self.plan.database, &self.plan.table, table_id),
+                    &staged_table_meta.schema,
+                )));
+        }
         if let Some(anchor_location) = staged_table_meta.options.get(OPT_KEY_SNAPSHOT_LOCATION) {
             // The target was built before dictionary paths were replaced. Use the
             // published metadata, not its stale TableInfo or the source's hint.

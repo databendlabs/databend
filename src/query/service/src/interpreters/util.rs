@@ -37,10 +37,14 @@ use futures_util::TryStreamExt;
 use itertools::Itertools;
 
 use crate::interpreters::InterpreterFactory;
+use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::lineage_enabled;
+use crate::interpreters::interpreter::attach_query_hash;
 use crate::interpreters::interpreter::auto_commit_if_not_allowed_in_transaction;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
+use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 
 pub fn check_system_history(
@@ -123,6 +127,20 @@ pub struct ScriptClient {
 }
 
 impl ScriptClient {
+    /// The origin of a statement run by this script. A nested script, e.g. a procedure called
+    /// from a script or a task, keeps the origin of the outermost one, which is the query or task
+    /// run that history records.
+    fn nested_lineage_origin(parent: &Arc<QueryContext>) -> LineageOrigin {
+        let origin = parent.get_lineage_origin();
+        if !origin.is_empty() {
+            return origin;
+        }
+        LineageOrigin {
+            parent_query_id: Some(parent.get_id()),
+            ..Default::default()
+        }
+    }
+
     fn inherit_query_ctx(parent: &Arc<QueryContext>, child: &Arc<QueryContext>) {
         child.set_ua(parent.get_ua());
 
@@ -153,15 +171,28 @@ impl Client for ScriptClient {
             .get_current_session()
             .create_query_context_with_cluster(self.ctx.get_cluster(), &BUILD_INFO, None)?;
         Self::inherit_query_ctx(&self.ctx, &ctx);
+        // A suppression covers every statement nested under it, e.g. in a procedure it calls.
+        ctx.suppress_lineage(self.ctx.is_lineage_suppressed());
+        if lineage_enabled() {
+            ctx.attach_lineage_origin(Self::nested_lineage_origin(&self.ctx));
+        }
 
         let mut planner = Planner::new(ctx.clone());
         let extras = planner.parse_sql(query)?;
         auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
         let plan = planner.plan_stmt(&extras.statement, false).await?;
+        if lineage_enabled() {
+            // The statement's lineage reports its own hash, as a top-level query does.
+            attach_query_hash(&ctx, &mut Some(extras.statement), query)?;
+        }
 
         let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
+        // Each script statement is a query of its own, so it emits its own lineage.
         let stream = interpreter
-            .execute_with_hooks(ctx.clone(), QueryFinishHooks::nested_with_hooks())
+            .execute_with_hooks(
+                ctx.clone(),
+                QueryFinishHooks::nested_with_hooks().with_lineage(),
+            )
             .await?;
         let blocks = stream.try_collect::<Vec<_>>().await?;
         let mut schema = plan.schema();
