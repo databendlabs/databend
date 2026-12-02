@@ -118,8 +118,8 @@ pub type PartInfoPtr = Arc<Box<dyn PartInfo>>;
 pub enum PartitionsShuffleKind {
     // Bind the Partition to executor one by one with order.
     Seq,
-    // Bind the Partition to its home executor, partition.hash() % executor_nums in cache id
-    // order, if the home has room, see `affinity_positions`.
+    // Bind the Partition to executor by partition.hash()%executor_nums order; with cache
+    // affinity, to its home executor if the home has room, see `affinity_positions`.
     Mod,
     // Bind the Partition to executor by ConsistentHash(partition.hash()) order.
     ConsistentHash,
@@ -151,6 +151,17 @@ impl Partitions {
     }
 
     pub fn reshuffle(&self, executors: Vec<Arc<NodeInfo>>) -> Result<HashMap<String, Partitions>> {
+        self.reshuffle_with(executors, false)
+    }
+
+    /// `cache_affinity` places `Mod` parts on their home executors, see `affinity_positions`
+    /// (setting `enable_partition_cache_affinity`). Without it, `Mod` parts are sorted by home
+    /// and cut into even slices.
+    pub fn reshuffle_with(
+        &self,
+        executors: Vec<Arc<NodeInfo>>,
+        cache_affinity: bool,
+    ) -> Result<HashMap<String, Partitions>> {
         let mut executors_sorted = executors;
         // The order `FusePartFlightScatter` routes blocks by, so that a part has one home
         // executor whichever way it is sent.
@@ -188,7 +199,16 @@ impl Partitions {
         let partitions = match self.kind {
             PartitionsShuffleKind::Seq => regular_partitions,
             // Placed by `affinity_positions` below, once the single part case is handled.
-            PartitionsShuffleKind::Mod => regular_partitions,
+            PartitionsShuffleKind::Mod if cache_affinity => regular_partitions,
+            PartitionsShuffleKind::Mod => {
+                // Sort by hash%executor_nums.
+                let mut parts = regular_partitions
+                    .into_iter()
+                    .map(|p| (home_position(p.hash(), num_executors), p))
+                    .collect::<Vec<_>>();
+                parts.sort_by_key(|a| a.0);
+                parts.into_iter().map(|x| x.1).collect()
+            }
             PartitionsShuffleKind::ConsistentHash => {
                 let mut scale = 0;
                 let num_executors = executors_sorted.len();
@@ -311,7 +331,7 @@ impl Partitions {
             return Ok(executor_part);
         }
 
-        if self.kind == PartitionsShuffleKind::Mod && !partitions.is_empty() {
+        if cache_affinity && self.kind == PartitionsShuffleKind::Mod && !partitions.is_empty() {
             let hashes = partitions.iter().map(|p| p.hash()).collect::<Vec<_>>();
             // The parts the smallest executor reads at once, one per CPU, see
             // `affinity_positions`.
@@ -376,6 +396,7 @@ impl Partitions {
 
         let shuffle = match self.kind {
             PartitionsShuffleKind::Rand => "rand",
+            PartitionsShuffleKind::Mod => "mod",
             _ => "seq",
         };
         record_placement(shuffle, &executor_part, &executors_sorted);

@@ -184,6 +184,7 @@ impl PlanFragment {
 
         let data_sources = self.collect_data_sources()?;
 
+        let cache_affinity = ctx.get_settings().get_enable_partition_cache_affinity()?;
         let executors = Fragmenter::get_executors_nodes(ctx);
 
         let mut executor_partitions: HashMap<String, HashMap<u32, DataSource>> = HashMap::new();
@@ -193,7 +194,8 @@ impl PlanFragment {
                 DataSource::Table(data_source_plan) => {
                     // Redistribute partitions of ReadDataSourcePlan.
                     let partitions = &data_source_plan.parts;
-                    let partition_reshuffle = partitions.reshuffle(executors.clone())?;
+                    let partition_reshuffle =
+                        partitions.reshuffle_with(executors.clone(), cache_affinity)?;
                     for (executor, parts) in partition_reshuffle {
                         let mut source = data_source_plan.clone();
                         source.parts = parts;
@@ -262,9 +264,10 @@ impl PlanFragment {
             .ok_or_else(|| ErrorCode::Internal("No mutation source found in exchange sink plan"))?;
 
         let partitions: &Partitions = &mutation_source.partitions;
+        let cache_affinity = ctx.get_settings().get_enable_partition_cache_affinity()?;
         let executors = Fragmenter::get_executors_nodes(ctx);
 
-        let partition_reshuffle = partitions.reshuffle(executors)?;
+        let partition_reshuffle = partitions.reshuffle_with(executors, cache_affinity)?;
 
         for (executor, parts) in partition_reshuffle.into_iter() {
             let mut handle = MutationSourceDeriveHandle::create(parts);
@@ -400,9 +403,10 @@ impl PlanFragment {
             .downcast_mut::<SourceCollector>()
             .ok_or_else(|| ErrorCode::Internal("Failed to downcast visitor to SourceCollector"))?
             .take()?;
+        let cache_affinity = ctx.get_settings().get_enable_partition_cache_affinity()?;
         let executors = Fragmenter::get_executors_nodes(ctx);
 
-        let partition_reshuffle = partitions.reshuffle(executors)?;
+        let partition_reshuffle = partitions.reshuffle_with(executors, cache_affinity)?;
 
         for (executor, parts) in partition_reshuffle.into_iter() {
             let mut handle = CompactSourceDeriveHandle::create(parts);

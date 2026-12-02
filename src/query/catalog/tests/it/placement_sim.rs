@@ -73,7 +73,7 @@ fn part_hash(id: usize) -> u64 {
 enum Placement {
     /// `Mod` before this change: parts sorted by `hash % N`, cut into even slices.
     Before,
-    /// `Partitions::reshuffle`, this change.
+    /// `Partitions::reshuffle_with` and cache affinity, this change.
     Reshuffle,
     /// Every part on its home, however many a home gets.
     Home,
@@ -136,7 +136,7 @@ impl Cluster {
                     .map(|id| Arc::new(Box::new(SimPart { id: *id }) as Box<dyn PartInfo>))
                     .collect::<Vec<PartInfoPtr>>();
                 let shuffle = Partitions::create(PartitionsShuffleKind::Mod, parts)
-                    .reshuffle(self.executors.clone())
+                    .reshuffle_with(self.executors.clone(), true)
                     .unwrap();
                 for (position, executor) in self.executors.iter().enumerate() {
                     placed[position] = shuffle[&executor.id]

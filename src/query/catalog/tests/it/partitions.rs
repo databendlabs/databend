@@ -130,7 +130,7 @@ fn location_hash(id: usize) -> u64 {
 /// The ids of the parts each executor got, executors in `executors` order.
 fn placed_ids(parts: Vec<PartInfoPtr>, executors: &[Arc<NodeInfo>]) -> Vec<Vec<usize>> {
     let shuffle = Partitions::create(PartitionsShuffleKind::Mod, parts)
-        .reshuffle(executors.to_vec())
+        .reshuffle_with(executors.to_vec(), true)
         .unwrap();
     executors
         .iter()
@@ -531,7 +531,7 @@ fn test_mod_reshuffle_sends_headers_with_parts() {
     // nothing.
     let parts = vec![header, hash_part(0, 0), hash_part(1, 3)];
     let shuffle = Partitions::create(PartitionsShuffleKind::Mod, parts)
-        .reshuffle(executors.clone())
+        .reshuffle_with(executors.clone(), true)
         .unwrap();
 
     let mut placed = executors
@@ -550,4 +550,37 @@ fn test_mod_reshuffle_sends_headers_with_parts() {
     assert_eq!(placed[0], vec![None, Some(0)]);
     placed[1..].sort();
     assert_eq!(placed[1..], [vec![], vec![None, Some(1)]]);
+}
+
+#[test]
+fn test_mod_reshuffle_without_cache_affinity_cuts_even_slices() {
+    let executors = vec![
+        create_node("node-1".to_string()),
+        create_node("node-2".to_string()),
+        create_node("node-3".to_string()),
+    ];
+    // The parts of `test_mod_reshuffle_keeps_parts_on_their_home`: off, parts sorted by home
+    // are cut into slices of 6, 7 and 7, moving parts 6, 7, 8 and 13.
+    let parts = (0..20)
+        .map(|id| {
+            let home = match id {
+                0..9 => 0,
+                9..14 => 1,
+                _ => 2,
+            };
+            hash_part(id, 3 * id as u64 + home)
+        })
+        .collect::<Vec<_>>();
+    let shuffle = Partitions::create(PartitionsShuffleKind::Mod, parts)
+        .reshuffle(executors.clone())
+        .unwrap();
+    let placed = executors
+        .iter()
+        .map(|e| shuffle[&e.id].partitions.iter().map(part_id).collect())
+        .collect::<Vec<Vec<_>>>();
+    assert_eq!(placed, vec![
+        (0..6).collect::<Vec<_>>(),
+        (6..13).collect(),
+        (13..20).collect()
+    ]);
 }
