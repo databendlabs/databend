@@ -581,8 +581,7 @@ impl TableMutationAggregator {
                 &stats,
                 self.write_segment_ctx.cluster_key_info.as_ref(),
             );
-            self.appended_segments
-                .push((location, SegmentInfo::VERSION));
+            self.appended_segments.push(location);
         }
 
         Ok(())
@@ -609,7 +608,7 @@ impl TableMutationAggregator {
             for result in results {
                 if let Some((location, summary)) = result.new_segment_info {
                     // replace the old segment location with the new one.
-                    let new_segment_loc = (location, SegmentInfo::VERSION);
+                    let new_segment_loc = location;
                     new_segment_locs.push(new_segment_loc.clone());
                     merge_statistics_mut(
                         &mut merged_statistics,
@@ -980,7 +979,7 @@ struct SegmentLite {
     // segment index.
     index: usize,
     // new segment location and summary.
-    new_segment_info: Option<(String, Statistics)>,
+    new_segment_info: Option<(Location, Statistics)>,
     // origin segment summary.
     origin_summary: Option<Statistics>,
 }
@@ -1007,7 +1006,7 @@ impl WriteSegmentCtx {
         stats: Option<Vec<u8>>,
         force_all_blocks_perfect: bool,
         mut virtual_inputs: Vec<VirtualBlockInput>,
-    ) -> Result<(String, Statistics)> {
+    ) -> Result<(Location, Statistics)> {
         let location = self
             .location_gen
             .gen_segment_info_location(self.table_meta_timestamps, false);
@@ -1057,7 +1056,7 @@ impl WriteSegmentCtx {
         new_segment
             .write_meta_through_cache(&self.dal, &location)
             .await?;
-        Ok((location, new_summary))
+        Ok((new_segment.location(location), new_summary))
     }
 }
 

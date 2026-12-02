@@ -237,6 +237,12 @@ impl BlockMeta {
         self.is_split() && !self.col_metas.is_empty()
     }
 
+    /// Whether a binary that does not know `column_groups` reads this block correctly: a
+    /// legacy block, or a dual-write block. Its legacy fields then describe all of its data.
+    pub fn is_legacy_readable(&self) -> bool {
+        !self.is_split() || self.is_dual_write()
+    }
+
     /// Turns `self`, a whole block just written, into a dual-write block whose columns of
     /// `group` are served by `group`, a column group file written from the same rows.
     ///
@@ -418,11 +424,19 @@ impl BlockMeta {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use databend_common_expression::Scalar;
+    use databend_common_expression::TableSchema;
     use databend_common_expression::types::NumberScalar;
 
     use super::*;
+    use crate::meta::SegmentInfo;
+    use crate::meta::SegmentInfoVersion;
+    use crate::meta::Statistics;
+    use crate::meta::Versioned;
     use crate::meta::v0;
+    use crate::readers::VersionedReader;
 
     const ID: ColumnId = 0;
     const A: ColumnId = 1;
@@ -848,5 +862,51 @@ mod tests {
         assert_eq!(block.file_size, 100 + 10 + 10);
         assert_eq!(block.bloom_filter_index_size, 7);
         block.check_column_groups()
+    }
+
+    fn split_block() -> Result<BlockMeta> {
+        let mut block = legacy_block();
+        block.append_column_group(group("d1", &[A]))?;
+        Ok(block)
+    }
+
+    fn segment_of(blocks: Vec<BlockMeta>) -> SegmentInfo {
+        SegmentInfo::new(
+            blocks.into_iter().map(Arc::new).collect(),
+            Statistics::default(),
+        )
+    }
+
+    #[test]
+    fn segment_version_follows_its_blocks() -> Result<()> {
+        let legacy = segment_of(vec![legacy_block(), dual_write_block()?]);
+        assert_eq!(legacy.format_version, SegmentInfo::VERSION);
+        assert_eq!(legacy.location("s".to_string()), ("s".to_string(), 4));
+
+        let split = segment_of(vec![legacy_block(), dual_write_block()?, split_block()?]);
+        assert_eq!(split.format_version, SegmentInfo::SPLIT_BLOCKS_VERSION);
+        assert_eq!(split.location("s".to_string()), ("s".to_string(), 5));
+        Ok(())
+    }
+
+    #[test]
+    fn split_blocks_version_round_trips() -> Result<()> {
+        let segment = segment_of(vec![split_block()?]);
+        let bytes = segment.to_bytes()?;
+        assert_eq!(bytes[..8], 5u64.to_le_bytes());
+
+        let version = SegmentInfoVersion::try_from(5)?;
+        assert_eq!(version.version(), 5);
+        let read = (version, Arc::new(TableSchema::empty())).read(bytes.as_slice())?;
+        assert_eq!(read.format_version, 5);
+        let blocks = read.block_metas()?;
+        assert_eq!(served(&blocks[0]), served(&segment.blocks[0]));
+        Ok(())
+    }
+
+    #[test]
+    fn readers_reject_unknown_segment_versions() {
+        let err = SegmentInfoVersion::try_from(6).err().unwrap();
+        assert!(err.message().contains("unknown segment version 6"), "{err}");
     }
 }

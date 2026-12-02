@@ -37,7 +37,6 @@ use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
-use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::Versioned;
@@ -354,10 +353,9 @@ impl<B: SegmentBuilder> Processor for TransformSerializeSegment<B> {
                 hll,
                 top_n,
             } => {
-                let format_version = SegmentInfo::VERSION;
+                let format_version = segment.format_version();
 
                 // emit log entry.
-                // for newly created segment, always use the latest version
                 let meta = MutationLogs {
                     entries: vec![MutationLogEntry::AppendSegment {
                         segment_location: location,

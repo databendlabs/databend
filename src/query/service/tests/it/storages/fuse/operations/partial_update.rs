@@ -106,11 +106,47 @@ async fn query(fixture: &TestFixture, sql: &str) -> Result<String> {
 }
 
 /// Runs `sql` on `t` and on `t_ref`, `{t}` standing for the table, and compares the results.
+/// Also checks the segment versions of `t`, see [`segment_versions`].
 async fn assert_same(fixture: &TestFixture, sql: &str) -> Result<()> {
     let partial = query(fixture, &sql.replace("{t}", "t")).await?;
     let reference = query(fixture, &sql.replace("{t}", "t_ref")).await?;
     assert_eq!(partial, reference, "{sql}");
+    segment_versions(fixture).await?;
     Ok(())
+}
+
+/// The versions of the segments of `t` in its snapshot. Asserts that each is the version of its
+/// blocks: 5 if a block of it is a split block that is not dual-write, which older binaries
+/// would misread, and 4 otherwise.
+async fn segment_versions(fixture: &TestFixture) -> Result<Vec<u64>> {
+    let ctx = fixture.new_query_ctx().await?;
+    let table = latest_table(&ctx, "t").await?;
+    let snapshot = table.read_table_snapshot().await?.unwrap();
+    let segments = SegmentsIO::create(ctx.clone(), table.get_operator(), table.schema())
+        .read_segments::<SegmentInfo>(&snapshot.segments, CachePolicy::READ_ONLY)
+        .await?;
+    let mut versions = Vec::with_capacity(segments.len());
+    for (location, segment) in snapshot.segments.iter().zip(segments) {
+        let segment = segment?;
+        assert_eq!(
+            location.1,
+            SegmentInfo::version_of(&segment.blocks),
+            "{location:?}"
+        );
+        assert_eq!(segment.format_version, location.1, "{location:?}");
+        versions.push(location.1);
+    }
+    Ok(versions)
+}
+
+/// The number of segments of `t` of each version, 4 and 5.
+async fn segment_version_counts(fixture: &TestFixture) -> Result<(usize, usize)> {
+    let versions = segment_versions(fixture).await?;
+    let v5 = versions
+        .iter()
+        .filter(|v| **v == SegmentInfo::SPLIT_BLOCKS_VERSION)
+        .count();
+    Ok((versions.len() - v5, v5))
 }
 
 async fn execute_on_both(fixture: &TestFixture, sql: &str) -> Result<()> {
@@ -564,5 +600,47 @@ async fn test_dual_write_switches_with_column_groups() -> anyhow::Result<()> {
     assert_same(&fixture, "select * from {t} order by id").await?;
     assert_same(&fixture, "select id from {t} where s = 'u' order by id").await?;
     assert_same(&fixture, "select id from {t} where b = 100 order by id").await?;
+    Ok(())
+}
+
+/// A segment with a split block that is not dual-write is written as version 5, which binaries
+/// before v1.2.972 do not know, so they fail instead of reading it wrong. Every other segment
+/// stays version 4. The version follows the blocks through each rewrite of the segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_segments_with_split_blocks_are_version_5() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup(&fixture, "", false).await?;
+    assert_eq!(segment_version_counts(&fixture).await?, (3, 0));
+
+    // Only the first segment has rows with `id < 2`.
+    execute_on_both(&fixture, "update {t} set a = a + 100 where id < 2").await?;
+    assert_eq!(segment_version_counts(&fixture).await?, (2, 1));
+    assert_same(&fixture, "select * from {t} order by id").await?;
+
+    // Merging segments keeps the block metas, so the merged segment has the split block.
+    execute_on_both(&fixture, "optimize table {t} compact segment").await?;
+    assert_eq!(segment_version_counts(&fixture).await?, (0, 1));
+    assert_same(&fixture, "select * from {t} order by id").await?;
+
+    // A dual-write UPDATE rewrites the split block whole.
+    set_dual_write(&fixture, true).await?;
+    execute_on_both(&fixture, "update {t} set b = b + 100 where id < 2").await?;
+    assert_eq!(dual_write_blocks(&fixture).await?, 1);
+    assert_eq!(segment_version_counts(&fixture).await?, (1, 0));
+    assert_same(&fixture, "select * from {t} order by id").await?;
+
+    // Compacting the blocks writes legacy blocks.
+    set_dual_write(&fixture, false).await?;
+    execute_on_both(&fixture, "update {t} set s = 'u' where id % 5 = 0").await?;
+    assert_eq!(segment_version_counts(&fixture).await?, (0, 1));
+    execute_on_both(
+        &fixture,
+        "alter table {t} set options(row_per_block = 1000)",
+    )
+    .await?;
+    execute_on_both(&fixture, "optimize table {t} compact").await?;
+    assert!(!has_split_blocks(&fixture).await?);
+    assert_eq!(segment_version_counts(&fixture).await?, (1, 0));
+    assert_same(&fixture, "select * from {t} order by id").await?;
     Ok(())
 }

@@ -1227,11 +1227,11 @@ async fn rewrite_decimal_stats_and_commit(
                 }
             }
 
-            segment.format_version = SegmentInfo::VERSION;
+            segment.format_version = SegmentInfo::version_of(&segment.blocks);
             segment
                 .write_meta_through_cache(operator, &segment_location)
                 .await?;
-            new_segment_locations.push((segment_location, SegmentInfo::VERSION));
+            new_segment_locations.push(segment.location(segment_location));
         }
     }
 
