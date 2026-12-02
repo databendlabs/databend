@@ -111,8 +111,8 @@ select is_not_error((1 / (number - 1)) + (1 % 0)) from numbers(3) order by numbe
 0
 0
 
-# A long value is cut in the error: the function's message to 4096 characters,
-# each argument to 256, both with a trailing `...`.
-statement error (?s)1006.*Invalid JSON Path '\$\.!{4075}\.\.\. while evaluating function `json_path_query_array\('\[1\]', '\$\.!{253}\.\.\.\)` in expr .*
+# A long value is not quoted in the function's message; the error shows it as an
+# argument, cut to 256 characters with a trailing `...`.
+statement error (?s)1006.*Invalid JSON Path while evaluating function `json_path_query_array\('\[1\]', '\$\.!{253}\.\.\.\)` in expr .*
 select json_path_query_array(parse_json('[1]'), concat('$.', repeat('!', 10000)))
 
