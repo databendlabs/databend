@@ -467,9 +467,9 @@ SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM
 ----
 4
 
-# Once the TopN is filled, only the TopN rows of each block are read, with their
-# scores. Short of the limit, the rows without a score (NULL vectors) of those
-# blocks are output too, as with descending order, which scores every row.
+# Only the TopN rows of each block are read, with their scores. Rows with a NULL
+# vector take no part in a query that uses the vector index, as in Milvus: a
+# TopN short of them returns fewer rows than its limit. This is by design.
 statement ok
 CREATE TABLE t_topn_rows(id Int NOT NULL, embedding Vector(4) NULL,
   VECTOR INDEX idx(embedding) distance='l2' refine=true)
@@ -490,12 +490,37 @@ SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORD
 query I
 SELECT count() FROM (SELECT id FROM t_topn_rows ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5)
 ----
-5
+4
 
 query I
-SELECT count() FROM (SELECT id FROM t_topn_rows ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) DESC LIMIT 6)
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORDER BY d DESC LIMIT 6)
 ----
 6
+3
+5
+1
+
+# Without a TopN every row with a vector is scored, and the rows with a NULL
+# vector are not output either. A block of NULL vectors only outputs nothing.
+statement ok
+INSERT INTO t_topn_rows VALUES (7,NULL), (8,NULL)
+
+query IR
+SELECT id, d FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows) ORDER BY id
+----
+1 1.0
+3 3.0
+5 2.0
+6 4.0
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows WHERE d IS NULL ORDER BY d LIMIT 3)
+----
+
+query I
+SELECT count() FROM t_topn_rows
+----
+8
 
 # A score filter reads only the TopN rows too: 5, 3 and 6 pass it.
 query IR

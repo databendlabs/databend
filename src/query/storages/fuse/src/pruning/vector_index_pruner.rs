@@ -17,7 +17,6 @@ databend_common_tracing::register_module_tag!("[FUSE-PRUNER]");
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
@@ -330,6 +329,15 @@ impl VectorIndexPruner {
     /// 4. Not a prunable TopN (no limit, not ordered by the score first, or
     ///    filters the pruner cannot evaluate, such as volatile ones): every row
     ///    is scored and no block pruned.
+    ///
+    /// Rows with a NULL vector take no part in a query that uses the vector
+    /// index: they have no score and the scan never outputs them, in a TopN as
+    /// in full scoring. A TopN may then return fewer rows than its limit, and a
+    /// block of NULL vectors only is dropped. This is a design choice, not a
+    /// bug: as in Milvus, NULL vectors do not take part in similarity search,
+    /// and the score needs no NULL value or placeholder. Index files written
+    /// before the column validity was stored have no NULL information, and
+    /// every row of them is scored as a valid vector.
     pub async fn prune(
         &self,
         metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
@@ -448,8 +456,7 @@ impl VectorIndexPruner {
             param.limit,
             keep_ties,
         );
-        let rows_only = fills_topn(&top_scores, param.limit);
-        Ok(topn_block_metas(results, top_scores, rows_only))
+        Ok(topn_block_metas(results, top_scores))
     }
 
     /// Ascending TopN under an upper bound on the score: the scores of every row
@@ -506,8 +513,7 @@ impl VectorIndexPruner {
             param.limit,
             param.keep_ties,
         );
-        // Every row that may pass is scored: the unscored rows need not be read.
-        Ok(topn_block_metas(results, top_scores, true))
+        Ok(topn_block_metas(results, top_scores))
     }
 
     /// Drops the blocks that cannot hold TopN rows, by vector statistics. Only
@@ -572,8 +578,8 @@ impl VectorIndexPruner {
         Ok((metas, Arc::new(block_modes)))
     }
 
-    /// TopN with a score filter or in descending order: every row is scored. A
-    /// selected block keeps the scores of all its rows, or only its TopN rows.
+    /// TopN with a score filter or in descending order: every row is scored, and
+    /// the scan reads only the TopN rows.
     async fn vector_index_topn_prune(
         &self,
         param: &VectorTopNParam,
@@ -582,11 +588,9 @@ impl VectorIndexPruner {
         metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         // Descending order and score filters need the scores of every row to select
-        // the TopN rows: a row without a score would get the placeholder score,
-        // which ranks first in descending order and passes a lower-bound filter.
-        // With refinement, every row is scored with FP16 data (one read per block,
-        // not cached), as for full-row scoring, so the filter and TopN below use
-        // the FP16 scores.
+        // the TopN rows. With refinement, every row is scored with FP16 data (one
+        // read per block, not cached), as for full-row scoring, so the filter and
+        // TopN below use the FP16 scores.
         let refine = self.refine_options.refine_factor.is_some();
         let results = self
             .score_blocks(metas, move |reader, _, row_count, location| async move {
@@ -606,17 +610,7 @@ impl VectorIndexPruner {
             param.limit,
             param.keep_ties,
         );
-        // Read only the TopN rows (and their ties) for ascending order.
-        let rows_only = asc && fills_topn(&top_scores, param.limit);
-        if rows_only {
-            return Ok(topn_block_metas(results, top_scores, true));
-        }
-        let top_blocks: HashSet<usize> = top_scores.iter().map(|score| score.index).collect();
-        Ok(results
-            .into_iter()
-            .filter(|result| top_blocks.contains(&result.block_idx))
-            .map(VectorPruneResult::into_block_meta_with_all_scores)
-            .collect())
+        Ok(topn_block_metas(results, top_scores))
     }
 
     /// Rescores the candidate rows (`candidates`, selected across all blocks from
@@ -690,13 +684,14 @@ impl VectorIndexPruner {
         Ok(res_column.as_boolean().unwrap().clone())
     }
 
-    /// Scores of all rows, without TopN pruning.
+    /// Scores of all rows with a vector, without TopN pruning. The scan outputs
+    /// only these rows, see [`Self::prune`] on NULL vectors.
     async fn vector_index_scores(
         &self,
         metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         let start = Instant::now();
-        // Every row's score is output. With refinement, scores are FP16 as in a
+        // Every scored row is output. With refinement, scores are FP16 as in a
         // refined TopN, so a row's score does not depend on the query having a
         // limit. Each block's FP16 data is read whole in one uncached request
         // (vector_refine_factor = 0 uses SQ8 scores instead).
@@ -715,10 +710,10 @@ impl VectorIndexPruner {
             .pruning_cost
             .measure_async(PruningCostKind::BlocksVector, scoring)
             .await?;
-        // Full-row scoring must retain even all-NULL blocks. Missing scores keep
-        // the internal column's MAX placeholder until nullable scores are supported.
+        // A block of NULL vectors only has no row to output.
         let metas = results
             .into_iter()
+            .filter(|result| !result.scores.is_empty())
             .map(VectorPruneResult::into_block_meta_with_all_scores)
             .collect();
 
@@ -988,21 +983,11 @@ fn ranked_scores<'a>(
         })
 }
 
-/// Whether `top_scores` has `limit` rows or more (with ties), all ranking before
-/// the placeholder `f32::MAX` of unscored rows. Then the scan only needs these rows.
-fn fills_topn(top_scores: &[VectorScore], limit: usize) -> bool {
-    top_scores.len() >= limit
-        && top_scores
-            .iter()
-            .all(|score| score.score < F32::from(f32::MAX))
-}
-
 /// The blocks with TopN rows, each with its TopN rows attached. The `index` of a
 /// score is the position of its block in `results`, as returned by `score_blocks`.
 fn topn_block_metas(
     results: Vec<VectorPruneResult>,
     top_scores: Vec<VectorScore>,
-    rows_only: bool,
 ) -> Vec<(BlockMetaIndex, Arc<BlockMeta>)> {
     debug_assert!(results.iter().enumerate().all(|(i, r)| r.block_idx == i));
     let mut top_rows: Vec<Vec<(u32, F32)>> = vec![Vec::new(); results.len()];
@@ -1013,7 +998,7 @@ fn topn_block_metas(
         .into_iter()
         .zip(top_rows)
         .filter(|(_, scores)| !scores.is_empty())
-        .map(|(result, scores)| result.into_block_meta(scores, rows_only))
+        .map(|(result, scores)| result.into_block_meta(scores))
         .collect()
 }
 
@@ -1092,32 +1077,27 @@ struct VectorPruneResult {
 }
 
 impl VectorPruneResult {
-    /// Attaches `scores` (row, score). With `rows_only` the scan outputs only
-    /// these rows; otherwise it outputs every row, and the other rows get the
-    /// placeholder score.
-    fn into_block_meta(
-        self,
-        scores: Vec<(u32, F32)>,
-        rows_only: bool,
-    ) -> (BlockMetaIndex, Arc<BlockMeta>) {
+    /// Attaches `scores` (row, score). The scan outputs only these rows: the
+    /// other rows of the block are not in the TopN, or have a NULL vector.
+    fn into_block_meta(self, scores: Vec<(u32, F32)>) -> (BlockMetaIndex, Arc<BlockMeta>) {
         let (rows, scores) = scores.into_iter().unzip();
         let mut block_meta_index = self.block_meta_index;
         block_meta_index.vector_index_matches = Some(IndexMatches {
             rows,
             scores: Some(scores),
-            rows_only,
+            rows_only: true,
         });
         (block_meta_index, self.block_meta)
     }
 
-    /// The block with the scores of all its scored rows attached.
+    /// The block with the scores of all its rows with a vector attached.
     fn into_block_meta_with_all_scores(self) -> (BlockMetaIndex, Arc<BlockMeta>) {
         let scores = self
             .scores
             .iter()
             .map(|score| (score.row_idx, score.score))
             .collect::<Vec<_>>();
-        self.into_block_meta(scores, false)
+        self.into_block_meta(scores)
     }
 }
 
@@ -1450,28 +1430,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fills_topn() {
-        let scores = |values: &[f32]| {
-            values
-                .iter()
-                .map(|&score| VectorScore {
-                    index: 0,
-                    row_idx: 0,
-                    score: F32::from(score),
-                })
-                .collect::<Vec<_>>()
-        };
-        assert!(fills_topn(&scores(&[0.1, 0.2]), 2));
-        // Ties with the last row beyond the limit.
-        assert!(fills_topn(&scores(&[0.1, 0.2, 0.2]), 2));
-        // Fewer rows than the limit, or scores that do not rank before the
-        // placeholder of other rows.
-        assert!(!fills_topn(&scores(&[0.1]), 2));
-        assert!(!fills_topn(&scores(&[0.1, f32::MAX]), 2));
-        assert!(!fills_topn(&scores(&[0.1, f32::NAN]), 2));
-    }
-
-    #[test]
     fn test_topn_block_metas() {
         let result = |block_idx: usize, row_count: u64| VectorPruneResult {
             block_idx,
@@ -1508,27 +1466,20 @@ mod tests {
                 score: F32::from(score),
             })
             .collect::<Vec<_>>();
-        let blocks = |rows_only| {
-            let results = vec![result(0, 4), result(1, 3), result(2, 2)];
-            topn_block_metas(results, top_scores.clone(), rows_only)
-                .into_iter()
-                .map(|(index, meta)| (meta.location.0.clone(), index.vector_index_matches.unwrap()))
-                .collect::<Vec<_>>()
-        };
-        let matches = |rows: &[u32], scores: &[f32], rows_only| IndexMatches {
+        let results = vec![result(0, 4), result(1, 3), result(2, 2)];
+        let blocks = topn_block_metas(results, top_scores)
+            .into_iter()
+            .map(|(index, meta)| (meta.location.0.clone(), index.vector_index_matches.unwrap()))
+            .collect::<Vec<_>>();
+        let matches = |rows: &[u32], scores: &[f32]| IndexMatches {
             rows: rows.to_vec(),
             scores: Some(scores.iter().map(|score| F32::from(*score)).collect()),
-            rows_only,
+            rows_only: true,
         };
-        // Each block gets its TopN rows, and `rows_only` as given.
-        for rows_only in [true, false] {
-            assert_eq!(blocks(rows_only), vec![
-                (
-                    "block_0".to_string(),
-                    matches(&[2, 1], &[0.1, 0.2], rows_only)
-                ),
-                ("block_1".to_string(), matches(&[0], &[0.2], rows_only)),
-            ]);
-        }
+        // Each block gets its TopN rows, which the scan outputs alone.
+        assert_eq!(blocks, vec![
+            ("block_0".to_string(), matches(&[2, 1], &[0.1, 0.2])),
+            ("block_1".to_string(), matches(&[0], &[0.2])),
+        ]);
     }
 }
