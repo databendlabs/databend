@@ -1,0 +1,26 @@
+# Transaction coverage corresponds to setup/13_transaction.test.
+
+query TI rowsort
+SELECT 'rollback_dst', count(*) FROM lineage_history_txn.rollback_dst
+UNION ALL SELECT 'commit_dst', count(*) FROM lineage_history_txn.commit_dst
+UNION ALL SELECT 'fail_dst', count(*) FROM lineage_history_txn.fail_dst
+UNION ALL SELECT 'kept_dst', count(*) FROM lineage_history_txn.kept_dst
+----
+commit_dst 1
+fail_dst 0
+kept_dst 1
+rollback_dst 0
+
+# Only committed writes have lineage. The committed edge keeps its own statement's process.
+query TTB rowsort
+SELECT target_name, lineage_kind,
+       query_info['query_text']::STRING = 'INSERT INTO lineage_history_txn.' || target_name
+           || ' SELECT a FROM lineage_history_txn.src'
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_txn'
+----
+commit_dst DML 1
+kept_dst DML 1
+
+statement ok
+DROP DATABASE lineage_history_txn

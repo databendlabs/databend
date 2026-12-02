@@ -36,6 +36,7 @@ use sha2::Sha256;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
+use crate::sessions::TableContextSession;
 use crate::sessions::convert_query_log_timestamp;
 
 const LINEAGE_LOG_TARGET: &str = "databend::log::lineage";
@@ -175,15 +176,36 @@ pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
             },
         };
 
-        for edge in build_semantic_edges(lineage) {
-            match serialize_upsert_edge(edge, process.clone()) {
-                Ok(json) => info!(target: LINEAGE_LOG_TARGET, "{}", json),
-                Err(err) => warn!("Failed to serialize query lineage log: {:?}", err),
-            }
+        let logs = build_semantic_edges(lineage)
+            .into_iter()
+            .filter_map(|edge| match serialize_upsert_edge(edge, process.clone()) {
+                Ok(json) => Some(json),
+                Err(err) => {
+                    warn!("Failed to serialize query lineage log: {:?}", err);
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        // Writes in an explicit transaction only reach the table when it commits. Keep their
+        // lineage, with this statement's process, until then; a rollback discards it.
+        let txn_mgr = ctx.txn_mgr();
+        let mut txn_mgr = txn_mgr.lock();
+        if txn_mgr.is_active() {
+            txn_mgr.defer_lineage_logs(logs);
+        } else {
+            drop(txn_mgr);
+            publish_lineage_logs(logs);
         }
     }
 
     for json in ctx.take_pending_lineage_logs() {
+        info!(target: LINEAGE_LOG_TARGET, "{}", json);
+    }
+}
+
+/// Publish lineage that a committed transaction deferred, see `log_query_lineage`.
+pub fn publish_lineage_logs(logs: impl IntoIterator<Item = String>) {
+    for json in logs {
         info!(target: LINEAGE_LOG_TARGET, "{}", json);
     }
 }
