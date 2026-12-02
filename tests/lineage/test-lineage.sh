@@ -135,7 +135,7 @@ python3 scripts/ci/wait_tcp.py --timeout 50 --port 8002
 run_lineage_suite legacy 8002
 run_lineage_suite setup 8000
 
-# setup/12 starts private tasks. Wait for one executed run and one run skipped by its WHEN
+# setup/11 starts private tasks. Wait for one executed run and one run skipped by its WHEN
 # condition before the readiness sentinel, so their lineage, if any, is ingested before it.
 wait_for_lineage \
     "SELECT (count(*) > 0)::UInt8 FROM system_task.task_run WHERE task_name = 'lineage_history_task_insert' AND state = 'SUCCEEDED'" \

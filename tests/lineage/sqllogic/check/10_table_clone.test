@@ -1,4 +1,4 @@
-# Table clone traversal corresponds to setup/11_table_clone.test.
+# Table clone traversal corresponds to setup/10_table_clone.test.
 
 # Each clone is a CTAS hop from its direct source.
 query ITTTTTTT rowsort

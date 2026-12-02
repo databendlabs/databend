@@ -1,4 +1,4 @@
-# Private task coverage corresponds to setup/12_private_task.test.
+# Private task coverage corresponds to setup/11_private_task.test.
 
 # The task body records a DML edge whose process is the body statement with its own hash.
 query TTTBB

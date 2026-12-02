@@ -1856,56 +1856,6 @@ mod tests {
     }
 
     #[test]
-    fn test_table_clone_lineage_maps_columns_by_id() {
-        let mut schema = TableSchema::new(vec![
-            TableField::new("a", TableDataType::Number(NumberDataType::Int32)),
-            TableField::new("b", TableDataType::Number(NumberDataType::Int32)),
-        ]);
-        // A clone keeps the selected snapshot's column ids, which need not be dense.
-        schema.drop_column("a").unwrap();
-        schema
-            .add_column(
-                &TableField::new("c", TableDataType::Number(NumberDataType::Int32)),
-                1,
-            )
-            .unwrap();
-        let relation = |name: &str, id| QueryLineageRelation {
-            catalog: "default".to_string(),
-            database: "default".to_string(),
-            name: name.to_string(),
-            id,
-            catalog_type: Some(CatalogType::Default),
-            kind: QueryLineageRelationKind::Table,
-        };
-
-        let lineage = QueryLineage::for_table_clone(
-            relation("src", Some(10)),
-            relation("dst", None),
-            &schema,
-        );
-
-        assert_eq!(lineage.kind, QueryLineageKind::Ctas);
-        assert_eq!(lineage.targets.len(), 1);
-        let target = &lineage.targets[0];
-        assert_eq!(target.relation.name, "dst");
-        assert_eq!(target.sources.len(), 1);
-        assert_eq!(target.sources[0].relation.id, Some(10));
-        let columns = target.sources[0]
-            .columns
-            .iter()
-            .map(|edge| {
-                (
-                    edge.source.name.as_str(),
-                    edge.source.id,
-                    edge.target.name.as_str(),
-                    edge.target.id,
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(columns, vec![("b", 1, "b", 1), ("c", 2, "c", 2)]);
-    }
-
-    #[test]
     fn test_materialized_cte_ref_lineage_from_plan() -> Result<()> {
         // Simulates the optimized shape for:
         // INSERT INTO dst WITH q AS MATERIALIZED (SELECT a + b AS x FROM src) SELECT x FROM q
@@ -1958,6 +1908,56 @@ mod tests {
 
         assert_source_columns_qualified(&lineage, "dst", "x", &["src.a", "src.b"]);
         Ok(())
+    }
+
+    #[test]
+    fn test_table_clone_lineage_maps_columns_by_id() {
+        let mut schema = TableSchema::new(vec![
+            TableField::new("a", TableDataType::Number(NumberDataType::Int32)),
+            TableField::new("b", TableDataType::Number(NumberDataType::Int32)),
+        ]);
+        // A clone keeps the selected snapshot's column ids, which need not be dense.
+        schema.drop_column("a").unwrap();
+        schema
+            .add_column(
+                &TableField::new("c", TableDataType::Number(NumberDataType::Int32)),
+                1,
+            )
+            .unwrap();
+        let relation = |name: &str, id| QueryLineageRelation {
+            catalog: "default".to_string(),
+            database: "default".to_string(),
+            name: name.to_string(),
+            id,
+            catalog_type: Some(CatalogType::Default),
+            kind: QueryLineageRelationKind::Table,
+        };
+
+        let lineage = QueryLineage::for_table_clone(
+            relation("src", Some(10)),
+            relation("dst", None),
+            &schema,
+        );
+
+        assert_eq!(lineage.kind, QueryLineageKind::Ctas);
+        assert_eq!(lineage.targets.len(), 1);
+        let target = &lineage.targets[0];
+        assert_eq!(target.relation.name, "dst");
+        assert_eq!(target.sources.len(), 1);
+        assert_eq!(target.sources[0].relation.id, Some(10));
+        let columns = target.sources[0]
+            .columns
+            .iter()
+            .map(|edge| {
+                (
+                    edge.source.name.as_str(),
+                    edge.source.id,
+                    edge.target.name.as_str(),
+                    edge.target.id,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(columns, vec![("b", 1, "b", 1), ("c", 2, "c", 2)]);
     }
 
     fn add_fake_table(
