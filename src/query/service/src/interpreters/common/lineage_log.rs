@@ -28,6 +28,7 @@ use databend_common_sql::QueryLineageColumn;
 use databend_common_sql::QueryLineageKind;
 use databend_common_sql::QueryLineageRelation;
 use databend_common_sql::QueryLineageRelationKind;
+use databend_storages_common_session::TxnManager;
 use log::info;
 use log::warn;
 use serde::Serialize;
@@ -176,31 +177,39 @@ pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
             },
         };
 
-        let logs = build_semantic_edges(lineage)
-            .into_iter()
-            .filter_map(|edge| match serialize_upsert_edge(edge, process.clone()) {
-                Ok(json) => Some(json),
-                Err(err) => {
-                    warn!("Failed to serialize query lineage log: {:?}", err);
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        // Writes in an explicit transaction only reach the table when it commits. Keep their
-        // lineage, with this statement's process, until then; a rollback discards it.
         let txn_mgr = ctx.txn_mgr();
         let mut txn_mgr = txn_mgr.lock();
-        if txn_mgr.is_active() {
-            txn_mgr.defer_lineage_logs(logs);
-        } else {
-            drop(txn_mgr);
-            publish_lineage_logs(logs);
+        let mut deferred = Vec::new();
+        let mut published = Vec::new();
+        for edge in build_semantic_edges(lineage) {
+            // A write buffered in the session transaction reaches its table only when the
+            // transaction commits, so keep its lineage, with this statement's process, until then;
+            // a rollback discards it. Other targets, e.g. a stage or an external catalog table,
+            // are written independently of the session transaction and keep their lineage.
+            let in_txn = is_buffered_in_txn(&txn_mgr, &edge.target);
+            match serialize_upsert_edge(edge, process.clone()) {
+                Ok(json) if in_txn => deferred.push(json),
+                Ok(json) => published.push(json),
+                Err(err) => warn!("Failed to serialize query lineage log: {:?}", err),
+            }
         }
+        txn_mgr.defer_lineage_logs(deferred);
+        drop(txn_mgr);
+        publish_lineage_logs(published);
     }
 
     for json in ctx.take_pending_lineage_logs() {
         info!(target: LINEAGE_LOG_TARGET, "{}", json);
     }
+}
+
+/// Whether the write to `target` is buffered in the active session transaction.
+fn is_buffered_in_txn(txn_mgr: &TxnManager, target: &LineageEndpoint) -> bool {
+    txn_mgr.is_active()
+        && target.catalog_type == Some("DEFAULT")
+        && target
+            .id
+            .is_some_and(|table_id| txn_mgr.has_buffered_table_write(table_id))
 }
 
 /// Publish lineage that a committed transaction deferred, see `log_query_lineage`.
