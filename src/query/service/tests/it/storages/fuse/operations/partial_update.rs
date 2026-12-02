@@ -17,10 +17,15 @@
 //!
 //! Each test runs the same statements on `t`, which takes partial updates, and on `t_ref`, which
 //! does not, and compares the results.
+//!
+//! With `enable_partial_update_dual_write`, the UPDATE also rewrites each changed block whole,
+//! for binaries that do not know column groups. Tests of behavior that does not depend on the
+//! layout run in both modes.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
@@ -29,10 +34,12 @@ use databend_common_expression::block_debug::pretty_format_blocks;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentsIO;
 use databend_query::sessions::QueryContext;
+use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::sessions::TableContextTableManagement;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use futures::TryStreamExt;
 
@@ -40,8 +47,10 @@ use futures::TryStreamExt;
 const SCHEMA: &str =
     "(id int not null, a int not null, b int, s string, c string, n tuple(x int, y string))";
 
-/// Creates `t` and `t_ref` with `options`, and inserts the same rows into both.
-async fn setup(fixture: &TestFixture, options: &str) -> Result<()> {
+/// Creates `t` and `t_ref` with `options`, and inserts the same rows into both. UPDATE statements of the
+/// session write dual-write blocks if `dual_write`.
+async fn setup(fixture: &TestFixture, options: &str, dual_write: bool) -> Result<()> {
+    set_dual_write(fixture, dual_write).await?;
     fixture
         .execute_command(&format!(
             "create table t {SCHEMA} row_per_block = 4 enable_partial_update = true {options}"
@@ -67,6 +76,15 @@ async fn setup(fixture: &TestFixture, options: &str) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+async fn set_dual_write(fixture: &TestFixture, dual_write: bool) -> Result<()> {
+    fixture
+        .execute_command(&format!(
+            "set enable_partial_update_dual_write = {}",
+            u8::from(dual_write)
+        ))
+        .await
 }
 
 async fn latest_table(ctx: &Arc<QueryContext>, name: &str) -> Result<FuseTable> {
@@ -119,11 +137,24 @@ async fn block_files(fixture: &TestFixture, name: &str) -> Result<Vec<Vec<BTreeS
         .read_segments::<SegmentInfo>(&snapshot.segments, CachePolicy::READ_ONLY)
         .await?;
     let id = schema.field_with_name("id")?.column_id();
+    let column_group_prefix = table
+        .meta_location_generator()
+        .column_group_location_prefix();
     let mut blocks = Vec::new();
     for segment in segments {
         let segment = segment?;
         for block in &segment.blocks {
             block.check_column_groups()?;
+            // Only the first group of a block can be a whole block file. A column group file is
+            // under its own prefix, which older binaries do not vacuum.
+            assert!(
+                block
+                    .column_groups
+                    .iter()
+                    .skip(1)
+                    .all(|group| group.location.0.starts_with(column_group_prefix)),
+                "{block:?}"
+            );
             let files = block
                 .data_files()
                 .iter()
@@ -167,12 +198,60 @@ async fn has_split_blocks(fixture: &TestFixture) -> Result<bool> {
     Ok(result.contains("true"))
 }
 
+/// Reads every dual-write block of `t` from its column groups, as this binary does, and from its
+/// legacy fields only, as a binary that does not know column groups does, and asserts that both
+/// read the same rows. Returns the number of dual-write blocks.
+async fn dual_write_blocks(fixture: &TestFixture) -> Result<usize> {
+    let ctx = fixture.new_query_ctx().await?;
+    let table = latest_table(&ctx, "t").await?;
+    let snapshot = table.read_table_snapshot().await?.unwrap();
+    let schema = table.schema_with_stream();
+    let reader = table.create_block_reader(
+        ctx.clone(),
+        Projection::Columns((0..schema.num_fields()).collect()),
+        CachePolicy::READ_ONLY,
+    )?;
+    let table_ctx: Arc<dyn TableContext> = ctx.clone();
+    let read_settings = ReadSettings::from_ctx(&table_ctx)?;
+    let segments = SegmentsIO::create(ctx.clone(), table.get_operator(), table.schema())
+        .read_segments::<SegmentInfo>(&snapshot.segments, CachePolicy::READ_ONLY)
+        .await?;
+    let block_prefix = table.meta_location_generator().block_location_prefix();
+    let mut count = 0;
+    for segment in segments {
+        for block in &segment?.blocks {
+            if !block.is_dual_write() {
+                continue;
+            }
+            count += 1;
+            assert!(block.location.0.starts_with(block_prefix), "{block:?}");
+            assert_eq!(block.column_groups.len(), 2, "{block:?}");
+            let mut legacy = block.as_ref().clone();
+            legacy.column_groups.clear();
+            let storage_format = table.get_storage_format();
+            let from_groups = reader
+                .read_by_meta(&read_settings, block, &storage_format)
+                .await?;
+            let from_whole_block = reader
+                .read_by_meta(&read_settings, &legacy, &storage_format)
+                .await?;
+            assert_eq!(
+                pretty_format_blocks(&[from_groups])?,
+                pretty_format_blocks(&[from_whole_block])?,
+                "{}",
+                block.location.0
+            );
+        }
+    }
+    Ok(count)
+}
+
 /// Each UPDATE adds a group file of the columns it sets to the blocks it changes. A column is
 /// read from the newest file that has it, and a file left with no column is dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_update_writes_set_columns() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
-    setup(&fixture, "").await?;
+    setup(&fixture, "", false).await?;
     let legacy = fields(&["id", "a", "b", "s", "n", "c"]);
 
     // Only the block of ids 0..=3 has rows with `id < 2`.
@@ -221,14 +300,21 @@ async fn test_partial_update_writes_set_columns() -> anyhow::Result<()> {
 /// statistics of the other columns stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_update_maintains_statistics_and_bloom() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    setup(&fixture, "").await?;
-    execute_on_both(
-        &fixture,
-        "update {t} set a = a + 1000, s = concat('new', id::string) where id % 2 = 0",
-    )
-    .await?;
+    for dual_write in [false, true] {
+        let fixture = TestFixture::setup().await?;
+        setup(&fixture, "", dual_write).await?;
+        execute_on_both(
+            &fixture,
+            "update {t} set a = a + 1000, s = concat('new', id::string) where id % 2 = 0",
+        )
+        .await?;
+        assert_eq!(dual_write_blocks(&fixture).await? > 0, dual_write);
+        assert_statistics_and_bloom(&fixture).await?;
+    }
+    Ok(())
+}
 
+async fn assert_statistics_and_bloom(fixture: &TestFixture) -> Result<()> {
     for sql in [
         // Old statistics of `a` would prune the block of the new value.
         "select id, a from {t} where a = 1006",
@@ -242,7 +328,7 @@ async fn test_partial_update_maintains_statistics_and_bloom() -> anyhow::Result<
         "select id, c from {t} where c = 'c6'",
         "select count(*), min(a), max(a), min(s), max(s) from {t}",
     ] {
-        assert_same(&fixture, sql).await?;
+        assert_same(fixture, sql).await?;
     }
     Ok(())
 }
@@ -250,8 +336,15 @@ async fn test_partial_update_maintains_statistics_and_bloom() -> anyhow::Result<
 /// An UPDATE of every column, or of a cluster key column, rewrites whole blocks.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_update_falls_back_to_whole_blocks() -> anyhow::Result<()> {
+    for dual_write in [false, true] {
+        assert_falls_back_to_whole_blocks(dual_write).await?;
+    }
+    Ok(())
+}
+
+async fn assert_falls_back_to_whole_blocks(dual_write: bool) -> Result<()> {
     let fixture = TestFixture::setup().await?;
-    setup(&fixture, "").await?;
+    setup(&fixture, "", dual_write).await?;
 
     execute_on_both(
         &fixture,
@@ -281,6 +374,7 @@ async fn test_partial_update_falls_back_to_whole_blocks() -> anyhow::Result<()> 
             .iter()
             .any(|block| block.len() == 2)
     );
+    assert_eq!(dual_write_blocks(&fixture).await? > 0, dual_write);
     assert_same(&fixture, "select * from {t} order by id").await?;
     Ok(())
 }
@@ -291,12 +385,14 @@ async fn test_partial_update_falls_back_to_whole_blocks() -> anyhow::Result<()> 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_update_falls_back_for_unsupported_tables() -> anyhow::Result<()> {
     for options in ["partition by (b)", "enable_virtual_column = true"] {
-        let fixture = TestFixture::setup().await?;
-        setup(&fixture, options).await?;
-        execute_on_both(&fixture, "update {t} set b = b + 100 where id < 2").await?;
-        assert!(!has_split_blocks(&fixture).await?, "{options}");
-        assert_same(&fixture, "select id from {t} where b = 101").await?;
-        assert_same(&fixture, "select * from {t} order by id").await?;
+        for dual_write in [false, true] {
+            let fixture = TestFixture::setup().await?;
+            setup(&fixture, options, dual_write).await?;
+            execute_on_both(&fixture, "update {t} set b = b + 100 where id < 2").await?;
+            assert!(!has_split_blocks(&fixture).await?, "{options}");
+            assert_same(&fixture, "select id from {t} where b = 101").await?;
+            assert_same(&fixture, "select * from {t} order by id").await?;
+        }
     }
     Ok(())
 }
@@ -305,13 +401,16 @@ async fn test_partial_update_falls_back_for_unsupported_tables() -> anyhow::Resu
 /// any other column.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_update_of_added_column() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    setup(&fixture, "").await?;
-    execute_on_both(&fixture, "alter table {t} add column z int default 7").await?;
-    execute_on_both(&fixture, "update {t} set z = id where id % 3 = 0").await?;
-    assert_newest_groups(&fixture, &["z"]).await?;
-    assert_same(&fixture, "select * from {t} order by id").await?;
-    assert_same(&fixture, "select id from {t} where z = 7 order by id").await?;
+    for dual_write in [false, true] {
+        let fixture = TestFixture::setup().await?;
+        setup(&fixture, "", dual_write).await?;
+        execute_on_both(&fixture, "alter table {t} add column z int default 7").await?;
+        execute_on_both(&fixture, "update {t} set z = id where id % 3 = 0").await?;
+        assert_newest_groups(&fixture, &["z"]).await?;
+        assert_eq!(dual_write_blocks(&fixture).await? > 0, dual_write);
+        assert_same(&fixture, "select * from {t} order by id").await?;
+        assert_same(&fixture, "select id from {t} where z = 7 order by id").await?;
+    }
     Ok(())
 }
 
@@ -319,36 +418,48 @@ async fn test_partial_update_of_added_column() -> anyhow::Result<()> {
 /// an UPDATE that rewrites whole blocks does.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_partial_update_with_change_tracking() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    setup(&fixture, "change_tracking = true").await?;
-    let sql =
-        "select id, a, b, _origin_version is null, _origin_block_row_num from {t} order by id";
+    for dual_write in [false, true] {
+        let fixture = TestFixture::setup().await?;
+        setup(&fixture, "change_tracking = true", dual_write).await?;
+        let sql =
+            "select id, a, b, _origin_version is null, _origin_block_row_num from {t} order by id";
 
-    execute_on_both(&fixture, "update {t} set a = a + 100 where id % 4 = 1").await?;
-    assert_newest_groups(&fixture, &[
-        "a",
-        "_origin_version",
-        "_origin_block_id",
-        "_origin_block_row_num",
-    ])
-    .await?;
-    assert_same(&fixture, sql).await?;
+        execute_on_both(&fixture, "update {t} set a = a + 100 where id % 4 = 1").await?;
+        assert_newest_groups(&fixture, &[
+            "a",
+            "_origin_version",
+            "_origin_block_id",
+            "_origin_block_row_num",
+        ])
+        .await?;
+        assert_eq!(dual_write_blocks(&fixture).await? > 0, dual_write);
+        assert_same(&fixture, sql).await?;
 
-    execute_on_both(&fixture, "update {t} set b = 0 where id % 4 = 1").await?;
-    assert_same(&fixture, sql).await?;
+        execute_on_both(&fixture, "update {t} set b = 0 where id % 4 = 1").await?;
+        assert_eq!(dual_write_blocks(&fixture).await? > 0, dual_write);
+        assert_same(&fixture, sql).await?;
+    }
     Ok(())
 }
 
 /// Mutations that rewrite whole blocks read the group files and write legacy blocks.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rewrite_blocks_after_partial_update() -> anyhow::Result<()> {
+    for dual_write in [false, true] {
+        assert_rewrite_blocks_after_partial_update(dual_write).await?;
+    }
+    Ok(())
+}
+
+async fn assert_rewrite_blocks_after_partial_update(dual_write: bool) -> Result<()> {
     let fixture = TestFixture::setup().await?;
-    setup(&fixture, "").await?;
+    setup(&fixture, "", dual_write).await?;
     execute_on_both(
         &fixture,
         "update {t} set a = a + 100, s = 'u' where id % 3 = 0",
     )
     .await?;
+    assert_eq!(dual_write_blocks(&fixture).await? > 0, dual_write);
 
     execute_on_both(&fixture, "delete from {t} where id % 4 = 1").await?;
     assert_same(&fixture, "select * from {t} order by id").await?;
@@ -366,5 +477,92 @@ async fn test_rewrite_blocks_after_partial_update() -> anyhow::Result<()> {
             .all(|block| block.len() == 1)
     );
     assert_same(&fixture, "select * from {t} order by id").await?;
+    Ok(())
+}
+
+/// A dual-write UPDATE writes each block it changes whole, and the columns it sets as a column
+/// group file. The block then has two groups: the whole block, serving the other columns, and
+/// the new group. The next UPDATE replaces both, so the block never has more.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dual_write_keeps_a_whole_block() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup(&fixture, "", true).await?;
+    let legacy = fields(&["id", "a", "b", "s", "n", "c"]);
+
+    // Only the block of ids 0..=3 has rows with `id < 2`.
+    execute_on_both(&fixture, "update {t} set a = a + 100 where id < 2").await?;
+    let files = block_files(&fixture, "t").await?;
+    assert_eq!(files[0], vec![
+        fields(&["id", "b", "s", "n", "c"]),
+        fields(&["a"])
+    ]);
+    assert!(
+        files[1..]
+            .iter()
+            .all(|block| block == std::slice::from_ref(&legacy))
+    );
+    assert_eq!(dual_write_blocks(&fixture).await?, 1);
+    assert_same(&fixture, "select * from {t} order by id").await?;
+
+    execute_on_both(
+        &fixture,
+        "update {t} set b = b * 10, n = (id, 'new') where id < 4",
+    )
+    .await?;
+    execute_on_both(&fixture, "update {t} set a = a + 1 where id = 3").await?;
+    let files = block_files(&fixture, "t").await?;
+    assert_eq!(files[0], vec![
+        fields(&["id", "b", "s", "n", "c"]),
+        fields(&["a"]),
+    ]);
+    assert_eq!(dual_write_blocks(&fixture).await?, 1);
+    assert_same(&fixture, "select * from {t} order by id").await?;
+
+    // No row matches: no block changes.
+    execute_on_both(&fixture, "update {t} set a = 0 where id > 1000").await?;
+    assert_eq!(block_files(&fixture, "t").await?, files);
+
+    execute_on_both(&fixture, "update {t} set s = concat(s, 'x')").await?;
+    assert_newest_groups(&fixture, &["s"]).await?;
+    let blocks = block_files(&fixture, "t").await?.len();
+    assert_eq!(dual_write_blocks(&fixture).await?, blocks);
+    assert_same(&fixture, "select * from {t} order by id").await?;
+    assert_statistics_and_bloom(&fixture).await?;
+    Ok(())
+}
+
+/// Turning dual-write off makes the next UPDATE of a dual-write block keep its whole block only
+/// as the group of the columns no later UPDATE wrote. Turning it on again rewrites a block whole,
+/// so older binaries can read it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dual_write_switches_with_column_groups() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup(&fixture, "", false).await?;
+
+    execute_on_both(&fixture, "update {t} set a = a + 100 where id < 2").await?;
+    assert_eq!(dual_write_blocks(&fixture).await?, 0);
+
+    set_dual_write(&fixture, true).await?;
+    execute_on_both(&fixture, "update {t} set b = b + 100 where id < 2").await?;
+    let files = block_files(&fixture, "t").await?;
+    assert_eq!(files[0], vec![
+        fields(&["id", "a", "s", "n", "c"]),
+        fields(&["b"])
+    ]);
+    assert_eq!(dual_write_blocks(&fixture).await?, 1);
+    assert_same(&fixture, "select * from {t} order by id").await?;
+
+    set_dual_write(&fixture, false).await?;
+    execute_on_both(&fixture, "update {t} set s = 'u' where id < 2").await?;
+    let files = block_files(&fixture, "t").await?;
+    assert_eq!(files[0], vec![
+        fields(&["id", "a", "n", "c"]),
+        fields(&["b"]),
+        fields(&["s"]),
+    ]);
+    assert_eq!(dual_write_blocks(&fixture).await?, 0);
+    assert_same(&fixture, "select * from {t} order by id").await?;
+    assert_same(&fixture, "select id from {t} where s = 'u' order by id").await?;
+    assert_same(&fixture, "select id from {t} where b = 100 order by id").await?;
     Ok(())
 }

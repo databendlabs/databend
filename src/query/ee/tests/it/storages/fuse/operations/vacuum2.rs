@@ -1867,9 +1867,17 @@ fn test_dedup_file_locations() {
 }
 
 /// VACUUM keeps every group file of a split block and the Bloom files of those groups. It removes
-/// a group file that no block serves any more, with its Bloom file.
+/// a group file that no block serves any more, with its Bloom file. With dual-write, it also
+/// removes the whole block the second UPDATE replaced.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_vacuum2_keeps_column_group_files() -> anyhow::Result<()> {
+    for dual_write in [false, true] {
+        assert_vacuum2_keeps_column_group_files(dual_write).await?;
+    }
+    Ok(())
+}
+
+async fn assert_vacuum2_keeps_column_group_files(dual_write: bool) -> anyhow::Result<()> {
     let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
     fixture
         .default_session()
@@ -1879,6 +1887,10 @@ async fn test_vacuum2_keeps_column_group_files() -> anyhow::Result<()> {
     let db_name = fixture.default_db_name();
     let tbl_name = "t_column_groups";
     for sql in [
+        format!(
+            "set enable_partial_update_dual_write = {}",
+            u8::from(dual_write)
+        ),
         format!(
             "create table {db_name}.{tbl_name} (id int not null, a int, b string) \
              enable_partial_update = true"
@@ -1908,6 +1920,7 @@ async fn test_vacuum2_keeps_column_group_files() -> anyhow::Result<()> {
     for segment in segments {
         for block in segment?.block_metas()? {
             assert_eq!(block.column_groups.len(), 2);
+            assert_eq!(block.is_dual_write(), dual_write);
             for group in &block.column_groups {
                 data_files.insert(group.location.0.clone());
                 bloom_files.extend(group.bloom.as_ref().map(|bloom| bloom.location.0.clone()));
@@ -1932,7 +1945,19 @@ async fn test_vacuum2_keeps_column_group_files() -> anyhow::Result<()> {
             .map(|path| file_name(path))
             .collect::<HashSet<_>>()
     };
-    assert_eq!(stored("/_b/"), names(&data_files));
+    let names_in = |paths: &HashSet<String>, dir: &str| {
+        paths
+            .iter()
+            .filter(|path| path.contains(dir))
+            .map(|path| file_name(path))
+            .collect::<HashSet<_>>()
+    };
+    // The block is a whole block file under `_b/`, the legacy file or the dual-write copy, and
+    // a column group file under `_cg/`.
+    assert_eq!(names_in(&data_files, "/_b/").len(), 1);
+    assert_eq!(names_in(&data_files, "/_cg/").len(), 1);
+    assert_eq!(stored("/_b/"), names_in(&data_files, "/_b/"));
+    assert_eq!(stored("/_cg/"), names_in(&data_files, "/_cg/"));
     assert_eq!(stored("/_i_b_v2/"), names(&bloom_files));
 
     let rows = fixture

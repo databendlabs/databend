@@ -15,6 +15,9 @@ USE db_09_0065
 # ---------------------------------------------------------------------------
 
 statement ok
+SET enable_partial_update_dual_write = 0
+
+statement ok
 CREATE TABLE t(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
 
 statement ok
@@ -90,6 +93,89 @@ query I
 SELECT count(*) FROM (SELECT * FROM t EXCEPT SELECT * FROM t_ref)
 ----
 0
+
+# ---------------------------------------------------------------------------
+# With enable_partial_update_dual_write, the UPDATE also rewrites each block it
+# changes whole, under _b/, for binaries that do not know column groups. This
+# binary reads the columns the UPDATE set from the column group file, under
+# _cg/.
+# ---------------------------------------------------------------------------
+
+statement ok
+SET enable_partial_update_dual_write = 1
+
+statement ok
+CREATE TABLE t2(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE TABLE t2_ref(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO t2 SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300)
+
+statement ok
+INSERT INTO t2_ref SELECT * FROM t2
+
+statement ok
+UPDATE t2 SET a = a + 1000, s = 'u' || id::STRING WHERE id % 7 = 0
+
+statement ok
+UPDATE t2_ref SET a = a + 1000, s = 'u' || id::STRING WHERE id % 7 = 0
+
+statement ok
+UPDATE t2 SET a = a + 1 WHERE id < 50
+
+statement ok
+UPDATE t2_ref SET a = a + 1 WHERE id < 50
+
+# Every block is a whole block under _b/ and a column group file under _cg/.
+# The group file serves a in every block, and s in the blocks the second UPDATE
+# did not change. The whole block serves the other columns.
+query B
+SELECT bool_and(position('/_b/' IN block_location) > 0) FROM fuse_block('db_09_0065', 't2')
+----
+1
+
+query B
+SELECT count(*) = (SELECT count(*) FROM fuse_block('db_09_0065', 't2')) FROM fuse_column('db_09_0065', 't2') WHERE position('/_cg/' IN block_location) > 0 AND column_name = 'a'
+----
+1
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('db_09_0065', 't2') WHERE position('/_cg/' IN block_location) > 0 ORDER BY column_name
+----
+a
+s
+
+query I
+SELECT count(*) FROM (SELECT * FROM t2 EXCEPT SELECT * FROM t2_ref)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM t2_ref EXCEPT SELECT * FROM t2)
+----
+0
+
+query IIT
+SELECT id, a, s FROM t2 WHERE a = 1001
+----
+0 1001 u0
+
+query IT
+SELECT id, s FROM t2 WHERE s = 'u287'
+----
+287 u287
+
+query I
+SELECT count(*) FROM t2 WHERE s = 's287'
+----
+0
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM t2
+----
+300 87900 300
 
 statement ok
 DROP DATABASE db_09_0065

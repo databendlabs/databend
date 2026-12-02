@@ -509,7 +509,9 @@ pub struct MutationBuildInfo {
     pub partitions: Partitions,
     pub statistics: PartStatistics,
     pub table_meta_timestamps: TableMetaTimestamps,
-    /// Set when a Direct UPDATE writes only the columns it changes.
+    /// Set when a Direct UPDATE writes only the columns it changes, and so reads only the
+    /// columns it reads or writes. A dual-write partial UPDATE also writes whole blocks and
+    /// reads every column.
     pub partial_update: bool,
 }
 

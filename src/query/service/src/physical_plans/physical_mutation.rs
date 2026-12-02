@@ -84,6 +84,7 @@ use crate::physical_plans::Exchange;
 use crate::physical_plans::MutationManipulate;
 use crate::physical_plans::MutationOrganize;
 use crate::physical_plans::MutationSplit;
+use crate::physical_plans::PartialUpdateWrite;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::RowFetch;
 use crate::physical_plans::format::MutationFormatter;
@@ -105,6 +106,9 @@ struct PartialUpdate {
     fields: Vec<FieldIndex>,
     /// The columns of `fields`.
     written_columns: ColumnSet,
+    /// Also writes each changed block whole, so that older binaries can read the table. See
+    /// the setting `enable_partial_update_dual_write`.
+    dual_write: bool,
 }
 
 impl PartialUpdate {
@@ -150,7 +154,8 @@ impl PartialUpdate {
         }
         if let Some(cluster_keys) = fuse_table.resolve_cluster_keys() {
             let cluster_keys =
-                parse_cluster_keys(ctx, Arc::new(fuse_table.clone()), cluster_keys)?.into_keys();
+                parse_cluster_keys(ctx.clone(), Arc::new(fuse_table.clone()), cluster_keys)?
+                    .into_keys();
             if cluster_keys
                 .iter()
                 .any(|key| key.column_refs().keys().any(|index| fields.contains(index)))
@@ -172,7 +177,17 @@ impl PartialUpdate {
         Ok(Some(PartialUpdate {
             fields: fields.into_iter().collect(),
             written_columns,
+            dual_write: ctx.get_settings().get_enable_partial_update_dual_write()?,
         }))
+    }
+
+    fn into_write(self) -> PartialUpdateWrite {
+        let fields = self.fields;
+        if self.dual_write {
+            PartialUpdateWrite::DualWrite { fields }
+        } else {
+            PartialUpdateWrite::ColumnGroup { fields }
+        }
     }
 }
 
@@ -402,7 +417,11 @@ impl PhysicalPlanBuilder {
             },
             _ => None,
         };
-        if let Some(partial_update) = &partial_update {
+        // A dual-write UPDATE reads every column, to write whole blocks.
+        let reads_only_used_columns = partial_update
+            .as_ref()
+            .is_some_and(|partial_update| !partial_update.dual_write);
+        if let Some(partial_update) = partial_update.as_ref().filter(|_| reads_only_used_columns) {
             // The mutation source reads only the columns the UPDATE reads or writes.
             required = partial_update.written_columns.clone();
             for update_scalar in matched_evaluators[0].update.iter().flat_map(|u| u.values()) {
@@ -413,7 +432,7 @@ impl PhysicalPlanBuilder {
             }
         }
         if let Some(mutation_build_info) = self.mutation_build_info.as_mut() {
-            mutation_build_info.partial_update = partial_update.is_some();
+            mutation_build_info.partial_update = reads_only_used_columns;
         }
 
         let mut maybe_udfs = BTreeSet::new();
@@ -485,7 +504,13 @@ impl PhysicalPlanBuilder {
             // MutationStrategy::Direct: If the mutation filter is a simple expression,
             // we use MutationSource to execute the mutation directly.
             let mut field_id_to_schema_index = HashMap::new();
-            let partial_update_fields = partial_update.map(|partial_update| partial_update.fields);
+            let partial_update = partial_update.map(PartialUpdate::into_write);
+            // A table that takes partial updates has no computed columns.
+            let takes_partial_update = partial_update.is_some();
+            let only_fields = match &partial_update {
+                Some(PartialUpdateWrite::ColumnGroup { fields }) => Some(fields.as_slice()),
+                _ => None,
+            };
             let (mutation_expr, computed_expr, mutation_kind) =
                 if let Some(update_list) = &matched_evaluators[0].update {
                     let mutation_expr = mutation_update_expr(
@@ -505,12 +530,11 @@ impl PhysicalPlanBuilder {
                         bind_context,
                         table.schema_with_stream(),
                         mutation_input_schema.clone(),
-                        partial_update_fields.as_deref(),
+                        only_fields,
                         &mut field_id_to_schema_index,
                     );
 
-                    // A table that takes partial updates has no computed columns.
-                    let computed_expr = if partial_update_fields.is_some() {
+                    let computed_expr = if takes_partial_update {
                         vec![]
                     } else {
                         generate_stored_computed_list(
@@ -545,7 +569,7 @@ impl PhysicalPlanBuilder {
                 has_filter_column: predicate_column_index.is_some(),
                 table_meta_timestamps: mutation_build_info.table_meta_timestamps,
                 udf_col_num,
-                partial_update_fields,
+                partial_update,
             });
 
             if *distributed {

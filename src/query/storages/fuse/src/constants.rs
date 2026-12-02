@@ -56,6 +56,10 @@ pub const FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE: &str = "string_dictionary_pa
 pub const FUSE_OPT_KEY_ROW_AVG_DEPTH_THRESHOLD: &str = "row_avg_depth_threshold";
 
 pub const FUSE_TBL_BLOCK_PREFIX: &str = "_b";
+/// Column group files, which store some columns of a block. Binaries that predate this prefix
+/// do not list it, so their vacuum never removes a group file, which they cannot see in a
+/// segment.
+pub const FUSE_TBL_COLUMN_GROUP_PREFIX: &str = "_cg";
 pub const FUSE_TBL_BLOCK_INDEX_PREFIX: &str = "_i";
 pub const FUSE_TBL_XOR_BLOOM_INDEX_PREFIX: &str = "_i_b_v2";
 pub const FUSE_TBL_SEGMENT_PREFIX: &str = "_sg";

@@ -229,6 +229,72 @@ impl BlockMeta {
         Ok(())
     }
 
+    /// A dual-write block is a split block whose legacy fields also describe a whole copy of
+    /// its data. Its first group is that whole block, serving the columns no later group
+    /// serves. This binary reads the groups; an older binary, which does not know
+    /// `column_groups`, reads the whole block.
+    pub fn is_dual_write(&self) -> bool {
+        self.is_split() && !self.col_metas.is_empty()
+    }
+
+    /// Turns `self`, a whole block just written, into a dual-write block whose columns of
+    /// `group` are served by `group`, a column group file written from the same rows.
+    ///
+    /// The block becomes `[self, group]`. Every other field keeps describing the whole block,
+    /// so an older binary reads the whole block and its statistics.
+    pub fn into_dual_write(mut self, group: ColumnGroupFileMeta) -> Result<Self> {
+        if self.is_split() || self.col_metas.is_empty() {
+            return Err(ErrorCode::Internal(format!(
+                "block {} is not a whole block to dual-write",
+                self.location.0
+            )));
+        }
+        if group.leaf_column_metas.is_empty() {
+            return Err(ErrorCode::Internal(format!(
+                "column group {} serves no column",
+                group.location.0
+            )));
+        }
+        if let Some(id) = group
+            .leaf_column_metas
+            .keys()
+            .find(|id| !self.col_metas.contains_key(id))
+        {
+            return Err(ErrorCode::Internal(format!(
+                "column group {} stores column {id}, which block {} does not",
+                group.location.0, self.location.0
+            )));
+        }
+        let whole_block_columns = self
+            .col_metas
+            .iter()
+            .filter(|(id, _)| !group.leaf_column_metas.contains_key(id))
+            .map(|(id, meta)| (*id, meta.clone()))
+            .collect::<HashMap<_, _>>();
+        if whole_block_columns.is_empty() {
+            return Err(ErrorCode::Internal(format!(
+                "column group {} stores every column of block {}",
+                group.location.0, self.location.0
+            )));
+        }
+        let whole_block = ColumnGroupFileMeta {
+            location: self.location.clone(),
+            file_size: self.file_size,
+            leaf_column_metas: whole_block_columns,
+            bloom: self
+                .bloom_filter_index_location
+                .clone()
+                .map(|location| ColumnGroupBloomMeta {
+                    location,
+                    file_size: self.bloom_filter_index_size,
+                }),
+            compression: self.compression,
+        };
+        self.column_groups = vec![whole_block, group];
+        debug_assert!(self.check_column_groups().is_ok());
+        Ok(self)
+    }
+
     /// Checks the invariants a split block read from storage must satisfy.
     pub fn check_column_groups(&self) -> Result<()> {
         if !self.is_split() {
@@ -255,6 +321,9 @@ impl BlockMeta {
             }
         }
         let newest = &self.column_groups[self.column_groups.len() - 1];
+        if self.is_dual_write() {
+            return self.check_dual_write();
+        }
         if self.location != newest.location {
             return fail(format!(
                 "location differs from the newest column group {}",
@@ -280,6 +349,60 @@ impl BlockMeta {
                 "bloom_filter_index_size {} differs from the column group total {bloom_size}",
                 self.bloom_filter_index_size
             ));
+        }
+        Ok(())
+    }
+
+    /// The invariants of a dual-write block beyond those of every split block: the legacy
+    /// fields describe the whole block, which is the first group, and serve every column the
+    /// groups serve, so an older binary that reads only them reads the whole block.
+    fn check_dual_write(&self) -> Result<()> {
+        let block = &self.location.0;
+        let fail = |what: String| Err(ErrorCode::Internal(format!("block {block}: {what}")));
+        let whole_block = &self.column_groups[0];
+        if self.location != whole_block.location {
+            return fail(format!(
+                "dual-write location differs from the first column group {}",
+                whole_block.location.0
+            ));
+        }
+        if self.file_size != whole_block.file_size || self.compression != whole_block.compression {
+            return fail("dual-write file differs from the first column group".to_string());
+        }
+        let bloom = self
+            .bloom_filter_index_location
+            .clone()
+            .map(|location| ColumnGroupBloomMeta {
+                location,
+                file_size: self.bloom_filter_index_size,
+            });
+        if bloom != whole_block.bloom {
+            return fail("dual-write Bloom index differs from the first column group".to_string());
+        }
+        if let Some((id, _)) = whole_block
+            .leaf_column_metas
+            .iter()
+            .find(|(id, meta)| self.col_metas.get(id) != Some(meta))
+        {
+            return fail(format!(
+                "column {id} of the first column group is not the chunk in col_metas"
+            ));
+        }
+        let served = self
+            .column_groups
+            .iter()
+            .map(|group| group.leaf_column_metas.len())
+            .sum::<usize>();
+        let all_served = self.column_groups.iter().all(|group| {
+            group
+                .leaf_column_metas
+                .keys()
+                .all(|id| self.col_metas.contains_key(id))
+        });
+        if served != self.col_metas.len() || !all_served {
+            return fail(
+                "dual-write column groups do not serve the columns of col_metas".to_string(),
+            );
         }
         Ok(())
     }
@@ -576,5 +699,154 @@ mod tests {
         assert_eq!(older.row_count, 3);
         assert_eq!(older.location, ("d1.parquet".to_string(), 2));
         Ok(())
+    }
+
+    fn dual_write_block() -> Result<BlockMeta> {
+        legacy_block().into_dual_write(group("g1", &[A]))
+    }
+
+    #[test]
+    fn dual_write_reads_the_group_and_keeps_the_whole_block() -> Result<()> {
+        let block = dual_write_block()?;
+        assert!(block.is_split());
+        assert!(block.is_dual_write());
+        assert_eq!(served(&block), vec![
+            ("d0.parquet".to_string(), vec![ID, B]),
+            ("g1.parquet".to_string(), vec![A]),
+        ]);
+        assert_eq!(
+            block.column_groups[0].bloom,
+            Some(ColumnGroupBloomMeta {
+                location: ("d0_bloom.parquet".to_string(), 4),
+                file_size: 7,
+            })
+        );
+        let chunk = block.column_chunk(&A).unwrap();
+        assert_eq!(
+            (chunk.location, chunk.compression),
+            ("g1.parquet", Compression::Zstd)
+        );
+        assert_eq!(block.column_chunk(&B).unwrap().location, "d0.parquet");
+
+        // The legacy fields still describe the whole block.
+        let whole = legacy_block();
+        assert_eq!(block.location, whole.location);
+        assert_eq!(block.col_metas, whole.col_metas);
+        assert_eq!(block.file_size, whole.file_size);
+        assert_eq!(
+            block.bloom_filter_index_location,
+            whole.bloom_filter_index_location
+        );
+        assert_eq!(block.bloom_filter_index_size, whole.bloom_filter_index_size);
+        block.check_column_groups()
+    }
+
+    #[test]
+    fn readers_without_the_field_read_the_whole_block_of_dual_write() -> Result<()> {
+        #[derive(Deserialize)]
+        struct OlderBlockMeta {
+            location: Location,
+            col_metas: HashMap<ColumnId, ColumnMeta>,
+            bloom_filter_index_location: Option<Location>,
+        }
+
+        let block = dual_write_block()?;
+        let bytes = rmp_serde::to_vec_named(&block).unwrap();
+        let older: OlderBlockMeta = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(older.location, ("d0.parquet".to_string(), 2));
+        assert_eq!(older.col_metas, col_metas(&[ID, A, B]));
+        assert_eq!(
+            older.bloom_filter_index_location,
+            Some(("d0_bloom.parquet".to_string(), 4))
+        );
+
+        // An older binary that rewrites the segment drops the groups and keeps a legacy block.
+        let mut json = serde_json::to_value(&block).unwrap();
+        json.as_object_mut().unwrap().remove("column_groups");
+        let rewritten: BlockMeta = serde_json::from_value(json).unwrap();
+        assert_eq!(rewritten, legacy_block());
+        Ok(())
+    }
+
+    #[test]
+    fn into_dual_write_rejects_bad_inputs() -> Result<()> {
+        assert!(legacy_block().into_dual_write(group("g1", &[])).is_err());
+        assert!(
+            legacy_block()
+                .into_dual_write(group("g1", &[A, 42]))
+                .is_err()
+        );
+        assert!(
+            legacy_block()
+                .into_dual_write(group("g1", &[ID, A, B]))
+                .is_err()
+        );
+        assert!(
+            legacy_block_with(HashMap::new())
+                .into_dual_write(group("g1", &[A]))
+                .is_err()
+        );
+        assert!(
+            dual_write_block()?
+                .into_dual_write(group("g2", &[A]))
+                .is_err()
+        );
+        let mut split = legacy_block();
+        split.append_column_group(group("d1", &[A]))?;
+        assert!(split.into_dual_write(group("g2", &[B])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn check_detects_broken_dual_write() -> Result<()> {
+        let valid = dual_write_block()?;
+        valid.check_column_groups()?;
+
+        let mut location = valid.clone();
+        location.location = ("g1.parquet".to_string(), 2);
+        assert!(location.check_column_groups().is_err());
+
+        let mut file_size = valid.clone();
+        file_size.file_size += 1;
+        assert!(file_size.check_column_groups().is_err());
+
+        let mut bloom = valid.clone();
+        bloom.bloom_filter_index_location = None;
+        assert!(bloom.check_column_groups().is_err());
+
+        let mut bloom_size = valid.clone();
+        bloom_size.bloom_filter_index_size += 1;
+        assert!(bloom_size.check_column_groups().is_err());
+
+        let mut chunk = valid.clone();
+        chunk.col_metas.insert(B, col_metas(&[A])[&A].clone());
+        assert!(chunk.check_column_groups().is_err());
+
+        let mut missing = valid.clone();
+        missing.col_metas.remove(&A);
+        assert!(missing.check_column_groups().is_err());
+
+        let mut extra = valid;
+        extra.col_metas.extend(col_metas(&[42]));
+        assert!(extra.check_column_groups().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn append_to_dual_write_drops_the_legacy_fields() -> Result<()> {
+        let mut block = dual_write_block()?;
+        block.append_column_group(group("d2", &[B]))?;
+        assert!(!block.is_dual_write());
+        assert_eq!(served(&block), vec![
+            ("d0.parquet".to_string(), vec![ID]),
+            ("g1.parquet".to_string(), vec![A]),
+            ("d2.parquet".to_string(), vec![B]),
+        ]);
+        assert_eq!(block.location, ("d2.parquet".to_string(), 2));
+        assert!(block.col_metas.is_empty());
+        assert_eq!(block.bloom_filter_index_location, None);
+        assert_eq!(block.file_size, 100 + 10 + 10);
+        assert_eq!(block.bloom_filter_index_size, 7);
+        block.check_column_groups()
     }
 }

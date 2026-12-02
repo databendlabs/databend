@@ -24,10 +24,24 @@ async fn query(fixture: &TestFixture, sql: &str) -> anyhow::Result<String> {
 }
 
 /// A stream reports the same changes for a partial UPDATE, which writes a column group file of
-/// each changed block, as for an UPDATE that rewrites the whole blocks.
+/// each changed block, as for an UPDATE that rewrites the whole blocks, with or without
+/// dual-write.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_stream_on_partial_update() -> anyhow::Result<()> {
+    for dual_write in [false, true] {
+        assert_stream_on_partial_update(dual_write).await?;
+    }
+    Ok(())
+}
+
+async fn assert_stream_on_partial_update(dual_write: bool) -> anyhow::Result<()> {
     let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
+    fixture
+        .execute_command(&format!(
+            "set enable_partial_update_dual_write = {}",
+            u8::from(dual_write)
+        ))
+        .await?;
     for (table, options) in [("t", "enable_partial_update = true"), ("t_ref", "")] {
         for sql in [
             format!(
