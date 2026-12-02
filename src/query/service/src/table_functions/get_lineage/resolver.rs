@@ -24,10 +24,8 @@ use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::infer_table_schema;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
-use databend_common_meta_app::schema::DYNAMIC_TABLE_ENGINE;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_ENGINE;
 use databend_common_meta_app::schema::TableIdToName;
-use databend_common_meta_app::schema::is_dynamic_table_engine;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_sql::Planner;
 use databend_common_sql::planner::NameResolutionContext;
@@ -129,14 +127,12 @@ impl ObjectResolver {
             ObjectDomain::Table => LineageObjectType::Table,
             ObjectDomain::View => LineageObjectType::View,
             ObjectDomain::MaterializedView => LineageObjectType::MaterializedView,
-            ObjectDomain::DynamicTable => LineageObjectType::DynamicTable,
             ObjectDomain::Column => {
                 let (catalog, database, table_name) = parse_object_name(&self.ctx, value)?;
                 for expected in [
                     LineageObjectType::Table,
                     LineageObjectType::View,
                     LineageObjectType::MaterializedView,
-                    LineageObjectType::DynamicTable,
                 ] {
                     if let Some(table) = self
                         .resolve_table_by_name(&catalog, &database, &table_name, expected, None)
@@ -346,9 +342,7 @@ impl ObjectResolver {
                 };
                 Some(Arc::new(definition.data.logical_schema))
             }
-            LineageObjectType::Table
-            | LineageObjectType::DynamicTable
-            | LineageObjectType::Stage => Some(table.schema()),
+            LineageObjectType::Table | LineageObjectType::Stage => Some(table.schema()),
         };
         Ok(Some(ResolvedObject {
             object_type,
@@ -420,9 +414,6 @@ fn matches_expected_type(table: &dyn Table, expected: LineageObjectType) -> bool
         LineageObjectType::MaterializedView => {
             !table.is_temp() && is_materialized_view_engine(table.engine())
         }
-        LineageObjectType::DynamicTable => {
-            !table.is_temp() && is_dynamic_table_engine(table.engine())
-        }
         LineageObjectType::Table => is_lineage_table_endpoint(table.engine(), table.is_temp()),
         LineageObjectType::Stage => false,
     }
@@ -433,7 +424,6 @@ fn is_lineage_table_endpoint(engine: &str, is_temporary: bool) -> bool {
         && ![
             VIEW_ENGINE,
             MATERIALIZED_VIEW_ENGINE,
-            DYNAMIC_TABLE_ENGINE,
             STREAM_ENGINE,
             "MEMORY",
         ]
@@ -511,7 +501,7 @@ mod tests {
         for engine in ["FUSE", "ICEBERG", "PAIMON"] {
             assert!(is_lineage_table_endpoint(engine, false), "engine={engine}");
         }
-        for engine in [VIEW_ENGINE, DYNAMIC_TABLE_ENGINE, STREAM_ENGINE, "MEMORY"] {
+        for engine in [VIEW_ENGINE, STREAM_ENGINE, "MEMORY"] {
             assert!(!is_lineage_table_endpoint(engine, false), "engine={engine}");
         }
         assert!(!is_lineage_table_endpoint("FUSE", true));

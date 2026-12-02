@@ -26,7 +26,6 @@ use databend_common_expression::TableSchema;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::schema::CatalogType;
-use databend_common_meta_app::schema::is_dynamic_table_engine;
 use log::warn;
 
 use crate::BindContext;
@@ -90,7 +89,6 @@ pub enum QueryLineageKind {
     Dml,
     CreateView,
     CreateMaterializedView,
-    CreateDynamicTable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -132,9 +130,6 @@ pub enum QueryLineageRelationKind {
     /// A materialized view is a Fuse table with a persisted logical schema. Reads stop at
     /// its logical columns, like a view, but it is addressed by id like a table.
     MaterializedView,
-    /// A dynamic table is a Fuse table that a stored query fully defines, like a materialized
-    /// view. Its columns are the table schema, so it is addressed by id like a table.
-    DynamicTable,
     Stage,
 }
 
@@ -235,7 +230,6 @@ impl Plan {
             Plan::CreateTable(plan) => plan.as_select.as_deref(),
             Plan::CreateView(plan) => plan.query_plan.as_deref(),
             Plan::CreateMaterializedView(plan) => Some(plan.query_plan.as_ref()),
-            Plan::CreateDynamicTable(plan) => plan.table_plan.as_select.as_deref(),
             Plan::Insert(plan) => match &plan.source {
                 InsertInputSource::SelectPlan(query) => Some(query.as_ref()),
                 _ => None,
@@ -303,29 +297,6 @@ impl Plan {
         let lineage = RelationLineage::from_query_plan(self, target_bindings)?;
         Ok(QueryLineage::from_relation_lineage(
             QueryLineageKind::CreateMaterializedView,
-            lineage,
-        ))
-    }
-
-    /// Extract CREATE DYNAMIC TABLE lineage from the stored definition of a dynamic table,
-    /// using its current object identity and table schema.
-    pub fn query_lineage_for_dynamic_table(
-        &self,
-        target_relation: QueryLineageRelation,
-        schema: &TableSchema,
-    ) -> Result<QueryLineage> {
-        if target_relation.kind != QueryLineageRelationKind::DynamicTable {
-            return Err(ErrorCode::Internal(
-                "Dynamic table lineage target must have DYNAMIC_TABLE relation kind".to_string(),
-            ));
-        }
-
-        let extractor = RelationExtractor::new(self);
-        let target_bindings =
-            extractor.query_output_targets(self, target_relation, schema.fields())?;
-        let lineage = RelationLineage::from_query_plan(self, target_bindings)?;
-        Ok(QueryLineage::from_relation_lineage(
-            QueryLineageKind::CreateDynamicTable,
             lineage,
         ))
     }
@@ -494,26 +465,6 @@ impl<'a> RelationExtractor<'a> {
                     plan.schema.fields(),
                 )?;
                 (QueryLineageKind::Ctas, target_bindings)
-            }
-            Plan::CreateDynamicTable(plan) => {
-                let table_plan = &plan.table_plan;
-                let Some(select_plan) = table_plan.as_select.as_deref() else {
-                    return Ok(None);
-                };
-                let target_bindings = self.query_output_targets(
-                    select_plan,
-                    QueryLineageRelation {
-                        catalog: table_plan.catalog.clone(),
-                        database: table_plan.database.clone(),
-                        name: table_plan.table.clone(),
-                        // The target does not have an object id until CREATE succeeds.
-                        id: None,
-                        catalog_type: Some(CatalogType::Default),
-                        kind: QueryLineageRelationKind::DynamicTable,
-                    },
-                    table_plan.schema.fields(),
-                )?;
-                (QueryLineageKind::CreateDynamicTable, target_bindings)
             }
             Plan::CreateView(plan) => {
                 let Some(query_plan) = plan.query_plan.as_deref() else {
@@ -1286,15 +1237,6 @@ fn relation_info_from_table_index(
         return Ok(None);
     }
     let catalog_type = table_info.catalog_info.catalog_type();
-    // A dynamic table is its own lineage object type, so reads of it must name the same
-    // endpoint that its CREATE DYNAMIC TABLE edge targets.
-    let kind = if kind == QueryLineageRelationKind::Table
-        && is_dynamic_table_engine(table_info.engine())
-    {
-        QueryLineageRelationKind::DynamicTable
-    } else {
-        kind
-    };
     // External catalog ids are runtime identities rather than stable Databend metadata ids.
     // Name-address their objects and columns across history batches.
     let table_id = match catalog_type {
@@ -1353,11 +1295,6 @@ fn query_plan(plan: &Plan) -> Result<&Plan> {
             ErrorCode::Internal("Create view lineage extraction expects query plan".to_string())
         }),
         Plan::CreateMaterializedView(plan) => Ok(plan.query_plan.as_ref()),
-        Plan::CreateDynamicTable(plan) => plan.table_plan.as_select.as_deref().ok_or_else(|| {
-            ErrorCode::Internal(
-                "Create dynamic table lineage extraction expects as_select".to_string(),
-            )
-        }),
         Plan::Insert(plan) => match &plan.source {
             InsertInputSource::SelectPlan(query) => Ok(query),
             _ => Err(ErrorCode::Internal(
@@ -1452,8 +1389,6 @@ mod tests {
     use std::sync::Arc;
 
     use databend_common_ast::ast::Engine;
-    use databend_common_ast::ast::TargetLag;
-    use databend_common_ast::ast::WarehouseOptions;
     use databend_common_catalog::plan::StreamColumn;
     use databend_common_catalog::plan::StreamColumnType;
     use databend_common_catalog::table::Table;
@@ -1484,7 +1419,6 @@ mod tests {
     use crate::Visibility;
     use crate::plans::CopyIntoTableMode;
     use crate::plans::CopyIntoTablePlan;
-    use crate::plans::CreateDynamicTablePlan;
     use crate::plans::CreateTablePlan;
     use crate::plans::EvalScalar;
     use crate::plans::Filter;
@@ -1918,53 +1852,6 @@ mod tests {
 
         assert_eq!(lineage.kind, QueryLineageKind::Ctas);
         assert_query_source_columns(&lineage, "dst", "x", &["src.a", "src.b"]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_dynamic_table_lineage_from_plan() -> Result<()> {
-        // Simulates: CREATE DYNAMIC TABLE dt AS SELECT a AS x FROM src
-        let metadata = MetadataRef::new(RwLock::new(Metadata::default()));
-        let table_index = add_fake_table(&metadata, 10, "src", &["a"]);
-        let a = column_index(&metadata, table_index, "a");
-        let query = query_plan(metadata.clone(), scan_expr(&metadata, table_index), vec![
-            binding(a, "x", Some(table_index)),
-        ]);
-        let mut table_plan = create_table_plan("dt", &["x"], Some(query));
-        table_plan.engine = Engine::DynamicTable;
-        let plan = Plan::CreateDynamicTable(Box::new(CreateDynamicTablePlan {
-            table_plan,
-            as_query: "SELECT a AS x FROM src".to_string(),
-            target_lag: TargetLag::Manual,
-            warehouse_opts: WarehouseOptions { warehouse: None },
-        }));
-
-        let lineage = plan
-            .query_lineage()?
-            .expect("CREATE DYNAMIC TABLE should have lineage");
-
-        assert_eq!(lineage.kind, QueryLineageKind::CreateDynamicTable);
-        assert_eq!(
-            lineage.targets[0].relation.kind,
-            QueryLineageRelationKind::DynamicTable
-        );
-        assert_query_source_columns(&lineage, "dt", "x", &["src.a"]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_dynamic_table_read_uses_dynamic_table_endpoint() -> Result<()> {
-        let metadata = MetadataRef::new(RwLock::new(Metadata::default()));
-        let table_index = add_fake_table_with_engine(&metadata, 10, "dt", &["x"], "DYNAMIC_TABLE");
-        let relation = relation_info_from_table_index(
-            &metadata.read(),
-            table_index,
-            QueryLineageRelationKind::Table,
-        )?
-        .expect("a dynamic table is a lineage source");
-
-        assert_eq!(relation.kind, QueryLineageRelationKind::DynamicTable);
-        assert_eq!(relation.id, Some(10));
         Ok(())
     }
 

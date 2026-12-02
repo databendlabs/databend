@@ -1,30 +1,20 @@
-# The legacy suite creates one View, one materialized view and one dynamic table through the
-# lineage-disabled node.
+# The legacy suite creates one View and one materialized view through the lineage-disabled node.
 # Regular setup objects already have their original definition edges and are omitted from
 # incremental refresh output.
 query I
 SELECT count(*)
 FROM system_history.lineage_history
 WHERE target_database = 'lineage_history_legacy'
-  AND target_name IN ('legacy_view', 'legacy_mv', 'legacy_dt')
-  AND lineage_kind IN ('CREATE_VIEW', 'CREATE_MATERIALIZED_VIEW', 'CREATE_DYNAMIC_TABLE')
+  AND target_name IN ('legacy_view', 'legacy_mv')
+  AND lineage_kind IN ('CREATE_VIEW', 'CREATE_MATERIALIZED_VIEW')
 ----
 0
 
-# setup/08 and setup/10 leave other_mv, other_dt, view_dt and join_dt bound to a source that was
-# dropped and recreated under the same name, as a table or as a view. Their stored queries now
-# bind a different table id, so REFRESH must not re-point the edges. star_dt and drift_dt keep
-# their sources, but their `SELECT *` definitions no longer yield writable outputs for their
-# columns, by count or by type, so REFRESH must not remap them.
+# setup/08 leaves other_mv bound to a source that was dropped and recreated under the same name.
+# Its stored query now resolves to a different table id, so REFRESH must not re-point the edge.
 query TTTTTIIIT rowsort
 REFRESH LINEAGE FOR ALL VIEWS DRY RUN
 ----
-DYNAMIC_TABLE default lineage_history_dt drift_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
-DYNAMIC_TABLE default lineage_history_dt join_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
-DYNAMIC_TABLE default lineage_history_dt other_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
-DYNAMIC_TABLE default lineage_history_dt star_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
-DYNAMIC_TABLE default lineage_history_dt view_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
-DYNAMIC_TABLE default lineage_history_legacy legacy_dt DRY_RUN 1 1 0 NULL
 MATERIALIZED_VIEW default lineage_history_legacy legacy_mv DRY_RUN 1 1 0 NULL
 MATERIALIZED_VIEW default lineage_history_mv other_mv SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 VIEW default lineage_history_legacy legacy_view DRY_RUN 1 1 0 NULL
@@ -32,12 +22,6 @@ VIEW default lineage_history_legacy legacy_view DRY_RUN 1 1 0 NULL
 query TTTTTIIIT rowsort
 REFRESH LINEAGE FOR ALL VIEWS
 ----
-DYNAMIC_TABLE default lineage_history_dt drift_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
-DYNAMIC_TABLE default lineage_history_dt join_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
-DYNAMIC_TABLE default lineage_history_dt other_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
-DYNAMIC_TABLE default lineage_history_dt star_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
-DYNAMIC_TABLE default lineage_history_dt view_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
-DYNAMIC_TABLE default lineage_history_legacy legacy_dt REFRESHED 1 1 0 NULL
 MATERIALIZED_VIEW default lineage_history_legacy legacy_mv REFRESHED 1 1 0 NULL
 MATERIALIZED_VIEW default lineage_history_mv other_mv SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 VIEW default lineage_history_legacy legacy_view REFRESHED 1 1 0 NULL
