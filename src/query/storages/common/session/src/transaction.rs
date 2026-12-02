@@ -559,11 +559,6 @@ impl TxnManager {
         std::mem::take(&mut self.txn_buffer.need_purge_files)
     }
 
-    /// Whether this transaction buffers a write to the table, which then commits with it.
-    pub fn has_buffered_table_write(&self, table_id: u64) -> bool {
-        self.txn_buffer.mutated_tables.contains_key(&table_id)
-    }
-
     pub fn defer_lineage_logs(&mut self, logs: impl IntoIterator<Item = String>) {
         self.txn_buffer.lineage_logs.extend(logs);
     }
@@ -694,37 +689,6 @@ mod tests {
         txn_mgr.defer_lineage_logs(["second".to_string()]);
         assert_eq!(txn_mgr.take_lineage_logs(), vec!["first", "second"]);
         assert!(txn_mgr.take_lineage_logs().is_empty());
-    }
-
-    #[test]
-    fn test_buffered_table_write_tracks_mutated_tables() {
-        let tenant = Tenant::new_literal("tenant");
-        let mut table_info = TableInfo::default();
-        table_info.ident.table_id = 7;
-        table_info.ident.seq = 1;
-        let req = UpdateMultiTableMetaReq {
-            update_table_metas: vec![(
-                UpdateTableMetaReq {
-                    table_id: 7,
-                    seq: MatchSeq::Exact(1),
-                    new_table_meta: table_info.meta.clone(),
-                    base_snapshot_location: None,
-                    lvt_check: None,
-                },
-                table_info,
-            )],
-            ..Default::default()
-        };
-
-        let txn_mgr = TxnManager::init();
-        let mut txn_mgr = txn_mgr.lock();
-        txn_mgr.begin();
-        assert!(!txn_mgr.has_buffered_table_write(7));
-        txn_mgr.update_multi_table_meta(&tenant, req).unwrap();
-        assert!(txn_mgr.has_buffered_table_write(7));
-        assert!(!txn_mgr.has_buffered_table_write(8));
-        txn_mgr.clear();
-        assert!(!txn_mgr.has_buffered_table_write(7));
     }
 
     #[test]

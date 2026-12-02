@@ -28,7 +28,6 @@ use databend_common_sql::QueryLineageColumn;
 use databend_common_sql::QueryLineageKind;
 use databend_common_sql::QueryLineageRelation;
 use databend_common_sql::QueryLineageRelationKind;
-use databend_storages_common_session::TxnManager;
 use databend_storages_common_table_meta::table_id_ranges::is_temp_table_id;
 use log::info;
 use log::warn;
@@ -183,11 +182,12 @@ pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
         let mut deferred = Vec::new();
         let mut published = Vec::new();
         for edge in build_semantic_edges(lineage) {
-            // A write buffered in the session transaction reaches its table only when the
+            // A write to a table of the default catalog reaches the table only when the session
             // transaction commits, so keep its lineage, with this statement's process, until then;
-            // a rollback discards it. Other targets, e.g. a stage or an external catalog table,
-            // are written independently of the session transaction and keep their lineage.
-            let in_txn = is_buffered_in_txn(&txn_mgr, &edge.target);
+            // a rollback discards it. This holds for a write that changes nothing as well. Other
+            // targets, e.g. a stage or an external catalog table, are written independently of
+            // the session transaction and keep their lineage.
+            let in_txn = txn_mgr.is_active() && commits_with_session_txn(&edge.target);
             match serialize_upsert_edge(edge, process.clone()) {
                 Ok(json) if in_txn => deferred.push(json),
                 Ok(json) => published.push(json),
@@ -204,13 +204,10 @@ pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
     }
 }
 
-/// Whether the write to `target` is buffered in the active session transaction.
-fn is_buffered_in_txn(txn_mgr: &TxnManager, target: &LineageEndpoint) -> bool {
-    txn_mgr.is_active()
-        && target.catalog_type == Some("DEFAULT")
-        && target
-            .id
-            .is_some_and(|table_id| txn_mgr.has_buffered_table_write(table_id))
+/// Whether a write to `target` in an active transaction commits with it. Every table write of the
+/// default catalog goes through the session catalog, which buffers it in the transaction.
+fn commits_with_session_txn(target: &LineageEndpoint) -> bool {
+    target.catalog_type == Some("DEFAULT")
 }
 
 /// Publish lineage that a committed transaction deferred, see `log_query_lineage`.
@@ -703,6 +700,38 @@ mod tests {
         assert_eq!(entries[0].source.catalog_type, None);
         assert_eq!(entries[0].source.lineage_key, "STAGE::NAME::named_stage");
         assert_eq!(entries[0].column_lineage, None);
+    }
+
+    #[test]
+    fn test_only_default_catalog_targets_commit_with_session_txn() {
+        let target_of = |target| {
+            let lineage = lineage(
+                QueryLineageKind::Dml,
+                relation("src", Some(10)),
+                target,
+                vec![edge(1, "a", 1, "x")],
+            );
+            build_semantic_edges(lineage).pop().unwrap().target
+        };
+        let iceberg = QueryLineageRelation {
+            catalog: "iceberg_catalog".to_string(),
+            database: "db".to_string(),
+            name: "dst".to_string(),
+            id: None,
+            catalog_type: Some(CatalogType::Iceberg),
+            kind: QueryLineageRelationKind::Table,
+        };
+
+        assert!(commits_with_session_txn(&target_of(relation(
+            "dst",
+            Some(20)
+        ))));
+        assert!(!commits_with_session_txn(&target_of(relation_with_kind(
+            "stage",
+            None,
+            QueryLineageRelationKind::Stage
+        ))));
+        assert!(!commits_with_session_txn(&target_of(iceberg)));
     }
 
     #[test]

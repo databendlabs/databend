@@ -22,6 +22,7 @@ FROM system_history.lineage_history
 WHERE target_database = 'lineage_history_txn'
 ----
 commit_dst DML 1
+empty_kept_dst DML 1
 kept_dst DML 1
 
 # Stage exports and the Iceberg write took effect and keep their lineage after a rollback or a
