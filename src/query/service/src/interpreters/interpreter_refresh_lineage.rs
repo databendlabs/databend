@@ -25,24 +25,30 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataSchema;
 use databend_common_expression::FromData;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_app::schema::DatabaseType;
+use databend_common_meta_app::schema::is_dynamic_table_engine;
 use databend_common_meta_app::schema::is_materialized_view_engine;
+use databend_common_pipeline_transforms::blocks::build_cast_exprs;
 use databend_common_sql::DefinitionScope;
 use databend_common_sql::Planner;
 use databend_common_sql::QueryLineage;
 use databend_common_sql::QueryLineageRelation;
 use databend_common_sql::QueryLineageRelationKind;
+use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::RefreshLineagePlan;
 use databend_common_sql::plans::RefreshLineageSelector;
 use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_enterprise_materialized_view::get_materialized_view_handler;
+use databend_storages_common_table_meta::table::OPT_KEY_AS_QUERY;
 use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
+use databend_storages_common_table_meta::table::OPT_KEY_SOURCE_TABLE_IDS;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::LineageEdgeIdentity;
@@ -61,18 +67,23 @@ use crate::table_functions::LineageEdgeReader;
 use crate::table_functions::RawLineageEdge;
 
 const DEFAULT_CATALOG: &str = "default";
+const INVALID_SOURCE_BINDING_REASON: &str =
+    "source table was dropped or replaced; existing lineage kept";
+const INVALID_OUTPUT_COLUMNS_REASON: &str =
+    "definition output no longer matches the table columns; existing lineage kept";
 
 pub struct RefreshLineageInterpreter {
     ctx: Arc<QueryContext>,
     plan: RefreshLineagePlan,
 }
 
-/// Both object kinds define themselves by a stored query, so REFRESH LINEAGE handles them
+/// These object kinds define themselves by a stored query, so REFRESH LINEAGE handles them
 /// together and only differs in how the target is described.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewKind {
     View,
     MaterializedView,
+    DynamicTable,
 }
 
 impl ViewKind {
@@ -80,6 +91,7 @@ impl ViewKind {
         match self {
             Self::View => "VIEW",
             Self::MaterializedView => "MATERIALIZED_VIEW",
+            Self::DynamicTable => "DYNAMIC_TABLE",
         }
     }
 
@@ -87,6 +99,7 @@ impl ViewKind {
         match self {
             Self::View => "CREATE_VIEW",
             Self::MaterializedView => "CREATE_MATERIALIZED_VIEW",
+            Self::DynamicTable => "CREATE_DYNAMIC_TABLE",
         }
     }
 
@@ -94,6 +107,7 @@ impl ViewKind {
         match self {
             Self::View => QueryLineageRelationKind::View,
             Self::MaterializedView => QueryLineageRelationKind::MaterializedView,
+            Self::DynamicTable => QueryLineageRelationKind::DynamicTable,
         }
     }
 
@@ -101,6 +115,7 @@ impl ViewKind {
         match self {
             Self::View => engine.eq_ignore_ascii_case(VIEW_ENGINE),
             Self::MaterializedView => is_materialized_view_engine(engine),
+            Self::DynamicTable => is_dynamic_table_engine(engine),
         }
     }
 }
@@ -111,16 +126,18 @@ struct ViewEntry {
     name: String,
     table_id: u64,
     created_on: i64,
-    /// The stored definition: the View query, or the original (logical) query of a
-    /// materialized view.
+    /// The stored definition: the View query, the original (logical) query of a materialized
+    /// view, or the AS query of a dynamic table.
     query: Option<String>,
     definition_scope: DefinitionScope,
-    /// Persisted logical output schema; only materialized views have one.
+    /// Persisted output schema: the logical schema of a materialized view or the table schema of
+    /// a dynamic table. Views have none.
     logical_schema: Option<TableSchema>,
-    /// The source table id a materialized view is bound to. The stored query names the source,
-    /// but the binding is by id; if the two disagree the view is invalid and lineage must not be
-    /// re-pointed at whatever table currently owns the name.
-    source_table_id: Option<u64>,
+    /// The source table ids a materialized view or a dynamic table is bound to. The stored query
+    /// names the sources, but the binding is by id; if the two disagree the object is invalid
+    /// and lineage must not be re-pointed at whatever table currently owns the name. Empty when
+    /// the object has no id binding.
+    source_table_ids: BTreeSet<u64>,
 }
 
 enum ViewLineageOutcome {
@@ -223,6 +240,8 @@ impl RefreshLineageInterpreter {
                     ViewKind::View
                 } else if is_materialized_view_engine(table.engine()) {
                     ViewKind::MaterializedView
+                } else if is_dynamic_table_engine(table.engine()) {
+                    ViewKind::DynamicTable
                 } else {
                     continue;
                 };
@@ -230,14 +249,25 @@ impl RefreshLineageInterpreter {
                 if table_info.db_type != DatabaseType::NormalDB {
                     continue;
                 }
-                let (query, logical_schema, source_table_id) = match kind {
-                    ViewKind::View => (table_info.meta.options.get(QUERY).cloned(), None, None),
+                let options = &table_info.meta.options;
+                let (query, logical_schema, source_table_ids) = match kind {
+                    ViewKind::View => (options.get(QUERY).cloned(), None, BTreeSet::new()),
+                    ViewKind::DynamicTable => (
+                        options.get(OPT_KEY_AS_QUERY).cloned(),
+                        Some(table_info.meta.schema.as_ref().clone()),
+                        options
+                            .get(OPT_KEY_SOURCE_TABLE_IDS)
+                            .into_iter()
+                            .flat_map(|ids| ids.split(','))
+                            .filter_map(|id| id.parse::<u64>().ok())
+                            .collect(),
+                    ),
                     ViewKind::MaterializedView => {
-                        let source_table_id = table_info
-                            .meta
-                            .options
+                        let source_table_ids = options
                             .get(OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID)
-                            .and_then(|id| id.parse::<u64>().ok());
+                            .and_then(|id| id.parse::<u64>().ok())
+                            .into_iter()
+                            .collect();
                         match get_materialized_view_handler()
                             .get_mv_definition(catalog, &tenant, table_info.ident.table_id)
                             .await?
@@ -245,9 +275,9 @@ impl RefreshLineageInterpreter {
                             Some(definition) => (
                                 Some(definition.data.original_query),
                                 Some(definition.data.logical_schema),
-                                source_table_id,
+                                source_table_ids,
                             ),
-                            None => (None, None, source_table_id),
+                            None => (None, None, source_table_ids),
                         }
                     }
                 };
@@ -260,7 +290,7 @@ impl RefreshLineageInterpreter {
                     definition_scope: DefinitionScope::from_stored_options(table_info.options()),
                     query,
                     logical_schema,
-                    source_table_id,
+                    source_table_ids,
                 });
             }
         }
@@ -312,6 +342,47 @@ impl RefreshLineageInterpreter {
                 }
                 lineage
             }
+            ViewKind::DynamicTable => {
+                let schema = view.logical_schema.as_ref().ok_or_else(|| {
+                    ErrorCode::Internal(format!(
+                        "DYNAMIC_TABLE '{}.{}' has no stored schema",
+                        view.database, view.name
+                    ))
+                })?;
+                // Compare every table the definition binds, as REFRESH DYNAMIC TABLE does. Lineage
+                // sources alone miss tables behind a same-name view and tables that contribute no
+                // output column, such as a join-only source.
+                let Plan::Query {
+                    metadata,
+                    bind_context,
+                    ..
+                } = &query_plan
+                else {
+                    return Err(ErrorCode::Internal(format!(
+                        "DYNAMIC_TABLE '{}.{}' definition is not a query",
+                        view.database, view.name
+                    )));
+                };
+                if metadata.read().source_table_ids() != view.source_table_ids {
+                    return Ok(ViewLineageOutcome::InvalidSourceBinding(
+                        INVALID_SOURCE_BINDING_REASON.to_string(),
+                    ));
+                }
+                // Output columns map to table columns by position. A source schema change can
+                // shift the outputs of the stored definition, e.g. `SELECT *` after
+                // `ADD COLUMN ... FIRST`. Accept the outputs only if REFRESH DYNAMIC TABLE could
+                // write them: the same count, and each castable as the write path casts it.
+                // Otherwise the stored data still comes from the original columns.
+                let writable = bind_context.columns.len() == schema.fields().len()
+                    && build_cast_exprs(query_plan.schema(), Arc::new(DataSchema::from(schema)))
+                        .is_ok();
+                if !writable {
+                    return Ok(ViewLineageOutcome::InvalidSourceBinding(
+                        INVALID_OUTPUT_COLUMNS_REASON.to_string(),
+                    ));
+                }
+                query_plan.query_lineage_for_dynamic_table(target, schema)?
+            }
         };
 
         let current = catalog
@@ -335,15 +406,21 @@ impl RefreshLineageInterpreter {
     /// a different table (the source was dropped and recreated under the same name), the view is
     /// permanently invalid and its lineage must keep pointing at the original binding.
     fn invalid_source_binding(view: &ViewEntry, lineage: &QueryLineage) -> Option<String> {
-        let bound_id = view.source_table_id?;
+        if view.source_table_ids.is_empty() {
+            return None;
+        }
         let resolves_elsewhere = lineage
             .targets
             .iter()
             .flat_map(|target| target.sources.iter())
             .filter(|source| source.relation.kind == QueryLineageRelationKind::Table)
-            .any(|source| source.relation.id != Some(bound_id));
-        resolves_elsewhere
-            .then(|| "source table was dropped or replaced; existing lineage kept".to_string())
+            .any(|source| {
+                !source
+                    .relation
+                    .id
+                    .is_some_and(|id| view.source_table_ids.contains(&id))
+            });
+        resolves_elsewhere.then(|| INVALID_SOURCE_BINDING_REASON.to_string())
     }
 
     fn existing_edge(kind: ViewKind, edge: &RawLineageEdge) -> Option<ExistingLineageEdge> {
@@ -432,6 +509,7 @@ impl RefreshLineageInterpreter {
             match view.kind {
                 ViewKind::View => "VIEW",
                 ViewKind::MaterializedView => "MATERIALIZED VIEW",
+                ViewKind::DynamicTable => "DYNAMIC TABLE",
             },
             quote(DEFAULT_CATALOG),
             quote(&view.database),

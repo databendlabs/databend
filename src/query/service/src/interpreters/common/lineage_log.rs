@@ -389,6 +389,7 @@ fn lineage_kind_name(kind: QueryLineageKind) -> &'static str {
         QueryLineageKind::Dml => "DML",
         QueryLineageKind::CreateView => "CREATE_VIEW",
         QueryLineageKind::CreateMaterializedView => "CREATE_MATERIALIZED_VIEW",
+        QueryLineageKind::CreateDynamicTable => "CREATE_DYNAMIC_TABLE",
     }
 }
 
@@ -397,6 +398,7 @@ fn object_type_name(kind: &QueryLineageRelationKind) -> &'static str {
         QueryLineageRelationKind::Table => "TABLE",
         QueryLineageRelationKind::View => "VIEW",
         QueryLineageRelationKind::MaterializedView => "MATERIALIZED_VIEW",
+        QueryLineageRelationKind::DynamicTable => "DYNAMIC_TABLE",
         QueryLineageRelationKind::Stage => "STAGE",
     }
 }
@@ -424,6 +426,7 @@ fn endpoint_from_relation(
     // it back restores it, while dropping and recreating the source under the same name
     // invalidates the view permanently. An id-addressed edge follows the binding exactly,
     // whereas a name-addressed one would report a false active edge in the recreate case.
+    // Dynamic tables pin their sources by table id the same way.
     let relation_id = if relation.catalog_type != Some(CatalogType::Default)
         || kind == QueryLineageKind::CreateView && is_source
     {
@@ -459,8 +462,8 @@ fn endpoint_from_relation(
 fn column_address_kind(endpoint: &LineageEndpoint) -> &'static str {
     // View output column ids are query-plan ordinals rather than stable schema ids. Keep view
     // columns name-addressed even though the view object itself has a stable table id.
-    // Materialized view columns come from a persisted, immutable logical schema, so they are
-    // id-addressed like table columns.
+    // Materialized view columns come from a persisted, immutable logical schema, and dynamic
+    // table columns are its table schema, so both are id-addressed like table columns.
     if endpoint.object_type == "VIEW" || endpoint.address_kind == "NAME" {
         "NAME"
     } else {
