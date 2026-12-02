@@ -908,29 +908,27 @@ impl SubqueryDecorrelatorOptimizer {
                             )?)));
                         }
 
-                        let mut funcs = Vec::with_capacity(values.len());
-                        for value in values.into_iter() {
-                            let scalar_value = ScalarExpr::ConstantExpr(ConstantExpr {
-                                span: subquery.span,
-                                value,
+                        let mut or_func = None;
+                        for value in values {
+                            let eq: ScalarExpr =
+                                FunctionCall::new(subquery.span, "eq", vec![], vec![
+                                    *child_expr.clone(),
+                                    ScalarExpr::ConstantExpr(ConstantExpr {
+                                        span: subquery.span,
+                                        value,
+                                    }),
+                                ])?
+                                .into();
+                            or_func = Some(match or_func {
+                                None => eq,
+                                Some(acc) => {
+                                    FunctionCall::new(subquery.span, "or", vec![], vec![acc, eq])?
+                                        .into()
+                                }
                             });
-                            let func = ScalarExpr::FunctionCall(FunctionCall::new(
-                                subquery.span,
-                                "eq".to_string(),
-                                vec![],
-                                vec![*child_expr.clone(), scalar_value],
-                            )?);
-                            funcs.push(func);
                         }
-                        let mut funcs = funcs.into_iter();
-                        let first = funcs.next().unwrap();
-                        let or_func = funcs.try_fold(first, |acc, func| -> Result<ScalarExpr> {
-                            Ok(
-                                FunctionCall::new(subquery.span, "or", vec![], vec![acc, func])?
-                                    .into(),
-                            )
-                        })?;
-                        return Ok(Some(or_func));
+                        // `values` is not empty, so `or_func` is set.
+                        return Ok(or_func);
                     }
                     _ => {}
                 }

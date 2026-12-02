@@ -1068,11 +1068,9 @@ mod tests {
     }
 
     fn comparison(left: ScalarExpr, op: ComparisonOp, right: ScalarExpr) -> ScalarExpr {
-        FunctionCall::new(None, op.to_func_name().to_string(), vec![], vec![
-            left, right,
-        ])
-        .unwrap()
-        .into()
+        FunctionCall::new(None, op.to_func_name(), vec![], vec![left, right])
+            .unwrap()
+            .into()
     }
 
     fn filter(column: &ScalarExpr, op: ComparisonOp, value: Scalar) -> ScalarExpr {
