@@ -21,7 +21,6 @@ use databend_common_ast::ast::Engine;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::table::Table;
-use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRefExt;
@@ -94,6 +93,7 @@ use log::info;
 
 use crate::interpreters::InsertInterpreter;
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::lineage_enabled;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_count_min_sketch_error_rate;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_frequency_columns;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_histogram_algorithm;
@@ -644,7 +644,7 @@ impl CreateTableInterpreter {
             orphan_table_name: reply.orphan_table_name.clone(),
         };
         catalog.commit_table_meta(commit_req).await?;
-        if GlobalConfig::instance().lineage.enabled() {
+        if lineage_enabled() {
             // A clone copies the source as of one snapshot, so it is recorded as CTAS. The
             // published schema is that snapshot's, which is what the target columns hold.
             let relation = |database: &str, name: &str, id| QueryLineageRelation {

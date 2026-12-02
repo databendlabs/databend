@@ -177,6 +177,12 @@ struct ColumnIdentity {
 }
 
 pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
+    // A diagnostic execution such as EXPLAIN PERF records no lineage for what it runs, including
+    // the statements nested under it.
+    if ctx.is_lineage_suppressed() {
+        return;
+    }
+
     if let Some(lineage) = ctx.get_query_lineage() {
         let process = LineageProcessMetadata {
             // Successful lineage logging runs after log_query_finished, so this is the query
@@ -235,12 +241,6 @@ pub fn log_lineage_object_deletion(ctx: &Arc<QueryContext>, object_id: u64) {
 
 pub(crate) fn lineage_enabled() -> bool {
     GlobalConfig::instance().lineage.enabled()
-}
-
-/// Whether a statement that `ctx` runs as a query of its own, e.g. a statement of a script, a
-/// procedure, or a task, captures lineage. Its lineage metadata is only prepared in that case.
-pub(crate) fn lineage_enabled_for_nested(ctx: &QueryContext) -> bool {
-    lineage_enabled() && !ctx.is_lineage_suppressed()
 }
 
 #[cfg(test)]

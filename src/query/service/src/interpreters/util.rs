@@ -39,7 +39,7 @@ use itertools::Itertools;
 use crate::interpreters::InterpreterFactory;
 use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
-use crate::interpreters::common::lineage_enabled_for_nested;
+use crate::interpreters::common::lineage_enabled;
 use crate::interpreters::interpreter::attach_query_hash;
 use crate::interpreters::interpreter::auto_commit_if_not_allowed_in_transaction;
 use crate::sessions::QueryContext;
@@ -171,30 +171,29 @@ impl Client for ScriptClient {
             .get_current_session()
             .create_query_context_with_cluster(self.ctx.get_cluster(), &BUILD_INFO, None)?;
         Self::inherit_query_ctx(&self.ctx, &ctx);
-        let capture_lineage = lineage_enabled_for_nested(&self.ctx);
         // A suppression covers every statement nested under it, e.g. in a procedure it calls.
         ctx.suppress_lineage(self.ctx.is_lineage_suppressed());
-        if capture_lineage {
+        if lineage_enabled() {
             ctx.attach_lineage_origin(Self::nested_lineage_origin(&self.ctx));
         }
 
         let mut planner = Planner::new(ctx.clone());
         let extras = planner.parse_sql(query)?;
-        if capture_lineage {
-            // The statement's lineage reports its own hash, as a top-level query does.
-            attach_query_hash(&ctx, &mut Some(extras.statement.clone()), query)?;
-        }
         auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
         let plan = planner.plan_stmt(&extras.statement, false).await?;
+        if lineage_enabled() {
+            // The statement's lineage reports its own hash, as a top-level query does.
+            attach_query_hash(&ctx, &mut Some(extras.statement), query)?;
+        }
 
         let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
         // Each script statement is a query of its own, so it emits its own lineage.
-        let hooks = if capture_lineage {
-            QueryFinishHooks::nested_with_hooks().with_lineage()
-        } else {
-            QueryFinishHooks::nested_with_hooks()
-        };
-        let stream = interpreter.execute_with_hooks(ctx.clone(), hooks).await?;
+        let stream = interpreter
+            .execute_with_hooks(
+                ctx.clone(),
+                QueryFinishHooks::nested_with_hooks().with_lineage(),
+            )
+            .await?;
         let blocks = stream.try_collect::<Vec<_>>().await?;
         let mut schema = plan.schema();
         if let Some(real_schema) = interpreter.get_dynamic_schema().await {
