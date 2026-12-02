@@ -24,8 +24,7 @@ use databend_common_expression::Column;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::PartialEvalPolicy;
-use databend_common_expression::Value;
-use databend_common_expression::try_vectorize_with_row_builder_3_arg;
+use databend_common_expression::try_vectorize_with_row_builder_4_arg;
 use databend_common_expression::types::map::KvPair;
 use databend_common_expression::types::*;
 use databend_common_expression::vectorize_with_builder_2_arg;
@@ -135,20 +134,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     >(
         "markov_generate",
         |_, _, _, _, _| FunctionDomain::MayThrow,
-        |model_arg, params_arg, seed, determinator, ctx| {
-            // The seed configures the whole call, as in the `obfuscate` table function: the
-            // determinator is what varies by row.
-            let Some(&seed) = seed.as_scalar() else {
-                let mut output = StringType::create_builder(ctx.num_rows, ctx.generics);
-                for _ in 0..ctx.num_rows {
-                    output.commit_row();
-                }
-                ctx.set_all_error(
-                    "`seed` parameter must be a scalar constant, not a column or expression",
-                );
-                return Value::Column(StringType::build_column(output));
-            };
-
+        |model_arg, params_arg, seed_arg, determinator, ctx| {
             // A constant model or constant parameters are read once for all the rows.
             let table = model_arg
                 .as_scalar()
@@ -157,15 +143,16 @@ pub fn register(registry: &mut FunctionRegistry) {
                 .as_scalar()
                 .and_then(|params| serde_json::from_str::<MarkovModelParameters>(params).ok());
 
-            try_vectorize_with_row_builder_3_arg::<
+            try_vectorize_with_row_builder_4_arg::<
                 ArrayType<GenericType<0>>,
                 StringType,
+                UInt64Type,
                 StringType,
                 StringType,
                 String,
             >(
                 PartialEvalPolicy::SkipInactiveRows,
-                |model, params_str, determinator, output, _| {
+                |model, params_str, seed, determinator, output, _| {
                     let table = match &table {
                         Some(table) => table.clone(),
                         None => ColumnTable::try_new(model.clone())
@@ -197,7 +184,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     output.put_str(std::str::from_utf8(&writer).unwrap());
                     Ok(())
                 },
-            )(model_arg, params_arg, determinator, ctx)
+            )(model_arg, params_arg, seed_arg, determinator, ctx)
         },
     );
 }

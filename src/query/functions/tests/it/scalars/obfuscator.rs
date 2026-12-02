@@ -80,9 +80,27 @@ fn test_markov_generate() {
         StringType::from_data(vec!["a", "b"]),
     )]);
 
-    // The seed configures the whole call, so a seed column is rejected.
-    run_ast(file, "markov_generate([1], '{}', s, 'abc')", &[(
-        "s",
-        UInt64Type::from_data(vec![1u64, 2, 3]),
-    )]);
+    // A model of order 1 over 'a' and 'b': every context, the beginning, 'a' or 'b', may go on
+    // with either. Its hashes are the CRC32 of each context code point, sorted.
+    let model = "[(2732478330::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32)), \
+                 (2959859860::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32)), \
+                 (4294967295::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32))]";
+    let params = r#"'{"order":1,"sliding_window_size":8}'"#;
+    // A seed column is read by row, also when the other arguments are constants.
+    run_ast(
+        file,
+        format!("markov_generate({model}, {params}, s, 'abcdefgh')"),
+        &[("s", UInt64Type::from_data(vec![0u64, 1, 2, 3]))],
+    );
+    run_ast(
+        file,
+        format!("markov_generate({model}, {params}, s, d)"),
+        &[
+            ("s", UInt64Type::from_data(vec![0u64, 1, 0, 1])),
+            (
+                "d",
+                StringType::from_data(vec!["abcdefgh", "abcdefgh", "abcdefgh", "abcdefgh"]),
+            ),
+        ],
+    );
 }
