@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use databend_common_base::runtime::GlobalIORuntime;
@@ -136,6 +137,48 @@ pub async fn write_data(
     Ok(())
 }
 
+/// Blocks whose build and upload take at least this long log their stage timings.
+const SLOW_BLOCK_WRITE: Duration = Duration::from_secs(1);
+
+/// The time each stage of building one block took, for the log of slow block writes.
+#[derive(Debug, Default)]
+pub struct BlockWriteTimings {
+    stages: Vec<(String, Duration)>,
+}
+
+impl BlockWriteTimings {
+    /// Adds `elapsed` to the stage `name`.
+    pub fn add(&mut self, name: &str, elapsed: Duration) {
+        match self.stages.iter_mut().find(|(stage, _)| stage == name) {
+            Some((_, total)) => *total += elapsed,
+            None => self.stages.push((name.to_string(), elapsed)),
+        }
+    }
+
+    /// Runs `f` and adds its time to the stage `name`.
+    pub fn time<T>(&mut self, name: &str, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = f();
+        self.add(name, start.elapsed());
+        result
+    }
+
+    fn total(&self) -> Duration {
+        self.stages.iter().map(|(_, elapsed)| *elapsed).sum()
+    }
+
+    /// `stage=milliseconds` of every stage, the longest first.
+    fn report(&self) -> String {
+        let mut stages = self.stages.iter().collect::<Vec<_>>();
+        stages.sort_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
+        stages
+            .iter()
+            .map(|(name, elapsed)| format!("{name}={}", elapsed.as_millis()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PendingBlockSerialization {
@@ -148,24 +191,60 @@ pub struct PendingBlockSerialization {
     pub(crate) granule_index_payloads: Vec<crate::io::granule_index::PendingGranuleIndexPayload>,
     pub(crate) column_hlls: Option<BlockHLLState>,
     pub(crate) column_top_n: Option<BlockTopN>,
+    pub(crate) timings: BlockWriteTimings,
 }
 
 impl PendingBlockSerialization {
     async fn write_down(self, dal: &Operator) -> Result<ExtendedBlockMeta> {
         let block_location = self.block_meta.location.0.clone();
+        let build = self.timings;
+        let mut upload = BlockWriteTimings::default();
+        let file_size = self.block_raw_data.len();
+
+        let start = Instant::now();
         BlockWriter::write_down_data_block(dal, self.block_raw_data, &block_location).await?;
+        upload.add("upload_data", start.elapsed());
+
+        let start = Instant::now();
         BlockWriter::write_down_indexes(dal, self.block_indexes).await?;
+        upload.add("upload_indexes", start.elapsed());
+
+        let start = Instant::now();
         BlockWriter::write_down_granule_index_state(dal, self.granule_index_state).await?;
         for payload in self.granule_index_payloads {
             write_data(payload.data, dal, &payload.location.0).await?;
         }
+        upload.add("upload_granule_index", start.elapsed());
+
+        let start = Instant::now();
+        let mut virtual_column_size = 0;
         let virtual_columns = if let Some(state) = self.virtual_column_state {
             let meta = state.draft_virtual_block_meta.virtual_columns.clone();
+            virtual_column_size = meta.as_ref().map_or(0, |meta| meta.virtual_column_size);
             BlockWriter::write_down_virtual_column_state(dal, Some(state)).await?;
             meta
         } else {
             None
         };
+        upload.add("upload_virtual_columns", start.elapsed());
+
+        if build.total() + upload.total() >= SLOW_BLOCK_WRITE {
+            log::info!(
+                event = "fuse.block_write_stages",
+                location = block_location,
+                rows = self.block_meta.row_count,
+                block_size = self.block_meta.block_size,
+                file_size,
+                virtual_column_size,
+                inverted_index_size = self.block_meta.inverted_index_size.unwrap_or(0),
+                bloom_index_size = self.block_meta.bloom_filter_index_size,
+                build_ms = build.total().as_millis() as u64,
+                upload_ms = upload.total().as_millis() as u64,
+                build_stages = build.report(),
+                upload_stages = upload.report();
+                "Block write stages"
+            );
+        }
         let draft_virtual_block_meta = match (virtual_columns, self.path_statistics) {
             (None, None) => None,
             (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
@@ -219,6 +298,7 @@ pub struct BlockBuilder {
 impl BlockBuilder {
     pub fn build<F>(&self, data_block: DataBlock, f: F) -> Result<BlockSerialization>
     where F: Fn(DataBlock, &ClusterStatsGenerator) -> Result<ClusterStatsState> {
+        let prepare_start = Instant::now();
         let partition_stats = self
             .cluster_stats_gen
             .extract_partition_stats(&data_block)?;
@@ -259,6 +339,7 @@ impl BlockBuilder {
             partition_stats,
         )?;
         let mut writer = FuseBlockWriter::create(options)?;
+        writer.add_timing("prepare", prepare_start.elapsed());
         writer.write(data_block)?;
         writer.finish()
     }

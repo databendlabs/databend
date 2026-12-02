@@ -81,6 +81,7 @@ pub use write::BlockColumnSketchesBuilder;
 pub use write::BlockSerialization;
 pub use write::BlockStats;
 pub use write::BlockStatsBuilder;
+pub use write::BlockWriteTimings;
 pub use write::BlockWriter;
 pub use write::BloomIndexRebuilder;
 pub use write::BloomIndexState;

@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use chrono::Utc;
 use databend_common_catalog::table::Table;
@@ -55,6 +57,7 @@ use super::super::parquet_block_writer::ParquetBlockWriter;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::io::BlockSerialization;
+use crate::io::BlockWriteTimings;
 use crate::io::JsonPathStatisticsBuilder;
 use crate::io::PendingBlockSerialization;
 use crate::io::TableMetaLocationGenerator;
@@ -106,6 +109,13 @@ pub struct FuseBlockWriter {
 
     row_count: usize,
     block_size: usize,
+
+    /// The time of each stage, for the log of slow block writes.
+    timings: BlockWriteTimings,
+    /// The name of each block index writer, for the indexes that have one.
+    index_names: Vec<Option<String>>,
+    /// The time each block index writer spent on the rows written.
+    index_write_times: Vec<Duration>,
 }
 
 impl FuseBlockWriter {
@@ -135,8 +145,10 @@ impl FuseBlockWriter {
             write_settings: properties.write_settings.clone(),
         };
         let mut block_index_writers = Vec::with_capacity(properties.block_index_specs.len());
+        let mut index_names = Vec::with_capacity(properties.block_index_specs.len());
         for spec in &properties.block_index_specs {
             block_index_writers.push(spec.new_writer(index_context.clone())?);
+            index_names.push(spec.index_name().map(str::to_string));
         }
 
         let virtual_column_builder = properties.virtual_column_builder.clone();
@@ -169,7 +181,15 @@ impl FuseBlockWriter {
             block_size: 0,
             column_stats_state,
             cluster_stats_state,
+            timings: BlockWriteTimings::default(),
+            index_write_times: vec![Duration::ZERO; index_names.len()],
+            index_names,
         })
+    }
+
+    /// Adds time spent on this block outside the writer to its stage timings.
+    pub fn add_timing(&mut self, name: &str, elapsed: Duration) {
+        self.timings.add(name, elapsed);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -197,17 +217,36 @@ impl FuseBlockWriter {
             return Ok(());
         }
 
+        let start = Instant::now();
         let block = self.cluster_stats_state.add_block(block)?;
+        self.timings.add("cluster_stats", start.elapsed());
+
+        let start = Instant::now();
         self.column_stats_state
             .add_block(&self.properties.source_schema, &block)?;
-        for writer in self.block_index_writers.iter_mut() {
+        self.timings.add("column_stats", start.elapsed());
+
+        for (writer, elapsed) in self
+            .block_index_writers
+            .iter_mut()
+            .zip(&mut self.index_write_times)
+        {
+            let start = Instant::now();
             writer.write(&block)?;
+            *elapsed += start.elapsed();
         }
+
+        let start = Instant::now();
         self.column_sketches_builder.add_block(&block)?;
+        self.timings.add("column_sketches", start.elapsed());
+
+        let start = Instant::now();
         if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
             virtual_column_builder.add_block(&block)?;
+            self.timings.add("virtual_columns", start.elapsed());
         } else if let Some(builder) = self.json_path_statistics_builder.as_mut() {
             builder.add_block(&block)?;
+            self.timings.add("json_path_statistics", start.elapsed());
         }
         self.row_count += block.num_rows();
         self.block_size += block.estimate_block_size(block.num_columns());
@@ -225,7 +264,9 @@ impl FuseBlockWriter {
                 "stream block writer was not initialized",
             ));
         };
+        let start = Instant::now();
         writer.write(block)?;
+        self.timings.add("encode", start.elapsed());
         Ok(())
     }
 
@@ -298,16 +339,32 @@ impl FuseBlockWriter {
     pub fn finish(mut self) -> Result<BlockSerialization> {
         let block_location = self.block_location.clone();
 
+        let mut timings = std::mem::take(&mut self.timings);
         let mut block_indexes = PendingBlockIndexOutput::default();
-        for writer in self.block_index_writers {
-            block_indexes.merge(writer.finish()?)?;
+        let index_writers = std::mem::take(&mut self.block_index_writers);
+        for (i, writer) in index_writers.into_iter().enumerate() {
+            let start = Instant::now();
+            let output = writer.finish()?;
+            // Indexes without a name are told apart by what they wrote.
+            let kind = match &self.index_names[i] {
+                Some(name) => format!("inverted:{name}"),
+                None if output.bloom.is_some() => "bloom".to_string(),
+                None if output.vector.is_some() => "vector".to_string(),
+                None if output.spatial.is_some() => "spatial".to_string(),
+                None => format!("index#{i}"),
+            };
+            timings.add(&format!("index_write[{kind}]"), self.index_write_times[i]);
+            timings.add(&format!("index_finish[{kind}]"), start.elapsed());
+            block_indexes.merge(output)?;
         }
         let mut column_distinct_count = block_indexes
             .bloom
             .as_ref()
             .map(|index| index.column_distinct_count.clone())
             .unwrap_or_default();
-        let column_sketches = self.column_sketches_builder.finalize_sketches()?;
+        let column_sketches = timings.time("column_sketches_finish", || {
+            self.column_sketches_builder.finalize_sketches()
+        })?;
         let (column_hlls, column_top_n) = if let Some(sketches) = column_sketches {
             (
                 (!sketches.hll.is_empty()).then_some(sketches.hll),
@@ -323,15 +380,19 @@ impl FuseBlockWriter {
                 }
             }
         }
-        let col_stats = self.column_stats_state.finalize(column_distinct_count)?;
+        let col_stats = timings.time("column_stats_finish", || {
+            self.column_stats_state.finalize(column_distinct_count)
+        })?;
 
         let mut virtual_column_state =
             if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
-                let virtual_column_state = virtual_column_builder.finalize_with_granules(
-                    &self.properties.write_settings,
-                    &block_location,
-                    self.properties.write_settings.index_granularity,
-                )?;
+                let virtual_column_state = timings.time("virtual_columns_finish", || {
+                    virtual_column_builder.finalize_with_granules(
+                        &self.properties.write_settings,
+                        &block_location,
+                        self.properties.write_settings.index_granularity,
+                    )
+                })?;
                 Some(virtual_column_state)
             } else {
                 None
@@ -370,12 +431,13 @@ impl FuseBlockWriter {
             granule_index,
             granule_payloads,
         } = match self.block_writer.take() {
-            Some(writer) => writer.finish_with_extra_marks(
-                virtual_column_state
+            Some(writer) => {
+                let marks = virtual_column_state
                     .as_mut()
                     .map(|state| std::mem::take(&mut state.granule_marks))
-                    .unwrap_or_default(),
-            )?,
+                    .unwrap_or_default();
+                timings.time("encode_finish", || writer.finish_with_extra_marks(marks))?
+            }
             // Empty builder: no block was ever written.
             None => ParquetBlockOutput {
                 data: Buffer::new(),
@@ -456,6 +518,7 @@ impl FuseBlockWriter {
                 None => None,
             },
             column_top_n,
+            timings,
         });
         Ok(serialized)
     }

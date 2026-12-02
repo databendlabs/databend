@@ -37,6 +37,7 @@ pub use block_column_sketches::BlockColumnSketchesBuilder as BlockStatsBuilder;
 pub use block_column_sketches::build_column_hlls;
 pub use block_writer::BlockBuilder;
 pub use block_writer::BlockSerialization;
+pub use block_writer::BlockWriteTimings;
 pub use block_writer::BlockWriter;
 pub use block_writer::PendingBlockSerialization;
 pub use block_writer::serialize_block;
