@@ -102,43 +102,9 @@ pub fn check<Index: ColumnIndex>(
                 .into_iter()
                 .map(|arg| check(arg, fn_registry))
                 .try_collect()?;
-            // https://github.com/datafuselabs/databend/issues/11541
-            // c:int16 = 12456 will be resolve as `to_int32(c) == to_int32(12456)`
-            // This may hurt the bloom filter, we should try cast to literal as the datatype of column
-            if name == "eq" && args_expr.len() == 2 {
-                match args_expr.as_mut_slice() {
-                    [
-                        e,
-                        Expr::Constant(Constant {
-                            span,
-                            scalar,
-                            data_type,
-                        }),
-                    ]
-                    | [
-                        Expr::Constant(Constant {
-                            span,
-                            scalar,
-                            data_type,
-                        }),
-                        e,
-                    ] => {
-                        let src_ty = data_type.remove_nullable();
-                        let dest_ty = e.data_type().remove_nullable();
-
-                        if dest_ty.is_integer() && src_ty.is_integer() {
-                            if let Ok(casted_scalar) =
-                                cast_scalar(*span, scalar.clone(), &dest_ty, fn_registry)
-                            {
-                                *scalar = casted_scalar;
-                                *data_type = scalar.as_ref().infer_data_type();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+            if name == "eq" {
+                cast_integer_literal_to_operand(&mut args_expr, fn_registry);
             }
-
             check_function(span, &name, &params, args_expr, fn_registry)
         }
         RawExpr::LambdaFunctionCall {
@@ -164,6 +130,35 @@ pub fn check<Index: ColumnIndex>(
             }
             .into())
         }
+    }
+}
+
+/// In `eq` of an integer expression and an integer literal, cast the literal to the
+/// type of the expression where it fits, so that `c = 12456` of an Int16 `c` compares
+/// Int16 values instead of casting `c` to Int32, which bloom filters on `c` cannot use.
+/// See https://github.com/datafuselabs/databend/issues/11541.
+fn cast_integer_literal_to_operand<Index: ColumnIndex>(
+    args: &mut [Expr<Index>],
+    fn_registry: &FunctionRegistry,
+) {
+    let (operand, literal) = match args {
+        [operand, Expr::Constant(literal)] | [Expr::Constant(literal), operand] => {
+            (operand, literal)
+        }
+        _ => return,
+    };
+    let operand_type = operand.data_type().remove_nullable();
+    if !operand_type.is_integer() || !literal.data_type.remove_nullable().is_integer() {
+        return;
+    }
+    if let Ok(scalar) = cast_scalar(
+        literal.span,
+        literal.scalar.clone(),
+        &operand_type,
+        fn_registry,
+    ) {
+        literal.data_type = scalar.as_ref().infer_data_type();
+        literal.scalar = scalar;
     }
 }
 
@@ -371,54 +366,51 @@ pub fn check_function<Index: ColumnIndex>(
     let dynamic_cast_rules = fn_registry.get_dynamic_cast_rules(name);
 
     let mut fail_reasons = SmallVec::<[_; 1]>::with_capacity(candidates.len());
-    let mut checked_candidates = vec![];
-    let need_sort = candidates.len() > 1 && args.iter().any(|arg| !arg.contains_column_ref());
-    let args_with_column = need_sort.then(|| {
-        args.iter()
-            .map(Expr::contains_column_ref)
-            .collect::<Vec<_>>()
-    });
-    for (seq, (id, func)) in candidates.iter().enumerate() {
-        match try_check_function(
+    // The first matching candidate is taken, unless some argument is free of columns:
+    // then the candidate that leaves the fewest columns under a cast wins, the first
+    // of them on a tie, so that a constant is cast rather than a column.
+    let args_with_column =
+        (candidates.len() > 1 && args.iter().any(|arg| !arg.contains_column_ref())).then(|| {
+            args.iter()
+                .map(Expr::contains_column_ref)
+                .collect::<Vec<_>>()
+        });
+    let mut chosen: Option<(usize, usize, CheckedSignature)> = None;
+    for (seq, (_, func)) in candidates.iter().enumerate() {
+        let checked = match try_check_function(
             &args,
             &func.signature,
             auto_cast_rules,
             &dynamic_cast_rules,
             fn_registry,
         ) {
-            Ok(checked) => {
-                if !need_sort {
-                    return Ok(Expr::FunctionCall(FunctionCall {
-                        span,
-                        id: Box::new(id.clone()),
-                        function: func.clone(),
-                        generics: checked.generics,
-                        args: cast_args(args, checked.arg_casts).collect(),
-                        return_type: checked.return_type,
-                    }));
-                }
-                let score = args
-                    .iter()
-                    .zip(&checked.arg_casts)
-                    .zip(args_with_column.as_deref().unwrap().iter().copied())
-                    .map(|((arg, cast), contains_column)| {
-                        // smaller score win
-                        if contains_column && (cast.dest_type.is_some() || arg.is_cast()) {
-                            1
-                        } else {
-                            0
-                        }
-                    })
-                    .sum::<usize>();
-                checked_candidates.push((checked, score, seq));
+            Ok(checked) => checked,
+            Err(err) => {
+                fail_reasons.push(err);
+                continue;
             }
-            Err(err) => fail_reasons.push(err),
+        };
+        let Some(args_with_column) = &args_with_column else {
+            chosen = Some((0, seq, checked));
+            break;
+        };
+        let cast_columns = args
+            .iter()
+            .zip(&checked.arg_casts)
+            .zip(args_with_column)
+            .filter(|((arg, cast), contains_column)| {
+                **contains_column && (cast.dest_type.is_some() || arg.is_cast())
+            })
+            .count();
+        if chosen
+            .as_ref()
+            .is_none_or(|(fewest, ..)| cast_columns < *fewest)
+        {
+            chosen = Some((cast_columns, seq, checked));
         }
     }
 
-    if !checked_candidates.is_empty() {
-        checked_candidates.sort_by_key(|(_, score, seq)| std::cmp::Reverse((*score, *seq)));
-        let (checked, _, seq) = checked_candidates.pop().unwrap();
+    if let Some((_, seq, checked)) = chosen {
         let (id, func) = &candidates[seq];
         return Ok(Expr::FunctionCall(FunctionCall {
             span,
