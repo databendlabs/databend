@@ -635,42 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dynamic_table_is_persisted_as_table() {
-        let dynamic_table =
-            || relation_with_kind("dt", Some(20), QueryLineageRelationKind::DynamicTable);
-        let definition = lineage(
-            QueryLineageKind::CreateDynamicTable,
-            relation("src", Some(10)),
-            dynamic_table(),
-            vec![edge(1, "a", 1, "x")],
-        );
-        let entries = build_log_entries(definition, process("query-1", 1));
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].lineage_kind, "CREATE_DYNAMIC_TABLE");
-        assert_eq!(entries[0].target.object_type, "TABLE");
-        assert_eq!(entries[0].target.lineage_key, "TABLE::ID::20");
-        assert_eq!(
-            entries[0]
-                .column_lineage
-                .as_ref()
-                .map(|lineage| lineage.target_column_address_kind),
-            Some("ID")
-        );
-
-        // A query reading the dynamic table records the same key as older versions did.
-        let read = lineage(
-            QueryLineageKind::Ctas,
-            dynamic_table(),
-            relation("dst", Some(30)),
-            vec![edge(1, "x", 1, "x")],
-        );
-        let entries = build_log_entries(read, process("query-2", 2));
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].source.object_type, "TABLE");
-        assert_eq!(entries[0].source.lineage_key, "TABLE::ID::20");
-    }
-
-    #[test]
     fn test_copy_stage_uses_name_addressing_without_column_lineage() {
         let lineage = lineage(
             QueryLineageKind::Dml,
@@ -748,6 +712,42 @@ mod tests {
         assert_eq!(json["target_lineage_key"], "VIEW::ID::42");
         assert_eq!(json["lineage_kind"], "CREATE_VIEW");
         assert_eq!(json["column_lineage_hash"], "column-hash");
+    }
+
+    #[test]
+    fn test_dynamic_table_is_persisted_as_table() {
+        let dynamic_table =
+            || relation_with_kind("dt", Some(20), QueryLineageRelationKind::DynamicTable);
+        let definition = lineage(
+            QueryLineageKind::CreateDynamicTable,
+            relation("src", Some(10)),
+            dynamic_table(),
+            vec![edge(1, "a", 1, "x")],
+        );
+        let entries = build_log_entries(definition, process("query-1", 1));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].lineage_kind, "CREATE_DYNAMIC_TABLE");
+        assert_eq!(entries[0].target.object_type, "TABLE");
+        assert_eq!(entries[0].target.lineage_key, "TABLE::ID::20");
+        assert_eq!(
+            entries[0]
+                .column_lineage
+                .as_ref()
+                .map(|lineage| lineage.target_column_address_kind),
+            Some("ID")
+        );
+
+        // A query reading the dynamic table records the same key as older versions did.
+        let read = lineage(
+            QueryLineageKind::Ctas,
+            dynamic_table(),
+            relation("dst", Some(30)),
+            vec![edge(1, "x", 1, "x")],
+        );
+        let entries = build_log_entries(read, process("query-2", 2));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source.object_type, "TABLE");
+        assert_eq!(entries[0].source.lineage_key, "TABLE::ID::20");
     }
 
     fn lineage(
