@@ -28,6 +28,7 @@ use databend_common_expression::FunctionSignature;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
+use databend_common_expression::display::error_value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_row_builder_2_arg;
@@ -365,7 +366,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 if let Some(map) = map {
                     for (k, _) in map.iter() {
                         if k == key {
-                            return Err("duplicate map key".to_string());
+                            return Err(format!("map key `{}` duplicate", error_value(key)));
                         }
                     }
                     for (k, v) in map.iter() {
@@ -401,7 +402,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 if let Some(map) = map {
                     for (k, _) in map.iter() {
                         if k == key && !update_flag {
-                            return Err("duplicate map key".to_string());
+                            return Err(format!("map key `{}` duplicate", error_value(key)));
                         }
                     }
                     for (k, v) in map.iter() {

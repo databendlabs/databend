@@ -1247,6 +1247,7 @@ mod tests {
     use crate::types::NumberScalar;
     use crate::utils::display::MAX_ERROR_ARG_CHARS;
     use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
+    use crate::utils::display::error_value;
     use crate::utils::display::truncated_display;
     use crate::values::Value;
 
@@ -1460,6 +1461,16 @@ mod tests {
             .expect_err("an invalid row must be reported as a SQL error");
         let arg = format!("'{}...", "a".repeat(MAX_ERROR_ARG_CHARS - 1));
         assert!(err.message().contains(&format!("`fn({arg})`")));
+    }
+
+    #[test]
+    fn error_value_cuts_only_the_quoted_value() {
+        let path = "!".repeat(2 * MAX_ERROR_ARG_CHARS);
+        let message = format!("Invalid JSON Path '{}' at {}", error_value(&path), 1);
+        let cut = "!".repeat(MAX_ERROR_ARG_CHARS);
+        assert_eq!(message, format!("Invalid JSON Path '{cut}...' at 1"));
+
+        assert_eq!(format!("'{}'", error_value("é")), "'é'");
     }
 
     #[test]

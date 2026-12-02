@@ -2678,7 +2678,7 @@ error:
   --> SQL:1:1
   |
 1 | lpad('', 1, '')
-  | ^^^^^^^^^^^^^^^ can't fill the string to length '1' with an empty pad string while evaluating function `lpad('', 1, '')` in expr `lpad('', CAST(1 AS UInt64), '')`
+  | ^^^^^^^^^^^^^^^ can't fill the '' length to '1' with an empty pad string while evaluating function `lpad('', 1, '')` in expr `lpad('', CAST(1 AS UInt64), '')`
 
 
 
@@ -2751,7 +2751,7 @@ error:
   --> SQL:1:1
   |
 1 | lpad(a, b, c)
-  | ^^^^^^^^^^^^^ can't fill the string to length '5' with an empty pad string while evaluating function `lpad('hi', 5, '')` in expr `lpad(a, CAST(b AS UInt64), c)`
+  | ^^^^^^^^^^^^^ can't fill the 'hi' length to '5' with an empty pad string while evaluating function `lpad('hi', 5, '')` in expr `lpad(a, CAST(b AS UInt64), c)`
 
 
 
@@ -2795,7 +2795,7 @@ error:
   --> SQL:1:1
   |
 1 | rpad('', 1, '')
-  | ^^^^^^^^^^^^^^^ can't fill the string to length '1' with an empty pad string while evaluating function `rpad('', 1, '')` in expr `rpad('', CAST(1 AS UInt64), '')`
+  | ^^^^^^^^^^^^^^^ can't fill the '' length to '1' with an empty pad string while evaluating function `rpad('', 1, '')` in expr `rpad('', CAST(1 AS UInt64), '')`
 
 
 
@@ -2840,6 +2840,14 @@ error:
 
 
 
+error: 
+  --> SQL:1:1
+  |
+1 | rpad(repeat('a', 300), 301, '')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ can't fill the 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...' length to '301' with an empty pad string while evaluating function `rpad('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..., 301, '')` in expr `rpad(repeat('a', CAST(300 AS UInt64)), CAST(301 AS UInt64), '')`
+
+
+
 ast            : rpad(a, b, c)
 raw expr       : rpad(a::String, b::UInt8, c::String)
 checked expr   : rpad<String, UInt64, String>(a, CAST<UInt8>(b AS UInt64), c)
@@ -2868,7 +2876,7 @@ error:
   --> SQL:1:1
   |
 1 | rpad(a, b, c)
-  | ^^^^^^^^^^^^^ can't fill the string to length '5' with an empty pad string while evaluating function `rpad('hi', 5, '')` in expr `rpad(a, CAST(b AS UInt64), c)`
+  | ^^^^^^^^^^^^^ can't fill the 'hi' length to '5' with an empty pad string while evaluating function `rpad('hi', 5, '')` in expr `rpad(a, CAST(b AS UInt64), c)`
 
 
 
