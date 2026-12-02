@@ -24,6 +24,7 @@ use databend_common_expression::local_block_meta_serde;
 use databend_common_pipeline_transforms::Transform;
 
 use super::partition::IndexMerger;
+use super::partition::IndexOutputPrepare;
 use super::partition::IndexPartition;
 use super::state::ReclusterIndexMergeState;
 use super::state::ReclusterIndexMergeStats;
@@ -44,6 +45,36 @@ pub struct IndexPartitionSlices {
 local_block_meta_serde!(IndexPartitionSlices);
 #[typetag::serde(name = "recluster_index_partition_slices")]
 impl BlockMetaInfo for IndexPartitionSlices {}
+
+/// Prepares one output of one index ahead of its writer, next to the partition readers. It
+/// passes nothing on: the index keeps what it prepared for the writer of the output.
+pub struct TransformReclusterIndexPrepare {
+    state: Arc<ReclusterIndexMergeState>,
+}
+
+impl TransformReclusterIndexPrepare {
+    pub fn new(state: Arc<ReclusterIndexMergeState>) -> Self {
+        Self { state }
+    }
+}
+
+impl Transform for TransformReclusterIndexPrepare {
+    const NAME: &'static str = "ReclusterIndexPrepare";
+
+    fn transform(&mut self, mut block: DataBlock) -> Result<DataBlock> {
+        let Some(prepare) = block
+            .take_meta()
+            .and_then(IndexOutputPrepare::downcast_from)
+        else {
+            return Err(ErrorCode::Internal("unexpected recluster index prepare"));
+        };
+        let start = Instant::now();
+        let mapping = self.state.expect_mapping()?;
+        prepare.merger.0.prepare_output(&mapping, prepare.output)?;
+        ReclusterIndexMergeStats::add_elapsed(&self.state.stats.prepare_nanos, start);
+        Ok(DataBlock::empty())
+    }
+}
 
 /// Reads one partition across every source into its per-output slices.
 pub struct TransformReclusterIndexSlice {

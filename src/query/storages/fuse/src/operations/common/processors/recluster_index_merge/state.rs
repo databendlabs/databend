@@ -64,6 +64,8 @@ pub struct ReclusterIndexMergeStats {
     pub slice_bytes_peak: AtomicU64,
     pub write_nanos: AtomicU64,
     pub finish_nanos: AtomicU64,
+    /// Preparing the outputs ahead of their writers.
+    pub prepare_nanos: AtomicU64,
 }
 
 impl ReclusterIndexMergeStats {
@@ -86,6 +88,7 @@ impl ReclusterIndexMergeStats {
             slice_bytes_peak: AtomicU64::new(0),
             write_nanos: AtomicU64::new(0),
             finish_nanos: AtomicU64::new(0),
+            prepare_nanos: AtomicU64::new(0),
         }
     }
 

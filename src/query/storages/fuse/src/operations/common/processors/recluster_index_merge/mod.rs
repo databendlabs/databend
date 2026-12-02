@@ -20,7 +20,8 @@
 //! ```text
 //! data:  ... → SerializeBlock(N) ───────────────────────────────────────────────────┐
 //!                  └─ lineage, as soon as it is known ─┐                             ├→ Join
-//! index: SourceOpen(W) → Partitioner(W→W) → Slice(W) → SliceScatter(W→W) → Writer(W) ┘
+//! index: SourceOpen(W) → Partitioner ─┬→ Slice(W) ───┬→ SliceScatter(→W) → Writer(W) ─────┘
+//!                                     └→ Prepare(W) ─┘
 //! ```
 //!
 //! The openers open the sources of every index side by side from the start of the task. The
@@ -32,6 +33,8 @@
 //! partitions go to whichever reader is free, each reader sees increasing ids, and the scatter
 //! holds one block per reader and replays them in id order, so the partitions in flight stay
 //! bounded by the ports. The end of the partitions travels as port finish, stage by stage.
+//! What an index can do for an output from the sources and the lineage alone, it prepares
+//! next to the partition readers, ahead of the output's writer.
 //! The join records the merged indexes of every output in its block metadata.
 //!
 //! The branches share only the [`ReclusterIndexMergeState`]: what is merged, and the lineage.
@@ -62,7 +65,9 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
+use databend_common_pipeline_transforms::Transformer;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 
@@ -232,27 +237,67 @@ pub fn build_recluster_index_merge_pipeline(
     }
     pipeline.add_pipe(Pipe::create(0, threads, items));
 
+    // The partitioner feeds `threads` partition readers, then `threads` output preparers.
     let inputs: Vec<_> = (0..threads).map(|_| InputPort::create()).collect();
     let outputs: Vec<_> = (0..threads).map(|_| OutputPort::create()).collect();
+    let prepare_outputs: Vec<_> = (0..threads).map(|_| OutputPort::create()).collect();
     let partitioner = partition::ReclusterIndexPartitioner::create(
         inputs.clone(),
         outputs.clone(),
+        prepare_outputs.clone(),
         state.clone(),
     );
-    pipeline.add_pipe(Pipe::create(threads, threads, vec![PipeItem::create(
+    let mut partitioner_outputs = outputs;
+    partitioner_outputs.extend(prepare_outputs);
+    pipeline.add_pipe(Pipe::create(threads, 2 * threads, vec![PipeItem::create(
         partitioner,
         inputs,
-        outputs,
+        partitioner_outputs,
     )]));
 
-    let slice_state = state.clone();
-    pipeline.add_transformer(move || slice::TransformReclusterIndexSlice::new(slice_state.clone()));
+    let mut items = Vec::with_capacity(2 * threads);
+    for _ in 0..threads {
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        items.push(PipeItem::create(
+            ProcessorPtr::create(Transformer::create(
+                input.clone(),
+                output.clone(),
+                slice::TransformReclusterIndexSlice::new(state.clone()),
+            )),
+            vec![input],
+            vec![output],
+        ));
+    }
+    for _ in 0..threads {
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        items.push(PipeItem::create(
+            ProcessorPtr::create(Transformer::create(
+                input.clone(),
+                output.clone(),
+                slice::TransformReclusterIndexPrepare::new(state.clone()),
+            )),
+            vec![input],
+            vec![output],
+        ));
+    }
+    pipeline.add_pipe(Pipe::create(2 * threads, 2 * threads, items));
 
     let inputs: Vec<_> = (0..threads).map(|_| InputPort::create()).collect();
+    let drains: Vec<_> = (0..threads).map(|_| InputPort::create()).collect();
     let outputs: Vec<_> = (0..threads).map(|_| OutputPort::create()).collect();
-    let scatter = scatter::ReclusterIndexSliceScatter::create(inputs.clone(), outputs.clone());
-    pipeline.add_pipe(Pipe::create(threads, threads, vec![PipeItem::create(
-        scatter, inputs, outputs,
+    let scatter = scatter::ReclusterIndexSliceScatter::create(
+        inputs.clone(),
+        drains.clone(),
+        outputs.clone(),
+    );
+    let mut scatter_inputs = inputs;
+    scatter_inputs.extend(drains);
+    pipeline.add_pipe(Pipe::create(2 * threads, threads, vec![PipeItem::create(
+        scatter,
+        scatter_inputs,
+        outputs,
     )]));
 
     let writer = AtomicUsize::new(0);

@@ -208,9 +208,10 @@ serializes it. A task whose source blocks all carry the index merges it instead
 (`enable_recluster_inverted_index_merge`), in a branch next to the one that writes the blocks:
 
 ```text
-data:  stream ─► SerializeBlock(N) ────────────────────────────────────────────────┐
-          └─ lineage, when the keys are merged ─┐                                   ├─► Join
-index: SourceOpen(W) ─► Partitioner ─► Slice(W) ─► SliceScatter ─► Writer(W) ──────┘
+data:  stream ─► SerializeBlock(N) ─────────────────────────────────────────────────┐
+          └─ lineage, when the keys are merged ─┐                                    ├─► Join
+index: SourceOpen(W) ─► Partitioner ─┬► Slice(W) ───┬► SliceScatter ─► Writer(W) ───┘
+                                     └► Prepare(W) ─┘
 ```
 
 - **SourceOpen** opens the sources of every index side by side from the start of the task: the
@@ -219,6 +220,11 @@ index: SourceOpen(W) ─► Partitioner ─► Slice(W) ─► SliceScatter ─�
 - **Partitioner** collects the opened sources, cuts the term space into partitions, and waits
   for the lineage. The stream publishes it when the key merge ends, before the first output is
   read, so the merge runs while the outputs are read and written.
+- **Prepare** merges, next to the partition readers, what an output needs from the sources and
+  the lineage alone: the fast fields, which are stored by row. Each source is given the rows
+  that stay alive in the output, so dictionary terms and columns no row of the output uses are
+  dropped and the result equals indexing the output's rows. It has ports of its own: the work
+  is long and unordered, and a partition queued behind it would hold back the partitions after.
 - **Slice**, **SliceScatter** and **Writer** read the partitions in parallel and replay them in
   order into one writer per output. A writer finishes its index without the block's metadata.
 - **Join** takes the written blocks and the merged indexes, checks that the blocks are the
@@ -275,8 +281,10 @@ at storage; `pages_held` growing on a blocked field points at decodes that canno
 The index merge logs `recluster.index_merge_finished` per task: when the sources were opened
 and when the lineage arrived, the prefetch and open time, the partitions and their read time,
 the slice bytes in flight at their peak, and the write and finish time of the outputs. Every
-output logs the time of its fieldnorms, postings, fast fields, stores and bundle, and every
-merger the fetches and resident bytes of its source streams.
+output logs the time of its fieldnorms, postings, fast fields, stores and bundle, whether its
+fast fields were merged ahead, and their columns and bytes. Every merger logs where the partition
+reads spent their time (opening the term ranges, reading postings, ordering the docs, merging the
+term streams) and the fetches and resident bytes of its source streams.
 
 ## Tests
 

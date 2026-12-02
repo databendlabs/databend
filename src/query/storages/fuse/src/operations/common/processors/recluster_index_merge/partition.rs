@@ -65,14 +65,33 @@ local_block_meta_serde!(IndexPartition);
 #[typetag::serde(name = "recluster_index_partition")]
 impl BlockMetaInfo for IndexPartition {}
 
+/// One output of one index to prepare ahead of its writer.
+#[derive(Debug)]
+pub struct IndexOutputPrepare {
+    pub output: usize,
+    pub merger: IndexMerger,
+}
+
+local_block_meta_serde!(IndexOutputPrepare);
+#[typetag::serde(name = "recluster_index_output_prepare")]
+impl BlockMetaInfo for IndexOutputPrepare {}
+
 /// Collects the sources the openers opened. Once every source arrived, creates the merger of
 /// every index, which cuts its partitions, then waits for the lineage and hands the partitions
 /// out in id order to whichever reader can take one, the way the k-way merge sort partitioner
 /// hands out its tasks. Each reader therefore sees increasing ids, which is what the scatter
 /// relies on. Finishing the outputs tells the stages downstream that every partition was sent.
+///
+/// With the lineage it also hands out, on ports of their own, the outputs an index prepares
+/// ahead: that work is long and unordered, and a partition queued behind it on the same port
+/// would hold back every partition after it.
 pub struct ReclusterIndexPartitioner {
     inputs: Vec<Arc<InputPort>>,
     outputs: Vec<Arc<OutputPort>>,
+    prepare_outputs: Vec<Arc<OutputPort>>,
+    prepares: VecDeque<IndexOutputPrepare>,
+    mergers: Vec<IndexMerger>,
+    next_prepare_output: usize,
     state: Arc<ReclusterIndexMergeState>,
     phase: Phase,
     /// `opened[index][source]`.
@@ -97,6 +116,7 @@ impl ReclusterIndexPartitioner {
     pub fn create(
         inputs: Vec<Arc<InputPort>>,
         outputs: Vec<Arc<OutputPort>>,
+        prepare_outputs: Vec<Arc<OutputPort>>,
         state: Arc<ReclusterIndexMergeState>,
     ) -> ProcessorPtr {
         let sources = state.inputs.source_rows().len();
@@ -109,6 +129,10 @@ impl ReclusterIndexPartitioner {
         ProcessorPtr::create(Box::new(Self {
             inputs,
             outputs,
+            prepare_outputs,
+            prepares: VecDeque::new(),
+            mergers: Vec::new(),
+            next_prepare_output: 0,
             state,
             phase: Phase::Collecting,
             opened,
@@ -117,18 +141,66 @@ impl ReclusterIndexPartitioner {
         }))
     }
 
-    /// Next output that can take a block, round-robin.
-    fn find_output(&mut self) -> Option<usize> {
-        let n = self.outputs.len();
+    /// Next of `outputs` that can take a block, round-robin from `next`.
+    fn find_output(outputs: &[Arc<OutputPort>], next: &mut usize) -> Option<usize> {
+        let n = outputs.len();
         for step in 0..n {
-            let index = (self.next_output + step) % n;
-            let output = &self.outputs[index];
+            let index = (*next + step) % n;
+            let output = &outputs[index];
             if !output.is_finished() && output.can_push() {
-                self.next_output = (index + 1) % n;
+                *next = (index + 1) % n;
                 return Some(index);
             }
         }
         None
+    }
+
+    /// Hands out what the ports can take; true once everything was handed out.
+    fn dispatch(&mut self) -> bool {
+        while !self.prepares.is_empty() {
+            let Some(index) =
+                Self::find_output(&self.prepare_outputs, &mut self.next_prepare_output)
+            else {
+                // Nobody left to prepare them: the writers do that work themselves.
+                if self
+                    .prepare_outputs
+                    .iter()
+                    .all(|output| output.is_finished())
+                {
+                    self.prepares.clear();
+                }
+                break;
+            };
+            let prepare = self.prepares.pop_front().expect("checked above");
+            self.prepare_outputs[index]
+                .push_data(Ok(DataBlock::empty_with_meta(Box::new(prepare))));
+        }
+        if self.prepares.is_empty() {
+            for output in &self.prepare_outputs {
+                output.finish();
+            }
+        }
+        while !self.partitions.is_empty() {
+            let Some(index) = Self::find_output(&self.outputs, &mut self.next_output) else {
+                // The readers are gone: nothing is left to hand the partitions to.
+                if self.outputs.iter().all(|output| output.is_finished()) {
+                    self.partitions.clear();
+                    self.prepares.clear();
+                    for output in &self.prepare_outputs {
+                        output.finish();
+                    }
+                }
+                break;
+            };
+            let partition = self.partitions.pop_front().expect("checked above");
+            self.outputs[index].push_data(Ok(DataBlock::empty_with_meta(Box::new(partition))));
+        }
+        if self.partitions.is_empty() {
+            for output in &self.outputs {
+                output.finish();
+            }
+        }
+        self.prepares.is_empty() && self.partitions.is_empty()
     }
 
     /// Takes the sources the openers pushed; true once every opener finished.
@@ -180,6 +252,7 @@ impl ReclusterIndexPartitioner {
             total += partitions;
         }
         for (index, (merger, first, partitions)) in mergers.into_iter().enumerate() {
+            self.mergers.push(merger.clone());
             for partition in 0..partitions {
                 self.partitions.push_back(IndexPartition {
                     id: first + partition,
@@ -220,15 +293,17 @@ impl Processor for ReclusterIndexPartitioner {
     }
 
     fn event(&mut self) -> Result<Event> {
-        let mut all_finished = true;
-        for output in &self.outputs {
-            if !output.is_finished() {
-                all_finished = false;
-            }
-        }
-        if all_finished {
+        // Nobody reads partitions any more: the merge was given up downstream. While
+        // dispatching, the partition ports also finish once the last partition is out, and the
+        // outputs still to prepare keep the partitioner going.
+        if self.phase != Phase::Dispatching
+            && self.outputs.iter().all(|output| output.is_finished())
+        {
             for input in &self.inputs {
                 input.finish();
+            }
+            for output in &self.prepare_outputs {
+                output.finish();
             }
             return Ok(Event::Finished);
         }
@@ -242,21 +317,10 @@ impl Processor for ReclusterIndexPartitioner {
             }
             Phase::Planning => Ok(Event::Sync),
             Phase::WaitingLineage => Ok(Event::Async),
-            Phase::Dispatching => {
-                if self.partitions.is_empty() {
-                    for output in &self.outputs {
-                        output.finish();
-                    }
-                    return Ok(Event::Finished);
-                }
-                let Some(index) = self.find_output() else {
-                    return Ok(Event::NeedConsume);
-                };
-                let partition = self.partitions.pop_front().expect("checked above");
-                let block = DataBlock::empty_with_meta(Box::new(partition));
-                self.outputs[index].push_data(Ok(block));
-                Ok(Event::NeedConsume)
-            }
+            Phase::Dispatching => match self.dispatch() {
+                true => Ok(Event::Finished),
+                false => Ok(Event::NeedConsume),
+            },
         }
     }
 
@@ -270,7 +334,18 @@ impl Processor for ReclusterIndexPartitioner {
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
         let start = Instant::now();
-        self.state.wait_mapping().await;
+        let mapping = self.state.wait_mapping().await;
+        for merger in std::mem::take(&mut self.mergers) {
+            if !merger.0.prepares_outputs() {
+                continue;
+            }
+            for output in 0..mapping.num_outputs() {
+                self.prepares.push_back(IndexOutputPrepare {
+                    output,
+                    merger: merger.clone(),
+                });
+            }
+        }
         log::info!(
             "recluster index merge waited {:?} for the lineage after its partitions were cut",
             start.elapsed()

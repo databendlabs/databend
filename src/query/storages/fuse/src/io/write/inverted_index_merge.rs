@@ -16,7 +16,11 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::time::Duration;
 use std::time::Instant;
 
 use databend_common_exception::ErrorCode;
@@ -30,6 +34,7 @@ use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::MergeInterruptCheck;
 use databend_storages_common_index::MergeSource;
 use databend_storages_common_index::MergeSourceReader;
+use databend_storages_common_index::OutputFastFields;
 use databend_storages_common_index::OutputSlice;
 use databend_storages_common_index::OutputWriteContext;
 use databend_storages_common_index::OutputWriter;
@@ -37,7 +42,7 @@ use databend_storages_common_index::RowMapping;
 use databend_storages_common_index::StreamHead;
 use databend_storages_common_index::TermWindow;
 use databend_storages_common_index::checkpoint_bytes_for;
-use databend_storages_common_index::merge_window;
+use databend_storages_common_index::merge_window_with_stats;
 use databend_storages_common_index::open_merge_source_with_tail;
 use databend_storages_common_index::plan_index_windows;
 use databend_storages_common_index::scan_source_costs;
@@ -119,6 +124,30 @@ pub(super) struct InvertedIndexMerger {
     sources: Vec<MergeSourceReader>,
     windows: Vec<TermWindow>,
     created: Instant,
+    /// The fast fields of the outputs, merged ahead of their writers.
+    fast_fields: OnceLock<Arc<OutputFastFields>>,
+    stats: WindowStats,
+}
+
+/// Where the time of reading the partitions went, summed over the threads that read them.
+#[derive(Default)]
+struct WindowStats {
+    setup_nanos: AtomicU64,
+    postings_nanos: AtomicU64,
+    distribute_nanos: AtomicU64,
+    total_nanos: AtomicU64,
+    terms: AtomicU64,
+    docs: AtomicU64,
+}
+
+impl WindowStats {
+    fn add(counter: &AtomicU64, duration: Duration) {
+        counter.fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn duration(counter: &AtomicU64) -> Duration {
+        Duration::from_nanos(counter.load(Ordering::Relaxed))
+    }
 }
 
 impl InvertedIndexMerger {
@@ -248,7 +277,15 @@ impl InvertedIndexMerger {
             sources: readers,
             windows,
             created: Instant::now(),
+            fast_fields: OnceLock::new(),
+            stats: WindowStats::default(),
         }))
+    }
+
+    fn fast_fields(&self, mapping: &RowMapping) -> Arc<OutputFastFields> {
+        self.fast_fields
+            .get_or_init(|| Arc::new(OutputFastFields::new(mapping.num_outputs())))
+            .clone()
     }
 }
 
@@ -262,14 +299,24 @@ impl Drop for InvertedIndexMerger {
                 *total += value;
             }
         }
+        let stats = &self.stats;
+        let total = WindowStats::duration(&stats.total_nanos);
+        let setup = WindowStats::duration(&stats.setup_nanos);
+        let postings = WindowStats::duration(&stats.postings_nanos);
+        let distribute = WindowStats::duration(&stats.distribute_nanos);
         log::info!(
             "inverted index merge of {} read its partitions in {:?}: sources={}, partitions={}, \
+             terms={}, docs={}, read={total:?}, read_setup={setup:?}, read_postings={postings:?}, \
+             read_distribute={distribute:?}, read_term_merge={:?}, \
              stream_fetches={}, stream_fetched_bytes={}, reads_behind_stream={}, \
              stream_resident_peak_bytes={}",
             self.name,
             self.created.elapsed(),
             self.sources.len(),
             self.windows.len(),
+            stats.terms.load(Ordering::Relaxed),
+            stats.docs.load(Ordering::Relaxed),
+            total.saturating_sub(setup + postings + distribute),
             totals[0],
             totals[1],
             totals[2],
@@ -290,7 +337,7 @@ impl BlockIndexMerger for InvertedIndexMerger {
                 self.name
             )));
         };
-        let slices = merge_window(
+        let (slices, window_stats) = merge_window_with_stats(
             &self.sources,
             mapping,
             window,
@@ -302,6 +349,13 @@ impl BlockIndexMerger for InvertedIndexMerger {
                 self.name
             ))
         })?;
+        let stats = &self.stats;
+        WindowStats::add(&stats.setup_nanos, window_stats.setup);
+        WindowStats::add(&stats.postings_nanos, window_stats.postings);
+        WindowStats::add(&stats.distribute_nanos, window_stats.distribute);
+        WindowStats::add(&stats.total_nanos, window_stats.total);
+        stats.terms.fetch_add(window_stats.terms, Ordering::Relaxed);
+        stats.docs.fetch_add(window_stats.docs, Ordering::Relaxed);
         let mut result = Vec::with_capacity(slices.len());
         for slice in slices {
             result.push(BlockIndexSlice::new(
@@ -313,6 +367,22 @@ impl BlockIndexMerger for InvertedIndexMerger {
         Ok(result)
     }
 
+    fn prepares_outputs(&self) -> bool {
+        true
+    }
+
+    fn prepare_output(&self, mapping: &RowMapping, output: usize) -> Result<()> {
+        self.context.abort_checker.try_check_aborting()?;
+        self.fast_fields(mapping)
+            .prepare(&self.sources, mapping, output)
+            .map_err(|error| {
+                ErrorCode::StorageOther(format!(
+                    "merge fast fields of output {output} of inverted index {} failed: {error}",
+                    self.name
+                ))
+            })
+    }
+
     fn merge_writer(
         &self,
         mapping: Arc<RowMapping>,
@@ -322,7 +392,8 @@ impl BlockIndexMerger for InvertedIndexMerger {
             .context
             .locations
             .gen_inverted_index_v2_location(&self.version);
-        let writer = OutputWriter::new(OutputWriteContext::new(
+        let fast_fields = self.fast_fields(&mapping);
+        let mut context = OutputWriteContext::new(
             self.context.operator.clone(),
             location.clone(),
             self.schema.clone(),
@@ -331,7 +402,9 @@ impl BlockIndexMerger for InvertedIndexMerger {
             mapping,
             output,
             self.check_interrupt.clone(),
-        ));
+        );
+        context.fast_fields = Some(fast_fields);
+        let writer = OutputWriter::new(context);
         Ok(Box::new(InvertedIndexMergeWriter {
             name: self.name.clone(),
             version: self.version.clone(),

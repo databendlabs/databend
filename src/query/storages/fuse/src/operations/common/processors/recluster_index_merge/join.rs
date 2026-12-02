@@ -279,7 +279,8 @@ impl ReclusterIndexJoin {
             slice_bytes = ReclusterIndexMergeStats::get(&stats.slice_bytes),
             slice_bytes_peak = ReclusterIndexMergeStats::get(&stats.slice_bytes_peak),
             slice_write :? = ReclusterIndexMergeStats::duration(&stats.write_nanos),
-            output_finish :? = ReclusterIndexMergeStats::duration(&stats.finish_nanos);
+            output_finish :? = ReclusterIndexMergeStats::duration(&stats.finish_nanos),
+            output_prepare :? = ReclusterIndexMergeStats::duration(&stats.prepare_nanos);
             "Recluster index merge finished"
         );
         Ok(())

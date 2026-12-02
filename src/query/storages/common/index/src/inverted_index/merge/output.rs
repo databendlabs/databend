@@ -22,6 +22,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
+use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -46,6 +47,8 @@ use tantivy::columnar::MergeRowOrder;
 use tantivy::columnar::RowAddr;
 use tantivy::columnar::ShuffleMergeOrder;
 use tantivy::columnar::merge_columnar;
+use tantivy::directory::FileSlice;
+use tantivy::directory::OwnedBytes;
 use tantivy::directory::TerminatingWrite;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::fieldnorm::FieldNormReaders;
@@ -57,6 +60,8 @@ use tantivy::schema::Field;
 use tantivy::schema::Schema;
 use tantivy::schema::TantivyDocument;
 use tantivy::store::StoreWriter;
+use tantivy_common::BitSet;
+use tantivy_common::ReadOnlyBitSet;
 
 use super::invalid;
 use super::source::MergeSourceReader;
@@ -84,6 +89,8 @@ pub struct OutputWriteContext {
     pub mapping: Arc<RowMapping>,
     pub output: usize,
     pub check_interrupt: MergeInterruptCheck,
+    /// Fast fields merged ahead of the postings, if someone does.
+    pub fast_fields: Option<Arc<OutputFastFields>>,
 }
 
 impl OutputWriteContext {
@@ -107,6 +114,139 @@ impl OutputWriteContext {
             mapping,
             output,
             check_interrupt,
+            fast_fields: None,
+        }
+    }
+}
+
+/// The fast fields of one output, merged.
+pub struct MergedFastFields {
+    /// The `.fast` file of the output segment.
+    pub bytes: OwnedBytes,
+    pub columns: usize,
+    pub elapsed: Duration,
+}
+
+/// Merges the fast fields of `output` from the rows it takes of every source.
+///
+/// Fast fields are stored by row, so they depend on the sources and the row mapping only, not
+/// on the term windows. Every source is given the rows that stay alive in this output: the
+/// merge then drops the dictionary terms and the columns no row of the output uses, as
+/// indexing the rows of the output would.
+pub fn merge_fast_fields(
+    sources: &[MergeSourceReader],
+    mapping: &RowMapping,
+    output: usize,
+) -> tantivy::Result<MergedFastFields> {
+    let started = Instant::now();
+    let mut columnars = Vec::with_capacity(sources.len());
+    let mut alive_bitsets = Vec::with_capacity(sources.len());
+    for (source, reader) in sources.iter().enumerate() {
+        let meta = reader.index.searchable_segment_metas()?.remove(0);
+        let path = meta.relative_path(SegmentComponent::FastFields);
+        let file = reader.index.directory().open_read(&path)?;
+        columnars.push(ColumnarReader::open(file)?);
+        // A source that lies in the output whole keeps every row.
+        alive_bitsets.push(match mapping.fully_in(source, output) {
+            true => None,
+            false => Some(BitSet::with_max_value(mapping.source_rows(source))),
+        });
+    }
+    let mut origins = Vec::with_capacity(mapping.output_rows(output) as usize);
+    for lineage in mapping.output_lineage(output) {
+        for row in lineage.rows.clone() {
+            if let Some(alive) = alive_bitsets[lineage.source as usize].as_mut() {
+                alive.insert(row);
+            }
+            origins.push(RowAddr {
+                segment_ord: lineage.source,
+                row_id: row,
+            });
+        }
+    }
+    let alive_bitsets = alive_bitsets
+        .iter()
+        .map(|alive| alive.as_ref().map(ReadOnlyBitSet::from))
+        .collect();
+    let readers = columnars.iter().collect::<Vec<_>>();
+    let order = MergeRowOrder::Shuffled(ShuffleMergeOrder {
+        new_row_id_to_old_row_id: origins,
+        alive_bitsets,
+    });
+    let mut bytes = Vec::new();
+    merge_columnar(&readers, &[], order, &mut bytes)?;
+    let bytes = OwnedBytes::new(bytes);
+    let columns = ColumnarReader::open(FileSlice::new(Arc::new(bytes.clone())))?.num_columns();
+    let elapsed = started.elapsed();
+    log::info!(
+        "inverted index merge output {output} merged its fast fields in {elapsed:?}: \
+         sources={}, rows={}, columns={columns}, bytes={}",
+        sources.len(),
+        mapping.output_rows(output),
+        bytes.len()
+    );
+    Ok(MergedFastFields {
+        bytes,
+        columns,
+        elapsed,
+    })
+}
+
+enum FastFieldsSlot {
+    Pending,
+    Ready(MergedFastFields),
+    Taken,
+}
+
+/// The fast fields of the outputs of a merge, which can be merged before the postings arrive:
+/// whoever comes first for an output merges them, the writer of the output takes them.
+pub struct OutputFastFields {
+    slots: Vec<Mutex<FastFieldsSlot>>,
+}
+
+impl OutputFastFields {
+    pub fn new(outputs: usize) -> Self {
+        let mut slots = Vec::with_capacity(outputs);
+        slots.resize_with(outputs, || Mutex::new(FastFieldsSlot::Pending));
+        Self { slots }
+    }
+
+    fn slot(&self, output: usize) -> tantivy::Result<&Mutex<FastFieldsSlot>> {
+        self.slots
+            .get(output)
+            .ok_or_else(|| invalid(format!("no fast fields slot for output {output}")).into())
+    }
+
+    /// Merges the fast fields of `output` ahead, unless they were merged or taken already.
+    pub fn prepare(
+        &self,
+        sources: &[MergeSourceReader],
+        mapping: &RowMapping,
+        output: usize,
+    ) -> tantivy::Result<()> {
+        // The lock is held through the merge: the writer of the output waits for it instead
+        // of merging the same rows again.
+        let mut slot = self.slot(output)?.lock().unwrap();
+        if matches!(*slot, FastFieldsSlot::Pending) {
+            *slot = FastFieldsSlot::Ready(merge_fast_fields(sources, mapping, output)?);
+        }
+        Ok(())
+    }
+
+    /// The fast fields of `output` and whether they were merged ahead.
+    pub(super) fn take(
+        &self,
+        sources: &[MergeSourceReader],
+        mapping: &RowMapping,
+        output: usize,
+    ) -> tantivy::Result<(MergedFastFields, bool)> {
+        let mut slot = self.slot(output)?.lock().unwrap();
+        match std::mem::replace(&mut *slot, FastFieldsSlot::Taken) {
+            FastFieldsSlot::Ready(merged) => Ok((merged, true)),
+            FastFieldsSlot::Pending => Ok((merge_fast_fields(sources, mapping, output)?, false)),
+            FastFieldsSlot::Taken => {
+                Err(invalid(format!("fast fields of output {output} taken twice")).into())
+            }
         }
     }
 }
@@ -206,6 +346,7 @@ async fn write_output(
         mapping,
         output,
         check_interrupt,
+        fast_fields,
     } = context;
     check_interrupt()?;
     let directory = InvertedIndexOutputDirectory::with_stream_threshold(
@@ -288,8 +429,19 @@ async fn write_output(
     }
 
     check_interrupt()?;
+    drop(origins);
     let fast_start = Instant::now();
-    write_fast_fields(&mut segment, &sources, origins)?;
+    let (merged, fast_fields_ahead) = match &fast_fields {
+        Some(fast_fields) => fast_fields.take(&sources, &mapping, output)?,
+        None => (merge_fast_fields(&sources, &mapping, output)?, false),
+    };
+    let mut write = segment.open_write(SegmentComponent::FastFields)?;
+    write.write_all(merged.bytes.as_slice())?;
+    write.terminate()?;
+    let fast_fields_bytes = merged.bytes.len();
+    let fast_fields_columns = merged.columns;
+    let fast_fields_merge = merged.elapsed;
+    drop(merged);
     let fast_fields = fast_start.elapsed();
     check_interrupt()?;
     let store_start = Instant::now();
@@ -310,7 +462,10 @@ async fn write_output(
     log::info!(
         "inverted index merge output {output} written to {location}: rows={num_rows}, \
          slices={slices}, slice_bytes={slice_bytes}, fieldnorms={fieldnorms:?}, \
-         postings={postings:?}, fast_fields={fast_fields:?}, stores={stores:?}, bundle={:?}, \
+         postings={postings:?}, fast_fields={fast_fields:?}, \
+         fast_fields_merge={fast_fields_merge:?}, fast_fields_ahead={fast_fields_ahead}, \
+         fast_fields_bytes={fast_fields_bytes}, fast_fields_columns={fast_fields_columns}, \
+         stores={stores:?}, bundle={:?}, \
          bundle_bytes={}, sibling_bytes={}, elapsed={:?}",
         bundle_start.elapsed(),
         sizes.bundle,
@@ -427,29 +582,6 @@ fn output_row_addrs(mapping: &RowMapping, output: usize) -> Vec<RowAddr> {
         }
     }
     origins
-}
-
-fn write_fast_fields(
-    segment: &mut Segment,
-    sources: &[MergeSourceReader],
-    origins: Vec<RowAddr>,
-) -> tantivy::Result<()> {
-    let mut columnars = Vec::with_capacity(sources.len());
-    for source in sources {
-        let meta = source.index.searchable_segment_metas()?.remove(0);
-        let path = meta.relative_path(SegmentComponent::FastFields);
-        let file = source.index.directory().open_read(&path)?;
-        columnars.push(ColumnarReader::open(file)?);
-    }
-    let readers = columnars.iter().collect::<Vec<_>>();
-    let mut write = segment.open_write(SegmentComponent::FastFields)?;
-    let order = MergeRowOrder::Shuffled(ShuffleMergeOrder {
-        new_row_id_to_old_row_id: origins,
-        alive_bitsets: vec![None; readers.len()],
-    });
-    merge_columnar(&readers, &[], order, &mut write)?;
-    write.terminate()?;
-    Ok(())
 }
 
 /// Databend stores no fields, so every doc is an empty document; writing them keeps the store

@@ -27,6 +27,7 @@ use tantivy::schema::Field;
 use tantivy::schema::Schema;
 
 use super::output::MergeInterruptCheck;
+use super::output::OutputFastFields;
 use super::output::OutputWriteContext;
 use super::output::OutputWriter;
 use super::plan::FieldCostTable;
@@ -166,6 +167,14 @@ pub fn merge_in_process(
     }
     let windows = plan_index_windows(schema, &tables, options.window_bytes, 0, 0);
 
+    // Fast fields need the sources and the row mapping only: merge them ahead of the windows,
+    // as the pipeline does on other threads.
+    let fast_fields = Arc::new(OutputFastFields::new(locations.len()));
+    for output in 0..locations.len() {
+        check_interrupt()?;
+        fast_fields.prepare(&readers, &mapping, output)?;
+    }
+
     let mut writers = Vec::with_capacity(locations.len());
     for (output, location) in locations.into_iter().enumerate() {
         let mut context = OutputWriteContext::new(
@@ -179,6 +188,7 @@ pub fn merge_in_process(
             check_interrupt.clone(),
         );
         context.stream_threshold = options.stream_threshold;
+        context.fast_fields = Some(fast_fields.clone());
         writers.push(OutputWriter::new(context));
     }
 
@@ -243,6 +253,7 @@ mod tests {
     use tantivy::schema::TextFieldIndexing;
     use tantivy::schema::TextOptions;
 
+    use super::super::output::merge_fast_fields;
     use super::*;
     use crate::init_test_runtime;
     use crate::inverted_index::InvertedIndexBundleBuilder;
@@ -297,8 +308,17 @@ mod tests {
             ),
         );
         if let Ok(meta) = schema.get_field("meta") {
-            let json =
-                serde_json::json!({ "tag": format!("t{}", id % 5), "n": id, "flag": id % 2 == 0 });
+            // `own` differs in every row and `early` exists in the first rows only, so an output
+            // holding a part of the rows has fewer fast field terms and columns than the sources.
+            let mut json = serde_json::json!({
+                "tag": format!("t{}", id % 5),
+                "n": id,
+                "flag": id % 2 == 0,
+                "own": format!("v{id}"),
+            });
+            if id < 50 {
+                json["early"] = serde_json::json!(format!("e{id}"));
+            }
             doc.add_field_value(meta, &OwnedValue::from(json));
         }
         doc
@@ -569,6 +589,76 @@ mod tests {
         expected_1.extend_from_slice(&c[50..300]);
         merged.assert_matches(0, &schema, &expected_0, false);
         merged.assert_matches(1, &schema, &expected_1, false);
+    }
+
+    #[test]
+    fn test_fast_fields_merge_ahead_or_with_the_writer() {
+        let operator = setup();
+        let schema = schema(IndexRecordOption::WithFreqsAndPositions, true);
+        let sources = [
+            write_source(&operator, &schema, "s/a.index", &ids(0..300), usize::MAX),
+            write_source(&operator, &schema, "s/b.index", &ids(300..500), usize::MAX),
+        ];
+        let readers = sources
+            .iter()
+            .map(|source| open_merge_source(operator.clone(), source, Some(&schema)).unwrap())
+            .collect::<Vec<_>>();
+        // Output 0 takes a part of each source, output 1 the rest; source 1 ends in output 1.
+        let lineage = vec![
+            vec![
+                SourceRows {
+                    source: 0,
+                    rows: 0..120,
+                },
+                SourceRows {
+                    source: 1,
+                    rows: 0..80,
+                },
+            ],
+            vec![
+                SourceRows {
+                    source: 0,
+                    rows: 120..300,
+                },
+                SourceRows {
+                    source: 1,
+                    rows: 80..200,
+                },
+            ],
+        ];
+        let mapping = RowMapping::build(&[300, 200], lineage).unwrap();
+        // The columnar data of the `.fast` file of an index built from the same rows, without
+        // the footer the directory appends to every file.
+        let expected = |ids: Vec<u32>| {
+            let reference = build(RamDirectory::default(), &schema, &ids);
+            let meta = reference.searchable_segment_metas().unwrap().remove(0);
+            let path = meta.relative_path(SegmentComponent::FastFields);
+            let file = reference.directory().open_read(&path).unwrap();
+            file.read_bytes().unwrap().as_slice().to_vec()
+        };
+        let mut rows_0 = ids(0..120);
+        rows_0.extend(ids(300..380));
+        let mut rows_1 = ids(120..300);
+        rows_1.extend(ids(380..500));
+
+        let fast_fields = OutputFastFields::new(2);
+        // Output 0 is merged ahead; output 1 by whoever takes it.
+        fast_fields.prepare(&readers, &mapping, 0).unwrap();
+        fast_fields.prepare(&readers, &mapping, 0).unwrap();
+        let (merged, ahead) = fast_fields.take(&readers, &mapping, 0).unwrap();
+        assert!(ahead);
+        assert_eq!(merged.bytes.as_slice(), expected(rows_0).as_slice());
+        let (merged, ahead) = fast_fields.take(&readers, &mapping, 1).unwrap();
+        assert!(!ahead);
+        assert_eq!(merged.bytes.as_slice(), expected(rows_1).as_slice());
+        // `early` exists in the first 50 rows only, which all went to output 0.
+        let columns_0 = merge_fast_fields(&readers, &mapping, 0).unwrap().columns;
+        assert_eq!(columns_0, merged.columns + 1);
+
+        // Taken once; a late merge ahead is dropped.
+        fast_fields.prepare(&readers, &mapping, 1).unwrap();
+        assert!(fast_fields.take(&readers, &mapping, 1).is_err());
+        assert!(fast_fields.take(&readers, &mapping, 2).is_err());
     }
 
     #[test]

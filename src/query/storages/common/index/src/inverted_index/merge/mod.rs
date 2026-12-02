@@ -27,6 +27,7 @@ pub use engine::merge_in_process;
 pub use engine::plan_index_windows;
 pub use engine::scan_source_costs;
 pub use output::MergeInterruptCheck;
+pub use output::OutputFastFields;
 pub use output::OutputWriteContext;
 pub use output::OutputWriter;
 pub use plan::FieldCostTable;
@@ -52,7 +53,9 @@ pub use streaming_file::StreamingReadStats;
 pub use window::OutputSlice;
 pub use window::SliceDoc;
 pub use window::SliceTerm;
+pub use window::WindowMergeStats;
 pub use window::merge_window;
+pub use window::merge_window_with_stats;
 
 pub(super) use crate::index_common::invalid_input as invalid;
 

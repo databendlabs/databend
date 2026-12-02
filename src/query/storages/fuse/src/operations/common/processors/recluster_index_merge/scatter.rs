@@ -38,6 +38,9 @@ use super::slice::IndexPartitionSlices;
 /// the partitions in order without buffering. The outputs finish once every reader finished
 /// and nothing is held.
 pub struct ReclusterIndexSliceScatter {
+    /// Stages next to the readers that pass nothing on; drained so that they keep running,
+    /// and waited for before the outputs finish.
+    drains: Vec<Arc<InputPort>>,
     inputs: Vec<Arc<InputPort>>,
     outputs: Vec<Arc<OutputPort>>,
     /// One block per reader, with its partition id.
@@ -50,12 +53,17 @@ pub struct ReclusterIndexSliceScatter {
 }
 
 impl ReclusterIndexSliceScatter {
-    pub fn create(inputs: Vec<Arc<InputPort>>, outputs: Vec<Arc<OutputPort>>) -> ProcessorPtr {
+    pub fn create(
+        inputs: Vec<Arc<InputPort>>,
+        drains: Vec<Arc<InputPort>>,
+        outputs: Vec<Arc<OutputPort>>,
+    ) -> ProcessorPtr {
         let mut heads = Vec::with_capacity(inputs.len());
         heads.resize_with(inputs.len(), || None);
         let mut parts = Vec::with_capacity(outputs.len());
         parts.resize_with(outputs.len(), || None);
         ProcessorPtr::create(Box::new(Self {
+            drains,
             inputs,
             outputs,
             heads,
@@ -135,7 +143,25 @@ impl ReclusterIndexSliceScatter {
         None
     }
 
+    /// Drops what the drained stages pushed and keeps them going.
+    fn drain(&self) -> Result<()> {
+        for input in &self.drains {
+            if input.has_data() {
+                input.pull_data().unwrap()?;
+            }
+            if !input.is_finished() {
+                input.set_need_data();
+            }
+        }
+        Ok(())
+    }
+
     fn all_inputs_finished(&self) -> bool {
+        for input in &self.drains {
+            if !input.is_finished() {
+                return false;
+            }
+        }
         for (index, input) in self.inputs.iter().enumerate() {
             if self.heads[index].is_some() || !input.is_finished() {
                 return false;
@@ -162,11 +188,12 @@ impl Processor for ReclusterIndexSliceScatter {
             }
         }
         if all_outputs_finished {
-            for input in &self.inputs {
+            for input in self.inputs.iter().chain(&self.drains) {
                 input.finish();
             }
             return Ok(Event::Finished);
         }
+        self.drain()?;
         if self.splitting.is_some() {
             return Ok(Event::Sync);
         }

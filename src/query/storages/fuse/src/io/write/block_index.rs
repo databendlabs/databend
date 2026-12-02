@@ -300,6 +300,18 @@ pub trait BlockIndexMerger: Send + Sync {
     /// per output, in output order.
     fn partition(&self, mapping: &RowMapping, partition: usize) -> Result<Vec<BlockIndexSlice>>;
 
+    /// Whether [`Self::prepare_output`] has work to do.
+    fn prepares_outputs(&self) -> bool {
+        false
+    }
+
+    /// Does the part of `output` that depends on the sources and the row mapping only, ahead
+    /// of its writer and on another thread, while the partitions are read. A writer that
+    /// comes first does that part itself.
+    fn prepare_output(&self, _mapping: &RowMapping, _output: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// The writer merging `output`; it receives the output's slices in partition order.
     fn merge_writer(
         &self,

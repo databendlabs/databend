@@ -252,6 +252,12 @@ SELECT k FROM indexed WHERE query('attrs.id:12345')
 ----
 12345
 
+# Range queries read the fast fields, which are merged by row.
+query II
+SELECT count(), sum(k) FROM indexed WHERE query('attrs.id:[100 TO 199]')
+----
+100 14950
+
 query I
 SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0056_lineage','indexed')
 ----

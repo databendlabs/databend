@@ -17,6 +17,8 @@
 
 use std::io;
 use std::ops::Range;
+use std::time::Duration;
+use std::time::Instant;
 
 use tantivy::DocSet;
 use tantivy::TERMINATED;
@@ -90,6 +92,21 @@ impl OutputSlice {
     }
 }
 
+/// Where the time of merging one window went.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WindowMergeStats {
+    /// Opening the field and the term range of every source.
+    pub setup: Duration,
+    /// Reading and decoding the postings of the terms, and assigning their docs to outputs.
+    pub postings: Duration,
+    /// Ordering the docs of every term in every output and appending them to the slices.
+    pub distribute: Duration,
+    /// The whole window; what the stages above leave is the merge of the term streams.
+    pub total: Duration,
+    pub terms: u64,
+    pub docs: u64,
+}
+
 /// Decodes the postings of `window` from every source and distributes them to the outputs.
 ///
 /// `sources[s]` is source `s`. The result has one slice per output, in output order, including
@@ -100,6 +117,19 @@ pub fn merge_window(
     window: &TermWindow,
     check_interrupt: &dyn Fn() -> io::Result<()>,
 ) -> tantivy::Result<Vec<OutputSlice>> {
+    let (slices, _) = merge_window_with_stats(sources, mapping, window, check_interrupt)?;
+    Ok(slices)
+}
+
+/// [`merge_window`], with where its time went.
+pub fn merge_window_with_stats(
+    sources: &[MergeSourceReader],
+    mapping: &RowMapping,
+    window: &TermWindow,
+    check_interrupt: &dyn Fn() -> io::Result<()>,
+) -> tantivy::Result<(Vec<OutputSlice>, WindowMergeStats)> {
+    let started = Instant::now();
+    let mut stats = WindowMergeStats::default();
     let field = window.field;
     let Some(first) = sources.first() else {
         return Err(invalid("a merge needs at least one source").into());
@@ -149,8 +179,10 @@ pub fn merge_window(
     let mut merger = TermMerger::new(streams);
     let mut positions = Vec::new();
     let mut visited = 0usize;
+    stats.setup = started.elapsed();
     while merger.advance() {
         check_interrupt()?;
+        let term_start = Instant::now();
         let key = merger.key();
         let option = match json {
             true => json_term_record_option(field_option, key),
@@ -193,6 +225,9 @@ pub fn merge_window(
                 doc = cursor.advance();
             }
         }
+        let distribute_start = Instant::now();
+        stats.postings += distribute_start - term_start;
+        stats.terms += 1;
         for bucket in &mut buckets {
             if bucket.pending.is_empty() {
                 continue;
@@ -211,8 +246,14 @@ pub fn merge_window(
                 record_freq: option.has_freq(),
             });
         }
+        stats.distribute += distribute_start.elapsed();
     }
-    Ok(buckets.into_iter().map(|bucket| bucket.slice).collect())
+    stats.docs = visited as u64;
+    stats.total = started.elapsed();
+    Ok((
+        buckets.into_iter().map(|bucket| bucket.slice).collect(),
+        stats,
+    ))
 }
 
 struct Bucket {
