@@ -44,6 +44,7 @@ fn test_variant() {
     test_json_path_query_first(file);
     test_json_to_string(file);
     test_json_pretty(file);
+    test_to_json(file);
     test_json_strip_nulls(file);
     test_json_typeof(file);
     test_array_construct(file);
@@ -145,6 +146,26 @@ fn test_parse_json(file: &mut impl Write) {
         &[],
     );
     run_ast(file, "parse_json('{ 123 :\"val\" }')", &[]);
+
+    // the duplicate key parameter
+    run_ast(file, "parse_json(NULL, 'd')", &[]);
+    run_ast(file, "parse_json('{\"a\":1}', NULL)", &[]);
+    run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'd')", &[]);
+    run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 's')", &[]);
+    run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'D')", &[]);
+    run_ast(file, "parse_json(s, 'd')", &[(
+        "s",
+        StringType::from_data(vec![
+            r#"{"a":1,"b":2,"a":3}"#,
+            r#"{"a":{"x":1,"x":2}}"#,
+            r#"[{"k":1,"k":2},{"k":3}]"#,
+            r#"true"#,
+        ]),
+    )]);
+    run_ast(file, "parse_json(s, p)", &[
+        ("s", StringType::from_data(vec![r#"{"a":1}"#])),
+        ("p", StringType::from_data(vec!["d"])),
+    ]);
 }
 
 fn test_try_parse_json(file: &mut impl Write) {
@@ -178,6 +199,30 @@ fn test_try_parse_json(file: &mut impl Write) {
     run_ast(file, "try_parse_json(s)", &[(
         "s",
         StringType::from_data_with_validity(vec!["true", "ttt", "", "1234"], vec![
+            true, true, false, true,
+        ]),
+    )]);
+
+    // the duplicate key parameter
+    run_ast(file, "try_parse_json(NULL, 'x')", &[]);
+    run_ast(
+        file,
+        "try_parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'd')",
+        &[],
+    );
+    run_ast(
+        file,
+        "try_parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 's')",
+        &[],
+    );
+    run_ast(
+        file,
+        "try_parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'x')",
+        &[],
+    );
+    run_ast(file, "try_parse_json(s, 'd')", &[(
+        "s",
+        StringType::from_data_with_validity(vec![r#"{"a":1,"a":2}"#, "ttt", "", r#"[1,2]"#], vec![
             true, true, false, true,
         ]),
     )]);
@@ -1151,6 +1196,27 @@ fn test_json_pretty(file: &mut impl Write) {
         r#"json_pretty(parse_json('{"a":1,"b":true,"c":["1","2","3"],"d":{"a":1,"b":[1,2,3],"c":{"a":1,"b":2}}}'))"#,
         &[],
     );
+}
+
+fn test_to_json(file: &mut impl Write) {
+    run_ast(file, "to_json(NULL)", &[]);
+    // A date, timestamp or binary value is written as a JSON string.
+    run_ast(file, "to_json(to_variant(to_date('2024-01-02')))", &[]);
+    run_ast(file, "to_json(to_variant(from_hex('616263')))", &[]);
+    run_ast(file, "to_json(parse_json('-1.25'))", &[]);
+    run_ast(file, "to_json(parse_json('\"a\\\\nb测试\"'))", &[]);
+    run_ast(file, "to_json(parse_json('[1, \"a\", null]'))", &[]);
+    run_ast(
+        file,
+        "to_json(parse_json('{\"b\": 1, \"a\": {\"c\": null}}'))",
+        &[],
+    );
+    run_ast(file, "to_json(parse_json(s))", &[(
+        "s",
+        StringType::from_data_with_validity(vec![r#""x""#, r#"null"#, "", r#"{"k":[1,2]}"#], vec![
+            true, true, false, true,
+        ]),
+    )]);
 }
 
 fn test_json_strip_nulls(file: &mut impl Write) {

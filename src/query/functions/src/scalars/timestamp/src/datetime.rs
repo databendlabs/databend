@@ -88,6 +88,7 @@ use crate::date_conversion::calc_date_to_timestamp;
 use crate::date_format::pg_format_to_strftime;
 use crate::fixed_offset::local_dates;
 use crate::interval::civil_date_to_days;
+use crate::timezone_arg::register_timestamp_with_timezone;
 
 const MONTHS_PER_YEAR: i64 = 12;
 const YEARS_PER_CENTURY: i64 = 100;
@@ -105,6 +106,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_context_dependent(register_timestamp_to_timestamp_tz);
     registry.register_context_dependent(register_timestamp_tz_to_timestamp);
 
+    // cast(xx AS timestamp_ntz), cast(timestamp_ntz AS string)
+    crate::timestamp_ntz::register(registry);
+
     // cast(xx AS date)
     // to_date(xx)
     registry.register_context_dependent(register_string_to_date);
@@ -118,7 +122,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     // cast([date | timestamp] AS [uint8 | int8 | ...])
     // to_[uint8 | int8 | ...]([date | timestamp])
-    registry.register_context_dependent(crate::date_extract::register_cast);
+    crate::date_extract::register_cast(registry);
 
     // [add | subtract]_[years | months | days | hours | minutes | seconds]([date | timestamp], number)
     // date_[add | sub]([year | quarter | month | week | day | hour | minute | second], [date | timestamp], number)
@@ -133,10 +137,11 @@ pub fn register(registry: &mut FunctionRegistry) {
     crate::date_conversion::register_real_time_functions(registry);
 
     // to_*([date | timestamp]) -> number
-    registry.register_context_dependent(crate::date_extract::register);
+    // Only the overloads that read the session are registered as context dependent.
+    crate::date_extract::register(registry);
 
     // to_*([date | timestamp]) -> [date | timestamp]
-    registry.register_context_dependent(crate::date_round::register);
+    crate::date_round::register(registry);
 
     // [date | timestamp] +/- number
     registry.register_context_dependent(crate::date_arithmetic::register_timestamp_add_sub);
@@ -150,6 +155,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     register_date_from_parts(registry);
     registry.register_context_dependent(register_timestamp_from_parts);
     registry.register_context_dependent(register_timestamp_tz_from_parts);
+
+    // to_date(timestamp, time_zone)
+    register_timestamp_to_date_with_timezone(registry);
 }
 
 /// The casts between dates, timestamps and their numeric and string forms.
@@ -163,6 +171,7 @@ pub fn register_casts(registry: &mut FunctionRegistry) {
         (DataType::String, DataType::Date),
         (DataType::String, DataType::Timestamp),
         (DataType::String, DataType::TimestampTz),
+        (DataType::String, DataType::TimestampNtz),
         (DataType::Date, DataType::Timestamp),
         (DataType::Timestamp, DataType::Date),
         (DataType::Timestamp, DataType::TimestampTz),
@@ -261,7 +270,7 @@ fn register_convert_timezone(registry: &mut FunctionRegistry) {
                     Err(e) => {
                         ctx.set_error(
                             output.len(),
-                            format!("cannot parse target `timezone`. {}", e),
+                            format_args!("cannot parse target `timezone`. {}", e),
                         );
                         output.push(0);
                         return;
@@ -416,7 +425,7 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
                 Err(e) => {
                     ctx.set_error(
                         output.len(),
-                        format!("cannot parse to type `TIMESTAMP`. {}", e),
+                        format_args!("cannot parse to type `TIMESTAMP`. {}", e),
                     );
                     output.push(0);
                 }
@@ -449,7 +458,7 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
                 Err(e) => {
                     ctx.set_error(
                         output.len(),
-                        format!("cannot parse to type `TIMESTAMP_TZ`. {}", e),
+                        format_args!("cannot parse to type `TIMESTAMP_TZ`. {}", e),
                     );
                     output.push(timestamp_tz::new(0, 0));
                 }
@@ -1097,7 +1106,10 @@ fn register_string_to_date(registry: &mut FunctionRegistry) {
             match parse_string_to_date(val, ctx.func_ctx) {
                 Ok(days) => output.push(days),
                 Err(e) => {
-                    ctx.set_error(output.len(), format!("cannot parse to type `DATE`. {}", e));
+                    ctx.set_error(
+                        output.len(),
+                        format_args!("cannot parse to type `DATE`. {}", e),
+                    );
                     output.push(0);
                 }
             }
@@ -1157,6 +1169,26 @@ fn timestamp_domain_to_date_domain(
         min: timestamp_to_date_days(domain.min, &ctx.tz).ok()?,
         max: timestamp_to_date_days(domain.max, &ctx.tz).ok()?,
     })
+}
+
+fn register_timestamp_to_date_with_timezone(registry: &mut FunctionRegistry) {
+    register_timestamp_with_timezone::<DateType, _, _>(
+        registry,
+        "to_date",
+        |tz, domain| {
+            if !wall_clock_is_monotonic(tz, domain.min, domain.max) {
+                return FunctionDomain::MayThrow;
+            }
+            let (Ok(min), Ok(max)) = (
+                timestamp_to_date_days(domain.min, tz),
+                timestamp_to_date_days(domain.max, tz),
+            ) else {
+                return FunctionDomain::MayThrow;
+            };
+            FunctionDomain::Domain(SimpleDomain { min, max })
+        },
+        timestamp_to_date_days,
+    );
 }
 
 fn timestamp_to_date_days(value: i64, tz: &Tz) -> Result<i32, String> {
@@ -1426,7 +1458,10 @@ fn register_date_from_parts(registry: &mut FunctionRegistry) {
                         }
                     }
                     Err(e) => {
-                        ctx.set_error(output.len(), format!("cannot create date from parts: {e}"));
+                        ctx.set_error(
+                            output.len(),
+                            format_args!("cannot create date from parts: {e}"),
+                        );
                         output.push(0);
                     }
                 },
@@ -1594,7 +1629,7 @@ fn build_timestamp_parts(
             match tz_str.parse::<Tz>() {
                 Ok(tz) => tz,
                 Err(e) => {
-                    ctx.set_error(ts_values.len(), format!("cannot parse timezone: {e}"));
+                    ctx.set_error(ts_values.len(), format_args!("cannot parse timezone: {e}"));
                     ts_values.push(0);
                     offset_values.push(0);
                     continue;

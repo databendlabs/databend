@@ -246,6 +246,79 @@ error:
 
 
 
+ast            : parse_json(NULL, 'd')
+raw expr       : parse_json(NULL, 'd')
+checked expr   : parse_json<String NULL, String NULL>(CAST<NULL>(NULL AS String NULL), CAST<String>("d" AS String NULL))
+optimized expr : NULL
+output type    : Variant NULL
+output domain  : {NULL}
+output         : NULL
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | parse_json('{"a":1}', NULL)
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ invalid parameter NULL to function parse_json, expected 's' or 'd' while evaluating function `parse_json('{"a":1}', NULL)` in expr `parse_json(CAST('{"a":1}' AS String NULL), CAST(NULL AS String NULL))`
+
+
+
+ast            : parse_json('{"k":"v","k":"v2"}', 'd')
+raw expr       : parse_json('{"k":"v","k":"v2"}', 'd')
+checked expr   : parse_json<String, String>("{\"k\":\"v\",\"k\":\"v2\"}", "d")
+optimized expr : 0x4000000110000001100000026b7632
+output type    : Variant
+output domain  : Undefined
+output         : '{"k":"v2"}'
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | parse_json('{"k":"v","k":"v2"}', 's')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 12 while evaluating function `parse_json('{"k":"v","k":"v2"}', 's')` in expr `parse_json('{"k":"v","k":"v2"}', 's')`
+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | parse_json('{"k":"v","k":"v2"}', 'D')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ invalid parameter 'D' to function parse_json, expected 's' or 'd' while evaluating function `parse_json('{"k":"v","k":"v2"}', 'D')` in expr `parse_json('{"k":"v","k":"v2"}', 'D')`
+
+
+
+ast            : parse_json(s, 'd')
+raw expr       : parse_json(s::String, 'd')
+checked expr   : parse_json<String, String>(s, "d")
+evaluation:
++--------+-----------------------------------------------------------------+---------------------+
+|        | s                                                               | Output              |
++--------+-----------------------------------------------------------------+---------------------+
+| Type   | String                                                          | Variant             |
+| Domain | {"[{\"k\":1,\"k\":2},{\"k\":3}]"..="{\"a\":{\"x\":1,\"x\":2}}"} | Unknown             |
+| Row 0  | '{"a":1,"b":2,"a":3}'                                           | '{"a":3,"b":2}'     |
+| Row 1  | '{"a":{"x":1,"x":2}}'                                           | '{"a":{"x":2}}'     |
+| Row 2  | '[{"k":1,"k":2},{"k":3}]'                                       | '[{"k":2},{"k":3}]' |
+| Row 3  | 'true'                                                          | 'true'              |
++--------+-----------------------------------------------------------------+---------------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                                                                                                                                                      |
++--------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| s      | Column(StringColumn[{"a":1,"b":2,"a":3}, {"a":{"x":1,"x":2}}, [{"k":1,"k":2},{"k":3}], true])                                                                                                                                             |
+| Output | Variant([0x4000000210000001100000012000000220000002616250035002, 0x40000001100000015000000f61400000011000000120000002785002, 0x800000025000000f5000000f4000000110000001200000026b50024000000110000001200000026b5003, 0x2000000040000000]) |
++--------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | parse_json(s, p)
+  | ^^^^^^^^^^^^^^^^ argument `parameter` to function parse_json needs to be constant while evaluating function `parse_json('{"a":1}', 'd')` in expr `parse_json(s, p)`
+
+
+
 ast            : try_parse_json(NULL)
 raw expr       : try_parse_json(NULL)
 checked expr   : try_parse_json<Variant NULL>(CAST<NULL>(NULL AS Variant NULL))
@@ -386,6 +459,64 @@ evaluation (internal):
 | s      | Column(NullableColumn { column: StringColumn[true, ttt, , 1234], validity: [0b____1011] })                         |
 | Output | NullableColumn { column: Variant([0x2000000040000000, 0x, 0x, 0x20000000200000035004d2]), validity: [0b____1001] } |
 +--------+--------------------------------------------------------------------------------------------------------------------+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | try_parse_json(NULL, 'x')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^ invalid parameter 'x' to function try_parse_json, expected 's' or 'd' while evaluating function `try_parse_json(NULL, 'x')` in expr `try_parse_json(CAST(NULL AS String NULL), CAST('x' AS String NULL))`
+
+
+
+ast            : try_parse_json('{"k":"v","k":"v2"}', 'd')
+raw expr       : try_parse_json('{"k":"v","k":"v2"}', 'd')
+checked expr   : try_parse_json<String, String>("{\"k\":\"v\",\"k\":\"v2\"}", "d")
+optimized expr : 0x4000000110000001100000026b7632
+output type    : Variant NULL
+output domain  : Undefined
+output         : '{"k":"v2"}'
+
+
+ast            : try_parse_json('{"k":"v","k":"v2"}', 's')
+raw expr       : try_parse_json('{"k":"v","k":"v2"}', 's')
+checked expr   : try_parse_json<String, String>("{\"k\":\"v\",\"k\":\"v2\"}", "s")
+optimized expr : NULL
+output type    : Variant NULL
+output domain  : {NULL}
+output         : NULL
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | try_parse_json('{"k":"v","k":"v2"}', 'x')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ invalid parameter 'x' to function try_parse_json, expected 's' or 'd' while evaluating function `try_parse_json('{"k":"v","k":"v2"}', 'x')` in expr `try_parse_json('{"k":"v","k":"v2"}', 'x')`
+
+
+
+ast            : try_parse_json(s, 'd')
+raw expr       : try_parse_json(s::String NULL, 'd')
+checked expr   : try_parse_json<String NULL, String NULL>(s, CAST<String>("d" AS String NULL))
+optimized expr : try_parse_json<String NULL, String NULL>(s, "d")
+evaluation:
++--------+------------------------------------------+--------------+
+|        | s                                        | Output       |
++--------+------------------------------------------+--------------+
+| Type   | String NULL                              | Variant NULL |
+| Domain | {"[1,2]"..="{\"a\":1,\"a\":2}"} ∪ {NULL} | Unknown      |
+| Row 0  | '{"a":1,"a":2}'                          | '{"a":2}'    |
+| Row 1  | 'ttt'                                    | NULL         |
+| Row 2  | NULL                                     | NULL         |
+| Row 3  | '[1,2]'                                  | '[1,2]'      |
++--------+------------------------------------------+--------------+
+evaluation (internal):
++--------+--------------------------------------------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                                                       |
++--------+--------------------------------------------------------------------------------------------------------------------------------------------+
+| s      | Column(NullableColumn { column: StringColumn[{"a":1,"a":2}, ttt, , [1,2]], validity: [0b____1011] })                                       |
+| Output | NullableColumn { column: Variant([0x400000011000000120000002615002, 0x, 0x, 0x80000002200000022000000250015002]), validity: [0b____1001] } |
++--------+--------------------------------------------------------------------------------------------------------------------------------------------+
 
 
 ast            : check_json(NULL)
@@ -3392,6 +3523,92 @@ optimized expr : "{\n  \"a\": 1,\n  \"b\": true,\n  \"c\": [\n    \"1\",\n    \"
 output type    : String
 output domain  : {"{\n  \"a\": 1,\n  \"b\": true,\n  \"c\": [\n    \"1\",\n    \"2\",\n    \"3\"\n  ],\n  \"d\": {\n    \"a\": 1,\n    \"b\": [\n      1,\n      2,\n      3\n    ],\n    \"c\": {\n      \"a\": 1,\n      \"b\": 2\n    }\n  }\n}"..="{\n  \"a\": 1,\n  \"b\": true,\n  \"c\": [\n    \"1\",\n    \"2\",\n    \"3\"\n  ],\n  \"d\": {\n    \"a\": 1,\n    \"b\": [\n      1,\n      2,\n      3\n    ],\n    \"c\": {\n      \"a\": 1,\n      \"b\": 2\n    }\n  }\n}"}
 output         : '{\n  "a": 1,\n  "b": true,\n  "c": [\n    "1",\n    "2",\n    "3"\n  ],\n  "d": {\n    "a": 1,\n    "b": [\n      1,\n      2,\n      3\n    ],\n    "c": {\n      "a": 1,\n      "b": 2\n    }\n  }\n}'
+
+
+ast            : to_json(NULL)
+raw expr       : to_json(NULL)
+checked expr   : to_json<Variant NULL>(CAST<NULL>(NULL AS Variant NULL))
+optimized expr : NULL
+output type    : String NULL
+output domain  : {NULL}
+output         : NULL
+
+
+ast            : to_json(to_variant(to_date('2024-01-02')))
+raw expr       : to_json(to_variant(to_date('2024-01-02')))
+checked expr   : to_json<Variant>(CAST<Date>(CAST<String>("2024-01-02" AS Date) AS Variant))
+optimized expr : "\"2024-01-02\""
+output type    : String
+output domain  : {"\"2024-01-02\""..="\"2024-01-02\""}
+output         : '"2024-01-02"'
+
+
+ast            : to_json(to_variant(from_hex('616263')))
+raw expr       : to_json(to_variant(from_hex('616263')))
+checked expr   : to_json<Variant>(CAST<Binary>(from_hex<String>("616263") AS Variant))
+optimized expr : "\"616263\""
+output type    : String
+output domain  : {"\"616263\""..="\"616263\""}
+output         : '"616263"'
+
+
+ast            : to_json(parse_json('-1.25'))
+raw expr       : to_json(parse_json('-1.25'))
+checked expr   : to_json<Variant>(CAST<String>("-1.25" AS Variant))
+optimized expr : "-1.25"
+output type    : String
+output domain  : {"-1.25"..="-1.25"}
+output         : '-1.25'
+
+
+ast            : to_json(parse_json('"a\\nb测试"'))
+raw expr       : to_json(parse_json('"a\\nb测试"'))
+checked expr   : to_json<Variant>(CAST<String>("\"a\\nb测试\"" AS Variant))
+optimized expr : "\"a\\nb测试\""
+output type    : String
+output domain  : {"\"a\\nb测试\""..="\"a\\nb测试\""}
+output         : '"a\\nb测试"'
+
+
+ast            : to_json(parse_json('[1, "a", null]'))
+raw expr       : to_json(parse_json('[1, "a", null]'))
+checked expr   : to_json<Variant>(CAST<String>("[1, \"a\", null]" AS Variant))
+optimized expr : "[1,\"a\",null]"
+output type    : String
+output domain  : {"[1,\"a\",null]"..="[1,\"a\",null]"}
+output         : '[1,"a",null]'
+
+
+ast            : to_json(parse_json('{"b": 1, "a": {"c": null}}'))
+raw expr       : to_json(parse_json('{"b": 1, "a": {"c": null}}'))
+checked expr   : to_json<Variant>(CAST<String>("{\"b\": 1, \"a\": {\"c\": null}}" AS Variant))
+optimized expr : "{\"a\":{\"c\":null},\"b\":1}"
+output type    : String
+output domain  : {"{\"a\":{\"c\":null},\"b\":1}"..="{\"a\":{\"c\":null},\"b\":1}"}
+output         : '{"a":{"c":null},"b":1}'
+
+
+ast            : to_json(parse_json(s))
+raw expr       : to_json(parse_json(s::String NULL))
+checked expr   : to_json<Variant NULL>(CAST<String NULL>(s AS Variant NULL))
+evaluation:
++--------+--------------------------------------+---------------+
+|        | s                                    | Output        |
++--------+--------------------------------------+---------------+
+| Type   | String NULL                          | String NULL   |
+| Domain | {"\"x\""..="{\"k\":[1,2]}"} ∪ {NULL} | Unknown       |
+| Row 0  | '"x"'                                | '"x"'         |
+| Row 1  | 'null'                               | 'null'        |
+| Row 2  | NULL                                 | NULL          |
+| Row 3  | '{"k":[1,2]}'                        | '{"k":[1,2]}' |
++--------+--------------------------------------+---------------+
+evaluation (internal):
++--------+---------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                              |
++--------+---------------------------------------------------------------------------------------------------+
+| s      | Column(NullableColumn { column: StringColumn["x", null, , {"k":[1,2]}], validity: [0b____1011] }) |
+| Output | NullableColumn { column: StringColumn["x", null, , {"k":[1,2]}], validity: [0b____1011] }         |
++--------+---------------------------------------------------------------------------------------------------+
 
 
 ast            : json_strip_nulls(parse_json('true'))
