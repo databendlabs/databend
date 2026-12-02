@@ -305,7 +305,7 @@ fn test_eval_constant_rule() {
     let columns = [("a", DataType::Number(NumberDataType::UInt8))];
     let eval = |text: &str| {
         let raw_expr = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         FoldRules::eval_constant(&FunctionContext::default(), &BUILTIN_FUNCTIONS, &expr)
     };
 

@@ -202,15 +202,6 @@ pub fn into_conjunctions(scalar: ScalarExpr) -> impl Iterator<Item = ScalarExpr>
     })
 }
 
-pub fn split_equivalent_predicate(scalar: &ScalarExpr) -> Option<(ScalarExpr, ScalarExpr)> {
-    match scalar {
-        ScalarExpr::FunctionCall(func) if func.func_name == "eq" => {
-            Some((func.arguments[0].clone(), func.arguments[1].clone()))
-        }
-        _ => None,
-    }
-}
-
 pub fn satisfied_by(scalar: &ScalarExpr, prop: &RelationalProperty) -> bool {
     satisfied_by_columns(&scalar.used_columns(), prop)
 }

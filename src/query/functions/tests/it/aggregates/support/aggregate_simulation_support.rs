@@ -207,7 +207,7 @@ fn evaluate_scalar_expr(
     raw_expr: &RawExpr,
     block: &DataBlock,
 ) -> Result<(Value<AnyType>, DataType)> {
-    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
+    let expr = type_check::check(raw_expr.clone(), &BUILTIN_FUNCTIONS)?;
     let func_ctx = FunctionContext::default();
     let evaluator = Evaluator::new(block, &func_ctx, &BUILTIN_FUNCTIONS);
     let result = evaluator.run(&expr)?;

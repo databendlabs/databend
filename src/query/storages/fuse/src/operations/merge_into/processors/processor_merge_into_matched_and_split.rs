@@ -459,7 +459,7 @@ impl MatchedSplitProcessor {
             .enumerate()
             .map(|(idx, col)| {
                 check(
-                    &RawExpr::Cast {
+                    RawExpr::Cast {
                         span: None,
                         is_try: false,
                         expr: Box::new(RawExpr::ColumnRef {

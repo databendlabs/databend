@@ -171,7 +171,7 @@ fn transform_expr(
                 .into_iter()
                 .map(|param| {
                     let raw_expr = transform_expr(param, &[], builtin_functions);
-                    let expr = type_check::check(&raw_expr, builtin_functions).unwrap();
+                    let expr = type_check::check(raw_expr, builtin_functions).unwrap();
                     FoldRules::eval_constant(&FunctionContext::default(), builtin_functions, &expr)
                         .unwrap()
                 })

@@ -85,7 +85,7 @@ fn raw_expr_to_typed_scalar(
                 span: None,
                 value: scalar.clone(),
             }),
-            type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap(),
+            type_check::check(raw_expr.clone(), &BUILTIN_FUNCTIONS).unwrap(),
         ),
         RawExpr::ColumnRef { span, id, .. } => {
             let index = *id;

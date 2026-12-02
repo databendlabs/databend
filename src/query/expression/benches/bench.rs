@@ -1013,7 +1013,7 @@ mod filter_string_compare {
     fn run_filter(bencher: divan::Bencher, s: Column, t: Column, sql: &str) {
         let columns = [("s", s.data_type()), ("t", t.data_type())];
         let expr = type_check::check(
-            &parse_raw_expr(sql, &columns, &BUILTIN_FUNCTIONS),
+            parse_raw_expr(sql, &columns, &BUILTIN_FUNCTIONS),
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();

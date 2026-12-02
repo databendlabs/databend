@@ -53,7 +53,7 @@ const MAX_FUNCTION_MISMATCH_HINT_CANDIDATES: usize = 10;
 
 #[recursive::recursive]
 pub fn check<Index: ColumnIndex>(
-    expr: &RawExpr<Index>,
+    expr: RawExpr<Index>,
     fn_registry: &FunctionRegistry,
 ) -> Result<Expr<Index>> {
     match expr {
@@ -61,25 +61,25 @@ pub fn check<Index: ColumnIndex>(
             span,
             scalar,
             data_type,
-        } => Ok(Constant {
-            span: *span,
-            scalar: scalar.clone(),
-            data_type: data_type
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|| scalar.as_ref().infer_data_type()),
+        } => {
+            let data_type = data_type.unwrap_or_else(|| scalar.as_ref().infer_data_type());
+            Ok(Constant {
+                span,
+                scalar,
+                data_type,
+            }
+            .into())
         }
-        .into()),
         RawExpr::ColumnRef {
             span,
             id,
             data_type,
             display_name,
         } => Ok(ColumnRef {
-            span: *span,
-            id: id.clone(),
-            data_type: data_type.clone(),
-            display_name: display_name.clone(),
+            span,
+            id,
+            data_type,
+            display_name,
         }
         .into()),
         RawExpr::Cast {
@@ -88,8 +88,8 @@ pub fn check<Index: ColumnIndex>(
             expr,
             dest_type,
         } => {
-            let expr = check(expr, fn_registry)?;
-            check_cast(*span, *is_try, expr, dest_type, fn_registry)
+            let expr = check(*expr, fn_registry)?;
+            check_cast(span, is_try, expr, &dest_type, fn_registry)
         }
         RawExpr::FunctionCall {
             span,
@@ -98,10 +98,9 @@ pub fn check<Index: ColumnIndex>(
             params,
         } => {
             let mut args_expr: Vec<_> = args
-                .iter()
+                .into_iter()
                 .map(|arg| check(arg, fn_registry))
                 .try_collect()?;
-
             // https://github.com/datafuselabs/databend/issues/11541
             // c:int16 = 12456 will be resolve as `to_int32(c) == to_int32(12456)`
             // This may hurt the bloom filter, we should try cast to literal as the datatype of column
@@ -139,7 +138,7 @@ pub fn check<Index: ColumnIndex>(
                 }
             }
 
-            check_function(*span, name, params, &args_expr, fn_registry)
+            check_function(span, &name, &params, &args_expr, fn_registry)
         }
         RawExpr::LambdaFunctionCall {
             span,
@@ -150,17 +149,17 @@ pub fn check<Index: ColumnIndex>(
             return_type,
         } => {
             let args: Vec<_> = args
-                .iter()
+                .into_iter()
                 .map(|arg| check(arg, fn_registry))
                 .try_collect()?;
 
             Ok(LambdaFunctionCall {
-                span: *span,
-                name: name.clone(),
+                span,
+                name,
                 args,
                 lambda_expr: Box::new(lambda_expr.as_expr(fn_registry)),
-                lambda_display: lambda_display.clone(),
-                return_type: return_type.clone(),
+                lambda_display,
+                return_type,
             }
             .into())
         }
@@ -812,18 +811,15 @@ pub fn unify(
     dynamic_cast_rules: &DynamicCastRules,
 ) -> Result<Substitution> {
     match (src_ty, dest_ty) {
-        (ty, _) if ty.has_generic() => Err(ErrorCode::from_string_no_backtrace(
-            "source type {src_ty} must not contain generic type".to_string(),
-        )),
+        (ty, _) if ty.has_generic() => Err(ErrorCode::from_string_no_backtrace(format!(
+            "source type {src_ty} must not contain generic type"
+        ))),
         (ty, DataType::Generic(idx)) => Ok(Substitution::equation(*idx, ty.clone())),
         (src_ty, dest_ty)
             if can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules) =>
         {
             Ok(Substitution::empty())
         }
-        (DataType::Null, DataType::Nullable(_)) => Ok(Substitution::empty()),
-        (DataType::EmptyArray, DataType::Array(_)) => Ok(Substitution::empty()),
-        (DataType::EmptyMap, DataType::Map(_)) => Ok(Substitution::empty()),
         (DataType::Nullable(src_ty), DataType::Nullable(dest_ty)) => {
             unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
@@ -833,29 +829,18 @@ pub fn unify(
         (DataType::Array(src_ty), DataType::Array(dest_ty)) => {
             unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
-        (DataType::Map(deref!(src_ty)), DataType::Map(deref!(dest_ty))) => {
-            match (src_ty, dest_ty) {
-                (DataType::Tuple(_), DataType::Tuple(_)) => {
-                    unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
-                }
-                (_, _) => unreachable!(),
-            }
+        (DataType::Map(src_ty), DataType::Map(dest_ty)) => {
+            unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
         (DataType::Tuple(src_tys), DataType::Tuple(dest_tys))
             if src_tys.len() == dest_tys.len() =>
         {
-            let substs = src_tys
-                .iter()
-                .zip(dest_tys)
-                .map(|(src_ty, dest_ty)| {
-                    unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let subst = substs
-                .into_iter()
-                .try_reduce(|subst1, subst2| subst1.merge(subst2, auto_cast_rules))?
-                .unwrap_or_else(Substitution::empty);
-            Ok(subst)
+            try_unify_signature(
+                src_tys.iter(),
+                dest_tys.iter(),
+                auto_cast_rules,
+                dynamic_cast_rules,
+            )
         }
         (DataType::AggregateState(state), dest_ty) => unify(
             state.physical_type(),
@@ -898,13 +883,8 @@ pub fn can_auto_cast_to(
         (DataType::Array(src_ty), DataType::Array(dest_ty)) => {
             can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
-        (DataType::Map(deref!(src_ty)), DataType::Map(deref!(dest_ty))) => {
-            match (src_ty, dest_ty) {
-                (DataType::Tuple(_), DataType::Tuple(_)) => {
-                    can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
-                }
-                (_, _) => unreachable!(),
-            }
+        (DataType::Map(src_ty), DataType::Map(dest_ty)) => {
+            can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
         (DataType::Tuple(src_tys), DataType::Tuple(dest_tys)) => {
             src_tys.len() == dest_tys.len()

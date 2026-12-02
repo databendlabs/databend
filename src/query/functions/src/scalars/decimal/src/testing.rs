@@ -303,7 +303,7 @@ pub fn bind_function(
             })
             .collect(),
     };
-    match type_check::check(&raw, registry).unwrap() {
+    match type_check::check(raw, registry).unwrap() {
         Expr::FunctionCall(call) => {
             assert!(
                 call.args

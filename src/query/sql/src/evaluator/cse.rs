@@ -290,7 +290,7 @@ mod tests {
             &BUILTIN_FUNCTIONS,
         );
         ConstantFolder::fold(
-            Cow::Owned(check(&raw, &BUILTIN_FUNCTIONS).unwrap()),
+            Cow::Owned(check(raw, &BUILTIN_FUNCTIONS).unwrap()),
             &FunctionContext::default(),
             &BUILTIN_FUNCTIONS,
         )
@@ -425,7 +425,7 @@ mod tests {
             &BUILTIN_FUNCTIONS,
         );
         ConstantFolder::fold(
-            Cow::Owned(check(&raw, &BUILTIN_FUNCTIONS).unwrap()),
+            Cow::Owned(check(raw, &BUILTIN_FUNCTIONS).unwrap()),
             &FunctionContext::default(),
             &BUILTIN_FUNCTIONS,
         )
@@ -597,7 +597,7 @@ mod tests {
 
         // The expressions render identically, but refer to different input columns.
         let exprs = [plus(0), plus(0), plus(1), plus(1)]
-            .iter()
+            .into_iter()
             .map(|expr| check(expr, &BUILTIN_FUNCTIONS).unwrap())
             .collect();
         let operators = apply_cse(

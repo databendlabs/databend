@@ -295,10 +295,6 @@ impl AggregateInfo {
             .and_then(|index| self.group_items.get(*index))
     }
 
-    pub fn contains_group_item(&self, expr: &ScalarExpr) -> bool {
-        self.group_items_map.contains_key(expr)
-    }
-
     pub fn has_group_item_index(&self, index: Symbol) -> bool {
         self.group_items.iter().any(|item| item.index == index)
     }

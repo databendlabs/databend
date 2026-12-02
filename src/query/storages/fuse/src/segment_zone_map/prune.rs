@@ -327,7 +327,7 @@ mod tests {
         let reader = SegmentZoneMapReader::new(op.clone(), CachePolicy::DEFAULT, settings);
         let mut dropped_any = false;
         for round in 0..300 {
-            let filter = check(&random_predicate(&mut rng, 2), &BUILTIN_FUNCTIONS)?;
+            let filter = check(random_predicate(&mut rng, 2), &BUILTIN_FUNCTIONS)?;
             let kept = prune_segments_by_zone_map(
                 &reader,
                 &meta,

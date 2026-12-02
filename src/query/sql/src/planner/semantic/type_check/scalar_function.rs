@@ -321,7 +321,7 @@ where A: TypeCheckAdapter
             expr: Box::new(Self::placeholder(0, &child.scalar, &child.facts)),
             dest_type: DataType::from(&resolve_type_name(target_type, true)?),
         };
-        let checked_expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let checked_expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         self.check_context_independent(&checked_expr)?;
         let data_type = &child.data_type;
 
@@ -375,7 +375,7 @@ where A: TypeCheckAdapter
             expr: Box::new(Self::placeholder(0, child, facts)),
             dest_type: target_type.clone(),
         };
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).ok()?;
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).ok()?;
         FoldRules::eval_constant(&self.func_ctx, &BUILTIN_FUNCTIONS, &expr)
     }
 
@@ -651,7 +651,7 @@ where A: TypeCheckAdapter
                 args: placeholders,
             },
         };
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         self.check_context_independent(&expr)?;
         match type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS) {
             EExpr::FunctionCall(call) => self.fold_bound_call(span, func_name, params, call, args),
