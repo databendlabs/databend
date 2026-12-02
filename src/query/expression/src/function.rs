@@ -1044,7 +1044,9 @@ impl EvalContext<'_> {
             self.num_rows
         );
         if row >= self.num_rows {
-            // The call has no such row to fail.
+            // A kernel computed a row the call does not have: its row errors cannot be trusted,
+            // so the whole call fails rather than return a wrong value for some row.
+            self.set_all_error(error_msg);
             return;
         }
 
