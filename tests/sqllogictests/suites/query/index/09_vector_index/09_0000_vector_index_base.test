@@ -467,9 +467,9 @@ SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM
 ----
 4
 
-# Only the TopN rows of each block are read, with their scores. Rows with a NULL
-# vector take no part in a query that uses the vector index, as in Milvus: a
-# TopN short of them returns fewer rows than its limit. This is by design.
+# Once the TopN is filled, only the TopN rows of each block are read, with their
+# scores. Short of the limit, every row of the searched blocks is output, the
+# rows without a score (NULL vectors) with the placeholder score.
 statement ok
 CREATE TABLE t_topn_rows(id Int NOT NULL, embedding Vector(4) NULL,
   VECTOR INDEX idx(embedding) distance='l2' refine=true)
@@ -488,40 +488,32 @@ SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORD
 3 3.0
 
 query I
-SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORDER BY d LIMIT 5) ORDER BY id
+SELECT count() FROM (SELECT id FROM t_topn_rows ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5)
 ----
-1
-3
 5
-6
 
 query I
-SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORDER BY d DESC LIMIT 6)
+SELECT count() FROM (SELECT id FROM t_topn_rows ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) DESC LIMIT 6)
 ----
 6
-3
-5
-1
 
 # A column filter passing only NULL vectors in the first block (ids 2 and 4):
-# that block has no row to output, so only id 5 is returned, not 5, 2 and 4.
-query I
+# the block has no score, and its rows are output too. Ids 2 and 4 tie at the
+# placeholder score.
+query I rowsort
 SELECT id FROM t_topn_rows WHERE id IN (2, 4, 5) ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5
 ----
+2
+4
 5
 
-# Without a TopN every row with a vector is scored, and the rows with a NULL
-# vector are not output either. A block of NULL vectors only outputs nothing.
-statement ok
-INSERT INTO t_topn_rows VALUES (7,NULL), (8,NULL)
-
-query IR
-SELECT id, d FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows) ORDER BY id
+# Without refinement too.
+query I rowsort
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_topn_rows WHERE id IN (2, 4, 5) ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5
 ----
-1 1.0
-3 3.0
-5 2.0
-6 4.0
+2
+4
+5
 
 # A score filter reads only the TopN rows too: 5, 3 and 6 pass it.
 query IR
@@ -529,6 +521,49 @@ SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows WHE
 ----
 5 2.0
 3 3.0
+
+# A block of NULL vectors only has no score: its rows are output too, by a
+# TopN short of the limit as without a TopN.
+statement ok
+INSERT INTO t_topn_rows VALUES (7,NULL), (8,NULL)
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORDER BY d LIMIT 10) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+8
+
+# Without refinement, the block of NULL vectors has no vector statistics and is
+# not pruned by them.
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORDER BY d LIMIT 10) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+8
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+8
 
 # A volatile score filter runs again after reading: the TopN is not pruned. The
 # 30 distances 0.5 + id / 1024 pass `d > rand()` about half of the time.
@@ -652,6 +687,13 @@ SELECT id FROM t_filter WHERE id > 2 AND id < 11 ORDER BY l2_distance(embedding,
 4
 5
 
+# Every block passes in part.
+query I
+SELECT id FROM t_filter WHERE id % 4 = 3 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 2
+----
+3
+7
+
 # NULL fails a filter.
 query I
 SELECT id FROM t_filter WHERE tag = 'a' ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 3
@@ -667,12 +709,16 @@ SELECT id FROM t_filter WHERE tag IS NULL ORDER BY l2_distance(embedding,[0,0,0,
 7
 12
 
-# Fewer passing rows than the limit.
+# Fewer passing rows than the limit, and none.
 query I
 SELECT id FROM t_filter WHERE tag = 'b' AND id > 6 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5
 ----
 8
 10
+
+query I
+SELECT id FROM t_filter WHERE id >= 100 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 3
+----
 
 # Without refinement.
 query I
@@ -682,8 +728,22 @@ SETTINGS (vector_refine_factor = 0) SELECT id FROM t_filter WHERE tag = 'b' ORDE
 5
 8
 
-# An upper bound on the score with filters on other columns: every row they
-# pass is scored, then the bound applied.
+# A second sort key keeps the ties of the last row, within the passing rows.
+query I
+SELECT id FROM t_filter WHERE tag = 'a' ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)), id DESC LIMIT 2
+----
+1
+4
+
+# An upper bound on the score, alone or with filters on other columns: every row
+# they pass is scored, then the bound applied.
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE d < 3.5 ORDER BY d LIMIT 10)
+----
+1
+2
+3
+
 query I
 SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE tag = 'a' AND d < 7.5 ORDER BY d LIMIT 10)
 ----
@@ -704,15 +764,37 @@ SETTINGS (vector_refine_factor = 0) SELECT id FROM (SELECT id, l2_distance(embed
 5
 8
 
-# A filter on other columns with a score filter that is not an upper bound,
-# or a conjunct on the score and another column together, leaves the TopN
-# unpruned: the filters run after reading.
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE tag = 'a' AND d < 0.5 ORDER BY d LIMIT 3)
+----
+
+# With filters on other columns, other score filters, descending order, volatile
+# filters, and conjuncts on the score and another column together leave the
+# TopN unpruned: the filters run after reading.
 query I
 SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE tag = 'a' AND d > 1.5 ORDER BY d LIMIT 3)
 ----
 4
 6
 9
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE id % 2 = 0 AND d >= 3 AND d <= 9 ORDER BY d LIMIT 10)
+----
+4
+6
+8
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE id < 10 AND d < 7.5 ORDER BY d DESC LIMIT 2)
+----
+7
+6
+
+query I
+SETTINGS (random_function_seed = 1) SELECT count() FROM (SELECT id FROM t_filter WHERE id > rand() ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5)
+----
+5
 
 query I
 SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE d < 3 OR id > 10 ORDER BY d LIMIT 3)

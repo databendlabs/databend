@@ -987,8 +987,8 @@ async fn test_block_pruner() -> anyhow::Result<()> {
 
     for (extra, expected_results, filtered) in extras {
         // The expected results of filtered queries are the scores of all rows of
-        // the blocks. The pruner keeps only the TopN rows that pass the filter:
-        // the 5 lowest scores above 2.0, or all of them when fewer.
+        // the blocks. Once the rows that pass the filter fill the limit, the pruner
+        // keeps only the TopN rows: the 5 lowest scores above 2.0.
         let expected_results = if filtered {
             filtered_topn(expected_results, |score| score > 2.0, 5)
         } else {
@@ -1037,8 +1037,9 @@ async fn test_block_pruner() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The rows of `blocks` among the `limit` lowest scores that pass `filter`, all
-/// the passing rows when fewer. Blocks without such rows are removed.
+/// The rows of `blocks` among the `limit` lowest scores that pass `filter`, if
+/// they fill the limit; otherwise `blocks` unchanged. Blocks without such rows
+/// are removed.
 fn filtered_topn(
     blocks: Vec<Vec<VectorScoreResult>>,
     filter: impl Fn(f32) -> bool,
@@ -1050,12 +1051,11 @@ fn filtered_topn(
         .map(|result| result.score)
         .filter(|&score| filter(score))
         .collect();
+    if passed.len() < limit {
+        return blocks;
+    }
     passed.sort_by(f32::total_cmp);
-    passed.truncate(limit);
-    // Fewer passing rows than the limit: all of them.
-    let Some(&last) = passed.last() else {
-        return Vec::new();
-    };
+    let last = passed[limit - 1];
     blocks
         .into_iter()
         .map(|block| {
