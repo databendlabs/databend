@@ -41,6 +41,10 @@ pub const FUSE_OPT_KEY_ATTACH_COLUMN_IDS: &str = "attach_column_ids";
 pub const FUSE_OPT_KEY_ENABLE_PARQUET_DICTIONARY: &str = "enable_parquet_dictionary";
 pub const FUSE_OPT_KEY_DATA_PAGE_ROWS: &str = "data_page_rows";
 pub const FUSE_OPT_KEY_DATA_PAGE_BYTES: &str = "data_page_bytes";
+/// Rows per sparse-index granule. When set on a clustered table, the parquet writer flushes a
+/// page boundary every this-many rows and records a per-granule cluster-key min + page byte
+/// offsets, enabling read-time byte-range seeking to matching granules (ClickHouse-style).
+pub const FUSE_OPT_KEY_INDEX_GRANULARITY: &str = "index_granularity";
 /// Size limit of the dictionary page of a `String` column, beyond which the writer falls back to
 /// `DELTA_LENGTH_BYTE_ARRAY` pages for the rest of the column chunk. Such a page keeps the lengths
 /// of its values first, so that a scan that reads only the lengths of the values, as one for
@@ -78,6 +82,8 @@ pub const FUSE_TBL_VECTOR_INDEX_PREFIX: &str = "_i_v";
 /// selects the bundle reader.
 pub const FUSE_TBL_VECTOR_INDEX_PREFIX_V2: &str = "_i_v_v2";
 pub const FUSE_TBL_SPATIAL_INDEX_PREFIX: &str = "_i_s";
+pub const FUSE_TBL_GRANULE_INDEX_PREFIX: &str = "_i_p";
+pub const FUSE_TBL_GRANULE_BLOOM_INDEX_PREFIX: &str = "_i_gb";
 
 pub const DEFAULT_ROW_PER_PAGE: usize = 8192;
 pub const DEFAULT_ROW_PER_INDEX: usize = 100000;

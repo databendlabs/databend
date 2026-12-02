@@ -63,12 +63,13 @@ use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::HilbertRangeExchange;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::ReclusterTaskBudget;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
-use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
+use databend_common_storages_fuse::operations::build_recluster_index_merge_pipeline;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
@@ -80,6 +81,8 @@ use crate::pipelines::builders::SortPipelineBuilder;
 use crate::pipelines::processors::horizontal_recluster::HorizontalReclusterSource;
 use crate::pipelines::processors::horizontal_recluster::TransformPrepareReclusterIndex;
 use crate::pipelines::processors::horizontal_recluster::TransformReclusterOutputOrder;
+use crate::pipelines::processors::recluster_lineage::build_recluster_lineage_pipeline;
+use crate::pipelines::processors::recluster_lineage::lineage_key_fields;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextSettings;
@@ -150,7 +153,14 @@ impl IPhysicalPlan for Recluster {
         let threads = settings.get_max_threads()? as usize;
         let io_requests = threads.max(settings.get_max_storage_io_requests()? as usize);
         if self.tasks.len() == 1 && self.task_batches.is_none() {
-            return self.build_task_pipeline(builder, &self.tasks[0], threads, io_requests, 0);
+            return self.build_task_pipeline(
+                builder,
+                &self.tasks[0],
+                threads,
+                io_requests,
+                0,
+                true,
+            );
         }
         let bytes = self.validate_node_batch(&builder.ctx)?;
         log::info!(
@@ -160,7 +170,14 @@ impl IPhysicalPlan for Recluster {
             "Building isolated recluster branches with node-local concurrency limits"
         );
         if self.tasks.len() == 1 {
-            return self.build_task_pipeline(builder, &self.tasks[0], threads, io_requests, 0);
+            return self.build_task_pipeline(
+                builder,
+                &self.tasks[0],
+                threads,
+                io_requests,
+                0,
+                true,
+            );
         }
         let sequential = self.tasks.len() > threads;
         let active_tasks = if sequential { 1 } else { self.tasks.len() };
@@ -180,7 +197,8 @@ impl IPhysicalPlan for Recluster {
             }
             let parent_ctx = std::mem::replace(&mut builder.ctx, child_ctx);
             // Restore the parent even if constructing this branch fails.
-            let result = self.build_task_pipeline(builder, task, task_threads, task_io, idx);
+            let result =
+                self.build_task_pipeline(builder, task, task_threads, task_io, idx, !sequential);
             builder.ctx = parent_ctx;
             result?;
             let sinks = builder.main_pipeline.take_sinks();
@@ -273,6 +291,7 @@ impl Recluster {
         max_threads: usize,
         max_io_requests: usize,
         task_index: usize,
+        index_merge_allowed: bool,
     ) -> Result<()> {
         let table = builder
             .ctx
@@ -304,10 +323,30 @@ impl Recluster {
         let blockwise_sort = task.kind == ReclusterTaskKind::SortBlocks
             && cluster_stats_gen.is_linear()
             && !is_materialized_view_engine(table.engine());
+        // Merge only the cluster keys of the ordered Parquet inputs, then stream the other
+        // columns into the output blocks. Stream columns, virtual computed columns and
+        // re-aggregation need the other merge paths.
+        let lineage_keys = (task.kind == ReclusterTaskKind::MergeBlocks
+            && !multiway_merge
+            && settings.get_enable_recluster_lineage_gather()?
+            && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
+            && cluster_stats_gen.is_linear()
+            && cluster_stats_gen.vector_operator().is_none()
+            && !is_materialized_view_engine(table.engine())
+            && !table.change_tracking_enabled()
+            && !table.schema().fields().iter().any(|field| {
+                matches!(field.data_type(), TableDataType::AggregateState { .. })
+                    || matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+            }))
+        .then(|| lineage_key_fields(&cluster_stats_gen, table.schema().fields().len()))
+        .flatten();
+        let lineage_gather = lineage_keys.is_some();
 
-        // Blockwise sort cannot spill, so recheck the worker's input budget
-        // even when sort spilling is enabled. Multiway merge manages its own budget.
-        if !multiway_merge && (blockwise_sort || !builder.ctx.get_enable_sort_spill()) {
+        // Blockwise sort and the lineage gather cannot spill, so recheck the worker's input
+        // budget even when sort spilling is enabled. Multiway merge manages its own budget.
+        if !multiway_merge
+            && (blockwise_sort || lineage_gather || !builder.ctx.get_enable_sort_spill())
+        {
             let max_memory_usage = settings.get_max_memory_usage()? as usize;
             // `max_memory_usage == 0` means memory usage is unlimited.
             if max_memory_usage != 0 {
@@ -332,6 +371,7 @@ impl Recluster {
         // Multiway merge, Hilbert, vector and re-aggregating tables keep their layouts.
         let sorted_outputs = if task.kind == ReclusterTaskKind::MergeBlocks
             && !multiway_merge
+            && !lineage_gather
             && cluster_stats_gen.is_linear()
             && !is_materialized_view_engine(table.engine())
         {
@@ -384,12 +424,14 @@ impl Recluster {
                 input_blocks = recluster_block_nums,
                 overlap_depth = task.overlap_depth,
                 sorted_outputs,
+                lineage_gather,
                 input_levels :serde = task.input_level_stats;
                 "Recluster input planned"
             );
         }
-
-        let index_merge = match multiway_merge {
+        // The index merge opens its sources as soon as the pipeline starts, which a sequential
+        // node batch cannot hold back, so such a batch rebuilds the indexes instead.
+        let index_merge = match (multiway_merge || lineage_gather) && index_merge_allowed {
             true if settings.get_enable_recluster_inverted_index_merge()?
                 && !table.schema().fields().iter().any(|field| {
                     matches!(field.data_type(), TableDataType::AggregateState { .. })
@@ -399,6 +441,10 @@ impl Recluster {
             }
             _ => None,
         };
+        // The merge is a branch next to the one that writes the blocks; the two share this.
+        let index_merge = index_merge.map(|inputs| {
+            ReclusterIndexMergeState::create(builder.ctx.clone(), table, inputs, max_threads)
+        });
         if multiway_merge {
             if !cluster_stats_gen.is_linear() {
                 return Err(ErrorCode::Internal(
@@ -413,6 +459,20 @@ impl Recluster {
                 &cluster_stats_gen,
                 index_merge.is_some(),
                 max_threads,
+            )?;
+        } else if let Some(key_fields) = lineage_keys {
+            build_recluster_lineage_pipeline(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                table,
+                task,
+                &cluster_stats_gen,
+                key_fields,
+                block_thresholds.recluster_output_thresholds(rows_per_block, bytes_per_block),
+                settings.get_enable_fixed_rows_sort()?,
+                max_threads,
+                max_io_requests,
+                index_merge.clone(),
             )?;
         } else {
             builder.ctx.set_partitions(plan.parts.clone())?;
@@ -463,7 +523,9 @@ impl Recluster {
                 });
             }
         }
-        if index_merge.is_some() {
+        // The multiway merge learns where the rows of a block come from only once the block
+        // is cut, from lineage columns; the lineage stream attaches it to its blocks itself.
+        if multiway_merge && index_merge.is_some() {
             builder
                 .main_pipeline
                 .add_transformer(|| TransformReclusterOutputOrder { next_row: 0 });
@@ -496,6 +558,8 @@ impl Recluster {
             builder
                 .main_pipeline
                 .add_block_meta_transformer(|| TransformCompactBlock);
+        } else if lineage_gather {
+            // The lineage stream already ends in ordered output blocks.
         } else if cluster_stats_gen.is_hilbert() {
             Self::build_hilbert_layout_pipeline(
                 builder,
@@ -537,8 +601,8 @@ impl Recluster {
             }
         }
 
-        if let Some(index_merge) = &index_merge {
-            let merged_names = index_merge.merged_names();
+        if let Some(index_merge) = index_merge.as_ref().filter(|_| multiway_merge) {
+            let merged_names = index_merge.inputs.merged_names();
             builder
                 .main_pipeline
                 .add_transformer(move || TransformPrepareReclusterIndex {
@@ -549,7 +613,6 @@ impl Recluster {
         let query_ctx = builder.ctx.clone();
         // All layouts share the ordinary block statistics and serialization path after
         // they have formed output blocks and removed layout-only temporary columns.
-        let index_merge_table = table.clone();
         builder.main_pipeline.add_transform(
             move |transform_input_port, transform_output_port| {
                 let proc = match &virtual_column_layout {
@@ -577,14 +640,7 @@ impl Recluster {
             },
         )?;
         if let Some(index_merge) = index_merge {
-            builder.main_pipeline.try_resize(1)?;
-            builder.main_pipeline.add_accumulating_transformer(|| {
-                TransformReclusterIndexMerge::new(
-                    builder.ctx.clone(),
-                    index_merge_table.clone(),
-                    index_merge.clone(),
-                )
-            });
+            build_recluster_index_merge_pipeline(&mut builder.main_pipeline, index_merge)?;
         }
         Ok(())
     }
@@ -1006,7 +1062,7 @@ mod tests {
                     let mut task = source.tasks[0].clone();
                     task.kind = ReclusterTaskKind::SortBlocks;
                     let err = source
-                        .build_task_pipeline(&mut builder, &task, 1, 1, 0)
+                        .build_task_pipeline(&mut builder, &task, 1, 1, 0, true)
                         .unwrap_err();
                     assert_eq!(err.code(), ErrorCode::MEMORY_EXCEEDS_LIMIT);
                 }

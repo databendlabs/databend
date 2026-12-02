@@ -541,6 +541,47 @@ async fn materialize_segments_by_level_and_size(
     Ok((block_num, parts))
 }
 
+async fn materialize_terminal_blocks(
+    row_count: u64,
+    block_size: u64,
+    file_size: u64,
+    block_count: usize,
+    thresholds: BlockThresholds,
+) -> anyhow::Result<ReclusterParts> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings().set_recluster_block_size(1000)?;
+
+    let data_accessor = ctx.get_application_level_data_operator()?.operator();
+    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
+    let cluster_key_id = 0;
+    let segment_locations = gen_recluster_segments_by_level(
+        &data_accessor,
+        &location_generator,
+        &[(32, block_count)],
+        row_count,
+        block_size,
+        file_size,
+        thresholds,
+        cluster_key_id,
+    )
+    .await?;
+
+    let ctx: Arc<dyn TableContext> = ctx;
+    let (_, _, parts) = materialize_segment_locations_with_mode(
+        ctx,
+        data_accessor,
+        segment_locations,
+        thresholds,
+        cluster_key_id,
+        1,
+        1000,
+        ReclusterMode::Aggressive,
+    )
+    .await?;
+    Ok(parts)
+}
+
 async fn materialize_segment_locations_with_mode(
     ctx: Arc<dyn TableContext>,
     data_accessor: opendal::Operator,
@@ -963,6 +1004,21 @@ async fn test_recluster_task_kinds() -> anyhow::Result<()> {
             ReclusterTaskKind::SortBlocks,
             1,
         )]),
+        // A range with min > max was written by an unsorted block: it is sorted again
+        // instead of failing the depth calculation of its window.
+        ("inverted_range", vec![Some(1)], 1000, 100, 4, vec![(
+            ReclusterTaskKind::SortBlocks,
+            1,
+        )]),
+        // Every inverted block of the window is found at once and packed into one task.
+        (
+            "inverted_ranges_with_ordered",
+            vec![Some(1), Some(1), Some(1), Some(1)],
+            1000,
+            100,
+            1,
+            vec![(ReclusterTaskKind::SortBlocks, 2)],
+        ),
         (
             "mixed_large",
             vec![Some(0), None, Some(0), None, Some(1), Some(1)],
@@ -993,13 +1049,22 @@ async fn test_recluster_task_kinds() -> anyhow::Result<()> {
         ("over_memory", vec![Some(0)], 1000, 1001, 4, vec![]),
     ] {
         let mut blocks = Vec::new();
-        for key_id in key_ids {
+        for (index, key_id) in key_ids.into_iter().enumerate() {
             let mut block = make_recluster_block(key_id.unwrap_or(0), 1, 100, 0, rows, bytes, 50);
             let meta = Arc::make_mut(&mut block);
             if key_id.is_none() {
                 meta.cluster_stats = None;
             } else if case == "wrong_arity" {
                 meta.cluster_stats = Some(ClusterStatistics::new(1, vec![], vec![], 0));
+            } else if case == "inverted_range"
+                || case == "inverted_ranges_with_ordered" && index < 2
+            {
+                meta.cluster_stats = Some(ClusterStatistics::new(
+                    1,
+                    vec![Scalar::from(100i32)],
+                    vec![Scalar::from(1i32)],
+                    0,
+                ));
             }
             meta.col_stats.insert(
                 0,
@@ -2774,6 +2839,28 @@ async fn test_repacks_max_level_without_rewrite() -> anyhow::Result<()> {
     assert!(parts.tasks.is_empty());
     assert_eq!(parts.remained_blocks.len(), 3);
     assert_eq!(parts.removed_segment_indexes.len(), 3);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_max_level_blocks_are_never_rewritten() -> anyhow::Result<()> {
+    // min_rows_per_block = 800, min_bytes_per_block = 80.
+    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
+    // Terminal-level blocks stay excluded regardless of size. Narrow-table
+    // blocks (rows just below the minimum, bytes far below it) and tiny
+    // fragments both used to be reselected by size-based exceptions, and
+    // rewriting them produced blocks of the same shape, so RECLUSTER FINAL
+    // looped until timeout.
+    for (row_count, block_size, file_size) in [(780, 50, 50), (100, 10, 10)] {
+        let parts =
+            materialize_terminal_blocks(row_count, block_size, file_size, 3, thresholds).await?;
+        assert!(
+            parts.tasks.is_empty(),
+            "{row_count} rows, {block_size} bytes"
+        );
+        assert_eq!(parts.remained_blocks.len(), 3);
+    }
 
     Ok(())
 }

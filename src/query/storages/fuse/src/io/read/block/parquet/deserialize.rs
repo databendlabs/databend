@@ -86,6 +86,13 @@ impl ParquetReadSchema {
         })
     }
 
+    /// Whether the Parquet leaf of `column_id` is repeated, i.e. inside an array or a map, so
+    /// that a page header does not tell the rows of the page. `None` if it is not a leaf.
+    pub fn is_repeated_leaf(&self, column_id: ColumnId) -> Option<bool> {
+        let dfs_id = *self.column_id_to_dfs_id.get(&column_id)?;
+        Some(self.parquet_schema.column(dfs_id).max_rep_level() > 0)
+    }
+
     fn field_levels(&self, key: &FieldLevelsKey) -> databend_common_exception::Result<FieldLevels> {
         let base_fields = self
             .hint_fields
@@ -213,7 +220,7 @@ pub fn column_chunks_to_record_batch_with_codecs(
         num_rows,
         column_chunks
             .iter()
-            .filter_map(|(column_id, item)| Some((column_id, item.as_raw_data()?))),
+            .filter_map(|(column_id, item)| Some((column_id, item.chunk()?))),
         default_compression,
         compression_of,
         selection,

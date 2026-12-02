@@ -26,30 +26,162 @@ use databend_storages_common_io::RangeReader;
 use opendal::Operator;
 use tantivy::Directory;
 use tantivy::Index;
+use tantivy::SegmentReader;
 use tantivy::directory::FileHandle;
 use tantivy::directory::OwnedBytes;
 use tantivy::directory::error::OpenReadError;
+use tantivy::schema::FieldType;
 use tantivy::schema::IndexRecordOption;
+use tantivy::schema::Schema;
 use tantivy::schema::Type;
 use tantivy_common::json_path_writer::JSON_END_OF_PATH;
 
-use super::sequential_file::SEQUENTIAL_WINDOW_SIZE;
-use super::sequential_file::SequentialFileHandle;
-use super::sequential_file::SequentialReadStats;
-use crate::inverted_index::bundle::INVERTED_INDEX_BUNDLE_INITIAL_FOOTER_READ_SIZE;
+use super::invalid;
+use super::streaming_file::STREAMING_CHUNK_SIZE;
+use super::streaming_file::StreamingFileHandle;
+use super::streaming_file::StreamingReadStats;
 use crate::inverted_index::bundle::InvertedIndexBundleFooter;
 use crate::inverted_index::bundle::MANAGED_JSON_PATH;
 use crate::inverted_index::bundle::META_JSON_PATH;
 use crate::inverted_index::directory::FooterDirectory;
 use crate::inverted_index::read_only_directory;
 
-/// Components a merge walks front to back; everything else is read whole.
-const SEQUENTIAL_EXTENSIONS: [&str; 3] = ["term", "idx", "pos"];
+/// Components the window mergers stream front to back; everything else, including the term
+/// dictionary every window and the partitioner consult, is read whole.
+const STREAMED_EXTENSIONS: [&str; 2] = ["idx", "pos"];
+
+/// Initial tail read when opening a source: large enough that the footer, the small components
+/// and the term dictionary of a typical block bundle arrive in one request.
+pub const SOURCE_OPEN_TAIL_READ_SIZE: u64 = 4 * 1024 * 1024;
+
+/// Where the first chunk of a streamed component of a source is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamHead {
+    pub path: PathBuf,
+    pub object: String,
+    pub range: Range<u64>,
+}
+
+/// One source of a merge, as the block metadata describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeSource {
+    pub location: String,
+    pub bundle_size: u64,
+    pub num_rows: u32,
+}
+
+/// One opened source: its directory, index and single segment.
+#[derive(Clone)]
+pub struct MergeSourceReader {
+    pub directory: MergeSourceDirectory,
+    pub index: Index,
+    pub reader: SegmentReader,
+}
+
+/// Opens `source` and checks it is what the merge expects: one segment without deletes holding
+/// `num_rows` docs, with the schema of the current index definition.
+pub fn open_merge_source(
+    operator: Operator,
+    source: &MergeSource,
+    expected_schema: Option<&Schema>,
+) -> tantivy::Result<MergeSourceReader> {
+    open_merge_source_with_tail(operator, source, expected_schema, None)
+}
+
+/// Range of the bundle [`open_merge_source_with_tail`] takes as its tail, so a caller can
+/// fetch it ahead, off the thread that opens the source.
+pub fn merge_source_tail_range(bundle_size: u64) -> Range<u64> {
+    bundle_size.saturating_sub(SOURCE_OPEN_TAIL_READ_SIZE)..bundle_size
+}
+
+/// [`open_merge_source`] with the bytes of [`merge_source_tail_range`] already fetched. The
+/// streamed components that start within the tail are seeded from it; the others are listed
+/// by [`MergeSourceDirectory::stream_heads`] for the caller to fetch and seed as well, so that
+/// the window mergers, which walk the sources one after another, find every source started.
+pub fn open_merge_source_with_tail(
+    operator: Operator,
+    source: &MergeSource,
+    expected_schema: Option<&Schema>,
+    tail: Option<Vec<u8>>,
+) -> tantivy::Result<MergeSourceReader> {
+    let directory = MergeSourceDirectory::open_with(
+        operator,
+        source.location.clone(),
+        source.bundle_size,
+        STREAMING_CHUNK_SIZE,
+        SOURCE_OPEN_TAIL_READ_SIZE,
+        tail,
+        true,
+    )?;
+    let index = directory.open_index()?;
+    let searcher = index.reader()?.searcher();
+    if searcher.segment_readers().len() != 1 {
+        return Err(invalid(format!(
+            "{} has {} segments, expected one",
+            source.location,
+            searcher.segment_readers().len()
+        ))
+        .into());
+    }
+    let reader = searcher.segment_reader(0).clone();
+    if reader.has_deletes() {
+        return Err(invalid("source index has deleted docs").into());
+    }
+    if reader.max_doc() != source.num_rows {
+        return Err(invalid(format!(
+            "{} has {} rows, expected {}",
+            source.location,
+            reader.max_doc(),
+            source.num_rows
+        ))
+        .into());
+    }
+    let schema = index.schema();
+    check_schema(&schema)?;
+    if expected_schema.is_some_and(|expected| *expected != schema) {
+        return Err(invalid(format!(
+            "{} has a schema that differs from the current index definition",
+            source.location
+        ))
+        .into());
+    }
+    Ok(MergeSourceReader {
+        directory,
+        index,
+        reader,
+    })
+}
+
+/// The merge reproduces what Databend's index writer produces: indexed text and JSON fields,
+/// fast fields only on JSON, nothing stored.
+pub fn check_schema(schema: &Schema) -> io::Result<()> {
+    for (_, entry) in schema.fields() {
+        if entry.is_stored() {
+            return Err(invalid(format!("field {} is stored", entry.name())));
+        }
+        if entry.is_fast() && !matches!(entry.field_type(), FieldType::JsonObject(_)) {
+            return Err(invalid(format!(
+                "field {} is a non-JSON fast field",
+                entry.name()
+            )));
+        }
+        if !matches!(
+            entry.field_type(),
+            FieldType::Str(_) | FieldType::JsonObject(_)
+        ) {
+            return Err(invalid(format!(
+                "field {} is neither text nor JSON",
+                entry.name()
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// One source bundle of a merge: its footer plus read handles over the bundle object and its
-/// sibling objects. Term dictionaries, postings and positions are served through
-/// [`SequentialFileHandle`]s; small or randomly accessed components (`.fieldnorm`, `.fast`)
-/// are read whole on first use.
+/// sibling objects. Postings and positions are served through shared [`StreamingFileHandle`]s;
+/// the term dictionary and the small components (`.fieldnorm`, `.fast`, `.store`) are read
+/// whole when the source is opened.
 #[derive(Clone)]
 pub struct MergeSourceDirectory {
     inner: Arc<MergeSourceInner>,
@@ -59,9 +191,9 @@ struct MergeSourceInner {
     operator: Operator,
     location: String,
     footer: InvertedIndexBundleFooter,
-    window_size: u64,
+    chunk_size: u64,
     handles: Mutex<HashMap<PathBuf, Arc<dyn FileHandle>>>,
-    sequential_stats: Mutex<HashMap<PathBuf, Arc<SequentialReadStats>>>,
+    streams: Mutex<HashMap<PathBuf, Arc<StreamingFileHandle>>>,
 }
 
 impl fmt::Debug for MergeSourceDirectory {
@@ -77,21 +209,23 @@ impl MergeSourceDirectory {
     /// Reads the footer of the bundle at `location` (bounded tail reads, as the query path does)
     /// and returns a read-only directory over it.
     pub fn open(operator: Operator, location: String, bundle_size: u64) -> tantivy::Result<Self> {
-        Self::open_with_window_size(operator, location, bundle_size, SEQUENTIAL_WINDOW_SIZE)
+        Self::open_with_chunk_size(operator, location, bundle_size, STREAMING_CHUNK_SIZE)
     }
 
-    pub fn open_with_window_size(
+    pub fn open_with_chunk_size(
         operator: Operator,
         location: String,
         bundle_size: u64,
-        window_size: u64,
+        chunk_size: u64,
     ) -> tantivy::Result<Self> {
         Self::open_with(
             operator,
             location,
             bundle_size,
-            window_size,
-            INVERTED_INDEX_BUNDLE_INITIAL_FOOTER_READ_SIZE as u64,
+            chunk_size,
+            SOURCE_OPEN_TAIL_READ_SIZE,
+            None,
+            false,
         )
     }
 
@@ -99,23 +233,107 @@ impl MergeSourceDirectory {
         operator: Operator,
         location: String,
         bundle_size: u64,
-        window_size: u64,
+        chunk_size: u64,
         initial_tail: u64,
+        fetched_tail: Option<Vec<u8>>,
+        seed_streams: bool,
     ) -> tantivy::Result<Self> {
-        let (footer, tail) = read_footer(&operator, &location, bundle_size, initial_tail)
-            .map_err(|error| tantivy::TantivyError::IoError(Arc::new(error)))?;
+        let (footer, tail) = read_footer(
+            &operator,
+            &location,
+            bundle_size,
+            initial_tail,
+            fetched_tail,
+        )
+        .map_err(|error| tantivy::TantivyError::IoError(Arc::new(error)))?;
         let handles = read_whole_files(&operator, &location, &footer, &tail)
             .map_err(|error| tantivy::TantivyError::IoError(Arc::new(error)))?;
-        Ok(Self {
+        let directory = Self {
             inner: Arc::new(MergeSourceInner {
                 operator,
                 location,
                 footer,
-                window_size,
+                chunk_size,
                 handles: Mutex::new(handles),
-                sequential_stats: Mutex::new(HashMap::new()),
+                streams: Mutex::new(HashMap::new()),
             }),
-        })
+        };
+        if seed_streams {
+            directory
+                .seed_streams_from(&tail)
+                .map_err(|error| tantivy::TantivyError::IoError(Arc::new(error)))?;
+        }
+        Ok(directory)
+    }
+
+    /// The handle of a streamed component, opened if it was not yet.
+    fn stream(&self, path: &Path) -> io::Result<Arc<StreamingFileHandle>> {
+        self.get_file_handle(path)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let streams = self.inner.streams.lock().unwrap();
+        streams
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::Error::other(format!("{} is not streamed", path.display())))
+    }
+
+    /// Where the first chunk of every streamed component is stored.
+    fn all_stream_heads(&self) -> io::Result<Vec<(Arc<StreamingFileHandle>, StreamHead)>> {
+        let footer = &self.inner.footer;
+        let mut heads = Vec::new();
+        for path in footer
+            .file_ranges
+            .files
+            .keys()
+            .chain(footer.external_files.files.keys())
+        {
+            if !Self::is_streamed(path) {
+                continue;
+            }
+            let Some((object, range)) = self.locate(path) else {
+                continue;
+            };
+            let stream = self.stream(path)?;
+            let head = stream.head_range();
+            if head.is_empty() {
+                continue;
+            }
+            heads.push((stream, StreamHead {
+                path: path.clone(),
+                object,
+                range: range.start + head.start..range.start + head.end,
+            }));
+        }
+        Ok(heads)
+    }
+
+    fn seed_streams_from(&self, tail: &ObjectTail) -> io::Result<()> {
+        for (stream, head) in self.all_stream_heads()? {
+            if head.object != self.inner.location {
+                continue;
+            }
+            if let Some(bytes) = tail.slice(&head.range) {
+                stream.seed(bytes.to_vec())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The streamed components nothing was read of yet, with where their first chunk is
+    /// stored: what [`Self::seed_stream`] takes.
+    pub fn stream_heads(&self) -> io::Result<Vec<StreamHead>> {
+        let mut heads = Vec::new();
+        for (stream, head) in self.all_stream_heads()? {
+            if !stream.is_started() {
+                heads.push(head);
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Hands a streamed component its first chunk, the bytes of its [`StreamHead`].
+    pub fn seed_stream(&self, path: &Path, head: Vec<u8>) -> io::Result<()> {
+        self.stream(path)?.seed(head)
     }
 
     /// Opens the index. Reads Tantivy issues while opening come from the footer's open slices;
@@ -131,10 +349,25 @@ impl MergeSourceDirectory {
         &self.inner.footer
     }
 
-    /// Read counters of a sequentially served component, once it has been opened.
-    pub fn sequential_stats(&self, path: &Path) -> Option<Arc<SequentialReadStats>> {
-        let stats = self.inner.sequential_stats.lock().unwrap();
-        stats.get(path).cloned()
+    /// Read counters summed over the streamed components opened so far: fetches, fetched
+    /// bytes, reads behind the stream, and the peak resident bytes of every stream added up.
+    pub fn streaming_totals(&self) -> [u64; 4] {
+        let streams = self.inner.streams.lock().unwrap();
+        let mut totals = [0u64; 4];
+        for stream in streams.values() {
+            let stats = stream.stats();
+            totals[0] += stats.fetches();
+            totals[1] += stats.fetched_bytes();
+            totals[2] += stats.behind_reads();
+            totals[3] += stats.peak_resident();
+        }
+        totals
+    }
+
+    /// Read counters of a streamed component, once it has been opened.
+    pub fn streaming_stats(&self, path: &Path) -> Option<Arc<StreamingReadStats>> {
+        let streams = self.inner.streams.lock().unwrap();
+        streams.get(path).map(|stream| stream.stats())
     }
 
     /// Object and byte range holding a segment file: inline in the bundle or a sibling object.
@@ -148,9 +381,9 @@ impl MergeSourceDirectory {
         Some((object, 0..external.len))
     }
 
-    fn is_sequential(path: &Path) -> bool {
+    fn is_streamed(path: &Path) -> bool {
         match path.extension().and_then(|extension| extension.to_str()) {
-            Some(extension) => SEQUENTIAL_EXTENSIONS.contains(&extension),
+            Some(extension) => STREAMED_EXTENSIONS.contains(&extension),
             None => false,
         }
     }
@@ -165,25 +398,25 @@ impl MergeSourceDirectory {
         None
     }
 
-    /// Inline whole-read files are all in `handles` since `open`; only sequential files and
+    /// Inline whole-read files are all in `handles` since `open`; only streamed files and
     /// (unexpected) external whole-read files are opened here.
     fn open_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
         let (object, range) = self
             .locate(path)
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?;
         let len = range.end - range.start;
-        if Self::is_sequential(path) {
-            let handle = SequentialFileHandle::new(
+        if Self::is_streamed(path) {
+            let handle = Arc::new(StreamingFileHandle::new(
                 self.inner.operator.clone(),
                 object,
                 path.to_path_buf(),
                 range.start,
                 len,
-                self.inner.window_size,
-            );
-            let mut stats = self.inner.sequential_stats.lock().unwrap();
-            stats.insert(path.to_path_buf(), handle.stats());
-            return Ok(Arc::new(handle));
+                self.inner.chunk_size,
+            ));
+            let mut streams = self.inner.streams.lock().unwrap();
+            streams.insert(path.to_path_buf(), handle.clone());
+            return Ok(handle);
         }
         let bytes = read_range(&self.inner.operator, &object, range)
             .map_err(|error| OpenReadError::wrap_io_error(error, path.to_path_buf()))?;
@@ -220,7 +453,7 @@ fn read_whole_files(
     let mut missing: Vec<(&PathBuf, Range<u64>)> = Vec::new();
     let mut union: Option<Range<u64>> = None;
     for (path, range) in &footer.file_ranges.files {
-        if MergeSourceDirectory::is_sequential(path) {
+        if MergeSourceDirectory::is_streamed(path) {
             continue;
         }
         if let Some(bytes) = tail.slice(range) {
@@ -332,9 +565,23 @@ fn read_footer(
     location: &str,
     bundle_size: u64,
     initial_tail: u64,
+    fetched_tail: Option<Vec<u8>>,
 ) -> io::Result<(InvertedIndexBundleFooter, ObjectTail)> {
     let tail_start = bundle_size.saturating_sub(initial_tail);
-    let tail = read_range(operator, location, tail_start..bundle_size)?;
+    let tail = match fetched_tail {
+        Some(tail) if tail.len() as u64 == bundle_size - tail_start => tail,
+        Some(tail) => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "{location} tail has {} bytes, expected {}",
+                    tail.len(),
+                    bundle_size - tail_start
+                ),
+            ));
+        }
+        None => read_range(operator, location, tail_start..bundle_size)?,
+    };
     let footer_start =
         InvertedIndexBundleFooter::footer_start_from_tail(&tail, bundle_size, tail_start)?;
     if footer_start >= tail_start {
@@ -378,7 +625,7 @@ pub(super) mod tests {
 
     const ROWS: usize = 3000;
 
-    fn schema() -> Schema {
+    pub(super) fn schema() -> Schema {
         let indexing = TextFieldIndexing::default()
             .set_tokenizer("default")
             .set_index_option(IndexRecordOption::WithFreqsAndPositions);
@@ -396,11 +643,11 @@ pub(super) mod tests {
         builder.build()
     }
 
-    fn add_documents(index: Index) -> Index {
+    pub(super) fn add_documents(index: Index) -> Index {
         add_rows(index, ROWS)
     }
 
-    fn add_rows(index: Index, rows: usize) -> Index {
+    pub(super) fn add_rows(index: Index, rows: usize) -> Index {
         let schema = index.schema();
         let title = schema.get_field("title").unwrap();
         let meta = schema.get_field("meta").unwrap();
@@ -415,14 +662,14 @@ pub(super) mod tests {
         writer.finalize().unwrap()
     }
 
-    fn settings() -> IndexSettings {
+    pub(super) fn settings() -> IndexSettings {
         IndexSettings {
             docstore_compress_dedicated_thread: false,
             ..Default::default()
         }
     }
 
-    fn write_bundle(threshold: usize) -> (Operator, u64) {
+    pub(super) fn write_bundle(threshold: usize) -> (Operator, u64) {
         write_bundle_with_rows(threshold, ROWS)
     }
 
@@ -454,14 +701,14 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_source_reads_every_component_forward() {
-        const WINDOW: u64 = 64 * 1024;
+    fn test_source_streams_postings_and_positions_forward() {
+        const CHUNK: u64 = 64 * 1024;
         let (operator, bundle_size) = write_bundle(4096);
-        let source = MergeSourceDirectory::open_with_window_size(
+        let source = MergeSourceDirectory::open_with_chunk_size(
             operator,
             "t/h1.index".into(),
             bundle_size,
-            WINDOW,
+            CHUNK,
         )
         .unwrap();
         let index = source.open_index().unwrap();
@@ -473,30 +720,21 @@ pub(super) mod tests {
         assert!(walked.len() > 100);
 
         let segment = index.searchable_segment_metas().unwrap().remove(0);
-        for component in [
-            SegmentComponent::Terms,
-            SegmentComponent::Postings,
-            SegmentComponent::Positions,
-        ] {
+        for component in [SegmentComponent::Postings, SegmentComponent::Positions] {
             let path = segment.relative_path(component);
             let len = source.footer().file_len(&path).unwrap();
-            let stats = source.sequential_stats(&path).unwrap();
-            assert_eq!(stats.backward_reads(), 0, "{path:?}");
+            let stats = source.streaming_stats(&path).unwrap();
+            assert_eq!(stats.behind_reads(), 0, "{path:?}");
+            assert_eq!(stats.fetched_bytes(), len, "{path:?}");
+            assert_eq!(stats.fetches(), len.div_ceil(CHUNK), "{path:?}");
+        }
+        for component in [SegmentComponent::Terms, SegmentComponent::FastFields] {
             assert!(
-                stats.fetched_bytes() <= len + stats.fetches() * WINDOW / 4,
-                "{path:?}"
-            );
-            assert!(
-                stats.fetches() <= len / WINDOW + 2,
-                "{path:?} fetches={}",
-                stats.fetches()
+                source
+                    .streaming_stats(&segment.relative_path(component))
+                    .is_none()
             );
         }
-        assert!(
-            source
-                .sequential_stats(&segment.relative_path(SegmentComponent::FastFields))
-                .is_none()
-        );
     }
 
     #[test]
@@ -569,8 +807,18 @@ mod record_option_tests {
 
 #[cfg(test)]
 mod open_request_tests {
+    use databend_common_base::runtime::GlobalIORuntime;
+    use tantivy::directory::RamDirectory;
+    use tantivy::index::SegmentComponent;
+
+    use super::tests::add_documents;
+    use super::tests::add_rows;
+    use super::tests::schema;
+    use super::tests::settings;
+    use super::tests::write_bundle;
     use super::tests::write_bundle_with_rows;
     use super::*;
+    use crate::inverted_index::merge::test_util::walk;
 
     fn requests<T>(work: impl FnOnce() -> T) -> (T, u64) {
         let before = WHOLE_READS.with(|reads| reads.get());
@@ -581,7 +829,7 @@ mod open_request_tests {
     #[test]
     fn test_small_bundle_opens_with_the_tail_read_only() {
         let (operator, bundle_size) = write_bundle_with_rows(usize::MAX, 200);
-        assert!(bundle_size < INVERTED_INDEX_BUNDLE_INITIAL_FOOTER_READ_SIZE as u64);
+        assert!(bundle_size < SOURCE_OPEN_TAIL_READ_SIZE);
         let (source, requests) = requests(|| {
             MergeSourceDirectory::open(operator, "t/h1.index".into(), bundle_size).unwrap()
         });
@@ -592,8 +840,8 @@ mod open_request_tests {
         let handles = source.inner.handles.lock().unwrap();
         assert_eq!(
             handles.len(),
-            3,
-            "store, fast and fieldnorm: {:?}",
+            4,
+            "store, fast, fieldnorm and term: {:?}",
             handles.keys()
         );
     }
@@ -604,12 +852,20 @@ mod open_request_tests {
         // file lies before it.
         let (operator, bundle_size) = write_bundle_with_rows(usize::MAX, 3000);
         let (source, requests) = requests(|| {
-            MergeSourceDirectory::open_with(operator, "t/h1.index".into(), bundle_size, 4096, 4096)
-                .unwrap()
+            MergeSourceDirectory::open_with(
+                operator,
+                "t/h1.index".into(),
+                bundle_size,
+                4096,
+                4096,
+                None,
+                false,
+            )
+            .unwrap()
         });
         let footer = source.footer();
         for (path, range) in &footer.file_ranges.files {
-            if !MergeSourceDirectory::is_sequential(path) {
+            if !MergeSourceDirectory::is_streamed(path) {
                 assert!(range.end <= footer.footer_start, "{path:?}");
             }
         }
@@ -624,6 +880,110 @@ mod open_request_tests {
             footer_reads + 1,
             "footer reads plus one for the rest"
         );
-        assert_eq!(source.inner.handles.lock().unwrap().len(), 3);
+        assert_eq!(source.inner.handles.lock().unwrap().len(), 4);
+    }
+
+    fn read_object(operator: &Operator, object: &str, range: Range<u64>) -> Vec<u8> {
+        let operator = operator.clone();
+        let object = object.to_string();
+        GlobalIORuntime::instance()
+            .block_on(async move { Ok(operator.read_with(&object).range(range).await?.to_vec()) })
+            .unwrap()
+    }
+
+    #[test]
+    fn test_fetched_tail_starts_the_streams_it_holds() {
+        let (operator, bundle_size) = write_bundle_with_rows(usize::MAX, 200);
+        let tail = read_object(
+            &operator,
+            "t/h1.index",
+            merge_source_tail_range(bundle_size),
+        );
+        let (source, requests) = requests(|| {
+            MergeSourceDirectory::open_with(
+                operator,
+                "t/h1.index".into(),
+                bundle_size,
+                STREAMING_CHUNK_SIZE,
+                SOURCE_OPEN_TAIL_READ_SIZE,
+                Some(tail),
+                true,
+            )
+            .unwrap()
+        });
+        assert_eq!(requests, 0, "everything comes from the fetched tail");
+        assert!(source.stream_heads().unwrap().is_empty());
+
+        let index = source.open_index().unwrap();
+        let reference = add_rows(
+            Index::create(RamDirectory::default(), schema(), settings()).unwrap(),
+            200,
+        );
+        assert_eq!(walk(&index), walk(&reference));
+        let segment = index.searchable_segment_metas().unwrap().remove(0);
+        for component in [SegmentComponent::Postings, SegmentComponent::Positions] {
+            let path = segment.relative_path(component);
+            let stats = source.streaming_stats(&path).unwrap();
+            assert_eq!(stats.fetches(), 0, "{path:?}");
+            assert_eq!(stats.behind_reads(), 0, "{path:?}");
+            assert_eq!(
+                stats.fetched_bytes(),
+                source.footer().file_len(&path).unwrap()
+            );
+        }
+
+        // A tail of another size is not the tail of this bundle.
+        let (operator, bundle_size) = write_bundle_with_rows(usize::MAX, 200);
+        let source = MergeSource {
+            location: "t/h1.index".into(),
+            bundle_size,
+            num_rows: 200,
+        };
+        assert!(open_merge_source_with_tail(operator, &source, None, Some(vec![0; 8])).is_err());
+    }
+
+    #[test]
+    fn test_streams_outside_the_tail_start_from_their_heads() {
+        const CHUNK: u64 = 64 * 1024;
+        let (operator, bundle_size) = write_bundle(4096);
+        let tail = read_object(
+            &operator,
+            "t/h1.index",
+            merge_source_tail_range(bundle_size),
+        );
+        let source = MergeSourceDirectory::open_with(
+            operator.clone(),
+            "t/h1.index".into(),
+            bundle_size,
+            CHUNK,
+            SOURCE_OPEN_TAIL_READ_SIZE,
+            Some(tail),
+            true,
+        )
+        .unwrap();
+        // Postings and positions are sibling objects, which the tail of the bundle lacks.
+        let heads = source.stream_heads().unwrap();
+        assert_eq!(heads.len(), 2);
+        for head in &heads {
+            assert_ne!(head.object, "t/h1.index");
+            assert_eq!(head.range.start, 0);
+            let bytes = read_object(&operator, &head.object, head.range.clone());
+            assert!(source.seed_stream(&head.path, vec![0; 1]).is_err());
+            source.seed_stream(&head.path, bytes).unwrap();
+        }
+        assert!(source.stream_heads().unwrap().is_empty());
+
+        let index = source.open_index().unwrap();
+        let reference =
+            add_documents(Index::create(RamDirectory::default(), schema(), settings()).unwrap());
+        assert_eq!(walk(&index), walk(&reference));
+        for head in &heads {
+            let len = source.footer().file_len(&head.path).unwrap();
+            let stats = source.streaming_stats(&head.path).unwrap();
+            assert_eq!(stats.behind_reads(), 0, "{:?}", head.path);
+            assert_eq!(stats.fetched_bytes(), len, "{:?}", head.path);
+            // The stream opens behind the head it was handed.
+            assert_eq!(stats.fetches(), len.div_ceil(CHUNK) - 1, "{:?}", head.path);
+        }
     }
 }
