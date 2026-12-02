@@ -110,6 +110,7 @@ pub(crate) enum LineageObjectType {
     Table,
     View,
     MaterializedView,
+    /// Shown for a dynamic table, which the lineage history records as `TABLE`.
     DynamicTable,
     Stage,
 }
@@ -120,7 +121,6 @@ impl LineageObjectType {
             Some("TABLE") => Ok(Self::Table),
             Some("VIEW") => Ok(Self::View),
             Some("MATERIALIZED_VIEW") => Ok(Self::MaterializedView),
-            Some("DYNAMIC_TABLE") => Ok(Self::DynamicTable),
             Some("STAGE") => Ok(Self::Stage),
             other => Err(ErrorCode::Internal(format!(
                 "invalid lineage object type: {other:?}"

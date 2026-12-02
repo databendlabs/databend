@@ -24,7 +24,6 @@ use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::infer_table_schema;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
-use databend_common_meta_app::schema::DYNAMIC_TABLE_ENGINE;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_ENGINE;
 use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::is_dynamic_table_engine;
@@ -50,7 +49,11 @@ use crate::sessions::TableContext;
 
 #[derive(Clone, Debug)]
 pub(super) struct ResolvedObject {
+    /// The type in the lineage history, which addresses the object.
     pub object_type: LineageObjectType,
+    /// The type shown in results. A dynamic table is persisted as a table, so only this one
+    /// tells it apart.
+    pub display_type: LineageObjectType,
     pub catalog_type: String,
     pub catalog: String,
     pub database: String,
@@ -132,11 +135,11 @@ impl ObjectResolver {
             ObjectDomain::DynamicTable => LineageObjectType::DynamicTable,
             ObjectDomain::Column => {
                 let (catalog, database, table_name) = parse_object_name(&self.ctx, value)?;
+                // A dynamic table resolves as a table.
                 for expected in [
                     LineageObjectType::Table,
                     LineageObjectType::View,
                     LineageObjectType::MaterializedView,
-                    LineageObjectType::DynamicTable,
                 ] {
                     if let Some(table) = self
                         .resolve_table_by_name(&catalog, &database, &table_name, expected, None)
@@ -296,7 +299,15 @@ impl ObjectResolver {
         let address_kind = captured
             .map(|captured| captured.address_kind)
             .unwrap_or(AddressKind::Id);
-        let object_type = expected;
+        let (object_type, display_type) = match expected {
+            LineageObjectType::DynamicTable => {
+                (LineageObjectType::Table, LineageObjectType::DynamicTable)
+            }
+            LineageObjectType::Table if is_dynamic_table_engine(table.engine()) => {
+                (LineageObjectType::Table, LineageObjectType::DynamicTable)
+            }
+            expected => (expected, expected),
+        };
         let id = Some(table_id);
         let lookup_keys =
             object_lookup_keys(object_type, catalog_name, database_name, table_name, id);
@@ -352,6 +363,7 @@ impl ObjectResolver {
         };
         Ok(Some(ResolvedObject {
             object_type,
+            display_type,
             catalog_type: captured
                 .map(|captured| captured.catalog_type.clone())
                 .unwrap_or_else(|| {
@@ -398,6 +410,7 @@ impl ObjectResolver {
         let key = format!("STAGE::NAME::{name}");
         Ok(Some(ResolvedObject {
             object_type: LineageObjectType::Stage,
+            display_type: LineageObjectType::Stage,
             catalog_type: "STAGE".to_string(),
             catalog: String::new(),
             database: String::new(),
@@ -433,7 +446,6 @@ fn is_lineage_table_endpoint(engine: &str, is_temporary: bool) -> bool {
         && ![
             VIEW_ENGINE,
             MATERIALIZED_VIEW_ENGINE,
-            DYNAMIC_TABLE_ENGINE,
             STREAM_ENGINE,
             "MEMORY",
         ]
@@ -504,14 +516,17 @@ pub(super) fn parse_object_name(
 
 #[cfg(test)]
 mod tests {
+    use databend_common_meta_app::schema::DYNAMIC_TABLE_ENGINE;
+
     use super::*;
 
     #[test]
     fn test_lineage_table_endpoint_engines() {
-        for engine in ["FUSE", "ICEBERG", "PAIMON"] {
+        // A dynamic table is persisted as a table.
+        for engine in ["FUSE", "ICEBERG", "PAIMON", DYNAMIC_TABLE_ENGINE] {
             assert!(is_lineage_table_endpoint(engine, false), "engine={engine}");
         }
-        for engine in [VIEW_ENGINE, DYNAMIC_TABLE_ENGINE, STREAM_ENGINE, "MEMORY"] {
+        for engine in [VIEW_ENGINE, STREAM_ENGINE, "MEMORY"] {
             assert!(!is_lineage_table_endpoint(engine, false), "engine={engine}");
         }
         assert!(!is_lineage_table_endpoint("FUSE", true));

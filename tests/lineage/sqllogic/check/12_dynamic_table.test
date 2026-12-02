@@ -1,7 +1,8 @@
 # Dynamic table traversal corresponds to setup/12_dynamic_table.test.
 
-# The dynamic table is a distinct hop with its own object domain and lineage kind: distance 1 stops
-# at the dynamic table, distance 2 reaches the source through the CREATE_DYNAMIC_TABLE edge.
+# The dynamic table is a distinct hop shown in its own object domain, with its own lineage kind:
+# distance 1 stops at the dynamic table, distance 2 reaches the source through the
+# CREATE_DYNAMIC_TABLE edge.
 query ITTTTTTT rowsort
 SELECT distance, source_object_domain, source_object_database, source_object_name,
        target_object_domain, target_object_database, target_object_name,
@@ -20,18 +21,43 @@ FROM get_lineage('lineage_history_dt.from_dt.v', 'COLUMN', 'UPSTREAM', 2)
 2 lineage_history_dt src a lineage_history_dt dt v
 2 lineage_history_dt src b lineage_history_dt dt v
 
-# The dynamic table resolves in the DYNAMIC_TABLE domain and not in the TABLE domain.
-query ITTTT
-SELECT distance, source_object_database, source_object_name, target_object_database, target_object_name
+# The dynamic table resolves in the DYNAMIC_TABLE domain, and in the TABLE domain as before
+# dynamic table lineage, with the same result either way.
+query ITTTTT
+SELECT distance, source_object_database, source_object_name, target_object_domain,
+       target_object_database, target_object_name
 FROM get_lineage('lineage_history_dt.dt', 'DYNAMIC_TABLE', 'UPSTREAM', 1)
 ----
-1 lineage_history_dt src lineage_history_dt dt
+1 lineage_history_dt src DYNAMIC_TABLE lineage_history_dt dt
 
-query I
-SELECT count(*)
+query ITTTTT
+SELECT distance, source_object_database, source_object_name, target_object_domain,
+       target_object_database, target_object_name
 FROM get_lineage('lineage_history_dt.dt', 'TABLE', 'UPSTREAM', 1)
 ----
-0
+1 lineage_history_dt src DYNAMIC_TABLE lineage_history_dt dt
+
+query TTTT
+SELECT direction, object_domain, database, object_name
+FROM get_lineage_neighbors('lineage_history_dt.src', 'TABLE')
+WHERE object_name = 'dt'
+----
+DOWNSTREAM DYNAMIC_TABLE lineage_history_dt dt
+
+# The history records a dynamic table as TABLE, the type older versions sharing it already record
+# and read, so its edges share one key with those versions' edges for it: the definition edge
+# targets the key that from_dt's CTAS edge reads from.
+query TTB
+SELECT source_object_type, target_object_type,
+       target_lineage_key = (
+           SELECT any(source_lineage_key) FROM system_history.lineage_history
+           WHERE target_database = 'lineage_history_dt' AND target_name = 'from_dt'
+       )
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_dt'
+  AND target_name = 'dt'
+----
+TABLE TABLE 1
 
 # The definition edge is the lineage of the object: REFRESH DYNAMIC TABLE adds no DML edge.
 query TTI rowsort
@@ -85,7 +111,8 @@ query I
 SELECT count_if(
     source_address_kind = 'ID'
     AND target_address_kind = 'ID'
-    AND target_object_type = 'DYNAMIC_TABLE'
+    AND target_object_type = 'TABLE'
+    AND target_lineage_key LIKE 'TABLE::ID::%'
     AND column_lineage['source_column_address_kind']::STRING = 'ID'
     AND column_lineage['target_column_address_kind']::STRING = 'ID'
 )
