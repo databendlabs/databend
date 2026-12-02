@@ -109,7 +109,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                         let Ok(json_path) = parse_json_path(path.as_bytes()) else {
                                             ctx.set_error(
                                                 row,
-                                                format!("Invalid JSON Path '{}'", path),
+                                                format_args!("Invalid JSON Path '{}'", path),
                                             );
                                             return results;
                                         };
@@ -383,7 +383,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                             Err(err) => {
                                                 ctx.set_error(
                                                     row,
-                                                    format!(
+                                                    format_args!(
                                                         "Select json path failed err: '{}'",
                                                         err
                                                     ),

@@ -39,6 +39,7 @@ use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
 use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_expression::domain_evaluator;
+use databend_common_expression::error_message;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
@@ -509,7 +510,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             _,
         >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
             let result = parse_json_path(path.as_bytes())
-                .map_err(|_| format!("Invalid JSON Path '{path}'"))
+                .map_err(|_| error_message(format_args!("Invalid JSON Path '{path}'")))
                 .and_then(|json_path| {
                     RawJsonb::new(v)
                         .select_array_by_path(&json_path)
@@ -533,7 +534,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             _,
         >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
             let result = parse_json_path(path.as_bytes())
-                .map_err(|_| format!("Invalid JSON Path '{path}'"))
+                .map_err(|_| error_message(format_args!("Invalid JSON Path '{path}'")))
                 .and_then(|json_path| {
                     RawJsonb::new(v)
                         .select_first_by_path(&json_path)
@@ -607,7 +608,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             _,
         >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
             let result = parse_json_path(path.as_bytes())
-                .map_err(|_| format!("Invalid JSON Path '{path}'"))
+                .map_err(|_| error_message(format_args!("Invalid JSON Path '{path}'")))
                 .and_then(|json_path| {
                     RawJsonb::new(v)
                         .select_value_by_path(&json_path)
@@ -634,7 +635,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 .map_err(|err| err.to_string())
                 .and_then(|owned_jsonb| {
                     let json_path = parse_json_path(path.as_bytes())
-                        .map_err(|_| format!("Invalid JSON Path '{path}'"))?;
+                        .map_err(|_| error_message(format_args!("Invalid JSON Path '{path}'")))?;
                     owned_jsonb
                         .as_raw()
                         .select_value_by_path(&json_path)

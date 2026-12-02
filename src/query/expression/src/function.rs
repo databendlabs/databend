@@ -1029,6 +1029,13 @@ impl FunctionID {
     }
 }
 
+/// Formats an error message of a row, cut like [`EvalContext::set_error`] cuts it. For a kernel
+/// that returns its error as an owned value and quotes an argument in it: formatting stops at the
+/// cut, so every failed row costs a bounded message, never a copy of a huge argument.
+pub fn error_message(args: fmt::Arguments<'_>) -> String {
+    truncated_display(&args, MAX_ERROR_MESSAGE_CHARS)
+}
+
 impl EvalContext<'_> {
     /// Records an error of the single row `row` of the call. An error of the whole call, e.g. of
     /// a call on scalars, is [`Self::set_all_error`].
@@ -1232,6 +1239,7 @@ mod tests {
     use super::EvalErrors;
     use super::FunctionContext;
     use super::ScalarFunction;
+    use super::error_message;
     use crate::Constant;
     use crate::Expr;
     use crate::FromData;
@@ -1460,6 +1468,32 @@ mod tests {
             .expect_err("an invalid row must be reported as a SQL error");
         let arg = format!("'{}...", "a".repeat(MAX_ERROR_ARG_CHARS - 1));
         assert!(err.message().contains(&format!("`fn({arg})`")));
+    }
+
+    #[test]
+    fn error_message_is_cut_like_set_error() {
+        let func_ctx = FunctionContext::default();
+        let path = "[".repeat(2 * MAX_ERROR_MESSAGE_CHARS);
+        let message = error_message(format_args!("Invalid JSON Path '{path}'"));
+        assert_eq!(
+            message.chars().count(),
+            MAX_ERROR_MESSAGE_CHARS + "...".len()
+        );
+
+        // Recording the cut message keeps the message of the uncut one.
+        let mut lazy = context(&func_ctx, 1);
+        lazy.set_error(0, format_args!("Invalid JSON Path '{path}'"));
+        let mut cut = context(&func_ctx, 1);
+        cut.set_error(0, &message);
+        let (Some(EvalErrors::Rows(_, lazy)), Some(EvalErrors::Rows(_, cut))) =
+            (lazy.errors, cut.errors)
+        else {
+            panic!("the errors of rows must be recorded");
+        };
+        assert_eq!(cut, message);
+        assert_eq!(cut, lazy);
+
+        assert_eq!(error_message(format_args!("short {}", 1)), "short 1");
     }
 
     #[test]

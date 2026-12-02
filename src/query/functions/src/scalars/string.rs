@@ -23,6 +23,7 @@ use databend_common_expression::FunctionRegistry;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
+use databend_common_expression::error_message;
 use databend_common_expression::try_vectorize_with_row_builder_1_arg;
 use databend_common_expression::try_vectorize_with_row_builder_2_arg;
 use databend_common_expression::try_vectorize_with_row_builder_3_arg;
@@ -210,7 +211,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 } else if pad_len <= s_len {
                     output.put_str(s.slice(..pad_len));
                 } else if pad.is_empty() {
-                    return Err(format!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len));
+                    return Err(error_message(format_args!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len)));
                 } else {
                     let mut remain_pad_len = pad_len - s_len;
                     let p_len = pad.chars().count();
@@ -264,7 +265,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 } else if pad_len <= s_len {
                     output.put_str(s.slice(..pad_len));
                 } else if pad.is_empty() {
-                    return Err(format!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len));
+                    return Err(error_message(format_args!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len)));
                 } else {
                     output.put_str(s);
                     let mut remain_pad_len = pad_len - s_len;

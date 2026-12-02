@@ -21,6 +21,7 @@ use chrono::format::Item;
 use chrono::format::StrftimeItems;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::error_message;
 use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::NullableType;
@@ -233,7 +234,9 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
                 {
                     output.builder.commit_row();
                     output.validity.push(true);
-                    return Err(format!("{format} is invalid time format"));
+                    return Err(error_message(format_args!(
+                        "{format} is invalid time format"
+                    )));
                 }
                 output.builder.put_and_commit(rendered);
                 output.validity.push(true);
