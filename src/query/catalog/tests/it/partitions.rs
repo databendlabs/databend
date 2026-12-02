@@ -148,7 +148,13 @@ fn gen_parts(kind: PartitionsShuffleKind, size: usize) -> Partitions {
 }
 
 fn create_node(cache_id: String) -> Arc<NodeInfo> {
-    Arc::new(NodeInfo::create(
+    create_node_with_cpus(cache_id, 0)
+}
+
+/// `NodeInfo::create` takes the CPUs of the host: tests set them, for placements that do not
+/// depend on the host.
+fn create_node_with_cpus(cache_id: String, cpu_nums: u64) -> Arc<NodeInfo> {
+    let mut node = NodeInfo::create(
         GlobalUniq::unique(),
         String::new(),
         String::new(),
@@ -156,7 +162,9 @@ fn create_node(cache_id: String) -> Arc<NodeInfo> {
         String::new(),
         String::new(),
         cache_id,
-    ))
+    );
+    node.cpu_nums = cpu_nums;
+    Arc::new(node)
 }
 
 #[test]
@@ -375,13 +383,75 @@ fn test_mod_reshuffle_keeps_parts_on_their_home() {
             hash_part(id, 3 * id as u64 + home)
         })
         .collect::<Vec<_>>();
+    let placed = placed_ids(parts, &executors);
 
-    // Only parts 7 and 8, past the room of node-1, are away, on the first executor with room.
+    // Of the parts with home 0, the 7 of the lowest hashes stay; 7 and 8 move to executors
+    // with room.
+    assert_eq!(placed[0], (0..7).collect::<Vec<_>>());
+    assert!((9..14).all(|id| placed[1].contains(&id)));
+    assert!((14..20).all(|id| placed[2].contains(&id)));
+    let mut moved = placed[1]
+        .iter()
+        .chain(&placed[2])
+        .filter(|id| **id < 9)
+        .copied()
+        .collect::<Vec<_>>();
+    moved.sort();
+    assert_eq!(moved, vec![7, 8]);
+}
+
+#[test]
+fn test_mod_reshuffle_reads_few_parts_on_their_homes() {
+    // Executors reading 8 parts at once: up to 8 parts per executor are read in one round, so
+    // a query left with few parts reads them all on their homes, even if they share a home.
+    let executors = (1..=3)
+        .map(|i| create_node_with_cpus(format!("node-{i}"), 8))
+        .collect::<Vec<_>>();
+    let parts = (0..6).map(|id| hash_part(id, 3 * id as u64)).collect();
     assert_eq!(placed_ids(parts, &executors), vec![
-        (0..7).collect::<Vec<_>>(),
-        (7..14).collect(),
-        (14..20).collect(),
+        (0..6).collect::<Vec<_>>(),
+        vec![],
+        vec![]
     ]);
+
+    // Past 8 parts, the room is 8 and the rest move.
+    let parts = (0..10).map(|id| hash_part(id, 3 * id as u64)).collect();
+    let placed = placed_ids(parts, &executors);
+    assert_eq!(placed[0], (0..8).collect::<Vec<_>>());
+    assert_eq!(placed[1].len() + placed[2].len(), 2);
+}
+
+#[test]
+fn test_mod_reshuffle_moves_parts_to_the_same_executor() {
+    let executors = (1..=4)
+        .map(|i| create_node(format!("node-{i}")))
+        .collect::<Vec<_>>();
+    // 8 parts with home 0 and 8 spread over the other homes: room 4, 4 parts of home 0 move.
+    // Queries reading them with other parts that leave every executor room move them to the
+    // same executors.
+    let crowded = (0..8)
+        .map(|id| hash_part(id, 4 * id as u64))
+        .collect::<Vec<_>>();
+    let spread = |offset: usize| {
+        (0..8)
+            .map(move |i| {
+                hash_part(
+                    100 + offset + i,
+                    4 * (offset + i) as u64 + 1 + (i % 3) as u64,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let moved_to = |offset: usize| {
+        let parts = crowded.iter().cloned().chain(spread(offset)).collect();
+        let placed = placed_ids(parts, &executors);
+        (0..8)
+            .filter_map(|id| (1..4).find(|p| placed[*p].contains(&id)).map(|p| (id, p)))
+            .collect::<Vec<_>>()
+    };
+    let first = moved_to(0);
+    assert_eq!(first.len(), 4);
+    assert_eq!(moved_to(0), first);
 }
 
 #[test]
@@ -457,14 +527,14 @@ fn test_mod_reshuffle_sends_headers_with_parts() {
         .map(|i| create_node(format!("node-{i}")))
         .collect::<Vec<_>>();
     let header: PartInfoPtr = Arc::new(Box::new(HeaderPartInfo));
-    // Both parts have home 0, which has room for one: the other goes to node-2, node-3 reads
+    // Both parts have home 0, which has room for one: the other moves, and one executor reads
     // nothing.
     let parts = vec![header, hash_part(0, 0), hash_part(1, 3)];
     let shuffle = Partitions::create(PartitionsShuffleKind::Mod, parts)
         .reshuffle(executors.clone())
         .unwrap();
 
-    let placed = executors
+    let mut placed = executors
         .iter()
         .map(|e| {
             shuffle[&e.id]
@@ -477,9 +547,7 @@ fn test_mod_reshuffle_sends_headers_with_parts() {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    assert_eq!(placed, vec![
-        vec![None, Some(0)],
-        vec![None, Some(1)],
-        vec![]
-    ]);
+    assert_eq!(placed[0], vec![None, Some(0)]);
+    placed[1..].sort();
+    assert_eq!(placed[1..], [vec![], vec![None, Some(1)]]);
 }

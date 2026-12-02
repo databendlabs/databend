@@ -119,7 +119,7 @@ pub enum PartitionsShuffleKind {
     // Bind the Partition to executor one by one with order.
     Seq,
     // Bind the Partition to its home executor, partition.hash() % executor_nums in cache id
-    // order, while the home has room, see `affinity_positions`.
+    // order, if the home has room, see `affinity_positions`.
     Mod,
     // Bind the Partition to executor by ConsistentHash(partition.hash()) order.
     ConsistentHash,
@@ -313,7 +313,14 @@ impl Partitions {
 
         if self.kind == PartitionsShuffleKind::Mod && !partitions.is_empty() {
             let hashes = partitions.iter().map(|p| p.hash()).collect::<Vec<_>>();
-            let positions = affinity_positions(&hashes, num_executors);
+            // The parts the smallest executor reads at once, one per CPU, see
+            // `affinity_positions`.
+            let floor = executors_sorted
+                .iter()
+                .map(|e| e.cpu_nums)
+                .min()
+                .unwrap_or(0);
+            let positions = affinity_positions(&hashes, num_executors, floor as usize);
             let mut assigned = vec![Vec::new(); num_executors];
             let mut placement = PlacementCounts::default();
             for ((part, hash), position) in partitions.into_iter().zip(hashes).zip(positions) {
@@ -430,40 +437,52 @@ pub fn home_position(hash: u64, num_executors: usize) -> usize {
     (hash % num_executors as u64) as usize
 }
 
-/// The executor position of each part, by the parts' `hashes`. A part goes to its home while
-/// the home has room; room is `ceil(parts / executors)`, the largest share of an even split,
-/// so no executor reads more parts than with one. The parts left over fill the room left, in
-/// executor order.
+/// The executor position of each part, by the parts' `hashes`. Parts first go to their homes
+/// while the homes have room, in hash order, not the query's, so which parts of a full home
+/// stay does not depend on where they are in the input. Each part left over then goes to the
+/// executor with room it ranks first by rendezvous hash, so a part moved off its home is moved
+/// to the same executor each time the same executors have room.
 ///
-/// A part is read on its home whichever other parts the query reads, unless its home has more
-/// of them than it has room for. Placing the parts sorted by home in even slices instead would
-/// shift every slice after one with more parts than the others, moving parts that had room on
-/// their home.
-fn affinity_positions(hashes: &[u64], num_executors: usize) -> Vec<usize> {
-    let room = hashes.len().div_ceil(num_executors);
+/// Room is `ceil(parts / executors)`, the largest share of an even split, and at least `floor`:
+/// an executor given no more parts than it reads at once reads them in one round, so piling
+/// them on their homes does not delay the query. A query left with a few parts after pruning
+/// then reads them all on their homes.
+fn affinity_positions(hashes: &[u64], num_executors: usize, floor: usize) -> Vec<usize> {
+    let room = hashes.len().div_ceil(num_executors).max(floor);
+    let mut order = (0..hashes.len()).collect::<Vec<_>>();
+    order.sort_by_key(|i| (hashes[*i], *i));
     let mut loads = vec![0; num_executors];
-    let positions = hashes
-        .iter()
-        .map(|hash| {
-            let home = home_position(*hash, num_executors);
-            (loads[home] < room).then(|| {
-                loads[home] += 1;
-                home
-            })
-        })
-        .collect::<Vec<_>>();
-    // At least as many free places as parts left over: `room * executors >= parts`.
-    let mut free = loads
-        .iter()
-        .enumerate()
-        .flat_map(|(position, load)| std::iter::repeat_n(position, room - load));
+    let mut positions = vec![None; hashes.len()];
+    for i in &order {
+        let home = home_position(hashes[*i], num_executors);
+        if loads[home] < room {
+            loads[home] += 1;
+            positions[*i] = Some(home);
+        }
+    }
+    for i in order {
+        if positions[i].is_some() {
+            continue;
+        }
+        // `room * executors >= parts`: some executor has room.
+        let position = (0..num_executors)
+            .filter(|p| loads[*p] < room)
+            .max_by_key(|p| rendezvous(hashes[i], *p))
+            .unwrap_or_default();
+        loads[position] += 1;
+        positions[i] = Some(position);
+    }
     positions
         .into_iter()
-        .map(|position| match position {
-            Some(home) => home,
-            None => free.next().unwrap_or_default(),
-        })
+        .map(Option::unwrap_or_default)
         .collect()
+}
+
+/// The rank of the executor at `position` for a part with `hash`, see `affinity_positions`.
+fn rendezvous(hash: u64, position: usize) -> u64 {
+    let mut s = DefaultHasher::new();
+    (hash, position).hash(&mut s);
+    s.finish()
 }
 
 /// Counts of parts placed on their home executor and away from it, by part level.
