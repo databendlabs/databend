@@ -605,11 +605,18 @@ impl VectorIndexPruner {
             .await?;
 
         let passed = self.eval_score_filters(filter, &results)?;
-        let top_scores = topn_with_ties(
+        let mut top_scores = topn_with_ties(
             ranked_scores(&results, &passed, asc),
             param.limit,
             param.keep_ties,
         );
+        if !asc {
+            // `ranked_scores` negated the scores to rank the highest first: the
+            // scan outputs the scores themselves.
+            for score in &mut top_scores {
+                *score = score.negative_score();
+            }
+        }
         Ok(topn_block_metas(results, top_scores))
     }
 
