@@ -171,3 +171,23 @@ INSERT INTO lineage_history_txn_catalog.lineage_txn_db.txn_dst SELECT a FROM lin
 
 statement ok
 ROLLBACK
+
+# A temporary table belongs to one session, and its id is unique only within it, so a write to it
+# records no lineage, whether in a transaction or not.
+statement ok
+CREATE TEMP TABLE lineage_history_txn.temp_dst(x INT)
+
+statement ok
+INSERT INTO lineage_history_txn.temp_dst SELECT a FROM lineage_history_txn.src
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO lineage_history_txn.temp_dst SELECT a FROM lineage_history_txn.src
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TEMP TABLE lineage_history_txn.temp_ctas AS SELECT a FROM lineage_history_txn.src

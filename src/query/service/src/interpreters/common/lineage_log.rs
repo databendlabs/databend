@@ -29,6 +29,7 @@ use databend_common_sql::QueryLineageKind;
 use databend_common_sql::QueryLineageRelation;
 use databend_common_sql::QueryLineageRelationKind;
 use databend_storages_common_session::TxnManager;
+use databend_storages_common_table_meta::table_id_ranges::is_temp_table_id;
 use log::info;
 use log::warn;
 use serde::Serialize;
@@ -258,9 +259,14 @@ pub(crate) fn build_semantic_edges(lineage: QueryLineage) -> Vec<SemanticLineage
     let mut entries = Vec::new();
 
     for lineage_target in lineage.targets {
+        if is_temp_table(&lineage_target.relation) {
+            continue;
+        }
         let target = endpoint_from_relation(lineage.kind, false, &lineage_target.relation);
         for lineage_source in lineage_target.sources {
-            if is_ignored_system_source(&lineage_source.relation) {
+            if is_ignored_system_source(&lineage_source.relation)
+                || is_temp_table(&lineage_source.relation)
+            {
                 continue;
             }
             let source = endpoint_from_relation(lineage.kind, true, &lineage_source.relation);
@@ -291,6 +297,13 @@ pub(crate) fn build_semantic_edges(lineage: QueryLineage) -> Vec<SemanticLineage
     }
 
     entries
+}
+
+/// A temporary table belongs to one session and is gone when the session ends. Its id is also
+/// only unique within the session, as every session allocates temporary table ids from the same
+/// range, so it cannot address a lineage object.
+fn is_temp_table(relation: &QueryLineageRelation) -> bool {
+    relation.catalog_type == Some(CatalogType::Default) && relation.id.is_some_and(is_temp_table_id)
 }
 
 fn is_ignored_system_source(relation: &QueryLineageRelation) -> bool {
@@ -522,6 +535,7 @@ mod tests {
     use databend_common_sql::LineageSource;
     use databend_common_sql::LineageTarget;
     use databend_common_sql::QueryLineageColumnEdge;
+    use databend_storages_common_table_meta::table_id_ranges::TEMP_TBL_ID_BEGIN;
 
     use super::*;
 
@@ -658,6 +672,19 @@ mod tests {
             1, "a", 1, "a",
         )]);
         assert!(build_log_entries(lineage, process("query-1", 1)).is_empty());
+    }
+
+    #[test]
+    fn test_build_log_entries_skips_temp_tables() {
+        let temp = relation("temp", Some(TEMP_TBL_ID_BEGIN));
+        let table = relation("table", Some(10));
+        let edges = || vec![edge(1, "a", 1, "a")];
+
+        let to_temp = lineage(QueryLineageKind::Dml, table.clone(), temp.clone(), edges());
+        assert!(build_log_entries(to_temp, process("query-1", 1)).is_empty());
+
+        let from_temp = lineage(QueryLineageKind::Dml, temp, table, edges());
+        assert!(build_log_entries(from_temp, process("query-1", 1)).is_empty());
     }
 
     #[test]

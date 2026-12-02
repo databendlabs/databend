@@ -49,6 +49,15 @@ UNION ALL SELECT count(*) = 1 FROM lineage_history_txn_catalog.lineage_txn_db.tx
 1
 1
 
+# Writes to temporary tables recorded no lineage.
+query I
+SELECT count(*)
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_txn'
+  AND target_name IN ('temp_dst', 'temp_ctas')
+----
+0
+
 statement ok
 DROP STAGE lineage_history_txn_rollback_stage
 
