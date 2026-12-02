@@ -270,9 +270,7 @@ impl DefaultExprBinder {
     ) -> Result<databend_common_expression::Expr> {
         let scalar_expr = self.parse_and_bind(field)?;
 
-        scalar_expr
-            .as_expr()?
-            .project_column_ref(|col| schema.index_of(&col.index.to_string()))
+        scalar_expr.try_as_expr_with(&|col| schema.index_of(&col.index.to_string()))
     }
 
     pub fn prepare_default_values(
@@ -298,8 +296,7 @@ impl DefaultExprBinder {
                 RemoteDefaultExpr::Sequence(name)
             } else {
                 let expr = scalar_expr
-                    .as_expr()?
-                    .project_column_ref(|col| data_schema.index_of(&col.index.to_string()))?;
+                    .try_as_expr_with(&|col| data_schema.index_of(&col.index.to_string()))?;
                 RemoteDefaultExpr::RemoteExpr(expr.as_remote_expr())
             };
             values.push(expr);

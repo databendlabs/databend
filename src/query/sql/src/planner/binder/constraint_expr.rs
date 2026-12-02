@@ -142,9 +142,7 @@ impl ConstraintExprBinder {
 
     pub fn get_expr(&mut self, constraint_name: &str, expr: &str) -> Result<Expr> {
         let scalar_expr = self.parse_and_bind(constraint_name, expr)?;
-        scalar_expr
-            .as_expr()?
-            .project_column_ref(|col| self.schema.index_of(&col.column_name))
+        scalar_expr.try_as_expr_with(&|col| self.schema.index_of(&col.column_name))
     }
 }
 

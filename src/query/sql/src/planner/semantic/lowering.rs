@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -180,15 +181,25 @@ impl ScalarExpr {
 
     /// `as_raw_expr` with the column references identified by `column_id`, without
     /// lowering to `RawExpr<ColumnBinding>` and projecting it afterwards.
-    #[recursive::recursive]
     pub fn as_raw_expr_with<Index: ColumnIndex>(
         &self,
         column_id: &impl Fn(&ColumnBinding) -> Index,
     ) -> RawExpr<Index> {
-        match self {
+        let Ok(raw_expr) =
+            self.try_as_raw_expr_with(&|column| Ok::<_, Infallible>(column_id(column)));
+        raw_expr
+    }
+
+    /// `as_raw_expr_with` for a `column_id` that may fail.
+    #[recursive::recursive]
+    pub fn try_as_raw_expr_with<Index: ColumnIndex, E>(
+        &self,
+        column_id: &impl Fn(&ColumnBinding) -> std::result::Result<Index, E>,
+    ) -> std::result::Result<RawExpr<Index>, E> {
+        Ok(match self {
             ScalarExpr::BoundColumnRef(column_ref) => RawExpr::ColumnRef {
                 span: column_ref.span,
-                id: column_id(&column_ref.column),
+                id: column_id(&column_ref.column)?,
                 data_type: *column_ref.column.data_type.clone(),
                 display_name: format!(
                     "{}{} (#{})",
@@ -217,7 +228,7 @@ impl ScalarExpr {
                     win.display_name.clone(),
                     Box::new(win.func.return_type()),
                     DummyColumnType::WindowFunction,
-                )),
+                ))?,
                 data_type: win.func.return_type(),
                 display_name: win.display_name.clone(),
             },
@@ -227,7 +238,7 @@ impl ScalarExpr {
                     agg.display_name.clone(),
                     Box::new((*agg.return_type).clone()),
                     DummyColumnType::AggregateFunction,
-                )),
+                ))?,
                 data_type: (*agg.return_type).clone(),
                 display_name: agg.display_name.clone(),
             },
@@ -237,8 +248,8 @@ impl ScalarExpr {
                 args: func
                     .args
                     .iter()
-                    .map(|arg| arg.as_raw_expr_with(column_id))
-                    .collect(),
+                    .map(|arg| arg.try_as_raw_expr_with(column_id))
+                    .collect::<std::result::Result<_, _>>()?,
                 lambda_expr: func.lambda_expr.clone(),
                 lambda_display: func.lambda_display.clone(),
                 return_type: (*func.return_type).clone(),
@@ -250,13 +261,13 @@ impl ScalarExpr {
                 args: func
                     .arguments
                     .iter()
-                    .map(|arg| arg.as_raw_expr_with(column_id))
-                    .collect(),
+                    .map(|arg| arg.try_as_raw_expr_with(column_id))
+                    .collect::<std::result::Result<_, _>>()?,
             },
             ScalarExpr::CastExpr(cast) => RawExpr::Cast {
                 span: cast.span,
                 is_try: cast.is_try,
-                expr: Box::new(cast.argument.as_raw_expr_with(column_id)),
+                expr: Box::new(cast.argument.try_as_raw_expr_with(column_id)?),
                 dest_type: (*cast.target_type).clone(),
             },
             ScalarExpr::SubqueryExpr(subquery) => RawExpr::ColumnRef {
@@ -265,7 +276,7 @@ impl ScalarExpr {
                     "DUMMY_SUBQUERY".to_string(),
                     Box::new(subquery.output_data_type()),
                     DummyColumnType::Subquery,
-                )),
+                ))?,
                 data_type: subquery.output_data_type(),
                 display_name: "DUMMY_SUBQUERY".to_string(),
             },
@@ -275,14 +286,14 @@ impl ScalarExpr {
                     udf.display_name.clone(),
                     Box::new((*udf.return_type).clone()),
                     DummyColumnType::UDF,
-                )),
+                ))?,
                 data_type: (*udf.return_type).clone(),
                 display_name: udf.display_name.clone(),
             },
 
             ScalarExpr::UDFLambdaCall(udf) => {
                 let scalar = &udf.scalar;
-                scalar.as_raw_expr_with(column_id)
+                scalar.try_as_raw_expr_with(column_id)?
             }
 
             ScalarExpr::UDAFCall(udaf) => RawExpr::ColumnRef {
@@ -291,7 +302,7 @@ impl ScalarExpr {
                     udaf.display_name.clone(),
                     Box::new(udaf.return_type.as_ref().clone()),
                     DummyColumnType::UDF,
-                )),
+                ))?,
                 data_type: udaf.return_type.as_ref().clone(),
                 display_name: udaf.display_name.clone(),
             },
@@ -302,11 +313,11 @@ impl ScalarExpr {
                     async_func.display_name.clone(),
                     Box::new(async_func.return_type.as_ref().clone()),
                     DummyColumnType::AsyncFunction,
-                )),
+                ))?,
                 data_type: async_func.return_type.as_ref().clone(),
                 display_name: async_func.display_name.clone(),
             },
-        }
+        })
     }
 
     pub fn as_expr(&self) -> Result<Expr<ColumnBinding>> {
@@ -343,6 +354,14 @@ impl ScalarExpr {
         column_id: &impl Fn(&ColumnBinding) -> Index,
     ) -> Result<Expr<Index>> {
         type_check::check(self.as_raw_expr_with(column_id), &BUILTIN_FUNCTIONS)
+    }
+
+    /// `as_expr_with` for a `column_id` that may fail.
+    pub fn try_as_expr_with<Index: ColumnIndex>(
+        &self,
+        column_id: &impl Fn(&ColumnBinding) -> Result<Index>,
+    ) -> Result<Expr<Index>> {
+        type_check::check(self.try_as_raw_expr_with(column_id)?, &BUILTIN_FUNCTIONS)
     }
 
     pub fn as_symbol_expr(&self) -> Result<Expr<Symbol>> {
