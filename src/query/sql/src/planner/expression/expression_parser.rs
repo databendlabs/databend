@@ -591,7 +591,7 @@ pub fn analyze_cluster_keys(
             )));
         }
 
-        let expr = scalar.as_symbol_expr()?;
+        let expr = scalar.as_expr_with(&|col| col.index)?;
         if !expr.is_deterministic(&BUILTIN_FUNCTIONS) {
             return Err(ErrorCode::InvalidClusterKeys(format!(
                 "Cluster by expression `{:#}` is not deterministic",

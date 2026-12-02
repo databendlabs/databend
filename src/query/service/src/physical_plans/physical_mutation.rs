@@ -54,7 +54,6 @@ use databend_common_sql::ColumnSet;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::Visibility;
 use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::binder::MutationType;
@@ -709,9 +708,7 @@ impl PhysicalPlanBuilder {
         scalar_expr: &ScalarExpr,
         schema: DataSchemaRef,
     ) -> Result<RemoteExpr> {
-        let scalar_expr = scalar_expr
-            .type_check(schema.as_ref())?
-            .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+        let scalar_expr = scalar_expr.type_check_in(schema.as_ref())?;
         let (filer, _) = ConstantFolder::fold(
             Cow::Owned(scalar_expr),
             &self.ctx.get_function_context().unwrap(),
@@ -745,9 +742,7 @@ pub fn build_block_id_shuffle_exchange(
     }
     let row_id_column = row_id_column.ok_or_else(|| ErrorCode::Internal("It's a bug"))?;
 
-    let row_id_expr = row_id_column
-        .type_check(mutation_input_schema.as_ref())?
-        .project_column_ref(|index| mutation_input_schema.index_of(&index.to_string()))?;
+    let row_id_expr = row_id_column.type_check_in(mutation_input_schema.as_ref())?;
 
     let block_id_shuffle_key = check_function(
         None,
@@ -1028,9 +1023,7 @@ pub fn mutation_update_expr(
                 arguments: vec![predicate.clone(), left, right],
                 return_type: Box::new(target_type),
             });
-            let expr = scalar
-                .type_check(input_schema.as_ref())?
-                .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
+            let expr = scalar.type_check_in(input_schema.as_ref())?;
             let (expr, _) = ConstantFolder::fold(
                 Cow::Owned(expr),
                 &ctx.get_function_context()?,

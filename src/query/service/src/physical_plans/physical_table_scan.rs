@@ -62,7 +62,6 @@ use databend_common_sql::Metadata;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
 use databend_common_sql::TableInternalColumn;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::VirtualColumn;
 use databend_common_sql::binder::INTERNAL_COLUMN_FACTORY;
 use databend_common_sql::evaluator::BlockOperator;
@@ -479,10 +478,8 @@ impl PhysicalPlanBuilder {
             let secure_preds = scan.secure_predicates.as_deref().unwrap_or_default();
             let mut serialized: Vec<String> = Vec::with_capacity(secure_preds.len());
             for pred in secure_preds {
-                let expr = pred
-                    .as_raw_expr()
-                    .type_check(&metadata)?
-                    .project_column_ref(|col| Ok(col.column_name.clone()))?;
+                let expr =
+                    pred.type_check_with_metadata(&metadata, &|col| Ok(col.column_name.clone()))?;
                 let (folded, _) =
                     ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 let remote = folded.as_remote_expr();
@@ -596,12 +593,9 @@ impl PhysicalPlanBuilder {
                 let predicates = secure_preds
                     .iter()
                     .map(|scalar| {
-                        let expr = scalar
-                            .as_raw_expr()
-                            .type_check(&metadata)?
-                            .project_column_ref(|col| {
-                                input_schema.index_of(&col.index.to_string())
-                            })?;
+                        let expr = scalar.type_check_with_metadata(&metadata, &|col| {
+                            input_schema.index_of(&col.index.to_string())
+                        })?;
                         let expr = cast_expr_to_non_null_boolean(expr)?;
                         let (expr, _) = ConstantFolder::fold(
                             Cow::Owned(expr),
@@ -816,9 +810,7 @@ impl PhysicalPlanBuilder {
 
                 let filter = cast_expr_to_non_null_boolean(
                     predicate
-                        .as_raw_expr()
-                        .type_check(&metadata)?
-                        .project_column_ref(|col| Ok(col.column_name.clone()))?,
+                        .type_check_with_metadata(&metadata, &|col| Ok(col.column_name.clone()))?,
                 )?;
                 let (filter, _) =
                     ConstantFolder::fold(Cow::Owned(filter), &self.func_ctx, &BUILTIN_FUNCTIONS);
@@ -925,11 +917,7 @@ impl PhysicalPlanBuilder {
 
         let predicates = predicates
             .iter()
-            .map(|p| {
-                p.as_raw_expr()
-                    .type_check(metadata)?
-                    .project_column_ref(|col| Ok(col.column_name.clone()))
-            })
+            .map(|p| p.type_check_with_metadata(metadata, &|col| Ok(col.column_name.clone())))
             .collect::<Result<Vec<_>>>()?;
 
         let expr = predicates

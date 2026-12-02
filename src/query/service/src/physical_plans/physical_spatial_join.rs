@@ -27,7 +27,6 @@ use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::optimizer::ir::Distribution;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::RelExpr;
@@ -307,9 +306,7 @@ fn remote_expr_for_schema(
     schema: &DataSchemaRef,
     func_ctx: &FunctionContext,
 ) -> Result<RemoteExpr> {
-    let expr = scalar
-        .type_check(schema.as_ref())?
-        .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+    let expr = scalar.type_check_in(schema.as_ref())?;
     let (expr, _) = ConstantFolder::fold(Cow::Owned(expr), func_ctx, &BUILTIN_FUNCTIONS);
     Ok(expr.as_remote_expr())
 }

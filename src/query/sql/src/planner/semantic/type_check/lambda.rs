@@ -54,7 +54,6 @@ use crate::ColumnBindingBuilder;
 use crate::Visibility;
 use crate::binder::AliasLookup;
 use crate::binder::SelectItems;
-use crate::planner::semantic::lowering::TypeCheck;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
@@ -272,9 +271,7 @@ where A: super::TypeCheckAdapter
                 Some((position, param.column_name.clone()))
             })
             .collect::<HashMap<_, _>>();
-        let expr = body
-            .type_check(&schema)?
-            .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+        let expr = body.type_check_in(&schema)?;
         let expr = match visit_expr(&expr, &mut ParamNames(&param_names)) {
             Ok(renamed) => renamed.unwrap_or(expr),
             Err(never) => match never {},

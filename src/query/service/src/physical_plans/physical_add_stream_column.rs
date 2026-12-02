@@ -222,7 +222,7 @@ impl AddStreamColumn {
 
             exprs.push(
                 new_stream_column_scalar_expr
-                    .as_field_index_expr()?
+                    .as_expr_with(&|col| col.index.as_field_index())?
                     .as_remote_expr(),
             );
         }

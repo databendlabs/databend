@@ -40,7 +40,6 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinType;
@@ -777,12 +776,8 @@ impl PhysicalPlanBuilder {
             let (left_condition, right_condition) = condition.canonical_keys();
 
             // Type check expressions
-            let right_expr = right_condition
-                .type_check(build_schema.as_ref())?
-                .project_column_ref(|index| build_schema.index_of(&index.to_string()))?;
-            let left_expr = left_condition
-                .type_check(probe_schema.as_ref())?
-                .project_column_ref(|index| probe_schema.index_of(&index.to_string()))?;
+            let right_expr = right_condition.type_check_in(build_schema.as_ref())?;
+            let left_expr = left_condition.type_check_in(probe_schema.as_ref())?;
 
             // Handle inner join column optimization
             if matches!(join.join_type, JoinType::Inner | JoinType::InnerAny) {
@@ -1110,9 +1105,7 @@ impl PhysicalPlanBuilder {
             .non_equi_conditions
             .iter()
             .map(|scalar| {
-                let expr = scalar
-                    .type_check(merged_schema.as_ref())?
-                    .project_column_ref(|index| merged_schema.index_of(&index.to_string()))?;
+                let expr = scalar.type_check_in(merged_schema.as_ref())?;
                 let (expr, _) =
                     ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 Ok(expr.as_remote_expr())

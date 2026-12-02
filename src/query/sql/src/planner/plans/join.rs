@@ -961,7 +961,7 @@ fn derived_shuffle_key_is_covered(
     // Resolve overloads, including implicit casts, to inspect function-context dependencies.
     // Failure to resolve an expression is not evidence that its shuffle key is redundant.
     scalar
-        .as_symbol_expr()
+        .as_expr_with(&|col| col.index)
         .is_ok_and(|expr| shuffle_expr_is_covered(&expr, direct, side))
 }
 

@@ -33,7 +33,6 @@ use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::optimizer::ir::Matcher;
 use databend_common_sql::optimizer::ir::PExpr;
@@ -264,10 +263,7 @@ impl PhysicalPlanBuilder {
             .items
             .iter()
             .map(|item| {
-                let expr = item
-                    .scalar
-                    .type_check(input_schema.as_ref())?
-                    .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
+                let expr = item.scalar.type_check_in(input_schema.as_ref())?;
                 let (expr, _) =
                     ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 Ok((expr.as_remote_expr(), item.index))

@@ -136,7 +136,9 @@ impl StreamContext {
                 return_type: Box::new(stream_column.data_type()),
             });
 
-            exprs.push(new_stream_column_scalar_expr.as_field_index_expr()?);
+            exprs.push(
+                new_stream_column_scalar_expr.as_expr_with(&|col| col.index.as_field_index())?,
+            );
         }
 
         // Add projection to keep input schema.
