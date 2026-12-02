@@ -50,6 +50,25 @@ Recluster is the only statement that builds a zone map, so the writer and
 reader steps that need one run `OPTIMIZE TABLE ... RECLUSTER` after two inserts
 with overlapping cluster key ranges.
 
+## Partial UPDATE dual-write compatibility
+
+With `enable_partial_update_dual_write`, a partial UPDATE writes each changed
+block whole under `_b/`, which a query that predates column groups reads, and
+also writes the columns it set as a column group file under `_cg/`, which the
+current query reads. `BlockMeta::column_groups` is a field the older query
+skips. The shared-data group checks a rollback and a roll forward:
+
+- `partial_update_dual_write_forward`: the current query writes dual-write
+  blocks into two tables; the older query reads the values and pruning results
+  of the partial UPDATE statements from the whole blocks.
+- `partial_update_dual_write_rewrite`: the older query rewrites one block of one
+  table, which drops `column_groups` from every block of its segment, and
+  vacuums both tables, which leaves `_cg/` alone. The current query then reads
+  the untouched table from its column group files, reads the rewritten table as
+  legacy blocks, and runs another partial UPDATE.
+
+VACUUM needs the enterprise license in `QUERY_DATABEND_ENTERPRISE_LICENSE`.
+
 ## Usage
 
 Run all cases (CI mode):
