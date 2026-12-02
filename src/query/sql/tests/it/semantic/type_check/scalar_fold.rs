@@ -1,3 +1,5 @@
+use databend_common_expression::ContextDeps;
+use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::TableDataType;
 
 use super::*;
@@ -272,29 +274,40 @@ async fn test_type_check_bind_time_folding() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_non_deterministic_call_marks_result_cache() -> Result<()> {
+async fn test_binding_records_query_context() -> Result<()> {
     init_testing_globals();
     let settings = Settings::create(Tenant::new_literal("default"));
-    // The adapter's function context starts the query at the epoch, so `today()` is day 0.
-    // A function that depends only on the date keeps the result cacheable for that date,
-    // through calls, casts and conversions to its own type over it.
-    for (sql, uncacheable, current_date) in [
-        ("rand() < 2", true, None),
-        ("number + 1", false, None),
-        ("today() - 1", false, Some(0)),
-        ("current_date", false, Some(0)),
-        ("yesterday() < tomorrow()", false, Some(0)),
-        ("CAST(today() AS STRING)", false, Some(0)),
-        ("to_date(today())", false, Some(0)),
-        ("today() < to_date(now())", true, None),
+    // A value that differs for every query makes the result uncacheable. A value taken from
+    // the query context is recorded with that context, through calls, casts and conversions
+    // to its own type over it.
+    for (sql, uncacheable, deps) in [
+        ("rand() < 2", true, ContextDeps::NONE),
+        ("number + 1", false, ContextDeps::NONE),
+        ("today() - 1", false, ContextDeps::CURRENT_DATE),
+        ("current_date", false, ContextDeps::CURRENT_DATE),
+        ("yesterday() < tomorrow()", false, ContextDeps::CURRENT_DATE),
+        ("CAST(today() AS STRING)", false, ContextDeps::CURRENT_DATE),
+        ("to_date(today())", false, ContextDeps::CURRENT_DATE),
+        ("today() < to_date(now())", true, ContextDeps::CURRENT_DATE),
+        (
+            "concat(current_user(), database())",
+            false,
+            ContextDeps::CURRENT_USER | ContextDeps::CURRENT_DATABASE,
+        ),
+        (
+            "is_role_in_session('analyst')",
+            false,
+            ContextDeps::EFFECTIVE_ROLES,
+        ),
+        ("timezone() = 'UTC'", false, ContextDeps::TIMEZONE),
+        ("getvariable('v') IS NULL", false, ContextDeps::VARIABLES),
     ] {
-        let adapter = TestTypeCheckAdapter::new(settings.clone());
+        let mut adapter = TestTypeCheckAdapter::new(settings.clone());
+        adapter.func_ctx.query_specific_values = QuerySpecificValues::tracked();
         let mut bind_context = folding_bind_context();
         resolve_type_check_sql(sql, adapter.clone(), &mut bind_context)?;
         assert_eq!(adapter.result_cache_uncacheable(), uncacheable, "{sql}");
-        if !uncacheable {
-            assert_eq!(adapter.result_cache_current_date(), current_date, "{sql}");
-        }
+        assert_eq!(adapter.func_ctx.query_specific_values.deps(), deps, "{sql}");
     }
     Ok(())
 }

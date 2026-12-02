@@ -1436,13 +1436,13 @@ impl Display for FunctionProperty {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         let mut properties = Vec::new();
         if self.non_deterministic {
-            properties.push("non_deterministic");
+            properties.push("non_deterministic".to_string());
         }
-        if self.depends_on_current_date {
-            properties.push("depends_on_current_date");
+        for (_, name) in self.context_deps.iter() {
+            properties.push(format!("depends_on_{name}"));
         }
         if self.depends_on_other_rows {
-            properties.push("depends_on_other_rows");
+            properties.push("depends_on_other_rows".to_string());
         }
         if !properties.is_empty() {
             write!(f, "{{{}}}", properties.join(", "))?;

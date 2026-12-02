@@ -278,15 +278,19 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Records that a non-deterministic function computed a value valid only for this query, or
-    /// for the queries that start on the current date.
+    /// for the queries that agree on the context it depends on.
     pub(crate) fn record_eval(&self, function: &Function) {
         let Some(property) = self.fn_registry.properties.get(&function.signature.name) else {
             return;
         };
-        if property.depends_on_current_date {
-            self.func_ctx.query_specific_values.record_current_date();
-        } else if property.non_deterministic {
-            self.func_ctx.query_specific_values.record();
+        if !property.non_deterministic {
+            return;
+        }
+        let values = &self.func_ctx.query_specific_values;
+        if property.context_deps.is_empty() {
+            values.record();
+        } else {
+            values.record_deps(property.context_deps);
         }
     }
 

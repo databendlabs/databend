@@ -26,6 +26,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_functions::is_cacheable_function;
@@ -49,8 +50,10 @@ use sha2::Sha256;
 use crate::NameResolutionContext;
 use crate::Planner;
 use crate::TableEntry;
+use crate::is_context_function;
 use crate::normalize_identifier;
 use crate::planner::binder::MVSourceBindings;
+use crate::planner::context_values::resolve_context_values;
 use crate::plans::Plan;
 
 #[derive(Clone)]
@@ -61,14 +64,11 @@ pub struct PlanCacheItem {
     /// Binding marked the query result cache unusable, for example because the statement calls
     /// `now()`. A plan cache hit skips binding, so the flag is kept here and applied on hit.
     pub(crate) result_cache_uncacheable: bool,
-    /// Binding found that the query result depends on the date the query starts on, for
-    /// example because the statement calls `today()`. Applied on hit with the date of the query
-    /// that hits.
-    pub(crate) result_cache_current_date: bool,
-    /// Planning computed a value that depends on the date the query started on, such as that
-    /// of `today()`, and the plan may hold it: the plan is reused only on this date, as days
-    /// since the epoch in the session time zone.
-    pub(crate) planned_for_date: Option<i32>,
+    /// The context planning took values from, such as the date of `today()` or the user of
+    /// `current_user()`, and their values, see `resolve_context_values`. The plan is reused
+    /// only by a query with the same values.
+    pub(crate) context_deps: ContextDeps,
+    pub(crate) context_values: Vec<String>,
 }
 
 static PLAN_CACHE: LazyLock<InMemoryLruCache<PlanCacheItem>> =
@@ -219,7 +219,7 @@ impl Planner {
         }
     }
 
-    pub(crate) fn get_cache(&self, cache_ctx: &PlanCacheContext) -> Option<PlanCacheItem> {
+    pub(crate) async fn get_cache(&self, cache_ctx: &PlanCacheContext) -> Option<PlanCacheItem> {
         debug_assert!(!cache_ctx.table_snapshots.is_empty());
 
         let cache = LazyLock::force(&PLAN_CACHE);
@@ -237,46 +237,57 @@ impl Planner {
             return None;
         };
 
-        let metadata = metadata.read();
-        if !cache_ctx.matches_metadata_tables(metadata.tables()) {
+        if !cache_ctx.matches_metadata_tables(metadata.read().tables()) {
             return None;
         }
 
-        let result_cache_state = self.ctx.result_cache_state();
-        if plan_item.planned_for_date.is_some() || plan_item.result_cache_current_date {
-            let today = self.ctx.get_function_context().ok()?.today();
-            if plan_item.planned_for_date.is_some_and(|date| date != today) {
+        if !plan_item.context_deps.is_empty() {
+            let values = resolve_context_values(self.ctx.as_ref(), plan_item.context_deps)
+                .await
+                .ok()?;
+            if values != plan_item.context_values {
                 return None;
             }
-            if plan_item.result_cache_current_date {
-                result_cache_state.set_current_date(today);
-            }
+            // The query depends on the context as if it were planned.
+            self.ctx
+                .get_function_context()
+                .ok()?
+                .query_specific_values
+                .record_deps(plan_item.context_deps);
         }
+
         if plan_item.result_cache_uncacheable {
-            result_cache_state.set_cacheable(false);
+            self.ctx.result_cache_state().set_cacheable(false);
         }
         Some(plan_item.as_ref().clone())
     }
 
-    pub(crate) fn set_cache(&self, cache_ctx: PlanCacheContext, plan: Plan) -> Result<()> {
-        let func_ctx = self.ctx.get_function_context()?;
-        if func_ctx.query_specific_values.recorded() {
+    /// Caches `plan`, which took `context_values` from `context_deps`.
+    pub(crate) fn set_cache(
+        &self,
+        cache_ctx: PlanCacheContext,
+        plan: Plan,
+        context_deps: ContextDeps,
+        context_values: Vec<String>,
+    ) -> Result<()> {
+        if self
+            .ctx
+            .get_function_context()?
+            .query_specific_values
+            .recorded()
+        {
             // Planning computed a value valid only for this query, such as the value of
             // `VALUES (now())`, and the plan may hold it.
             return Ok(());
         }
 
-        let result_cache_state = self.ctx.result_cache_state();
         let plan_item = PlanCacheItem {
             plan,
             setting_changes: self.setting_changes(),
             variables: self.ctx.get_all_variables(),
-            result_cache_uncacheable: !result_cache_state.cacheable(),
-            result_cache_current_date: result_cache_state.current_date().is_some(),
-            planned_for_date: func_ctx
-                .query_specific_values
-                .current_date_recorded()
-                .then(|| func_ctx.today()),
+            result_cache_uncacheable: !self.ctx.result_cache_state().cacheable(),
+            context_deps,
+            context_values,
         };
         let cache = LazyLock::force(&PLAN_CACHE);
         cache.insert(cache_ctx.cache_key, plan_item);
@@ -427,8 +438,9 @@ impl TableRefVisitor {
         }
 
         let func_name = func.name.name.to_lowercase();
-        // If the function is not suitable for caching, we should not cache the plan
-        if !is_cacheable_function(&func_name) {
+        // If the function is not suitable for caching, we should not cache the plan. A context
+        // function takes its value from the query context, which keys the cached plan.
+        if !is_cacheable_function(&func_name) && !is_context_function(&func_name) {
             self.cache_miss = true;
         }
     }

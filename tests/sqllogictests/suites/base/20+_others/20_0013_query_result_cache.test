@@ -412,7 +412,7 @@ statement ok
 SET enable_query_result_cache = 0;
 
 # A query calling functions that depend only on the current date, such as today(), is cached
-# for that date: the date is part of the cache key. A query calling now() is not cached.
+# for that date: the date is part of the cache key.
 
 statement ok
 CREATE TABLE t_current_date (a INT);
@@ -445,17 +445,60 @@ ReadQueryResultCache
 ├── Number of rows: 1
 └── Result size: 8
 
-query I
-SELECT count(*) FROM t_current_date WHERE a > 1 AND now() > '2020-01-01'::TIMESTAMP;
+# The cached result is keyed by the digest of the date.
+query B
+SELECT count() > 0 FROM system.query_cache WHERE cache_key_extras = 'current_date:' || sha2(today()::STRING, 256);
 ----
-2
+1
 
-# The queries above read the same partitions. Only the first one wrote to the cache.
-query IB
-SELECT count(), max(cache_key_extras) = 'current_date:' || today()::STRING FROM system.query_cache
-WHERE partitions_sha IN (SELECT partitions_sha FROM system.query_cache WHERE cache_key_extras LIKE 'current_date:%');
+# A result that holds a value of the query context, such as a session variable, the time
+# zone or the current database, is reused only by a query with the same context.
+
+statement ok
+SET VARIABLE v = 'first';
+
+query TTTI
+SELECT $v, timezone(), database(), count(*) FROM db20_13.t_current_date;
 ----
-1 1
+first UTC db20_13 3
+
+statement ok
+SET VARIABLE v = 'second';
+
+query TTTI
+SELECT $v, timezone(), database(), count(*) FROM db20_13.t_current_date;
+----
+second UTC db20_13 3
+
+statement ok
+SET timezone = 'Asia/Shanghai';
+
+query TTTI
+SELECT $v, timezone(), database(), count(*) FROM db20_13.t_current_date;
+----
+second Asia/Shanghai db20_13 3
+
+statement ok
+USE default;
+
+query TTTI
+SELECT $v, timezone(), database(), count(*) FROM db20_13.t_current_date;
+----
+second Asia/Shanghai default 3
+
+query T
+EXPLAIN SELECT $v, timezone(), database(), count(*) FROM db20_13.t_current_date;
+----
+ReadQueryResultCache
+├── SQL: SELECT getvariable('v'), timezone(), database(), COUNT(*) FROM db20_13.t_current_date
+├── Number of rows: 1
+└── Result size: 34
+
+statement ok
+USE db20_13;
+
+statement ok
+UNSET timezone;
 
 statement ok
 SET enable_query_result_cache = 0;

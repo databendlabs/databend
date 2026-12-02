@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use chrono::DateTime;
@@ -40,6 +40,7 @@ use smallvec::SmallVec;
 
 use self::function_factory::FunctionFactoryHelper;
 use crate::ColumnIndex;
+use crate::ContextDeps;
 use crate::Expr;
 use crate::FunctionDomain;
 use crate::Scalar;
@@ -166,33 +167,33 @@ pub struct FunctionContext {
     pub query_specific_values: QuerySpecificValues,
 }
 
-/// Records that a value valid only for the current query was computed, for example by
-/// evaluating `now()` or `rand()`. The planner cache does not store a logical plan built while
-/// such a value was computed.
-///
-/// A value of a function that depends only on the current date, such as `today()`, is recorded
-/// apart: it is the same for every query that starts on that date, so a plan built with it can
-/// be reused on that date. See `FunctionProperty::depends_on_current_date`.
+/// Records what the values computed for the current query depend on besides the data: either
+/// nothing that could key them, so that a value is valid only for this query, such as that of
+/// `now()` or `rand()`, or the `ContextDeps` that queries must agree on to share them, such as
+/// the date of `today()`. The planner cache does not store a logical plan built while a value
+/// of the first kind was computed, and keys one by the values of the context of the second.
 ///
 /// Clones share one record, and the record is never cleared within a query. Comparisons
 /// ignore it.
 #[derive(Debug, Clone, Default)]
-pub struct QuerySpecificValues(Option<Arc<AtomicU8>>);
+pub struct QuerySpecificValues(Option<Arc<AtomicU32>>);
 
 impl QuerySpecificValues {
-    const QUERY: u8 = 1;
-    const CURRENT_DATE: u8 = 2;
+    /// Outside the bits of `ContextDeps`.
+    const QUERY: u32 = 1 << 31;
 
     pub fn tracked() -> Self {
-        Self(Some(Arc::new(AtomicU8::new(0))))
+        Self(Some(Arc::new(AtomicU32::new(0))))
     }
 
+    /// Records that a value valid only for this query was computed.
     pub fn record(&self) {
         self.set(Self::QUERY);
     }
 
-    pub fn record_current_date(&self) {
-        self.set(Self::CURRENT_DATE);
+    /// Records that a value depending on `deps` was computed or bound.
+    pub fn record_deps(&self, deps: ContextDeps) {
+        self.set(deps.bits());
     }
 
     /// Whether a value valid only for this query was computed.
@@ -200,18 +201,21 @@ impl QuerySpecificValues {
         self.get() & Self::QUERY != 0
     }
 
-    /// Whether a value valid for the queries that start on the current date was computed.
-    pub fn current_date_recorded(&self) -> bool {
-        self.get() & Self::CURRENT_DATE != 0
+    /// The context the recorded values depend on.
+    pub fn deps(&self) -> ContextDeps {
+        ContextDeps::from_bits(self.get() & !Self::QUERY)
     }
 
-    fn set(&self, bit: u8) {
+    fn set(&self, bits: u32) {
+        if bits == 0 {
+            return;
+        }
         if let Some(recorded) = &self.0 {
-            recorded.fetch_or(bit, Ordering::Relaxed);
+            recorded.fetch_or(bits, Ordering::Relaxed);
         }
     }
 
-    fn get(&self) -> u8 {
+    fn get(&self) -> u32 {
         self.0
             .as_ref()
             .map_or(0, |recorded| recorded.load(Ordering::Relaxed))

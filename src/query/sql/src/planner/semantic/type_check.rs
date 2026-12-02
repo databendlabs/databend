@@ -28,6 +28,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_cloud_control::cloud_api::CloudControlApiProvider;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::aggregate_function::AggregateRegistry;
@@ -84,6 +85,7 @@ mod scalar_rewrite;
 mod search;
 mod set_returning;
 mod special_function;
+pub(crate) use special_function::is_context_function;
 mod string;
 mod subquery;
 mod udf;
@@ -292,6 +294,14 @@ impl NamespaceFunction {
             NamespaceFunction::CurrentDatabase => "current_database()",
         }
     }
+
+    /// The context the value of the function comes from, see `ContextDeps`.
+    pub fn context_deps(&self) -> ContextDeps {
+        match self {
+            NamespaceFunction::CurrentCatalog => ContextDeps::CURRENT_CATALOG,
+            NamespaceFunction::CurrentDatabase => ContextDeps::CURRENT_DATABASE,
+        }
+    }
 }
 
 impl SessionFunction<'_> {
@@ -304,6 +314,19 @@ impl SessionFunction<'_> {
             SessionFunction::Variable(_) => "getvariable()",
         }
     }
+
+    /// The context the value of the function comes from, see `ContextDeps`. The id of an
+    /// earlier query is not described: `RESULT_SCAN(last_query_id())` relies on the query
+    /// result cache as it is.
+    pub fn context_deps(&self) -> ContextDeps {
+        match self {
+            SessionFunction::Version => ContextDeps::VERSION,
+            SessionFunction::ConnectionId => ContextDeps::CONNECTION_ID,
+            SessionFunction::ClientSessionId => ContextDeps::CLIENT_SESSION_ID,
+            SessionFunction::LastQueryId(_) => ContextDeps::NONE,
+            SessionFunction::Variable(_) => ContextDeps::VARIABLES,
+        }
+    }
 }
 
 impl AuthFunction {
@@ -314,6 +337,17 @@ impl AuthFunction {
             AuthFunction::CurrentSecondaryRoles => "current_secondary_roles()",
             AuthFunction::CurrentAvailableRoles => "current_available_roles()",
             AuthFunction::CurrentTenantId => "current_tenant_id()",
+        }
+    }
+
+    /// The context the value of the function comes from, see `ContextDeps`.
+    pub fn context_deps(&self) -> ContextDeps {
+        match self {
+            AuthFunction::CurrentUser => ContextDeps::CURRENT_USER,
+            AuthFunction::CurrentRole => ContextDeps::CURRENT_ROLE,
+            AuthFunction::CurrentSecondaryRoles => ContextDeps::EFFECTIVE_ROLES,
+            AuthFunction::CurrentAvailableRoles => ContextDeps::AVAILABLE_ROLES,
+            AuthFunction::CurrentTenantId => ContextDeps::TENANT,
         }
     }
 }
@@ -507,10 +541,6 @@ pub trait TypeCheckAdapter: Clone + Sized {
     }
 
     fn set_result_cache_uncacheable(&self) {}
-
-    /// The query result depends on `today`, the date the query started on, e.g. through
-    /// `today()`; see `ResultCacheState::set_current_date`.
-    fn set_result_cache_current_date(&self, _today: i32) {}
 
     fn resolve_data_mask_policy(
         &self,

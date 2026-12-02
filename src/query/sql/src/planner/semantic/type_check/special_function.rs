@@ -16,6 +16,7 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::Scalar;
 use databend_common_expression::shrink_scalar;
 use databend_common_expression::types::DataType;
@@ -83,6 +84,33 @@ pub(super) enum SpecialFunction {
         func_name: &'static str,
         arg: CoreDisplayExprArg,
     },
+}
+
+/// Whether `name`, in lowercase, is a function whose value the binder takes from the query
+/// context and binds as a constant, recording that context, see `record_context_deps`. A cached
+/// plan or query result that holds the value is keyed by the value of the context.
+/// `last_query_id` is not one, see `SessionFunction::context_deps`.
+pub(crate) fn is_context_function(name: &str) -> bool {
+    const FUNCTIONS: &[&str] = &[
+        "current_catalog",
+        "database",
+        "currentdatabase",
+        "current_database",
+        "version",
+        "user",
+        "currentuser",
+        "current_user",
+        "current_role",
+        "current_secondary_roles",
+        "current_available_roles",
+        "current_tenant_id",
+        "is_role_in_session",
+        "connection_id",
+        "client_session_id",
+        "timezone",
+        "getvariable",
+    ];
+    FUNCTIONS.contains(&name)
 }
 
 impl<'a, A> TypeChecker<'a, A> {
@@ -394,24 +422,35 @@ where A: TypeCheckAdapter
         function: &SpecialFunction,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         match function {
-            SpecialFunction::Namespace(namespace_function) => self.resolve_special_literal(
-                span,
-                self.adapter
-                    .resolve_namespace_function(*namespace_function)?,
-            ),
-            SpecialFunction::Session(session_function) => self.resolve_special_literal(
-                span,
-                self.adapter.resolve_session_function(*session_function)?,
-            ),
-            SpecialFunction::Auth(authorization_function) => self.resolve_special_literal(
-                span,
-                self.adapter
-                    .resolve_authorization_function(*authorization_function)?,
-            ),
+            SpecialFunction::Namespace(namespace_function) => {
+                self.record_context_deps(namespace_function.context_deps());
+                self.resolve_special_literal(
+                    span,
+                    self.adapter
+                        .resolve_namespace_function(*namespace_function)?,
+                )
+            }
+            SpecialFunction::Session(session_function) => {
+                self.record_context_deps(session_function.context_deps());
+                self.resolve_special_literal(
+                    span,
+                    self.adapter.resolve_session_function(*session_function)?,
+                )
+            }
+            SpecialFunction::Auth(authorization_function) => {
+                self.record_context_deps(authorization_function.context_deps());
+                self.resolve_special_literal(
+                    span,
+                    self.adapter
+                        .resolve_authorization_function(*authorization_function)?,
+                )
+            }
             SpecialFunction::IsRoleInSession { role } => {
+                self.record_context_deps(ContextDeps::EFFECTIVE_ROLES);
                 self.resolve_is_role_in_session(arena, span, role)
             }
             SpecialFunction::Timezone => {
+                self.record_context_deps(ContextDeps::TIMEZONE);
                 self.resolve_special_literal(span, Scalar::String(self.adapter.timezone()?))
             }
             SpecialFunction::LastQueryId { arg } => {
@@ -516,6 +555,13 @@ where A: TypeCheckAdapter
             resolved_args.push((display.as_str(), scalar, data_type));
         }
         Ok(resolved_args)
+    }
+
+    /// Records that the expression being bound takes a value from `deps`, see
+    /// `QuerySpecificValues`. The value is bound as a constant, so the plan and the query result
+    /// hold it.
+    fn record_context_deps(&self, deps: ContextDeps) {
+        self.func_ctx.query_specific_values.record_deps(deps);
     }
 
     fn resolve_special_literal(
@@ -817,6 +863,7 @@ where A: TypeCheckAdapter
             && let Scalar::String(var_name) = arg.value
         {
             let function = SessionFunction::Variable(&var_name);
+            self.record_context_deps(function.context_deps());
             let var_value = self.adapter.resolve_session_function(function)?;
             let var_value = shrink_scalar(var_value);
             let data_type = var_value.as_ref().infer_data_type();

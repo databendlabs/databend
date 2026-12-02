@@ -15,6 +15,7 @@
 use chrono::Datelike;
 use chrono::Timelike;
 use chrono_tz::Tz;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionProperty;
@@ -97,15 +98,15 @@ pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
     );
     registry.properties.insert(
         "today".to_string(),
-        FunctionProperty::default().depends_on_current_date(),
+        FunctionProperty::default().depends_on(ContextDeps::CURRENT_DATE),
     );
     registry.properties.insert(
         "yesterday".to_string(),
-        FunctionProperty::default().depends_on_current_date(),
+        FunctionProperty::default().depends_on(ContextDeps::CURRENT_DATE),
     );
     registry.properties.insert(
         "tomorrow".to_string(),
-        FunctionProperty::default().depends_on_current_date(),
+        FunctionProperty::default().depends_on(ContextDeps::CURRENT_DATE),
     );
 
     // to_timestamp and to_date infer domains per overload: parsing a String does not

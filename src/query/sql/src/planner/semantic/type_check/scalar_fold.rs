@@ -86,7 +86,6 @@ use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
 use crate::plans::ScalarExpr;
-use crate::plans::Visitor;
 
 /// What bind-time folding knows about a bound expression.
 #[derive(Clone, Debug)]
@@ -191,36 +190,6 @@ fn full_domain(data_type: &DataType) -> Option<Domain> {
     // `Domain::full` is undefined for generic and stage location types.
     (!data_type.has_generic() && data_type.remove_nullable() != DataType::StageLocation)
         .then(|| Domain::full(data_type))
-}
-
-/// The kinds of non-deterministic builtin functions an expression calls, see
-/// `TypeChecker::mark_non_deterministic`.
-#[derive(Default)]
-struct NonDeterministicCalls {
-    /// A function that depends only on the date the query started on, e.g. `today()`.
-    current_date: bool,
-    /// Any other non-deterministic function, e.g. `now()`.
-    other: bool,
-}
-
-impl NonDeterministicCalls {
-    fn add(&mut self, function: &str) {
-        match BUILTIN_FUNCTIONS.get_property(function) {
-            Some(property) if property.depends_on_current_date => self.current_date = true,
-            Some(property) if property.non_deterministic => self.other = true,
-            _ => {}
-        }
-    }
-}
-
-impl<'a> Visitor<'a> for NonDeterministicCalls {
-    fn visit_function_call(&mut self, func: &'a FunctionCall) -> Result<()> {
-        self.add(&func.func_name);
-        for arg in &func.arguments {
-            self.visit(arg)?;
-        }
-        Ok(())
-    }
 }
 
 impl<'a, A> TypeChecker<'a, A>
@@ -353,6 +322,7 @@ where A: TypeCheckAdapter
                 )
             }
             ScalarExpr::FunctionCall(func) => {
+                self.record_call_context(&func.func_name);
                 let facts = func
                     .arguments
                     .iter()
@@ -484,6 +454,29 @@ where A: TypeCheckAdapter
         call.function.signature.name == "grouping"
     }
 
+    /// Records what a bound call of the builtin function `func_name` makes the query depend on
+    /// beyond its arguments. A non-deterministic function makes the query result uncacheable,
+    /// unless its value depends only on context that keys the caches, such as the date of
+    /// `today()`; that context is recorded instead, see `QuerySpecificValues`.
+    ///
+    /// Every bound call gets its facts from `fold_bound_call` or `derive_facts`, which both
+    /// record it, so the callers of an expression need not record its calls again.
+    fn record_call_context(&self, func_name: &str) {
+        let Some(property) = BUILTIN_FUNCTIONS.get_property(func_name) else {
+            return;
+        };
+        if !property.non_deterministic {
+            return;
+        }
+        if property.context_deps.is_empty() {
+            self.adapter.set_result_cache_uncacheable();
+        } else {
+            self.func_ctx
+                .query_specific_values
+                .record_deps(property.context_deps);
+        }
+    }
+
     pub(super) fn is_call_deterministic(
         call: &expr::FunctionCall<usize>,
         arg_facts: &[ArgFacts],
@@ -492,32 +485,6 @@ where A: TypeCheckAdapter
             .get_property(&call.function.signature.name)
             .is_some_and(|property| property.non_deterministic)
             && arg_facts.iter().all(|arg| arg.deterministic)
-    }
-
-    /// Marks the query result cache for a bound expression that is not deterministic, from
-    /// `function`, the function it calls if any, and `args`, those of its arguments that are not
-    /// deterministic. If every non-deterministic function among them depends only on the date
-    /// the query started on, as in `today() - 1`, the result stays cacheable for that date; it
-    /// is not cacheable otherwise.
-    pub(super) fn mark_non_deterministic<'x>(
-        &self,
-        function: Option<&str>,
-        args: impl IntoIterator<Item = &'x ScalarExpr>,
-    ) {
-        let mut found = NonDeterministicCalls::default();
-        if let Some(function) = function {
-            found.add(function);
-        }
-        for arg in args {
-            // The visitor does not fail.
-            let _ = found.visit(arg);
-        }
-        if found.current_date && !found.other {
-            self.adapter
-                .set_result_cache_current_date(self.func_ctx.today());
-        } else {
-            self.adapter.set_result_cache_uncacheable();
-        }
     }
 
     /// Domain of a scalar call from the domains of its checked arguments.
@@ -825,9 +792,6 @@ where A: TypeCheckAdapter
     ) -> BoundScalar {
         let cast = EExpr::Cast(cast);
         let arg = self.arg_facts(&cast, &child.scalar, &child.facts);
-        if !arg.deterministic {
-            self.mark_non_deterministic(None, [&child.scalar]);
-        }
         if let Some(value) = arg.constant
             && self.may_fold(FoldStep::ConstantCast)
         {
@@ -868,14 +832,7 @@ where A: TypeCheckAdapter
         let arg_facts =
             self.call_arg_facts(&call, args.iter().map(|arg| (&arg.scalar, &arg.facts)));
         let deterministic = Self::is_call_deterministic(&call, &arg_facts);
-        if !deterministic {
-            self.mark_non_deterministic(
-                Some(&call.function.signature.name),
-                args.iter()
-                    .filter(|arg| !arg.facts.deterministic)
-                    .map(|arg| &arg.scalar),
-            );
-        }
+        self.record_call_context(&call.function.signature.name);
 
         let name = call.function.signature.name.as_str();
         let is_srf = matches!(call.function.eval, FunctionEval::SRF { .. });

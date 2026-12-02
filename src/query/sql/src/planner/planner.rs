@@ -37,11 +37,15 @@ use databend_common_catalog::session_type::SessionType;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDeps;
 use derive_visitor::DriveMut;
 use log::info;
 use log::warn;
 use parking_lot::RwLock;
+use sha2::Digest;
+use sha2::Sha256;
 
+use super::context_values::resolve_context_values;
 use super::execution::RecordingQueryExecutor;
 use super::semantic::AggregateRewriter;
 use super::semantic::DistinctToGroupBy;
@@ -350,13 +354,14 @@ impl Planner {
             };
 
         if let Some(cache_ctx) = &plan_cache_context {
-            if let Some(plan) = self.get_cache(cache_ctx) {
+            if let Some(plan) = self.get_cache(cache_ctx).await {
                 info!(
                     "Logical plan retrieved from cache, elapsed: {:?}",
                     start.elapsed()
                 );
                 // update for clickhouse handler
                 self.ctx.attach_query_str(query_kind, stmt.to_mask_sql());
+                self.key_result_cache_by_context(plan.context_deps, &plan.context_values);
                 return Ok(plan.plan);
             }
         }
@@ -411,8 +416,28 @@ impl Planner {
 
         let optimized_plan = optimize(opt_ctx, plan).await?;
 
-        if let Some(cache_ctx) = plan_cache_context {
-            self.set_cache(cache_ctx, optimized_plan.clone())?;
+        let context_deps = self
+            .ctx
+            .get_function_context()?
+            .query_specific_values
+            .deps();
+        match resolve_context_values(self.ctx.as_ref(), context_deps).await {
+            Ok(context_values) => {
+                self.key_result_cache_by_context(context_deps, &context_values);
+                if let Some(cache_ctx) = plan_cache_context {
+                    self.set_cache(
+                        cache_ctx,
+                        optimized_plan.clone(),
+                        context_deps,
+                        context_values,
+                    )?;
+                }
+            }
+            Err(err) => {
+                // Neither cache can be keyed by the context, so neither may reuse the plan.
+                info!("Query context of the plan cannot be resolved for caches: {err}");
+                self.ctx.result_cache_state().set_cacheable(false);
+            }
         }
 
         info!(
@@ -420,6 +445,18 @@ impl Planner {
             start.elapsed()
         );
         Ok(optimized_plan)
+    }
+
+    /// Keys the query result cache by `context_values`, the values of `context_deps`, which the
+    /// plan took values from: a cached result is reused only by a query that agrees on them.
+    /// The key extras are listed in `system.query_cache`, so a value, such as a session variable
+    /// or a user name, is listed by its digest.
+    fn key_result_cache_by_context(&self, context_deps: ContextDeps, context_values: &[String]) {
+        let result_cache_state = self.ctx.result_cache_state();
+        for ((_, name), value) in context_deps.iter().zip(context_values) {
+            let digest = Sha256::digest(value.as_bytes());
+            result_cache_state.add_cache_key_extra(format!("{name}:{digest:x}"));
+        }
     }
 
     /// Whether to optimize a statement for distributed execution: it runs on a cluster of more

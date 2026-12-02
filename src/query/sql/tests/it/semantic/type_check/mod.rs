@@ -74,7 +74,6 @@ struct TestTypeCheckAdapter {
     forbid_udf: bool,
     effective_role_names: Vec<String>,
     result_cache_uncacheable: Arc<AtomicBool>,
-    result_cache_current_date: Arc<RwLock<Option<i32>>>,
 }
 
 impl TestTypeCheckAdapter {
@@ -86,7 +85,6 @@ impl TestTypeCheckAdapter {
             forbid_udf: false,
             effective_role_names: vec!["analyst".to_string(), "reader".to_string()],
             result_cache_uncacheable: Arc::new(AtomicBool::new(false)),
-            result_cache_current_date: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -102,10 +100,6 @@ impl TestTypeCheckAdapter {
 
     fn result_cache_uncacheable(&self) -> bool {
         self.result_cache_uncacheable.load(Ordering::Relaxed)
-    }
-
-    fn result_cache_current_date(&self) -> Option<i32> {
-        *self.result_cache_current_date.read()
     }
 }
 
@@ -332,10 +326,6 @@ impl TypeCheckAdapter for TestTypeCheckAdapter {
 
     fn set_result_cache_uncacheable(&self) {
         self.result_cache_uncacheable.store(true, Ordering::Relaxed);
-    }
-
-    fn set_result_cache_current_date(&self, today: i32) {
-        *self.result_cache_current_date.write() = Some(today);
     }
 }
 
