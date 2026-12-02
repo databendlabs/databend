@@ -461,7 +461,7 @@ fn column_frontier_key(column: &ColumnFrontier) -> (String, String) {
 pub(super) fn process_json(edge: &RawLineageEdge) -> String {
     // Keep embedded JSON timestamps stable across session timezones and self-describing.
     let updated_on = edge.updated_on.map(timestamp_to_rfc3339_utc);
-    serde_json::json!({
+    let mut process = serde_json::json!({
         "query_id": edge.query_info.query_id,
         "updated_on": updated_on,
         "user_name": edge.user_name,
@@ -471,8 +471,36 @@ pub(super) fn process_json(edge: &RawLineageEdge) -> String {
         "query_duration_ms": edge.query_info.query_duration_ms,
         "written_rows": edge.query_info.written_rows,
         "scan_rows": edge.query_info.scan_rows,
-    })
-    .to_string()
+    });
+    // The origin of a nested statement, present only when it was recorded.
+    let origin = [
+        (
+            "parent_query_id",
+            edge.query_info
+                .parent_query_id
+                .clone()
+                .map(serde_json::Value::from),
+        ),
+        (
+            "task_name",
+            edge.query_info
+                .task_name
+                .clone()
+                .map(serde_json::Value::from),
+        ),
+        (
+            "task_run_id",
+            edge.query_info.task_run_id.map(serde_json::Value::from),
+        ),
+    ];
+    if let Some(process) = process.as_object_mut() {
+        for (key, value) in origin {
+            if let Some(value) = value {
+                process.insert(key.to_string(), value);
+            }
+        }
+    }
+    process.to_string()
 }
 
 fn target_status(masked: bool) -> &'static str {
@@ -621,6 +649,17 @@ mod tests {
                 "scan_rows": 20,
             })
         );
+
+        // A nested statement's process names its origin; others omit it.
+        let mut nested = test_edge(Some("query-2"), None, Some("DML"));
+        nested.query_info.parent_query_id = Some("outer-query".to_string());
+        nested.query_info.task_name = Some("task".to_string());
+        nested.query_info.task_run_id = Some(7);
+        let nested: serde_json::Value =
+            serde_json::from_str(&process_json(&nested)).expect("valid process JSON");
+        assert_eq!(nested["parent_query_id"], "outer-query");
+        assert_eq!(nested["task_name"], "task");
+        assert_eq!(nested["task_run_id"], 7);
 
         let null_process: serde_json::Value =
             serde_json::from_str(&process_json(&test_edge(None, None, None)))

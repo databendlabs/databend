@@ -130,6 +130,31 @@ pub(crate) struct LineageQueryInfo {
     pub scan_rows: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backfilled_at: Option<String>,
+    /// Where a nested statement comes from. Omitted for top-level queries, so their entries
+    /// keep the shape older readers already parse.
+    #[serde(flatten)]
+    pub origin: LineageOrigin,
+}
+
+/// The query or task run that ran a nested statement. A nested statement runs as a query of its
+/// own that `query_history` does not record, so its lineage names this origin to be traceable.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct LineageOrigin {
+    /// The top-level query, e.g. `CALL PROCEDURE` or `EXECUTE IMMEDIATE`, recorded in
+    /// `query_history`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_query_id: Option<String>,
+    /// The private task run, recorded in `task_history`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_run_id: Option<u64>,
+}
+
+impl LineageOrigin {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -152,6 +177,12 @@ struct ColumnIdentity {
 }
 
 pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
+    // A diagnostic execution such as EXPLAIN PERF records no lineage for what it runs, including
+    // the statements nested under it.
+    if ctx.is_lineage_suppressed() {
+        return;
+    }
+
     if let Some(lineage) = ctx.get_query_lineage() {
         let process = LineageProcessMetadata {
             // Successful lineage logging runs after log_query_finished, so this is the query
@@ -172,6 +203,7 @@ pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
                 written_rows: Some(ctx.get_write_progress_value().rows as u64),
                 scan_rows: Some(ctx.get_scan_progress_value().rows as u64),
                 backfilled_at: None,
+                origin: ctx.get_lineage_origin(),
             },
         };
 
@@ -207,7 +239,7 @@ pub fn log_lineage_object_deletion(ctx: &Arc<QueryContext>, object_id: u64) {
     }
 }
 
-fn lineage_enabled() -> bool {
+pub(crate) fn lineage_enabled() -> bool {
     GlobalConfig::instance().lineage.enabled()
 }
 
@@ -530,6 +562,13 @@ mod tests {
         );
         assert!(json.get("query_id").is_none());
         assert!(json.get("query_kind").is_none());
+        // A top-level query has no origin, so its entry keeps the shape older readers parse.
+        for key in ["parent_query_id", "task_name", "task_run_id"] {
+            assert!(
+                json["query_info"].get(key).is_none(),
+                "{key} must be omitted"
+            );
+        }
         assert_eq!(
             entries[0].column_lineage,
             Some(ColumnLineage {
@@ -687,6 +726,49 @@ mod tests {
     }
 
     #[test]
+    fn test_nested_statement_entry_names_its_origin() {
+        let captured = lineage(
+            QueryLineageKind::Dml,
+            relation("source", Some(10)),
+            relation("target", Some(20)),
+            vec![edge(1, "a", 3, "x")],
+        );
+        for (origin, expected) in [
+            (
+                LineageOrigin {
+                    parent_query_id: Some("outer-query".to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({"parent_query_id": "outer-query"}),
+            ),
+            (
+                LineageOrigin {
+                    task_name: Some("task".to_string()),
+                    task_run_id: Some(7),
+                    ..Default::default()
+                },
+                serde_json::json!({"task_name": "task", "task_run_id": 7}),
+            ),
+        ] {
+            let mut process = process("inner-query", 1);
+            process.query_info.origin = origin;
+            let entries = build_log_entries(captured.clone(), process);
+            let json = serde_json::to_value(&entries[0]).expect("lineage entry must serialize");
+            let query_info = json["query_info"].as_object().unwrap();
+            assert_eq!(query_info["query_id"], "inner-query");
+            let origin = ["parent_query_id", "task_name", "task_run_id"]
+                .into_iter()
+                .filter_map(|key| {
+                    query_info
+                        .get(key)
+                        .map(|value| (key.to_string(), value.clone()))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            assert_eq!(serde_json::Value::Object(origin), expected);
+        }
+    }
+
+    #[test]
     fn test_delete_edge_serializes_complete_identity() {
         let json = serialize_delete_edge(
             LineageEdgeIdentity {
@@ -739,6 +821,7 @@ mod tests {
                 written_rows: Some(10),
                 scan_rows: Some(20),
                 backfilled_at: None,
+                origin: LineageOrigin::default(),
             },
         }
     }

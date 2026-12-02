@@ -47,15 +47,18 @@ pub struct QueryFinishHooks {
     pub run_hooks: bool,
     /// Emit the query-finish log, metrics, and profile JSON.
     pub log_finished: bool,
+    /// Emit the lineage captured for this query once it succeeds.
+    pub log_lineage: bool,
 }
 
 impl QueryFinishHooks {
-    /// All three actions enabled. Use for top-level user queries.
+    /// All actions enabled. Use for top-level user queries.
     pub fn top_level() -> Self {
         Self {
             collect_profiles: true,
             run_hooks: true,
             log_finished: true,
+            log_lineage: true,
         }
     }
 
@@ -67,6 +70,7 @@ impl QueryFinishHooks {
             collect_profiles: true,
             run_hooks: false,
             log_finished: false,
+            log_lineage: false,
         }
     }
 
@@ -79,7 +83,16 @@ impl QueryFinishHooks {
             collect_profiles: true,
             run_hooks: true,
             log_finished: false,
+            log_lineage: false,
         }
+    }
+
+    /// Also emit lineage for a nested statement that is a user statement in its own
+    /// right, such as a statement of a script, a procedure, or a task. The outer
+    /// statement only drives these and has no lineage of its own to emit.
+    pub fn with_lineage(mut self) -> Self {
+        self.log_lineage = true;
+        self
     }
 
     /// Convert into a closure suitable for [`Pipeline::set_on_finished`].
@@ -103,9 +116,9 @@ impl QueryFinishHooks {
             };
             if self.log_finished {
                 log_query_finished(&ctx, info.res.clone().err());
-                if info.res.is_ok() {
-                    log_query_lineage(&ctx);
-                }
+            }
+            if self.log_lineage && info.res.is_ok() {
+                log_query_lineage(&ctx);
             }
             info.res.clone().and(hooks_res)
         }
