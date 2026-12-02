@@ -46,7 +46,7 @@ fn checked_function_to_cast(
         None,
         name,
         params,
-        std::slice::from_ref(&argument),
+        vec![argument.clone()],
         &BUILTIN_FUNCTIONS,
     )
     .unwrap();
@@ -135,7 +135,7 @@ fn test_function_call_to_cast_uses_resolved_cast_function() {
         None,
         "to_decimal",
         &mismatched_decimal_params,
-        &[Expr::ColumnRef(ColumnRef {
+        vec![Expr::ColumnRef(ColumnRef {
             span: None,
             id: 0,
             data_type: DataType::Number(NumberDataType::Int64),

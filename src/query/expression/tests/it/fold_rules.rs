@@ -38,7 +38,7 @@ use databend_common_expression_test_support::parse_raw_expr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 fn builtin_call(name: &str, args: &[Expr<usize>]) -> Expr<usize> {
-    type_check::check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
+    type_check::check_function(None, name, &[], args.to_vec(), &BUILTIN_FUNCTIONS).unwrap()
 }
 
 fn uint8_domain(min: u8, max: u8) -> Domain {

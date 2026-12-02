@@ -240,7 +240,7 @@ fn test_fold_uses_supplied_context() {
         None,
         "identity",
         &[],
-        &[Expr::<usize>::Constant(Constant {
+        vec![Expr::<usize>::Constant(Constant {
             span: None,
             scalar: Scalar::Number(NumberScalar::UInt64(42)),
             data_type: DataType::Number(NumberDataType::UInt64),
@@ -470,7 +470,7 @@ fn builtin_call(name: &str, args: &[Expr<usize>]) -> Expr<usize> {
         None,
         name,
         &[],
-        args,
+        args.to_vec(),
         &BUILTIN_FUNCTIONS,
     )
     .unwrap()

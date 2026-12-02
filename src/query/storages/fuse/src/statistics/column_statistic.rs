@@ -488,7 +488,7 @@ mod tests {
                 None,
                 "gte",
                 &[],
-                &[
+                vec![
                     Expr::ColumnRef(ColumnRef {
                         span: None,
                         id: "a".to_string(),

@@ -64,7 +64,7 @@ pub fn cast_expr_to_non_null_boolean<Index: ColumnIndex>(expr: Expr<Index>) -> R
             None,
             "is_true",
             &[],
-            &[type_check::check_cast(
+            vec![type_check::check_cast(
                 None,
                 true,
                 expr,

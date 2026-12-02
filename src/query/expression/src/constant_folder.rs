@@ -665,7 +665,7 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
                                 call.span,
                                 "if",
                                 call.id.params(),
-                                &simplified_args,
+                                simplified_args.clone(),
                                 self.fn_registry,
                             ) {
                                 Ok(Expr::FunctionCall(mut call)) => {
@@ -878,8 +878,8 @@ mod tests {
             data_type: DataType::Number(NumberDataType::Int64),
             display_name: "x".to_string(),
         });
-        let inner = check_function(None, "plus", &[], &[int64(1), int64(2)], &registry).unwrap();
-        let expr = check_function(None, "plus", &[], &[inner, x], &registry).unwrap();
+        let inner = check_function(None, "plus", &[], vec![int64(1), int64(2)], &registry).unwrap();
+        let expr = check_function(None, "plus", &[], vec![inner, x], &registry).unwrap();
         let domains = HashMap::from([(
             0,
             Domain::Number(crate::types::number::NumberDomain::Int64(SimpleDomain {

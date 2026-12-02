@@ -557,7 +557,7 @@ mod tests {
             None,
             "plus",
             &[],
-            &[column("a", int32_type.clone()), int32(10)],
+            vec![column("a", int32_type.clone()), int32(10)],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -567,7 +567,7 @@ mod tests {
             None,
             "plus",
             &[],
-            &[
+            vec![
                 column("a", int32_type.clone()),
                 column("a", int32_type.clone()),
             ],
@@ -580,7 +580,7 @@ mod tests {
             None,
             "replace",
             &[],
-            &[column("s", DataType::String), string("a"), string("b")],
+            vec![column("s", DataType::String), string("a"), string("b")],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -616,7 +616,7 @@ mod tests {
             None,
             "plus",
             &[],
-            &[
+            vec![
                 column("a", int32_type.clone()),
                 column("b", int32_type.clone()),
             ],
@@ -629,7 +629,7 @@ mod tests {
             None,
             "divide",
             &[],
-            &[column("a", int32_type), int32(1)],
+            vec![column("a", int32_type), int32(1)],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -639,7 +639,7 @@ mod tests {
             None,
             "rand",
             &[],
-            &[column("a", DataType::Number(NumberDataType::UInt64))],
+            vec![column("a", DataType::Number(NumberDataType::UInt64))],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -649,7 +649,7 @@ mod tests {
             None,
             "generate_series",
             &[],
-            &[
+            vec![
                 column("a", DataType::Number(NumberDataType::Int64)),
                 int32(10),
             ],

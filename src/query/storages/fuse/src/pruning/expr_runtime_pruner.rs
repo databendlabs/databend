@@ -744,7 +744,7 @@ mod tests {
                     None,
                     "eq",
                     &[],
-                    &[column.clone(), constant],
+                    vec![column.clone(), constant],
                     &BUILTIN_FUNCTIONS,
                 )
             })
@@ -754,7 +754,7 @@ mod tests {
             return Ok(eq_exprs[0].clone());
         }
 
-        check_function(None, "or_filters", &[], &eq_exprs, &BUILTIN_FUNCTIONS)
+        check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)
     }
 
     fn min_max_expr(column_name: &str, min: i32, max: i32) -> Result<Expr<String>> {
@@ -775,9 +775,15 @@ mod tests {
             data_type: DataType::Number(NumberDataType::Int32),
         });
 
-        let gte = check_function(None, "gte", &[], &[column.clone(), min], &BUILTIN_FUNCTIONS)?;
-        let lte = check_function(None, "lte", &[], &[column, max], &BUILTIN_FUNCTIONS)?;
-        check_function(None, "and_filters", &[], &[gte, lte], &BUILTIN_FUNCTIONS)
+        let gte = check_function(
+            None,
+            "gte",
+            &[],
+            vec![column.clone(), min],
+            &BUILTIN_FUNCTIONS,
+        )?;
+        let lte = check_function(None, "lte", &[], vec![column, max], &BUILTIN_FUNCTIONS)?;
+        check_function(None, "and_filters", &[], vec![gte, lte], &BUILTIN_FUNCTIONS)
     }
 
     fn plus_expr(column_name: &str, value: i32) -> Result<Expr<String>> {
@@ -792,7 +798,7 @@ mod tests {
             scalar: Scalar::Number(NumberScalar::Int32(value)),
             data_type: DataType::Number(NumberDataType::Int32),
         });
-        check_function(None, "plus", &[], &[column, value], &BUILTIN_FUNCTIONS)
+        check_function(None, "plus", &[], vec![column, value], &BUILTIN_FUNCTIONS)
     }
 
     fn inlist_expr_plus(column_name: &str, add: i32, value: i64) -> Result<Expr<String>> {
@@ -802,7 +808,7 @@ mod tests {
             scalar: Scalar::Number(NumberScalar::Int64(value)),
             data_type: DataType::Number(NumberDataType::Int64),
         });
-        check_function(None, "eq", &[], &[probe_expr, value], &BUILTIN_FUNCTIONS)
+        check_function(None, "eq", &[], vec![probe_expr, value], &BUILTIN_FUNCTIONS)
     }
 
     fn min_max_expr_plus(column_name: &str, add: i32, min: i64, max: i64) -> Result<Expr<String>> {
@@ -821,11 +827,11 @@ mod tests {
             None,
             "gte",
             &[],
-            &[probe_expr.clone(), min],
+            vec![probe_expr.clone(), min],
             &BUILTIN_FUNCTIONS,
         )?;
-        let lte = check_function(None, "lte", &[], &[probe_expr, max], &BUILTIN_FUNCTIONS)?;
-        check_function(None, "and_filters", &[], &[gte, lte], &BUILTIN_FUNCTIONS)
+        let lte = check_function(None, "lte", &[], vec![probe_expr, max], &BUILTIN_FUNCTIONS)?;
+        check_function(None, "and_filters", &[], vec![gte, lte], &BUILTIN_FUNCTIONS)
     }
 
     async fn write_bloom_index(
@@ -985,7 +991,7 @@ mod tests {
                     None,
                     "eq",
                     &[],
-                    &[column.clone(), constant],
+                    vec![column.clone(), constant],
                     &BUILTIN_FUNCTIONS,
                 )
             })
@@ -995,6 +1001,6 @@ mod tests {
             return Ok(eq_exprs[0].clone());
         }
 
-        check_function(None, "or_filters", &[], &eq_exprs, &BUILTIN_FUNCTIONS)
+        check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)
     }
 }

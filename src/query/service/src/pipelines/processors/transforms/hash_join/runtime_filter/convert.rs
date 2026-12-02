@@ -143,7 +143,7 @@ fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr
                 probe_key.span(),
                 "eq",
                 &[],
-                &[probe_key.clone(), value],
+                vec![probe_key.clone(), value],
                 &BUILTIN_FUNCTIONS,
             )
         })
@@ -152,7 +152,7 @@ fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr
     let expr = if eq_exprs.len() == 1 {
         eq_exprs[0].clone()
     } else {
-        check_function(None, "or_filters", &[], &eq_exprs, &BUILTIN_FUNCTIONS)?
+        check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)?
     };
 
     Ok((expr, inlist_value_count))
@@ -641,8 +641,14 @@ mod tests {
             scalar: Scalar::Number(NumberScalar::Int32(10)),
             data_type: int32_type.clone(),
         });
-        let probe_expr =
-            check_function(None, "plus", &[], &[probe_column, ten], &BUILTIN_FUNCTIONS).unwrap();
+        let probe_expr = check_function(
+            None,
+            "plus",
+            &[],
+            vec![probe_column, ten],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
 
         let mut inlist_builder = ColumnBuilder::with_capacity(probe_expr.data_type(), 1);
         inlist_builder.push(Scalar::Number(11i64.into()).as_ref());

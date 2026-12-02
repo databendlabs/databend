@@ -227,7 +227,7 @@ impl RowGroupReader {
                             None,
                             "and",
                             &[],
-                            &[equality_expr, predicate],
+                            vec![equality_expr, predicate],
                             &BUILTIN_FUNCTIONS,
                         )?;
                         prewhere_columns.extend_from_slice(&related_columns);
@@ -419,14 +419,14 @@ impl RowGroupReader {
                         None,
                         "eq",
                         &[],
-                        &[column_expr, scalar_expr],
+                        vec![column_expr, scalar_expr],
                         &BUILTIN_FUNCTIONS,
                     )?;
                     predicates.push(check_function(
                         None,
                         "not",
                         &[],
-                        &[eq_expr],
+                        vec![eq_expr],
                         &BUILTIN_FUNCTIONS,
                     )?);
                 }
@@ -438,7 +438,7 @@ impl RowGroupReader {
                 scalar: Scalar::Boolean(true),
                 data_type: DataType::Boolean,
             }),
-            |acc, expr| check_function(None, "and", &[], &[acc, expr], &BUILTIN_FUNCTIONS),
+            |acc, expr| check_function(None, "and", &[], vec![acc, expr], &BUILTIN_FUNCTIONS),
         )?;
 
         Ok((
@@ -446,7 +446,7 @@ impl RowGroupReader {
                 None,
                 "is_true",
                 &[],
-                &[combined_predicate],
+                vec![combined_predicate],
                 &BUILTIN_FUNCTIONS,
             )?,
             related_columns,

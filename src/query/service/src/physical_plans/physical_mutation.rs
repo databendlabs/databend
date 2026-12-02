@@ -753,12 +753,12 @@ pub fn build_block_id_shuffle_exchange(
         None,
         "bit_and",
         &[],
-        &[
+        vec![
             check_function(
                 None,
                 "bit_shift_right",
                 &[],
-                &[
+                vec![
                     row_id_expr,
                     Expr::Constant(Constant {
                         span: None,

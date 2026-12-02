@@ -935,7 +935,7 @@ impl PhysicalPlanBuilder {
         let expr = predicates
             .into_iter()
             .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], &[lhs, rhs], &BUILTIN_FUNCTIONS)
+                check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
             })?
             .unwrap();
 
@@ -945,7 +945,7 @@ impl PhysicalPlanBuilder {
 
         let is_deterministic = expr.is_deterministic(&BUILTIN_FUNCTIONS);
         let inverted_filter =
-            check_function(None, "not", &[], &[expr.clone()], &BUILTIN_FUNCTIONS)?;
+            check_function(None, "not", &[], vec![expr.clone()], &BUILTIN_FUNCTIONS)?;
 
         Ok((
             Some(Filters {

@@ -154,7 +154,7 @@ fn test_string_to_timestamp_domain() {
         None,
         "to_timestamp",
         &[],
-        &[Expr::ColumnRef(ColumnRef {
+        vec![Expr::ColumnRef(ColumnRef {
             span: None,
             id: 0,
             data_type: DataType::String,
@@ -1492,7 +1492,7 @@ fn test_calendar_domain_fails_open_across_tz_fallback() {
             None,
             name,
             &[],
-            &[Expr::ColumnRef(ColumnRef {
+            vec![Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: 0,
                 data_type: DataType::Timestamp,
@@ -1576,7 +1576,7 @@ fn test_timezone_argument_functions() {
         }),
     ];
     for name in TIMEZONE_ARGUMENT_FUNCTIONS {
-        let call = check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS)
+        let call = check_function(None, name, &[], args.to_vec(), &BUILTIN_FUNCTIONS)
             .unwrap_or_else(|err| panic!("{name}: {err}"))
             .into_function_call()
             .unwrap_or_else(|_| panic!("{name} is not a function call"));
@@ -1610,7 +1610,7 @@ fn test_timestamp_context_dependence() {
                 data_type: data_type.clone(),
                 display_name: String::new(),
             });
-            let call = check_function(None, name, &[], &[arg], &BUILTIN_FUNCTIONS)
+            let call = check_function(None, name, &[], vec![arg], &BUILTIN_FUNCTIONS)
                 .unwrap_or_else(|err| panic!("{name}({data_type}): {err}"))
                 .into_function_call()
                 .unwrap_or_else(|_| panic!("{name}({data_type}) is not a function call"));

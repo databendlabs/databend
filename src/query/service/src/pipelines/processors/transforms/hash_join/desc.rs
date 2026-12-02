@@ -182,7 +182,7 @@ impl HashJoinDesc {
             .iter()
             .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
             .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], &[lhs, rhs], &BUILTIN_FUNCTIONS)
+                check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
             });
         // For RIGHT MARK join, we can't use is_true to cast filter into non_null boolean
         match expr {
@@ -200,7 +200,7 @@ impl HashJoinDesc {
                             None,
                             "is_true",
                             &[],
-                            &[expr],
+                            vec![expr],
                             &BUILTIN_FUNCTIONS,
                         )?))
                     }

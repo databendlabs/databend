@@ -299,7 +299,7 @@ fn raw_expr_to_typed_scalar(
                 *span,
                 name,
                 params,
-                &typed_arguments,
+                typed_arguments,
                 &BUILTIN_FUNCTIONS,
             )
             .unwrap();

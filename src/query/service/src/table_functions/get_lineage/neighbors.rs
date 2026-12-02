@@ -456,7 +456,7 @@ fn or_filters(left: Filters, right: Filters) -> Result<Filters> {
         None,
         "or_filters",
         &[],
-        &[
+        vec![
             left.filter.as_expr(&BUILTIN_FUNCTIONS),
             right.filter.as_expr(&BUILTIN_FUNCTIONS),
         ],
@@ -466,7 +466,7 @@ fn or_filters(left: Filters, right: Filters) -> Result<Filters> {
         None,
         "and_filters",
         &[],
-        &[
+        vec![
             left.inverted_filter.as_expr(&BUILTIN_FUNCTIONS),
             right.inverted_filter.as_expr(&BUILTIN_FUNCTIONS),
         ],

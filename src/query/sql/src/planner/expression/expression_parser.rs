@@ -124,7 +124,7 @@ fn normalize_key_expr(expr: Expr<usize>) -> Result<Expr<usize>> {
         None,
         "substr",
         &[],
-        &[
+        vec![
             expr,
             Constant {
                 span: None,
@@ -316,7 +316,7 @@ pub fn parse_to_filters(
             None,
             "not",
             &[],
-            &[filter.as_expr(&BUILTIN_FUNCTIONS)],
+            vec![filter.as_expr(&BUILTIN_FUNCTIONS)],
             &BUILTIN_FUNCTIONS,
         )?;
 

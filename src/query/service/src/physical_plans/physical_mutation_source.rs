@@ -338,7 +338,7 @@ pub fn create_push_down_filters(
     let expr = predicates
         .into_iter()
         .try_reduce(|lhs, rhs| {
-            check_function(None, "and_filters", &[], &[lhs, rhs], &BUILTIN_FUNCTIONS)
+            check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
         })?
         .unwrap();
     let expr = cast_expr_to_non_null_boolean(expr)?;
@@ -348,7 +348,7 @@ pub fn create_push_down_filters(
 
     // prepare the inverse filter expression
     let remote_inverted_filter =
-        check_function(None, "not", &[], &[filter], &BUILTIN_FUNCTIONS)?.as_remote_expr();
+        check_function(None, "not", &[], vec![filter], &BUILTIN_FUNCTIONS)?.as_remote_expr();
 
     Ok(Filters {
         filter: remote_filter,

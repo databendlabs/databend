@@ -212,7 +212,7 @@ fn assert_nullable_arguments(expr: &Expr) {
                     None,
                     &name,
                     params,
-                    &columns(&nullable),
+                    columns(&nullable),
                     &BUILTIN_FUNCTIONS,
                 );
                 let checked = type_check::check_nullable_arguments(

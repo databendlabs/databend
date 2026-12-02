@@ -348,7 +348,7 @@ fn project_tuple(
                     None,
                     "get",
                     &[tuple_idx],
-                    &[expr.clone()],
+                    vec![expr.clone()],
                     &BUILTIN_FUNCTIONS,
                 )?;
                 if from_field_type != to_field_type {
@@ -376,7 +376,7 @@ fn project_tuple(
         };
         inner_columns.push(inner_column);
     }
-    let tuple_column = check_function(None, "tuple", &[], &inner_columns, &BUILTIN_FUNCTIONS)?;
+    let tuple_column = check_function(None, "tuple", &[], inner_columns, &BUILTIN_FUNCTIONS)?;
     let tuple_column = if from_data_type != to_data_type {
         let dest_ty: DataType = to_data_type.into();
         check_cast(None, false, tuple_column, &dest_ty, &BUILTIN_FUNCTIONS)?
@@ -390,7 +390,7 @@ fn project_tuple(
             None,
             "is_not_null",
             &[],
-            &[expr.clone()],
+            vec![expr.clone()],
             &BUILTIN_FUNCTIONS,
         )?;
         let null_scalar = Expr::Constant(Constant {
@@ -402,7 +402,7 @@ fn project_tuple(
             None,
             "if",
             &[],
-            &[is_not_null, tuple_column, null_scalar],
+            vec![is_not_null, tuple_column, null_scalar],
             &BUILTIN_FUNCTIONS,
         )
     } else {

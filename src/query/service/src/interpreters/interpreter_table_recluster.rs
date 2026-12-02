@@ -701,7 +701,7 @@ impl ReclusterTableInterpreter {
                 )?;
                 // prepare the inverse filter expression
                 let inverted_filter =
-                    check_function(None, "not", &[], &[filter.clone()], &BUILTIN_FUNCTIONS)?;
+                    check_function(None, "not", &[], vec![filter.clone()], &BUILTIN_FUNCTIONS)?;
                 *push_downs = Some(PushDownInfo {
                     filters: Some(Filters {
                         filter: filter.as_remote_expr(),

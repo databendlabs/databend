@@ -313,8 +313,14 @@ mod tests {
                 data_type,
                 display_name: "x".to_string(),
             });
-            let expr =
-                check_function(None, operator, &[], &[column, constant.clone()], registry).unwrap();
+            let expr = check_function(
+                None,
+                operator,
+                &[],
+                vec![column, constant.clone()],
+                registry,
+            )
+            .unwrap();
             FoldResult::Unchanged(Cow::Owned(expr))
         })
         .collect::<Vec<_>>();

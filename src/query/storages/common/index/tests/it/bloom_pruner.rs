@@ -200,7 +200,7 @@ fn test_bloom_filter_legacy_float_classes() -> anyhow::Result<()> {
                         None,
                         "eq",
                         &[],
-                        &[
+                        vec![
                             Expr::ColumnRef(ColumnRef {
                                 span: None,
                                 id: "x".to_string(),
@@ -285,7 +285,7 @@ fn test_bloom_filter_apply_all_across_files() -> anyhow::Result<()> {
             None,
             "eq",
             &[],
-            &[
+            vec![
                 Expr::ColumnRef(ColumnRef {
                     span: None,
                     id: name.to_string(),
@@ -306,7 +306,7 @@ fn test_bloom_filter_apply_all_across_files() -> anyhow::Result<()> {
             None,
             "or",
             &[],
-            &[eq("a", a)?, eq("b", b)?],
+            vec![eq("a", a)?, eq("b", b)?],
             &BUILTIN_FUNCTIONS,
         )?;
         let eq_scalar_map = [a, b]
@@ -361,7 +361,7 @@ fn test_bloom_filter_does_not_cast_number_literal_to_string_column_type() {
         None,
         "eq",
         &[],
-        &[
+        vec![
             Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: "x".to_string(),
@@ -472,7 +472,7 @@ fn eq_expr_with_string_constant(column_type: DataType, value: &str) -> Expr<Stri
         None,
         "eq",
         &[],
-        &[
+        vec![
             Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: "x".to_string(),
@@ -1084,7 +1084,7 @@ fn eval_index(
         None,
         if is_like { "like" } else { "eq" },
         &[],
-        &[
+        vec![
             Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: col_name.to_string(),
@@ -1124,7 +1124,7 @@ fn eval_map_index(
         None,
         "get",
         &[],
-        &[
+        vec![
             Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: col_name.to_string(),
@@ -1147,9 +1147,15 @@ fn eval_map_index(
         data_type: ty,
     });
 
-    let eq_expr =
-        check_function(None, "eq", &[], &[get_expr, const_expr], &BUILTIN_FUNCTIONS).unwrap();
-    let expr = check_function(None, "is_true", &[], &[eq_expr], &BUILTIN_FUNCTIONS).unwrap();
+    let eq_expr = check_function(
+        None,
+        "eq",
+        &[],
+        vec![get_expr, const_expr],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    let expr = check_function(None, "is_true", &[], vec![eq_expr], &BUILTIN_FUNCTIONS).unwrap();
 
     eval_index_expr(file, block, bloom_columns, ngram_args, schema, expr);
 }
