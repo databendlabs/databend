@@ -39,6 +39,7 @@ pub(crate) use lineage_log::build_semantic_edges;
 pub(crate) use lineage_log::lineage_enabled;
 pub use lineage_log::log_lineage_object_deletion;
 pub use lineage_log::log_query_lineage;
+pub use lineage_log::publish_lineage_logs;
 pub(crate) use lineage_log::serialize_delete_edge;
 pub(crate) use lineage_log::serialize_upsert_edge;
 pub use log::*;
