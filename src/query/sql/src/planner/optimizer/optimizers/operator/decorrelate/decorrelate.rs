@@ -869,7 +869,7 @@ impl SubqueryDecorrelatorOptimizer {
                                     span: subquery.span,
                                     is_try: false,
                                     argument: Box::new(*child_expr.clone()),
-                                    target_type: Box::new(common_type.clone()),
+                                    target_type: Box::new(common_type),
                                 })
                             } else {
                                 *child_expr.clone()

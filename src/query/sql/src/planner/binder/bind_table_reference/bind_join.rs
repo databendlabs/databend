@@ -86,11 +86,8 @@ impl Binder {
             .add_hash_join_build_cache(cache_column_bindings, cache_column_indexes);
 
         if join.right.is_lateral_table_function() {
-            let (result_expr, bind_context) = self.bind_lateral_table_function(
-                &mut left_context,
-                left_child.clone(),
-                &join.right,
-            )?;
+            let (result_expr, bind_context) =
+                self.bind_lateral_table_function(&mut left_context, left_child, &join.right)?;
             return Ok((result_expr, bind_context));
         }
         let (right_child, mut right_context) = if join.right.is_lateral_subquery() {

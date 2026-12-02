@@ -157,7 +157,7 @@ impl Rule for RuleGroupingSetsToUnion {
 
                 let cte_consumer = SExpr::create_leaf(MaterializedCTERef {
                     cte_name: temp_cte_name,
-                    output_columns: agg_input_columns.clone(),
+                    output_columns: agg_input_columns,
                     def: agg_input.clone(),
                     column_mapping,
                     stat_info: None,

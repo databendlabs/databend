@@ -1716,7 +1716,7 @@ impl SubqueryDecorrelatorOptimizer {
             .copied()
             .map(|old| {
                 let column_entry = metadata.column(old);
-                let name = column_entry.name().to_string();
+                let name = column_entry.name();
                 let data_type = column_entry.data_type();
                 let new = metadata.add_derived_column(name, data_type);
                 derived_columns.record(old, new);

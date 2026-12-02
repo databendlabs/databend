@@ -445,7 +445,7 @@ where A: TypeCheckAdapter
         let agg_func = AGGR_REGISTRY
             .resolve(RawAggregateCall {
                 name: func_name,
-                params: &params.clone(),
+                params: &params,
                 args_type: &arg_types,
                 distinct,
                 order_by: &[],

@@ -399,7 +399,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                     };
 
                     all_ctes.push(CteInfo {
-                        name: cte_name.clone(),
+                        name: cte_name,
                         set_index: level.set_index,
                         cte,
                     });
@@ -632,7 +632,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                                 column: ColumnBindingBuilder::new(
                                     format!("agg_result_{}", agg_func.index),
                                     agg_func.index,
-                                    Box::new(original_data_type.clone()), // Keep original UInt64 type, not nullable
+                                    Box::new(original_data_type), // Keep original UInt64 type, not nullable
                                     Visibility::Visible,
                                 )
                                 .build(),

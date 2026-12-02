@@ -340,7 +340,7 @@ impl DefaultExprBinder {
                     output_column: Symbol::DUMMY_COLUMN,
                     arg_indices: vec![],
                     data_type: async_func.return_type.clone(),
-                    func_arg: async_func.func_arg.clone(),
+                    func_arg: async_func.func_arg,
                 });
                 async_fields.push(f.clone());
                 async_fields_no_cast.push(DataField::new(

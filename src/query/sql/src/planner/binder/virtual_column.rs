@@ -680,7 +680,7 @@ impl VisitorMut for MaterializedCteVirtualColumnRewriter {
             span: expr.span(),
             column: ColumnRef {
                 database: None,
-                table: column.table.clone(),
+                table: column.table,
                 column: ColumnID::Name(Identifier::from_name(None, output_column)),
             },
         };

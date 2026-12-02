@@ -135,8 +135,7 @@ impl BindContext {
             )));
         }
         let mut scalar_binder =
-            ScalarBinder::new(self, ctx.clone(), name_resolution_ctx, metadata.clone(), &[
-            ]);
+            ScalarBinder::new(self, ctx.clone(), name_resolution_ctx, metadata, &[]);
 
         let mut map_exprs = Vec::with_capacity(exprs.len());
 

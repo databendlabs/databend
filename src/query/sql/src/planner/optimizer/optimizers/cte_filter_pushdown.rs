@@ -198,7 +198,7 @@ impl VisitorMut<'_> for ColumnMappingRewriter {
 
 impl CTEFilterPushdownOptimizer {
     pub fn new(ctx: Arc<OptimizerContext>) -> Self {
-        let inner_optimizer = RecursiveRuleOptimizer::new(ctx.clone(), &DEFAULT_REWRITE_RULES);
+        let inner_optimizer = RecursiveRuleOptimizer::new(ctx, &DEFAULT_REWRITE_RULES);
         Self {
             cte_filters: HashMap::new(),
             rule_optimizer: inner_optimizer,

@@ -68,7 +68,7 @@ pub fn apply_cse(
                             span: None,
                             id: temp_var_counter,
                             data_type: cse_candidate.data_type().clone(),
-                            display_name: temp_var.clone(),
+                            display_name: temp_var,
                         }
                         .into();
 

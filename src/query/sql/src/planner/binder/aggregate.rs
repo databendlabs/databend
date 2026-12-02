@@ -658,7 +658,7 @@ impl AggregateInfo {
 
                     BoundColumnRef {
                         span: expr.span(),
-                        column: column_binding.clone(),
+                        column: column_binding,
                     }
                 };
                 Ok(AggregateFunctionScalarSortDesc {
@@ -777,7 +777,7 @@ impl AggregateInfo {
 
                 Ok(BoundColumnRef {
                     span: arg.span(),
-                    column: column_binding.clone(),
+                    column: column_binding,
                 })
             })
             .map(|x| x.map(|x| x.into()))

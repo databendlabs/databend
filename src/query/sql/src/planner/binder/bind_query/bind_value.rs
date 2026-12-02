@@ -597,7 +597,7 @@ pub fn bind_expression_scan(
         let new_column_binding = ColumnBindingBuilder::new(
             format!("expr_scan_{}", idx + num_columns),
             new_column_index,
-            Box::new(data_type.clone()),
+            Box::new(data_type),
             Visibility::Visible,
         )
         .build();

@@ -357,7 +357,7 @@ impl QueryInfo {
         if let Some(index) = self.column_display_map.get(&display_name) {
             let new_item = ScalarItem {
                 index: *index,
-                scalar: new_scalar.clone(),
+                scalar: new_scalar,
             };
             new_selection_set.insert(new_item);
             return Ok(None);
@@ -1193,7 +1193,6 @@ impl ViewMatcher {
         let view_group_items = view_info
             .query_info
             .aggregate
-            .clone()
             .clone()
             .map(|agg| agg.group_items)
             .unwrap_or_default();

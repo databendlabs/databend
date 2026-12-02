@@ -406,7 +406,7 @@ fn resolve_procedure_candidate(
             return Ok((
                 GetProcedureReply {
                     id: *candidate.ident.procedure_id(),
-                    procedure_meta: candidate.meta.clone(),
+                    procedure_meta: candidate.meta,
                 },
                 casts,
             ));

@@ -1086,7 +1086,7 @@ impl SelectivityVisitor<'_> {
                     self.constraints.add(
                         self.column_stats,
                         column_index,
-                        ValueConstraint::from_comparison(op, const_datum.clone()),
+                        ValueConstraint::from_comparison(op, const_datum),
                     )?;
                     if let Some(selectivity) = self.derive_frequency_equality_selectivity(
                         column_index,
