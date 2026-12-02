@@ -85,6 +85,42 @@ UPDATE t_unknown SET b = true
 statement ok
 ALTER TABLE t_unknown MODIFY COLUMN b BOOLEAN NOT NULL
 
+# In an explicit transaction ANALYZE commits the statistics but keeps the segments: the
+# table lock that guards a replacement ends with the statement. Outside, it replaces them.
+statement ok
+CREATE TABLE t_txn (id INT)
+
+statement ok
+INSERT INTO t_txn VALUES (1)
+
+statement ok
+ALTER TABLE t_txn ADD COLUMN c INT DEFAULT 5
+
+statement ok
+CREATE TABLE t_txn_segments AS SELECT file_location FROM fuse_segment('db_09_0068', 't_txn')
+
+statement ok
+BEGIN
+
+statement ok
+ANALYZE TABLE t_txn NOSCAN
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM fuse_segment('db_09_0068', 't_txn') WHERE file_location IN (SELECT file_location FROM t_txn_segments)
+----
+1
+
+statement ok
+ANALYZE TABLE t_txn NOSCAN
+
+query I
+SELECT count(*) FROM fuse_segment('db_09_0068', 't_txn') WHERE file_location IN (SELECT file_location FROM t_txn_segments)
+----
+0
+
 # A clone shares the segment but gives the new column another default: ANALYZE of
 # src must not change the statistics that fork reads.
 statement ok

@@ -200,6 +200,10 @@ pub struct SegmentAnalyzer {
     stats_reader: SegmentStatsReader,
     cluster_key_info: Option<ClusterKeyInfo>,
     column_defaults: ColumnDefaults,
+    /// Whether summaries completed with defaults are written to new segments. Not in an
+    /// explicit transaction, whose commit no table lock covers, nor on a transient table,
+    /// where taking segment timestamps before the commit conflicts with any later append.
+    persist_completed: bool,
     /// The location of a new segment. Its timestamps are taken on first use: they fix the
     /// timestamp of the snapshot to commit.
     new_segment_location: Box<dyn Fn() -> Result<String> + Send + Sync>,
@@ -243,6 +247,7 @@ impl SegmentAnalyzer {
             dal,
             cluster_key_info: table.cluster_key_info(),
             column_defaults,
+            persist_completed: !table.is_transient() && !ctx.txn_mgr().lock().is_active(),
             new_segment_location: Box::new(new_segment_location),
         }))
     }
@@ -254,9 +259,9 @@ impl SegmentAnalyzer {
     /// Fold one segment into `acc`, reusing persisted block statistics where possible and
     /// scanning block data otherwise. Blocks that had to be scanned get their HLL and Top-N
     /// written back to the segment so later runs can reuse them. A summary completed with
-    /// the defaults of added columns goes to a new segment, which the snapshot to commit
-    /// references instead if it takes the table lock: a clone shares the segment, and can
-    /// give a column another default.
+    /// the defaults of added columns goes to a new segment (see `persist_completed`), which
+    /// the snapshot to commit references instead if it takes the table lock: a clone shares
+    /// the segment, and can give a column another default.
     #[async_backtrace::framed]
     pub async fn analyze(&self, location: &Location, acc: &mut AnalyzeAccumulator) -> Result<()> {
         let segment = self.read_segment(location).await?;
@@ -278,7 +283,7 @@ impl SegmentAnalyzer {
         let updated_stats = self
             .collect_block_stats(location, &segment, &mut decoded_block_metas, acc)
             .await?;
-        let completed = matches!(summary, Cow::Owned(_));
+        let completed = self.persist_completed && matches!(summary, Cow::Owned(_));
         if !completed && updated_stats.is_none() {
             return Ok(());
         }
@@ -287,7 +292,11 @@ impl SegmentAnalyzer {
             true => (self.new_segment_location)()?,
             false => location.0.clone(),
         };
-        let mut summary = summary.into_owned();
+        // A completed summary that is not persisted must not reach the old segment either.
+        let mut summary = match completed {
+            true => summary.into_owned(),
+            false => segment.summary.clone(),
+        };
         match updated_stats {
             Some(stats) => {
                 self.write_persisted_block_stats(&target, &mut summary, stats)

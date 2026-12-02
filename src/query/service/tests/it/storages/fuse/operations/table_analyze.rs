@@ -40,6 +40,8 @@ use databend_common_storages_fuse::operations::AnalyzeOptions;
 use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
 use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::statistics::reducers::merge_statistics_mut;
+use databend_query::interpreters::Interpreter;
+use databend_query::interpreters::MutationInterpreter;
 use databend_query::pipelines::PipelineBuildResult;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
@@ -49,6 +51,7 @@ use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::sessions::TableContextTableManagement;
 use databend_query::sql::Planner;
+use databend_query::sql::plans::Mutation;
 use databend_query::sql::plans::Plan;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
@@ -664,6 +667,93 @@ async fn test_analyze_publishes_added_column_segment_stats() -> anyhow::Result<(
         after.segments
     );
     Ok(())
+}
+
+// A DELETE that read its snapshot and took the table lock before ANALYZE commits still
+// commits after it: ANALYZE does not replace the segment the DELETE rewrites.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_locked_delete_commits_over_analyze() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    for sql in [
+        "create table t_del(id int) enable_auto_analyze = 0",
+        "insert into t_del values (1), (2)",
+        "alter table t_del add column c int default 5",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let ctx = fixture.new_query_ctx().await?;
+    let (plan, _) = Planner::new(ctx.clone())
+        .plan_sql("delete from t_del where id = 1")
+        .await?;
+    let Plan::DataMutation { s_expr, schema, .. } = plan else {
+        unreachable!("DELETE plans a data mutation");
+    };
+    let s_expr = (*s_expr).into_planned()?;
+    let mutation: Mutation = s_expr.plan().clone().try_into()?;
+    let interpreter =
+        MutationInterpreter::try_create(ctx.clone(), s_expr, schema, mutation.metadata.clone())?;
+    let mut build_res = interpreter.execute2().await?;
+
+    fixture
+        .execute_command("analyze table t_del noscan")
+        .await?;
+
+    build_res.set_max_threads(ctx.get_settings().get_max_threads()? as usize);
+    let mut pipelines = build_res.sources_pipelines;
+    pipelines.push(build_res.main_pipeline);
+    let settings = ExecutorSettings::try_create(ctx.clone())?;
+    let executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
+    ctx.set_executor(executor.get_inner())?;
+    executor.execute().await?;
+
+    let ctx = fixture.new_query_ctx().await?;
+    let table = latest_fuse_table(&ctx, "t_del").await?;
+    assert_eq!(
+        table
+            .read_table_snapshot()
+            .await?
+            .unwrap()
+            .summary
+            .row_count,
+        1
+    );
+    Ok(())
+}
+
+// A column without statistics can still hold values, as after DELETE removes rows that
+// lack them: append Top-N must not be built from the inserted rows alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_append_top_n_needs_column_statistics() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    for sql in [
+        "set enable_table_snapshot_stats = 1",
+        "create table t_top(a int) approx_distinct_columns = '' enable_auto_analyze = 0",
+        "insert into t_top select number::int from numbers(100)",
+        "alter table t_top add column b int null",
+        "alter table t_top set options(analyze_frequency_columns = 'b', analyze_top_n_size = 2)",
+        "insert into t_top select number::int, 1 from numbers(100)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    // ADD COLUMN gives `b` the statistics of the rows before it: all NULL.
+    assert!(has_top_n(&ctx, "t_top", 1).await?);
+
+    // The rows removed from the segment written before ADD COLUMN lack statistics of `b`.
+    for sql in [
+        "delete from t_top where b is null and a < 10",
+        "insert into t_top select number::int, 7 from numbers(10)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    assert!(!has_top_n(&ctx, "t_top", 1).await?);
+    Ok(())
+}
+
+async fn has_top_n(ctx: &Arc<QueryContext>, name: &str, column_id: ColumnId) -> Result<bool> {
+    let table = latest_fuse_table(ctx, name).await?;
+    let provider = table.column_statistics_provider(ctx.clone()).await?;
+    Ok(provider.top_n(column_id).is_some())
 }
 
 /// The hook path: NOSCAN, HLL and column statistics only.

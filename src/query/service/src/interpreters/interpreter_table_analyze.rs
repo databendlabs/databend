@@ -302,7 +302,7 @@ impl Interpreter for AnalyzeTableInterpreter {
                 }
                 options = options.no_scan();
             }
-            options = options.with_histogram(histogram_info).wait_for_table_lock();
+            options = options.with_histogram(histogram_info);
             table.do_analyze(
                 self.ctx.clone(),
                 snapshot,

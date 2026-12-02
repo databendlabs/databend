@@ -123,9 +123,6 @@ pub struct AnalyzeOptions {
     pub frequency: Option<FrequencyOptions>,
     /// Only reuse persisted block statistics; blocks without them count as unanalyzed rows.
     pub no_scan: bool,
-    /// Wait for the table lock to replace segments with completed summaries. Without it they
-    /// are replaced only if the lock is free: maintenance does not wait for writers.
-    pub wait_for_table_lock: bool,
 }
 
 impl AnalyzeOptions {
@@ -147,7 +144,6 @@ impl AnalyzeOptions {
             histogram: AnalyzeHistogramInfo::None,
             frequency,
             no_scan: false,
-            wait_for_table_lock: false,
         })
     }
 
@@ -160,12 +156,6 @@ impl AnalyzeOptions {
     pub fn no_scan(mut self) -> Self {
         self.no_scan = true;
         self.frequency = None;
-        self
-    }
-
-    /// An explicit ANALYZE waits for the table lock to replace segments.
-    pub fn wait_for_table_lock(mut self) -> Self {
-        self.wait_for_table_lock = true;
         self
     }
 }
@@ -213,7 +203,6 @@ impl FuseTable {
                 input,
                 analyzer.clone(),
                 options.histogram.clone(),
-                options.wait_for_table_lock,
             )
         })
     }
@@ -287,7 +276,6 @@ struct SinkAnalyzeState {
     acc: AnalyzeAccumulator,
     histogram: HistogramState,
     step: AnalyzeStep,
-    wait_for_table_lock: bool,
 }
 
 impl SinkAnalyzeState {
@@ -298,7 +286,6 @@ impl SinkAnalyzeState {
         input_port: Arc<InputPort>,
         analyzer: Arc<SegmentAnalyzer>,
         histogram: AnalyzeHistogramInfo,
-        wait_for_table_lock: bool,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(Box::new(SinkAnalyzeState {
             ctx,
@@ -310,7 +297,6 @@ impl SinkAnalyzeState {
             acc: AnalyzeAccumulator::default(),
             histogram: HistogramState::new(histogram),
             step: AnalyzeStep::MergeSources,
-            wait_for_table_lock,
         })))
     }
 
@@ -512,12 +498,11 @@ impl SinkAnalyzeState {
     }
 
     /// A DML holding the table lock fails to commit if the segments it rewrites are replaced
-    /// meanwhile. So segments are replaced only under the table lock; otherwise only the
-    /// statistics are committed, which still describe every row, and the new segments are
-    /// left to vacuum. An explicit ANALYZE waits for the lock, maintenance does not. If the
-    /// table changed during the wait, the version check retries the attempt under the lock.
-    /// The lock ends with the statement, so it cannot cover an explicit transaction. A
-    /// temporary table needs no lock: only its own session writes it.
+    /// meanwhile. So segments are replaced only under the table lock, taken without waiting:
+    /// a writer that holds it changes segments, which no ANALYZE commit could rebase over.
+    /// Without the lock only the statistics are committed, which still describe every row,
+    /// and the new segments are left to vacuum. A temporary table needs no lock: only its own
+    /// session writes it.
     async fn lock_replaced_segments(
         &mut self,
         table: &FuseTable,
@@ -526,30 +511,23 @@ impl SinkAnalyzeState {
         if self.acc.replaced_segments.is_empty() || lock.is_some() || table.is_temp() {
             return;
         }
-        if !self.ctx.txn_mgr().lock().is_active() {
-            let lock_opt = match self.wait_for_table_lock {
-                true => LockTableOption::LockWithRetry,
-                false => LockTableOption::LockNoRetry,
-            };
-            match self
-                .ctx
-                .clone()
-                .acquire_table_lock_by_id(
-                    table.get_table_info().catalog(),
-                    table.get_id(),
-                    &lock_opt,
-                )
-                .await
-            {
-                // `None`: table locks are disabled, so DML takes none either.
-                Ok(guard) => {
-                    *lock = guard;
-                    return;
-                }
-                Err(e) => log::info!("ANALYZE commits statistics without replacing segments: {e}"),
+        match self
+            .ctx
+            .clone()
+            .acquire_table_lock_by_id(
+                table.get_table_info().catalog(),
+                table.get_id(),
+                &LockTableOption::LockNoRetry,
+            )
+            .await
+        {
+            // `None`: table locks are disabled, so DML takes none either.
+            Ok(guard) => *lock = guard,
+            Err(e) => {
+                log::info!("ANALYZE commits statistics without replacing segments: {e}");
+                self.acc.replaced_segments.clear();
             }
         }
-        self.acc.replaced_segments.clear();
     }
 
     /// The new snapshot: `base` with the accumulated statistics written into its summary.
