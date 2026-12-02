@@ -183,12 +183,14 @@ async fn test_covering_index_top_n() -> Result<()> {
             false,
             2,
         ),
+        // Fewer rows than the limit: every row has a vector and is scored, so the
+        // index hits are all the rows the scan outputs.
         (
             format!("SELECT id FROM {table} ORDER BY {nearest} LIMIT 20"),
-            false,
+            true,
             true,
             4,
-        ), // unscored rows are not excluded
+        ),
         (
             format!(
                 "SELECT id FROM {table} WHERE match(body,'red') AND id>1 ORDER BY score() DESC,id LIMIT 2"
