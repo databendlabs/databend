@@ -76,6 +76,7 @@ use databend_common_expression::types::NumberType;
 use databend_common_expression::types::ReturnType;
 use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::StringType;
+use databend_common_expression::types::TimestampNtzType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::types::VariantType;
@@ -104,6 +105,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     register_date_cmp(registry);
     register_timestamp_cmp(registry);
     register_timestamp_tz_cmp(registry);
+    register_timestamp_ntz_cmp(registry);
     register_number_cmp(registry);
     register_string_number_cmp(registry);
     register_boolean_cmp(registry);
@@ -439,6 +441,7 @@ impl_simple_domain_stat_type!(
     DateType => true,
     TimestampType => true,
     TimestampTzType => false,
+    TimestampNtzType => true,
     IntervalType => false,
 );
 
@@ -1229,6 +1232,10 @@ fn register_timestamp_tz_cmp(registry: &mut FunctionRegistry) {
     register_simple_domain_type_cmp!(registry, TimestampTzType);
 }
 
+fn register_timestamp_ntz_cmp(registry: &mut FunctionRegistry) {
+    register_simple_domain_type_cmp!(registry, TimestampNtzType);
+}
+
 fn register_interval_cmp(registry: &mut FunctionRegistry) {
     register_simple_domain_type_cmp!(registry, IntervalType);
 }
@@ -1530,7 +1537,10 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         }
                     }
                     Err(_) => {
-                        ctx.set_all_error(format!("Could not convert string '{}' to number", arg1));
+                        ctx.set_all_error(format_args!(
+                            "Could not convert string '{}' to number",
+                            arg1
+                        ));
                         for _ in 0..process_rows {
                             builder.push(false);
                         }
@@ -1560,7 +1570,7 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         Err(_) => {
                             ctx.set_error(
                                 index,
-                                format!("Could not convert string '{}' to number", val1),
+                                format_args!("Could not convert string '{}' to number", val1),
                             );
                             builder.push(false);
                         }
@@ -1609,7 +1619,10 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                 }
             }
             Err(_) => {
-                ctx.set_all_error(format!("Could not convert string '{}' to number", arg1));
+                ctx.set_all_error(format_args!(
+                    "Could not convert string '{}' to number",
+                    arg1
+                ));
                 for _ in 0..process_rows {
                     builder.push(false);
                 }
@@ -1632,7 +1645,7 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                     Err(_) => {
                         ctx.set_error(
                             index,
-                            format!("Could not convert string '{}' to number", val1),
+                            format_args!("Could not convert string '{}' to number", val1),
                         );
                         builder.push(false);
                     }

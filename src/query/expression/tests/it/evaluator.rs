@@ -14,12 +14,13 @@
 
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::ColumnRef;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Evaluator;
+use databend_common_expression::Expr;
 use databend_common_expression::FromData;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionRegistry;
-use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::type_check;
@@ -53,12 +54,12 @@ fn test_run_lambda_ignores_physical_nullable_wrapper_for_non_nullable_array() {
     // Arrays with nullable elements may arrive wrapped physically, even when the
     // logical argument type is not nullable.
     let arg = Value::Column(array_column.wrap_nullable(None));
-    let lambda_expr = RemoteExpr::ColumnRef {
+    let lambda_expr = Expr::ColumnRef(ColumnRef {
         span: None,
         id: 0,
         data_type: inner_ty,
         display_name: "x".to_string(),
-    };
+    });
 
     let result = evaluator
         .run_lambda(

@@ -819,6 +819,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
     }
 
+    pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
+        self.try_get_u64("recluster_depth_reduction")
+    }
+
     pub fn set_recluster_block_size(&self, val: u64) -> Result<()> {
         self.try_set_u64("recluster_block_size", val)
     }
@@ -933,6 +937,10 @@ impl Settings {
 
     pub fn get_enable_auto_detect_datetime_format(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_auto_detect_datetime_format")? != 0)
+    }
+
+    pub fn get_enable_timestamp_ntz(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_timestamp_ntz")? != 0)
     }
 
     pub fn get_enable_dst_hour_fix(&self) -> Result<bool> {

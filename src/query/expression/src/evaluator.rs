@@ -34,7 +34,6 @@ use crate::FunctionEval;
 use crate::FunctionID;
 use crate::FunctionRegistry;
 use crate::LikePattern;
-use crate::RemoteExpr;
 use crate::ScalarRef;
 use crate::SelectOp;
 use crate::block::DataBlock;
@@ -65,6 +64,8 @@ use crate::types::VectorScalar;
 use crate::types::any::AnyType;
 use crate::types::array::ArrayColumn;
 use crate::types::nullable::NullableColumn;
+use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
+use crate::utils::display::truncated_display;
 use crate::utils::filter_helper::FilterHelpers;
 use crate::utils::json_path_transform::PathStep;
 use crate::utils::json_path_transform::replace_at_locations;
@@ -307,7 +308,7 @@ impl<'a> Evaluator<'a> {
 
     /// Adds the expression to an error of evaluating it, like [`Self::run`] does.
     pub fn map_err(err: ErrorCode, expr: &Expr) -> ErrorCode {
-        let expr_str = format!("`{}`", expr.sql_display());
+        let expr_str = format!("`{}`", expr.error_display());
         if err.message().contains(expr_str.as_str()) {
             err
         } else {
@@ -358,7 +359,7 @@ impl<'a> Evaluator<'a> {
                     dest_type,
                     value,
                     validity,
-                    &|| expr.sql_display(),
+                    &|| expr.error_display(),
                     options,
                 )?
             }
@@ -384,7 +385,7 @@ impl<'a> Evaluator<'a> {
             }
 
             Expr::FunctionCall(call) => {
-                self.eval_common_call(call, validity, &|| expr.sql_display(), options)?
+                self.eval_common_call(call, validity, &|| expr.error_display(), options)?
             }
             Expr::LambdaFunctionCall(LambdaFunctionCall {
                 name,
@@ -822,20 +823,16 @@ impl<'a> Evaluator<'a> {
         params: &[Scalar],
         args: &[Expr],
     ) -> ErrorCode {
-        let mut has_top_level_cast = false;
+        if !args.iter().any(|arg| matches!(arg, Expr::Cast(_))) {
+            return err;
+        }
         let hint_args = args
             .iter()
             .map(|arg| match arg {
-                Expr::Cast(Cast { expr, .. }) => {
-                    has_top_level_cast = true;
-                    expr.as_ref().clone()
-                }
+                Expr::Cast(Cast { expr, .. }) => expr.as_ref().clone(),
                 _ => arg.clone(),
             })
             .collect::<Vec<_>>();
-        if !has_top_level_cast {
-            return err;
-        }
 
         let Some(hint) =
             format_function_argument_mismatch_hint(name, params, &hint_args, self.fn_registry)
@@ -1947,7 +1944,7 @@ impl<'a> Evaluator<'a> {
                 id.params(),
                 &args,
                 &function.signature.name,
-                &Expr::from(call.clone()).sql_display(),
+                &Expr::from(call.clone()).error_display(),
                 None,
             )?;
         }
@@ -1957,7 +1954,7 @@ impl<'a> Evaluator<'a> {
 
     fn run_array_reduce(
         &self,
-        col_entries: Vec<BlockEntry>,
+        mut entries: Vec<BlockEntry>,
         column: &Column,
         expr: &Expr,
     ) -> Result<Scalar> {
@@ -1967,16 +1964,15 @@ impl<'a> Evaluator<'a> {
         }
         let mut arg0 = unsafe { column.index_unchecked(0).to_owned() };
         let mut eval_options = EvaluateOptions::default();
+        let num_entries = entries.len();
         for i in 1..column.len() {
             let arg1 = unsafe { column.index_unchecked(i).to_owned() };
-            let mut entries = col_entries.clone();
-            entries.extend_from_slice(&[
-                BlockEntry::new_const_column(col_type.clone(), arg0.clone(), 1),
-                BlockEntry::new_const_column(col_type.clone(), arg1, 1),
-            ]);
+            entries.push(BlockEntry::new_const_column(col_type.clone(), arg0, 1));
+            entries.push(BlockEntry::new_const_column(col_type.clone(), arg1, 1));
             let block = DataBlock::new(entries, 1);
-            let evaluator = Evaluator::new(&block, self.func_ctx, self.fn_registry);
-            let result = evaluator.run(expr)?;
+            let result = Evaluator::new(&block, self.func_ctx, self.fn_registry).run(expr)?;
+            entries = block.take_columns();
+            entries.truncate(num_entries);
             arg0 = self
                 .run_cast(
                     None,
@@ -1985,7 +1981,7 @@ impl<'a> Evaluator<'a> {
                     &col_type,
                     result,
                     None,
-                    &|| expr.sql_display(),
+                    &|| expr.error_display(),
                     &mut eval_options,
                 )?
                 .into_scalar()
@@ -2054,14 +2050,12 @@ impl<'a> Evaluator<'a> {
         func_name: &str,
         args: Vec<Value<AnyType>>,
         data_types: Vec<DataType>,
-        lambda_expr: &RemoteExpr,
+        expr: &Expr,
         return_type: &DataType,
         validity: Option<Bitmap>,
     ) -> Result<Value<AnyType>> {
-        let expr = lambda_expr.as_expr(self.fn_registry);
-
         if func_name == "json_path_transform" {
-            return self.run_json_path_transform(args, data_types, &expr, return_type, validity);
+            return self.run_json_path_transform(args, data_types, expr, return_type, validity);
         }
 
         // array_reduce differs
@@ -2084,7 +2078,7 @@ impl<'a> Evaluator<'a> {
                 let scalar = unsafe { args[lambda_idx].index_unchecked(idx) };
                 match scalar {
                     ScalarRef::Array(col) => {
-                        let result = self.run_array_reduce(entries, &col, &expr)?;
+                        let result = self.run_array_reduce(entries, &col, expr)?;
                         builder.push(result.as_ref());
                     }
                     ScalarRef::Null => {
@@ -2134,7 +2128,7 @@ impl<'a> Evaluator<'a> {
                 func_name,
                 "map_filter" | "map_transform_keys" | "map_transform_values"
             ) {
-                let (key_col, value_col) = match inner_col.clone() {
+                let (key_col, value_col) = match &inner_col {
                     Column::Tuple(t) => (t[0].clone(), t[1].clone()),
                     _ => unreachable!(),
                 };
@@ -2142,7 +2136,7 @@ impl<'a> Evaluator<'a> {
                     vec![key_col.clone().into(), value_col.clone().into()],
                     inner_col.len(),
                 );
-                let result_col = self.eval_lambda_block(&block, &expr)?;
+                let result_col = self.eval_lambda_block(&block, expr)?;
 
                 let map_col = match func_name {
                     "map_filter" => {
@@ -2150,10 +2144,8 @@ impl<'a> Evaluator<'a> {
                         let bitmap = result_col.as_boolean().unwrap();
                         let (filtered_key_col, filtered_value_col) =
                             (key_col.filter(bitmap), value_col.filter(bitmap));
-                        let inner_column = Column::Tuple(vec![
-                            filtered_key_col.clone(),
-                            filtered_value_col.clone(),
-                        ]);
+                        let inner_column =
+                            Column::Tuple(vec![filtered_key_col, filtered_value_col]);
                         let offsets =
                             Self::build_filtered_offsets(offsets.as_slice(), bitmap).into();
                         Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
@@ -2173,7 +2165,7 @@ impl<'a> Evaluator<'a> {
             } else {
                 let entry = inner_col.clone().into();
                 let block = DataBlock::new(vec![entry], inner_col.len());
-                let result_col = self.eval_lambda_block(&block, &expr)?;
+                let result_col = self.eval_lambda_block(&block, expr)?;
 
                 let array_col = if func_name == "array_filter" {
                     let result_col = result_col.remove_nullable();
@@ -2197,29 +2189,26 @@ impl<'a> Evaluator<'a> {
         });
         let lambda_idx = args.len() - 1;
         let mut builder = ColumnBuilder::with_capacity(return_type, len.unwrap_or(1));
+        let (args, data_types) = (&args, &data_types);
+        // The arguments of row `idx` before the lambda one, as constant columns of `col_len` rows.
+        let const_entries = |idx: usize, col_len: usize| {
+            (0..lambda_idx).map(move |i| {
+                let scalar = unsafe { args[i].index_unchecked(idx) }.to_owned();
+                BlockEntry::new_const_column(data_types[i].clone(), scalar, col_len)
+            })
+        };
         for idx in 0..(len.unwrap_or(1)) {
-            let scalars = (0..lambda_idx)
-                .map(|i| {
-                    let scalar = unsafe { args[i].index_unchecked(idx) };
-
-                    (scalar.to_owned(), data_types[i].clone())
-                })
-                .collect::<Vec<_>>();
             let scalar = unsafe { args[lambda_idx].index_unchecked(idx) };
             match scalar {
                 ScalarRef::Array(col) => {
                     // add lambda array scalar value as a column
                     let col_len = col.len();
-                    let entries = scalars
-                        .into_iter()
-                        .map(|(scalar, data_type)| {
-                            BlockEntry::new_const_column(data_type, scalar, col_len)
-                        })
+                    let entries = const_entries(idx, col_len)
                         .chain(Some(col.into()))
                         .collect();
 
                     let block = DataBlock::new(entries, col_len);
-                    let result_col = self.eval_lambda_block(&block, &expr)?;
+                    let result_col = self.eval_lambda_block(&block, expr)?;
 
                     let val = if func_name == "array_filter" {
                         let result_col = result_col.remove_nullable();
@@ -2241,16 +2230,12 @@ impl<'a> Evaluator<'a> {
                         _ => unreachable!(),
                     };
 
-                    let entries = scalars
-                        .into_iter()
-                        .map(|(scalar, data_type)| {
-                            BlockEntry::new_const_column(data_type, scalar, col_len)
-                        })
+                    let entries = const_entries(idx, col_len)
                         .chain([key_col.clone().into(), value_col.clone().into()])
                         .collect();
 
                     let block = DataBlock::new(entries, col_len);
-                    let result_col = self.eval_lambda_block(&block, &expr)?;
+                    let result_col = self.eval_lambda_block(&block, expr)?;
                     let val = match func_name {
                         "map_filter" => {
                             let result_col = result_col.remove_nullable();
@@ -2266,10 +2251,7 @@ impl<'a> Evaluator<'a> {
                             );
                             let (filtered_key_col, filtered_value_col) =
                                 (key_col.filter(bitmap), value_col.filter(bitmap));
-                            Scalar::Map(Column::Tuple(vec![
-                                filtered_key_col.clone(),
-                                filtered_value_col.clone(),
-                            ]))
+                            Scalar::Map(Column::Tuple(vec![filtered_key_col, filtered_value_col]))
                         }
                         "map_transform_keys" => {
                             Self::ensure_unique_map_keys(&result_col, None)?;
@@ -2344,8 +2326,14 @@ impl<'a> Evaluator<'a> {
         };
 
         fn parse_path(path_str: &str) -> Result<JsonPath<'_>> {
-            parse_json_path(path_str.as_bytes())
-                .map_err(|_| ErrorCode::BadArguments(format!("Invalid JSON Path '{path_str}'")))
+            parse_json_path(path_str.as_bytes()).map_err(|_| {
+                // Bounded like a row error, as the path can be any size.
+                let message = truncated_display(
+                    &format_args!("Invalid JSON Path '{path_str}'"),
+                    MAX_ERROR_MESSAGE_CHARS,
+                );
+                ErrorCode::BadArguments(message)
+            })
         }
 
         // A constant path is parsed lazily on the first row that needs it, so
@@ -2561,7 +2549,7 @@ impl<'a> Evaluator<'a> {
                     dest_type,
                     value,
                     None,
-                    &|| expr.sql_display(),
+                    &|| expr.error_display(),
                     options,
                 )?;
                 Ok((value, dest_type.clone()))
@@ -2662,7 +2650,7 @@ impl<'a> Evaluator<'a> {
                         id.params(),
                         &args,
                         &function.signature.name,
-                        &expr.sql_display(),
+                        &expr.error_display(),
                         options.selection,
                     )?
                 }

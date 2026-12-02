@@ -19,6 +19,8 @@
 //! with another tree type can apply the same decision to its own nodes. Only
 //! [`FoldRules::eval_constant`] takes an expression, which must be free of columns.
 
+use std::any::Any;
+
 use super::monotonicity::calculate_monotonicity_domain;
 use super::monotonicity::is_monotonic;
 use crate::ColumnIndex;
@@ -303,9 +305,16 @@ impl FoldRules {
             return None;
         }
         let evaluator = Evaluator::new_constant(func_ctx, fn_registry);
-        // Without column references, the column index type can be changed freely.
-        let projected_expr: Expr = expr.project_column_ref(|_| unreachable!()).ok()?;
-        match evaluator.run(&projected_expr) {
+        let projected;
+        let expr: &Expr = match (expr as &dyn Any).downcast_ref() {
+            Some(expr) => expr,
+            None => {
+                // Without column references, the column index type can be changed freely.
+                projected = expr.clone().project_column_ref(|_| unreachable!()).ok()?;
+                &projected
+            }
+        };
+        match evaluator.run(expr) {
             Ok(Value::Scalar(scalar)) => Some(scalar),
             _ => None,
         }

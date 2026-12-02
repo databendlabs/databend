@@ -85,7 +85,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     let scalar_json_path = match path_arg {
                         Value::Scalar(Scalar::String(ref path)) => {
                             let Ok(json_path) = parse_json_path(path.as_bytes()) else {
-                                ctx.set_all_error(format!("Invalid JSON Path '{}'", path));
+                                ctx.set_all_error(format_args!("Invalid JSON Path '{}'", path));
                                 return results;
                             };
                             Some(json_path)
@@ -128,7 +128,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 }
                             }
                             Err(err) => {
-                                ctx.set_all_error(format!(
+                                ctx.set_all_error(format_args!(
                                     "Select json path failed err: '{}'",
                                     err
                                 ));
@@ -294,7 +294,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                         json_path = Some((v, jsonpath));
                                     }
                                     Err(_) => {
-                                        ctx.set_all_error(format!("Invalid JSON Path {v:?}",));
+                                        ctx.set_all_error(format_args!("Invalid JSON Path {v:?}",));
                                         return results;
                                     }
                                 }
@@ -349,7 +349,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                     mode = FlattenMode::Both;
                                 }
                                 _ => {
-                                    ctx.set_all_error(format!("Invalid mode {v:?}"));
+                                    ctx.set_all_error(format_args!("Invalid mode {v:?}"));
                                     return results;
                                 }
                             },
@@ -530,7 +530,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                                             res_builder.commit_row();
                                                         }
                                                         Err(err) => {
-                                                            ctx.set_error(row, err.to_string());
+                                                            ctx.set_error(row, &err);
                                                             return null_result;
                                                         }
                                                     },

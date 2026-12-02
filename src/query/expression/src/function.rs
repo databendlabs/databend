@@ -51,6 +51,9 @@ use crate::property::Domain;
 use crate::property::FunctionProperty;
 use crate::type_check::try_unify_signature;
 use crate::types::*;
+use crate::utils::display::MAX_ERROR_ARG_CHARS;
+use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
+use crate::utils::display::truncated_display;
 use crate::values::Value;
 
 pub mod comparison;
@@ -1029,6 +1032,10 @@ impl FunctionID {
 impl EvalContext<'_> {
     /// Records an error of the single row `row` of the call. An error of the whole call, e.g. of
     /// a call on scalars, is [`Self::set_all_error`].
+    ///
+    /// Only the message of the first error is kept, cut to [`MAX_ERROR_MESSAGE_CHARS`]
+    /// characters; it is formatted only then, so a caller that passes `format_args!` or an error
+    /// value instead of a `String` never formats a huge input in full.
     #[inline]
     pub fn set_error(&mut self, row: usize, error_msg: impl fmt::Display) {
         debug_assert!(
@@ -1059,17 +1066,19 @@ impl EvalContext<'_> {
             None => {
                 let mut valids = Bitmap::new_constant(true, self.num_rows).make_mut();
                 valids.set(row, false);
-                self.errors = Some(EvalErrors::Rows(valids, error_msg.to_string()));
+                let error_msg = truncated_display(&error_msg, MAX_ERROR_MESSAGE_CHARS);
+                self.errors = Some(EvalErrors::Rows(valids, error_msg));
             }
         }
     }
 
     /// Records an error of the whole call, which fails every active row of the call, e.g. an
-    /// invalid constant argument. The first recorded message is kept.
+    /// invalid constant argument. The first recorded message is kept, cut like the one of
+    /// [`Self::set_error`].
     pub fn set_all_error(&mut self, error_msg: impl fmt::Display) {
         self.errors = Some(EvalErrors::All(match self.errors.take() {
             Some(errors) => errors.into_message(),
-            None => error_msg.to_string(),
+            None => truncated_display(&error_msg, MAX_ERROR_MESSAGE_CHARS),
         }));
     }
 
@@ -1176,7 +1185,7 @@ impl EvalContext<'_> {
 
         let args = args
             .iter()
-            .map(|arg| arg.index(first_error_row).unwrap().to_string())
+            .map(|arg| truncated_display(&arg.index(first_error_row).unwrap(), MAX_ERROR_ARG_CHARS))
             .join(", ");
 
         let err_msg = if params.is_empty() {
@@ -1223,6 +1232,8 @@ mod tests {
     use super::EvalErrors;
     use super::FunctionContext;
     use super::ScalarFunction;
+    use crate::Constant;
+    use crate::Expr;
     use crate::FromData;
     use crate::Scalar;
     use crate::combine_nullable_1_arg;
@@ -1230,9 +1241,13 @@ mod tests {
     use crate::passthrough_nullable_1_arg;
     use crate::scalar_evaluator;
     use crate::types::AnyType;
+    use crate::types::DataType;
     use crate::types::Int64Type;
     use crate::types::NullableType;
     use crate::types::NumberScalar;
+    use crate::utils::display::MAX_ERROR_ARG_CHARS;
+    use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
+    use crate::utils::display::truncated_display;
     use crate::values::Value;
 
     fn context(func_ctx: &FunctionContext, num_rows: usize) -> EvalContext<'_> {
@@ -1409,5 +1424,72 @@ mod tests {
                     .contains("error while evaluating function `fn()`")
             );
         }
+    }
+
+    #[test]
+    fn set_error_and_render_error_are_bounded() {
+        let func_ctx = FunctionContext::default();
+        let mut ctx = EvalContext {
+            generics: &[],
+            num_rows: 2,
+            func_ctx: &func_ctx,
+            validity: None,
+            errors: None,
+            suppress_error: false,
+            strict_eval: true,
+        };
+        let path = "[".repeat(2 * MAX_ERROR_MESSAGE_CHARS);
+        ctx.set_error(0, format_args!("Invalid JSON Path '{path}'"));
+        // Only the first message is kept.
+        ctx.set_error(1, "second");
+
+        let Some(EvalErrors::Rows(valids, message)) = ctx.errors.as_ref() else {
+            panic!("the errors of rows must be recorded");
+        };
+        assert!(!valids.get(0) && !valids.get(1));
+        let prefix = "Invalid JSON Path '";
+        let expected = format!(
+            "{prefix}{}...",
+            "[".repeat(MAX_ERROR_MESSAGE_CHARS - prefix.len())
+        );
+        assert_eq!(message, &expected);
+
+        // Each argument is cut to 256 characters, its leading quote included.
+        let args = [Value::Scalar(Scalar::String("a".repeat(1000)))];
+        let err = EvalContext::render_error(None, &ctx.errors, &[], &args, "fn", "expr", None)
+            .expect_err("an invalid row must be reported as a SQL error");
+        let arg = format!("'{}...", "a".repeat(MAX_ERROR_ARG_CHARS - 1));
+        assert!(err.message().contains(&format!("`fn({arg})`")));
+    }
+
+    #[test]
+    fn truncated_display_cuts_at_the_char_limit() {
+        // Exactly at the limit nothing is cut; one more character is cut
+        // without splitting a multi-byte character.
+        let exact = "é".repeat(MAX_ERROR_ARG_CHARS);
+        assert_eq!(truncated_display(&exact, MAX_ERROR_ARG_CHARS), exact);
+        let long = format!("{exact}é");
+        assert_eq!(
+            truncated_display(&long, MAX_ERROR_ARG_CHARS),
+            format!("{exact}...")
+        );
+
+        // A binary value is shown as hex and cut the same way.
+        let binary = Scalar::Binary(vec![0xAB; 100_000]);
+        assert_eq!(
+            truncated_display(&binary, MAX_ERROR_ARG_CHARS),
+            format!("{}...", "AB".repeat(MAX_ERROR_ARG_CHARS / 2))
+        );
+
+        // An expression in an error cuts its constants, while EXPLAIN keeps
+        // them whole.
+        let expr: Expr = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::String("a".repeat(1000)),
+            data_type: DataType::String,
+        });
+        let cut = format!("'{}...", "a".repeat(MAX_ERROR_ARG_CHARS - 1));
+        assert_eq!(expr.error_display(), cut);
+        assert_eq!(expr.sql_display(), format!("'{}'", "a".repeat(1000)));
     }
 }

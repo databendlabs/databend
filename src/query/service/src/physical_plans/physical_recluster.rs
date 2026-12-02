@@ -57,6 +57,7 @@ use databend_common_pipeline_transforms::columns::TransformAddStreamColumns;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_sql::StreamContext;
 use databend_common_sql::executor::physical_plans::MutationKind;
+use databend_common_storages_fuse::FUSE_OPT_KEY_RECLUSTER_DEPTH;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
@@ -322,6 +323,31 @@ impl Recluster {
         }
         let recluster_block_nums = task.parts.len();
         let table_info = table.get_table_info();
+        let (rows_per_block, bytes_per_block) = block_thresholds.calc_rows_for_recluster(
+            task.total_rows,
+            task.total_bytes,
+            task.total_compressed,
+        );
+        // Only the ordinary linear merge of MergeBlocks may write several sorted outputs.
+        // Multiway merge, Hilbert, vector and re-aggregating tables keep their layouts.
+        let sorted_outputs = if task.kind == ReclusterTaskKind::MergeBlocks
+            && !multiway_merge
+            && cluster_stats_gen.is_linear()
+            && !is_materialized_view_engine(table.engine())
+        {
+            recluster_sorted_outputs(
+                settings.get_recluster_depth_reduction()?,
+                task.overlap_depth.min(recluster_block_nums),
+                task.total_rows.div_ceil(rows_per_block.max(1)),
+                max_threads,
+                table_info
+                    .options()
+                    .get(FUSE_OPT_KEY_RECLUSTER_DEPTH)
+                    .and_then(|depth| depth.parse::<u64>().ok()),
+            )
+        } else {
+            1
+        };
         let description = task.stats.get_description(&table_info.desc);
         let plan = DataSourcePlan {
             source_info: DataSourceInfo::TableSource(table_info.clone()),
@@ -356,6 +382,8 @@ impl Recluster {
                 task_kind :? = task.kind,
                 cluster_layout = cluster_stats_gen.layout_name(),
                 input_blocks = recluster_block_nums,
+                overlap_depth = task.overlap_depth,
+                sorted_outputs,
                 input_levels :serde = task.input_level_stats;
                 "Recluster input planned"
             );
@@ -440,11 +468,6 @@ impl Recluster {
                 .main_pipeline
                 .add_transformer(|| TransformReclusterOutputOrder { next_row: 0 });
         }
-        let (rows_per_block, bytes_per_block) = block_thresholds.calc_rows_for_recluster(
-            task.total_rows,
-            task.total_bytes,
-            task.total_compressed,
-        );
 
         // Cut lines never drop below the table thresholds, so every output block,
         // including a constant-key one, is large enough to be judged complete.
@@ -490,6 +513,7 @@ impl Recluster {
                 rows_per_block,
                 compact_thresholds,
                 max_threads,
+                sorted_outputs,
             )?;
         }
 
@@ -674,6 +698,7 @@ impl Recluster {
         rows_per_block: usize,
         compact_thresholds: BlockThresholds,
         max_threads: usize,
+        sorted_outputs: usize,
     ) -> Result<()> {
         if let Some(vector_operator) = cluster_stats_gen.vector_operator() {
             let vector_column_input_offset = vector_operator.vector_column_input_offset;
@@ -703,6 +728,29 @@ impl Recluster {
         )?
         .with_block_size_hit(rows_per_block)
         .with_max_threads(max_threads);
+        if sorted_outputs > 1 {
+            debug_assert_eq!(task.kind, ReclusterTaskKind::MergeBlocks);
+            // Mergers also emit at the bytes that make an output block large enough, so
+            // wide rows reach the compactors without waiting for a full row batch.
+            sort_pipeline_builder.build_merge_sort_without_combiner_pipeline(
+                &mut builder.main_pipeline,
+                sorted_outputs,
+                Some(compact_thresholds.min_bytes_per_block),
+            )?;
+            // Each output is sorted, so compacting it on its own cuts blocks over contiguous
+            // key ranges. The outputs overlap one another: that is the depth the task gives
+            // up for writing without one global order. Blocks of all outputs then serialize
+            // in parallel.
+            let extra_key_num = cluster_stats_gen.extra_key_num;
+            builder.main_pipeline.add_accumulating_transformer(move || {
+                OrderedBlockCompactBuilder::new(compact_thresholds, extra_key_num)
+            });
+            builder.main_pipeline.try_resize(max_threads)?;
+            builder
+                .main_pipeline
+                .add_block_meta_transformer(|| TransformCompactBlock);
+            return Ok(());
+        }
         Self::build_recluster_sort_pipeline(
             task.kind,
             sort_pipeline_builder,
@@ -716,6 +764,52 @@ impl Recluster {
             cluster_stats_gen.extra_key_num,
         )
     }
+}
+
+/// Each sorted output cuts at least this many blocks, so its last, partial block stays a
+/// small share of it.
+const MIN_BLOCKS_PER_SORTED_OUTPUT: usize = 4;
+/// Fewer sorted outputs than this narrow the k-way merge more than they gain.
+const MIN_PARALLEL_SORTED_OUTPUTS: usize = 4;
+
+/// Sorted outputs a MergeBlocks task writes in parallel; 1 keeps the merge into one global
+/// order.
+///
+/// `overlap_depth` is the most input blocks that overlap at one key, `k`. It is not the
+/// number of inputs: a chain of many blocks may be only a few deep, and more outputs than
+/// its depth would leave more overlap than the task started with.
+///
+/// `depth_reduction` is the percentage of that depth the task must still remove. With `r`
+/// outputs, `r` blocks overlap where `k` did, which removes `(k - r) / (k - 1)` of the
+/// depth, so the largest `r` it allows is `1 + (1 - depth_reduction) * (k - 1)`: it grows
+/// with the depth and shrinks to 1 for a shallow task. The count is also bounded by the
+/// output blocks, the threads and the table option `recluster_depth`, the depth the table
+/// accepts.
+///
+/// Each output merges on one thread while the global merge uses them all, so fewer
+/// outputs than `MIN_PARALLEL_SORTED_OUTPUTS` or half the threads keep the global merge.
+fn recluster_sorted_outputs(
+    depth_reduction: u64,
+    overlap_depth: usize,
+    output_blocks: usize,
+    threads: usize,
+    recluster_depth: Option<u64>,
+) -> usize {
+    if depth_reduction == 0 || overlap_depth < 2 {
+        return 1;
+    }
+    let lost_percent = 100 - depth_reduction.min(100) as usize;
+    let mut outputs = 1 + lost_percent * (overlap_depth - 1) / 100;
+    outputs = outputs
+        .min(output_blocks / MIN_BLOCKS_PER_SORTED_OUTPUT)
+        .min(threads);
+    if let Some(depth) = recluster_depth {
+        outputs = outputs.min(usize::try_from(depth).unwrap_or(usize::MAX));
+    }
+    if outputs < MIN_PARALLEL_SORTED_OUTPUTS.max(threads.div_ceil(2)) {
+        return 1;
+    }
+    outputs
 }
 
 #[cfg(test)]
@@ -860,6 +954,7 @@ mod tests {
                         level: 0,
                         input_level_stats: vec![],
                         kind: ReclusterTaskKind::MergeBlocks,
+                        overlap_depth: blocks.len(),
                         virtual_column_layout: None,
                         inverted_index_sources: vec![],
                     }
@@ -1047,5 +1142,35 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_recluster_sorted_outputs() {
+        // Disabled, or a task that removes all of its depth, keeps one global order.
+        assert_eq!(recluster_sorted_outputs(0, 3000, 1000, 16, None), 1);
+        assert_eq!(recluster_sorted_outputs(100, 3000, 1000, 16, None), 1);
+        assert_eq!(recluster_sorted_outputs(87, 1, 1000, 16, None), 1);
+
+        // An unmeasured depth, or a chain of many blocks that is three deep, stays one order.
+        assert_eq!(recluster_sorted_outputs(87, 0, 1000, 16, None), 1);
+        assert_eq!(recluster_sorted_outputs(87, 3, 1000, 16, None), 1);
+
+        // A deep task grows to the threads; a shallower one shrinks with 13% of its depth.
+        assert_eq!(recluster_sorted_outputs(87, 3000, 1000, 16, None), 16);
+        assert_eq!(recluster_sorted_outputs(87, 64, 1000, 16, None), 9);
+        // Below half the threads, the global merge keeps all of them.
+        assert_eq!(recluster_sorted_outputs(87, 40, 1000, 16, None), 1);
+        assert_eq!(recluster_sorted_outputs(87, 40, 1000, 8, None), 6);
+        // Fewer than four parallel outputs never pay off, even with few threads.
+        assert_eq!(recluster_sorted_outputs(87, 24, 1000, 4, None), 1);
+        assert_eq!(recluster_sorted_outputs(87, 25, 1000, 4, None), 4);
+
+        // Every output cuts at least four blocks.
+        assert_eq!(recluster_sorted_outputs(87, 3000, 20, 16, None), 1);
+        assert_eq!(recluster_sorted_outputs(87, 3000, 20, 8, None), 5);
+
+        // The table option `recluster_depth` bounds the depth left behind.
+        assert_eq!(recluster_sorted_outputs(87, 3000, 1000, 8, Some(4)), 4);
+        assert_eq!(recluster_sorted_outputs(87, 3000, 1000, 8, Some(1)), 1);
     }
 }

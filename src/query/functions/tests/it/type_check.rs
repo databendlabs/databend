@@ -228,6 +228,18 @@ fn test_nullable_function_call_to_cast_uses_complete_cast_resolution() {
             nullable(DataType::String),
         ),
         (
+            "to_timestamp_ntz",
+            Some("try_to_timestamp_ntz"),
+            vec![],
+            nullable(DataType::String),
+        ),
+        (
+            "to_string",
+            Some("try_to_string"),
+            vec![],
+            nullable(DataType::TimestampNtz),
+        ),
+        (
             "to_interval",
             Some("try_to_interval"),
             vec![],

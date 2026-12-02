@@ -588,7 +588,7 @@ impl<'a> Selector<'a> {
                         id.params(),
                         &args,
                         &function.signature.name,
-                        &expr.sql_display(),
+                        &expr.error_display(),
                         selection,
                     )?;
                 }
@@ -620,7 +620,7 @@ impl<'a> Selector<'a> {
                     dest_type,
                     value,
                     None,
-                    &|| expr.sql_display(),
+                    &|| expr.error_display(),
                     &mut eval_options,
                 )?;
                 (result, dest_type.clone())

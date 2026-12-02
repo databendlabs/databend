@@ -86,12 +86,12 @@ use databend_common_expression::with_number_mapped_type;
 use databend_common_io::Interval;
 use databend_common_timezone::components_from_timestamp;
 use jsonb::OwnedJsonb;
+use jsonb::ParseOptions;
 use jsonb::RawJsonb;
 use jsonb::Value as JsonbValue;
 use jsonb::jsonpath::parse_json_path;
 use jsonb::keypath::parse_key_paths;
 use jsonb::parse_owned_jsonb;
-use jsonb::parse_owned_jsonb_with_buf;
 
 pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("to_string", &["json_to_string"]);
@@ -118,24 +118,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_row_builder_1_arg::<VariantType, VariantType, _>(
             PartialEvalPolicy::SkipInactiveRows,
-            |s, output, ctx| {
-                if !ctx.func_ctx.enable_parse_json_variant_reparse {
-                    output.put_slice(s);
-                    return Ok(());
-                }
-                // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
-                // then parse.
-                let val = RawJsonb::new(s).to_string();
-                if let Err(err) = parse_owned_jsonb_with_buf(val.as_bytes(), &mut output.data) {
-                    if ctx.func_ctx.disable_variant_check {
-                        // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
-                        output.put_slice(JSONB_NULL);
-                    } else {
-                        return Err(err.to_string());
-                    }
-                }
-                Ok(())
-            },
+            |s, output, ctx| reparse_variant(s, ParseOptions::new(), output, ctx),
         ),
     );
 
@@ -144,17 +127,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_row_builder_1_arg::<StringType, VariantType, _>(
             PartialEvalPolicy::SkipInactiveRows,
-            |s, output, ctx| {
-                if let Err(err) = parse_owned_jsonb_with_buf(s.as_bytes(), &mut output.data) {
-                    if ctx.func_ctx.disable_variant_check {
-                        // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
-                        output.put_slice(JSONB_NULL);
-                    } else {
-                        return Err(err.to_string());
-                    }
-                }
-                Ok(())
-            },
+            |s, output, ctx| parse_json_text(s.as_bytes(), ParseOptions::new(), output, ctx),
         ),
     );
 
@@ -163,22 +136,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         |_, _| FunctionDomain::Full,
         vectorize_with_builder_1_arg_with_policy::<VariantType, NullableType<VariantType>>(
             PartialEvalPolicy::SkipInactiveRows,
-            |s, output, ctx| {
-                if !ctx.func_ctx.enable_parse_json_variant_reparse {
-                    output.push(s);
-                    return;
-                }
-                // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
-                // then parse.
-                let val = RawJsonb::new(s).to_string();
-                match parse_owned_jsonb_with_buf(val.as_bytes(), &mut output.builder.data) {
-                    Ok(_) => {
-                        output.validity.push(true);
-                        output.builder.commit_row();
-                    }
-                    Err(_) => output.push_null(),
-                }
-            },
+            |s, output, ctx| try_reparse_variant(s, ParseOptions::new(), output, ctx),
         ),
     );
 
@@ -187,15 +145,94 @@ pub fn register(registry: &mut FunctionRegistry) {
         |_, _| FunctionDomain::Full,
         vectorize_with_builder_1_arg_with_policy::<StringType, NullableType<VariantType>>(
             PartialEvalPolicy::SkipInactiveRows,
-            |s, output, _| match parse_owned_jsonb_with_buf(s.as_bytes(), &mut output.builder.data)
-            {
-                Ok(_) => {
-                    output.validity.push(true);
-                    output.builder.commit_row();
-                }
-                Err(_) => output.push_null(),
-            },
+            |s, output, _| try_parse_json_text(s.as_bytes(), ParseOptions::new(), output),
         ),
+    );
+
+    // The nullable forms handle NULL themselves, so the parameter is checked
+    // even when every input is NULL, and a NULL parameter fails. An invalid
+    // parameter fails even in `try_parse_json`.
+    registry.register_nullable_variants(
+        |registry| {
+            registry.register_2_arg_core::<StringType, StringType, VariantType, _, _>(
+                "parse_json",
+                |_, _, _| FunctionDomain::MayThrow,
+                |val, parameter, ctx| {
+                    let parameter = parameter.as_scalar().map(|p| Some(p.as_str()));
+                    let options = parse_json_parameter("parse_json", parameter, ctx);
+                    try_vectorize_with_row_builder_1_arg::<StringType, VariantType, _>(
+                        PartialEvalPolicy::SkipInactiveRows,
+                        move |s, output, ctx| parse_json_text(s.as_bytes(), options, output, ctx),
+                    )(val, ctx)
+                },
+            );
+            registry
+                .register_2_arg_core::<StringType, StringType, NullableType<VariantType>, _, _>(
+                    "try_parse_json",
+                    |_, _, _| FunctionDomain::MayThrow,
+                    |val, parameter, ctx| {
+                        let parameter = parameter.as_scalar().map(|p| Some(p.as_str()));
+                        let options = parse_json_parameter("try_parse_json", parameter, ctx);
+                        vectorize_with_builder_1_arg_with_policy::<
+                            StringType,
+                            NullableType<VariantType>,
+                        >(PartialEvalPolicy::SkipInactiveRows, move |s, output, _| {
+                            try_parse_json_text(s.as_bytes(), options, output)
+                        })(val, ctx)
+                    },
+                );
+        },
+        |registry| {
+            registry.register_2_arg_core::<
+                NullableType<StringType>,
+                NullableType<StringType>,
+                NullableType<VariantType>,
+                _,
+                _,
+            >(
+                "parse_json",
+                |_, _, _| FunctionDomain::MayThrow,
+                |val, parameter, ctx| {
+                    let parameter = parameter.as_scalar().map(|p| p.as_deref());
+                    let options = parse_json_parameter("parse_json", parameter, ctx);
+                    try_vectorize_with_builder_1_arg_with_policy::<
+                        NullableType<StringType>,
+                        NullableType<VariantType>,
+                        _,
+                    >(PartialEvalPolicy::SkipInactiveRows, move |s, output, ctx| {
+                        let Some(s) = s else {
+                            output.push_null();
+                            return Ok(());
+                        };
+                        let result = parse_json_text(s.as_bytes(), options, &mut output.builder, ctx);
+                        output.builder.commit_row();
+                        output.validity.push(true);
+                        result
+                    })(val, ctx)
+                },
+            );
+            registry.register_2_arg_core::<
+                NullableType<StringType>,
+                NullableType<StringType>,
+                NullableType<VariantType>,
+                _,
+                _,
+            >(
+                "try_parse_json",
+                |_, _, _| FunctionDomain::MayThrow,
+                |val, parameter, ctx| {
+                    let parameter = parameter.as_scalar().map(|p| p.as_deref());
+                    let options = parse_json_parameter("try_parse_json", parameter, ctx);
+                    vectorize_with_builder_1_arg_with_policy::<
+                        NullableType<StringType>,
+                        NullableType<VariantType>,
+                    >(PartialEvalPolicy::SkipInactiveRows, move |s, output, _| match s {
+                        Some(s) => try_parse_json_text(s.as_bytes(), options, output),
+                        None => output.push_null(),
+                    })(val, ctx)
+                },
+            );
+        },
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, StringType, _, _>(
@@ -1563,6 +1600,22 @@ pub fn register(registry: &mut FunctionRegistry) {
         ),
     );
 
+    // Unlike `to_string`, a JSON string keeps its quotes and a JSON null is
+    // the text `null`. `parse_json` reads the result back as the same value
+    // for JSON values. A date, timestamp, interval or binary value is written
+    // as a JSON string, so it reads back as that string.
+    registry.register_passthrough_nullable_1_arg::<VariantType, StringType, _>(
+        "to_json",
+        |_, _| FunctionDomain::Full,
+        vectorize_with_builder_1_arg_with_policy::<VariantType, StringType>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |val, output, _| {
+                output.put_str(&RawJsonb::new(val).to_string());
+                output.commit_row();
+            },
+        ),
+    );
+
     registry.register_passthrough_nullable_1_arg(
         "json_strip_nulls",
         |_, _| FunctionDomain::MayThrow,
@@ -2474,6 +2527,104 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register();
 }
 
+/// The parse options for the `parameter` argument of `parse_json` and
+/// `try_parse_json`: `'s'`, the default, rejects a duplicate object key, and
+/// `'d'` keeps the last value of a duplicate key. The parameter must be a
+/// constant and is case-sensitive.
+///
+/// `parameter` is `None` when it is not a constant, and `Some(None)` when it is
+/// NULL. It is checked once per call, before any row. An invalid, NULL or
+/// non-constant parameter is an error of the whole call, which fails every
+/// active row whatever the input, and the default options are returned.
+fn parse_json_parameter(
+    func_name: &str,
+    parameter: Option<Option<&str>>,
+    ctx: &mut EvalContext,
+) -> ParseOptions {
+    let error = match parameter {
+        Some(Some("s")) => return ParseOptions::new(),
+        Some(Some("d")) => return ParseOptions::new().allow_duplicate_keys(true),
+        Some(Some(parameter)) => {
+            format!("invalid parameter '{parameter}' to function {func_name}, expected 's' or 'd'")
+        }
+        Some(None) => {
+            format!("invalid parameter NULL to function {func_name}, expected 's' or 'd'")
+        }
+        None => format!("argument `parameter` to function {func_name} needs to be constant"),
+    };
+    ctx.set_all_error(error);
+    ParseOptions::new()
+}
+
+/// Parses JSON text into the row being built in `output`, which the caller commits. A failure
+/// is returned, or stored as JSON null when variant checks are disabled.
+fn parse_json_text(
+    s: &[u8],
+    options: ParseOptions,
+    output: &mut BinaryColumnBuilder,
+    ctx: &EvalContext,
+) -> Result<(), jsonb::Error> {
+    if let Err(err) = options.parse_owned_jsonb_with_buf(s, &mut output.data) {
+        if !ctx.func_ctx.disable_variant_check {
+            return Err(err);
+        }
+        // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
+        output.put_slice(JSONB_NULL);
+    }
+    Ok(())
+}
+
+/// `parse_json` of a variant: the value is kept, unless reparsing is enabled. Like
+/// `parse_json_text`, the caller commits the row.
+fn reparse_variant(
+    s: &[u8],
+    options: ParseOptions,
+    output: &mut BinaryColumnBuilder,
+    ctx: &EvalContext,
+) -> Result<(), jsonb::Error> {
+    if !ctx.func_ctx.enable_parse_json_variant_reparse {
+        output.put_slice(s);
+        return Ok(());
+    }
+    // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
+    // then parse.
+    let val = RawJsonb::new(s).to_string();
+    parse_json_text(val.as_bytes(), options, output, ctx)
+}
+
+/// Parses JSON text into a row of `output`, or pushes NULL on failure.
+fn try_parse_json_text(
+    s: &[u8],
+    options: ParseOptions,
+    output: &mut NullableColumnBuilder<VariantType>,
+) {
+    match options.parse_owned_jsonb_with_buf(s, &mut output.builder.data) {
+        Ok(_) => {
+            output.validity.push(true);
+            output.builder.commit_row();
+        }
+        Err(_) => output.push_null(),
+    }
+}
+
+/// `try_parse_json` of a variant: the value is kept, unless reparsing is
+/// enabled.
+fn try_reparse_variant(
+    s: &[u8],
+    options: ParseOptions,
+    output: &mut NullableColumnBuilder<VariantType>,
+    ctx: &EvalContext,
+) {
+    if !ctx.func_ctx.enable_parse_json_variant_reparse {
+        output.push(s);
+        return;
+    }
+    // Legacy behavior: variant value may be an invalid JSONB, convert it to string and
+    // then parse.
+    let val = RawJsonb::new(s).to_string();
+    try_parse_json_text(val.as_bytes(), options, output);
+}
+
 /// Whether encoding a value in `domain` as JSONB can exceed the JSONB limits.
 /// Only fixed-size scalars and empty arrays or maps are known to fit. Domains
 /// without detail, such as variant, binary or geometry, are assumed to fail.
@@ -2484,6 +2635,7 @@ fn variant_encode_may_fail(domain: &Domain) -> bool {
         | Domain::Boolean(_)
         | Domain::Timestamp(_)
         | Domain::TimestampTz(_)
+        | Domain::TimestampNtz(_)
         | Domain::Date(_)
         | Domain::Interval(_)
         | Domain::Array(None)
@@ -2541,7 +2693,7 @@ fn array_construct_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<A
                 builder.put_slice(owned_jsonb.as_ref());
             }
             Err(err) => {
-                ctx.set_output_error(len.is_none(), idx, err.to_string());
+                ctx.set_output_error(len.is_none(), idx, &err);
             }
         }
         builder.commit_row();
@@ -2618,7 +2770,7 @@ fn object_construct_impl_fn(
                         builder.put_slice(owned_jsonb.as_ref());
                     }
                     Err(err) => {
-                        ctx.set_output_error(len.is_none(), idx, err.to_string());
+                        ctx.set_output_error(len.is_none(), idx, &err);
                     }
                 }
             }
@@ -2696,7 +2848,7 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
                                 }
                                 Err(err) => {
                                     validity.push(false);
-                                    ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
+                                    ctx.set_output_error(len_opt.is_none(), idx, &err);
                                 }
                             }
                         }
@@ -2705,7 +2857,7 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
                 }
                 Err(err) => {
                     validity.push(false);
-                    ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
+                    ctx.set_output_error(len_opt.is_none(), idx, err);
                 }
             },
             None => validity.push(false),
@@ -2800,7 +2952,7 @@ fn get_by_keypath_fn(
                     }
                 }
                 Err(err) => {
-                    ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
+                    ctx.set_output_error(len_opt.is_none(), idx, err);
                     validity.push(false);
                 }
             },
@@ -2885,11 +3037,7 @@ fn path_predicate_fn<'a>(
                                         validity.push(false);
                                     }
                                     Err(err) => {
-                                        ctx.set_output_error(
-                                            len_opt.is_none(),
-                                            output.len(),
-                                            err.to_string(),
-                                        );
+                                        ctx.set_output_error(len_opt.is_none(), output.len(), &err);
                                         output.push(false);
                                         validity.push(false);
                                     }
@@ -2902,11 +3050,7 @@ fn path_predicate_fn<'a>(
                                         validity.push(true);
                                     }
                                     Err(err) => {
-                                        ctx.set_output_error(
-                                            len_opt.is_none(),
-                                            output.len(),
-                                            err.to_string(),
-                                        );
+                                        ctx.set_output_error(len_opt.is_none(), output.len(), &err);
                                         output.push(false);
                                         validity.push(false);
                                     }
@@ -3038,7 +3182,7 @@ fn object_insert_fn(
             }
             Err(err) => {
                 validity.push(false);
-                ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
+                ctx.set_output_error(len_opt.is_none(), idx, &err);
             }
         }
         builder.commit_row();
@@ -3121,7 +3265,7 @@ fn object_pick_or_delete_fn(
             }
             Err(err) => {
                 validity.push(false);
-                ctx.set_output_error(len_opt.is_none(), idx, err.to_string());
+                ctx.set_output_error(len_opt.is_none(), idx, &err);
             }
         }
         builder.commit_row();
