@@ -1,4 +1,4 @@
-# Dynamic table traversal corresponds to setup/10_dynamic_table.test.
+# Dynamic table traversal corresponds to setup/12_dynamic_table.test.
 
 # The dynamic table is a distinct hop with its own object domain and lineage kind: distance 1 stops
 # at the dynamic table, distance 2 reaches the source through the CREATE_DYNAMIC_TABLE edge.
