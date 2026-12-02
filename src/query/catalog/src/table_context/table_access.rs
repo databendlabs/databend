@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
@@ -74,6 +75,12 @@ pub trait TableContextTableAccess: Send + Sync {
         table_id: u64,
         lock_opt: &LockTableOption,
     ) -> Result<Option<Arc<LockGuard>>>;
+
+    /// The locations of the segments that maintenance tasks claimed: they rewrite them
+    /// without the table lock, and fail to commit if the segments are gone.
+    async fn claimed_segments(&self, _table_id: u64) -> Result<HashSet<String>> {
+        Ok(HashSet::new())
+    }
 
     fn get_temp_table_prefix(&self) -> Result<String>;
 

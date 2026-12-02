@@ -42,6 +42,7 @@ use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::statistics::reducers::merge_statistics_mut;
 use databend_query::interpreters::Interpreter;
 use databend_query::interpreters::MutationInterpreter;
+use databend_query::locks::CoordinationManager;
 use databend_query::pipelines::PipelineBuildResult;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
@@ -717,6 +718,40 @@ async fn test_locked_delete_commits_over_analyze() -> anyhow::Result<()> {
             .row_count,
         1
     );
+    Ok(())
+}
+
+// RECLUSTER rewrites the segments it claimed without the table lock: ANALYZE keeps them.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_analyze_keeps_claimed_segments() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    for sql in [
+        "create table t_claim(id int) enable_auto_analyze = 0",
+        "insert into t_claim values (1)",
+        "insert into t_claim values (2)",
+        "alter table t_claim add column c int default 5",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let table = latest_fuse_table(&ctx, "t_claim").await?;
+    let before = table.read_table_snapshot().await?.unwrap();
+    let claimed = before.segments[0].clone();
+    let claim = CoordinationManager::instance()
+        .try_segment_claim(ctx.clone(), table.get_id(), vec![claimed.0.clone()])
+        .await?;
+    assert!(claim.is_some());
+
+    fixture
+        .execute_command("analyze table t_claim noscan")
+        .await?;
+    let after = latest_fuse_table(&ctx, "t_claim")
+        .await?
+        .read_table_snapshot()
+        .await?
+        .unwrap();
+    assert_eq!(after.segments[0], claimed);
+    assert_ne!(after.segments[1], before.segments[1]);
     Ok(())
 }
 

@@ -503,29 +503,45 @@ impl SinkAnalyzeState {
     /// Without the lock only the statistics are committed, which still describe every row,
     /// and the new segments are left to vacuum. A temporary table needs no lock: only its own
     /// session writes it.
+    ///
+    /// RECLUSTER rewrites the segments it claimed without the lock, so those are kept too.
     async fn lock_replaced_segments(
         &mut self,
         table: &FuseTable,
         lock: &mut Option<Arc<LockGuard>>,
     ) {
-        if self.acc.replaced_segments.is_empty() || lock.is_some() || table.is_temp() {
+        if self.acc.replaced_segments.is_empty() || table.is_temp() {
             return;
         }
-        match self
-            .ctx
-            .clone()
-            .acquire_table_lock_by_id(
-                table.get_table_info().catalog(),
-                table.get_id(),
-                &LockTableOption::LockNoRetry,
-            )
-            .await
-        {
-            // `None`: table locks are disabled, so DML takes none either.
-            Ok(guard) => *lock = guard,
-            Err(e) => {
-                log::info!("ANALYZE commits statistics without replacing segments: {e}");
-                self.acc.replaced_segments.clear();
+        if lock.is_none() {
+            match self
+                .ctx
+                .clone()
+                .acquire_table_lock_by_id(
+                    table.get_table_info().catalog(),
+                    table.get_id(),
+                    &LockTableOption::LockNoRetry,
+                )
+                .await
+            {
+                // `None`: table locks are disabled, so DML takes none and nothing is claimed.
+                Ok(guard) => *lock = guard,
+                Err(e) => {
+                    log::info!("ANALYZE commits statistics without replacing segments: {e}");
+                    self.acc.replaced_segments.clear();
+                }
+            }
+        }
+        if lock.is_some() {
+            match self.ctx.claimed_segments(table.get_id()).await {
+                Ok(claimed) => self
+                    .acc
+                    .replaced_segments
+                    .retain(|(location, _), _| !claimed.contains(location)),
+                Err(e) => {
+                    log::info!("ANALYZE commits statistics without replacing segments: {e}");
+                    self.acc.replaced_segments.clear();
+                }
             }
         }
     }

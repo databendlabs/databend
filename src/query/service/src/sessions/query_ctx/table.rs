@@ -188,6 +188,12 @@ impl TableContextTableAccess for QueryContext {
             .await
     }
 
+    async fn claimed_segments(&self, table_id: u64) -> Result<HashSet<String>> {
+        CoordinationManager::instance()
+            .claimed_segments(self, table_id)
+            .await
+    }
+
     fn get_temp_table_prefix(&self) -> Result<String> {
         self.shared.session.get_temp_table_prefix()
     }
