@@ -1528,6 +1528,10 @@ impl FuseTable {
             },
         };
 
+        // Top-k parts keep their order (`Seq`) and carry their sort keys in `sort_min_max`.
+        // With `enable_partition_cache_affinity`, `scan_cache_affinity` (plan_fragment.rs) places
+        // `Seq` fuse blocks by home unless they carry sort keys: a new `Seq` producer of fuse
+        // blocks that needs its order must set them too, or be excluded there.
         if top_k.is_some() {
             partitions.kind = PartitionsShuffleKind::Seq;
         }

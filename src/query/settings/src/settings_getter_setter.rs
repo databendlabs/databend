@@ -1104,6 +1104,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_distributed_pruning")? == 1)
     }
 
+    pub fn get_enable_partition_cache_affinity(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partition_cache_affinity")? == 1)
+    }
+
     pub fn get_enable_segment_zone_map(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_segment_zone_map")? == 1)
     }
