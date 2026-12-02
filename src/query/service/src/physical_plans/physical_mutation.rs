@@ -925,13 +925,11 @@ pub fn generate_update_list(
                 // change into nullable, so we need to cast this. but we will do cast after all matched clauses,please
                 // see `cast_data_type_for_merge()`.
 
-                ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "if".to_string(),
-                    params: vec![],
-                    arguments: vec![predicate.clone(), left, right],
-                    return_type: Box::new(target_type),
-                })
+                ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                    predicate.clone(),
+                    left,
+                    right,
+                ])?)
             };
             let expr = scalar.as_expr_with(&|col| col.index.to_string())?;
             let (expr, _) = ConstantFolder::fold(
@@ -1016,13 +1014,12 @@ pub fn mutation_update_expr(
                 scalar.clone()
             };
 
-            let scalar = ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "if".to_string(),
-                params: vec![],
-                arguments: vec![predicate.clone(), left, right],
-                return_type: Box::new(target_type),
-            });
+            let scalar =
+                ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                    predicate.clone(),
+                    left,
+                    right,
+                ])?);
             let expr = scalar.type_check_in(input_schema.as_ref())?;
             let (expr, _) = ConstantFolder::fold(
                 Cow::Owned(expr),

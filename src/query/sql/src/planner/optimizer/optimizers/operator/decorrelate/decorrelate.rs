@@ -878,30 +878,26 @@ impl SubqueryDecorrelatorOptimizer {
                                 .data_type()
                                 .is_nullable_or_null()
                                 .then(|| value_argument.clone());
-                            let mut contains = FunctionCall {
-                                span: subquery.span,
-                                func_name: "contains".to_string(),
-                                params: vec![],
-                                arguments: vec![array_argument, value_argument],
-                                return_type: Box::new(DataType::Boolean),
-                            };
-                            contains.refresh_return_type()?;
-                            let contains = ScalarExpr::FunctionCall(contains);
+                            let contains = ScalarExpr::FunctionCall(FunctionCall::new(
+                                subquery.span,
+                                "contains",
+                                vec![],
+                                vec![array_argument, value_argument],
+                            )?);
                             let Some(value_argument) = nullable_value else {
                                 return Ok(Some(contains));
                             };
-                            let is_not_null = ScalarExpr::FunctionCall(FunctionCall {
-                                span: subquery.span,
-                                func_name: "is_not_null".to_string(),
-                                params: vec![],
-                                arguments: vec![value_argument],
-                                return_type: Box::new(DataType::Boolean),
-                            });
-                            return Ok(Some(ScalarExpr::FunctionCall(FunctionCall {
-                                span: subquery.span,
-                                func_name: "if".to_string(),
-                                params: vec![],
-                                arguments: vec![
+                            let is_not_null = ScalarExpr::FunctionCall(FunctionCall::new(
+                                subquery.span,
+                                "is_not_null".to_string(),
+                                vec![],
+                                vec![value_argument],
+                            )?);
+                            return Ok(Some(ScalarExpr::FunctionCall(FunctionCall::new(
+                                subquery.span,
+                                "if".to_string(),
+                                vec![],
+                                vec![
                                     is_not_null,
                                     contains,
                                     ScalarExpr::ConstantExpr(ConstantExpr {
@@ -909,8 +905,7 @@ impl SubqueryDecorrelatorOptimizer {
                                         value: Scalar::Null,
                                     }),
                                 ],
-                                return_type: Box::new(DataType::Boolean.wrap_nullable()),
-                            })));
+                            )?)));
                         }
 
                         let mut funcs = Vec::with_capacity(values.len());
@@ -919,42 +914,22 @@ impl SubqueryDecorrelatorOptimizer {
                                 span: subquery.span,
                                 value,
                             });
-                            let return_type =
-                                ScalarExpr::passthrough_nullable_type(DataType::Boolean, [
-                                    child_expr.as_ref(),
-                                    &scalar_value,
-                                ]);
-                            let func = ScalarExpr::FunctionCall(FunctionCall {
-                                span: subquery.span,
-                                func_name: "eq".to_string(),
-                                params: vec![],
-                                arguments: vec![*child_expr.clone(), scalar_value],
-                                return_type: Box::new(return_type),
-                            });
+                            let func = ScalarExpr::FunctionCall(FunctionCall::new(
+                                subquery.span,
+                                "eq".to_string(),
+                                vec![],
+                                vec![*child_expr.clone(), scalar_value],
+                            )?);
                             funcs.push(func);
                         }
-                        let or_func = funcs
-                            .into_iter()
-                            .fold(None, |mut acc, func| {
-                                match acc.as_mut() {
-                                    None => acc = Some(func),
-                                    Some(acc) => {
-                                        let return_type = ScalarExpr::passthrough_nullable_type(
-                                            DataType::Boolean,
-                                            [&*acc, &func],
-                                        );
-                                        *acc = ScalarExpr::FunctionCall(FunctionCall {
-                                            span: subquery.span,
-                                            func_name: "or".to_string(),
-                                            params: vec![],
-                                            arguments: vec![acc.clone(), func],
-                                            return_type: Box::new(return_type),
-                                        });
-                                    }
-                                }
-                                acc
-                            })
-                            .unwrap();
+                        let mut funcs = funcs.into_iter();
+                        let first = funcs.next().unwrap();
+                        let or_func = funcs.try_fold(first, |acc, func| -> Result<ScalarExpr> {
+                            Ok(
+                                FunctionCall::new(subquery.span, "or", vec![], vec![acc, func])?
+                                    .into(),
+                            )
+                        })?;
                         return Ok(Some(or_func));
                     }
                     _ => {}

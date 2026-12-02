@@ -233,7 +233,7 @@ impl SelectivityEstimator {
             return Ok(0.0);
         }
 
-        let expr = conjunction(predicates).as_expr()?;
+        let expr = conjunction(predicates)?.as_expr()?;
         let input_domains = self.build_input_domains(&expr)?;
         let (expr, output_domain) = ConstantFolder::fold_with_domain(
             Cow::Owned(expr),
@@ -485,17 +485,16 @@ impl SelectivityEstimator {
     }
 }
 
-fn conjunction(predicates: &[ScalarExpr]) -> ScalarExpr {
-    match predicates {
+fn conjunction(predicates: &[ScalarExpr]) -> Result<ScalarExpr> {
+    Ok(match predicates {
         [pred] => pred.clone(),
-        predicates => ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "and_filters".to_string(),
-            params: vec![],
-            arguments: predicates.to_vec(),
-            return_type: Box::new(DataType::Boolean),
-        }),
-    }
+        predicates => ScalarExpr::FunctionCall(FunctionCall::new(
+            None,
+            "and_filters",
+            vec![],
+            predicates.to_vec(),
+        )?),
+    })
 }
 
 /// Returns true when the predicates are false for every input row.
@@ -510,7 +509,7 @@ fn predicates_are_unsatisfiable(
     if predicates.is_empty() {
         return Ok(false);
     }
-    let expr = conjunction(predicates).as_expr()?;
+    let expr = conjunction(predicates)?.as_expr()?;
     let input_domains = expr
         .column_refs()
         .into_iter()

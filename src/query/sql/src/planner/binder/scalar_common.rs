@@ -231,25 +231,14 @@ pub enum JoinPredicate<'a> {
     Other(&'a ScalarExpr),
 }
 
-fn fold_or_arguments(iter: impl Iterator<Item = ScalarExpr>) -> ScalarExpr {
-    iter.fold(
+fn fold_or_arguments(mut iter: impl Iterator<Item = ScalarExpr>) -> Result<ScalarExpr> {
+    iter.try_fold(
         ConstantExpr {
             span: None,
             value: Scalar::Boolean(false),
         }
         .into(),
-        |acc, arg| {
-            let return_type =
-                ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&acc, &arg]);
-            FunctionCall {
-                span: None,
-                func_name: "or".to_string(),
-                params: vec![],
-                arguments: vec![acc, arg],
-                return_type: Box::new(return_type),
-            }
-            .into()
-        },
+        |acc, arg| Ok(FunctionCall::new(None, "or", vec![], vec![acc, arg])?.into()),
     )
 }
 
@@ -287,9 +276,16 @@ impl<'a> JoinPredicate<'a> {
                         return Self::Other(scalar);
                     }
                 }
+                // A side that cannot be folded keeps the predicate whole.
+                let (Ok(left), Ok(right)) = (
+                    fold_or_arguments(left_exprs.into_iter()),
+                    fold_or_arguments(right_exprs.into_iter()),
+                ) else {
+                    return Self::Other(scalar);
+                };
                 return Self::Both {
-                    left: Box::new(Cow::Owned(fold_or_arguments(left_exprs.into_iter()))),
-                    right: Box::new(Cow::Owned(fold_or_arguments(right_exprs.into_iter()))),
+                    left: Box::new(Cow::Owned(left)),
+                    right: Box::new(Cow::Owned(right)),
                     is_equal_op: false,
                 };
             }
@@ -434,13 +430,9 @@ mod tests {
     }
 
     fn and(lhs: ScalarExpr, rhs: ScalarExpr) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "and".to_string(),
-            params: vec![],
-            arguments: vec![lhs, rhs],
-            return_type: Box::new(DataType::Boolean),
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "and".to_string(), vec![], vec![lhs, rhs]).unwrap(),
+        )
     }
 
     #[test]
@@ -455,17 +447,14 @@ mod tests {
 
     #[test]
     fn test_conjunctions_handles_and_filters() {
-        let expr = ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "and_filters".to_string(),
-            params: vec![],
-            arguments: vec![
+        let expr = ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "and_filters".to_string(), vec![], vec![
                 bool_constant(true),
                 and(bool_constant(true), bool_constant(true)),
                 bool_constant(false),
-            ],
-            return_type: Box::new(DataType::Boolean),
-        });
+            ])
+            .unwrap(),
+        );
 
         assert_eq!(conjunctions(&expr).count(), 4);
         assert_eq!(into_conjunctions(expr).count(), 4);

@@ -22,7 +22,6 @@ use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
 use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::RemoteExpr;
-use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::columns::TransformAddStreamColumns;
@@ -202,23 +201,17 @@ impl AddStreamColumn {
                 }
             };
 
-            let new_stream_column_scalar_expr = ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "if".to_string(),
-                params: vec![],
-                arguments: vec![
-                    ScalarExpr::FunctionCall(FunctionCall {
-                        span: None,
-                        func_name: "is_not_null".to_string(),
-                        params: vec![],
-                        arguments: vec![origin_stream_column_scalar_expr.clone()],
-                        return_type: Box::new(DataType::Boolean),
-                    }),
+            let new_stream_column_scalar_expr =
+                ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                    ScalarExpr::FunctionCall(FunctionCall::new(
+                        None,
+                        "is_not_null".to_string(),
+                        vec![],
+                        vec![origin_stream_column_scalar_expr.clone()],
+                    )?),
                     origin_stream_column_scalar_expr,
                     current_stream_column_scalar_expr,
-                ],
-                return_type: Box::new(stream_column.data_type()),
-            });
+                ])?);
 
             exprs.push(
                 new_stream_column_scalar_expr

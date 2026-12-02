@@ -407,12 +407,14 @@ impl PhysicalPlanBuilder {
                         continue;
                     }
 
-                    let function = FunctionCall {
-                        span: srf_func.span,
-                        func_name: srf_func.func_name.clone(),
-                        params: visitor.params.into_iter().collect(),
-                        arguments: srf_func.arguments.clone(),
-                        return_type: srf_func.return_type.clone(),
+                    // `flatten` is created for its params, which select the columns.
+                    let Ok(function) = FunctionCall::new(
+                        srf_func.span,
+                        srf_func.func_name.clone(),
+                        visitor.params.into_iter().collect(),
+                        srf_func.arguments.clone(),
+                    ) else {
+                        continue;
                     };
                     srf_item.scalar = ScalarExpr::FunctionCall(function);
                 }

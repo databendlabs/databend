@@ -1059,13 +1059,9 @@ mod tests {
         arguments: Vec<ScalarExpr>,
         return_type: DataType,
     ) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: func_name.to_string(),
-            params: vec![],
-            arguments,
-            return_type: Box::new(return_type),
-        })
+        let call = FunctionCall::new(None, func_name, vec![], arguments).unwrap();
+        assert_eq!(*call.return_type, return_type);
+        ScalarExpr::FunctionCall(call)
     }
 
     fn column_set(indices: &[usize]) -> ColumnSet {

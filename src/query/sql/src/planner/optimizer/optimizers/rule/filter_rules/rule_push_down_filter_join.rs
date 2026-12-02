@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::types::DataType;
 
 use crate::ColumnSet;
 use crate::MetadataRef;
@@ -142,13 +141,12 @@ fn can_push_runtime_filter_into_null_supplying_side(
     let Some((_, probe_key)) = as_runtime_filter_predicate(predicate) else {
         return Ok(false);
     };
-    let key_is_not_null = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "is_not_null".to_string(),
-        params: vec![],
-        arguments: vec![probe_key.clone()],
-        return_type: Box::new(DataType::Boolean),
-    });
+    let key_is_not_null = ScalarExpr::FunctionCall(FunctionCall::new(
+        None,
+        "is_not_null".to_string(),
+        vec![],
+        vec![probe_key.clone()],
+    )?);
     can_filter_null(
         &key_is_not_null,
         null_supplying_columns,
@@ -310,15 +308,12 @@ fn try_push_down_filter_join(
         for equi_condition in join.equi_conditions.iter() {
             let left = equi_condition.left.clone();
             let right = equi_condition.right.clone();
-            let return_type =
-                ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&left, &right]);
-            push_down_predicates.push(ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: String::from(ComparisonOp::Equal.to_func_name()),
-                params: vec![],
-                arguments: vec![left, right],
-                return_type: Box::new(return_type),
-            }));
+            push_down_predicates.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                None,
+                String::from(ComparisonOp::Equal.to_func_name()),
+                vec![],
+                vec![left, right],
+            )?));
         }
         join.equi_conditions.clear();
         match join.join_type {

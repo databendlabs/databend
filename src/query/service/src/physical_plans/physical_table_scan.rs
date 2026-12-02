@@ -793,20 +793,13 @@ impl PhysicalPlanBuilder {
                     true,
                 );
 
-                let predicate = prewhere
-                    .predicates
-                    .iter()
-                    .cloned()
-                    .reduce(|lhs, rhs| {
-                        ScalarExpr::FunctionCall(FunctionCall {
-                            span: None,
-                            func_name: "and_filters".to_string(),
-                            params: vec![],
-                            arguments: vec![lhs, rhs],
-                            return_type: Box::new(DataType::Boolean),
-                        })
-                    })
+                let mut predicates = prewhere.predicates.iter().cloned();
+                let first = predicates
+                    .next()
                     .expect("there should be at least one predicate in prewhere");
+                let predicate = predicates.try_fold(first, |lhs, rhs| -> Result<ScalarExpr> {
+                    Ok(FunctionCall::new(None, "and_filters", vec![], vec![lhs, rhs])?.into())
+                })?;
 
                 let filter = cast_expr_to_non_null_boolean(
                     predicate

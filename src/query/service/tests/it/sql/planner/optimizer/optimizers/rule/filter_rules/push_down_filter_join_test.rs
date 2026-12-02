@@ -229,23 +229,15 @@ fn normalize_string(s: &str) -> String {
 }
 
 fn is_not_null(expr: ScalarExpr) -> ScalarExpr {
-    ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "is_not_null".to_string(),
-        params: vec![],
-        arguments: vec![expr],
-        return_type: Box::new(DataType::Boolean),
-    })
+    ScalarExpr::FunctionCall(
+        FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![expr]).unwrap(),
+    )
 }
 
 fn is_null(expr: ScalarExpr) -> ScalarExpr {
-    ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "not".to_string(),
-        params: vec![],
-        arguments: vec![is_not_null(expr)],
-        return_type: Box::new(DataType::Boolean),
-    })
+    ScalarExpr::FunctionCall(
+        FunctionCall::new(None, "not".to_string(), vec![], vec![is_not_null(expr)]).unwrap(),
+    )
 }
 
 /// Run a single join filter test case

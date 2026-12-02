@@ -412,25 +412,24 @@ where A: TypeCheckAdapter
             }
         };
 
-        let wrap_new_arg = ScalarExpr::FunctionCall(FunctionCall {
-            span: func.span,
-            func_name: "to_variant".to_string(),
-            params: vec![],
-            arguments: vec![constant_arg.clone()],
-            return_type: Box::new(DataType::Variant),
-        });
+        let wrap_new_arg = ScalarExpr::FunctionCall(FunctionCall::new(
+            func.span,
+            "to_variant".to_string(),
+            vec![],
+            vec![constant_arg.clone()],
+        )?);
         let mut new_arguments = func.arguments.clone();
         new_arguments[constant_arg_index] = wrap_new_arg;
 
-        let new_func = ScalarExpr::FunctionCall(FunctionCall {
-            span: func.span,
-            func_name: func.func_name.clone(),
-            params: func.params.clone(),
-            arguments: new_arguments,
-            return_type: Box::new(data_type.clone()),
-        });
+        let new_func = FunctionCall::new(
+            func.span,
+            func.func_name.clone(),
+            func.params.clone(),
+            new_arguments,
+        )?;
+        let data_type = (*new_func.return_type).clone();
 
-        Ok(Box::new((new_func, data_type)))
+        Ok(Box::new((new_func.into(), data_type)))
     }
 
     pub fn resolve_scalar_function_call(

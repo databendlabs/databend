@@ -666,8 +666,8 @@ where A: TypeCheckAdapter
                     .replace_expr_context(ExprContext::InSetReturningFunction { alias_first });
                 let arguments_result = self.resolve_expr_args(arena, args);
                 self.bind_context.expr_context = original_context;
-                let (arguments, argument_types) = arguments_result?;
-                self.resolve_set_returning_function(*span, func_name, arguments, argument_types)
+                let (arguments, _) = arguments_result?;
+                self.resolve_set_returning_function(*span, func_name, arguments)
             }
             CoreExpr::AggregateFunction {
                 display_name,
