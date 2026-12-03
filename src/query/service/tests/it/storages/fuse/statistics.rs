@@ -993,7 +993,7 @@ async fn test_column_statistics_complete_with_defaults() -> anyhow::Result<()> {
         TableField::new_from_column_id("c", int_type.wrap_nullable(), 1)
             .with_default_expr(Some("5".to_string())),
     ]);
-    let defaults = ColumnDefaults::new(ctx, &schema);
+    let defaults = ColumnDefaults::new(ctx, Arc::new(schema));
 
     let block = |stats: &[(u32, i32)], stored: &[u32]| {
         let col_stats = stats

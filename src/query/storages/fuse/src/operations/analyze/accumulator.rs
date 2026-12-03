@@ -27,7 +27,6 @@ use databend_storages_common_table_meta::meta::BlockCountMinSketch;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
-use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::merge_column_count_min_sketch_mut;
@@ -98,9 +97,6 @@ pub struct AnalyzeAccumulator {
     pub dropped_top_n_columns: BTreeSet<ColumnId>,
     pub kll_histograms: HashMap<ColumnId, KllSketch>,
     pub segment_stats: ReducedSegmentStats,
-    /// Segments rewritten with a completed summary, by the location they replace: an
-    /// append-only rebase shifts the indexes of the segments.
-    pub replaced_segments: HashMap<Location, Location>,
 }
 
 impl AnalyzeAccumulator {
@@ -127,7 +123,6 @@ impl AnalyzeAccumulator {
 
         self.segment_stats
             .merge(other.segment_stats, cluster_key_info);
-        self.replaced_segments.extend(other.replaced_segments);
         self.row_count += other.row_count;
         self.unstats_rows += other.unstats_rows;
         Ok(())

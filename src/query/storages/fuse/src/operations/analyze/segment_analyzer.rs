@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,8 +45,6 @@ use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
-use databend_storages_common_table_meta::meta::Statistics;
-use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::meta::decode_column_hll;
 use databend_storages_common_table_meta::meta::encode_column_hll;
@@ -68,7 +65,6 @@ use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
 use crate::io::SegmentStatsReader;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::cache::BlockMetas;
 use crate::operations::acquire_task_permit;
 use crate::operations::analyze::AnalyzeAccumulator;
 use crate::operations::analyze::AnalyzeOptions;
@@ -200,20 +196,12 @@ pub struct SegmentAnalyzer {
     stats_reader: SegmentStatsReader,
     cluster_key_info: Option<ClusterKeyInfo>,
     column_defaults: ColumnDefaults,
-    /// Whether summaries completed with defaults are written to new segments. Not in an
-    /// explicit transaction, whose commit no table lock covers, nor on a transient table,
-    /// where taking segment timestamps before the commit conflicts with any later append.
-    persist_completed: bool,
-    /// The location of a new segment. Its timestamps are taken on first use: they fix the
-    /// timestamp of the snapshot to commit.
-    new_segment_location: Box<dyn Fn() -> Result<String> + Send + Sync>,
 }
 
 impl SegmentAnalyzer {
     pub fn try_create(
         table: &FuseTable,
         ctx: &Arc<dyn TableContext>,
-        snapshot: &Arc<TableSnapshot>,
         options: &AnalyzeOptions,
     ) -> Result<Arc<Self>> {
         let table_schema = table.schema();
@@ -223,16 +211,7 @@ impl SegmentAnalyzer {
             table.create_block_reader(ctx.clone(), projection, CachePolicy::READ_ONLY)?;
         let dal = table.get_operator();
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let column_defaults = ColumnDefaults::new(ctx.clone(), &table_schema);
-        let new_segment_location = {
-            let (ctx, table, snapshot) = (ctx.clone(), table.clone(), snapshot.clone());
-            move || -> Result<String> {
-                let timestamps = ctx.get_table_meta_timestamps(&table, Some(snapshot.clone()))?;
-                Ok(table
-                    .meta_location_generator()
-                    .gen_segment_info_location(timestamps, false))
-            }
-        };
+        let column_defaults = ColumnDefaults::new(ctx.clone(), table_schema.clone());
         Ok(Arc::new(Self {
             policy: Arc::new(policy),
             io_request_semaphore: Arc::new(Semaphore::new(std::cmp::max(max_threads * 2, 10))),
@@ -247,8 +226,6 @@ impl SegmentAnalyzer {
             dal,
             cluster_key_info: table.cluster_key_info(),
             column_defaults,
-            persist_completed: !table.is_transient() && !ctx.txn_mgr().lock().is_active(),
-            new_segment_location: Box::new(new_segment_location),
         }))
     }
 
@@ -258,87 +235,31 @@ impl SegmentAnalyzer {
 
     /// Fold one segment into `acc`, reusing persisted block statistics where possible and
     /// scanning block data otherwise. Blocks that had to be scanned get their HLL and Top-N
-    /// written back to the segment so later runs can reuse them. A summary completed with
-    /// the defaults of added columns goes to a new segment (see `persist_completed`), which
-    /// the snapshot to commit references instead if it takes the table lock: a clone shares
-    /// the segment, and can give a column another default.
+    /// written back to the segment so later runs can reuse them.
     #[async_backtrace::framed]
     pub async fn analyze(&self, location: &Location, acc: &mut AnalyzeAccumulator) -> Result<()> {
         let segment = self.read_segment(location).await?;
-        // A summary that lacks a column is completed from the blocks, which tell the rows
-        // that do not store it. The decoded blocks are kept for the scan below.
-        let mut decoded_block_metas = None;
-        let summary = if self.column_defaults.is_complete(&segment.summary) {
-            Cow::Borrowed(&segment.summary)
-        } else {
-            let blocks = Arc::new(segment.block_metas()?);
-            let summary = self
-                .column_defaults
-                .segment_summary(&segment.summary, &blocks);
-            decoded_block_metas = Some(blocks);
-            summary
+        // A summary that lacks a column is completed from the blocks for the snapshot
+        // summary only. The segment keeps its summary: a clone shares the segment, and can
+        // give the column another default.
+        let blocks = match self.column_defaults.is_complete(&segment.summary) {
+            true => Vec::new(),
+            false => segment.block_metas()?,
         };
+        let summary = self
+            .column_defaults
+            .segment_summary(&segment.summary, &blocks);
         acc.segment_stats
             .fold(&summary, self.cluster_key_info.as_ref());
-        let updated_stats = self
-            .collect_block_stats(location, &segment, &mut decoded_block_metas, acc)
-            .await?;
-        let completed = self.persist_completed && matches!(summary, Cow::Owned(_));
-        if !completed && updated_stats.is_none() {
-            return Ok(());
-        }
-
-        let target = match completed {
-            true => (self.new_segment_location)()?,
-            false => location.0.clone(),
-        };
-        // A completed summary that is not persisted must not reach the old segment either.
-        let mut summary = match completed {
-            true => summary.into_owned(),
-            false => segment.summary.clone(),
-        };
-        match updated_stats {
-            Some(stats) => {
-                self.write_persisted_block_stats(&target, &mut summary, stats)
-                    .await?
-            }
-            None => {
-                self.copy_persisted_block_stats(&target, &mut summary)
-                    .await?
-            }
-        }
-        let blocks = match decoded_block_metas {
-            Some(blocks) => blocks,
-            None => Arc::new(segment.block_metas()?),
-        };
-        SegmentInfo::new(Arc::unwrap_or_clone(blocks), summary)
-            .write_meta_through_cache(&self.dal, &target)
-            .await?;
-        if completed {
-            acc.replaced_segments
-                .insert(location.clone(), (target, SegmentInfo::VERSION));
-        }
-        Ok(())
-    }
-
-    /// Fold the persisted HLL and Top-N of the blocks into `acc`, scanning the blocks they
-    /// miss. Returns the persisted statistics if the scan changed them.
-    async fn collect_block_stats(
-        &self,
-        location: &Location,
-        segment: &CompactSegmentInfo,
-        decoded_block_metas: &mut Option<BlockMetas>,
-        acc: &mut AnalyzeAccumulator,
-    ) -> Result<Option<SegmentStatistics>> {
         if location.1 < 2 {
             // Legacy segments carry no block statistics at all.
             acc.unstats_rows += segment.summary.row_count;
-            return Ok(None);
+            return Ok(());
         }
 
         let block_count = segment.summary.block_count as usize;
         let mut persisted = self
-            .read_persisted_block_stats(segment, block_count)
+            .read_persisted_block_stats(&segment, block_count)
             .await?;
         let SegmentPlan::Fold {
             persisted_hlls,
@@ -347,7 +268,7 @@ impl SegmentAnalyzer {
         } = self.policy.plan(block_count, &persisted)?
         else {
             acc.unstats_rows += segment.summary.row_count;
-            return Ok(None);
+            return Ok(());
         };
 
         merge_column_hll_mut(&mut acc.column_hlls, &persisted_hlls);
@@ -360,22 +281,28 @@ impl SegmentAnalyzer {
         acc.row_count += segment.summary.row_count;
 
         if scan_blocks.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
-        let block_metas = match decoded_block_metas {
-            Some(blocks) => blocks,
-            None => decoded_block_metas.insert(Arc::new(segment.block_metas()?)),
-        };
+        let block_metas = segment.block_metas()?;
         let rescan_top_n = match top_n {
             TopNSource::Rescan { capacity } => Some(capacity),
             TopNSource::Skip | TopNSource::Persisted => None,
         };
         let scanned = self
-            .scan_blocks(&scan_blocks, block_metas, rescan_top_n)
+            .scan_blocks(&scan_blocks, &block_metas, rescan_top_n)
             .await?;
         let changed =
             self.fold_scanned_blocks(acc, &mut persisted, scan_blocks, scanned, rescan_top_n)?;
-        Ok(changed.then_some(persisted))
+        if changed {
+            self.write_persisted_block_stats(
+                location,
+                segment.summary.clone(),
+                block_metas,
+                persisted,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn read_segment(&self, location: &Location) -> Result<Arc<CompactSegmentInfo>> {
@@ -506,10 +433,12 @@ impl SegmentAnalyzer {
 
     async fn write_persisted_block_stats(
         &self,
-        segment_loc: &str,
-        summary: &mut Statistics,
+        location: &Location,
+        mut summary: databend_storages_common_table_meta::meta::Statistics,
+        block_metas: Vec<Arc<BlockMeta>>,
         persisted: SegmentStatistics,
     ) -> Result<()> {
+        let segment_loc = location.0.as_str();
         let data = persisted.to_bytes()?;
         let size = data.len() as u64;
         let stats_location =
@@ -524,31 +453,9 @@ impl SegmentAnalyzer {
             location: (stats_location, SegmentStatistics::VERSION),
             ..Default::default()
         });
-        Ok(())
-    }
-
-    /// Copies the block statistics file of `summary` for the segment at `segment_loc`:
-    /// vacuum deletes a statistics file with the segment it is named after.
-    async fn copy_persisted_block_stats(
-        &self,
-        segment_loc: &str,
-        summary: &mut Statistics,
-    ) -> Result<()> {
-        let Some(meta) = summary
-            .additional_stats_meta
-            .as_mut()
-            .filter(|meta| !meta.location.0.is_empty())
-        else {
-            return Ok(());
-        };
-        let stats_location =
-            TableMetaLocationGenerator::gen_segment_stats_location_from_segment_location(
-                segment_loc,
-            );
-        let data = self.dal.read(&meta.location.0).await?;
-        self.dal.write(&stats_location, data).await?;
-        meta.location.0 = stats_location;
-        Ok(())
+        SegmentInfo::new(block_metas, summary)
+            .write_meta_through_cache(&self.dal, segment_loc)
+            .await
     }
 }
 

@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_expression::ColumnId;
@@ -24,12 +25,12 @@ use databend_common_expression::DataField;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_sql::DefaultExprBinder;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Statistics;
-use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::supported_stat_type;
 use log::warn;
 
@@ -43,21 +44,43 @@ use crate::statistics::scalar_min_max;
 /// Statistics are completed only where the column is proven not stored. A block proves
 /// it when it has neither statistics nor metadata of the column. A summary alone proves
 /// nothing: it also lacks a column when a block stores the column without statistics,
-/// as some older versions wrote them. So ANALYZE completes a segment summary from the
-/// blocks of the segment, and ADD COLUMN the snapshot summary once, when it creates the
-/// column.
+/// as some older versions wrote them. So a segment summary is completed from the blocks
+/// of the segment, by the writer of the segment and by ANALYZE for the snapshot summary,
+/// and ADD COLUMN completes the snapshot summary once, when it creates the column.
 ///
 /// Holds the leaf columns of a stored field whose type has statistics and whose default
 /// is deterministic: changing the default rewrites the data, so the default stays what
 /// the rows that do not store the column read.
-#[derive(Debug)]
+#[derive(Default)]
 pub struct ColumnDefaults {
-    values: HashMap<ColumnId, (Scalar, DataType)>,
+    /// The leaf columns of the stored fields whose type has statistics: the columns a
+    /// summary can lack, known without binding the defaults.
+    columns: Vec<ColumnId>,
+    /// Bound when a summary first lacks one of `columns`: most summaries lack none.
+    values: OnceLock<HashMap<ColumnId, (Scalar, DataType)>>,
+    source: Option<(Arc<dyn TableContext>, TableSchemaRef)>,
 }
 
 impl ColumnDefaults {
-    pub fn new(ctx: Arc<dyn TableContext>, schema: &TableSchema) -> Self {
-        Self::of_fields(ctx, schema, |_| true)
+    pub fn new(ctx: Arc<dyn TableContext>, schema: TableSchemaRef) -> Self {
+        let computed = schema
+            .fields()
+            .iter()
+            .filter(|field| field.computed_expr().is_some())
+            .flat_map(|field| field.leaf_column_ids())
+            .collect::<HashSet<_>>();
+        let columns = schema
+            .leaf_fields()
+            .into_iter()
+            .filter(|field| !computed.contains(&field.column_id()))
+            .filter(|field| supported_stat_type(&DataType::from(field.data_type())))
+            .map(|field| field.column_id())
+            .collect();
+        Self {
+            columns,
+            values: OnceLock::new(),
+            source: Some((ctx, schema)),
+        }
     }
 
     /// The defaults of the fields that `wanted` keeps: the default expressions of the other
@@ -67,6 +90,26 @@ impl ColumnDefaults {
         schema: &TableSchema,
         wanted: impl Fn(&TableField) -> bool,
     ) -> Self {
+        let values = Self::bind(ctx, schema, wanted);
+        Self {
+            columns: values.keys().copied().collect(),
+            values: OnceLock::from(values),
+            source: None,
+        }
+    }
+
+    fn values(&self) -> &HashMap<ColumnId, (Scalar, DataType)> {
+        self.values.get_or_init(|| match &self.source {
+            Some((ctx, schema)) => Self::bind(ctx.clone(), schema, |_| true),
+            None => HashMap::new(),
+        })
+    }
+
+    fn bind(
+        ctx: Arc<dyn TableContext>,
+        schema: &TableSchema,
+        wanted: impl Fn(&TableField) -> bool,
+    ) -> HashMap<ColumnId, (Scalar, DataType)> {
         // Bound only for the fields with a default expression, most fields have none.
         let mut binder = None;
         let mut field_defaults = Vec::with_capacity(schema.num_fields());
@@ -99,7 +142,7 @@ impl ColumnDefaults {
             .into_iter()
             .map(|field| (field.column_id(), DataType::from(field.data_type())))
             .collect::<HashMap<_, _>>();
-        let values = schema
+        schema
             .field_leaf_default_values(&field_defaults)
             .into_iter()
             .filter(|(id, _)| !skipped.contains(id))
@@ -107,15 +150,14 @@ impl ColumnDefaults {
                 let data_type = leaf_types.get(&id)?;
                 supported_stat_type(data_type).then(|| (id, (value, data_type.clone())))
             })
-            .collect();
-        Self { values }
+            .collect()
     }
 
     /// The statistics of `rows` rows that read `column_id` as its default. Their size
     /// is 0: the rows store nothing of the column, and a size not proportional to the
     /// rows would make a summary and the sum of its parts differ.
     fn stats(&self, column_id: &ColumnId, rows: u64) -> Option<ColumnStatistics> {
-        let (value, data_type) = self.values.get(column_id)?;
+        let (value, data_type) = self.values().get(column_id)?;
         let (min, max) = scalar_min_max(data_type, value.clone())?;
         let (null_count, distinct_of_values) = if value.is_null() { (rows, 0) } else { (0, 1) };
         Some(ColumnStatistics::new(
@@ -141,13 +183,10 @@ impl ColumnDefaults {
         }
     }
 
-    fn has_all(&self, col_stats: &StatisticsOfColumns) -> bool {
-        self.values.keys().all(|id| col_stats.contains_key(id))
-    }
-
-    /// Whether `summary` has the statistics of every column with a default.
+    /// Whether `summary` lacks none of the columns that can have default statistics.
+    /// Binds no default.
     pub fn is_complete(&self, summary: &Statistics) -> bool {
-        summary.row_count == 0 || self.has_all(&summary.col_stats)
+        summary.row_count == 0 || (self.columns.iter()).all(|id| summary.col_stats.contains_key(id))
     }
 
     /// The summary of a segment of `blocks`, with the statistics of a column it lacks
@@ -159,10 +198,10 @@ impl ColumnDefaults {
         blocks: &[T],
     ) -> Cow<'a, Statistics> {
         let mut completed = Cow::Borrowed(summary);
-        if summary.row_count == 0 || blocks.is_empty() {
+        if blocks.is_empty() || self.is_complete(summary) {
             return completed;
         }
-        for id in self.values.keys() {
+        for id in self.values().keys() {
             if summary.col_stats.contains_key(id) {
                 continue;
             }
@@ -187,7 +226,7 @@ impl ColumnDefaults {
         if summary.row_count == 0 {
             return;
         }
-        for id in self.values.keys() {
+        for id in self.values().keys() {
             if let Some(stats) = self.stats(id, summary.row_count) {
                 summary.col_stats.insert(*id, stats);
             }

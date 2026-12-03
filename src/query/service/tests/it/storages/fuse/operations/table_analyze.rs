@@ -40,9 +40,6 @@ use databend_common_storages_fuse::operations::AnalyzeOptions;
 use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
 use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::statistics::reducers::merge_statistics_mut;
-use databend_query::interpreters::Interpreter;
-use databend_query::interpreters::MutationInterpreter;
-use databend_query::locks::CoordinationManager;
 use databend_query::pipelines::PipelineBuildResult;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
@@ -52,7 +49,6 @@ use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::sessions::TableContextTableManagement;
 use databend_query::sql::Planner;
-use databend_query::sql::plans::Mutation;
 use databend_query::sql::plans::Plan;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
@@ -616,167 +612,62 @@ fn table_options_with_histogram(
     )
 }
 
-// ANALYZE writes a summary it completes to a new segment, with its own copy of the statistics
-// file, and maps it onto a snapshot that moved on by an append.
+// ANALYZE completes the snapshot summary from the blocks, and keeps the segments.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_analyze_publishes_added_column_segment_stats() -> anyhow::Result<()> {
+async fn test_analyze_completes_added_column_snapshot_stats() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
     for sql in [
         "set enable_compact_after_write = 0",
-        "create table t_added(id int)",
+        "create table t_added(id int) enable_auto_analyze = 0",
         "insert into t_added values (1)",
+        "insert into t_added values (2)",
         "alter table t_added add column c int default 5",
+        "insert into t_added values (3, 10)",
+        // Removes a segment whole, whose summary lacks `c`.
+        "delete from t_added where id = 1",
     ] {
         fixture.execute_command(sql).await?;
     }
     let table = latest_fuse_table(&ctx, "t_added").await?;
-    let base = table.read_table_snapshot().await?.unwrap();
-    fixture
-        .execute_command("insert into t_added values (2, 10)")
-        .await?;
-    execute_analyze_from_snapshot(ctx.clone(), &table, base.clone(), no_scan_options()).await?;
-
-    let table = latest_fuse_table(&ctx, "t_added").await?;
-    let after = table.read_table_snapshot().await?.unwrap();
-    let reader = SegmentInfoReader::new(table.get_operator(), table.schema());
-    let old = reader.read(&base.segments[0], &CachePolicy::BYPASS).await?;
-    let new = reader
-        .read(&after.segments[1], &CachePolicy::BYPASS)
-        .await?;
-    assert_eq!(old.block_metas()?, new.block_metas()?);
-    assert!(!old.summary.col_stats.contains_key(&1));
-    let five = Scalar::Number(NumberScalar::Int32(5));
-    assert_eq!(new.summary.col_stats[&1].min(), &five);
-    assert_eq!(new.summary.col_stats[&1].max(), &five);
-    // Vacuum deletes a statistics file with the segment it is named after.
-    let old_stats = old.summary.additional_stats_loc().unwrap().0;
-    let new_stats = new.summary.additional_stats_loc().unwrap().0;
-    assert_ne!(old_stats, new_stats);
-    let op = table.get_operator();
-    assert_eq!(
-        op.read(&old_stats).await?.to_bytes(),
-        op.read(&new_stats).await?.to_bytes()
-    );
+    let before = table.read_table_snapshot().await?.unwrap();
+    assert!(!before.summary.col_stats.contains_key(&1));
 
     fixture
         .execute_command("analyze table t_added noscan")
         .await?;
-    let again = latest_fuse_table(&ctx, "t_added").await?;
-    assert_eq!(
-        again.read_table_snapshot().await?.unwrap().segments,
-        after.segments
-    );
+    let table = latest_fuse_table(&ctx, "t_added").await?;
+    let after = table.read_table_snapshot().await?.unwrap();
+    assert_eq!(after.segments, before.segments);
+    let int = |v| Scalar::Number(NumberScalar::Int32(v));
+    assert_eq!(after.summary.col_stats[&1].min(), &int(5));
+    assert_eq!(after.summary.col_stats[&1].max(), &int(10));
     Ok(())
 }
 
-// A DELETE that read its snapshot and took the table lock before ANALYZE commits still
-// commits after it: ANALYZE does not replace the segment the DELETE rewrites.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_locked_delete_commits_over_analyze() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    for sql in [
-        "create table t_del(id int) enable_auto_analyze = 0",
-        "insert into t_del values (1), (2)",
-        "alter table t_del add column c int default 5",
-    ] {
-        fixture.execute_command(sql).await?;
-    }
-    let ctx = fixture.new_query_ctx().await?;
-    let (plan, _) = Planner::new(ctx.clone())
-        .plan_sql("delete from t_del where id = 1")
-        .await?;
-    let Plan::DataMutation { s_expr, schema, .. } = plan else {
-        unreachable!("DELETE plans a data mutation");
-    };
-    let s_expr = (*s_expr).into_planned()?;
-    let mutation: Mutation = s_expr.plan().clone().try_into()?;
-    let interpreter =
-        MutationInterpreter::try_create(ctx.clone(), s_expr, schema, mutation.metadata.clone())?;
-    let mut build_res = interpreter.execute2().await?;
-
-    fixture
-        .execute_command("analyze table t_del noscan")
-        .await?;
-
-    build_res.set_max_threads(ctx.get_settings().get_max_threads()? as usize);
-    let mut pipelines = build_res.sources_pipelines;
-    pipelines.push(build_res.main_pipeline);
-    let settings = ExecutorSettings::try_create(ctx.clone())?;
-    let executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
-    ctx.set_executor(executor.get_inner())?;
-    executor.execute().await?;
-
-    let ctx = fixture.new_query_ctx().await?;
-    let table = latest_fuse_table(&ctx, "t_del").await?;
-    assert_eq!(
-        table
-            .read_table_snapshot()
-            .await?
-            .unwrap()
-            .summary
-            .row_count,
-        1
-    );
-    Ok(())
-}
-
-// RECLUSTER rewrites the segments it claimed without the table lock: ANALYZE keeps them.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_analyze_keeps_claimed_segments() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    for sql in [
-        "create table t_claim(id int) enable_auto_analyze = 0",
-        "insert into t_claim values (1)",
-        "insert into t_claim values (2)",
-        "alter table t_claim add column c int default 5",
-    ] {
-        fixture.execute_command(sql).await?;
-    }
-    let table = latest_fuse_table(&ctx, "t_claim").await?;
-    let before = table.read_table_snapshot().await?.unwrap();
-    let claimed = before.segments[0].clone();
-    let claim = CoordinationManager::instance()
-        .try_segment_claim(ctx.clone(), table.get_id(), vec![claimed.0.clone()])
-        .await?;
-    assert!(claim.is_some());
-
-    fixture
-        .execute_command("analyze table t_claim noscan")
-        .await?;
-    let after = latest_fuse_table(&ctx, "t_claim")
-        .await?
-        .read_table_snapshot()
-        .await?
-        .unwrap();
-    assert_eq!(after.segments[0], claimed);
-    assert_ne!(after.segments[1], before.segments[1]);
-    Ok(())
-}
-
-// A column without statistics can still hold values, as after DELETE removes rows that
-// lack them: append Top-N must not be built from the inserted rows alone.
+// A column without statistics can still hold values, as after DELETE removes a segment that
+// lacks them: append Top-N must not be built from the inserted rows alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_append_top_n_needs_column_statistics() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
     for sql in [
         "set enable_table_snapshot_stats = 1",
+        "set enable_compact_after_write = 0",
         "create table t_top(a int) approx_distinct_columns = '' enable_auto_analyze = 0",
         "insert into t_top select number::int from numbers(100)",
         "alter table t_top add column b int null",
         "alter table t_top set options(analyze_frequency_columns = 'b', analyze_top_n_size = 2)",
-        "insert into t_top select number::int, 1 from numbers(100)",
+        "insert into t_top select number::int + 100, 1 from numbers(100)",
     ] {
         fixture.execute_command(sql).await?;
     }
     // ADD COLUMN gives `b` the statistics of the rows before it: all NULL.
     assert!(has_top_n(&ctx, "t_top", 1).await?);
 
-    // The rows removed from the segment written before ADD COLUMN lack statistics of `b`.
+    // Removes the segment written before ADD COLUMN whole: its summary lacks `b`.
     for sql in [
-        "delete from t_top where b is null and a < 10",
+        "delete from t_top where a < 100",
         "insert into t_top select number::int, 7 from numbers(10)",
     ] {
         fixture.execute_command(sql).await?;
