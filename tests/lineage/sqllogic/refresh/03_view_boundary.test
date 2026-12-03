@@ -26,8 +26,8 @@ DYNAMIC_TABLE default lineage_history_dt other_dt SKIPPED 0 0 0 source table was
 DYNAMIC_TABLE default lineage_history_dt star_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt view_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_legacy legacy_dt DRY_RUN 1 1 0 NULL
-MATERIALIZED_VIEW default lineage_history_mv changed_mv SKIPPED 0 0 0 materialized view is invalid: source table schema was changed; existing lineage kept
 MATERIALIZED_VIEW default lineage_history_legacy legacy_mv DRY_RUN 1 1 0 NULL
+MATERIALIZED_VIEW default lineage_history_mv changed_mv SKIPPED 0 0 0 materialized view is invalid: source table schema was changed; existing lineage kept
 MATERIALIZED_VIEW default lineage_history_mv other_mv SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 VIEW default lineage_history_legacy legacy_view DRY_RUN 1 1 0 NULL
 
@@ -40,8 +40,8 @@ DYNAMIC_TABLE default lineage_history_dt other_dt SKIPPED 0 0 0 source table was
 DYNAMIC_TABLE default lineage_history_dt star_dt SKIPPED 0 0 0 definition output no longer matches the table columns; existing lineage kept
 DYNAMIC_TABLE default lineage_history_dt view_dt SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 DYNAMIC_TABLE default lineage_history_legacy legacy_dt REFRESHED 1 1 0 NULL
-MATERIALIZED_VIEW default lineage_history_mv changed_mv SKIPPED 0 0 0 materialized view is invalid: source table schema was changed; existing lineage kept
 MATERIALIZED_VIEW default lineage_history_legacy legacy_mv REFRESHED 1 1 0 NULL
+MATERIALIZED_VIEW default lineage_history_mv changed_mv SKIPPED 0 0 0 materialized view is invalid: source table schema was changed; existing lineage kept
 MATERIALIZED_VIEW default lineage_history_mv other_mv SKIPPED 0 0 0 source table was dropped or replaced; existing lineage kept
 VIEW default lineage_history_legacy legacy_view REFRESHED 1 1 0 NULL
 
