@@ -530,9 +530,7 @@ async fn query_final_handler(
             .await?
         {
             Some(query) => {
-                let mut response = query
-                    .get_response_state_only()
-                    .map_err(HttpErrorCode::server_error)?;
+                let mut response = query.get_final_response();
                 let encoding = ResponseEncoding {
                     format: query_result_format,
                     arrow_result_version: require_negotiated_arrow_result_version(
@@ -543,8 +541,6 @@ async fn query_final_handler(
                     .map_err(HttpErrorCode::bad_request)?,
                     arrow_features: response.state.arrow_features.clone(),
                 };
-                // it is safe to set these 2 fields to None, because client now check for null/None first.
-                response.session = None;
                 response.state.affect = None;
                 Ok(QueryResponse::from_internal(
                     query_id, response, true, encoding,
@@ -600,9 +596,7 @@ async fn query_state_handler(
                 if let Some(reason) = query.check_closed() {
                     Ok(StateResponse::closed(&query_id, reason.reason).into_response())
                 } else {
-                    let response = query
-                        .get_response_state_only()
-                        .map_err(HttpErrorCode::server_error)?;
+                    let response = query.get_response_state_only();
                     Ok(StateResponse::from_internal(query_id, response).into_response())
                 }
             }

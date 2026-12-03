@@ -16,8 +16,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::Once;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -695,7 +694,7 @@ pub struct HttpQuery {
     client_state: Arc<Mutex<ClientState>>,
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
     last_session_conf: Arc<Mutex<Option<HttpSessionConf>>>,
-    pub(crate) is_txn_mgr_saved: AtomicBool,
+    save_txn_once: Once,
     /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
     saved_result_cache_key: Mutex<String>,
 }
@@ -802,7 +801,7 @@ impl HttpQuery {
             temp_tbl_mgr: session.temp_tbl_mgr().clone(),
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
-            is_txn_mgr_saved: Default::default(),
+            save_txn_once: Once::new(),
             last_session_conf: Default::default(),
             saved_result_cache_key: Default::default(),
         })
@@ -834,17 +833,38 @@ impl HttpQuery {
         })
     }
 
-    pub fn get_response_state_only(&self) -> Result<HttpQueryResponseInternal> {
-        let state = self.get_state();
+    pub fn get_response_state_only(&self) -> HttpQueryResponseInternal {
+        self.state_only_response(self.get_state())
+    }
 
-        Ok(HttpQueryResponseInternal {
+    pub(crate) fn get_final_response(&self) -> HttpQueryResponseInternal {
+        let finalized = self
+            .check_closed()
+            .is_some_and(|closed| closed.reason == CloseReason::Finalized);
+        let executor = self.execute_state.lock();
+        // The client may close a completed query without fetching its remaining pages.
+        if finalized
+            && let ExecuteState::Stopped(stopped) = &executor.state
+            && stopped.reason.is_ok()
+        {
+            let session = &stopped.session_state;
+            let txn_state = session.txn_manager.lock().state();
+            if txn_state == TxnState::Active {
+                self.save_active_txn(session);
+            }
+        }
+        self.state_only_response(executor.get_response_state())
+    }
+
+    fn state_only_response(&self, state: ResponseState) -> HttpQueryResponseInternal {
+        HttpQueryResponseInternal {
             data: None,
             session_id: self.client_session_id.clone().unwrap_or_default(),
             node_id: HttpQueryManager::instance().server_info.id.clone(),
             state,
             session: None,
             result_timeout_secs: self.result_timeout_secs,
-        })
+        }
     }
 
     fn get_state(&self) -> ResponseState {
@@ -894,20 +914,8 @@ impl HttpQuery {
             vec![self.id.clone()],
         );
 
-        if is_stopped
-            && txn_state == TxnState::Active
-            && self
-                .is_txn_mgr_saved
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-        {
-            let timeout = session_state
-                .settings
-                .get_idle_transaction_timeout_secs()
-                .unwrap();
-            HttpQueryManager::instance()
-                .add_txn(self.id.clone(), session_state.txn_manager.clone(), timeout)
-                .await;
+        if is_stopped && txn_state == TxnState::Active {
+            self.save_active_txn(&session_state);
         }
 
         let need_sticky = txn_state == TxnState::Active || has_temp_table;
@@ -925,6 +933,22 @@ impl HttpQuery {
 
             internal: Some(internal),
         })
+    }
+
+    fn save_active_txn(&self, session: &ExecutorSessionState) {
+        // Wait for any concurrent page or final request to publish the transaction.
+        // Once the next statement takes it, retries must not insert it again.
+        self.save_txn_once.call_once(|| {
+            let timeout = session
+                .settings
+                .get_idle_transaction_timeout_secs()
+                .unwrap();
+            HttpQueryManager::instance().add_txn(
+                self.id.clone(),
+                session.txn_manager.clone(),
+                timeout,
+            );
+        });
     }
 
     /// Records the query's result cache key in meta, so that the next request of the session
