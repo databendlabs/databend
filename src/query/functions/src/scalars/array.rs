@@ -32,6 +32,7 @@ use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::SimpleDomainCmp;
@@ -45,6 +46,10 @@ use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
 use databend_common_expression::aggregate::aggregate_function::get_states_layout;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_builder_3_arg;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
@@ -75,6 +80,7 @@ use databend_common_expression::vectorize_1_arg;
 use databend_common_expression::vectorize_2_arg;
 use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
+use databend_common_expression::vectorize_with_builder_2_arg_with_policy;
 use databend_common_expression::vectorize_with_builder_3_arg;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_hashtable::HashtableKeyable;
@@ -261,7 +267,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                             array_len,
                                             col.len()
                                         );
-                                        ctx.set_error(builder.len(), err);
+                                        ctx.set_output_error(len.is_none(), i, err);
                                         offsets.push(offset);
                                         break;
                                     }
@@ -315,69 +321,40 @@ pub fn register(registry: &mut FunctionRegistry) {
         |_, _| 0u8,
     );
 
-    registry.register_2_arg::<NumberType<i64>, NumberType<i64>, ArrayType<NumberType<i64>>, _>(
+    registry.register_passthrough_nullable_2_arg::<
+        NumberType<i64>,
+        NumberType<i64>,
+        ArrayType<NumberType<i64>>,
+        _,
+        _,
+    >(
         "range",
         |_, _, _| FunctionDomain::Full,
-        |start, end, ctx| {
-            const MAX: u64 = 500000000;
-            if start >= end {
-                return vec![].into();
-            }
-            let len = start.abs_diff(end);
-            if len > MAX {
-                // the same behavior as Clickhouse
-                ctx.set_error(
-                    0,
-                    format!(
-                        "the allowed maximum values of range function is {}, but got {}",
-                        MAX, len
-                    ),
-                );
-                return vec![].into();
-            }
-            (start..end).collect()
-        },
+        try_vectorize_with_builder_2_arg::<
+            NumberType<i64>,
+            NumberType<i64>,
+            ArrayType<NumberType<i64>>,
+            _,
+        >(|start, end, output, _| push_range(start, end, 1, output)),
     );
 
-    registry.register_3_arg::<NumberType<i64>, NumberType<i64>, NumberType<i64>, ArrayType<NumberType<i64>>, _, _>(
+    registry.register_passthrough_nullable_3_arg::<
+        NumberType<i64>,
+        NumberType<i64>,
+        NumberType<i64>,
+        ArrayType<NumberType<i64>>,
+        _,
+        _,
+    >(
         "range",
         |_, _, _, _| FunctionDomain::Full,
-        |start, end, step, ctx| {
-            const MAX: u64 = 500000000;
-            if step == 0 {
-                ctx.set_error(
-                    0,
-                    "step cannot be zero".to_string()
-                );
-                return vec![].into();
-            }
-            if (step > 0 && start >= end) || (step < 0 && start <= end) {
-                return vec![].into();
-            }
-            let len = start.abs_diff(end).div_ceil(step.unsigned_abs());
-            if len > MAX {
-                // the same behavior as Clickhouse
-                ctx.set_error(
-                    0,
-                    format!(
-                        "the allowed maximum values of range function is {}, but got {}",
-                        MAX,
-                        len
-                    ),
-                );
-                return vec![].into();
-            }
-            let mut vals = Vec::with_capacity(len as usize);
-            let mut num = start;
-            while (step > 0 && num < end) || (step < 0 && num > end) {
-                vals.push(num);
-                let Some(next) = num.checked_add(step) else {
-                    break;
-                };
-                num = next;
-            }
-            vals.into()
-        },
+        try_vectorize_with_builder_3_arg::<
+            NumberType<i64>,
+            NumberType<i64>,
+            NumberType<i64>,
+            ArrayType<NumberType<i64>>,
+            _,
+        >(|start, end, step, output, _| push_range(start, end, step, output)),
     );
 
     registry.register_1_arg::<ArrayType<GenericType<0>>, NumberType<u64>, _>(
@@ -446,13 +423,8 @@ pub fn register(registry: &mut FunctionRegistry) {
                 }
             )
         },
-        vectorize_with_builder_2_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<0>>, ArrayType<GenericType<0>>>(
-            |lhs, rhs, output, ctx| {
-                if let Some(validity) = &ctx.validity
-                    && !validity.get_bit(output.len()) {
-                        output.commit_row();
-                        return;
-                    }
+        vectorize_with_builder_2_arg_with_policy::<ArrayType<GenericType<0>>, ArrayType<GenericType<0>>, ArrayType<GenericType<0>>>(PartialEvalPolicy::SkipInactiveRows,
+            |lhs, rhs, output, _| {
                 output.builder.append_column(&lhs);
                 output.builder.append_column(&rhs);
                 output.commit_row()
@@ -482,14 +454,8 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<ArrayType<StringType>, StringType, StringType, _, _>(
             "array_to_string",
             |_, _, _| FunctionDomain::Full,
-            vectorize_with_builder_2_arg::<ArrayType<StringType>, StringType, StringType>(
-                |lhs, rhs, output, ctx| {
-                    if let Some(validity) = &ctx.validity
-                        && !validity.get_bit(output.len())
-                    {
-                        output.commit_row();
-                        return;
-                    }
+            vectorize_with_builder_2_arg_with_policy::<ArrayType<StringType>, StringType, StringType>(PartialEvalPolicy::SkipInactiveRows,
+                |lhs, rhs, output, _| {
                     for (i, d) in lhs.iter().enumerate() {
                         if i != 0 {
                             output.put_str(rhs);
@@ -505,13 +471,8 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<ArrayType<NullableType<StringType>>, StringType, StringType, _, _>(
         "array_to_string",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<StringType>>, StringType, StringType>(
-            |lhs, rhs, output, ctx| {
-                if let Some(validity) = &ctx.validity
-                    && !validity.get_bit(output.len()) {
-                        output.commit_row();
-                        return;
-                    }
+        vectorize_with_builder_2_arg_with_policy::<ArrayType<NullableType<StringType>>, StringType, StringType>(PartialEvalPolicy::SkipInactiveRows,
+            |lhs, rhs, output, _| {
                 for (i, d) in lhs.iter().filter(|x| x.is_some()).enumerate() {
                     if i != 0  {
                         output.put_str(rhs);
@@ -1365,7 +1326,7 @@ impl ArrayAggFunctionImpl {
                         Ok(Value::Scalar(builder.build_scalar()))
                     })
                     .unwrap_or_else(|err| {
-                        ctx.set_error(0, err.to_string());
+                        ctx.set_all_error(err.to_string());
                         Value::Scalar(Scalar::default_value(&self.return_type))
                     })
             }
@@ -1495,56 +1456,36 @@ fn register_array_aggr(registry: &mut FunctionRegistry) {
             .typed_1_arg::<VariantType, VariantType>()
             .passthrough_nullable()
             .calc_domain(|_, _| FunctionDomain::MayThrow)
-            .vectorized(vectorize_with_builder_1_arg::<VariantType, VariantType>(
-                |val, output, ctx| {
-                    if let Some(validity) = &ctx.validity
-                        && !validity.get_bit(output.len())
-                    {
-                        output.commit_row();
-                        return;
-                    }
+            .vectorized(try_vectorize_with_row_builder_1_arg::<
+                VariantType,
+                VariantType,
+                String,
+            >(
+                PartialEvalPolicy::SkipInactiveRows,
+                |val, output, _| {
                     let array_val = RawJsonb::new(val);
-                    match array_val.array_values() {
-                        Ok(vals_opt) => {
-                            let vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
-                            let variant_col =
-                                BinaryColumn::from_iter(vals.iter().map(|v| v.as_raw()));
-                            let len = variant_col.len();
-                            let col = BlockEntry::Column(Column::Variant(variant_col));
-                            let sort_desc = vec![SortColumnDescription {
-                                offset: 0,
-                                asc: sort_desc.0,
-                                nulls_first: sort_desc.1,
-                            }];
-                            match DataBlock::sort(&DataBlock::new(vec![col], len), &sort_desc, None)
-                            {
-                                Ok(block) => {
-                                    let sorted_arr =
-                                        block.columns()[0].value().into_column().unwrap();
-                                    let mut sorted_vals = Vec::with_capacity(sorted_arr.len());
-                                    for scalar in sorted_arr.iter() {
-                                        let val = scalar.as_variant().unwrap();
-                                        sorted_vals.push(RawJsonb::new(val));
-                                    }
-                                    match OwnedJsonb::build_array(sorted_vals) {
-                                        Ok(owned_jsonb) => {
-                                            output.put_slice(owned_jsonb.as_ref());
-                                        }
-                                        Err(err) => {
-                                            ctx.set_error(output.len(), err.to_string());
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    ctx.set_error(output.len(), err.to_string());
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            ctx.set_error(output.len(), err.to_string());
-                        }
+                    let vals_opt = array_val.array_values().map_err(|err| err.to_string())?;
+                    let vals = vals_opt.unwrap_or(vec![array_val.to_owned()]);
+                    let variant_col = BinaryColumn::from_iter(vals.iter().map(|v| v.as_raw()));
+                    let len = variant_col.len();
+                    let col = BlockEntry::Column(Column::Variant(variant_col));
+                    let sort_desc = vec![SortColumnDescription {
+                        offset: 0,
+                        asc: sort_desc.0,
+                        nulls_first: sort_desc.1,
+                    }];
+                    let block = DataBlock::sort(&DataBlock::new(vec![col], len), &sort_desc, None)
+                        .map_err(|err| err.to_string())?;
+                    let sorted_arr = block.columns()[0].value().into_column().unwrap();
+                    let mut sorted_vals = Vec::with_capacity(sorted_arr.len());
+                    for scalar in sorted_arr.iter() {
+                        let val = scalar.as_variant().unwrap();
+                        sorted_vals.push(RawJsonb::new(val));
                     }
-                    output.commit_row();
+                    let owned_jsonb =
+                        OwnedJsonb::build_array(sorted_vals).map_err(|err| err.to_string())?;
+                    output.put_slice(owned_jsonb.as_ref());
+                    Ok(())
                 },
             ))
             .register();
@@ -1555,10 +1496,11 @@ fn register_array_aggr(registry: &mut FunctionRegistry) {
             .typed_1_arg::<ArrayType<GenericType<0>>, ArrayType<GenericType<0>>>()
             .passthrough_nullable()
             .calc_domain(|_, _| FunctionDomain::MayThrow)
-            .vectorized(vectorize_with_builder_1_arg::<
+            .vectorized(try_vectorize_with_builder_1_arg::<
                 ArrayType<GenericType<0>>,
                 ArrayType<GenericType<0>>,
-            >(|arr, output, ctx| {
+                _,
+            >(|arr, output, _| {
                 let len = arr.len();
                 let sort_desc = vec![SortColumnDescription {
                     offset: 0,
@@ -1569,13 +1511,53 @@ fn register_array_aggr(registry: &mut FunctionRegistry) {
                     Ok(block) => {
                         let sorted_arr = block.columns()[0].value().into_column().unwrap();
                         output.push(sorted_arr);
+                        Ok(())
                     }
                     Err(err) => {
-                        ctx.set_error(output.len(), err.to_string());
                         output.push_default();
+                        Err(err)
                     }
                 }
             }))
             .register();
     }
+}
+
+/// Pushes the values from `start` up to `end`, exclusive, by `step`, as the `range` function.
+/// The values are written into the output in place, so the largest allowed range holds its values
+/// once.
+fn push_range(
+    start: i64,
+    end: i64,
+    step: i64,
+    output: &mut ArrayColumnBuilder<NumberType<i64>>,
+) -> std::result::Result<(), String> {
+    const MAX: u64 = 500000000;
+    let result = if step == 0 {
+        Err("step cannot be zero".to_string())
+    } else if (step > 0 && start >= end) || (step < 0 && start <= end) {
+        Ok(())
+    } else {
+        let len = start.abs_diff(end).div_ceil(step.unsigned_abs());
+        if len > MAX {
+            // the same behavior as Clickhouse
+            Err(format!(
+                "the allowed maximum values of range function is {}, but got {}",
+                MAX, len
+            ))
+        } else {
+            output.builder.reserve(len as usize);
+            let mut num = start;
+            while (step > 0 && num < end) || (step < 0 && num > end) {
+                output.builder.push(num);
+                let Some(next) = num.checked_add(step) else {
+                    break;
+                };
+                num = next;
+            }
+            Ok(())
+        }
+    };
+    output.commit_row();
+    result
 }

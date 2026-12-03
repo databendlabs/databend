@@ -22,6 +22,7 @@ use std::str::FromStr;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::serialize::read_decimal_with_size;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::ALL_NUMBER_CLASSES;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
@@ -215,10 +216,15 @@ fn register_unary_minus(registry: &mut FunctionRegistry) {
                 registry.register_1_arg::<NumberType<NUM_TYPE>, NumberType<T>, _>(
                     "minus",
                     |_, val| {
-                        FunctionDomain::Domain(SimpleDomain::<T> {
-                            min: -(AsPrimitive::<T>::as_(val.max)),
-                            max: -(AsPrimitive::<T>::as_(val.min)),
-                        })
+                        let min = -(AsPrimitive::<T>::as_(val.max));
+                        let max = -(AsPrimitive::<T>::as_(val.min));
+                        // NaN is the greatest float and its own negation: the negation of a
+                        // domain with a NaN, such as the full domain, is not between the
+                        // negations of its bounds.
+                        if min > max {
+                            return FunctionDomain::Full;
+                        }
+                        FunctionDomain::Domain(SimpleDomain::<T> { min, max })
                     },
                     |a, _| -(AsPrimitive::<T>::as_(a)),
                 );
@@ -318,19 +324,28 @@ fn register_string_to_number(registry: &mut FunctionRegistry) {
                     .typed_1_arg::<StringType, NumberType<DEST_TYPE>>()
                     .passthrough_nullable()
                     .calc_domain(|_, _| FunctionDomain::MayThrow)
-                    .vectorized(vectorize_with_builder_1_arg::<
+                    .vectorized(try_vectorize_with_builder_1_arg::<
                         StringType,
                         NumberType<DEST_TYPE>,
-                    >(move |val, output, ctx| {
-                        match parse_number::<DEST_TYPE>(val, &data_type, ctx.func_ctx.rounding_mode)
-                        {
-                            Ok(new_val) => output.push(new_val),
-                            Err(e) => {
-                                ctx.set_error(output.len(), e);
-                                output.push(DEST_TYPE::default());
-                            }
-                        };
-                    }))
+                        _,
+                    >(
+                        move |val, output, ctx| match parse_number::<
+                        DEST_TYPE,
+                    >(
+                        val,
+                        &data_type,
+                        ctx.func_ctx.rounding_mode,
+                    ) {
+                        Ok(new_val) => {
+                            output.push(new_val);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            output.push(DEST_TYPE::default());
+                            Err(e)
+                        }
+                    }
+                    ))
                     .register();
 
                 let name = format!("try_to_{dest_type}").to_lowercase();
@@ -603,16 +618,17 @@ fn register_lossy_cast<
                 FunctionDomain::Domain(domain)
             }
         })
-        .vectorized(vectorize_with_builder_1_arg::<
+        .vectorized(try_vectorize_with_builder_1_arg::<
             NumberType<SrcType>,
             NumberType<DestType>,
-        >(move |val, output, ctx| {
-            if let Some(new_val) = num_traits::cast::cast(val) {
-                output.push(new_val);
-            } else {
-                ctx.set_error(output.len(), "number overflowed");
+            _,
+        >(move |val, output, _| {
+            let Some(new_val) = num_traits::cast::cast(val) else {
                 output.push(DestType::default());
-            }
+                return Err("number overflowed");
+            };
+            output.push(new_val);
+            Ok(())
         }))
         .register();
 }
