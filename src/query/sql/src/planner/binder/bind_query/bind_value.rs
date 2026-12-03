@@ -22,7 +22,6 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnBuilder;
-use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRefExt;
@@ -649,10 +648,9 @@ pub fn bind_constant_scan(
     }
     let value_schema = DataSchema::new(value_fields);
 
-    // Each VALUES cell is one scalar evaluation, including its cast to the column's common type.
-    let input = DataBlock::empty_with_rows(1);
+    // Each VALUES cell is a constant, including its cast to the column's common type.
     let func_ctx = ctx.get_function_context()?;
-    let evaluator = Evaluator::new(&input, &func_ctx, &BUILTIN_FUNCTIONS);
+    let evaluator = Evaluator::new_constant(&func_ctx, &BUILTIN_FUNCTIONS);
 
     // use values to build columns
     let mut value_columns = Vec::with_capacity(column_scalars.len());

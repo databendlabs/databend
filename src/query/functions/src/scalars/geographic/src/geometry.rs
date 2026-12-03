@@ -15,6 +15,7 @@
 use databend_common_exception::ErrorCode;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::geographic::GeoAggOp;
 use databend_common_expression::geographic::GeometryDifferenceAggOp;
 use databend_common_expression::geographic::GeometryIntersectionAggOp;
@@ -22,6 +23,11 @@ use databend_common_expression::geographic::GeometrySymDifferenceAggOp;
 use databend_common_expression::geographic::GeometryUnionAggOp;
 use databend_common_expression::hilbert_index_from_bounds_slice;
 use databend_common_expression::hilbert_index_from_point;
+use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
+use databend_common_expression::try_vectorize_with_builder_3_arg_with_policy;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_3_arg;
 use databend_common_expression::types::ArrayType;
 use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::BooleanType;
@@ -34,10 +40,8 @@ use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::VariantType;
 use databend_common_expression::types::geometry::GeometryType;
-use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
-use databend_common_expression::vectorize_with_builder_3_arg;
-use databend_common_expression::vectorize_with_builder_4_arg;
+use databend_common_expression::vectorize_with_builder_1_arg_with_policy;
+use databend_common_expression::vectorize_with_builder_4_arg_with_policy;
 use databend_common_io::Axis;
 use databend_common_io::Extremum;
 use databend_common_io::GEOGRAPHY_SRID;
@@ -138,14 +142,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_4_arg::<NumberType<F64>, NumberType<F64>, NumberType<F64>, NumberType<F64>, NumberType<F64>, _, _>(
         "haversine",
         |_, _, _, _, _| FunctionDomain::Full,
-        vectorize_with_builder_4_arg::<NumberType<F64>, NumberType<F64>, NumberType<F64>, NumberType<F64>, NumberType<F64>,>(|lat1, lon1, lat2, lon2, builder, ctx| {
-            let row = builder.len();
-            if let Some(validity) = &ctx.validity {
-                if !validity.get_bit(row) {
-                    builder.push(0_f64.into());
-                    return;
-                }
-            }
+        vectorize_with_builder_4_arg_with_policy::<NumberType<F64>, NumberType<F64>, NumberType<F64>, NumberType<F64>, NumberType<F64>,>(PartialEvalPolicy::SkipInactiveRows, |lat1, lon1, lat2, lon2, builder, _| {
             let p1 = Point::new(lon1, lat1);
             let p2 = Point::new(lon2, lat2);
             let distance = Haversine.distance(p1, p2) * 0.001;
@@ -180,21 +177,14 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<NumberType<F64>, NumberType<F64>, GeometryType, _, _>(
         "st_makegeompoint",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<NumberType<F64>, NumberType<F64>, GeometryType>(
-            |longitude, latitude, builder, ctx| {
-                let row = builder.len();
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(row) {
-                        builder.commit_row();
-                        return;
-                    }
-                }
+        try_vectorize_with_row_builder_2_arg::<NumberType<F64>, NumberType<F64>, GeometryType, _>(PartialEvalPolicy::SkipInactiveRows,
+            |longitude, latitude, builder, _| {
                 let geo = Geometry::from(Point::new(longitude.0, latitude.0));
-                match geo_to_ewkb(geo, None) {
-                    Ok(binary) => builder.put_slice(binary.as_slice()),
-                    Err(e) => ctx.set_error(row, e.to_string()),
+                let result = geo_to_ewkb(geo, None);
+                if let Ok(binary) = &result {
+                    builder.put_slice(binary.as_slice());
                 }
-                builder.commit_row();
+                result.map(|_| ())
             },
         ),
     );
@@ -352,26 +342,18 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<GeometryType, VariantType, _>(
         "st_asgeojson",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<GeometryType, VariantType>(|ewkb, builder, ctx| {
-            let row = builder.len();
-            if let Some(validity) = &ctx.validity {
-                if !validity.get_bit(row) {
-                    builder.commit_row();
-                    return;
-                }
-            }
-
-            let result = ewkb_to_geo(&mut Ewkb(ewkb))
-                .and_then(|(geo, _)| geo_to_json(geo))
-                .and_then(|json| {
-                    parse_owned_jsonb_with_buf(json.as_bytes(), &mut builder.data)
-                        .map_err(|e| ErrorCode::GeometryError(e.to_string()))
-                });
-            if let Err(e) = result {
-                ctx.set_error(row, e.to_string());
-            }
-            builder.commit_row();
-        }),
+        try_vectorize_with_row_builder_1_arg::<GeometryType, VariantType, _>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |ewkb, builder, _| {
+                ewkb_to_geo(&mut Ewkb(ewkb))
+                    .and_then(|(geo, _)| geo_to_json(geo))
+                    .and_then(|json| {
+                        parse_owned_jsonb_with_buf(json.as_bytes(), &mut builder.data)
+                            .map_err(|e| ErrorCode::GeometryError(e.to_string()))
+                    })
+                    .map_err(|e| e.to_string())
+            },
+        ),
     );
 
     geometry_unary_fn::<BinaryType>("st_asewkb", registry, |geo, srid| {
@@ -398,23 +380,15 @@ pub fn register(registry: &mut FunctionRegistry) {
         registry.register_passthrough_nullable_1_arg::<GeometryType, StringType, _>(
             "to_string",
             |_, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_1_arg::<GeometryType, StringType>(|ewkb, builder, ctx| {
-                let row = builder.len();
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(row) {
-                        builder.commit_row();
-                        return;
-                    }
-                }
-
-                match geometry_format(ewkb, ctx.func_ctx.geometry_output_format) {
-                    Ok(data) => builder.put_str(&data),
-                    Err(e) => {
-                        ctx.set_error(row, e.to_string());
-                    }
-                }
-                builder.commit_row();
-            }),
+            try_vectorize_with_row_builder_1_arg::<GeometryType, StringType, String>(
+                PartialEvalPolicy::SkipInactiveRows,
+                |ewkb, builder, ctx| {
+                    let data = geometry_format(ewkb, ctx.func_ctx.geometry_output_format)
+                        .map_err(|e| e.to_string())?;
+                    builder.put_str(&data);
+                    Ok(())
+                },
+            ),
         );
     });
 
@@ -500,16 +474,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<GeometryType, Int32Type, GeometryType, _, _>(
         "st_pointn",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GeometryType, Int32Type, NullableType<GeometryType>>(
-            |ewkb, index, builder, ctx| {
-                let row = builder.len();
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(row) {
-                        builder.push_null();
-                        return;
-                    }
-                }
-
+        try_vectorize_with_builder_2_arg_with_policy::<
+            GeometryType,
+            Int32Type,
+            NullableType<GeometryType>,
+            _,
+        >(
+            PartialEvalPolicy::SkipInactiveRows,
+            |ewkb, index, builder, _| {
                 match ewkb_to_geo(&mut Ewkb(ewkb)).and_then(|(geo, srid)| match geo {
                     Geometry::LineString(line_string) => {
                         let mut points = line_string.points();
@@ -533,10 +505,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         builder.push_null();
                     }
                     Err(e) => {
-                        ctx.set_error(row, e.to_string());
                         builder.push_null();
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -648,33 +621,27 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<GeometryType, GeometryType, Float64Type, BooleanType, _, _>(
         "st_dwithin",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<GeometryType, GeometryType, Float64Type, BooleanType>(
-            move |l_ewkb, r_ewkb, distance, builder, ctx| {
-                let row = builder.len();
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(row) {
-                        builder.push(false);
-                        return;
-                    }
-                }
+        try_vectorize_with_builder_3_arg_with_policy::<GeometryType, GeometryType, Float64Type, BooleanType, _>(PartialEvalPolicy::SkipInactiveRows,
+            move |l_ewkb, r_ewkb, distance, builder, _| {
 
                 match (
                     ewkb_to_geo(&mut Ewkb(l_ewkb)),
                     ewkb_to_geo(&mut Ewkb(r_ewkb)),
                 ) {
                     (Ok((l_geo, l_srid)), Ok((r_geo, r_srid))) => {
-                        if !check_incompatible_srid(l_srid, r_srid, row, ctx) {
+                        if let Err(err) = check_incompatible_srid(l_srid, r_srid) {
                             builder.push(false);
-                            return;
+                            return Err(err);
                         }
                         let is_within = Euclidean.distance_within(&l_geo, &r_geo, distance.0);
                         builder.push(is_within);
                     }
                     (Err(e), _) | (_, Err(e)) => {
-                        ctx.set_error(row, e.to_string());
                         builder.push(false);
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -716,28 +683,16 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<GeometryType, Int32Type, GeometryType, _, _>(
         "st_setsrid",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GeometryType, Int32Type, GeometryType>(
-            |ewkb, srid, builder, ctx| {
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(builder.len()) {
-                        builder.commit_row();
-                        return;
-                    }
-                }
-
-                match Ewkb(ewkb)
+        try_vectorize_with_row_builder_2_arg::<GeometryType, Int32Type, GeometryType, String>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |ewkb, srid, builder, _| {
+                let ewkb = Ewkb(ewkb)
                     .to_geo()
                     .map_err(|e| ErrorCode::GeometryError(e.to_string()))
                     .and_then(|geo| geo_to_ewkb(geo, Some(srid)))
-                {
-                    Ok(ewkb) => {
-                        builder.put_slice(ewkb.as_slice());
-                    }
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
-                    }
-                }
-                builder.commit_row();
+                    .map_err(|e| e.to_string())?;
+                builder.put_slice(ewkb.as_slice());
+                Ok(())
             },
         ),
     );
@@ -745,46 +700,28 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_1_arg::<GeometryType, Int32Type, _>(
         "st_srid",
         |_, _| FunctionDomain::Full,
-        vectorize_with_builder_1_arg::<GeometryType, Int32Type>(|ewkb, output, ctx| {
-            if let Some(validity) = &ctx.validity {
-                if !validity.get_bit(output.len()) {
-                    output.push(0);
-                    return;
-                }
-            }
-
-            let srid = Ewkb(ewkb).srid().unwrap_or(UNKNOWN_SRID);
-            output.push(srid);
-        }),
+        vectorize_with_builder_1_arg_with_policy::<GeometryType, Int32Type>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |ewkb, output, _| {
+                let srid = Ewkb(ewkb).srid().unwrap_or(UNKNOWN_SRID);
+                output.push(srid);
+            },
+        ),
     );
 
     registry.register_passthrough_nullable_2_arg::<GeometryType, Int32Type, GeometryType, _, _>(
         "st_transform",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GeometryType, Int32Type, GeometryType>(
-            |original, to_srid, builder, ctx| {
-                let row = builder.len();
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(row) {
-                        builder.commit_row();
-                        return;
-                    }
-                }
-
+        try_vectorize_with_row_builder_2_arg::<GeometryType, Int32Type, GeometryType, _>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |original, to_srid, builder, _| {
                 let Some(from_srid) = Ewkb(original).srid() else {
-                    ctx.set_error(row, "input geometry must has the correct SRID".to_string());
-                    builder.commit_row();
-                    return;
+                    return Err("input geometry must has the correct SRID".to_string());
                 };
-                match st_transform_impl(original, from_srid, to_srid) {
-                    Ok(data) => {
-                        builder.put_slice(data.as_slice());
-                    }
-                    Err(e) => {
-                        ctx.set_error(row, e.to_string());
-                    }
-                }
-                builder.commit_row();
+                let data =
+                    st_transform_impl(original, from_srid, to_srid).map_err(|e| e.to_string())?;
+                builder.put_slice(data.as_slice());
+                Ok(())
             },
         ),
     );
@@ -793,25 +730,11 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_3_arg::<GeometryType, Int32Type, Int32Type, GeometryType, _, _>(
             "st_transform",
             |_, _, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_3_arg::<GeometryType, Int32Type, Int32Type, GeometryType>(
-                |original, from_srid, to_srid, builder, ctx| {
-                    let row = builder.len();
-                    if let Some(validity) = &ctx.validity {
-                        if !validity.get_bit(row) {
-                            builder.commit_row();
-                            return;
-                        }
-                    }
-
-                    match st_transform_impl(original, from_srid, to_srid) {
-                        Ok(data) => {
-                            builder.put_slice(data.as_slice());
-                        }
-                        Err(e) => {
-                            ctx.set_error(row, e.to_string());
-                        }
-                    }
-                    builder.commit_row();
+            try_vectorize_with_row_builder_3_arg::<GeometryType, Int32Type, Int32Type, GeometryType, String>(PartialEvalPolicy::SkipInactiveRows,
+                |original, from_srid, to_srid, builder, _| {
+                    let data = st_transform_impl(original, from_srid, to_srid).map_err(|e| e.to_string())?;
+                    builder.put_slice(data.as_slice());
+                    Ok(())
                 },
             ),
         );
@@ -835,51 +758,36 @@ pub fn register(registry: &mut FunctionRegistry) {
     >(
         "st_hilbert",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<
+        try_vectorize_with_builder_2_arg_with_policy::<
             GeometryType,
             ArrayType<NumberType<F64>>,
-            NullableType<UInt64Type>,
-        >(|ewkb, bounds, builder, ctx| {
-            let row = builder.len();
-            if let Some(validity) = &ctx.validity {
-                if !validity.get_bit(row) {
-                    builder.push_null();
-                    return;
-                }
-            }
-
+            NullableType<UInt64Type>, _>(PartialEvalPolicy::SkipInactiveRows, |ewkb, bounds, builder, _| {
             let result = Ewkb(ewkb).to_geo().map(|geo| geometry_bbox_center(&geo));
             match result {
                 Ok(Some((x, y))) => match hilbert_index_from_bounds_slice(x, y, &bounds) {
                     Ok(index) => builder.push(index),
                     Err(e) => {
-                        ctx.set_error(row, e.to_string());
                         builder.push_null();
+                        return Err(e.to_string());
                     }
                 },
                 Ok(None) => builder.push_null(),
                 Err(e) => {
-                    ctx.set_error(row, e.to_string());
                     builder.push_null();
+                    return Err(e.to_string());
                 }
             }
+            Ok(())
         }),
     );
 
     registry.register_passthrough_nullable_2_arg::<GeometryType, Float64Type, GeometryType, _, _>(
         "st_simplify",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GeometryType, Float64Type, GeometryType>(
-            |ewkb, tolerance, builder, ctx| {
-                let row = builder.len();
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(row) {
-                        builder.commit_row();
-                        return;
-                    }
-                }
-
-                match ewkb_to_geo(&mut Ewkb(ewkb)).and_then(|(geo, srid)| {
+        try_vectorize_with_row_builder_2_arg::<GeometryType, Float64Type, GeometryType, _>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |ewkb, tolerance, builder, _| {
+                let result = ewkb_to_geo(&mut Ewkb(ewkb)).and_then(|(geo, srid)| {
                     let simplified = match geo {
                         Geometry::LineString(g) => Geometry::LineString(g.simplify(tolerance.0)),
                         Geometry::Polygon(g) => Geometry::Polygon(g.simplify(tolerance.0)),
@@ -899,11 +807,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                         other_geo => other_geo,
                     };
                     geo_to_ewkb(simplified, srid)
-                }) {
-                    Ok(data) => builder.put_slice(data.as_slice()),
-                    Err(e) => ctx.set_error(row, e.to_string()),
+                });
+                if let Ok(data) = &result {
+                    builder.put_slice(data.as_slice());
                 }
-                builder.commit_row();
+                result.map(|_| ())
             },
         ),
     );
@@ -993,25 +901,21 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<GeometryType, Float64Type, GeometryType, _, _>(
         "st_buffer",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<GeometryType, Float64Type, NullableType<GeometryType>>(
-            |ewkb, distance, builder, ctx| {
-                let row = builder.len();
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(row) {
-                        builder.push_null();
-                        return;
-                    }
-                }
-
+        try_vectorize_with_builder_2_arg_with_policy::<
+            GeometryType,
+            Float64Type,
+            NullableType<GeometryType>,
+            _,
+        >(
+            PartialEvalPolicy::SkipInactiveRows,
+            |ewkb, distance, builder, _| {
                 match ewkb_to_geo(&mut Ewkb(ewkb)) {
                     Ok((geo, srid)) => {
                         if matches!(geo, Geometry::GeometryCollection(_)) {
-                            ctx.set_error(
-                                row,
-                                "ST_BUFFER is not supported for GeometryCollection".to_string(),
-                            );
                             builder.push_null();
-                            return;
+                            return Err(
+                                "ST_BUFFER is not supported for GeometryCollection".to_string()
+                            );
                         }
 
                         let effective = match &geo {
@@ -1033,33 +937,34 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 Some(mp) => match geo_to_ewkb(Geometry::MultiPolygon(mp), srid) {
                                     Ok(data) => builder.push(data.as_slice()),
                                     Err(e) => {
-                                        ctx.set_error(row, e.to_string());
                                         builder.push_null();
+                                        return Err(e.to_string());
                                     }
                                 },
                                 None => builder.push_null(),
                             }
-                            return;
+                            return Ok(());
                         }
 
                         let buffered = geo.buffer_with_style(BufferStyle::new(effective));
                         if buffered.0.is_empty() {
                             builder.push_null();
-                            return;
+                            return Ok(());
                         }
                         match geo_to_ewkb(Geometry::MultiPolygon(buffered), srid) {
                             Ok(data) => builder.push(data.as_slice()),
                             Err(e) => {
-                                ctx.set_error(row, e.to_string());
                                 builder.push_null();
+                                return Err(e.to_string());
                             }
                         }
                     }
                     Err(e) => {
-                        ctx.set_error(row, e.to_string());
                         builder.push_null();
+                        return Err(e.to_string());
                     }
                 }
+                Ok(())
             },
         ),
     )

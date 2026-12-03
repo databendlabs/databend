@@ -18,7 +18,6 @@ use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
-use databend_common_expression::EvalContext;
 use databend_common_expression::Function;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionEval;
@@ -29,6 +28,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArrayType;
 use databend_common_expression::types::Buffer;
@@ -43,7 +43,6 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::VectorDataType;
 use databend_common_expression::types::VectorScalarRef;
-use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_vector::cosine_distance;
 use databend_common_vector::cosine_distance_64;
 use databend_common_vector::inner_product;
@@ -60,9 +59,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type, _, _>(
         "cosine_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type>(
-            |lhs, rhs, output, ctx| {
-                calculate_array_distance(lhs, rhs, output, ctx, cosine_distance);
+        try_vectorize_with_builder_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type, _>(
+            |lhs, rhs, output, _| {
+                calculate_array_distance(lhs, rhs, output, cosine_distance)
             }
         ),
     );
@@ -70,14 +69,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type, _, _>(
         "cosine_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type>(
-            |lhs, rhs, output, ctx| {
+        try_vectorize_with_builder_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type, _>(
+            |lhs, rhs, output, _| {
                 if lhs.validity().null_count() > 0 || rhs.validity().null_count() > 0 {
-                    ctx.set_error(output.len(), "Vector contain null values");
                     output.push(F32::from(0.0));
-                    return;
+                    return Err("Vector contain null values".to_string());
                 }
-                calculate_array_distance(lhs.destructure().0, rhs.destructure().0, output, ctx, cosine_distance);
+                calculate_array_distance(lhs.destructure().0, rhs.destructure().0, output, cosine_distance)
             }
         ),
     );
@@ -85,9 +83,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type, _, _>(
         "l1_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type>(
-            |lhs, rhs, output, ctx| {
-                calculate_array_distance(lhs, rhs, output, ctx, l1_distance);
+        try_vectorize_with_builder_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type, _>(
+            |lhs, rhs, output, _| {
+                calculate_array_distance(lhs, rhs, output, l1_distance)
             }
         ),
     );
@@ -95,14 +93,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type, _, _>(
         "l1_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type>(
-            |lhs, rhs, output, ctx| {
+        try_vectorize_with_builder_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type, _>(
+            |lhs, rhs, output, _| {
                 if lhs.validity().null_count() > 0 || rhs.validity().null_count() > 0 {
-                    ctx.set_error(output.len(), "Vector contain null values");
                     output.push(F32::from(0.0));
-                    return;
+                    return Err("Vector contain null values".to_string());
                 }
-                calculate_array_distance(lhs.destructure().0, rhs.destructure().0, output, ctx, l1_distance);
+                calculate_array_distance(lhs.destructure().0, rhs.destructure().0, output, l1_distance)
             }
         ),
     );
@@ -112,9 +109,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type, _, _>(
         "l2_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type>(
-            |lhs, rhs, output, ctx| {
-                calculate_array_distance(lhs, rhs, output, ctx, l2_distance);
+        try_vectorize_with_builder_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type, _>(
+            |lhs, rhs, output, _| {
+                calculate_array_distance(lhs, rhs, output, l2_distance)
             }
         ),
     );
@@ -122,14 +119,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type, _, _>(
         "l2_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type>(
-            |lhs, rhs, output, ctx| {
+        try_vectorize_with_builder_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type, _>(
+            |lhs, rhs, output, _| {
                 if lhs.validity().null_count() > 0 || rhs.validity().null_count() > 0 {
-                    ctx.set_error(output.len(), "Vector contain null values");
                     output.push(F32::from(0.0));
-                    return;
+                    return Err("Vector contain null values".to_string());
                 }
-                calculate_array_distance(lhs.destructure().0, rhs.destructure().0, output, ctx, l2_distance);
+                calculate_array_distance(lhs.destructure().0, rhs.destructure().0, output, l2_distance)
             }
         ),
     );
@@ -137,9 +133,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type, _, _>(
         "inner_product",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type>(
-            |lhs, rhs, output, ctx| {
-                calculate_array_distance(lhs, rhs, output, ctx, inner_product);
+        try_vectorize_with_builder_2_arg::<ArrayType<Float32Type>, ArrayType<Float32Type>, Float32Type, _>(
+            |lhs, rhs, output, _| {
+                calculate_array_distance(lhs, rhs, output, inner_product)
             }
         ),
     );
@@ -147,14 +143,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type, _, _>(
         "inner_product",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type>(
-            |lhs, rhs, output, ctx| {
+        try_vectorize_with_builder_2_arg::<ArrayType<NullableType<Float32Type>>, ArrayType<NullableType<Float32Type>>, Float32Type, _>(
+            |lhs, rhs, output, _| {
                 if lhs.validity().null_count() > 0 || rhs.validity().null_count() > 0 {
-                    ctx.set_error(output.len(), "Vector contain null values");
                     output.push(F32::from(0.0));
-                    return;
+                    return Err("Vector contain null values".to_string());
                 }
-                calculate_array_distance(lhs.destructure().0, rhs.destructure().0, output, ctx, inner_product);
+                calculate_array_distance(lhs.destructure().0, rhs.destructure().0, output, inner_product)
             }
         ),
     );
@@ -162,9 +157,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type, _, _>(
         "cosine_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type>(
-            |lhs, rhs, output, ctx| {
-                calculate_array_distance_64(lhs, rhs, output, ctx, cosine_distance_64);
+        try_vectorize_with_builder_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type, _>(
+            |lhs, rhs, output, _| {
+                calculate_array_distance_64(lhs, rhs, output, cosine_distance_64)
             }
         ),
     );
@@ -172,14 +167,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type, _, _>(
         "cosine_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type>(
-            |lhs, rhs, output, ctx| {
+        try_vectorize_with_builder_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type, _>(
+            |lhs, rhs, output, _| {
                 if lhs.validity().null_count() > 0 || rhs.validity().null_count() > 0 {
-                    ctx.set_error(output.len(), "Vector contain null values");
                     output.push(F64::from(0.0));
-                    return;
+                    return Err("Vector contain null values".to_string());
                 }
-                calculate_array_distance_64(lhs.destructure().0, rhs.destructure().0, output, ctx, cosine_distance_64);
+                calculate_array_distance_64(lhs.destructure().0, rhs.destructure().0, output, cosine_distance_64)
             }
         ),
     );
@@ -187,9 +181,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type, _, _>(
         "l1_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type>(
-            |lhs, rhs, output, ctx| {
-                calculate_array_distance_64(lhs, rhs, output, ctx, l1_distance_64);
+        try_vectorize_with_builder_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type, _>(
+            |lhs, rhs, output, _| {
+                calculate_array_distance_64(lhs, rhs, output, l1_distance_64)
             }
         ),
     );
@@ -197,14 +191,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type, _, _>(
         "l1_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type>(
-            |lhs, rhs, output, ctx| {
+        try_vectorize_with_builder_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type, _>(
+            |lhs, rhs, output, _| {
                 if lhs.validity().null_count() > 0 || rhs.validity().null_count() > 0 {
-                    ctx.set_error(output.len(), "Vector contain null values");
                     output.push(F64::from(0.0));
-                    return;
+                    return Err("Vector contain null values".to_string());
                 }
-                calculate_array_distance_64(lhs.destructure().0, rhs.destructure().0, output, ctx, l1_distance_64);
+                calculate_array_distance_64(lhs.destructure().0, rhs.destructure().0, output, l1_distance_64)
             }
         ),
     );
@@ -212,9 +205,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type, _, _>(
         "l2_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type>(
-            |lhs, rhs, output, ctx| {
-                calculate_array_distance_64(lhs, rhs, output, ctx, l2_distance_64);
+        try_vectorize_with_builder_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type, _>(
+            |lhs, rhs, output, _| {
+                calculate_array_distance_64(lhs, rhs, output, l2_distance_64)
             }
         ),
     );
@@ -222,14 +215,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type, _, _>(
         "l2_distance",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type>(
-            |lhs, rhs, output, ctx| {
+        try_vectorize_with_builder_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type, _>(
+            |lhs, rhs, output, _| {
                 if lhs.validity().null_count() > 0 || rhs.validity().null_count() > 0 {
-                    ctx.set_error(output.len(), "Vector contain null values");
                     output.push(F64::from(0.0));
-                    return;
+                    return Err("Vector contain null values".to_string());
                 }
-                calculate_array_distance_64(lhs.destructure().0, rhs.destructure().0, output, ctx, l2_distance_64);
+                calculate_array_distance_64(lhs.destructure().0, rhs.destructure().0, output, l2_distance_64)
             }
         ),
     );
@@ -237,9 +229,9 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type, _, _>(
         "inner_product",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type>(
-            |lhs, rhs, output, ctx| {
-                calculate_array_distance_64(lhs, rhs, output, ctx, inner_product_64);
+        try_vectorize_with_builder_2_arg::<ArrayType<Float64Type>, ArrayType<Float64Type>, Float64Type, _>(
+            |lhs, rhs, output, _| {
+                calculate_array_distance_64(lhs, rhs, output, inner_product_64)
             }
         ),
     );
@@ -247,14 +239,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type, _, _>(
         "inner_product",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type>(
-            |lhs, rhs, output, ctx| {
+        try_vectorize_with_builder_2_arg::<ArrayType<NullableType<Float64Type>>, ArrayType<NullableType<Float64Type>>, Float64Type, _>(
+            |lhs, rhs, output, _| {
                 if lhs.validity().null_count() > 0 || rhs.validity().null_count() > 0 {
-                    ctx.set_error(output.len(), "Vector contain null values");
                     output.push(F64::from(0.0));
-                    return;
+                    return Err("Vector contain null values".to_string());
                 }
-                calculate_array_distance_64(lhs.destructure().0, rhs.destructure().0, output, ctx, inner_product_64);
+                calculate_array_distance_64(lhs.destructure().0, rhs.destructure().0, output, inner_product_64)
             }
         ),
     );
@@ -572,9 +563,9 @@ fn calculate_array_distance<F>(
     lhs: Buffer<F32>,
     rhs: Buffer<F32>,
     output: &mut Vec<F32>,
-    ctx: &mut EvalContext,
     distance_fn: F,
-) where
+) -> std::result::Result<(), String>
+where
     F: Fn(&[f32], &[f32]) -> Result<f32>,
 {
     let l = unsafe { std::mem::transmute::<Buffer<F32>, Buffer<f32>>(lhs) };
@@ -583,10 +574,11 @@ fn calculate_array_distance<F>(
     match distance_fn(l.as_slice(), r.as_slice()) {
         Ok(dist) => {
             output.push(F32::from(dist));
+            Ok(())
         }
         Err(err) => {
-            ctx.set_error(output.len(), err.to_string());
             output.push(F32::from(0.0));
+            Err(err.to_string())
         }
     }
 }
@@ -595,9 +587,9 @@ fn calculate_array_distance_64<F>(
     lhs: Buffer<F64>,
     rhs: Buffer<F64>,
     output: &mut Vec<F64>,
-    ctx: &mut EvalContext,
     distance_fn: F,
-) where
+) -> std::result::Result<(), String>
+where
     F: Fn(&[f64], &[f64]) -> Result<f64>,
 {
     let l = unsafe { std::mem::transmute::<Buffer<F64>, Buffer<f64>>(lhs) };
@@ -606,10 +598,11 @@ fn calculate_array_distance_64<F>(
     match distance_fn(l.as_slice(), r.as_slice()) {
         Ok(dist) => {
             output.push(F64::from(dist));
+            Ok(())
         }
         Err(err) => {
-            ctx.set_error(output.len(), err.to_string());
             output.push(F64::from(0.0));
+            Err(err.to_string())
         }
     }
 }

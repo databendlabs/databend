@@ -52,6 +52,7 @@ pub(super) fn calculate_monotonicity_domain(
     argument_type: &DataType,
     domain: &Domain,
     generics: &[DataType],
+    name: &str,
     eval: &dyn ScalarFunction,
 ) -> Option<Domain> {
     let (value_domain, has_null) = match domain {
@@ -89,7 +90,7 @@ pub(super) fn calculate_monotonicity_domain(
     }
 
     let input = Value::Column(builder.build());
-    let result = eval.eval(&[input], &mut ctx);
+    let result = ctx.call_function(eval, name, &[input]);
 
     if result.is_scalar() {
         return None;

@@ -31,7 +31,6 @@ use crate::FunctionEval;
 use crate::FunctionRegistry;
 use crate::Scalar;
 use crate::Value;
-use crate::block::DataBlock;
 use crate::cast_plan::CastCall;
 use crate::cast_plan::CastPlan;
 use crate::cast_plan::CastStep;
@@ -278,8 +277,7 @@ impl FoldRules {
         dest_type: &DataType,
         value: Scalar,
     ) -> (NullableDomain<AnyType>, bool) {
-        let block = DataBlock::empty_with_rows(1);
-        let evaluator = Evaluator::new(&block, func_ctx, fn_registry);
+        let evaluator = Evaluator::new_constant(func_ctx, fn_registry);
         let (value, may_fail) = match evaluator.run_cast_call(call, value) {
             Some(Scalar::Null) => (None, false),
             Some(value) => (Some(value.as_ref().domain(dest_type)), false),
@@ -306,8 +304,7 @@ impl FoldRules {
         if needs_input(expr) {
             return None;
         }
-        let block = DataBlock::empty_with_rows(1);
-        let evaluator = Evaluator::new(&block, func_ctx, fn_registry);
+        let evaluator = Evaluator::new_constant(func_ctx, fn_registry);
         let projected;
         let expr: &Expr = match (expr as &dyn Any).downcast_ref() {
             Some(expr) => expr,
@@ -369,6 +366,7 @@ impl FoldRules {
                 first_arg_type?,
                 arg_domains.first()?,
                 generics,
+                &function.signature.name,
                 eval.as_ref(),
             ),
             (FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_), _) => None,

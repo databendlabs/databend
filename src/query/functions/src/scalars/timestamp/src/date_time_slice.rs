@@ -17,12 +17,12 @@ use chrono_tz::Tz;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_4_arg;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::number::UInt64Type;
 use databend_common_expression::types::timestamp::MICROS_PER_SEC;
-use databend_common_expression::vectorize_with_builder_4_arg;
 use databend_common_timezone::components_from_timestamp;
 use databend_common_timezone::fast_utc_from_local;
 
@@ -281,7 +281,7 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
                 }
                 return Value::Column(output.into());
             }
-            vectorize_with_builder_4_arg::<DateType, UInt64Type, StringType, StringType, DateType>(
+            try_vectorize_with_builder_4_arg::<DateType, UInt64Type, StringType, StringType, DateType, _>(
                 |date, slice_length, start_or_end, part, output, ctx| {
                     let result = SliceSpec::new(
                         slice_length,
@@ -291,13 +291,8 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
                         true,
                     )
                     .and_then(|spec| time_slice_date(date, spec));
-                    match result {
-                        Ok(value) => output.push(value),
-                        Err(error) => {
-                            ctx.set_error(output.len(), error);
-                            output.push(0);
-                        }
-                    }
+                    output.push(*result.as_ref().unwrap_or(&0));
+                    result.map(|_| ())
                 },
             )(date, slice_length, start_or_end, part, ctx)
         },
@@ -323,7 +318,7 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
                 }
                 return Value::Column(output.into());
             }
-            vectorize_with_builder_4_arg::<TimestampType, UInt64Type, StringType, StringType, TimestampType>(
+            try_vectorize_with_builder_4_arg::<TimestampType, UInt64Type, StringType, StringType, TimestampType, _>(
                 |ts, slice_length, start_or_end, part, output, ctx| {
                     let result = SliceSpec::new(
                         slice_length,
@@ -333,13 +328,8 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
                         false,
                     )
                     .and_then(|spec| time_slice_timestamp(ts, spec, &ctx.func_ctx.tz));
-                    match result {
-                        Ok(value) => output.push(value),
-                        Err(error) => {
-                            ctx.set_error(output.len(), error);
-                            output.push(0);
-                        }
-                    }
+                    output.push(*result.as_ref().unwrap_or(&0));
+                    result.map(|_| ())
                 },
             )(ts, slice_length, start_or_end, part, ctx)
         },
