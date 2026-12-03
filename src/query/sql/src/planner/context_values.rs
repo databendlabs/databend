@@ -17,46 +17,50 @@
 //! they store by these values.
 
 use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::types::date::date_to_string;
 use itertools::Itertools;
 
 /// The value of each dependency of `deps` for the query of `ctx`, in the order of
 /// `ContextDeps::iter`.
-pub(crate) async fn resolve_context_values(
+pub async fn resolve_context_values(
     ctx: &dyn TableContext,
     deps: ContextDeps,
 ) -> Result<Vec<String>> {
     let mut values = Vec::new();
-    for (dep, _) in deps.iter() {
+    for dep in deps.iter() {
         values.push(resolve_context_value(ctx, dep).await?);
     }
     Ok(values)
 }
 
-async fn resolve_context_value(ctx: &dyn TableContext, dep: ContextDeps) -> Result<String> {
+async fn resolve_context_value(ctx: &dyn TableContext, dep: ContextDep) -> Result<String> {
     let value = match dep {
-        ContextDeps::CURRENT_DATE => date_to_string(ctx.get_function_context()?.today()),
-        ContextDeps::TIMEZONE => ctx.get_settings().get_timezone()?,
-        ContextDeps::CURRENT_CATALOG => ctx.get_current_catalog(),
-        ContextDeps::CURRENT_DATABASE => ctx.get_current_database(),
-        ContextDeps::VERSION => ctx.get_fuse_version(),
-        ContextDeps::CONNECTION_ID => ctx.get_connection_id(),
-        ContextDeps::CLIENT_SESSION_ID => ctx.get_current_client_session_id().unwrap_or_default(),
-        ContextDeps::VARIABLES => ctx
-            .get_all_variables()
-            .into_iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .sorted()
-            .join(","),
-        ContextDeps::CURRENT_USER => ctx.get_current_user()?.identity().display().to_string(),
-        ContextDeps::CURRENT_ROLE => ctx
+        ContextDep::CurrentDate => date_to_string(ctx.get_function_context()?.today()),
+        ContextDep::Timezone => ctx.get_settings().get_timezone()?,
+        ContextDep::CurrentCatalog => ctx.get_current_catalog(),
+        ContextDep::CurrentDatabase => ctx.get_current_database(),
+        ContextDep::Version => ctx.get_fuse_version(),
+        ContextDep::ConnectionId => ctx.get_connection_id(),
+        ContextDep::ClientSessionId => ctx.get_current_client_session_id().unwrap_or_default(),
+        ContextDep::Variables => {
+            // The debug form tells the type of each value, e.g. a date from its text, and
+            // escapes strings, so that distinct variables get distinct values.
+            let variables = ctx
+                .get_all_variables()
+                .into_iter()
+                .sorted_by(|a, b| a.0.cmp(&b.0))
+                .collect::<Vec<_>>();
+            format!("{variables:?}")
+        }
+        ContextDep::CurrentUser => ctx.get_current_user()?.identity().display().to_string(),
+        ContextDep::CurrentRole => ctx
             .get_current_role()
             .map(|role| role.name)
             .unwrap_or_default(),
-        ContextDeps::EFFECTIVE_ROLES => {
+        ContextDep::EffectiveRoles => {
             // `current_secondary_roles()` also shows whether all secondary roles are in effect.
             let roles = ctx
                 .get_all_effective_roles()
@@ -71,19 +75,14 @@ async fn resolve_context_value(ctx: &dyn TableContext, dep: ContextDeps) -> Resu
             };
             format!("{roles};secondary:{secondary}")
         }
-        ContextDeps::AVAILABLE_ROLES => ctx
+        ContextDep::AvailableRoles => ctx
             .get_all_available_roles()
             .await?
             .into_iter()
             .map(|role| role.name)
             .sorted()
             .join(","),
-        ContextDeps::TENANT => ctx.get_tenant().tenant_name().to_string(),
-        _ => {
-            return Err(ErrorCode::Internal(format!(
-                "no value is resolved for the query context {dep:?}"
-            )));
-        }
+        ContextDep::Tenant => ctx.get_tenant().tenant_name().to_string(),
     };
     Ok(value)
 }

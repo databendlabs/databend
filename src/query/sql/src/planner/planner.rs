@@ -435,7 +435,7 @@ impl Planner {
             }
             Err(err) => {
                 // Neither cache can be keyed by the context, so neither may reuse the plan.
-                info!("Query context of the plan cannot be resolved for caches: {err}");
+                warn!("Query context of the plan cannot be resolved for caches: {err}");
                 self.ctx.result_cache_state().set_cacheable(false);
             }
         }
@@ -453,9 +453,9 @@ impl Planner {
     /// or a user name, is listed by its digest.
     fn key_result_cache_by_context(&self, context_deps: ContextDeps, context_values: &[String]) {
         let result_cache_state = self.ctx.result_cache_state();
-        for ((_, name), value) in context_deps.iter().zip(context_values) {
+        for (dep, value) in context_deps.iter().zip(context_values) {
             let digest = Sha256::digest(value.as_bytes());
-            result_cache_state.add_cache_key_extra(format!("{name}:{digest:x}"));
+            result_cache_state.add_cache_key_extra(format!("{}:{digest:x}", dep.name()));
         }
     }
 

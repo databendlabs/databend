@@ -1438,8 +1438,8 @@ impl Display for FunctionProperty {
         if self.non_deterministic {
             properties.push("non_deterministic".to_string());
         }
-        for (_, name) in self.context_deps.iter() {
-            properties.push(format!("depends_on_{name}"));
+        for dep in self.context_deps.iter() {
+            properties.push(format!("depends_on_{}", dep.name()));
         }
         if self.depends_on_other_rows {
             properties.push("depends_on_other_rows".to_string());

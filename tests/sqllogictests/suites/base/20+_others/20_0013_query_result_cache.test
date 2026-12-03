@@ -412,7 +412,8 @@ statement ok
 SET enable_query_result_cache = 0;
 
 # A query calling functions that depend only on the current date, such as today(), is cached
-# for that date: the date is part of the cache key.
+# for that date in its time zone: both are part of the cache key. The checks below hold even if
+# the date changes between two queries.
 
 statement ok
 CREATE TABLE t_current_date (a INT);
@@ -431,25 +432,33 @@ SELECT count(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AN
 ----
 2
 
-# The second run reuses the cached plan, which must restore the date of the cache key.
+# The second run reuses the cached plan, which must restore the cache key of the date.
 query I
 SELECT count(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
 ----
 2
 
-query T
-EXPLAIN SELECT count(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
-----
-ReadQueryResultCache
-├── SQL: SELECT COUNT(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date() > '2020-01-01'
-├── Number of rows: 1
-└── Result size: 8
-
-# The cached result is keyed by the digest of the date.
 query B
-SELECT count() > 0 FROM system.query_cache WHERE cache_key_extras = 'current_date:' || sha2(today()::STRING, 256);
+SELECT count() > 0 FROM system.query_cache WHERE cache_key_extras LIKE 'current_date:%, timezone:%';
 ----
 1
+
+# Midnight of the current date is another instant in another time zone.
+query II
+SELECT to_unix_timestamp(today()::TIMESTAMP) % 86400, count(*) FROM t_current_date;
+----
+0 3
+
+statement ok
+SET timezone = 'Asia/Shanghai';
+
+query II
+SELECT to_unix_timestamp(today()::TIMESTAMP) % 86400, count(*) FROM t_current_date;
+----
+57600 3
+
+statement ok
+UNSET timezone;
 
 # A result that holds a value of the query context, such as a session variable, the time
 # zone or the current database, is reused only by a query with the same context.

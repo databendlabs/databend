@@ -1,3 +1,4 @@
+use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::TableDataType;
@@ -279,28 +280,33 @@ async fn test_binding_records_query_context() -> Result<()> {
     let settings = Settings::create(Tenant::new_literal("default"));
     // A value that differs for every query makes the result uncacheable. A value taken from
     // the query context is recorded with that context, through calls, casts and conversions
-    // to its own type over it.
+    // to its own type over it. The current date is a date in the session time zone.
+    let date = ContextDep::CurrentDate | ContextDep::Timezone;
     for (sql, uncacheable, deps) in [
-        ("rand() < 2", true, ContextDeps::NONE),
-        ("number + 1", false, ContextDeps::NONE),
-        ("today() - 1", false, ContextDeps::CURRENT_DATE),
-        ("current_date", false, ContextDeps::CURRENT_DATE),
-        ("yesterday() < tomorrow()", false, ContextDeps::CURRENT_DATE),
-        ("CAST(today() AS STRING)", false, ContextDeps::CURRENT_DATE),
-        ("to_date(today())", false, ContextDeps::CURRENT_DATE),
-        ("today() < to_date(now())", true, ContextDeps::CURRENT_DATE),
+        ("rand() < 2", true, ContextDeps::EMPTY),
+        ("number + 1", false, ContextDeps::EMPTY),
+        ("today() - 1", false, date),
+        ("current_date", false, date),
+        ("yesterday() < tomorrow()", false, date),
+        ("CAST(today() AS STRING)", false, date),
+        ("to_date(today())", false, date),
+        ("today() < to_date(now())", true, date),
         (
             "concat(current_user(), database())",
             false,
-            ContextDeps::CURRENT_USER | ContextDeps::CURRENT_DATABASE,
+            ContextDep::CurrentUser | ContextDep::CurrentDatabase,
         ),
         (
             "is_role_in_session('analyst')",
             false,
-            ContextDeps::EFFECTIVE_ROLES,
+            ContextDep::EffectiveRoles.into(),
         ),
-        ("timezone() = 'UTC'", false, ContextDeps::TIMEZONE),
-        ("getvariable('v') IS NULL", false, ContextDeps::VARIABLES),
+        ("timezone() = 'UTC'", false, ContextDep::Timezone.into()),
+        (
+            "getvariable('v') IS NULL",
+            false,
+            ContextDep::Variables.into(),
+        ),
     ] {
         let mut adapter = TestTypeCheckAdapter::new(settings.clone());
         adapter.func_ctx.query_specific_values = QuerySpecificValues::tracked();

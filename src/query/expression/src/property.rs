@@ -97,9 +97,9 @@ impl FunctionProperty {
     }
 
     /// The function is non-deterministic only through `deps`, see `context_deps`.
-    pub fn depends_on(mut self, deps: ContextDeps) -> Self {
+    pub fn depends_on(mut self, deps: impl Into<ContextDeps>) -> Self {
         self.non_deterministic = true;
-        self.context_deps = deps;
+        self.context_deps = deps.into();
         self
     }
 
@@ -133,7 +133,7 @@ impl Default for FunctionProperty {
     fn default() -> Self {
         FunctionProperty {
             non_deterministic: false,
-            context_deps: ContextDeps::NONE,
+            context_deps: ContextDeps::EMPTY,
             depends_on_other_rows: false,
             dictionary_eval: false,
             monotonicity: false,

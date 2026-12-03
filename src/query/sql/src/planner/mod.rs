@@ -40,6 +40,7 @@ pub use binder::ScalarBinder;
 pub use binder::SelectBuilder;
 pub use binder::Visibility;
 pub use binder::parse_result_scan_args;
+pub use context_values::resolve_context_values;
 pub use execution::*;
 pub use expression::*;
 pub use format::*;

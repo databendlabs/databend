@@ -179,7 +179,7 @@ pub struct FunctionContext {
 pub struct QuerySpecificValues(Option<Arc<AtomicU32>>);
 
 impl QuerySpecificValues {
-    /// Outside the bits of `ContextDeps`.
+    /// Outside the bits of `ContextDep`.
     const QUERY: u32 = 1 << 31;
 
     pub fn tracked() -> Self {
@@ -192,8 +192,8 @@ impl QuerySpecificValues {
     }
 
     /// Records that a value depending on `deps` was computed or bound.
-    pub fn record_deps(&self, deps: ContextDeps) {
-        self.set(deps.bits());
+    pub fn record_deps(&self, deps: impl Into<ContextDeps>) {
+        self.set(deps.into().bits());
     }
 
     /// Whether a value valid only for this query was computed.
@@ -203,7 +203,7 @@ impl QuerySpecificValues {
 
     /// The context the recorded values depend on.
     pub fn deps(&self) -> ContextDeps {
-        ContextDeps::from_bits(self.get() & !Self::QUERY)
+        ContextDeps::from_bits_truncate(self.get() & !Self::QUERY)
     }
 
     fn set(&self, bits: u32) {

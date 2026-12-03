@@ -12,11 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+use std::time::UNIX_EPOCH;
+
 use databend_common_exception::Result;
+use databend_common_expression::ContextDeps;
+use databend_common_expression::DataBlock;
+use databend_common_expression::Scalar;
 use databend_common_sql::Planner;
 use databend_common_sql::plans::Plan;
+use databend_common_sql::resolve_context_values;
+use databend_common_version::BUILD_INFO;
+use databend_query::sessions::TableContextCluster;
 use databend_query::test_kits::ClusterDescriptor;
 use databend_query::test_kits::TestFixture;
+use databend_query::test_kits::execute_query;
+use futures_util::TryStreamExt;
 
 /// Plans `sql` on a cluster of `nodes`, the first of them local, and tells whether the plan is
 /// distributed.
@@ -64,5 +75,56 @@ async fn test_planner_cache_keeps_distributed_and_local_plans_apart() -> Result<
     let sql = format!("SELECT count(*) FROM {db}.t WHERE n > 1");
     assert!(!plans_distributed(&fixture, &single_node, &sql).await?);
     assert!(plans_distributed(&fixture, &cluster, &sql).await?);
+    Ok(())
+}
+
+// A plan that holds the value of `today()` is reused only on the date it was planned on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_planner_cache_reuses_plans_of_today_only_on_their_date() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    fixture
+        .execute_command(&format!("CREATE TABLE {db}.t (n INT)"))
+        .await?;
+    fixture
+        .execute_command(&format!("INSERT INTO {db}.t VALUES (1)"))
+        .await?;
+    let cluster = fixture.new_query_ctx().await?.get_cluster();
+
+    // `VALUES` is evaluated while planning, so the plan holds the date.
+    let sql = format!("SELECT d::STRING FROM {db}.t, (VALUES (today())) AS v(d)");
+    // 2024-10-04 01:00:00 UTC.
+    let start = UNIX_EPOCH + Duration::from_secs(20_000 * 86_400 + 3_600);
+    for (hours_later, today) in [(0, "2024-10-04"), (1, "2024-10-04"), (24, "2024-10-05")] {
+        let ctx = fixture
+            .default_session()
+            .create_query_context_with_cluster(
+                cluster.clone(),
+                &BUILD_INFO,
+                Some(start + Duration::from_secs(hours_later * 3_600)),
+            )?;
+        let blocks = execute_query(ctx, &sql)
+            .await?
+            .try_collect::<Vec<DataBlock>>()
+            .await?;
+        let block = DataBlock::concat(&blocks)?;
+        assert_eq!(
+            block.columns()[0].index(0).unwrap().to_owned(),
+            Scalar::String(today.to_string()),
+            "{hours_later} hours after the first query"
+        );
+    }
+    Ok(())
+}
+
+// Every context a value may depend on resolves for a query, so that the caches can be keyed
+// by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_every_context_dependency_resolves() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let values = resolve_context_values(ctx.as_ref(), ContextDeps::all()).await?;
+    assert_eq!(values.len(), ContextDeps::all().len());
     Ok(())
 }

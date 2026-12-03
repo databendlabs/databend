@@ -15,6 +15,7 @@
 use chrono::Datelike;
 use chrono::Timelike;
 use chrono_tz::Tz;
+use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
@@ -84,6 +85,13 @@ fn current_time_string(func_ctx: &FunctionContext, precision: Option<u8>) -> Str
     value
 }
 
+/// What `today()` and its neighbors depend on: the date the query started on, and the time zone
+/// that date is in. A query in another time zone on the same date casts the date to a
+/// timestamp of another instant.
+fn current_date_in_timezone() -> ContextDeps {
+    ContextDep::CurrentDate | ContextDep::Timezone
+}
+
 pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
     registry.register_aliases("now", &["current_timestamp"]);
     registry.register_aliases("today", &["current_date"]);
@@ -98,15 +106,15 @@ pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
     );
     registry.properties.insert(
         "today".to_string(),
-        FunctionProperty::default().depends_on(ContextDeps::CURRENT_DATE),
+        FunctionProperty::default().depends_on(current_date_in_timezone()),
     );
     registry.properties.insert(
         "yesterday".to_string(),
-        FunctionProperty::default().depends_on(ContextDeps::CURRENT_DATE),
+        FunctionProperty::default().depends_on(current_date_in_timezone()),
     );
     registry.properties.insert(
         "tomorrow".to_string(),
-        FunctionProperty::default().depends_on(ContextDeps::CURRENT_DATE),
+        FunctionProperty::default().depends_on(current_date_in_timezone()),
     );
 
     // to_timestamp and to_date infer domains per overload: parsing a String does not

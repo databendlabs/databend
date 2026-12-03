@@ -75,6 +75,7 @@ pub use crate::block::BlockMetaInfoPtr;
 pub use crate::block::*;
 pub use crate::block_vec::DataBlockVec;
 pub use crate::constant_folder::*;
+pub use crate::context_deps::ContextDep;
 pub use crate::context_deps::ContextDeps;
 pub use crate::evaluator::*;
 pub use crate::expression::*;

@@ -16,6 +16,7 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::Scalar;
 use databend_common_expression::shrink_scalar;
@@ -458,11 +459,11 @@ where A: TypeCheckAdapter
                 )
             }
             SpecialFunction::IsRoleInSession { role } => {
-                self.record_context_deps(ContextDeps::EFFECTIVE_ROLES);
+                self.record_context_deps(ContextDep::EffectiveRoles);
                 self.resolve_is_role_in_session(arena, span, role)
             }
             SpecialFunction::Timezone => {
-                self.record_context_deps(ContextDeps::TIMEZONE);
+                self.record_context_deps(ContextDep::Timezone);
                 self.resolve_special_literal(span, Scalar::String(self.adapter.timezone()?))
             }
             SpecialFunction::LastQueryId { arg } => {
@@ -572,7 +573,7 @@ where A: TypeCheckAdapter
     /// Records that the expression being bound takes a value from `deps`, see
     /// `QuerySpecificValues`. The value is bound as a constant, so the plan and the query result
     /// hold it.
-    fn record_context_deps(&self, deps: ContextDeps) {
+    fn record_context_deps(&self, deps: impl Into<ContextDeps>) {
         self.func_ctx.query_specific_values.record_deps(deps);
     }
 

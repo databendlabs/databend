@@ -3361,6 +3361,7 @@ dependencies = [
  "databend_educe",
  "divan",
  "enum-as-inner",
+ "enumflags2",
  "ethnum",
  "futures",
  "geo",

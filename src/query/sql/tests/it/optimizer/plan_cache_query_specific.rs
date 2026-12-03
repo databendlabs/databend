@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 
 use super::column_stat;
@@ -28,8 +29,9 @@ use crate::framework::LiteTableContext;
 /// cache does not store a plan of the first kind, and keys one by the values of the context.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_planning_records_query_specific_values() -> Result<()> {
-    const NONE: ContextDeps = ContextDeps::NONE;
-    const CURRENT_DATE: ContextDeps = ContextDeps::CURRENT_DATE;
+    const NONE: ContextDeps = ContextDeps::EMPTY;
+    // The current date is a date in the session time zone.
+    let current_date = ContextDep::CurrentDate | ContextDep::Timezone;
     let cases = [
         (
             false,
@@ -51,27 +53,27 @@ async fn test_planning_records_query_specific_values() -> Result<()> {
         (true, NONE, "SELECT k < (SELECT rand()) FROM l"),
         (
             false,
-            CURRENT_DATE,
+            current_date,
             "SELECT k FROM l WHERE ts > today() - 1",
         ),
         (
             false,
-            ContextDeps::CURRENT_USER | ContextDeps::CURRENT_DATABASE,
+            ContextDep::CurrentUser | ContextDep::CurrentDatabase,
             "SELECT current_user(), database(), k FROM l",
         ),
         (
             false,
-            CURRENT_DATE,
+            current_date,
             "SELECT l.k FROM l LEFT JOIN r ON l.k = r.k WHERE r.ts > current_date",
         ),
         (
             false,
-            CURRENT_DATE,
+            current_date,
             "SELECT * FROM (VALUES (today())) AS v(d)",
         ),
         (
             true,
-            CURRENT_DATE,
+            current_date,
             "SELECT * FROM (VALUES (today(), now())) AS v(d, n)",
         ),
     ];

@@ -28,6 +28,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_cloud_control::cloud_api::CloudControlApiProvider;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
@@ -304,8 +305,8 @@ impl NamespaceFunction {
     /// The context the value of the function comes from, see `ContextDeps`.
     pub fn context_deps(&self) -> ContextDeps {
         match self {
-            NamespaceFunction::CurrentCatalog => ContextDeps::CURRENT_CATALOG,
-            NamespaceFunction::CurrentDatabase => ContextDeps::CURRENT_DATABASE,
+            NamespaceFunction::CurrentCatalog => ContextDep::CurrentCatalog.into(),
+            NamespaceFunction::CurrentDatabase => ContextDep::CurrentDatabase.into(),
         }
     }
 }
@@ -326,11 +327,11 @@ impl SessionFunction<'_> {
     /// result cache as it is.
     pub fn context_deps(&self) -> ContextDeps {
         match self {
-            SessionFunction::Version => ContextDeps::VERSION,
-            SessionFunction::ConnectionId => ContextDeps::CONNECTION_ID,
-            SessionFunction::ClientSessionId => ContextDeps::CLIENT_SESSION_ID,
-            SessionFunction::LastQueryId(_) => ContextDeps::NONE,
-            SessionFunction::Variable(_) => ContextDeps::VARIABLES,
+            SessionFunction::Version => ContextDep::Version.into(),
+            SessionFunction::ConnectionId => ContextDep::ConnectionId.into(),
+            SessionFunction::ClientSessionId => ContextDep::ClientSessionId.into(),
+            SessionFunction::LastQueryId(_) => ContextDeps::EMPTY,
+            SessionFunction::Variable(_) => ContextDep::Variables.into(),
         }
     }
 }
@@ -349,11 +350,11 @@ impl AuthFunction {
     /// The context the value of the function comes from, see `ContextDeps`.
     pub fn context_deps(&self) -> ContextDeps {
         match self {
-            AuthFunction::CurrentUser => ContextDeps::CURRENT_USER,
-            AuthFunction::CurrentRole => ContextDeps::CURRENT_ROLE,
-            AuthFunction::CurrentSecondaryRoles => ContextDeps::EFFECTIVE_ROLES,
-            AuthFunction::CurrentAvailableRoles => ContextDeps::AVAILABLE_ROLES,
-            AuthFunction::CurrentTenantId => ContextDeps::TENANT,
+            AuthFunction::CurrentUser => ContextDep::CurrentUser.into(),
+            AuthFunction::CurrentRole => ContextDep::CurrentRole.into(),
+            AuthFunction::CurrentSecondaryRoles => ContextDep::EffectiveRoles.into(),
+            AuthFunction::CurrentAvailableRoles => ContextDep::AvailableRoles.into(),
+            AuthFunction::CurrentTenantId => ContextDep::Tenant.into(),
         }
     }
 }
