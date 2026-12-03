@@ -485,7 +485,7 @@ optimized_plan:
 EvalScalar
 ├── scalars: [t.v (#1) AS (#1), t.v (#3) AS (#3), k (#6) AS (#7)]
 └── Filter
-    ├── filters: [assume_not_null(if(and(not(is_not_null(t.v (#1))), not(is_not_null(k (#6)))), true, or(not(is_not_null(t.v (#1))), not(is_not_null(k (#6)))), false, eq(t.v (#1), k (#6))))]
+    ├── filters: [assume_not_null(if(and(not(is_not_null(t.v (#1))), not(is_not_null(k (#6)))), true, is_true(eq(t.v (#1), k (#6)))))]
     └── Join(Cross)
         ├── build keys: []
         ├── probe keys: []

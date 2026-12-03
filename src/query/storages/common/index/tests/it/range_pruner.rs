@@ -283,6 +283,67 @@ fn test_range_index_folds_cast_comparisons_with_exact_constants_only() {
     }
 }
 
+/// The statistics of a nested column are those of its leaves: a block whose arrays or maps are
+/// all empty, or hold only nulls, has no min and max, but its arrays and maps are not null.
+#[test]
+fn test_range_index_keeps_blocks_of_empty_arrays_and_maps() {
+    let func_ctx = FunctionContext::default();
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let nullable_int = int.wrap_nullable();
+    let map = |value: &TableDataType| {
+        TableDataType::Map(Box::new(TableDataType::Tuple {
+            fields_name: vec!["key".to_string(), "value".to_string()],
+            fields_type: vec![TableDataType::String, value.clone()],
+        }))
+    };
+    let schema = Arc::new(TableSchema::new(vec![
+        TableField::new("arr", TableDataType::Array(Box::new(int.clone()))),
+        TableField::new(
+            "n_arr",
+            TableDataType::Array(Box::new(nullable_int.clone())).wrap_nullable(),
+        ),
+        TableField::new("mp", map(&int)),
+        TableField::new("n_mp", map(&nullable_int).wrap_nullable()),
+    ]));
+    let columns: Vec<(&str, DataType)> = schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), DataType::from(field.data_type())))
+        .collect();
+    // No leaf has a non-null value.
+    let stats: StatisticsOfColumns = schema
+        .leaf_fields()
+        .iter()
+        .map(|field| {
+            let stat = ColumnStatistics::new(Scalar::Null, Scalar::Null, 0, 0, None);
+            (field.column_id(), stat)
+        })
+        .collect();
+    for filter in [
+        "length(arr) = 0",
+        "arr = []",
+        "arr is not null",
+        "length(n_arr) = 0",
+        "n_arr is not null",
+        "n_arr is null",
+        "map_size(mp) = 0",
+        "mp is not null",
+        "mp['k'] is null",
+        "map_size(n_mp) = 0",
+        "n_mp is not null",
+        "n_mp is null",
+    ] {
+        let expr = parse_expr(filter, &columns);
+        let index =
+            RangeIndex::try_create(func_ctx.clone(), &expr, schema.clone(), Default::default())
+                .unwrap();
+        assert!(
+            index.apply(&stats, Some(1), None, None, |_| false).unwrap(),
+            "{filter}"
+        );
+    }
+}
+
 #[test]
 fn test_range_index_prunes_by_virtual_column_statistics() {
     fn n(value: i32) -> Scalar {

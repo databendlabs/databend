@@ -160,6 +160,28 @@ select id from t_elements where m['k'] = 5;
 ----
 2
 
+# An array or a map without elements has null bounds for its leaves, also when
+# the elements cannot be NULL. The column-oriented segment keeps them.
+statement ok
+create or replace table t_column_oriented(id int not null, a array(int not null) null, m map(string, int not null) null)
+segment_format = 'column_oriented' storage_format = 'parquet';
+
+statement ok
+insert into t_column_oriented values (1, [], {});
+
+statement ok
+insert into t_column_oriented values (2, [5], {'k': 5});
+
+query I
+select id from t_column_oriented where a = [] and m is not null;
+----
+1
+
+query I
+select id from t_column_oriented where a[1] = 5 and m['k'] = 5;
+----
+2
+
 # No string of four characters is an upper bound of a value that starts with
 # four U+10FFFF, the largest Unicode scalar. The upper bound is then unknown;
 # the insert succeeds and the lower bound and the null count are kept.
