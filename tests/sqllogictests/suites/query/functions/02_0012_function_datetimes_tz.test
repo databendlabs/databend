@@ -1341,5 +1341,8 @@ NULL NULL
 statement error cannot parse time zone
 select to_yyyymmdd(ts, 'Mars/Base') from explicit_tz_t where ts is not null;
 
+statement error cannot parse time zone
+select to_yyyymmdd(to_timestamp(0), 'Mars/Base');
+
 statement ok
 drop table explicit_tz_t;

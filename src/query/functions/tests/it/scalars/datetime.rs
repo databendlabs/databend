@@ -62,6 +62,7 @@ fn test_datetime() {
     test_current_time(file);
     test_date_from_parts(file);
     test_timestamp_from_parts(file);
+    test_timezone_argument(file);
 }
 
 fn test_to_timestamp(file: &mut impl Write) {
@@ -1244,6 +1245,33 @@ fn test_timestamp_from_parts(file: &mut impl Write) {
     run_ast(file, "timestampfromparts(2013, 4, 5, 12, 0, 0)", &[]);
     // Negative seconds (overflow handling)
     run_ast(file, "timestamp_from_parts(2013, 4, 5, 12, 0, -3600)", &[]);
+}
+
+fn test_timezone_argument(file: &mut impl Write) {
+    run_ast(file, "to_yyyymmdd(to_timestamp(0), 'UTC')", &[]);
+    // An invalid time zone of a call on constants fails the whole call.
+    run_ast(file, "to_yyyymmdd(to_timestamp(0), 'Mars/Base')", &[]);
+    run_ast(file, "to_yyyymmdd(a, 'Mars/Base')", &[(
+        "a",
+        TimestampType::from_data(vec![0, 86_400_000_000]),
+    )]);
+    // A NULL timestamp skips its row, so its invalid time zone does not fail.
+    run_ast(file, "to_yyyymmdd(a, tz)", &[
+        (
+            "a",
+            TimestampType::from_data_with_validity(vec![0, 0, 86_400_000_000], vec![
+                true, false, true,
+            ]),
+        ),
+        (
+            "tz",
+            StringType::from_data(vec!["UTC", "Mars/Base", "Asia/Shanghai"]),
+        ),
+    ]);
+    run_ast(file, "to_yyyymmdd(a, tz)", &[
+        ("a", TimestampType::from_data(vec![0, 86_400_000_000])),
+        ("tz", StringType::from_data(vec!["UTC", "Mars/Base"])),
+    ]);
 }
 
 // ===================================================================
