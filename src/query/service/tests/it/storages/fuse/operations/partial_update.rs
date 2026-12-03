@@ -644,3 +644,23 @@ async fn test_segments_with_split_blocks_are_version_5() -> anyhow::Result<()> {
     assert_same(&fixture, "select * from {t} order by id").await?;
     Ok(())
 }
+
+/// The filter of a partial UPDATE may use a column after a tuple, or a field of the tuple: the
+/// source reads the whole tuple for a field of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_update_filters_on_tuples() -> anyhow::Result<()> {
+    for dual_write in [false, true] {
+        let fixture = TestFixture::setup().await?;
+        setup(&fixture, "", dual_write).await?;
+        execute_on_both(&fixture, "update {t} set a = a + 100 where c = 'c5'").await?;
+        execute_on_both(&fixture, "update {t} set b = 0 where n:x % 4 = 1").await?;
+        execute_on_both(
+            &fixture,
+            "update {t} set s = 'u' where n:y = 'y7' or c = 'c9'",
+        )
+        .await?;
+        assert!(has_split_blocks(&fixture).await?);
+        assert_same(&fixture, "select * from {t} order by id").await?;
+    }
+    Ok(())
+}
