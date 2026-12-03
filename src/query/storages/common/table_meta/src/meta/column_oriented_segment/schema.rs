@@ -130,11 +130,11 @@ pub fn segment_schema(table_schema: &TableSchema) -> TableSchema {
         TableField::new(CLUSTER_STATS, nullable_binary_t.clone()),
         TableField::new(LOCATION, location_type()),
         TableField::new(BLOOM_FILTER_INDEX_LOCATION, nullable_location_type()),
-        TableField::new(BLOOM_FILTER_INDEX_SIZE, u64_t.clone()),
-        TableField::new(INVERTED_INDEX_SIZE, nullable_u64_t.clone()),
+        TableField::new(BLOOM_FILTER_INDEX_SIZE, u64_t),
+        TableField::new(INVERTED_INDEX_SIZE, nullable_u64_t),
         TableField::new(INVERTED_INDEX_METAS, nullable_binary_t),
-        TableField::new(COMPRESSION, u8_t.clone()),
-        TableField::new(CREATE_ON, i64_t.clone()),
+        TableField::new(COMPRESSION, u8_t),
+        TableField::new(CREATE_ON, i64_t),
     ];
 
     for field in table_schema.leaf_fields() {

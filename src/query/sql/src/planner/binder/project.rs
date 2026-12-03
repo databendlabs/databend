@@ -486,7 +486,7 @@ impl Binder {
         Ok(SelectItem {
             select_target,
             scalar,
-            alias: column_binding.column_name.clone(),
+            alias: column_binding.column_name,
         })
     }
 

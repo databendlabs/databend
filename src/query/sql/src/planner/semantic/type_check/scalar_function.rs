@@ -321,7 +321,7 @@ where A: TypeCheckAdapter
             expr: Box::new(Self::placeholder(0, &child.scalar, &child.facts)),
             dest_type: DataType::from(&resolve_type_name(target_type, true)?),
         };
-        let checked_expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let checked_expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         self.check_context_independent(&checked_expr)?;
         let data_type = &child.data_type;
 
@@ -375,7 +375,7 @@ where A: TypeCheckAdapter
             expr: Box::new(Self::placeholder(0, child, facts)),
             dest_type: target_type.clone(),
         };
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).ok()?;
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).ok()?;
         FoldRules::eval_constant(&self.func_ctx, &BUILTIN_FUNCTIONS, &expr)
     }
 
@@ -412,27 +412,24 @@ where A: TypeCheckAdapter
             }
         };
 
-        let wrap_new_arg = ScalarExpr::FunctionCall(FunctionCall {
-            span: func.span,
-            func_name: "to_variant".to_string(),
-            params: vec![],
-            arguments: vec![constant_arg.clone()],
-            return_type: Box::new(DataType::Variant),
-        });
+        let wrap_new_arg = ScalarExpr::FunctionCall(FunctionCall::new(
+            func.span,
+            "to_variant".to_string(),
+            vec![],
+            vec![constant_arg.clone()],
+        )?);
         let mut new_arguments = func.arguments.clone();
         new_arguments[constant_arg_index] = wrap_new_arg;
 
-        let mut new_func = FunctionCall {
-            span: func.span,
-            func_name: func.func_name.clone(),
-            params: func.params.clone(),
-            arguments: new_arguments,
-            return_type: Box::new(data_type),
-        };
         // The comparison of two variants is null only where one of them is, unlike that of a
         // variant with a string, which casts the variant with `TRY_CAST`.
-        new_func.refresh_return_type()?;
-        let data_type = new_func.return_type.as_ref().clone();
+        let new_func = FunctionCall::new(
+            func.span,
+            func.func_name.clone(),
+            func.params.clone(),
+            new_arguments,
+        )?;
+        let data_type = (*new_func.return_type).clone();
 
         Ok(Box::new((new_func.into(), data_type)))
     }
@@ -655,7 +652,7 @@ where A: TypeCheckAdapter
                 args: placeholders,
             },
         };
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         self.check_context_independent(&expr)?;
         match type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS) {
             EExpr::FunctionCall(call) => self.fold_bound_call(span, func_name, params, call, args),

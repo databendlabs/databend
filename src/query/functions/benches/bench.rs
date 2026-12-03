@@ -37,7 +37,7 @@ mod numeric_if {
             &[("x", DataType::Number(NumberDataType::Int64))],
             &BUILTIN_FUNCTIONS,
         );
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let values = (0..rows).map(|value| value as i64).collect::<Vec<_>>();
         let block = DataBlock::new(vec![BlockEntry::Column(Int64Type::from_data(values))], rows);
         let func_ctx = FunctionContext::default();
@@ -100,7 +100,7 @@ mod if_selection {
             ],
             &BUILTIN_FUNCTIONS,
         );
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let x = (0..ROWS).map(|value| value as i64).collect::<Vec<_>>();
         let s = (0..ROWS)
             .map(|value| format!("value_{value:08}_with_a_long_suffix"))
@@ -190,7 +190,7 @@ mod string_compare {
             &[("s", DataType::String), ("t", DataType::String)],
             &BUILTIN_FUNCTIONS,
         );
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let s = (0..ROWS).map(|row| value(shape, row)).collect::<Vec<_>>();
         // Every other row of `t` equals `s`; the others hold a different string of the shape.
         let t = (0..ROWS)
@@ -327,7 +327,7 @@ mod dummy {
         let raw_expr = parser::parse_raw_expr(&text, &[], &BUILTIN_FUNCTIONS);
 
         bencher.bench(|| {
-            let _ = divan::black_box(type_check::check(&raw_expr, &BUILTIN_FUNCTIONS));
+            let _ = divan::black_box(type_check::check(raw_expr.clone(), &BUILTIN_FUNCTIONS));
         });
     }
 
@@ -336,7 +336,7 @@ mod dummy {
         let text = "[".to_string() + &"true,".repeat(n) + "]";
         let raw_expr = parser::parse_raw_expr(&text, &[], &BUILTIN_FUNCTIONS);
         let func_ctx = FunctionContext::default();
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let block = DataBlock::new(vec![], 1);
         let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
 
@@ -612,7 +612,7 @@ mod bitmap_scalar {
 
     fn build_expr(sql: &str, columns: &[(&str, DataType)]) -> Expr {
         let raw_expr = parser::parse_raw_expr(sql, columns, &BUILTIN_FUNCTIONS);
-        type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap()
+        type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn eval_block(expr: &Expr, block: &DataBlock) {
@@ -1121,7 +1121,7 @@ mod datetime_fast_path {
 
     fn build_expr(sql: &str, columns: &[(&str, DataType)]) -> Expr {
         let raw_expr = parser::parse_raw_expr(sql, columns, &BUILTIN_FUNCTIONS);
-        type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap()
+        type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn generate_timestamp_values(rows: usize, interval: usize) -> Vec<i64> {
@@ -1212,7 +1212,7 @@ mod datetime_fixed_offset {
     fn run(bencher: divan::Bencher, sql: &str, tz: &str, column: Column) {
         let data_type = column.data_type();
         let raw_expr = parser::parse_raw_expr(sql, &[("ts", data_type)], &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let block = DataBlock::new(vec![BlockEntry::Column(column)], ROWS as usize);
         let func_ctx = FunctionContext {
             tz: tz.parse::<Tz>().unwrap(),
@@ -1540,7 +1540,7 @@ mod time_slice {
         let column = Column::Timestamp(ts);
         let raw_expr =
             parser::parse_raw_expr(sql, &[("ts", column.data_type())], &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let block = DataBlock::new(vec![BlockEntry::Column(column)], ROWS as usize);
         let func_ctx = FunctionContext::default();
         let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);

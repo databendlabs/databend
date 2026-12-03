@@ -291,7 +291,7 @@ impl GlobalServices {
         let tenant = config.query.tenant_id.tenant_name().to_string();
         let workload_mgr = Arc::new(WorkloadMgr::create(meta_store, &tenant)?);
         GlobalInstance::set(workload_mgr.clone());
-        GlobalInstance::set(WorkloadGroupResourceManager::new(workload_mgr.clone()));
+        GlobalInstance::set(WorkloadGroupResourceManager::new(workload_mgr));
         Ok(())
     }
 }

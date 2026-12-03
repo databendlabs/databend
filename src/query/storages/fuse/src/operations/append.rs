@@ -305,9 +305,8 @@ impl FuseTable {
 
         let sort_desc: Arc<[_]> = cluster_stats_gen.sort_descs().into();
         if !sort_desc.is_empty() {
-            pipeline.add_transformer({
-                let sort_desc = sort_desc.clone();
-                move || TransformSortPartial::new(LimitType::None, sort_desc.clone())
+            pipeline.add_transformer(move || {
+                TransformSortPartial::new(LimitType::None, sort_desc.clone())
             });
         }
         if rewrite_replaced_block && !partition_key_indices.is_empty() {

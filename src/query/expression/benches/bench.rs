@@ -65,7 +65,14 @@ mod range_constraints {
             scalar: Scalar::Number(NumberScalar::UInt64(value as u64)),
             data_type,
         });
-        check_function(None, operator, &[], &[column, constant], &BUILTIN_FUNCTIONS).unwrap()
+        check_function(
+            None,
+            operator,
+            &[],
+            vec![column, constant],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
     }
 
     fn bench_constraints(bencher: divan::Bencher, count: usize, operator: &str, singleton: bool) {
@@ -77,7 +84,7 @@ mod range_constraints {
             args.push(comparison("lte", count / 2));
         }
         // Expression construction/type checking is outside the measured fold.
-        let expr = check_function(None, "and_filters", &[], &args, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = check_function(None, "and_filters", &[], args, &BUILTIN_FUNCTIONS).unwrap();
         let context = FunctionContext::default();
         bencher.bench(|| {
             ConstantFolder::fold(
@@ -1013,7 +1020,7 @@ mod filter_string_compare {
     fn run_filter(bencher: divan::Bencher, s: Column, t: Column, sql: &str) {
         let columns = [("s", s.data_type()), ("t", t.data_type())];
         let expr = type_check::check(
-            &parse_raw_expr(sql, &columns, &BUILTIN_FUNCTIONS),
+            parse_raw_expr(sql, &columns, &BUILTIN_FUNCTIONS),
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();

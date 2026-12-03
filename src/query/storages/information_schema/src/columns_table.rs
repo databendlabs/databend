@@ -84,7 +84,7 @@ impl ColumnsTable {
         );
 
         let mut options = BTreeMap::new();
-        options.insert(QUERY.to_string(), query.to_string());
+        options.insert(QUERY.to_string(), query);
         let table_info = TableInfo {
             desc: "'information_schema'.'columns'".to_string(),
             name: "columns".to_string(),

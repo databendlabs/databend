@@ -784,15 +784,6 @@ impl BindContext {
         self.columns.push(column_binding);
     }
 
-    pub fn named_window_spec(&self, window_name: &str) -> Result<WindowSpec> {
-        self.window_definitions
-            .get(window_name)
-            .ok_or_else(|| {
-                ErrorCode::SyntaxException(format!("Window definition {window_name} not found"))
-            })
-            .map(|entry| entry.value().clone())
-    }
-
     /// Assigns 1-based column positions for the current result columns.
     /// This is mainly used for derived tables/subqueries so that `$n` style
     /// ordinal references can resolve against their outputs.

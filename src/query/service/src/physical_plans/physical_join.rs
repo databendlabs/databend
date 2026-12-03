@@ -14,7 +14,6 @@
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::types::DataType;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::binder::is_range_join_condition;
@@ -211,25 +210,18 @@ impl PhysicalPlanBuilder {
             let left_prop = s_expr.left_child().derive_relational_prop()?;
             let right_prop = s_expr.right_child().derive_relational_prop()?;
 
-            let (range_conditions, other_conditions) = join
-                .non_equi_conditions
-                .iter()
-                .cloned()
-                .chain(join.equi_conditions.iter().cloned().map(|condition| {
-                    let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [
-                        &condition.left,
-                        &condition.right,
-                    ]);
-                    FunctionCall {
-                        span: condition.left.span(),
-                        func_name: "eq".to_string(),
-                        params: vec![],
-                        arguments: vec![condition.left, condition.right],
-                        return_type: Box::new(return_type),
-                    }
-                    .into()
-                }))
-                .partition(|condition| {
+            let mut conditions = join.non_equi_conditions.clone();
+            for condition in join.equi_conditions.iter().cloned() {
+                conditions.push(
+                    FunctionCall::new(condition.left.span(), "eq", vec![], vec![
+                        condition.left,
+                        condition.right,
+                    ])?
+                    .into(),
+                );
+            }
+            let (range_conditions, other_conditions) =
+                conditions.into_iter().partition(|condition| {
                     is_range_join_condition(condition, &left_prop, &right_prop).is_some()
                 });
 

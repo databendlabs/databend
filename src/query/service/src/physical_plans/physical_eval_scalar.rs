@@ -33,7 +33,6 @@ use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::optimizer::ir::Matcher;
 use databend_common_sql::optimizer::ir::PExpr;
@@ -246,7 +245,7 @@ impl PhysicalPlanBuilder {
                 .union(self.metadata.read().get_retained_column())
                 .cloned()
                 .collect();
-            let column_projections = column_projections.clone().into_iter().collect::<Vec<_>>();
+            let column_projections = column_projections.into_iter().collect::<Vec<_>>();
             let eval_scalar = databend_common_sql::plans::EvalScalar { items: used };
             self.create_eval_scalar(&eval_scalar, column_projections, input, stat_info)
         }
@@ -264,10 +263,7 @@ impl PhysicalPlanBuilder {
             .items
             .iter()
             .map(|item| {
-                let expr = item
-                    .scalar
-                    .type_check(input_schema.as_ref())?
-                    .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
+                let expr = item.scalar.type_check_in(input_schema.as_ref())?;
                 let (expr, _) =
                     ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 Ok((expr.as_remote_expr(), item.index))
@@ -411,12 +407,14 @@ impl PhysicalPlanBuilder {
                         continue;
                     }
 
-                    let function = FunctionCall {
-                        span: srf_func.span,
-                        func_name: srf_func.func_name.clone(),
-                        params: visitor.params.into_iter().collect(),
-                        arguments: srf_func.arguments.clone(),
-                        return_type: srf_func.return_type.clone(),
+                    // `flatten` is created for its params, which select the columns.
+                    let Ok(function) = FunctionCall::new(
+                        srf_func.span,
+                        srf_func.func_name.clone(),
+                        visitor.params.into_iter().collect(),
+                        srf_func.arguments.clone(),
+                    ) else {
+                        continue;
                     };
                     srf_item.scalar = ScalarExpr::FunctionCall(function);
                 }

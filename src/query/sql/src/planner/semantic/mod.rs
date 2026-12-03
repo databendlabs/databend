@@ -30,7 +30,6 @@ pub use aggregate_rewriter::AggregateRewriter;
 pub(crate) use async_function_rewriter::AsyncFunctionRewriter;
 pub use count_set_ops::CountSetOps;
 pub use distinct_to_groupby::DistinctToGroupBy;
-pub use lowering::*;
 pub use materialized_view_rewriter::MaterializedViewChecker;
 pub use materialized_view_rewriter::MaterializedViewRewriter;
 pub use materialized_view_rewriter::MaterializedViewSortKey;

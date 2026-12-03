@@ -303,8 +303,8 @@ pub fn register_decimal_to_float<T: Number>(registry: &mut FunctionRegistry) {
         let function = Function {
             signature: FunctionSignature {
                 name: name.to_string(),
-                args_type: vec![arg_type.clone()],
-                return_type: data_type.clone(),
+                args_type: vec![arg_type],
+                return_type: data_type,
             },
             eval: FunctionEval::Scalar {
                 calc_domain,
@@ -352,7 +352,7 @@ pub fn register_decimal_to_int<T: Number>(registry: &mut FunctionRegistry) {
         let function = Function {
             signature: FunctionSignature {
                 name,
-                args_type: vec![arg_type.clone()],
+                args_type: vec![arg_type],
                 return_type: DataType::Number(T::data_type()),
             },
             eval: FunctionEval::Scalar {

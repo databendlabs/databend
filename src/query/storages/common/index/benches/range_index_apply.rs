@@ -98,12 +98,13 @@ mod range_index_apply {
             data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
         });
 
-        let eq = check_function(None, "eq", &[], &[site_code, target], &BUILTIN_FUNCTIONS).unwrap();
+        let eq =
+            check_function(None, "eq", &[], vec![site_code, target], &BUILTIN_FUNCTIONS).unwrap();
         let contains = check_function(
             None,
             "contains",
             &[],
-            &[in_list, account],
+            vec![in_list, account],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -111,7 +112,7 @@ mod range_index_apply {
             None,
             "and_filters",
             &[],
-            &[eq, contains],
+            vec![eq, contains],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap()

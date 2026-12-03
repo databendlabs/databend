@@ -147,7 +147,7 @@ impl HashJoinBuildState {
         let memory_settings = MemorySettings::from_join_settings(&ctx)?;
 
         Ok(Arc::new(Self {
-            ctx: ctx.clone(),
+            ctx,
             func_ctx,
             hash_join_state,
             collect_counter: AtomicUsize::new(0),

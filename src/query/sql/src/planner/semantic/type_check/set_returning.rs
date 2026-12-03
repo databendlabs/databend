@@ -18,7 +18,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionKind;
 use databend_common_expression::Scalar;
-use databend_common_expression::type_check;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -116,39 +115,26 @@ where A: super::TypeCheckAdapter
         span: Span,
         func_name: &str,
         arguments: Vec<ScalarExpr>,
-        argument_types: Vec<DataType>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let srf_return_type = type_check::infer_function_return_type(
-            span,
-            func_name,
-            &[],
-            argument_types.into_iter(),
-            &BUILTIN_FUNCTIONS,
-        )?;
+        let srf_call = FunctionCall::new(span, func_name, vec![], arguments)?;
+        let srf_return_type = (*srf_call.return_type).clone();
         let srf_tuple_types = srf_return_type.as_tuple().ok_or_else(|| {
             ErrorCode::Internal(format!(
                 "The return type of srf should be tuple, but got {}",
                 srf_return_type
             ))
         })?;
-        let srf_scalar = ScalarExpr::FunctionCall(FunctionCall {
-            span,
-            func_name: func_name.to_string(),
-            params: vec![],
-            arguments,
-            return_type: Box::new(srf_return_type.clone()),
-        });
+        let srf_scalar = ScalarExpr::FunctionCall(srf_call);
 
         let (return_scalar, return_type) = if srf_tuple_types.len() > 1 {
             (srf_scalar, srf_return_type)
         } else {
-            let child_scalar = ScalarExpr::FunctionCall(FunctionCall {
+            let child_scalar = ScalarExpr::FunctionCall(FunctionCall::new(
                 span,
-                func_name: "get".to_string(),
-                params: vec![Scalar::Number(NumberScalar::Int64(1))],
-                arguments: vec![srf_scalar],
-                return_type: Box::new(srf_tuple_types[0].clone()),
-            });
+                "get".to_string(),
+                vec![Scalar::Number(NumberScalar::Int64(1))],
+                vec![srf_scalar],
+            )?);
             (child_scalar, srf_tuple_types[0].clone())
         };
 

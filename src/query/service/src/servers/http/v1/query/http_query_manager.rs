@@ -156,7 +156,7 @@ impl HttpQueryManager {
     }
 
     pub(crate) fn get_query(self: &Arc<Self>, query_id: &str) -> Option<Arc<HttpQuery>> {
-        self.queries.read().get(query_id).map(|q| q.to_owned())
+        self.queries.read().get(query_id)
     }
 
     #[async_backtrace::framed]

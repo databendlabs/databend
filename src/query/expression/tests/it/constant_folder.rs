@@ -176,7 +176,7 @@ fn run_fold_case(
     registry: &FunctionRegistry,
 ) {
     let raw_expr = parse_raw_expr(text, columns, registry);
-    let expr = databend_common_expression::type_check::check(&raw_expr, registry).unwrap();
+    let expr = databend_common_expression::type_check::check(raw_expr.clone(), registry).unwrap();
     let input_domains = columns
         .iter()
         .enumerate()
@@ -241,7 +241,7 @@ fn test_fold_uses_supplied_context() {
         None,
         "identity",
         &[],
-        &[Expr::<usize>::Constant(Constant {
+        vec![Expr::<usize>::Constant(Constant {
             span: None,
             scalar: Scalar::Number(NumberScalar::UInt64(42)),
             data_type: DataType::Number(NumberDataType::UInt64),
@@ -479,7 +479,7 @@ fn builtin_call(name: &str, args: &[Expr<usize>]) -> Expr<usize> {
         None,
         name,
         &[],
-        args,
+        args.to_vec(),
         &BUILTIN_FUNCTIONS,
     )
     .unwrap()
@@ -736,7 +736,7 @@ fn test_range_constraints_keep_columns_and_types_separate() {
         "and_filters(eq(x, '1'), eq(x, 1))",
     ] {
         let raw = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
-        let expr = databend_common_expression::type_check::check(&raw, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = databend_common_expression::type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
         let folded = fold_with_registry(&expr, &BUILTIN_FUNCTIONS);
         assert!(folded.as_constant().is_none(), "{text}");
         let block = DataBlock::new(

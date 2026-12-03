@@ -27,7 +27,6 @@ use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::optimizer::ir::PExpr;
 use itertools::Itertools;
@@ -219,7 +218,7 @@ impl UnionAll {
             |output_port| {
                 TransformRecursiveCteSource::try_create(
                     builder.ctx.clone(),
-                    output_port.clone(),
+                    output_port,
                     self.clone(),
                 )
             },
@@ -301,9 +300,7 @@ impl PhysicalPlanBuilder {
         for offset in offset_indices {
             let index = union_all.output_indexes[offset];
             let data_type = if let Some(scalar_expr) = &union_all.left_outputs[offset].1 {
-                let expr = scalar_expr
-                    .type_check(left_schema.as_ref())?
-                    .project_column_ref(|idx| left_schema.index_of(&idx.to_string()))?;
+                let expr = scalar_expr.type_check_in(left_schema.as_ref())?;
                 expr.data_type().clone()
             } else {
                 let col_index = union_all.left_outputs[offset].0;
@@ -340,9 +337,7 @@ fn process_outputs(
     for index in offset_indices {
         let output = &outputs[*index];
         if let Some(scalar_expr) = &output.1 {
-            let expr = scalar_expr
-                .type_check(schema)?
-                .project_column_ref(|idx| schema.index_of(&idx.to_string()))?;
+            let expr = scalar_expr.type_check_in(schema)?;
             results.push((output.0, Some(expr.as_remote_expr())));
         } else {
             results.push((output.0, None));

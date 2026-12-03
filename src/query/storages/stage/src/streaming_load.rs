@@ -67,7 +67,7 @@ pub fn build_streaming_load_pipeline(
         |output| {
             let mut guard = rx.lock();
             let rx = mem::take(&mut *guard).expect("streaming load receiver already dropped");
-            SyncReceiverSource::create(ctx.get_scan_progress(), rx, output.clone())
+            SyncReceiverSource::create(ctx.get_scan_progress(), rx, output)
         },
         1,
     )?;

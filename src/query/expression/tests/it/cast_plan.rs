@@ -313,7 +313,7 @@ fn run_on_block(
         expr: Box::new(expr),
         dest_type,
     };
-    let expr = type_check::check(&raw_expr, registry).unwrap();
+    let expr = type_check::check(raw_expr, registry).unwrap();
     let func_ctx = FunctionContext::default();
     let evaluator = Evaluator::new(block, &func_ctx, registry);
     CONVERTED.with(|rows| rows.borrow_mut().clear());
@@ -325,7 +325,7 @@ fn run_on_block(
 fn test_equality_with_out_of_range_literal() {
     let column = UInt8Type::from_data(vec![0]);
     let raw = parse_raw_expr("x = 300", &[("x", column.data_type())], &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
     let block = DataBlock::new_from_columns(vec![column]);
     let func_ctx = FunctionContext::default();
     let result = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS)
@@ -476,7 +476,7 @@ fn run_builtin(
         .map(|(name, column)| (*name, column.data_type()))
         .collect::<Vec<_>>();
     let raw_expr = parse_raw_expr(sql, &types, &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
     let entries = columns
         .iter()
         .map(|(_, column)| column.clone().into())

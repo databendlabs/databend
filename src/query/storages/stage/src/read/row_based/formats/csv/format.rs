@@ -39,6 +39,6 @@ impl RowBasedFileFormat for CsvInputFormat {
     }
 
     fn try_create_decoder(&self, load_ctx: Arc<LoadContext>) -> Result<Arc<dyn RowDecoder>> {
-        Ok(Arc::new(CsvDecoder::create(self.clone(), load_ctx.clone())))
+        Ok(Arc::new(CsvDecoder::create(self.clone(), load_ctx)))
     }
 }

@@ -177,11 +177,18 @@ mod tests {
             scalar: Scalar::Number(value.into()),
             data_type: DataType::Number(NumberDataType::Int32),
         });
-        check_function(None, "gt", &[], &[column, value], &BUILTIN_FUNCTIONS).unwrap()
+        check_function(None, "gt", &[], vec![column, value], &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn and(left: Expr<String>, right: Expr<String>) -> Expr<String> {
-        check_function(None, "and_filters", &[], &[left, right], &BUILTIN_FUNCTIONS).unwrap()
+        check_function(
+            None,
+            "and_filters",
+            &[],
+            vec![left, right],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
     }
 
     fn prewhere_all_true(prewhere: &Expr<String>, filters: &Expr<String>) -> PrewhereAllTrue {

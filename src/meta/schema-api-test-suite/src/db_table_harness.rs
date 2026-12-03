@@ -236,7 +236,7 @@ where MT: kvapi::KVApi<Error = MetaError> + TableApi
 
     pub(crate) async fn drop_table_by_id(&mut self) -> anyhow::Result<()> {
         let req = DropTableByIdReq {
-            tenant: self.tenant().clone(),
+            tenant: self.tenant(),
             table_name: self.tbl_name(),
             if_exists: false,
             db_id: self.db_id,

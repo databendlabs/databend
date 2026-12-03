@@ -238,7 +238,7 @@ impl Catalog for SessionCatalog {
                 None
             }
         } {
-            return Ok(Some(SeqV::new(t.ident.seq, t.meta.clone())));
+            return Ok(Some(SeqV::new(t.ident.seq, t.meta)));
         }
         if is_temp_table_id(table_id) {
             self.temp_tbl_mgr.lock().get_table_meta_by_id(table_id)
@@ -641,9 +641,7 @@ impl Catalog for SessionCatalog {
     ) -> Result<GetTableCopiedFileReply> {
         let table_id = req.table_id;
         let mut reply = if is_temp_table_id(table_id) {
-            self.temp_tbl_mgr
-                .lock()
-                .get_table_copied_file_info(req.clone())?
+            self.temp_tbl_mgr.lock().get_table_copied_file_info(req)?
         } else {
             self.inner
                 .get_table_copied_file_info(tenant, db_name, req)

@@ -332,7 +332,7 @@ where A: super::TypeCheckAdapter
         match kind {
             StaticVariantAccessKind::MapAccess { expr_span, paths } => {
                 if data_type.remove_nullable() == DataType::Variant {
-                    return Ok(Self::resolve_variant_map_access_fallback(scalar, &keypaths));
+                    return Self::resolve_variant_map_access_fallback(scalar, &keypaths);
                 }
                 self.resolve_map_access_from_scalar(span, expr_span, scalar, data_type, paths)
             }
@@ -442,26 +442,29 @@ where A: super::TypeCheckAdapter
                 if index < last && index % 2 == 0 {
                     arguments.push(argument.clone());
                 } else {
-                    arguments.push(
-                        self.try_rewrite_variant_paths(span, argument, keypaths, depth + 1)
-                            .unwrap_or_else(|| {
+                    let argument =
+                        match self.try_rewrite_variant_paths(span, argument, keypaths, depth + 1) {
+                            Some(argument) => argument,
+                            None => {
                                 Self::resolve_variant_map_access_fallback(
                                     argument.clone(),
                                     keypaths,
                                 )
+                                .ok()?
                                 .0
-                            }),
-                    );
+                            }
+                        };
+                    arguments.push(argument);
                 }
             }
             return Some(
-                FunctionCall {
-                    span: call.span,
-                    func_name: call.func_name.clone(),
-                    params: call.params.clone(),
+                FunctionCall::new(
+                    call.span,
+                    call.func_name.clone(),
+                    call.params.clone(),
                     arguments,
-                    return_type: Box::new(DataType::Nullable(Box::new(DataType::Variant))),
-                }
+                )
+                .ok()?
                 .into(),
             );
         }
@@ -509,12 +512,14 @@ where A: super::TypeCheckAdapter
                 DataType::Nullable(Box::new(DataType::Variant)),
             ));
         }
-        Some(
-            self.try_rewrite_variant_paths(span, source, keypaths, depth + 1)
-                .unwrap_or_else(|| {
-                    Self::resolve_variant_map_access_fallback(source.clone(), keypaths).0
-                }),
-        )
+        match self.try_rewrite_variant_paths(span, source, keypaths, depth + 1) {
+            Some(rewritten) => Some(rewritten),
+            None => Some(
+                Self::resolve_variant_map_access_fallback(source.clone(), keypaths)
+                    .ok()?
+                    .0,
+            ),
+        }
     }
 
     /// Try to push a static variant JSON path down as a virtual column on the storage layer.
@@ -629,7 +634,11 @@ where A: super::TypeCheckAdapter
         if let ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) = scalar {
             let column_entry = self.metadata.read().column(column.index).clone();
             if let ColumnEntry::BaseTableColumn(BaseTableColumn { data_type, .. }) = column_entry {
-                let new_scalar = Self::rewrite_cast_to_variant(span, scalar, &data_type, is_try);
+                let new_scalar =
+                    match Self::rewrite_cast_to_variant(span, scalar, &data_type, is_try) {
+                        Ok(new_scalar) => new_scalar,
+                        Err(err) => return Some(Err(err)),
+                    };
                 let return_type = if is_try || source_type.is_nullable() {
                     DataType::Nullable(Box::new(DataType::Variant))
                 } else {
@@ -646,14 +655,8 @@ where A: super::TypeCheckAdapter
         scalar: &ScalarExpr,
         data_type: &TableDataType,
         is_try: bool,
-    ) -> ScalarExpr {
-        let scalar_is_nullable = scalar.data_type().is_nullable_or_null();
-        let return_type = if is_try || data_type.is_nullable() || scalar_is_nullable {
-            DataType::Nullable(Box::new(DataType::Variant))
-        } else {
-            DataType::Variant
-        };
-        match data_type.remove_nullable() {
+    ) -> Result<ScalarExpr> {
+        Ok(match data_type.remove_nullable() {
             TableDataType::Tuple {
                 fields_name,
                 fields_type,
@@ -668,20 +671,17 @@ where A: super::TypeCheckAdapter
                     }
                     .into();
 
-                    let field_return_type =
-                        ScalarExpr::passthrough_nullable_type(DataType::from(field_type), [scalar]);
-                    let value = FunctionCall {
+                    let value = FunctionCall::new(
                         span,
-                        params: vec![Scalar::Number(NumberScalar::Int64((idx + 1) as i64))],
-                        arguments: vec![scalar.clone()],
-                        func_name: "get".to_string(),
-                        return_type: Box::new(field_return_type),
-                    }
+                        "get".to_string(),
+                        vec![Scalar::Number(NumberScalar::Int64((idx + 1) as i64))],
+                        vec![scalar.clone()],
+                    )?
                     .into();
 
                     let value =
                         if matches!(field_type.remove_nullable(), TableDataType::Tuple { .. }) {
-                            Self::rewrite_cast_to_variant(span, &value, field_type, is_try)
+                            Self::rewrite_cast_to_variant(span, &value, field_type, is_try)?
                         } else {
                             value
                         };
@@ -694,18 +694,7 @@ where A: super::TypeCheckAdapter
                 } else {
                     "json_object_keep_null".to_string()
                 };
-                FunctionCall {
-                    span,
-                    params: vec![],
-                    arguments: args,
-                    func_name,
-                    return_type: Box::new(if is_try {
-                        DataType::Variant.wrap_nullable()
-                    } else {
-                        DataType::Variant
-                    }),
-                }
-                .into()
+                FunctionCall::new(span, func_name, vec![], args)?.into()
             }
             _ => {
                 let func_name = if is_try {
@@ -713,16 +702,9 @@ where A: super::TypeCheckAdapter
                 } else {
                     "to_variant".to_string()
                 };
-                FunctionCall {
-                    span,
-                    params: vec![],
-                    arguments: vec![scalar.clone()],
-                    func_name,
-                    return_type: Box::new(return_type),
-                }
-                .into()
+                FunctionCall::new(span, func_name, vec![], vec![scalar.clone()])?.into()
             }
-        }
+        })
     }
 
     pub(super) fn resolve_map_access_from_scalar(
@@ -800,17 +782,12 @@ where A: super::TypeCheckAdapter
                     _ => unreachable!(),
                 };
                 table_data_type = fields_type.get(idx).unwrap().clone();
-                let return_type =
-                    ScalarExpr::passthrough_nullable_type(DataType::from(&table_data_type), [
-                        &scalar,
-                    ]);
-                scalar = FunctionCall {
-                    span: expr_span,
-                    func_name: "get".to_string(),
-                    params: vec![Scalar::Number(NumberScalar::Int64((idx + 1) as i64))],
-                    arguments: vec![scalar.clone()],
-                    return_type: Box::new(return_type),
-                }
+                scalar = FunctionCall::new(
+                    expr_span,
+                    "get".to_string(),
+                    vec![Scalar::Number(NumberScalar::Int64((idx + 1) as i64))],
+                    vec![scalar.clone()],
+                )?
                 .into();
                 continue;
             }
@@ -825,13 +802,10 @@ where A: super::TypeCheckAdapter
                 data_type => data_type,
             };
             table_data_type = table_data_type.wrap_nullable();
-            scalar = FunctionCall {
-                span: path_scalar.span(),
-                func_name: "get".to_string(),
-                params: vec![],
-                arguments: vec![scalar.clone(), path_scalar],
-                return_type: Box::new(DataType::from(&table_data_type)),
-            }
+            scalar = FunctionCall::new(path_scalar.span(), "get".to_string(), vec![], vec![
+                scalar.clone(),
+                path_scalar,
+            ])?
             .into();
         }
         let return_type = scalar.data_type().into_owned();
@@ -919,17 +893,12 @@ where A: super::TypeCheckAdapter
                 // inner column is not exist in view, desugar it into a `get` function.
                 let mut scalar: ScalarExpr = BoundColumnRef { span, column }.into();
                 while let Some((idx, table_data_type)) = index_with_types.pop_front() {
-                    let return_type =
-                        ScalarExpr::passthrough_nullable_type(DataType::from(&table_data_type), [
-                            &scalar,
-                        ]);
-                    scalar = FunctionCall {
+                    scalar = FunctionCall::new(
                         span,
-                        params: vec![Scalar::Number(NumberScalar::Int64(idx as i64))],
-                        arguments: vec![scalar.clone()],
-                        func_name: "get".to_string(),
-                        return_type: Box::new(return_type),
-                    }
+                        "get".to_string(),
+                        vec![Scalar::Number(NumberScalar::Int64(idx as i64))],
+                        vec![scalar.clone()],
+                    )?
                     .into();
                     scalar = wrap_cast(&scalar, &DataType::from(&table_data_type));
                 }
@@ -961,16 +930,13 @@ where A: super::TypeCheckAdapter
             return Ok(result);
         }
 
-        Ok(Self::resolve_variant_map_access_fallback(
-            scalar,
-            &owned_keypaths,
-        ))
+        Self::resolve_variant_map_access_fallback(scalar, &owned_keypaths)
     }
 
     fn resolve_variant_map_access_fallback(
         scalar: ScalarExpr,
         keypaths: &OwnedKeyPaths,
-    ) -> Box<(ScalarExpr, DataType)> {
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
         // Keep the original `get_by_keypath` runtime semantics. This helper is
         // also used after an earlier pushdown attempt, so it must not retry it.
         let keypaths_str = format_runtime_keypaths(keypaths);
@@ -978,18 +944,9 @@ where A: super::TypeCheckAdapter
             span: None,
             value: Scalar::String(keypaths_str),
         });
-        let return_type = DataType::Nullable(Box::new(DataType::Variant));
-
-        Box::new((
-            ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "get_by_keypath".to_string(),
-                params: vec![],
-                arguments: vec![scalar, path_scalar],
-                return_type: Box::new(return_type.clone()),
-            }),
-            return_type,
-        ))
+        let call = FunctionCall::new(None, "get_by_keypath", vec![], vec![scalar, path_scalar])?;
+        let return_type = (*call.return_type).clone();
+        Ok(Box::new((ScalarExpr::FunctionCall(call), return_type)))
     }
 }
 

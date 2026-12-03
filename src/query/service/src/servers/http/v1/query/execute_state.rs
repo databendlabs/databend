@@ -490,7 +490,7 @@ impl ExecuteState {
         );
         match CatchUnwindFuture::create(res).await {
             Ok(Err(err)) => {
-                Executor::stop(&executor_clone, Err(err.clone()));
+                Executor::stop(&executor_clone, Err(err));
                 block_sender_closer.abort();
             }
             Err(e) => {

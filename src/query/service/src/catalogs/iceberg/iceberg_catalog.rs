@@ -144,7 +144,7 @@ impl Catalog for IcebergCatalog {
     }
 
     fn info(&self) -> Arc<CatalogInfo> {
-        self.iceberg_catalog.info().clone()
+        self.iceberg_catalog.info()
     }
 
     fn disable_table_info_refresh(self: Arc<Self>) -> Result<Arc<dyn Catalog>> {

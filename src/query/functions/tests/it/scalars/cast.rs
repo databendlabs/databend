@@ -156,7 +156,7 @@ fn type_checks(text: &str, columns: &[(&str, Column)]) -> bool {
         .map(|(name, column)| (*name, column.data_type()))
         .collect::<Vec<_>>();
     let raw_expr = parser::parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
-    type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).is_ok()
+    type_check::check(raw_expr, &BUILTIN_FUNCTIONS).is_ok()
 }
 
 fn test_cast_primitive(file: &mut impl Write) {

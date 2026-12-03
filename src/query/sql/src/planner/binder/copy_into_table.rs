@@ -351,7 +351,7 @@ impl Binder {
             },
             values_consts: vec![],
             required_source_schema: required_values_schema.clone(),
-            required_values_schema: required_values_schema.clone(),
+            required_values_schema,
             write_mode: CopyIntoTableMode::Copy,
             query: None,
             enable_distributed: false,
@@ -390,10 +390,7 @@ impl Binder {
                                 Some('"'),
                             )
                         } else {
-                            Identifier::from_name(
-                                None,
-                                dest_field.name().to_lowercase().to_string(),
-                            )
+                            Identifier::from_name(None, dest_field.name().to_lowercase())
                         }),
                     },
                 };

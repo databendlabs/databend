@@ -477,7 +477,7 @@ impl StateResponse {
             warnings: r.state.warnings,
             error: r.state.error.map(QueryError::from_error_code),
         })
-        .with_header(HEADER_QUERY_ID, id.clone())
+        .with_header(HEADER_QUERY_ID, id)
         .with_header(HEADER_QUERY_STATE, state.state.to_string())
         .with_header(HEADER_QUERY_PAGE_ROWS, rows)
     }
@@ -494,7 +494,7 @@ impl StateResponse {
             warnings: vec![],
             stats: Default::default(),
         })
-        .with_header(HEADER_QUERY_ID, id.clone())
+        .with_header(HEADER_QUERY_ID, id)
         .with_header(HEADER_QUERY_STATE, state.to_string())
     }
 }
@@ -895,7 +895,7 @@ pub(crate) async fn query_handler(
         tracking_payload.io_stats = Some(std::sync::Arc::new(
             databend_common_base::runtime::IoStats::default(),
         ));
-        tracking_payload.mem_stat = Some(query_mem_stat.clone());
+        tracking_payload.mem_stat = Some(query_mem_stat);
         tracking_payload.workload_group_resource = tracking_workload_group;
 
         tracking_payload.tracking(query_handle)

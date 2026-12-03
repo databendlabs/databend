@@ -328,7 +328,7 @@ impl Binder {
                         catalog.clone(),
                         database.clone(),
                         table_meta.clone(),
-                        table_name_alias.clone(),
+                        table_name_alias,
                         false,
                         false,
                         None,

@@ -798,7 +798,7 @@ impl HttpQuery {
                 is_drained: false,
                 is_polling: true,
             })),
-            temp_tbl_mgr: session.temp_tbl_mgr().clone(),
+            temp_tbl_mgr: session.temp_tbl_mgr(),
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
             is_txn_mgr_saved: Default::default(),

@@ -243,7 +243,7 @@ fn test_eval_on_encoded_columns() {
     let func_ctx = FunctionContext::default();
     for (text, stays_encoded) in exprs {
         let raw_expr = parser::parse_raw_expr(text, &names, &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let expr = type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS);
         // Fold constants like the planner does, so comparisons see constant operands.
         let (expr, _) = ConstantFolder::fold(Cow::Owned(expr), &func_ctx, &BUILTIN_FUNCTIONS);
@@ -292,7 +292,7 @@ fn eval_dictionary(
 ) -> Value<databend_common_expression::types::AnyType> {
     let names = [("s", plain.data_type())];
     let raw_expr = parser::parse_raw_expr(text, &names, &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
     let func_ctx = FunctionContext::default();
     let evaluate = |column: Column, keep_encoded| {
         let block = DataBlock::new(vec![BlockEntry::from(column.clone())], column.len());
@@ -419,7 +419,7 @@ fn test_dictionary_arithmetic_errors() {
             );
             let raw_expr =
                 parser::parse_raw_expr(text, &[("s", plain.data_type())], &BUILTIN_FUNCTIONS);
-            let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+            let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
             let func_ctx = FunctionContext::default();
             let evaluate = |column: Column| {
                 let block = DataBlock::new(vec![BlockEntry::from(column)], keys.len());
@@ -510,7 +510,7 @@ fn test_dictionary_function_error_diagnostics() {
         let (encoded, plain) = dict(&values, &keys);
         let raw_expr =
             parser::parse_raw_expr(text, &[("s", plain.data_type())], &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let func_ctx = FunctionContext::default();
         let evaluate = |column: Column| {
             let block = DataBlock::new(vec![BlockEntry::from(column.clone())], column.len());
@@ -560,7 +560,7 @@ fn test_dictionary_function_evaluates_entries_not_rows() {
         &[("s", encoded.data_type())],
         &registry,
     );
-    let expr = type_check::check(&raw_expr, &registry).unwrap();
+    let expr = type_check::check(raw_expr, &registry).unwrap();
     let block = DataBlock::new(vec![BlockEntry::from(encoded)], 8);
     let ctx = FunctionContext::default();
     let evaluator = Evaluator::new(&block, &ctx, &registry);
@@ -627,7 +627,7 @@ fn test_float_dictionary_preserves_bits() {
     let func_ctx = FunctionContext::default();
     for text in ["atan2(x, -1.0)", "atan2(y, -1.0)", "x * 2.0"] {
         let raw_expr = parser::parse_raw_expr(text, &names, &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let run = |block: &DataBlock| {
             Evaluator::new(block, &func_ctx, &BUILTIN_FUNCTIONS)
                 .run(&expr)

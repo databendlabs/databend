@@ -382,7 +382,7 @@ async fn set_segment_format(
             FuseSegmentFormat::Row => unimplemented!(),
             FuseSegmentFormat::Column => {
                 let mut segment_builder =
-                    ColumnOrientedSegmentBuilder::new(table.schema().clone(), block_per_segment);
+                    ColumnOrientedSegmentBuilder::new(table.schema(), block_per_segment);
                 let segment_schema = segment_builder.segment_schema();
                 let mut projection = HashSet::new();
                 for field in segment_schema.fields().iter() {

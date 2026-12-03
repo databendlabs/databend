@@ -179,7 +179,7 @@ impl PipelineBuilder {
         }
 
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let key_offsets = layout.partition_key_index.clone();
+        let key_offsets = layout.partition_key_index;
         pipeline.exchange(max_threads, Arc::new(PartitionKeyExchange { key_offsets }))?;
 
         if !cluster_exprs.is_empty() {
@@ -199,7 +199,7 @@ impl PipelineBuilder {
         let sort_schema = DataSchemaRefExt::create(fields);
         let enable_fixed_rows = ctx.get_settings().get_enable_fixed_rows_sort()?;
         let sort_builder = SortPipelineBuilder::create(
-            ctx.clone(),
+            ctx,
             sort_schema,
             sort_desc.into(),
             None,

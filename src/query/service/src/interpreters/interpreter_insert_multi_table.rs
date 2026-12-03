@@ -27,7 +27,6 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FromData;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::SendableDataBlockStream;
-use databend_common_expression::types::DataType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::ColumnSet;
@@ -214,7 +213,7 @@ impl InsertMultiTableInterpreter {
                 serializable_tables.clone(),
             );
             let remote_commit_input = PhysicalPlan::new(ChunkMerge {
-                group_ids: group_ids.clone(),
+                group_ids,
                 input: remote_write_plan,
                 meta: PhysicalPlanMeta::new("ChunkMerge"),
             });
@@ -433,11 +432,11 @@ impl InsertMultiTableInterpreter {
             let mut condition = when.condition.clone();
             if *is_first {
                 if let Some(prev_not) = &previous_not {
-                    let merged_condition = and(prev_not.clone(), condition.clone());
-                    previous_not = Some(and(prev_not.clone(), not(condition.clone())));
+                    let merged_condition = and(prev_not.clone(), condition.clone())?;
+                    previous_not = Some(and(prev_not.clone(), not(condition.clone())?)?);
                     condition = merged_condition;
                 } else {
-                    previous_not = Some(not(condition.clone()));
+                    previous_not = Some(not(condition.clone())?);
                 };
             }
             for into in &when.intos {
@@ -491,26 +490,12 @@ impl InsertMultiTableInterpreter {
     }
 }
 
-fn and(left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
-    let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&left, &right]);
-    ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "and".to_string(),
-        params: vec![],
-        arguments: vec![left, right],
-        return_type: Box::new(return_type),
-    })
+fn and(left: ScalarExpr, right: ScalarExpr) -> Result<ScalarExpr> {
+    Ok(FunctionCall::new(None, "and", vec![], vec![left, right])?.into())
 }
 
-fn not(expr: ScalarExpr) -> ScalarExpr {
-    let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&expr]);
-    ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "not".to_string(),
-        params: vec![],
-        arguments: vec![expr],
-        return_type: Box::new(return_type),
-    })
+fn not(expr: ScalarExpr) -> Result<ScalarExpr> {
+    Ok(FunctionCall::new(None, "not", vec![], vec![expr])?.into())
 }
 
 fn ordered_source_projection_columns(
@@ -538,9 +523,7 @@ pub(crate) fn scalar_expr_to_remote_expr(
     expr: &ScalarExpr,
     block_schema: &DataSchema,
 ) -> Result<RemoteExpr> {
-    let expr = expr
-        .as_expr()?
-        .project_column_ref(|col| block_schema.index_of(&col.index.to_string()))?;
+    let expr = expr.try_as_expr_with(&|col| block_schema.index_of(&col.index.to_string()))?;
     Ok(expr.as_remote_expr())
 }
 
@@ -638,8 +621,7 @@ impl InsertIntoBranches {
         let mut predicates = vec![];
         let prepare_filter = |expr: ScalarExpr| {
             let expr = cast_expr_to_non_null_boolean(
-                expr.as_expr()?
-                    .project_column_ref(|col| source_schema.index_of(&col.index.to_string()))?,
+                expr.try_as_expr_with(&|col| source_schema.index_of(&col.index.to_string()))?,
             )?;
             Ok::<RemoteExpr, ErrorCode>(expr.as_remote_expr())
         };

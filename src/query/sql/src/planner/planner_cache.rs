@@ -438,13 +438,13 @@ impl TableRefVisitor {
                 self.cache_miss = true;
                 return;
             }
-            let catalog = table.catalog.to_owned().unwrap_or(Identifier {
+            let catalog = table.catalog.clone().unwrap_or(Identifier {
                 span: None,
                 name: self.ctx.get_current_catalog(),
                 quote: None,
                 ident_type: IdentifierType::None,
             });
-            let database = table.database.to_owned().unwrap_or(Identifier {
+            let database = table.database.clone().unwrap_or(Identifier {
                 span: None,
                 name: self.ctx.get_current_database(),
                 quote: None,

@@ -366,7 +366,7 @@ impl QueryPipelineExecutor {
             let mut wakeup_worker_id = 0;
             while let Some(proc) = init_schedule_queue.async_queue.pop_front() {
                 ScheduleQueue::schedule_async_task(
-                    proc.clone(),
+                    proc,
                     self.settings.query_id.clone(),
                     self,
                     wakeup_worker_id,

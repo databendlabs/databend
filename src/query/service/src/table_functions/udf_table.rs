@@ -67,7 +67,7 @@ impl UDTFTable {
             desc: format!("'{}'.'{}'", database_name, table_func_name),
             name: table_func_name.to_string(),
             meta: databend_common_meta_app::schema::TableMeta {
-                schema: schema.clone(),
+                schema,
                 ..Default::default()
             },
             ..Default::default()

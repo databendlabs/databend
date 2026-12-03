@@ -86,13 +86,12 @@ impl UpdateByExprMutator {
 
     fn update_block(
         &self,
-        data_block: DataBlock,
+        mut data_block: DataBlock,
         expr: Expr,
         has_filter: bool,
     ) -> Result<DataBlock> {
         let mut predicates = eval_predicate(&data_block, &expr, &self.func_ctx)?;
 
-        let mut data_block = data_block.clone();
         let (last_filter, origin_block) = if has_filter {
             let filter_entry = data_block.get_by_offset(data_block.num_columns() - 1);
             let old_filter = filter_entry.value().try_downcast().unwrap();

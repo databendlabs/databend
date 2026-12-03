@@ -706,7 +706,7 @@ mod tests {
             None,
             "st_intersects",
             &[],
-            &[
+            vec![
                 ColumnRef {
                     span: None,
                     id: 0usize,

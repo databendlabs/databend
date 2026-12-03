@@ -99,9 +99,7 @@ mod kvapi_key_impl {
         fn decode_key(p: &mut kvapi::KeyParser) -> Result<Self, kvapi::KeyError> {
             let tenant = p.next_nonempty()?;
 
-            Ok(Self {
-                tenant: tenant.to_string(),
-            })
+            Ok(Self { tenant })
         }
 
         fn segment_count(&self) -> usize {

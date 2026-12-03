@@ -190,7 +190,7 @@ impl IPhysicalPlan for MutationSource {
                     snapshot_loc: None,
                 });
             }
-            let projection = Projection::Columns(read_partition_columns.clone());
+            let projection = Projection::Columns(read_partition_columns);
             if builder.ctx.get_settings().get_enable_prune_pipeline()? {
                 // Prune the segments while the query is running and stream the deletion tasks.
                 let (prune_pipeline, partition_receiver) = table.build_mutation_prune_pipeline(
@@ -434,10 +434,7 @@ pub fn create_push_down_filters(
 ) -> Result<Filters> {
     let predicates = predicates
         .iter()
-        .map(|p| {
-            p.as_expr()?
-                .project_column_ref(|col| Ok(col.column_name.clone()))
-        })
+        .map(|p| p.as_expr_with(&|col| col.column_name.clone()))
         .collect::<Result<Vec<_>>>()?;
     combine_filters(func_ctx, predicates)
 }
@@ -469,7 +466,13 @@ impl ExprVisitor<String> for TupleFieldRewriter<'_> {
         });
         for position in &field.path {
             let position = Scalar::Number(NumberScalar::Int64(*position as i64 + 1));
-            expr = check_function(column.span, "get", &[position], &[expr], &BUILTIN_FUNCTIONS)?;
+            expr = check_function(
+                column.span,
+                "get",
+                &[position],
+                vec![expr],
+                &BUILTIN_FUNCTIONS,
+            )?;
         }
         if expr.data_type() != &column.data_type {
             expr = check_cast(
@@ -488,7 +491,7 @@ fn combine_filters(func_ctx: &FunctionContext, predicates: Vec<Expr<String>>) ->
     let expr = predicates
         .into_iter()
         .try_reduce(|lhs, rhs| {
-            check_function(None, "and_filters", &[], &[lhs, rhs], &BUILTIN_FUNCTIONS)
+            check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
         })?
         .unwrap();
     let expr = cast_expr_to_non_null_boolean(expr)?;
@@ -498,7 +501,7 @@ fn combine_filters(func_ctx: &FunctionContext, predicates: Vec<Expr<String>>) ->
 
     // prepare the inverse filter expression
     let remote_inverted_filter =
-        check_function(None, "not", &[], &[filter], &BUILTIN_FUNCTIONS)?.as_remote_expr();
+        check_function(None, "not", &[], vec![filter], &BUILTIN_FUNCTIONS)?.as_remote_expr();
 
     Ok(Filters {
         filter: remote_filter,

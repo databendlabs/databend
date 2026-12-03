@@ -729,7 +729,7 @@ async fn test_ft_cluster_stats_with_stats() -> anyhow::Result<()> {
             },
         ],
     };
-    let expr = check(&expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = check(expr, &BUILTIN_FUNCTIONS).unwrap();
     let operators = vec![BlockOperator::Map {
         exprs: vec![expr],
         projections: None,

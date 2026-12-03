@@ -185,7 +185,7 @@ impl Database for IcebergDatabase {
 
         Ok(table_names
             .into_iter()
-            .map(|table_name| table_name.name.to_string())
+            .map(|table_name| table_name.name)
             .collect())
     }
 

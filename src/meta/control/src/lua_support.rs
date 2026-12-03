@@ -157,7 +157,7 @@ fn optional_ttl(table: &Table, path: &str) -> mlua::Result<Option<Duration>> {
 fn dense_table_array(table: Table, path: &str) -> mlua::Result<Vec<Table>> {
     let len = table.raw_len();
     let mut count = 0;
-    for pair in table.clone().pairs::<Value, Value>() {
+    for pair in table.pairs::<Value, Value>() {
         let (key, _) = pair?;
         count += 1;
         if !matches!(key, Value::Integer(index) if index >= 1 && index as usize <= len) {

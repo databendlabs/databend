@@ -76,7 +76,7 @@ impl Interpreter for DescDataMaskInterpreter {
             };
 
             let name: Vec<String> = vec![self.plan.name.clone()];
-            let create_on: Vec<String> = vec![policy.create_on.to_string().clone()];
+            let create_on: Vec<String> = vec![policy.create_on.to_string()];
             let args = format!(
                 "({})",
                 policy
@@ -87,12 +87,12 @@ impl Interpreter for DescDataMaskInterpreter {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let signature: Vec<String> = vec![args.clone()];
+            let signature: Vec<String> = vec![args];
             let return_type = vec![policy.return_type.clone()];
             let body = vec![policy.body.clone()];
             let comment = vec![match policy.comment {
-                Some(comment) => comment.clone(),
-                None => "".to_string().clone(),
+                Some(comment) => comment,
+                None => "".to_string(),
             }];
 
             let blocks = vec![DataBlock::new_from_columns(vec![

@@ -627,15 +627,7 @@ fn guard_scalar(scalar: &mut ScalarExpr, matched: &ScalarExpr) -> Result<()> {
 /// Builds a function call whose return type is resolved from the function signature, like
 /// the type checker does, instead of being written by hand.
 pub(crate) fn function_call(name: &str, arguments: Vec<ScalarExpr>) -> Result<ScalarExpr> {
-    let mut call = FunctionCall {
-        span: None,
-        func_name: name.to_string(),
-        params: vec![],
-        arguments,
-        return_type: Box::new(DataType::Null),
-    };
-    call.refresh_return_type()?;
-    Ok(ScalarExpr::FunctionCall(call))
+    Ok(FunctionCall::new(None, name, vec![], arguments)?.into())
 }
 
 fn cast(argument: ScalarExpr, target_type: DataType) -> ScalarExpr {

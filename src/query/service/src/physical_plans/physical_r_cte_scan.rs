@@ -71,7 +71,7 @@ impl IPhysicalPlan for RecursiveCteScan {
             |output_port| {
                 TransformRecursiveCteScan::create(
                     builder.ctx.clone(),
-                    output_port.clone(),
+                    output_port,
                     self.table_name.clone(),
                 )
             },

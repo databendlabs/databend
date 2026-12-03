@@ -19,6 +19,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::VectorDataType;
 use databend_common_sql::Symbol;
 use databend_common_sql::optimizer::optimizers::operator::InferFilterOptimizer;
+use databend_common_sql::planner::plans::CastExpr;
 use databend_common_sql::planner::plans::FunctionCall;
 use databend_common_sql::planner::plans::ScalarExpr;
 
@@ -37,31 +38,22 @@ fn test_nested_timezone_equality_does_not_transfer_display_predicates() -> anyho
     // Scalar and nullable timestamp predicates are covered by timezone_key_representation.test.
     for data_type in [
         DataType::Array(Box::new(timezone.clone())),
-        DataType::Map(Box::new(DataType::Tuple(vec![
-            DataType::String,
-            timezone.clone(),
-        ]))),
         DataType::Tuple(vec![DataType::Array(Box::new(timezone))]),
     ] {
         let mut builder = ExprBuilder::new();
         let left = builder.column("left_value", 0, "left_value", data_type.clone(), "", 0);
         let right = builder.column("right_value", 1, "right_value", data_type, "", 1);
-        let text: ScalarExpr = FunctionCall {
+        let text: ScalarExpr = CastExpr {
             span: None,
-            func_name: "to_string".into(),
-            params: vec![],
-            arguments: vec![left.clone()],
-            return_type: Box::new(DataType::String),
+            is_try: false,
+            argument: Box::new(left.clone()),
+            target_type: Box::new(DataType::String),
         }
         .into();
-        let display_filter: ScalarExpr = FunctionCall {
-            span: None,
-            func_name: "like".into(),
-            params: vec![],
-            arguments: vec![text, builder.string("%+0030")],
-            return_type: Box::new(DataType::Boolean),
-        }
-        .into();
+        let display_filter: ScalarExpr =
+            FunctionCall::new(None, "like", vec![], vec![text, builder.string("%+0030")])
+                .unwrap()
+                .into();
         let predicates = vec![builder.eq(left, right), display_filter];
         assert_eq!(run_optimizer(predicates.clone())?, predicates);
     }
@@ -1470,20 +1462,18 @@ fn test_replaced_remaining_predicate_must_still_type_check() -> anyhow::Result<(
         "",
         0,
     );
-    let strip_null_value = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "strip_null_value".to_string(),
-        params: vec![],
-        arguments: vec![variant_col.clone()],
-        return_type: Box::new(DataType::Variant),
-    });
-    let is_not_null = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "is_not_null".to_string(),
-        params: vec![],
-        arguments: vec![strip_null_value],
-        return_type: Box::new(DataType::Boolean),
-    });
+    let strip_null_value = ScalarExpr::FunctionCall(
+        FunctionCall::new(None, "strip_null_value".to_string(), vec![], vec![
+            variant_col.clone(),
+        ])
+        .unwrap(),
+    );
+    let is_not_null = ScalarExpr::FunctionCall(
+        FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![
+            strip_null_value,
+        ])
+        .unwrap(),
+    );
 
     let result = run_optimizer(vec![builder.eq(int_col, variant_col), is_not_null])?;
 

@@ -54,7 +54,6 @@ use databend_common_sql::ColumnSet;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::Visibility;
 use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::binder::MutationType;
@@ -647,7 +646,7 @@ impl PhysicalPlanBuilder {
                 metadata.clone(),
                 mutation_input_schema.clone(),
                 strategy.clone(),
-                lazy_columns.clone(),
+                lazy_columns,
                 *target_table_index,
                 row_id_offset,
             );
@@ -774,7 +773,7 @@ impl PhysicalPlanBuilder {
             strategy: strategy.clone(),
             row_id_idx: row_id_offset,
             can_try_update_column_only: *can_try_update_column_only,
-            unmatched_schema: mutation_input_schema.clone(),
+            unmatched_schema: mutation_input_schema,
             meta: PhysicalPlanMeta::new("MutationManipulate"),
             target_table_index: *target_table_index,
         });
@@ -797,7 +796,7 @@ impl PhysicalPlanBuilder {
             input: plan,
             table_info: table_info.clone(),
             unmatched,
-            segments: segments.clone(),
+            segments,
             distributed: *distributed,
             strategy: strategy.clone(),
             target_table_index: *target_table_index,
@@ -849,9 +848,7 @@ impl PhysicalPlanBuilder {
         scalar_expr: &ScalarExpr,
         schema: DataSchemaRef,
     ) -> Result<RemoteExpr> {
-        let scalar_expr = scalar_expr
-            .type_check(schema.as_ref())?
-            .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+        let scalar_expr = scalar_expr.type_check_in(schema.as_ref())?;
         let (filer, _) = ConstantFolder::fold(
             Cow::Owned(scalar_expr),
             &self.ctx.get_function_context().unwrap(),
@@ -885,20 +882,18 @@ pub fn build_block_id_shuffle_exchange(
     }
     let row_id_column = row_id_column.ok_or_else(|| ErrorCode::Internal("It's a bug"))?;
 
-    let row_id_expr = row_id_column
-        .type_check(mutation_input_schema.as_ref())?
-        .project_column_ref(|index| mutation_input_schema.index_of(&index.to_string()))?;
+    let row_id_expr = row_id_column.type_check_in(mutation_input_schema.as_ref())?;
 
     let block_id_shuffle_key = check_function(
         None,
         "bit_and",
         &[],
-        &[
+        vec![
             check_function(
                 None,
                 "bit_shift_right",
                 &[],
-                &[
+                vec![
                     row_id_expr,
                     Expr::Constant(Constant {
                         span: None,
@@ -1047,10 +1042,11 @@ pub fn generate_update_list(
                 }
 
                 let right = right.ok_or_else(|| {
-                    ErrorCode::Internal(
-                        format!("Can not find column {} in table {}", field.name(), table)
-                            .to_string(),
-                    )
+                    ErrorCode::Internal(format!(
+                        "Can not find column {} in table {}",
+                        field.name(),
+                        table
+                    ))
                 })?;
 
                 // If right is nullable, left must also be wrapped in nullable to ensure both have the same type.
@@ -1069,17 +1065,13 @@ pub fn generate_update_list(
                 // change into nullable, so we need to cast this. but we will do cast after all matched clauses,please
                 // see `cast_data_type_for_merge()`.
 
-                ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "if".to_string(),
-                    params: vec![],
-                    arguments: vec![predicate.clone(), left, right],
-                    return_type: Box::new(target_type),
-                })
+                ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                    predicate.clone(),
+                    left,
+                    right,
+                ])?)
             };
-            let expr = scalar
-                .as_expr()?
-                .project_column_ref(|col| Ok(col.index.to_string()))?;
+            let expr = scalar.as_expr_with(&|col| col.index.to_string())?;
             let (expr, _) = ConstantFolder::fold(
                 Cow::Owned(expr),
                 &ctx.get_function_context()?,
@@ -1143,9 +1135,11 @@ pub fn mutation_update_expr(
                 }
             }
             let right = right.ok_or_else(|| {
-                ErrorCode::Internal(
-                    format!("Can not find column {} in table {}", field.name(), table).to_string(),
-                )
+                ErrorCode::Internal(format!(
+                    "Can not find column {} in table {}",
+                    field.name(),
+                    table
+                ))
             })?;
 
             // If right is nullable, left must also be wrapped in nullable to ensure both have the same type.
@@ -1160,16 +1154,13 @@ pub fn mutation_update_expr(
                 scalar.clone()
             };
 
-            let scalar = ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "if".to_string(),
-                params: vec![],
-                arguments: vec![predicate.clone(), left, right],
-                return_type: Box::new(target_type),
-            });
-            let expr = scalar
-                .type_check(input_schema.as_ref())?
-                .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
+            let scalar =
+                ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                    predicate.clone(),
+                    left,
+                    right,
+                ])?);
+            let expr = scalar.type_check_in(input_schema.as_ref())?;
             let (expr, _) = ConstantFolder::fold(
                 Cow::Owned(expr),
                 &ctx.get_function_context()?,

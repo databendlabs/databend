@@ -54,7 +54,6 @@ use crate::ColumnBindingBuilder;
 use crate::Visibility;
 use crate::binder::AliasLookup;
 use crate::binder::SelectItems;
-use crate::planner::semantic::lowering::TypeCheck;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
@@ -272,9 +271,7 @@ where A: super::TypeCheckAdapter
                 Some((position, param.column_name.clone()))
             })
             .collect::<HashMap<_, _>>();
-        let expr = body
-            .type_check(&schema)?
-            .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+        let expr = body.type_check_in(&schema)?;
         let expr = match visit_expr(&expr, &mut ParamNames(&param_names)) {
             Ok(renamed) => renamed.unwrap_or(expr),
             Err(never) => match never {},
@@ -449,13 +446,10 @@ where A: super::TypeCheckAdapter
             is_cast_variant = true;
         }
 
-        let params = lambda_params.to_vec();
-
-        self.check_lambda_param_count(func_name, params.len(), span)?;
+        self.check_lambda_param_count(func_name, lambda_params.len(), span)?;
 
         let inner_ty = match arg_type.remove_nullable() {
-            DataType::Array(deref!(inner_ty)) => inner_ty.clone(),
-            DataType::Map(deref!(inner_ty)) => inner_ty.clone(),
+            DataType::Array(deref!(inner_ty)) | DataType::Map(deref!(inner_ty)) => inner_ty,
             DataType::Null | DataType::EmptyArray | DataType::EmptyMap => DataType::Null,
             _ => {
                 return Err(ErrorCode::SemanticError(
@@ -468,7 +462,7 @@ where A: super::TypeCheckAdapter
 
         let inner_tys = if func_name == "array_reduce" {
             let max_ty = self.transform_to_max_type(&inner_ty)?;
-            vec![max_ty.clone(), max_ty.clone()]
+            vec![max_ty.clone(), max_ty]
         } else if func_name == "map_filter"
             || func_name == "map_transform_keys"
             || func_name == "map_transform_values"
@@ -481,10 +475,10 @@ where A: super::TypeCheckAdapter
                 _ => unreachable!(),
             }
         } else {
-            vec![inner_ty.clone()]
+            vec![inner_ty]
         };
 
-        let lambda_columns = params
+        let lambda_columns = lambda_params
             .iter()
             .zip(inner_tys.iter())
             .map(|(col, ty)| (col.clone(), ty.clone()))
@@ -505,13 +499,12 @@ where A: super::TypeCheckAdapter
         } else if func_name == "array_reduce" {
             // transform arg type
             let max_ty = inner_tys[0].clone();
-            let target_type = if arg_type.is_nullable() {
-                Box::new(DataType::Nullable(Box::new(DataType::Array(Box::new(
-                    max_ty.clone(),
-                )))))
+            let array_ty = DataType::Array(Box::new(max_ty.clone()));
+            let target_type = Box::new(if arg_type.is_nullable() {
+                DataType::Nullable(Box::new(array_ty))
             } else {
-                Box::new(DataType::Array(Box::new(max_ty.clone())))
-            };
+                array_ty
+            });
             // we should convert arg to max_ty to avoid overflow in 'ADD'/'SUB',
             // so if arg_type(origin_type) != target_type(max_type), cast arg
             // for example, if arg = [1INT8, 2INT8, 3INT8], after cast it be [1INT64, 2INT64, 3INT64]
@@ -524,34 +517,23 @@ where A: super::TypeCheckAdapter
                 });
             }
             max_ty.wrap_nullable()
-        } else if func_name == "map_transform_keys" {
-            if arg_type.is_nullable() {
-                DataType::Nullable(Box::new(DataType::Map(Box::new(DataType::Tuple(vec![
-                    lambda_type.clone(),
-                    inner_tys[1].clone(),
-                ])))))
-            } else {
-                DataType::Map(Box::new(DataType::Tuple(vec![
-                    lambda_type.clone(),
-                    inner_tys[1].clone(),
-                ])))
-            }
-        } else if func_name == "map_transform_values" {
-            if arg_type.is_nullable() {
-                DataType::Nullable(Box::new(DataType::Map(Box::new(DataType::Tuple(vec![
-                    inner_tys[0].clone(),
-                    lambda_type.clone(),
-                ])))))
-            } else {
-                DataType::Map(Box::new(DataType::Tuple(vec![
-                    inner_tys[0].clone(),
-                    lambda_type.clone(),
-                ])))
-            }
-        } else if arg_type.is_nullable() {
-            DataType::Nullable(Box::new(DataType::Array(Box::new(lambda_type.clone()))))
         } else {
-            DataType::Array(Box::new(lambda_type.clone()))
+            let return_type = match func_name {
+                "map_transform_keys" => DataType::Map(Box::new(DataType::Tuple(vec![
+                    lambda_type,
+                    inner_tys[1].clone(),
+                ]))),
+                "map_transform_values" => DataType::Map(Box::new(DataType::Tuple(vec![
+                    inner_tys[0].clone(),
+                    lambda_type,
+                ]))),
+                _ => DataType::Array(Box::new(lambda_type)),
+            };
+            if arg_type.is_nullable() {
+                DataType::Nullable(Box::new(return_type))
+            } else {
+                return_type
+            }
         };
 
         let (lambda_func, data_type) = match arg_type.remove_nullable() {
@@ -732,9 +714,8 @@ where A: super::TypeCheckAdapter
 
         let fold_to_null = json_type == DataType::Null || path_type == DataType::Null;
 
-        let params = lambda_params.to_vec();
         let param_type = DataType::Nullable(Box::new(DataType::Variant));
-        let lambda_columns = vec![(params[0].clone(), param_type.clone())];
+        let lambda_columns = vec![(lambda_params[0].clone(), param_type.clone())];
 
         let (lambda_scalar, lambda_type, lambda_params) =
             self.resolve_core_lambda_expr(arena, func_name, span, &lambda_columns, lambda_expr)?;
@@ -744,7 +725,7 @@ where A: super::TypeCheckAdapter
                 span: lambda_scalar.span(),
                 is_try: false,
                 argument: Box::new(lambda_scalar),
-                target_type: Box::new(param_type.clone()),
+                target_type: Box::new(param_type),
             })
         } else {
             lambda_scalar

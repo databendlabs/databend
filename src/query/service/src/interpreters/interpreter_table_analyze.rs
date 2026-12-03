@@ -260,7 +260,7 @@ impl Interpreter for AnalyzeTableInterpreter {
                             histogram_build_res.main_pipeline.add_sink(|input_port| {
                                 Ok(ProcessorPtr::create(HistogramInfoSink::create(
                                     Some(tx.clone()),
-                                    input_port.clone(),
+                                    input_port,
                                 )))
                             })?;
 

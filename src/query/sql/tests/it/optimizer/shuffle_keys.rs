@@ -56,14 +56,9 @@ fn column(index: usize, data_type: DataType) -> ScalarExpr {
 }
 
 fn call(name: &str, args: Vec<ScalarExpr>, data_type: DataType) -> ScalarExpr {
-    FunctionCall {
-        span: None,
-        func_name: name.to_string(),
-        params: vec![],
-        arguments: args,
-        return_type: Box::new(data_type),
-    }
-    .into()
+    let call = FunctionCall::new(None, name, vec![], args).unwrap();
+    assert_eq!(*call.return_type, data_type);
+    call.into()
 }
 
 fn cast(arg: ScalarExpr, target: DataType, is_try: bool) -> ScalarExpr {
@@ -372,19 +367,25 @@ async fn test_paired_shuffle_key_selection() -> Result<()> {
     )?;
     assert_keys(
         ctx.clone(),
-        "unknown function",
+        "non-deterministic function",
         vec![
             direct_pair(integer.clone()),
             pair(
                 call(
-                    "unknown_shuffle_function",
-                    vec![column(3, integer.clone())],
-                    integer.clone(),
+                    "plus",
+                    vec![
+                        column(3, integer.clone()),
+                        call("rand", vec![], DataType::Number(NumberDataType::Float64)),
+                    ],
+                    DataType::Number(NumberDataType::Float64),
                 ),
                 call(
-                    "unknown_shuffle_function",
-                    vec![column(6, integer.clone())],
-                    integer.clone(),
+                    "plus",
+                    vec![
+                        column(6, integer.clone()),
+                        call("rand", vec![], DataType::Number(NumberDataType::Float64)),
+                    ],
+                    DataType::Number(NumberDataType::Float64),
                 ),
             ),
             extra_pair(),

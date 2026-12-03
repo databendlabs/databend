@@ -175,7 +175,7 @@ impl Binder {
             )));
         }
 
-        let mut cte_output_columns = cte_bind_context.columns.clone();
+        let mut cte_output_columns = cte_bind_context.columns;
         for column in cte_output_columns.iter_mut() {
             column.database_name = None;
             column.table_name = Some(table_alias.clone());

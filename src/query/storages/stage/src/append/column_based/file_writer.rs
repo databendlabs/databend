@@ -219,7 +219,7 @@ impl<E: ColumnarFileEncoder + 'static> Processor for ColumnarFileWriter<E> {
                     self.input_data.push_front(InputItem::Block(block));
                     return Ok(());
                 }
-                self.current_partition = Some(partition.clone());
+                self.current_partition = Some(partition);
             }
 
             self.input_bytes += block.memory_size();

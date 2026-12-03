@@ -438,7 +438,7 @@ mod prometheus_parse {
                 _ => {}
             }
         }
-        samples.extend(buckets.drain().map(|(_k, v)| v).collect::<Vec<_>>());
+        samples.extend(buckets.drain().map(|(_k, v)| v));
         samples
     }
 }

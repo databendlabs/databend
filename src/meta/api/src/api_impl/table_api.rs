@@ -2364,7 +2364,7 @@ where
                 } else if vacuum_db && capacity > table_nivs.len() {
                     vacuum_ids.push(DroppedId::Db {
                         db_id: db_info.database_id.db_id,
-                        db_name: db_name.clone(),
+                        db_name,
                     });
                 }
 

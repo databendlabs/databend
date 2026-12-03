@@ -130,7 +130,7 @@ impl Rule for RuleLeftExchangeJoin {
                 if condition.is_null_equal {
                     null_equal_conditions.push(condition);
                 } else {
-                    predicates.push(equi_condition_to_predicate(condition));
+                    predicates.push(equi_condition_to_predicate(condition)?);
                 }
             }
             predicates.extend(join.non_equi_conditions.iter().cloned());

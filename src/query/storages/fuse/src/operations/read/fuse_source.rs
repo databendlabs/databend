@@ -106,7 +106,7 @@ pub(crate) fn build_fuse_partitions_source_pipeline(
             let partitions = dispatch_partitions(ctx.clone(), plan, max_io_requests);
             let partitions = StealablePartitions::new(partitions, ctx.clone());
 
-            Arc::new(StealPartitionStream::new(partitions.clone(), batch_size))
+            Arc::new(StealPartitionStream::new(partitions, batch_size))
         }
     };
 

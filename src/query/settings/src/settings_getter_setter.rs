@@ -180,7 +180,7 @@ impl Settings {
     }
 
     unsafe fn unchecked_set_setting(&self, k: String, v: String) -> Result<()> {
-        let (key, value) = DefaultSettings::convert_value(k.clone(), v)?;
+        let (key, value) = DefaultSettings::convert_value(k, v)?;
 
         if key == "sandbox_tenant" {
             log::info!("switch sandbox tenant to {}", value);

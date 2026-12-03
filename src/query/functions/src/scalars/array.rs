@@ -206,7 +206,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         if is_nullable {
                             inner_type.wrap_nullable()
                         } else {
-                            inner_type.clone()
+                            inner_type
                         }
                     }
                     _ => arg_type.clone(),
@@ -217,7 +217,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         Some(Arc::new(Function {
             signature: FunctionSignature {
                 name: "arrays_zip".to_string(),
-                args_type: args_type.clone(),
+                args_type,
                 return_type,
             },
             eval: FunctionEval::Scalar {
@@ -1398,7 +1398,7 @@ impl ArrayAggFunctionImpl {
 
 fn scalar_to_array_column(scalar: ScalarRef) -> Result<Column> {
     match scalar {
-        ScalarRef::Array(col) => Ok(col.clone()),
+        ScalarRef::Array(col) => Ok(col),
         ScalarRef::Variant(val) => {
             let array_val = RawJsonb::new(val);
             match array_val.array_values() {

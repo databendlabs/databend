@@ -295,10 +295,6 @@ impl AggregateInfo {
             .and_then(|index| self.group_items.get(*index))
     }
 
-    pub fn contains_group_item(&self, expr: &ScalarExpr) -> bool {
-        self.group_items_map.contains_key(expr)
-    }
-
     pub fn has_group_item_index(&self, index: Symbol) -> bool {
         self.group_items.iter().any(|item| item.index == index)
     }
@@ -662,7 +658,7 @@ impl AggregateInfo {
 
                     BoundColumnRef {
                         span: expr.span(),
-                        column: column_binding.clone(),
+                        column: column_binding,
                     }
                 };
                 Ok(AggregateFunctionScalarSortDesc {
@@ -781,7 +777,7 @@ impl AggregateInfo {
 
                 Ok(BoundColumnRef {
                     span: arg.span(),
-                    column: column_binding.clone(),
+                    column: column_binding,
                 })
             })
             .map(|x| x.map(|x| x.into()))
@@ -876,16 +872,15 @@ impl AggregateInfo {
             replaced_params.push(Scalar::Number(NumberScalar::Int64(index as _)));
         }
 
-        Ok(FunctionCall {
-            span: function.span,
-            func_name: function.func_name.clone(),
-            params: replaced_params,
-            arguments: vec![ScalarExpr::BoundColumnRef(BoundColumnRef {
+        FunctionCall::new(
+            function.span,
+            function.func_name.clone(),
+            replaced_params,
+            vec![ScalarExpr::BoundColumnRef(BoundColumnRef {
                 span: function.span,
                 column: grouping_id_column,
             })],
-            return_type: function.return_type.clone(),
-        })
+        )
     }
 }
 
@@ -1721,20 +1716,15 @@ mod tests {
     }
 
     fn add_one(expr: ScalarExpr) -> ScalarExpr {
-        FunctionCall {
-            span: None,
-            func_name: "plus".to_string(),
-            params: vec![],
-            arguments: vec![
-                expr,
-                ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Int64(1)),
-                }
-                .into(),
-            ],
-            return_type: Box::new(DataType::Number(NumberDataType::Int64)),
-        }
+        FunctionCall::new(None, "plus".to_string(), vec![], vec![
+            expr,
+            ConstantExpr {
+                span: None,
+                value: Scalar::Number(NumberScalar::Int64(1)),
+            }
+            .into(),
+        ])
+        .unwrap()
         .into()
     }
 

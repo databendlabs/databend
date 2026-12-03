@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::convert::Infallible;
 
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnIndex;
 use databend_common_expression::DataSchema;
@@ -29,178 +28,64 @@ use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::ColumnBinding;
-use crate::ColumnEntry;
 use crate::Metadata;
-use crate::Symbol;
 use crate::binder::DummyColumnType;
 use crate::plans::ScalarExpr;
-
-pub trait TypeProvider<ColumnID: ColumnIndex> {
-    fn get_type(&self, column_id: &ColumnID) -> Result<DataType>;
-}
-
-impl TypeProvider<Symbol> for Metadata {
-    fn get_type(&self, column_id: &Symbol) -> Result<DataType> {
-        let column_entry = self.column(*column_id);
-        match column_entry {
-            ColumnEntry::BaseTableColumn(column) => Ok(DataType::from(&column.data_type)),
-            ColumnEntry::DerivedColumn(column) => Ok(column.data_type.clone()),
-            ColumnEntry::InternalColumn(column) => Ok(column.internal_column.data_type()),
-            ColumnEntry::VirtualColumn(column) => Ok(DataType::from(&column.data_type)),
-        }
-    }
-}
-
-impl TypeProvider<ColumnBinding> for Metadata {
-    fn get_type(&self, column_id: &ColumnBinding) -> Result<DataType> {
-        self.get_type(&column_id.index)
-    }
-}
-
-impl TypeProvider<usize> for DataSchema {
-    fn get_type(&self, column_id: &usize) -> Result<DataType> {
-        let column = self.field_with_name(&column_id.to_string())?;
-        Ok(column.data_type().clone())
-    }
-}
-
-impl TypeProvider<Symbol> for DataSchema {
-    fn get_type(&self, column_id: &Symbol) -> Result<DataType> {
-        let column = self.field_with_name(&column_id.to_string())?;
-        Ok(column.data_type().clone())
-    }
-}
-
-impl TypeProvider<String> for DataSchema {
-    fn get_type(&self, column_name: &String) -> Result<DataType> {
-        let column = self.field_with_name(column_name)?;
-        Ok(column.data_type().clone())
-    }
-}
-
-impl<ColumnID: ColumnIndex> TypeProvider<ColumnID> for HashMap<ColumnID, DataType> {
-    fn get_type(&self, column_id: &ColumnID) -> Result<DataType> {
-        self.get(column_id).cloned().ok_or_else(|| {
-            ErrorCode::Internal(format!(
-                "Logical error: can not find column {:?}",
-                column_id
-            ))
-        })
-    }
-}
-
-fn update_column_type<ColumnID: ColumnIndex, TP: TypeProvider<ColumnID>>(
-    raw_expr: &RawExpr<ColumnID>,
-    type_provider: &TP,
-) -> Result<RawExpr<ColumnID>> {
-    match raw_expr {
-        RawExpr::ColumnRef {
-            span,
-            id,
-            display_name,
-            ..
-        } => {
-            let data_type = type_provider.get_type(id)?;
-            Ok(RawExpr::ColumnRef {
-                id: id.clone(),
-                span: *span,
-                display_name: display_name.clone(),
-                data_type,
-            })
-        }
-        RawExpr::Constant { .. } => Ok(raw_expr.clone()),
-        RawExpr::Cast {
-            span,
-            is_try,
-            expr,
-            dest_type,
-        } => Ok(RawExpr::Cast {
-            span: *span,
-            is_try: *is_try,
-            expr: Box::new(update_column_type(expr, type_provider)?),
-            dest_type: dest_type.clone(),
-        }),
-        RawExpr::FunctionCall {
-            span,
-            name,
-            params,
-            args,
-        } => {
-            let args = args
-                .iter()
-                .map(|arg| update_column_type(arg, type_provider))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(RawExpr::FunctionCall {
-                span: *span,
-                name: name.clone(),
-                params: params.clone(),
-                args,
-            })
-        }
-        RawExpr::LambdaFunctionCall {
-            span,
-            name,
-            args,
-            lambda_expr,
-            lambda_display,
-            return_type,
-        } => {
-            let args = args
-                .iter()
-                .map(|arg| update_column_type(arg, type_provider))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(RawExpr::LambdaFunctionCall {
-                span: *span,
-                name: name.clone(),
-                args,
-                lambda_expr: lambda_expr.clone(),
-                lambda_display: lambda_display.clone(),
-                return_type: return_type.clone(),
-            })
-        }
-    }
-}
-
-pub trait TypeCheck<Index: ColumnIndex> {
-    /// Resolve data type with `LoweringContext` and perform type check.
-    fn type_check(&self, ctx: &impl TypeProvider<Index>) -> Result<Expr<Index>>;
-}
-
-impl<ColumnID: ColumnIndex> TypeCheck<ColumnID> for RawExpr<ColumnID> {
-    fn type_check(&self, type_provider: &impl TypeProvider<ColumnID>) -> Result<Expr<ColumnID>> {
-        let raw_expr = update_column_type(self, type_provider)?;
-        type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)
-    }
-}
-
-impl TypeCheck<Symbol> for ScalarExpr {
-    fn type_check(&self, type_provider: &impl TypeProvider<Symbol>) -> Result<Expr<Symbol>> {
-        let raw_expr = self.as_raw_expr().project_column_ref(|col| col.index);
-        raw_expr.type_check(type_provider)
-    }
-}
 
 impl ScalarExpr {
     /// Lowering `Scalar` into `RawExpr` to utilize with `common_expression::types::type_check`.
     /// Specific variants will be replaced with a `RawExpr::ColumnRef` with a dummy name.
-    #[recursive::recursive]
     pub fn as_raw_expr(&self) -> RawExpr<ColumnBinding> {
-        match self {
-            ScalarExpr::BoundColumnRef(column_ref) => RawExpr::ColumnRef {
-                span: column_ref.span,
-                id: column_ref.column.clone(),
-                data_type: *column_ref.column.data_type.clone(),
-                display_name: format!(
-                    "{}{} (#{})",
-                    column_ref
-                        .column
-                        .table_name
-                        .as_ref()
-                        .map_or("".to_string(), |t| t.to_string() + "."),
-                    column_ref.column.column_name.clone(),
-                    column_ref.column.index
-                ),
-            },
+        self.as_raw_expr_with(&ColumnBinding::clone)
+    }
+
+    /// `as_raw_expr` with the column references identified by `column_id`.
+    pub(crate) fn as_raw_expr_with<Index: ColumnIndex>(
+        &self,
+        column_id: &impl Fn(&ColumnBinding) -> Index,
+    ) -> RawExpr<Index> {
+        let Ok(raw_expr) = self
+            .lower(&|column| Ok::<_, Infallible>((column_id(column), *column.data_type.clone())));
+        raw_expr
+    }
+
+    /// The only lowering of `ScalarExpr`: `column` gives each column reference, including
+    /// the dummy columns of aggregates, subqueries and UDFs, its id and its type.
+    #[recursive::recursive]
+    fn lower<Index: ColumnIndex, E>(
+        &self,
+        column: &impl Fn(&ColumnBinding) -> std::result::Result<(Index, DataType), E>,
+    ) -> std::result::Result<RawExpr<Index>, E> {
+        let dummy_column = |span, name: &str, data_type, column_type| {
+            let binding =
+                ColumnBinding::new_dummy_column(name.to_string(), Box::new(data_type), column_type);
+            let (id, data_type) = column(&binding)?;
+            Ok(RawExpr::ColumnRef {
+                span,
+                id,
+                data_type,
+                display_name: name.to_string(),
+            })
+        };
+        Ok(match self {
+            ScalarExpr::BoundColumnRef(column_ref) => {
+                let (id, data_type) = column(&column_ref.column)?;
+                RawExpr::ColumnRef {
+                    span: column_ref.span,
+                    id,
+                    data_type,
+                    display_name: format!(
+                        "{}{} (#{})",
+                        column_ref
+                            .column
+                            .table_name
+                            .as_ref()
+                            .map_or("".to_string(), |t| t.to_string() + "."),
+                        column_ref.column.column_name,
+                        column_ref.column.index
+                    ),
+                }
+            }
             ScalarExpr::ConstantExpr(constant) => RawExpr::Constant {
                 span: constant.span,
                 scalar: constant.value.clone(),
@@ -211,30 +96,26 @@ impl ScalarExpr {
                 scalar: constant.value.clone(),
                 data_type: Some(data_type.clone()),
             },
-            ScalarExpr::WindowFunction(win) => RawExpr::ColumnRef {
-                span: None,
-                id: ColumnBinding::new_dummy_column(
-                    win.display_name.clone(),
-                    Box::new(win.func.return_type()),
-                    DummyColumnType::WindowFunction,
-                ),
-                data_type: win.func.return_type(),
-                display_name: win.display_name.clone(),
-            },
-            ScalarExpr::AggregateFunction(agg) => RawExpr::ColumnRef {
-                span: None,
-                id: ColumnBinding::new_dummy_column(
-                    agg.display_name.clone(),
-                    Box::new((*agg.return_type).clone()),
-                    DummyColumnType::AggregateFunction,
-                ),
-                data_type: (*agg.return_type).clone(),
-                display_name: agg.display_name.clone(),
-            },
+            ScalarExpr::WindowFunction(win) => dummy_column(
+                None,
+                &win.display_name,
+                win.func.return_type(),
+                DummyColumnType::WindowFunction,
+            )?,
+            ScalarExpr::AggregateFunction(agg) => dummy_column(
+                None,
+                &agg.display_name,
+                (*agg.return_type).clone(),
+                DummyColumnType::AggregateFunction,
+            )?,
             ScalarExpr::LambdaFunction(func) => RawExpr::LambdaFunctionCall {
                 span: None,
                 name: func.func_name.clone(),
-                args: func.args.iter().map(ScalarExpr::as_raw_expr).collect(),
+                args: func
+                    .args
+                    .iter()
+                    .map(|arg| arg.lower(column))
+                    .collect::<std::result::Result<_, _>>()?,
                 lambda_expr: func.lambda_expr.clone(),
                 lambda_display: func.lambda_display.clone(),
                 return_type: (*func.return_type).clone(),
@@ -243,66 +124,48 @@ impl ScalarExpr {
                 span: func.span,
                 name: func.func_name.clone(),
                 params: func.params.clone(),
-                args: func.arguments.iter().map(ScalarExpr::as_raw_expr).collect(),
+                args: func
+                    .arguments
+                    .iter()
+                    .map(|arg| arg.lower(column))
+                    .collect::<std::result::Result<_, _>>()?,
             },
             ScalarExpr::CastExpr(cast) => RawExpr::Cast {
                 span: cast.span,
                 is_try: cast.is_try,
-                expr: Box::new(cast.argument.as_raw_expr()),
+                expr: Box::new(cast.argument.lower(column)?),
                 dest_type: (*cast.target_type).clone(),
             },
-            ScalarExpr::SubqueryExpr(subquery) => RawExpr::ColumnRef {
-                span: subquery.span,
-                id: ColumnBinding::new_dummy_column(
-                    "DUMMY_SUBQUERY".to_string(),
-                    Box::new(subquery.output_data_type()),
-                    DummyColumnType::Subquery,
-                ),
-                data_type: subquery.output_data_type(),
-                display_name: "DUMMY_SUBQUERY".to_string(),
-            },
-            ScalarExpr::UDFCall(udf) => RawExpr::ColumnRef {
-                span: None,
-                id: ColumnBinding::new_dummy_column(
-                    udf.display_name.clone(),
-                    Box::new((*udf.return_type).clone()),
-                    DummyColumnType::UDF,
-                ),
-                data_type: (*udf.return_type).clone(),
-                display_name: udf.display_name.clone(),
-            },
-
-            ScalarExpr::UDFLambdaCall(udf) => {
-                let scalar = &udf.scalar;
-                scalar.as_raw_expr()
-            }
-
-            ScalarExpr::UDAFCall(udaf) => RawExpr::ColumnRef {
-                span: None,
-                id: ColumnBinding::new_dummy_column(
-                    udaf.display_name.clone(),
-                    Box::new(udaf.return_type.as_ref().clone()),
-                    DummyColumnType::UDF,
-                ),
-                data_type: udaf.return_type.as_ref().clone(),
-                display_name: udaf.display_name.clone(),
-            },
-
-            ScalarExpr::AsyncFunctionCall(async_func) => RawExpr::ColumnRef {
-                span: None,
-                id: ColumnBinding::new_dummy_column(
-                    async_func.display_name.clone(),
-                    Box::new(async_func.return_type.as_ref().clone()),
-                    DummyColumnType::AsyncFunction,
-                ),
-                data_type: async_func.return_type.as_ref().clone(),
-                display_name: async_func.display_name.clone(),
-            },
-        }
+            ScalarExpr::SubqueryExpr(subquery) => dummy_column(
+                subquery.span,
+                "DUMMY_SUBQUERY",
+                subquery.output_data_type(),
+                DummyColumnType::Subquery,
+            )?,
+            ScalarExpr::UDFCall(udf) => dummy_column(
+                None,
+                &udf.display_name,
+                (*udf.return_type).clone(),
+                DummyColumnType::UDF,
+            )?,
+            ScalarExpr::UDFLambdaCall(udf) => udf.scalar.lower(column)?,
+            ScalarExpr::UDAFCall(udaf) => dummy_column(
+                None,
+                &udaf.display_name,
+                (*udaf.return_type).clone(),
+                DummyColumnType::UDF,
+            )?,
+            ScalarExpr::AsyncFunctionCall(async_func) => dummy_column(
+                None,
+                &async_func.display_name,
+                (*async_func.return_type).clone(),
+                DummyColumnType::AsyncFunction,
+            )?,
+        })
     }
 
     pub fn as_expr(&self) -> Result<Expr<ColumnBinding>> {
-        type_check::check(&self.as_raw_expr(), &BUILTIN_FUNCTIONS)
+        self.as_expr_with(&ColumnBinding::clone)
     }
 
     /// The value of an expression that must be a constant, such as a function
@@ -329,20 +192,50 @@ impl ScalarExpr {
         }
     }
 
-    pub fn as_symbol_expr(&self) -> Result<Expr<Symbol>> {
-        type_check::check(
-            &self.as_raw_expr().project_column_ref(|col| col.index),
-            &BUILTIN_FUNCTIONS,
-        )
+    /// `as_expr` with the column references identified by `column_id`, keeping their
+    /// bound types.
+    pub fn as_expr_with<Index: ColumnIndex>(
+        &self,
+        column_id: &impl Fn(&ColumnBinding) -> Index,
+    ) -> Result<Expr<Index>> {
+        type_check::check(self.as_raw_expr_with(column_id), &BUILTIN_FUNCTIONS)
     }
 
-    pub fn as_field_index_expr(&self) -> Result<Expr<FieldIndex>> {
-        type_check::check(
-            &self
-                .as_raw_expr()
-                .project_column_ref(|col| col.index.as_field_index()),
-            &BUILTIN_FUNCTIONS,
-        )
+    /// `as_expr_with` for a `column_id` that may fail.
+    pub fn try_as_expr_with<Index: ColumnIndex>(
+        &self,
+        column_id: &impl Fn(&ColumnBinding) -> Result<Index>,
+    ) -> Result<Expr<Index>> {
+        let raw_expr = self.lower(&|column| -> Result<_> {
+            Ok((column_id(column)?, *column.data_type.clone()))
+        })?;
+        type_check::check(raw_expr, &BUILTIN_FUNCTIONS)
+    }
+
+    /// The type checked expression, with the column references identified by `column_id`
+    /// and typed by their entries in `metadata` instead of their bound types.
+    pub fn type_check_with_metadata<Index: ColumnIndex>(
+        &self,
+        metadata: &Metadata,
+        column_id: &impl Fn(&ColumnBinding) -> Result<Index>,
+    ) -> Result<Expr<Index>> {
+        let raw_expr = self.lower(&|column| -> Result<_> {
+            Ok((
+                column_id(column)?,
+                metadata.column(column.index).data_type(),
+            ))
+        })?;
+        type_check::check(raw_expr, &BUILTIN_FUNCTIONS)
+    }
+
+    /// The type checked expression over the output of an operator: a column reference is
+    /// the offset of its field in `schema`, and has the type of that field.
+    pub fn type_check_in(&self, schema: &DataSchema) -> Result<Expr<FieldIndex>> {
+        let raw_expr = self.lower(&|column| -> Result<_> {
+            let offset = schema.index_of(&column.index.to_string())?;
+            Ok((offset, schema.field(offset).data_type().clone()))
+        })?;
+        type_check::check(raw_expr, &BUILTIN_FUNCTIONS)
     }
 
     pub fn is_column_ref(&self) -> bool {

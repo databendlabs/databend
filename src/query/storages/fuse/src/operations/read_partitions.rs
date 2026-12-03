@@ -567,28 +567,28 @@ impl FuseTable {
         match segment_format {
             FuseSegmentFormat::Row => {
                 self.prune_segments_with_pipeline(
-                    pruner.clone(),
+                    pruner,
                     &mut prune_pipeline,
                     ctx.clone(),
                     plan.scan_id,
                     lazy_init_segments,
                     part_info_tx,
-                    derterministic_cache_key.clone(),
+                    derterministic_cache_key,
                     partitions_total,
                     plan_id,
                 )?;
             }
             FuseSegmentFormat::Column => {
                 self.prune_column_oriented_segments_with_pipeline(
-                    pruner.clone(),
+                    pruner,
                     &mut prune_pipeline,
                     ctx.clone(),
                     plan.scan_id,
                     lazy_init_segments,
                     part_info_tx,
-                    derterministic_cache_key.clone(),
-                    table_schema.clone(),
-                    internal_column_names.clone(),
+                    derterministic_cache_key,
+                    table_schema,
+                    internal_column_names,
                 )?;
             }
         }
@@ -1173,7 +1173,7 @@ impl FuseTable {
         let pruner = FusePruner::create(
             &ctx,
             dal,
-            table_schema.clone(),
+            table_schema,
             &push_downs,
             self.partition_pruning_info(ctx.clone()),
             self.bloom_index_cols(),

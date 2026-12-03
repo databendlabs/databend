@@ -227,7 +227,7 @@ impl FromToProto for mt::principal::StageFile {
             md5: p.md5.clone(),
             last_modified: DateTime::<Utc>::from_pb(p.last_modified)?,
             creator: p.creator.from_pb_opt()?,
-            etag: p.etag.clone(),
+            etag: p.etag,
         })
     }
 

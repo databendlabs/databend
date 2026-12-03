@@ -243,7 +243,7 @@ impl DefaultExprBinder {
         let data_field: DataField = field.into();
         let mut scalar_expr = self.parse_and_bind(&data_field)?;
         self.rewriter.visit(&mut scalar_expr)?;
-        let expr = scalar_expr.as_field_index_expr()?;
+        let expr = scalar_expr.as_expr_with(&|col| col.index.as_field_index())?;
         let result = self.evaluator().run(&expr)?;
         match result {
             databend_common_expression::Value::Scalar(s) => Ok(s),
@@ -266,9 +266,7 @@ impl DefaultExprBinder {
     ) -> Result<databend_common_expression::Expr> {
         let scalar_expr = self.parse_and_bind(field)?;
 
-        scalar_expr
-            .as_expr()?
-            .project_column_ref(|col| schema.index_of(&col.index.to_string()))
+        scalar_expr.try_as_expr_with(&|col| schema.index_of(&col.index.to_string()))
     }
 
     pub fn prepare_default_values(
@@ -294,8 +292,7 @@ impl DefaultExprBinder {
                 RemoteDefaultExpr::Sequence(name)
             } else {
                 let expr = scalar_expr
-                    .as_expr()?
-                    .project_column_ref(|col| data_schema.index_of(&col.index.to_string()))?;
+                    .try_as_expr_with(&|col| data_schema.index_of(&col.index.to_string()))?;
                 RemoteDefaultExpr::RemoteExpr(expr.as_remote_expr())
             };
             values.push(expr);
@@ -336,7 +333,7 @@ impl DefaultExprBinder {
                     output_column: Symbol::DUMMY_COLUMN,
                     arg_indices: vec![],
                     data_type: async_func.return_type.clone(),
-                    func_arg: async_func.func_arg.clone(),
+                    func_arg: async_func.func_arg,
                 });
                 async_fields.push(f.clone());
                 async_fields_no_cast.push(DataField::new(
@@ -348,11 +345,11 @@ impl DefaultExprBinder {
         if async_func_descs.is_empty() {
             Ok(None)
         } else {
-            let mut fields = input_schema.fields().to_vec();
+            let mut fields = input_schema.fields().clone();
             fields.extend_from_slice(&async_fields_no_cast);
             let schema_no_cast = Arc::new(DataSchema::new(fields));
 
-            let mut fields = input_schema.fields().to_vec();
+            let mut fields = input_schema.fields().clone();
             fields.extend_from_slice(&async_fields);
             let schema = Arc::new(DataSchema::new(fields));
             Ok(Some((async_func_descs, schema, schema_no_cast)))

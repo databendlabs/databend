@@ -1056,7 +1056,7 @@ mod tests {
             Int32Type::from_data(vec![1, 2]),
         ]);
         let partition_expr = check(
-            &RawExpr::FunctionCall {
+            RawExpr::FunctionCall {
                 span: None,
                 name: "plus".to_string(),
                 params: vec![],

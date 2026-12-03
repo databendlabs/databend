@@ -217,7 +217,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         },
         |val, ctx| match val {
             Value::Scalar(None) => Value::Scalar(Scalar::default_value(&ctx.generics[0])),
-            Value::Scalar(Some(scalar)) => Value::Scalar(scalar.to_owned()),
+            Value::Scalar(Some(scalar)) => Value::Scalar(scalar),
             Value::Column(column) => Value::Column(column.destructure().0),
         },
     );
@@ -225,14 +225,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_1_arg_core::<NullType, NullType, _, _>(
         "to_nullable",
         |_, _| FunctionDomain::Domain(()),
-        |val, _| val.to_owned(),
+        |val, _| val,
     );
 
     registry
         .register_1_arg_core::<NullableType<GenericType<0>>, NullableType<GenericType<0>>, _, _>(
             "to_nullable",
             |_, domain| FunctionDomain::Domain(domain.clone()),
-            |val, _| val.to_owned(),
+            |val, _| val,
         );
 
     registry.register_0_arg_core::<StringType, _>(

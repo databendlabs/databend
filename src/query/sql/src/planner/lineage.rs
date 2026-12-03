@@ -2437,14 +2437,9 @@ mod tests {
     }
 
     fn plus(left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
-        FunctionCall {
-            span: None,
-            func_name: "plus".to_string(),
-            params: vec![],
-            arguments: vec![left, right],
-            return_type: Box::new(int_data_type()),
-        }
-        .into()
+        FunctionCall::new(None, "plus".to_string(), vec![], vec![left, right])
+            .unwrap()
+            .into()
     }
 
     fn int_data_type() -> DataType {

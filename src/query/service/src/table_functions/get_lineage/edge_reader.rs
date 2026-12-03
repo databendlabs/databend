@@ -386,7 +386,7 @@ pub(super) fn build_key_filter(
                 None,
                 "eq",
                 &[],
-                &[
+                vec![
                     column_expr(),
                     Expr::Constant(Constant {
                         span: None,
@@ -401,9 +401,10 @@ pub(super) fn build_key_filter(
     let filter = if predicates.len() == 1 {
         predicates[0].clone()
     } else {
-        check_function(None, "or_filters", &[], &predicates, &BUILTIN_FUNCTIONS)?
+        check_function(None, "or_filters", &[], predicates, &BUILTIN_FUNCTIONS)?
     };
-    let inverted_filter = check_function(None, "not", &[], &[filter.clone()], &BUILTIN_FUNCTIONS)?;
+    let inverted_filter =
+        check_function(None, "not", &[], vec![filter.clone()], &BUILTIN_FUNCTIONS)?;
     Ok(Filters {
         filter: filter.as_remote_expr(),
         inverted_filter: inverted_filter.as_remote_expr(),

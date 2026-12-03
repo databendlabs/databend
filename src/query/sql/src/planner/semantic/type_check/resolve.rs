@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use databend_common_ast::Span;
-use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::Expr;
-use databend_common_ast::ast::UnaryOperator;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionKind;
@@ -183,33 +180,6 @@ where A: TypeCheckAdapter
     pub fn resolve(&mut self, expr: &Expr) -> Result<Box<(ScalarExpr, DataType)>> {
         let mut arena = self.core_expr_arena();
         let root = arena.lower_ast_expr(expr)?;
-        self.resolve_checked_core(&arena, root)
-    }
-
-    /// Resolve binary expressions. Most of the binary expressions
-    /// would be transformed into `FunctionCall`, except comparison
-    /// expressions, conjunction(`AND`) and disjunction(`OR`).
-    pub fn resolve_binary_op(
-        &mut self,
-        span: Span,
-        op: &BinaryOperator,
-        left: &Expr,
-        right: &Expr,
-    ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let mut arena = self.core_expr_arena();
-        let root = arena.lower_binary_op_expr(span, op, left, right)?;
-        self.resolve_checked_core(&arena, root)
-    }
-
-    /// Resolve unary expressions.
-    pub fn resolve_unary_op(
-        &mut self,
-        span: Span,
-        op: &UnaryOperator,
-        child: &Expr,
-    ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let mut arena = self.core_expr_arena();
-        let root = arena.lower_unary_op_expr(span, op, child)?;
         self.resolve_checked_core(&arena, root)
     }
 }
