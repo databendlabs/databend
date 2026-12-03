@@ -106,6 +106,7 @@ jobs:
         run: |
           python3 .github/scripts/test_check_pr_ai_assistance.py
           python3 .github/scripts/test_check_pr_quality.py
+          node --test .github/scripts/test_check_pr_title.js
       - name: Test PR CI lifecycle
         run: node --test .github/scripts/test_pr_ci_lifecycle.js
 
@@ -136,7 +137,7 @@ jobs:
             }
             if (process.env.HOLD_CI_REASON) {
               const instruction = process.env.HOLD_CI_REASON === 'dependabot'
-                ? 'wait for PR Assistant to add hold-ci, then remove it'
+                ? 'add hold-ci if missing, then remove it to release the default hold'
                 : 'remove hold-ci';
               core.setFailed(`Heavy CI is paused; ${instruction} and rerun all Dev jobs before merging`);
               return;

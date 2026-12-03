@@ -389,6 +389,7 @@ fn lineage_kind_name(kind: QueryLineageKind) -> &'static str {
         QueryLineageKind::Dml => "DML",
         QueryLineageKind::CreateView => "CREATE_VIEW",
         QueryLineageKind::CreateMaterializedView => "CREATE_MATERIALIZED_VIEW",
+        QueryLineageKind::CreateDynamicTable => "CREATE_DYNAMIC_TABLE",
     }
 }
 
@@ -397,6 +398,9 @@ fn object_type_name(kind: &QueryLineageRelationKind) -> &'static str {
         QueryLineageRelationKind::Table => "TABLE",
         QueryLineageRelationKind::View => "VIEW",
         QueryLineageRelationKind::MaterializedView => "MATERIALIZED_VIEW",
+        // A dynamic table is persisted as a table, the type older versions sharing the history
+        // already record and read for it. Readers tell it apart by its engine.
+        QueryLineageRelationKind::DynamicTable => "TABLE",
         QueryLineageRelationKind::Stage => "STAGE",
     }
 }
@@ -424,6 +428,7 @@ fn endpoint_from_relation(
     // it back restores it, while dropping and recreating the source under the same name
     // invalidates the view permanently. An id-addressed edge follows the binding exactly,
     // whereas a name-addressed one would report a false active edge in the recreate case.
+    // Dynamic tables pin their sources by table id the same way.
     let relation_id = if relation.catalog_type != Some(CatalogType::Default)
         || kind == QueryLineageKind::CreateView && is_source
     {
@@ -459,8 +464,8 @@ fn endpoint_from_relation(
 fn column_address_kind(endpoint: &LineageEndpoint) -> &'static str {
     // View output column ids are query-plan ordinals rather than stable schema ids. Keep view
     // columns name-addressed even though the view object itself has a stable table id.
-    // Materialized view columns come from a persisted, immutable logical schema, so they are
-    // id-addressed like table columns.
+    // Materialized view columns come from a persisted, immutable logical schema, and dynamic
+    // table columns are its table schema, so both are id-addressed like table columns.
     if endpoint.object_type == "VIEW" || endpoint.address_kind == "NAME" {
         "NAME"
     } else {
@@ -876,6 +881,42 @@ mod tests {
         assert_eq!(json["target_lineage_key"], "VIEW::ID::42");
         assert_eq!(json["lineage_kind"], "CREATE_VIEW");
         assert_eq!(json["column_lineage_hash"], "column-hash");
+    }
+
+    #[test]
+    fn test_dynamic_table_is_persisted_as_table() {
+        let dynamic_table =
+            || relation_with_kind("dt", Some(20), QueryLineageRelationKind::DynamicTable);
+        let definition = lineage(
+            QueryLineageKind::CreateDynamicTable,
+            relation("src", Some(10)),
+            dynamic_table(),
+            vec![edge(1, "a", 1, "x")],
+        );
+        let entries = build_log_entries(definition, process("query-1", 1));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].lineage_kind, "CREATE_DYNAMIC_TABLE");
+        assert_eq!(entries[0].target.object_type, "TABLE");
+        assert_eq!(entries[0].target.lineage_key, "TABLE::ID::20");
+        assert_eq!(
+            entries[0]
+                .column_lineage
+                .as_ref()
+                .map(|lineage| lineage.target_column_address_kind),
+            Some("ID")
+        );
+
+        // A query reading the dynamic table records the same key as older versions did.
+        let read = lineage(
+            QueryLineageKind::Ctas,
+            dynamic_table(),
+            relation("dst", Some(30)),
+            vec![edge(1, "x", 1, "x")],
+        );
+        let entries = build_log_entries(read, process("query-2", 2));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source.object_type, "TABLE");
+        assert_eq!(entries[0].source.lineage_key, "TABLE::ID::20");
     }
 
     fn lineage(

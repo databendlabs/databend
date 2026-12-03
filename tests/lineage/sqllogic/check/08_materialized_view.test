@@ -93,10 +93,11 @@ query TTI rowsort
 SELECT target_name, lineage_kind, count(*)
 FROM system_history.lineage_history
 WHERE target_database = 'lineage_history_mv'
-  AND target_name IN ('agg_mv', 'detail_mv', 'dropped_mv', 'other_mv')
+  AND target_name IN ('agg_mv', 'detail_mv', 'dropped_mv', 'other_mv', 'changed_mv')
 GROUP BY target_name, lineage_kind
 ----
 agg_mv CREATE_MATERIALIZED_VIEW 1
+changed_mv CREATE_MATERIALIZED_VIEW 1
 detail_mv CREATE_MATERIALIZED_VIEW 1
 other_mv CREATE_MATERIALIZED_VIEW 1
 
@@ -112,7 +113,7 @@ SELECT
     AND column_lineage['target_column_address_kind']::STRING = 'ID'
     AND column_lineage['mappings'][0]['target']['id']::UInt64 IS NOT NULL
     AND column_lineage['mappings'][0]['sources'][0]['id']::UInt64 IS NOT NULL
-  ) = 3,
+  ) = 4,
   count_if(
     lineage_kind = 'CTAS'
     AND target_name = 'from_agg'
@@ -146,6 +147,27 @@ SELECT count(*)
 FROM get_lineage('lineage_history_mv.other_mv', 'MATERIALIZED_VIEW', 'UPSTREAM', 1)
 ----
 0
+
+# REFRESH LINEAGE skipped the invalid changed_mv: its edge still maps the original `a`, by id,
+# rather than the column now named `a`.
+query TB rowsort
+SELECT mapping['target']['name']::STRING || ' <- ' || mapping['sources'][0]['id']::STRING,
+       query_info['backfilled_at'] IS NULL
+FROM (
+    SELECT query_info, column_lineage['mappings'][0] AS mapping
+    FROM system_history.lineage_history
+    WHERE target_database = 'lineage_history_mv' AND target_name = 'changed_mv'
+    UNION ALL
+    SELECT query_info, column_lineage['mappings'][1] AS mapping
+    FROM system_history.lineage_history
+    WHERE target_database = 'lineage_history_mv' AND target_name = 'changed_mv'
+)
+----
+a <- 1 1
+k <- 0 1
+
+statement ok
+DROP MATERIALIZED VIEW lineage_history_mv.changed_mv
 
 statement ok
 DROP MATERIALIZED VIEW lineage_history_mv.other_mv
