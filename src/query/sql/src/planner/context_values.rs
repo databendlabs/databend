@@ -46,47 +46,25 @@ async fn resolve_context_value(ctx: &dyn TableContext, dep: ContextDep) -> Resul
         ContextDep::ConnectionId => ctx.get_connection_id(),
         ContextDep::ClientSessionId => ctx.get_current_client_session_id().unwrap_or_default(),
         ContextDep::Variables => {
-            // Each value with its type, so that a date and a string or a number of the same
-            // text get distinct keys. The debug form escapes strings.
+            // A lossless encoding of the values with their types, e.g. of a date apart from a
+            // timestamp of the same number, and of floats to the last digit.
             let variables = ctx
                 .get_all_variables()
                 .into_iter()
                 .sorted_by(|a, b| a.0.cmp(&b.0))
-                .map(|(name, value)| {
-                    let data_type = value.as_ref().infer_data_type().to_string();
-                    (name, data_type, value)
-                })
                 .collect::<Vec<_>>();
-            format!("{variables:?}")
+            borsh::to_vec(&variables)?
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
         }
         ContextDep::CurrentUser => ctx.get_current_user()?.identity().display().to_string(),
         ContextDep::CurrentRole => ctx
             .get_current_role()
             .map(|role| role.name)
             .unwrap_or_default(),
-        ContextDep::EffectiveRoles => {
-            // `current_secondary_roles()` also shows whether all secondary roles are in effect.
-            let roles = ctx
-                .get_all_effective_roles()
-                .await?
-                .into_iter()
-                .map(|role| role.name)
-                .sorted()
-                .join(",");
-            let secondary = match ctx.get_secondary_roles() {
-                None => "ALL".to_string(),
-                Some(roles) => format!("SOME:{}", roles.iter().sorted().join(",")),
-            };
-            format!("{roles};secondary:{secondary}")
-        }
-        ContextDep::AvailableRoles => ctx
-            .get_all_available_roles()
-            .await?
-            .into_iter()
-            .map(|role| role.name)
-            .sorted()
-            .join(","),
         ContextDep::Tenant => ctx.get_tenant().tenant_name().to_string(),
+        ContextDep::WeekStart => ctx.get_settings().get_week_start()?.to_string(),
     };
     Ok(value)
 }

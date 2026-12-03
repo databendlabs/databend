@@ -413,13 +413,14 @@ SET enable_query_result_cache = 0;
 
 # A query calling functions that depend only on the current date, such as today(), is cached
 # for that date in its time zone: both are part of the cache key. The checks below hold even if
-# the date changes between two queries.
+# the date changes between two queries. The values of the table differ from those of the other
+# tables of this file, so that its partitions do too.
 
 statement ok
 CREATE TABLE t_current_date (a INT);
 
 statement ok
-INSERT INTO t_current_date VALUES (1), (2), (3);
+INSERT INTO t_current_date VALUES (101), (102), (103);
 
 statement ok
 SET enable_query_result_cache = 1;
@@ -428,20 +429,24 @@ statement ok
 SET query_result_cache_min_execute_secs = 0;
 
 query I
-SELECT count(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
+SELECT count(*) FROM t_current_date WHERE a > 101 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
 ----
 2
 
 # The second run reuses the cached plan, which must restore the cache key of the date.
 query I
-SELECT count(*) FROM t_current_date WHERE a > 1 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
+SELECT count(*) FROM t_current_date WHERE a > 101 AND today() - 1 = yesterday() AND current_date > '2020-01-01';
 ----
 2
 
-query B
-SELECT count() > 0 FROM system.query_cache WHERE cache_key_extras LIKE 'current_date:%, timezone:%';
+# Had the plan cache hit lost the key of the date, the second run would have cached its result
+# again, under a key without the date.
+query I
+SELECT count() FROM system.query_cache
+WHERE partitions_sha IN (SELECT partitions_sha FROM system.query_cache WHERE cache_key_extras LIKE 'current_date:%, timezone:%')
+AND cache_key_extras = '';
 ----
-1
+0
 
 # Midnight of the current date is another instant in another time zone.
 query II
@@ -459,6 +464,67 @@ SELECT to_unix_timestamp(today()::TIMESTAMP) % 86400, count(*) FROM t_current_da
 
 statement ok
 UNSET timezone;
+
+# A setting folded while binding is part of the key: the first day of the week.
+
+statement ok
+SET week_start = 0;
+
+query TI
+SELECT date_trunc(week, '2024-10-02'::DATE), count(*) FROM t_current_date;
+----
+2024-09-29 3
+
+statement ok
+SET week_start = 1;
+
+query TI
+SELECT date_trunc(week, '2024-10-02'::DATE), count(*) FROM t_current_date;
+----
+2024-09-30 3
+
+statement ok
+UNSET week_start;
+
+# A sequence gives new values: a query calling nextval() is not cached.
+
+statement ok
+CREATE OR REPLACE SEQUENCE seq_result_cache;
+
+query I
+SELECT max(n) FROM (SELECT nextval(seq_result_cache) AS n FROM t_current_date);
+----
+3
+
+query I
+SELECT max(n) FROM (SELECT nextval(seq_result_cache) AS n FROM t_current_date);
+----
+6
+
+statement ok
+DROP SEQUENCE seq_result_cache;
+
+# The id of the previous query changes with every query, so each run is cached under its own key.
+
+query IB
+SELECT a, last_query_id() IS NOT NULL FROM t_current_date ORDER BY a;
+----
+101 1
+102 1
+103 1
+
+query IB
+SELECT a, last_query_id() IS NOT NULL FROM t_current_date ORDER BY a;
+----
+101 1
+102 1
+103 1
+
+# The second run missed the cache, and cached its own result.
+query I
+SELECT count() FROM system.query_cache WHERE query_id = last_query_id();
+----
+1
 
 # A result that holds a value of the query context, such as a session variable, the time
 # zone or the current database, is reused only by a query with the same context.

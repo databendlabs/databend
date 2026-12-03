@@ -20,6 +20,7 @@ use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Scalar;
+use databend_common_expression::types::NumberScalar;
 use databend_common_sql::Planner;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::resolve_context_values;
@@ -132,7 +133,8 @@ async fn test_every_context_dependency_resolves() -> Result<()> {
     Ok(())
 }
 
-// Session variables of the same digits but distinct types key the caches apart.
+// Session variables of the same digits but distinct types, or of distinct floats that print
+// alike, key the caches apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_variables_key_values_by_type() -> Result<()> {
     let fixture = TestFixture::setup().await?;
@@ -142,6 +144,8 @@ async fn test_variables_key_values_by_type() -> Result<()> {
         Scalar::Timestamp(19000),
         Scalar::Number(19000i32.into()),
         Scalar::String("19000".to_string()),
+        Scalar::Number(NumberScalar::Float64(0f64.into())),
+        Scalar::Number(NumberScalar::Float64(1e-11f64.into())),
     ] {
         let ctx = fixture.new_query_ctx().await?;
         ctx.set_variable("v".to_string(), value);

@@ -116,6 +116,8 @@ pub struct CoreExprArena<'a> {
     week_start: u64,
     /// Whether lowering read the session, such as `week_start` for `date_trunc(week, ...)`.
     reads_session_context: bool,
+    /// The context lowering folded values of, see `ContextDeps`.
+    context_deps: ContextDeps,
     pub(super) aggregate_function_registry: &'static AggregateRegistry,
     /// How identifiers are normalized, for the parameters of lambdas.
     name_resolution_ctx: NameResolutionContext,
@@ -352,8 +354,11 @@ impl AuthFunction {
         match self {
             AuthFunction::CurrentUser => ContextDep::CurrentUser.into(),
             AuthFunction::CurrentRole => ContextDep::CurrentRole.into(),
-            AuthFunction::CurrentSecondaryRoles => ContextDep::EffectiveRoles.into(),
-            AuthFunction::CurrentAvailableRoles => ContextDep::AvailableRoles.into(),
+            // The adapter binds the roles with their value in the result cache key, and keeps
+            // the plan out of the plan cache: granting a role changes them.
+            AuthFunction::CurrentSecondaryRoles | AuthFunction::CurrentAvailableRoles => {
+                ContextDeps::EMPTY
+            }
             AuthFunction::CurrentTenantId => ContextDep::Tenant.into(),
         }
     }

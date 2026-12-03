@@ -69,9 +69,11 @@ pub struct PlanCacheItem {
     /// only by a query with the same values.
     pub(crate) context_deps: ContextDeps,
     pub(crate) context_values: Vec<String>,
-    /// Values binding added to the result cache key, such as the value of `current_role()` in
-    /// a masking policy. A plan cache hit skips binding, so they are kept here and added on hit:
-    /// without them, a result would be cached under a key that other users and roles share.
+    /// Values binding and planning added to the result cache key, such as the value of
+    /// `current_role()` in a masking policy, the context of `context_deps`, or a materialized
+    /// view the plan reads. A plan cache hit skips binding and planning, so they are kept here
+    /// and added on hit: without them, a result would be cached under a key that other users
+    /// and roles share.
     pub(crate) result_cache_key_extras: Vec<String>,
 }
 

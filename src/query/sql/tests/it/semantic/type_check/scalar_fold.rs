@@ -297,9 +297,9 @@ async fn test_binding_records_query_context() -> Result<()> {
             ContextDep::CurrentUser | ContextDep::CurrentDatabase,
         ),
         (
-            "is_role_in_session('analyst')",
+            "date_trunc(week, today())",
             false,
-            ContextDep::EffectiveRoles.into(),
+            date | ContextDep::WeekStart,
         ),
         ("timezone() = 'UTC'", false, ContextDep::Timezone.into()),
         (

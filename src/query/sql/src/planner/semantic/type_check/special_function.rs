@@ -90,7 +90,8 @@ pub(super) enum SpecialFunction {
 /// Whether `name`, in lowercase, is a function whose value the binder takes from the query
 /// context and binds as a constant, recording that context, see `record_context_deps`. A cached
 /// plan or query result that holds the value is keyed by the value of the context.
-/// `last_query_id` is not one, see `SessionFunction::context_deps`.
+/// `last_query_id` is not one, see `SessionFunction::context_deps`, nor are the functions of the
+/// roles in effect, which the adapter keeps out of the plan cache.
 pub(crate) fn is_context_function(name: &str) -> bool {
     const FUNCTIONS: &[&str] = &[
         "current_catalog",
@@ -102,10 +103,7 @@ pub(crate) fn is_context_function(name: &str) -> bool {
         "currentuser",
         "current_user",
         "current_role",
-        "current_secondary_roles",
-        "current_available_roles",
         "current_tenant_id",
-        "is_role_in_session",
         "connection_id",
         "client_session_id",
         "timezone",
@@ -459,7 +457,6 @@ where A: TypeCheckAdapter
                 )
             }
             SpecialFunction::IsRoleInSession { role } => {
-                self.record_context_deps(ContextDep::EffectiveRoles);
                 self.resolve_is_role_in_session(arena, span, role)
             }
             SpecialFunction::Timezone => {
@@ -573,7 +570,7 @@ where A: TypeCheckAdapter
     /// Records that the expression being bound takes a value from `deps`, see
     /// `QuerySpecificValues`. The value is bound as a constant, so the plan and the query result
     /// hold it.
-    fn record_context_deps(&self, deps: impl Into<ContextDeps>) {
+    pub(super) fn record_context_deps(&self, deps: impl Into<ContextDeps>) {
         self.func_ctx.query_specific_values.record_deps(deps);
     }
 

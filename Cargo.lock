@@ -3989,6 +3989,7 @@ dependencies = [
  "async-backtrace",
  "async-recursion",
  "async-trait",
+ "borsh",
  "chrono",
  "chrono-tz 0.10.4",
  "cidr",

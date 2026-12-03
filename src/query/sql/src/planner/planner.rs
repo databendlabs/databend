@@ -361,7 +361,6 @@ impl Planner {
                 );
                 // update for clickhouse handler
                 self.ctx.attach_query_str(query_kind, stmt.to_mask_sql());
-                self.key_result_cache_by_context(plan.context_deps, &plan.context_values);
                 return Ok(plan.plan);
             }
         }

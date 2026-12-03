@@ -40,11 +40,9 @@ pub enum ContextDep {
     Variables = 1 << 7,
     CurrentUser = 1 << 8,
     CurrentRole = 1 << 9,
-    /// The roles in effect, e.g. `is_role_in_session('r')`.
-    EffectiveRoles = 1 << 10,
-    /// The roles the user may switch to, e.g. `current_available_roles()`.
-    AvailableRoles = 1 << 11,
-    Tenant = 1 << 12,
+    Tenant = 1 << 10,
+    /// The first day of the week, e.g. `date_trunc(week, d)`.
+    WeekStart = 1 << 11,
 }
 
 /// A set of `ContextDep`.
@@ -63,9 +61,8 @@ impl ContextDep {
             ContextDep::Variables => "variables",
             ContextDep::CurrentUser => "current_user",
             ContextDep::CurrentRole => "current_role",
-            ContextDep::EffectiveRoles => "effective_roles",
-            ContextDep::AvailableRoles => "available_roles",
             ContextDep::Tenant => "tenant",
+            ContextDep::WeekStart => "week_start",
         }
     }
 }

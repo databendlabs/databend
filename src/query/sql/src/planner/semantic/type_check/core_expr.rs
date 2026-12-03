@@ -18,6 +18,7 @@ use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
 use databend_common_ast::ast::OrderByExpr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::Scalar;
 use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_expression::types::DataType;
@@ -76,6 +77,7 @@ impl<'a> CoreExprArena<'a> {
             nodes: Vec::new(),
             week_start,
             reads_session_context: false,
+            context_deps: ContextDeps::EMPTY,
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
         }
