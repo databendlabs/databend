@@ -7,6 +7,20 @@
   ]
 ]
 null
+=== positional params in CASE follow SQL order ===
+[
+  [
+    "10"
+  ]
+]
+null
+=== binding precedes AVG rewrite ===
+[
+  [
+    "10"
+  ]
+]
+null
 === named :name params ===
 [
   [
