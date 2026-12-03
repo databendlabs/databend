@@ -28,6 +28,7 @@ use databend_common_sql::QueryLineageColumn;
 use databend_common_sql::QueryLineageKind;
 use databend_common_sql::QueryLineageRelation;
 use databend_common_sql::QueryLineageRelationKind;
+use databend_storages_common_table_meta::table_id_ranges::is_temp_table_id;
 use log::info;
 use log::warn;
 use serde::Serialize;
@@ -36,6 +37,7 @@ use sha2::Sha256;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
+use crate::sessions::TableContextSession;
 use crate::sessions::convert_query_log_timestamp;
 
 const LINEAGE_LOG_TARGET: &str = "databend::log::lineage";
@@ -207,15 +209,42 @@ pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
             },
         };
 
+        let txn_mgr = ctx.txn_mgr();
+        let mut txn_mgr = txn_mgr.lock();
+        let mut deferred = Vec::new();
+        let mut published = Vec::new();
         for edge in build_semantic_edges(lineage) {
+            // A write to a table of the default catalog reaches the table only when the session
+            // transaction commits, so keep its lineage, with this statement's process, until then;
+            // a rollback discards it. This holds for a write that changes nothing as well. Other
+            // targets, e.g. a stage or an external catalog table, are written independently of
+            // the session transaction and keep their lineage.
+            let in_txn = txn_mgr.is_active() && commits_with_session_txn(&edge.target);
             match serialize_upsert_edge(edge, process.clone()) {
-                Ok(json) => info!(target: LINEAGE_LOG_TARGET, "{}", json),
+                Ok(json) if in_txn => deferred.push(json),
+                Ok(json) => published.push(json),
                 Err(err) => warn!("Failed to serialize query lineage log: {:?}", err),
             }
         }
+        txn_mgr.defer_lineage_logs(deferred);
+        drop(txn_mgr);
+        publish_lineage_logs(published);
     }
 
     for json in ctx.take_pending_lineage_logs() {
+        info!(target: LINEAGE_LOG_TARGET, "{}", json);
+    }
+}
+
+/// Whether a write to `target` in an active transaction commits with it. Every table write of the
+/// default catalog goes through the session catalog, which buffers it in the transaction.
+fn commits_with_session_txn(target: &LineageEndpoint) -> bool {
+    target.catalog_type == Some("DEFAULT")
+}
+
+/// Publish lineage that a committed transaction deferred, see `log_query_lineage`.
+pub fn publish_lineage_logs(logs: impl IntoIterator<Item = String>) {
+    for json in logs {
         info!(target: LINEAGE_LOG_TARGET, "{}", json);
     }
 }
@@ -259,9 +288,14 @@ pub(crate) fn build_semantic_edges(lineage: QueryLineage) -> Vec<SemanticLineage
     let mut entries = Vec::new();
 
     for lineage_target in lineage.targets {
+        if is_temp_table(&lineage_target.relation) {
+            continue;
+        }
         let target = endpoint_from_relation(lineage.kind, false, &lineage_target.relation);
         for lineage_source in lineage_target.sources {
-            if is_ignored_system_source(&lineage_source.relation) {
+            if is_ignored_system_source(&lineage_source.relation)
+                || is_temp_table(&lineage_source.relation)
+            {
                 continue;
             }
             let source = endpoint_from_relation(lineage.kind, true, &lineage_source.relation);
@@ -292,6 +326,13 @@ pub(crate) fn build_semantic_edges(lineage: QueryLineage) -> Vec<SemanticLineage
     }
 
     entries
+}
+
+/// A temporary table belongs to one session and is gone when the session ends. Its id is also
+/// only unique within the session, as every session allocates temporary table ids from the same
+/// range, so it cannot address a lineage object.
+fn is_temp_table(relation: &QueryLineageRelation) -> bool {
+    relation.catalog_type == Some(CatalogType::Default) && relation.id.is_some_and(is_temp_table_id)
 }
 
 fn is_ignored_system_source(relation: &QueryLineageRelation) -> bool {
@@ -523,6 +564,7 @@ mod tests {
     use databend_common_sql::LineageSource;
     use databend_common_sql::LineageTarget;
     use databend_common_sql::QueryLineageColumnEdge;
+    use databend_storages_common_table_meta::table_id_ranges::TEMP_TBL_ID_BEGIN;
 
     use super::*;
 
@@ -669,6 +711,19 @@ mod tests {
     }
 
     #[test]
+    fn test_build_log_entries_skips_temp_tables() {
+        let temp = relation("temp", Some(TEMP_TBL_ID_BEGIN));
+        let table = relation("table", Some(10));
+        let edges = || vec![edge(1, "a", 1, "a")];
+
+        let to_temp = lineage(QueryLineageKind::Dml, table.clone(), temp.clone(), edges());
+        assert!(build_log_entries(to_temp, process("query-1", 1)).is_empty());
+
+        let from_temp = lineage(QueryLineageKind::Dml, temp, table, edges());
+        assert!(build_log_entries(from_temp, process("query-1", 1)).is_empty());
+    }
+
+    #[test]
     fn test_copy_stage_uses_name_addressing_without_column_lineage() {
         let lineage = lineage(
             QueryLineageKind::Dml,
@@ -684,6 +739,38 @@ mod tests {
         assert_eq!(entries[0].source.catalog_type, None);
         assert_eq!(entries[0].source.lineage_key, "STAGE::NAME::named_stage");
         assert_eq!(entries[0].column_lineage, None);
+    }
+
+    #[test]
+    fn test_only_default_catalog_targets_commit_with_session_txn() {
+        let target_of = |target| {
+            let lineage = lineage(
+                QueryLineageKind::Dml,
+                relation("src", Some(10)),
+                target,
+                vec![edge(1, "a", 1, "x")],
+            );
+            build_semantic_edges(lineage).pop().unwrap().target
+        };
+        let iceberg = QueryLineageRelation {
+            catalog: "iceberg_catalog".to_string(),
+            database: "db".to_string(),
+            name: "dst".to_string(),
+            id: None,
+            catalog_type: Some(CatalogType::Iceberg),
+            kind: QueryLineageRelationKind::Table,
+        };
+
+        assert!(commits_with_session_txn(&target_of(relation(
+            "dst",
+            Some(20)
+        ))));
+        assert!(!commits_with_session_txn(&target_of(relation_with_kind(
+            "stage",
+            None,
+            QueryLineageRelationKind::Stage
+        ))));
+        assert!(!commits_with_session_txn(&target_of(iceberg)));
     }
 
     #[test]
