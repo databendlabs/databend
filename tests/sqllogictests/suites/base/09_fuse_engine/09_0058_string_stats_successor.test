@@ -92,7 +92,7 @@ statement ok
 DROP TABLE t_string_stats_successor;
 
 # No string of the kept length is an upper bound of a string that starts with
-# as many U+10FFFF: the statistics keep a longer max instead of failing the
+# as many U+10FFFF: the statistics leave the max unknown instead of failing the
 # insert or leaving the column out, so the segment is not pruned by the max of
 # its other blocks.
 statement ok
