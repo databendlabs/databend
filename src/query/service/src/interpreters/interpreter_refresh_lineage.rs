@@ -148,12 +148,16 @@ struct ViewEntry {
     /// and lineage must not be re-pointed at whatever table currently owns the name. Empty when
     /// the object has no id binding.
     source_table_ids: BTreeSet<u64>,
+    /// Why a materialized view was marked invalid, e.g. its source was swapped or a column it
+    /// reads changed. The reason is final, and the stored definition no longer describes the
+    /// data the view holds. Views and dynamic tables record none.
+    invalid_reason: Option<String>,
 }
 
 enum ViewLineageOutcome {
     Lineage(QueryLineage),
-    /// The object exists but its definition no longer resolves to the bound source. Existing
-    /// edges are left untouched so they keep following the binding.
+    /// The object exists but is invalid, e.g. its definition no longer resolves to the bound
+    /// source. Existing edges are left untouched so they keep following the binding.
     InvalidSourceBinding(String),
 }
 
@@ -305,6 +309,13 @@ impl RefreshLineageInterpreter {
                     query,
                     logical_schema,
                     source_table_ids,
+                    invalid_reason: match kind {
+                        ViewKind::MaterializedView => table_info
+                            .meta
+                            .materialized_view_invalid_reason()
+                            .map(str::to_string),
+                        ViewKind::View | ViewKind::DynamicTable => None,
+                    },
                 });
             }
         }
@@ -319,6 +330,13 @@ impl RefreshLineageInterpreter {
         catalog: &dyn Catalog,
         view: &ViewEntry,
     ) -> Result<ViewLineageOutcome> {
+        // Checked before binding the definition, which reads the sources by name, as reads and
+        // REFRESH of a materialized view do.
+        if let Some(reason) = &view.invalid_reason {
+            return Ok(ViewLineageOutcome::InvalidSourceBinding(format!(
+                "materialized view is invalid: {reason}; existing lineage kept"
+            )));
+        }
         let query = view.query.as_deref().ok_or_else(|| {
             ErrorCode::Internal(format!(
                 "{} '{}.{}' has no stored query",
