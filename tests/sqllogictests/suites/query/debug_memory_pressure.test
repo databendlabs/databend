@@ -1,0 +1,51 @@
+# debug_memory_pressure injects accounted bytes into the global memory tracker while a
+# query runs; query_memory_series_interval_ms samples the query's memory and spill bytes.
+# Levels stay tiny here, since the injected bytes count toward the whole node.
+
+statement ok
+set query_memory_series_interval_ms = 10;
+
+statement ok
+set debug_memory_pressure = 'p0=0,p50=0.01';
+
+query II
+select count(*), sum(c) from (select number % 1000 k, count(*) c from numbers(100000) group by k);
+----
+1000 100000
+
+statement ok
+set debug_memory_pressure = 't0=0.01';
+
+query II
+select count(*), sum(a.number) from numbers(10000) a join numbers(10000) b on a.number = b.number;
+----
+10000 49995000
+
+statement ok
+set query_memory_series_interval_ms = 0;
+
+query I
+select count(*) from numbers(10000) a join numbers(10000) b on a.number = b.number;
+----
+10000
+
+# Malformed schedules fail the query, not the SET; a hint keeps them out of the session.
+statement error 1006
+select /*+ SET_VAR(debug_memory_pressure='p0=0,t10=0.5') */ 1;
+
+statement error 1006
+select /*+ SET_VAR(debug_memory_pressure='p30=abc') */ 1;
+
+statement error 1006
+select /*+ SET_VAR(debug_memory_pressure='{"points":[[0,0.5]]}') */ 1;
+
+statement ok
+unset debug_memory_pressure;
+
+statement ok
+unset query_memory_series_interval_ms;
+
+query I
+select 1;
+----
+1

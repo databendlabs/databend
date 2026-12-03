@@ -358,6 +358,15 @@ impl Settings {
         Ok(self.try_get_u64("purge_duplicated_files_in_copy")? != 0)
     }
 
+    /// The `debug_memory_pressure` schedule, e.g. `p30=0,p30.01=0.7`; empty by default.
+    pub fn get_debug_memory_pressure(&self) -> Result<String> {
+        self.try_get_string("debug_memory_pressure")
+    }
+
+    pub fn get_query_memory_series_interval_ms(&self) -> Result<u64> {
+        self.try_get_u64("query_memory_series_interval_ms")
+    }
+
     pub fn get_timezone(&self) -> Result<String> {
         self.try_get_string("timezone")
     }

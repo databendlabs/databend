@@ -1739,6 +1739,20 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("debug_memory_pressure", DefaultSettingValue {
+                    value: UserSettingValue::String(String::new()),
+                    desc: "Debug/testing only. Injects external memory pressure while a query runs, e.g. 'p30=0,p30.01=0.7': level (fraction of max_memory_usage) by progress percent (p) or elapsed ms (t), linear between points.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: None,
+                }),
+                ("query_memory_series_interval_ms", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1000),
+                    desc: "Interval in milliseconds at which a query's memory and spill bytes are sampled and logged as a time series when the query ends; 0 disables it.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
                 ("error_on_nondeterministic_update", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Whether to return an error when updating a multi-joined row.",

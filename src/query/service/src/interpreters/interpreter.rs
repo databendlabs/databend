@@ -54,6 +54,8 @@ use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::pipelines::executor::PipelinePullingExecutor;
+use crate::pipelines::memory_pressure::start_memory_pressure;
+use crate::pipelines::memory_series::start_memory_series;
 use crate::schedulers::ServiceQueryExecutor;
 use crate::sessions::AcquireQueueGuard;
 use crate::sessions::QueriesQueueManager;
@@ -237,6 +239,13 @@ async fn build_pipeline_before_execute(
 
     CacheManager::instance().set_disk_allowed(allow_disk_cache);
 
+    // Only the top-level execution injects memory pressure and samples memory, from before the
+    // build, which already runs this node's non-root fragments of a distributed query.
+    let (memory_pressure, memory_series) = match hooks.log_finished {
+        true => (start_memory_pressure(&ctx)?, start_memory_series(&ctx)?),
+        false => (None, None),
+    };
+
     let mut build_res = interpreter.execute2().await?;
 
     if build_res.main_pipeline.is_empty() {
@@ -248,6 +257,13 @@ async fn build_pipeline_before_execute(
             None,
             vec![],
         ))));
+    }
+
+    if let Some(memory_pressure) = memory_pressure {
+        memory_pressure.attach(&ctx, &mut build_res.main_pipeline);
+    }
+    if let Some(memory_series) = memory_series {
+        memory_series.attach(&mut build_res.main_pipeline);
     }
 
     let query_ctx = ctx.clone();
