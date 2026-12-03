@@ -184,7 +184,11 @@ impl SimpleArgFunc for ClusteringInformation {
                 BlockEntry::new_const_column_arg::<StringType>(info.cluster_type, 1),
                 BlockEntry::new_const_column_arg::<TimestampType>(info.timestamp, 1),
                 BlockEntry::new_const_column_arg::<VariantType>(
-                    JsonbValue::from(info.info).to_vec(),
+                    JsonbValue::from(info.info).to_vec().map_err(|e| {
+                        ErrorCode::Internal(format!(
+                            "failed to encode clustering information as jsonb: {e:?}"
+                        ))
+                    })?,
                     1,
                 ),
             ],
@@ -593,6 +597,7 @@ fn collect_segment_endpoints(
                 let bounds = hilbert_bounds_for_diagnostics(
                     prepared_exprs,
                     &block.col_stats,
+                    block.row_count,
                     block.cluster_stats.as_ref(),
                     id,
                 );
@@ -605,6 +610,7 @@ fn collect_segment_endpoints(
                 let (min, max) = get_min_max_stats(
                     prepared_exprs,
                     &block.col_stats,
+                    block.row_count,
                     block.cluster_stats.as_ref(),
                     cluster_key_id,
                 );

@@ -51,6 +51,7 @@ use crate::operations::replace_into::meta::ReplaceIntoOperation;
 use crate::operations::replace_into::meta::UniqueKeyDigest;
 use crate::operations::replace_into::mutator::column_hash::RowScalarValue;
 use crate::operations::replace_into::mutator::column_hash::row_hash_of_columns;
+use crate::operations::replace_into::mutator::key_range::may_hold_keys;
 
 // Replace is somehow a simplified merge_into, which
 // - do insertion for "matched" branch
@@ -167,7 +168,9 @@ impl ReplaceIntoMutator {
                 let value = column.row_scalar(row_idx)?;
                 let stats = column_stats.get(&field.table_field.column_id);
                 if let Some(stats) = stats {
-                    should_keep = !(value < stats.min().as_ref() || value > stats.max().as_ref());
+                    // The row count of the table is not at hand here, so null
+                    // bounds exclude no row.
+                    should_keep = may_hold_keys(stats, None, &value, &value);
                     if !should_keep {
                         // if one column outsides the table level range, no need to check other columns
                         break;
@@ -700,6 +703,31 @@ mod tests {
             panic!("duplicated on-conflict keys should be rejected");
         };
         assert!(err.message().contains("duplicated data detected"), "{err}");
+        Ok(())
+    }
+
+    /// The table summary may hold null bounds for a column although rows of
+    /// the table have values: its statistics do not cover a block written
+    /// before the column was added. Such a key must still be looked for.
+    #[test]
+    fn test_null_table_bounds_prune_no_key() -> Result<()> {
+        let field = OnConflictField {
+            table_field: TableField::new("id", TableDataType::Number(NumberDataType::UInt64)),
+            field_index: 0,
+        };
+        let stats = ColumnStatistics::new(Scalar::Null, Scalar::Null, 1, 0, None);
+        let mut mutator = ReplaceIntoMutator {
+            table_range_index: HashMap::from([(field.table_field.column_id, stats)]),
+            on_conflict_fields: vec![field],
+            key_saw: Default::default(),
+            partitioner: None,
+        };
+        let block = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![7_u64])]);
+
+        assert!(matches!(
+            mutator.process_input_block(&block)?,
+            ReplaceIntoOperation::Delete(_)
+        ));
         Ok(())
     }
 }

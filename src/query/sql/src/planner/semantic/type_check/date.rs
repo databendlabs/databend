@@ -31,7 +31,7 @@ pub(super) enum DateArithmeticFunction {
     Between,
 }
 
-pub(super) enum AdjacentDayFunction {
+pub(crate) enum AdjacentDayFunction {
     Previous,
     Next,
 }
@@ -43,30 +43,12 @@ impl<'a> CoreExprArena<'a> {
         interval_kind: &ASTIntervalKind,
         arg: &'a Expr,
     ) -> Result<CoreExprId> {
-        let func_name = match interval_kind {
-            ASTIntervalKind::ISOYear => "to_iso_year",
-            ASTIntervalKind::Year => "to_year",
-            ASTIntervalKind::Quarter => "to_quarter",
-            ASTIntervalKind::Month => "to_month",
-            ASTIntervalKind::Day => "to_day_of_month",
-            ASTIntervalKind::Hour => "to_hour",
-            ASTIntervalKind::Minute => "to_minute",
-            ASTIntervalKind::Second => "to_second",
-            ASTIntervalKind::Doy => "to_day_of_year",
-            // Day of the week (Sunday = 0, Saturday = 6)
-            ASTIntervalKind::Dow => "dayofweek",
-            ASTIntervalKind::Week => "to_week_of_year",
-            ASTIntervalKind::Epoch => "epoch",
-            ASTIntervalKind::MicroSecond => "to_microsecond",
-            // ISO day of the week (Monday = 1, Sunday = 7)
-            ASTIntervalKind::ISODow => "to_day_of_week",
-            ASTIntervalKind::YearWeek => "yearweek",
-            ASTIntervalKind::Millennium => "millennium",
-            _ => Err(ErrorCode::SemanticError(
+        let func_name = extract_function(interval_kind).ok_or_else(|| {
+            ErrorCode::SemanticError(
                 "Only support interval type [ISOYear, Year, Quarter, Month, Day, Hour, Minute, Second, Doy, Dow, Week, Epoch, MicroSecond, ISODow, YearWeek, Millennium]".to_string(),
             )
-            .set_span(span))?,
-        };
+            .set_span(span)
+        })?;
         let arg = self.lower_ast_expr(arg)?;
         Ok(self.call(span, func_name, smallvec![arg]))
     }
@@ -202,6 +184,7 @@ impl<'a> CoreExprArena<'a> {
             ASTIntervalKind::Quarter => "to_start_of_quarter",
             ASTIntervalKind::Month => "to_start_of_month",
             ASTIntervalKind::Week => {
+                self.reads_session_context = true;
                 let date = self.lower_ast_expr(date)?;
                 let week_start = self.literal(None, Literal::UInt64(week_start));
                 return Ok(self.call(span, "to_start_of_week", smallvec![date, week_start]));
@@ -271,19 +254,13 @@ impl<'a> CoreExprArena<'a> {
         date: &'a Expr,
         kind: &ASTIntervalKind,
     ) -> Result<CoreExprId> {
-        let func_name = match kind {
-            ASTIntervalKind::Year => "to_last_of_year",
-            ASTIntervalKind::Quarter => "to_last_of_quarter",
-            ASTIntervalKind::Month => "to_last_of_month",
-            ASTIntervalKind::Week => "to_last_of_week",
-            _ => {
-                return Err(ErrorCode::SemanticError(
-                    "Only these interval types are currently supported: [year, quarter, month, week]"
-                        .to_string(),
-                )
-                .set_span(span));
-            }
-        };
+        let func_name = last_day_function(kind).ok_or_else(|| {
+            ErrorCode::SemanticError(
+                "Only these interval types are currently supported: [year, quarter, month, week]"
+                    .to_string(),
+            )
+            .set_span(span)
+        })?;
         let date = self.lower_ast_expr(date)?;
         Ok(self.call(span, func_name, smallvec![date]))
     }
@@ -295,28 +272,72 @@ impl<'a> CoreExprArena<'a> {
         weekday: &ASTWeekday,
         function: AdjacentDayFunction,
     ) -> Result<CoreExprId> {
-        let func_name = match function {
-            AdjacentDayFunction::Previous => match weekday {
-                ASTWeekday::Monday => "to_previous_monday",
-                ASTWeekday::Tuesday => "to_previous_tuesday",
-                ASTWeekday::Wednesday => "to_previous_wednesday",
-                ASTWeekday::Thursday => "to_previous_thursday",
-                ASTWeekday::Friday => "to_previous_friday",
-                ASTWeekday::Saturday => "to_previous_saturday",
-                ASTWeekday::Sunday => "to_previous_sunday",
-            },
-            AdjacentDayFunction::Next => match weekday {
-                ASTWeekday::Monday => "to_next_monday",
-                ASTWeekday::Tuesday => "to_next_tuesday",
-                ASTWeekday::Wednesday => "to_next_wednesday",
-                ASTWeekday::Thursday => "to_next_thursday",
-                ASTWeekday::Friday => "to_next_friday",
-                ASTWeekday::Saturday => "to_next_saturday",
-                ASTWeekday::Sunday => "to_next_sunday",
-            },
-        };
+        let func_name = adjacent_day_function(weekday, function);
         let date = self.lower_ast_expr(date)?;
         Ok(self.call(span, func_name, smallvec![date]))
+    }
+}
+
+/// The function that `EXTRACT(kind FROM expr)` and `DATE_PART(kind, expr)` lower to.
+pub(crate) fn extract_function(kind: &ASTIntervalKind) -> Option<&'static str> {
+    Some(match kind {
+        ASTIntervalKind::ISOYear => "to_iso_year",
+        ASTIntervalKind::Year => "to_year",
+        ASTIntervalKind::Quarter => "to_quarter",
+        ASTIntervalKind::Month => "to_month",
+        ASTIntervalKind::Day => "to_day_of_month",
+        ASTIntervalKind::Hour => "to_hour",
+        ASTIntervalKind::Minute => "to_minute",
+        ASTIntervalKind::Second => "to_second",
+        ASTIntervalKind::Doy => "to_day_of_year",
+        // Day of the week (Sunday = 0, Saturday = 6)
+        ASTIntervalKind::Dow => "dayofweek",
+        ASTIntervalKind::Week => "to_week_of_year",
+        ASTIntervalKind::Epoch => "epoch",
+        ASTIntervalKind::MicroSecond => "to_microsecond",
+        // ISO day of the week (Monday = 1, Sunday = 7)
+        ASTIntervalKind::ISODow => "to_day_of_week",
+        ASTIntervalKind::YearWeek => "yearweek",
+        ASTIntervalKind::Millennium => "millennium",
+        _ => return None,
+    })
+}
+
+/// The function that `LAST_DAY(expr, kind)` lowers to.
+pub(crate) fn last_day_function(kind: &ASTIntervalKind) -> Option<&'static str> {
+    Some(match kind {
+        ASTIntervalKind::Year => "to_last_of_year",
+        ASTIntervalKind::Quarter => "to_last_of_quarter",
+        ASTIntervalKind::Month => "to_last_of_month",
+        ASTIntervalKind::Week => "to_last_of_week",
+        _ => return None,
+    })
+}
+
+/// The function that `PREVIOUS_DAY(expr, weekday)` or `NEXT_DAY(expr, weekday)` lowers to.
+pub(crate) fn adjacent_day_function(
+    weekday: &ASTWeekday,
+    function: AdjacentDayFunction,
+) -> &'static str {
+    match function {
+        AdjacentDayFunction::Previous => match weekday {
+            ASTWeekday::Monday => "to_previous_monday",
+            ASTWeekday::Tuesday => "to_previous_tuesday",
+            ASTWeekday::Wednesday => "to_previous_wednesday",
+            ASTWeekday::Thursday => "to_previous_thursday",
+            ASTWeekday::Friday => "to_previous_friday",
+            ASTWeekday::Saturday => "to_previous_saturday",
+            ASTWeekday::Sunday => "to_previous_sunday",
+        },
+        AdjacentDayFunction::Next => match weekday {
+            ASTWeekday::Monday => "to_next_monday",
+            ASTWeekday::Tuesday => "to_next_tuesday",
+            ASTWeekday::Wednesday => "to_next_wednesday",
+            ASTWeekday::Thursday => "to_next_thursday",
+            ASTWeekday::Friday => "to_next_friday",
+            ASTWeekday::Saturday => "to_next_saturday",
+            ASTWeekday::Sunday => "to_next_sunday",
+        },
     }
 }
 

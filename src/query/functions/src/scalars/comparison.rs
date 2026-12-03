@@ -45,10 +45,12 @@ use databend_common_expression::comparison::estimate_ndv_true_count;
 use databend_common_expression::comparison::null_comparison_stat;
 use databend_common_expression::function_stat::ReturnStat;
 use databend_common_expression::generate_like_pattern;
+use databend_common_expression::runs_row;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::stat_distribution::ArgStat;
 use databend_common_expression::stat_distribution::StatBinaryArg;
 use databend_common_expression::stat_distribution::StatEstimate;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::type_check;
 use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
@@ -74,6 +76,7 @@ use databend_common_expression::types::NumberType;
 use databend_common_expression::types::ReturnType;
 use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::StringType;
+use databend_common_expression::types::TimestampNtzType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::types::VariantType;
@@ -102,6 +105,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     register_date_cmp(registry);
     register_timestamp_cmp(registry);
     register_timestamp_tz_cmp(registry);
+    register_timestamp_ntz_cmp(registry);
     register_number_cmp(registry);
     register_string_number_cmp(registry);
     register_boolean_cmp(registry);
@@ -437,6 +441,7 @@ impl_simple_domain_stat_type!(
     DateType => true,
     TimestampType => true,
     TimestampTzType => false,
+    TimestampNtzType => true,
     IntervalType => false,
 );
 
@@ -689,11 +694,20 @@ impl<T: StatNumberValue, Op: StatComparisonOp> HistogramBucketComparison<'_, T, 
             return (0.0, equality);
         }
 
-        let strict_less = if const_value == lower_bound {
+        // The constant is compared with the bounds by `Ord`, as in `overlap`: NaN sorts last and
+        // equals NaN, which `f64` comparison does not.
+        let strict_less = if self.constant == self.bucket.lower_bound() {
             0.0
-        } else if const_value == upper_bound {
+        } else if self.constant == self.bucket.upper_bound() {
             1.0 - equality
+        } else if !bucket_range.is_finite() {
+            // A bucket touching NaN or infinity, or whose width overflows, has no usable width
+            // (see `NumericValue::distance` for floats): the constant has no position between
+            // the bounds, and half of the bucket is taken to be below it.
+            0.5 * (1.0 - equality)
         } else {
+            // The constant is strictly between the bounds and the width is finite, so
+            // `const_value - lower_bound` is finite and at most `bucket_range`.
             let range_selectivity = (const_value - lower_bound) / bucket_range;
             debug_assert!(
                 (0.0..=1.0).contains(&range_selectivity),
@@ -1227,6 +1241,10 @@ fn register_timestamp_tz_cmp(registry: &mut FunctionRegistry) {
     register_simple_domain_type_cmp!(registry, TimestampTzType);
 }
 
+fn register_timestamp_ntz_cmp(registry: &mut FunctionRegistry) {
+    register_simple_domain_type_cmp!(registry, TimestampNtzType);
+}
+
 fn register_interval_cmp(registry: &mut FunctionRegistry) {
     register_simple_domain_type_cmp!(registry, IntervalType);
 }
@@ -1528,7 +1546,10 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         }
                     }
                     Err(_) => {
-                        ctx.set_error(0, format!("Could not convert string '{}' to number", arg1));
+                        ctx.set_all_error(format_args!(
+                            "Could not convert string '{}' to number",
+                            arg1
+                        ));
                         for _ in 0..process_rows {
                             builder.push(false);
                         }
@@ -1537,7 +1558,12 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
             }
         }
         Value::Column(arg1) => {
+            let active_rows = PartialEvalPolicy::SkipInactiveRows.active_rows(ctx);
             for index in 0..process_rows {
+                if !runs_row(active_rows.as_ref(), false, index) {
+                    builder.push(false);
+                    continue;
+                }
                 let val1 = unsafe { arg1.index_unchecked(index) };
                 let val2 = unsafe { arg2.index_unchecked(index) };
                 if let Ok(val1) = val1.parse::<T>() {
@@ -1552,8 +1578,8 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         }
                         Err(_) => {
                             ctx.set_error(
-                                builder.len(),
-                                format!("Could not convert string '{}' to number", val1),
+                                index,
+                                format_args!("Could not convert string '{}' to number", val1),
                             );
                             builder.push(false);
                         }
@@ -1602,14 +1628,22 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                 }
             }
             Err(_) => {
-                ctx.set_error(0, format!("Could not convert string '{}' to number", arg1));
+                ctx.set_all_error(format_args!(
+                    "Could not convert string '{}' to number",
+                    arg1
+                ));
                 for _ in 0..process_rows {
                     builder.push(false);
                 }
             }
         },
         Value::Column(arg1) => {
+            let active_rows = PartialEvalPolicy::SkipInactiveRows.active_rows(ctx);
             for index in 0..process_rows {
+                if !runs_row(active_rows.as_ref(), false, index) {
+                    builder.push(false);
+                    continue;
+                }
                 let val1 = unsafe { arg1.index_unchecked(index) };
                 let val2 = unsafe { arg2.index_unchecked(index) };
                 match val1.parse::<T>() {
@@ -1619,8 +1653,8 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                     }
                     Err(_) => {
                         ctx.set_error(
-                            builder.len(),
-                            format!("Could not convert string '{}' to number", val1),
+                            index,
+                            format_args!("Could not convert string '{}' to number", val1),
                         );
                         builder.push(false);
                     }
@@ -2016,20 +2050,20 @@ fn register_like(registry: &mut FunctionRegistry) {
         |_, _, _| FunctionDomain::Full,
         vectorize_regexp(
             PartialEvalPolicy::SkipInactiveRows,
-            |str, pat, builder, ctx, map, _| {
+            |str, pat, builder, _, map, _| {
                 if let Some(re) = map.get(pat) {
                     builder.push(re.is_match(str));
-                } else {
-                    // TODO error
-                    match regexp::build_regexp_from_pattern("regexp", pat, None) {
-                        Ok(re) => {
-                            builder.push(re.is_match(str));
-                            map.insert(pat.to_string(), re);
-                        }
-                        Err(e) => {
-                            ctx.set_error(builder.len(), e);
-                            builder.push(false);
-                        }
+                    return Ok(());
+                }
+                match regexp::build_regexp_from_pattern("regexp", pat, None) {
+                    Ok(re) => {
+                        builder.push(re.is_match(str));
+                        map.insert(pat.to_string(), re);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        builder.push(false);
+                        Err(e)
                     }
                 }
             },
@@ -2160,10 +2194,7 @@ fn vectorize_like(
         let active_rows = policy.active_rows(ctx);
         match (arg1, arg2) {
             (Value::Scalar(arg1), Value::Scalar(arg2)) => {
-                if active_rows
-                    .as_ref()
-                    .is_some_and(|validity| validity.null_count() == validity.len())
-                {
+                if !runs_row(active_rows.as_ref(), true, 0) {
                     return Value::Scalar(false);
                 }
                 let pattern = convert_escape_pattern(&escape, arg2);
@@ -2316,10 +2347,7 @@ fn like_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType>
         Some(Scalar::Tuple(patterns)) => patterns.clone(),
         Some(Scalar::String(pattern)) => vec![Scalar::String(pattern.clone())],
         _ => {
-            ctx.set_error(
-                1,
-                "The second parameter of `like_any` must be of Tuple or String type",
-            );
+            ctx.set_all_error("The second parameter of `like_any` must be of Tuple or String type");
             return Value::Scalar(Scalar::Boolean(Default::default()));
         }
     };
@@ -2359,8 +2387,7 @@ fn like_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType>
             })
             .collect::<Vec<_>>()
     } else {
-        ctx.set_error(
-            1,
+        ctx.set_all_error(
             "The first parameter of 'like_any' can only be of type String or Variant",
         );
         return Value::Scalar(Scalar::Boolean(Default::default()));
@@ -2389,8 +2416,7 @@ fn ilike_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType
         Some(Scalar::Tuple(patterns)) => patterns.clone(),
         Some(Scalar::String(pattern)) => vec![Scalar::String(pattern.clone())],
         _ => {
-            ctx.set_error(
-                1,
+            ctx.set_all_error(
                 "The second parameter of `ilike_any` must be of Tuple or String type",
             );
             return Value::Scalar(Scalar::Boolean(Default::default()));
@@ -2404,10 +2430,7 @@ fn ilike_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType
         .unwrap_or(Value::Scalar("".to_string()));
 
     let Ok(value) = arg.try_downcast::<StringType>() else {
-        ctx.set_error(
-            1,
-            "The first parameter of 'ilike_any' can only be of type String",
-        );
+        ctx.set_all_error("The first parameter of 'ilike_any' can only be of type String");
         return Value::Scalar(Scalar::Boolean(Default::default()));
     };
 
@@ -2509,7 +2532,7 @@ fn convert_escape_pattern(escape: &str, arg2: String) -> String {
         .unwrap_or(arg2)
 }
 
-fn vectorize_regexp(
+fn vectorize_regexp<E: std::fmt::Display>(
     policy: PartialEvalPolicy,
     func: impl Fn(
         &str,
@@ -2518,7 +2541,8 @@ fn vectorize_regexp(
         &mut EvalContext,
         &mut HashMap<String, Regex>,
         &mut HashMap<Vec<u8>, String>,
-    ) + Copy,
+    ) -> Result<(), E>
+    + Copy,
 ) -> impl Fn(Value<StringType>, Value<StringType>, &mut EvalContext) -> Value<BooleanType> + Copy {
     move |arg1, arg2, ctx| {
         let mut map = HashMap::new();
@@ -2526,15 +2550,16 @@ fn vectorize_regexp(
         let active_rows = policy.active_rows(ctx);
         let mut eval_row =
             |arg1: &str, arg2: &str, builder: &mut MutableBitmap, row: Option<usize>| {
-                let active = active_rows.as_ref().is_none_or(|rows| match row {
-                    Some(row) => rows.get_bit(row),
-                    // Scalar calls apply to the whole block, not just row zero.
-                    None => rows.null_count() < rows.len(),
-                });
-                if active {
-                    func(arg1, arg2, builder, ctx, &mut map, &mut string_map);
-                } else {
+                if !runs_row(active_rows.as_ref(), row.is_none(), row.unwrap_or(0)) {
                     builder.push(false);
+                    return;
+                }
+                if let Err(err) = func(arg1, arg2, builder, ctx, &mut map, &mut string_map) {
+                    match row {
+                        Some(row) => ctx.set_error(row, err),
+                        // The scalar arguments are those of every row of the call.
+                        None => ctx.set_all_error(err),
+                    }
                 }
             };
         match (arg1, arg2) {
@@ -2576,47 +2601,36 @@ fn register_bitmap_cmp(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "eq",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType>(
-            |lhs, rhs, builder, ctx| {
-                let row = builder.len();
-                builder.push(compare_bitmap_bytes(lhs, rhs, ctx, row));
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
+            |lhs, rhs, builder, _| {
+                let equals = compare_bitmap_bytes(lhs, rhs);
+                builder.push(*equals.as_ref().unwrap_or(&false));
+                equals.map(|_| ())
             },
         ),
     );
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "noteq",
         |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType>(
-            |lhs, rhs, builder, ctx| {
-                let row = builder.len();
-                let equals = compare_bitmap_bytes(lhs, rhs, ctx, row);
-                builder.push(!equals);
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
+            |lhs, rhs, builder, _| {
+                let equals = compare_bitmap_bytes(lhs, rhs);
+                // A failed comparison pushes `true`, as it did when the error was reported.
+                builder.push(!*equals.as_ref().unwrap_or(&false));
+                equals.map(|_| ())
             },
         ),
     );
 }
 
-fn compare_bitmap_bytes(lhs: &[u8], rhs: &[u8], ctx: &mut EvalContext, row: usize) -> bool {
+fn compare_bitmap_bytes(lhs: &[u8], rhs: &[u8]) -> std::result::Result<bool, String> {
     if lhs == rhs {
-        return true;
+        return Ok(true);
     }
 
-    let left = match deserialize_bitmap(lhs) {
-        Ok(v) => v,
-        Err(e) => {
-            ctx.set_error(row, e.to_string());
-            return false;
-        }
-    };
-    let right = match deserialize_bitmap(rhs) {
-        Ok(v) => v,
-        Err(e) => {
-            ctx.set_error(row, e.to_string());
-            return false;
-        }
-    };
-
-    left.iter().eq(right.iter())
+    let left = deserialize_bitmap(lhs).map_err(|e| e.to_string())?;
+    let right = deserialize_bitmap(rhs).map_err(|e| e.to_string())?;
+    Ok(left.iter().eq(right.iter()))
 }
 
 #[cfg(test)]
@@ -2679,6 +2693,7 @@ mod tests {
             |_, _, builder, _, _, _| {
                 calls.fetch_add(1, AtomicOrdering::Relaxed);
                 builder.push(true);
+                Ok::<(), String>(())
             },
         );
         let func_ctx = FunctionContext::default();
@@ -2900,6 +2915,83 @@ mod tests {
         assert_eq!(selected_count.lower, 0.0);
         assert!((selected_count.expected - 0.5).abs() < 1e-12);
         assert_eq!(selected_count.upper, 10.0);
+    }
+
+    /// The rows of a float bucket of 10 rows and 5 distinct values that `x <op> constant` selects.
+    fn float_bucket_selected_count<Op: StatComparisonOp>(
+        lower: f64,
+        upper: f64,
+        constant: f64,
+    ) -> f64 {
+        let bucket = TypedHistogramBucket::new(F64::from(lower), F64::from(upper), 10.0, 5.0);
+        let constant = F64::from(constant);
+        let comparison = HistogramBucketComparison::<_, Op> {
+            bucket: &bucket,
+            constant: &constant,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!(
+            matches!(comparison.overlap(), HistogramBucketOverlap::Partial),
+            "[{lower}, {upper}] is not partially selected by {constant:?}"
+        );
+        comparison.number_selected_count().expected
+    }
+
+    #[test]
+    fn test_float_histogram_partial_bucket_without_usable_width() {
+        let assert_rows = |selected: f64, expected: f64, case: &str| {
+            assert!(
+                (selected - expected).abs() < 1e-9,
+                "{case}: selected {selected}, expected {expected}"
+            );
+        };
+        // One value of the 5 is the equality mass (2 rows); the other 8 rows are split by the
+        // position of the constant between the bounds.
+        assert_rows(
+            float_bucket_selected_count::<LtOp>(0.0, 10.0, 2.5),
+            2.0,
+            "[0, 10] < 2.5",
+        );
+
+        // A bound that is infinite or NaN, or a width that overflows, leaves the constant without
+        // a position: half of the other rows are taken to be below it, whichever operand made the
+        // width unusable and whether or not the subtraction from the lower bound overflows too.
+        for (lower, upper, constant) in [
+            (f64::NEG_INFINITY, 1.0, 0.0),
+            (f64::NEG_INFINITY, f64::INFINITY, 0.0),
+            (-1.0, f64::INFINITY, 0.0),
+            (-1e308, f64::INFINITY, 1.0),
+            (-1e308, f64::INFINITY, 1e308),
+            (-1e308, 1e308, 0.0),
+            (-1e308, 1e308, 9e307),
+            (1.0, f64::NAN, 2.0),
+            (1.0, f64::NAN, f64::INFINITY),
+        ] {
+            assert_rows(
+                float_bucket_selected_count::<LtOp>(lower, upper, constant),
+                4.0,
+                &format!("[{lower}, {upper}] < {constant}"),
+            );
+            assert_rows(
+                float_bucket_selected_count::<GteOp>(lower, upper, constant),
+                6.0,
+                &format!("[{lower}, {upper}] >= {constant}"),
+            );
+        }
+
+        // NaN equals the NaN upper bound under the order of the histogram, so every value but
+        // the equality mass is below it.
+        assert_rows(
+            float_bucket_selected_count::<LtOp>(1.0, f64::NAN, f64::NAN),
+            8.0,
+            "[1, NaN] < NaN",
+        );
+        assert_rows(
+            float_bucket_selected_count::<GteOp>(1.0, f64::NAN, f64::NAN),
+            2.0,
+            "[1, NaN] >= NaN",
+        );
     }
 
     #[test]

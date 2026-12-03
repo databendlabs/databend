@@ -16,8 +16,10 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::CacheAffinity;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::ReclusterTask;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -26,6 +28,7 @@ use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_settings::ReplaceIntoShuffleStrategy;
+use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_storages_common_table_meta::meta::BlockSlotDescription;
 use databend_storages_common_table_meta::meta::Location;
 
@@ -184,6 +187,9 @@ impl PlanFragment {
 
         let data_sources = self.collect_data_sources()?;
 
+        let settings = ctx.get_settings();
+        let enable_cache_affinity = settings.get_enable_partition_cache_affinity()?;
+        let max_threads = settings.get_max_threads()?;
         let executors = Fragmenter::get_executors_nodes(ctx);
 
         let mut executor_partitions: HashMap<String, HashMap<u32, DataSource>> = HashMap::new();
@@ -193,7 +199,14 @@ impl PlanFragment {
                 DataSource::Table(data_source_plan) => {
                     // Redistribute partitions of ReadDataSourcePlan.
                     let partitions = &data_source_plan.parts;
-                    let partition_reshuffle = partitions.reshuffle(executors.clone())?;
+                    let partition_reshuffle = match enable_cache_affinity {
+                        true => {
+                            let (partitions, affinity) =
+                                scan_cache_affinity(max_threads, partitions);
+                            partitions.reshuffle_with(executors.clone(), Some(affinity))?
+                        }
+                        false => partitions.reshuffle(executors.clone())?,
+                    };
                     for (executor, parts) in partition_reshuffle {
                         let mut source = data_source_plan.clone();
                         source.parts = parts;
@@ -262,9 +275,15 @@ impl PlanFragment {
             .ok_or_else(|| ErrorCode::Internal("No mutation source found in exchange sink plan"))?;
 
         let partitions: &Partitions = &mutation_source.partitions;
+        // Parts rewritten by a mutation go to their homes only within an even share
+        // (`parts_per_round: 0`): mutations are heavy, so they are not piled on one node.
+        let affinity = ctx
+            .get_settings()
+            .get_enable_partition_cache_affinity()?
+            .then_some(CacheAffinity { parts_per_round: 0 });
         let executors = Fragmenter::get_executors_nodes(ctx);
 
-        let partition_reshuffle = partitions.reshuffle(executors)?;
+        let partition_reshuffle = partitions.reshuffle_with(executors, affinity)?;
 
         for (executor, parts) in partition_reshuffle.into_iter() {
             let mut handle = MutationSourceDeriveHandle::create(parts);
@@ -402,6 +421,8 @@ impl PlanFragment {
             .take()?;
         let executors = Fragmenter::get_executors_nodes(ctx);
 
+        // No cache affinity: compaction reads the blocks it replaces without caching them, and
+        // a compact part's hash is its segment index, which changes as segments do.
         let partition_reshuffle = partitions.reshuffle(executors)?;
 
         for (executor, parts) in partition_reshuffle.into_iter() {
@@ -880,5 +901,100 @@ impl DeriveHandle for ReplaceDeriveHandle {
         }
 
         Err(children)
+    }
+}
+
+/// How the partitions of a table scan are placed with cache affinity, see
+/// `Partitions::reshuffle_with`. Up to `max_threads` fuse blocks, the parts an executor reads in
+/// one round, are kept on their homes; segments, which are pruned to many blocks, and the parts
+/// of other sources are kept to an even share.
+///
+/// Fuse blocks of a projection are listed in snapshot order (`Seq`) by plan-time pruning, which
+/// placement by home serves as well: they are placed as `Mod` unless they carry the sort keys of
+/// a top-k read, whose order is kept.
+fn scan_cache_affinity(max_threads: u64, partitions: &Partitions) -> (Partitions, CacheAffinity) {
+    let mut blocks = partitions
+        .partitions
+        .iter()
+        .filter(|part| !part.is_reshuffle_header())
+        .map(|part| FuseBlockPartInfo::from_part(part).ok())
+        .collect::<Option<Vec<_>>>()
+        .filter(|blocks| !blocks.is_empty());
+    let mut partitions = partitions.clone();
+    if partitions.kind == PartitionsShuffleKind::Seq {
+        match &blocks {
+            Some(blocks) if blocks.iter().all(|b| b.sort_min_max.is_none()) => {
+                partitions.kind = PartitionsShuffleKind::Mod;
+            }
+            _ => blocks = None,
+        }
+    }
+    let parts_per_round = match blocks {
+        Some(_) => max_threads as usize,
+        None => 0,
+    };
+    (partitions, CacheAffinity { parts_per_round })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use databend_common_catalog::plan::PartInfoPtr;
+    use databend_common_expression::Scalar;
+    use databend_common_storages_fuse::FuseLazyPartInfo;
+    use databend_storages_common_table_meta::meta::Compression;
+
+    use super::*;
+
+    fn block(location: &str, sort_min_max: Option<(Scalar, Scalar)>) -> PartInfoPtr {
+        FuseBlockPartInfo::create(
+            location.to_string(),
+            None,
+            0,
+            10,
+            HashMap::new(),
+            None,
+            Compression::Lz4Raw,
+            sort_min_max,
+            None,
+            None,
+            vec![],
+        )
+    }
+
+    #[test]
+    fn test_scan_cache_affinity_places_projected_blocks_by_home() {
+        // Plan-time pruning lists projected blocks as `Seq`: placed by home, a round of them
+        // kept on their homes.
+        let parts = Partitions::create(PartitionsShuffleKind::Seq, vec![
+            block("b1", None),
+            block("b2", None),
+        ]);
+        let (placed, affinity) = scan_cache_affinity(8, &parts);
+        assert_eq!(placed.kind, PartitionsShuffleKind::Mod);
+        assert_eq!(affinity.parts_per_round, 8);
+    }
+
+    #[test]
+    fn test_scan_cache_affinity_keeps_top_k_order() {
+        let parts = Partitions::create(PartitionsShuffleKind::Seq, vec![block(
+            "b1",
+            Some((Scalar::from(1_i64), Scalar::from(2_i64))),
+        )]);
+        let (placed, affinity) = scan_cache_affinity(8, &parts);
+        assert_eq!(placed.kind, PartitionsShuffleKind::Seq);
+        assert_eq!(affinity.parts_per_round, 0);
+    }
+
+    #[test]
+    fn test_scan_cache_affinity_keeps_segments_to_an_even_share() {
+        let parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
+            FuseLazyPartInfo::create(0, ("s0".to_string(), 1)),
+            FuseLazyPartInfo::create(1, ("s1".to_string(), 1)),
+        ]);
+        let (placed, affinity) = scan_cache_affinity(8, &parts);
+        assert_eq!(placed.kind, PartitionsShuffleKind::Mod);
+        assert_eq!(affinity.parts_per_round, 0);
     }
 }

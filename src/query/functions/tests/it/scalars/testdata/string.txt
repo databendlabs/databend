@@ -252,7 +252,7 @@ evaluation:
 |        | a                                 | Output                     |
 +--------+-----------------------------------+----------------------------+
 | Type   | String                            | UInt64                     |
-| Domain | {"latin"..="кириллица and latin"} | {0..=18446744073709551615} |
+| Domain | {"latin"..="кириллица and latin"} | {1..=18446744073709551615} |
 | Row 0  | 'latin'                           | 5                          |
 | Row 1  | 'кириллица'                       | 18                         |
 | Row 2  | 'кириллица and latin'             | 28                         |
@@ -328,7 +328,7 @@ evaluation:
 |        | a                                 | Output                     |
 +--------+-----------------------------------+----------------------------+
 | Type   | String                            | UInt64                     |
-| Domain | {"latin"..="кириллица and latin"} | {0..=18446744073709551615} |
+| Domain | {"latin"..="кириллица and latin"} | {1..=18446744073709551615} |
 | Row 0  | 'latin'                           | 5                          |
 | Row 1  | 'кириллица'                       | 9                          |
 | Row 2  | 'кириллица and latin'             | 19                         |
@@ -2837,6 +2837,14 @@ error:
   |
 1 | rpad('hi', 2000000, '?')
   | ^^^^^^^^^^^^^^^^^^^^^^^^ padding length '2000000' is too big, max is: '1000000' while evaluating function `rpad('hi', 2000000, '?')` in expr `rpad('hi', CAST(2000000 AS UInt64), '?')`
+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | rpad(repeat('a', 300), 301, '')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ can't fill the 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...' length to '301' with an empty pad string while evaluating function `rpad('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..., 301, '')` in expr `rpad(repeat('a', CAST(300 AS UInt64)), CAST(301 AS UInt64), '')`
 
 
 

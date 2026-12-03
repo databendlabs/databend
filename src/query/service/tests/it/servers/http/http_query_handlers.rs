@@ -32,12 +32,14 @@ use databend_common_config::UserConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::PasswordHashMethod;
+use databend_common_meta_app::principal::StageInfo;
 use databend_common_storages_basic::gen_result_cache_meta_key;
 use databend_common_storages_basic::gen_result_cache_prefix;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::BUILTIN_ROLE_PUBLIC;
 use databend_common_users::CustomClaims;
 use databend_common_users::EnsureUser;
+use databend_common_users::UserApiProvider;
 use databend_common_version::DATABEND_SEMVER;
 use databend_query::servers::HttpHandler;
 use databend_query::servers::HttpHandlerKind;
@@ -117,9 +119,6 @@ struct TestHttpQueryRequest {
 #[derive(Deserialize, Debug, Clone)]
 pub struct TestQueryResponse {
     pub id: String,
-    /// Test-only credential captured from HTTP headers, never the JSON body.
-    #[serde(skip)]
-    pub query_token: Option<String>,
     pub session_id: Option<String>,
     pub node_id: String,
 
@@ -1388,6 +1387,72 @@ async fn post_json_to_endpoint(
     let uri = "/v1/query";
     let response = post_uri(ep, uri, json, headers).await?;
     check_response(response).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_upload_to_existing_streaming_load_stage() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    // Seed metadata directly to simulate a stage created before the name was reserved.
+    UserApiProvider::instance()
+        .add_stage(
+            &fixture.default_tenant(),
+            StageInfo::new_internal_stage("_streaming_load"),
+            false,
+            Some(BUILTIN_ROLE_ACCOUNT_ADMIN),
+        )
+        .await?;
+
+    let db = fixture.default_db_name();
+    let table = format!("{db}.uploaded_data");
+    fixture
+        .execute_command(&format!("create database {db}"))
+        .await?;
+    fixture
+        .execute_command(&format!("create table {table}(id int)"))
+        .await?;
+
+    let ep = create_endpoint()?;
+    let response = ep
+        .call(
+            Request::builder()
+                .uri("/v1/upload_to_stage".parse()?)
+                .method(Method::PUT)
+                .typed_header(headers::Authorization::basic("root", ""))
+                .header("x-databend-stage-name", "_streaming_load")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                .body(concat!(
+                    "--test\r\n",
+                    "Content-Disposition: form-data; name=\"upload\"; filename=\"data.csv\"\r\n\r\n",
+                    "42\n",
+                    "\r\n--test--\r\n"
+                )),
+        )
+        .await?;
+    let status = response.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        response.into_body().into_string().await?
+    );
+
+    fixture.execute_command("list @_streaming_load").await?;
+    fixture
+        .execute_command(&format!(
+            "copy into {table} from @_streaming_load FILE_FORMAT = (TYPE = CSV) PURGE = FALSE"
+        ))
+        .await?;
+    fixture
+        .execute_command(&format!(
+            "insert into {table} from @_streaming_load FILE_FORMAT = (TYPE = CSV)"
+        ))
+        .await?;
+
+    let sql = format!("select id, count(*) from {table} group by id");
+    let (_, result) = post_sql_to_endpoint(&ep, &sql, 10).await?;
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(unwrap_data(&result.data, "NULL"), vec![vec!["42", "2"]]);
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2765,7 +2830,7 @@ async fn test_login_with_catalog() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_login_returns_server_max_arrow_result_version() -> anyhow::Result<()> {
+async fn test_login_negotiates_arrow_without_issuing_tokens() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
 
     let ep = create_endpoint()?;
@@ -2777,10 +2842,15 @@ async fn test_login_returns_server_max_arrow_result_version() -> anyhow::Result<
     let response = post_uri(&ep, "/v1/session/login", &serde_json::json!({}), headers).await?;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let login: TestLoginResponse =
-        serde_json::from_str(&response.into_body().into_string().await?)?;
+    let session_id = response.headers()["x-databend-session-id"]
+        .to_str()?
+        .to_string();
+    assert!(!session_id.is_empty());
+    let body: serde_json::Value = response.into_body().into_json().await?;
+    assert!(body.get("tokens").is_none(), "{body}");
+    let login: TestLoginResponse = serde_json::from_value(body)?;
     assert_eq!(login.version, DATABEND_SEMVER.to_string());
-    assert!(!login.session_id.is_empty());
+    assert_eq!(login.session_id, session_id);
     assert!(login.server_max_arrow_result_version >= 1);
     if login.server_max_arrow_result_version >= 3 {
         assert_eq!(
@@ -2791,6 +2861,32 @@ async fn test_login_returns_server_max_arrow_result_version() -> anyhow::Result<
         );
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_login_ignores_legacy_token_parameters_and_unknown_settings() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let ep = create_endpoint()?;
+    let body = serde_json::json!({"settings": {"unknown_client_setting": "1"}});
+
+    for param in [
+        "disable_session_token=true",
+        "disable_session_token=false",
+        "dsable_session_token=true",
+    ] {
+        let uri = format!("/v1/session/login?{param}");
+        let response = post_uri(&ep, &uri, &body, HeaderMap::new()).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{param}");
+        let login: serde_json::Value = response.into_body().into_json().await?;
+        assert!(login.get("session_id").is_none(), "{login}");
+        assert!(login.get("tokens").is_none(), "{login}");
+    }
+
+    // Like /v1/query, login still rejects invalid values for known settings.
+    let invalid = serde_json::json!({"settings": {"max_threads": "not-a-number"}});
+    let response = post_uri(&ep, "/v1/session/login", &invalid, HeaderMap::new()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -3025,7 +3121,7 @@ async fn test_client_query_id_retry_checks_tenant_owner() -> anyhow::Result<()> 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_query_owner_tenant_and_token() -> anyhow::Result<()> {
+async fn test_query_owner_tenant_isolation() -> anyhow::Result<()> {
     let config = ConfigBuilder::create().with_management_mode().config();
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
@@ -3033,38 +3129,14 @@ async fn test_query_owner_tenant_and_token() -> anyhow::Result<()> {
     let mut headers = HeaderMap::new();
     headers.insert("x-databend-tenant", "owner-tenant".parse()?);
     headers.insert(header::COOKIE, cookie.parse()?);
-    let mut owner = TestHttpQueryRequest::new(serde_json::json!({})).with_headers(headers.clone());
-    let login = owner
-        .do_request_raw(Method::POST, "/v1/session/login")
-        .await?;
-    assert_eq!(login.status(), StatusCode::OK);
-    let login: serde_json::Value = login.into_body().into_json().await?;
-    let token = login["tokens"]["session_token"].as_str().unwrap();
-
-    owner.json = serde_json::json!({
+    let mut owner = TestHttpQueryRequest::new(serde_json::json!({
         "sql": "show settings",
         "pagination": {"wait_time_secs": 1, "max_rows_per_page": 1},
-    });
+    }))
+    .with_headers(headers.clone());
     let (status, query, _) = owner.fetch_begin().await?;
     assert_eq!(status, StatusCode::OK);
     assert!(query.error.is_none(), "{query:?}");
-
-    // A token polling request must use the claim's tenant without looking up
-    // user info, even if no tenant header is supplied (or it is misleading).
-    let mut token_owner = TestHttpQueryRequest::new(serde_json::json!({}));
-    token_owner.auth_header = format!("Bearer {token}").parse()?;
-    token_owner.headers.insert(header::COOKIE, cookie.parse()?);
-    for tenant in [None, Some("other-tenant")] {
-        if let Some(tenant) = tenant {
-            token_owner
-                .headers
-                .insert("x-databend-tenant", tenant.parse()?);
-        }
-        let response = token_owner
-            .do_request_raw(Method::GET, &format!("/v1/query/{}", query.id))
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
 
     // Same username and same client session ID, but a different tenant.
     headers.insert("x-databend-tenant", "other-tenant".parse()?);
@@ -3096,7 +3168,7 @@ async fn test_query_owner_tenant_and_token() -> anyhow::Result<()> {
     assert_eq!(body["queries_to_remove"], serde_json::json!([query.id]));
 
     // The denied close requests did not close the original query.
-    let response = token_owner
+    let response = owner
         .do_request_raw(Method::GET, &make_page_uri(&query.id, 0))
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -3133,7 +3205,7 @@ async fn test_query_owner_tenant_and_token() -> anyhow::Result<()> {
         .do_request_raw(Method::POST, &format!("/v1/query/{}/kill", query.id))
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
-    let response = token_owner
+    let response = owner
         .do_request_raw(Method::POST, query.final_uri.as_ref().unwrap())
         .await?;
     assert_eq!(response.status(), StatusCode::OK);

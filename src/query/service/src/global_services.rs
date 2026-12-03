@@ -57,7 +57,6 @@ use crate::clusters::ClusterDiscovery;
 use crate::history_tables::GlobalHistoryLog;
 use crate::interpreters::TableHookScheduler;
 use crate::locks::CoordinationManager;
-use crate::pipelines::executor::GlobalQueriesExecutor;
 use crate::pipelines::executor::QueryWorkerPool;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::http::v1::ClientSessionManager;
@@ -238,9 +237,6 @@ impl GlobalServices {
             num_cpus::get() * 4,
             std::time::Duration::from_secs(10),
         ));
-        if config.query.common.enable_queries_executor {
-            GlobalQueriesExecutor::init()?;
-        }
         // Queries prune on a global runtime, so they do not spawn and join pruning threads.
         GlobalPruningRuntime::init(num_cpus::get())?;
 

@@ -286,9 +286,10 @@ async fn split_blocks(fixture: &TestFixture, name: &str, drop_stats_of: &[&str])
             reduce_block_metas(&blocks, table.get_block_thresholds(), None)?.col_stats;
         all_blocks.extend(blocks.iter().cloned());
         segment.blocks = blocks;
+        segment.format_version = SegmentInfo::version_of(&segment.blocks);
         let location = location_gen.gen_segment_info_location(timestamps, false);
         segment.write_meta(&operator, &location).await?;
-        segment_locations.push((location, SegmentInfo::VERSION));
+        segment_locations.push(segment.location(location));
     }
 
     let mut new_snapshot =

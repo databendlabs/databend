@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::Field;
@@ -70,6 +71,10 @@ pub struct BlockReader {
     pub(crate) parquet_read_schema: Arc<ParquetReadSchema>,
     /// Name path of each projected column in the record batches read, by projection order.
     pub(crate) parquet_name_paths: Arc<Vec<Vec<String>>>,
+    /// The projected `String` columns of which only the byte lengths of the values are read:
+    /// their columns hold strings of NUL bytes of those lengths. See
+    /// [`BlockReader::with_length_only_columns`].
+    pub(crate) length_only_columns: Arc<HashSet<ColumnId>>,
 
     pub original_schema: TableSchemaRef,
 }
@@ -151,6 +156,7 @@ impl BlockReader {
         all_field_default_vals: Vec<Scalar>,
         projection: Projection,
         policy: CachePolicy,
+        length_only_columns: Arc<HashSet<ColumnId>>,
     ) -> Result<Arc<BlockReader>> {
         let arrow_schema = Arc::new(original_schema.as_ref().into());
         let (projected_schema, default_vals) = Self::project_schema_and_default_vals(
@@ -230,8 +236,25 @@ impl BlockReader {
             build_encodings,
             parquet_read_schema,
             parquet_name_paths,
+            length_only_columns,
             original_schema,
         }))
+    }
+
+    /// The columns of which this reader reads only the byte lengths of the values.
+    pub fn length_only_columns(&self) -> &HashSet<ColumnId> {
+        &self.length_only_columns
+    }
+
+    /// This reader, reading only the byte lengths of the values of `columns`, projected
+    /// `String` or `Nullable(String)` columns, when their chunks are not cached as columns: their
+    /// columns hold strings of NUL bytes of the lengths of the values. Only for columns whose
+    /// values are read by nothing but functions of their lengths, such as `octet_length`.
+    pub fn with_length_only_columns(&self, columns: HashSet<ColumnId>) -> Arc<BlockReader> {
+        Arc::new(BlockReader {
+            length_only_columns: Arc::new(columns),
+            ..self.clone()
+        })
     }
 
     pub fn create(
@@ -254,9 +277,11 @@ impl BlockReader {
             all_field_default_vals,
             projection,
             policy,
+            Default::default(),
         )
     }
 
+    /// A reader of `projection`, which reads only the lengths of the columns this reader does.
     pub fn change_projection(&self, projection: Projection) -> Result<Arc<BlockReader>> {
         Self::build_reader(
             self.ctx.clone(),
@@ -265,6 +290,7 @@ impl BlockReader {
             self.all_field_default_vals.clone(),
             projection,
             self.policy,
+            self.length_only_columns.clone(),
         )
     }
 

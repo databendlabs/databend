@@ -14,11 +14,14 @@
 
 use std::io::Write;
 
+use databend_common_column::types::timestamp_tz;
 use databend_common_expression::Column;
 use databend_common_expression::Domain;
 use databend_common_expression::FromData;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::type_check;
+use databend_common_expression::types::timestamp::TIMESTAMP_MAX;
+use databend_common_expression::types::timestamp::TIMESTAMP_MIN;
 use databend_common_expression::types::*;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_io::HybridBitmap;
@@ -297,6 +300,34 @@ fn test_cast_to_variant(file: &mut impl Write) {
     run_cast(file, "{prefix}CAST(a AS VARIANT NULL)", &[(
         "a",
         Int64Type::from_data_with_validity(vec![1, 2, 3], vec![true, false, true]),
+    )]);
+
+    write_section(
+        file,
+        "Timestamps to Variant",
+        "A timestamp converts to its UTC text, and a timestamp with time zone to its local text and offset. Both keep the whole timestamp range up to 9999-12-31 23:59:59.999999; values after 9999-12-30 22:00:00 UTC are not clamped to it.",
+    );
+    run_cast(file, "{prefix}CAST(a AS VARIANT)", &[(
+        "a",
+        TimestampType::from_data(vec![
+            TIMESTAMP_MIN,
+            -1,
+            253_402_207_199_000_000, // 9999-12-30 21:59:59
+            253_402_207_200_000_000, // 9999-12-30 22:00:00
+            253_402_207_201_000_000, // 9999-12-30 22:00:01
+            253_402_257_600_000_000, // 9999-12-31 12:00:00
+            253_402_300_799_000_000, // 9999-12-31 23:59:59
+            TIMESTAMP_MAX,
+        ]),
+    )]);
+    run_cast(file, "{prefix}CAST(a AS VARIANT)", &[(
+        "a",
+        TimestampTzType::from_data(vec![
+            timestamp_tz::new(TIMESTAMP_MAX, 0),
+            timestamp_tz::new(TIMESTAMP_MAX - 8 * 3_600_000_000, 8 * 3600),
+            timestamp_tz::new(TIMESTAMP_MAX, -8 * 3600),
+            timestamp_tz::new(253_402_207_201_000_000, 8 * 3600),
+        ]),
     )]);
 }
 

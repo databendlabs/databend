@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::Engine;
 use databend_common_base::runtime::GlobalPruningRuntime;
+use databend_common_catalog::plan::PrewhereInfo;
+use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -275,6 +277,66 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         assert_eq!(expected_blocks, blocks.len());
     }
 
+    // The blocks where the statistics show the prewhere filter true for every row. In block `i`,
+    // every `b` is `i`.
+    let all_true = |filters: &str, prewhere: &str| {
+        let ctx: Arc<dyn TableContext> = ctx.clone();
+        let table = table.clone();
+        let snapshot = snapshot.clone();
+        let fuse_table = fuse_table.clone();
+        let filters = filters.to_string();
+        let prewhere = prewhere.to_string();
+        async move {
+            let push_down = Some(PushDownInfo {
+                filters: Some(parse_to_filters(ctx.clone(), table.clone(), &filters)?),
+                prewhere: Some(PrewhereInfo {
+                    output_columns: Projection::Columns(vec![0, 1]),
+                    prewhere_columns: Projection::Columns(vec![0, 1]),
+                    remain_columns: Projection::Columns(vec![]),
+                    filter: parse_to_filters(ctx.clone(), table.clone(), &prewhere)?.filter,
+                    virtual_column_ids: None,
+                }),
+                ..Default::default()
+            });
+            let segment_locs = create_segment_location_vector(snapshot.segments.clone(), None);
+            let mut blocks = FusePruner::create(
+                &ctx,
+                fuse_table.get_operator(),
+                table.get_table_info().schema(),
+                &push_down,
+                None,
+                fuse_table.bloom_index_cols(),
+                vec![],
+                HashSet::new(),
+                None,
+            )?
+            .read_pruning(segment_locs)
+            .await?
+            .into_iter()
+            .map(|(index, meta)| (meta.col_stats[&1].min().clone(), index.prewhere_all_true))
+            .collect::<Vec<_>>();
+            blocks.sort_by(|(l, _), (r, _)| l.cmp(r));
+            Ok::<_, ErrorCode>(
+                blocks
+                    .into_iter()
+                    .filter_map(|(b, all_true)| all_true.then(|| b.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    // The prewhere filter is the pushed-down filter.
+    assert_eq!(all_true("b > 6", "b > 6").await?, ["7", "8", "9"]);
+    // A conjunct of the pushed-down filter.
+    assert_eq!(all_true("a = 1 and b > 6", "b > 6").await?, ["7", "8", "9"]);
+    // Not implied by the pushed-down filter: by its own statistics only.
+    assert_eq!(all_true("a = 1", "b < 2").await?, ["0", "1"]);
+    assert_eq!(
+        all_true("b > 6", "b > 6 and a > 1").await?,
+        Vec::<String>::new()
+    );
+    // Equal to a single value: the Bloom index keeps the block without being read.
+    assert_eq!(all_true("b = 6", "b = 6").await?, ["6"]);
+
     // With the global pruning runtime, the queries prune on it, with the same
     // result. The filter makes the pruning tasks read bloom indexes.
     if GlobalPruningRuntime::try_instance().is_none() {
@@ -284,23 +346,17 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         filters: Some(parse_to_filters(ctx.clone(), table.clone(), "b = 6")?),
         ..Default::default()
     });
-    // A query on its own executor (legacy) prunes on the global runtime too, so it
-    // does not spawn and join pruning threads of its own; one limited to fewer
-    // threads than the global runtime has keeps its own, to stay within them.
+    // Share the pruning runtime unless it would exceed the query's thread limit.
     let global = GlobalPruningRuntime::try_instance().unwrap();
     let workers = global.inner().metrics().num_workers();
     for (threads, on_global) in [(workers, true), (1, workers == 1)] {
         // A query context takes the session's settings each time it reads them.
         let settings = fixture.default_session().get_settings();
-        let (legacy, max_threads) = (
-            settings.get_use_legacy_query_executor()?,
-            settings.get_max_threads()?,
-        );
-        settings.set_setting("use_legacy_query_executor".to_string(), "1".to_string())?;
+        let max_threads = settings.get_max_threads()?;
         settings.set_setting("max_threads".to_string(), threads.to_string())?;
-        let legacy_ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+        let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
         let pruner = FusePruner::create(
-            &legacy_ctx,
+            &ctx,
             fuse_table.get_operator(),
             table.get_table_info().schema(),
             &bloom_filter,
@@ -316,10 +372,6 @@ async fn test_block_pruner() -> anyhow::Result<()> {
             on_global,
             "{threads} threads"
         );
-        settings.set_setting(
-            "use_legacy_query_executor".to_string(),
-            u8::from(legacy).to_string(),
-        )?;
         settings.set_setting("max_threads".to_string(), max_threads.to_string())?;
     }
 

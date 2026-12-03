@@ -49,6 +49,8 @@ use databend_enterprise_data_mask_feature::get_datamask_handler;
 use itertools::Itertools;
 use serde_json::json;
 use serde_json::to_string;
+use sha2::Digest;
+use sha2::Sha256;
 
 use super::AuthFunction;
 use super::FullTypeCheckAdapter;
@@ -71,6 +73,22 @@ use crate::plans::DictionarySource;
 use crate::plans::RedisSource;
 use crate::plans::ScalarExpr;
 use crate::plans::SqlSource;
+
+/// Labels a value added to the result cache key by the function that produced it.
+#[derive(Clone, Copy)]
+enum AuthCacheKey {
+    Auth(AuthFunction),
+    IsRoleInSession,
+}
+
+impl AuthCacheKey {
+    fn as_str(self) -> &'static str {
+        match self {
+            AuthCacheKey::Auth(function) => function.name(),
+            AuthCacheKey::IsRoleInSession => "is_role_in_session()",
+        }
+    }
+}
 
 impl FullTypeCheckAdapter {
     pub fn new(ctx: Arc<dyn TableContext>) -> Result<Self> {
@@ -97,6 +115,31 @@ impl FullTypeCheckAdapter {
     where F: std::future::Future<Output = Result<T>> {
         let handle = (self.dependencies.async_runtime_handle)()?;
         block_on_with_handle(&handle, future)
+    }
+
+    /// Adds the value of an authorization function to the result cache key. The value is bound
+    /// into the plan, including inside policy and view bodies, but the statement text does not
+    /// show it, so without the key a cached result would be served to another user or role.
+    /// Only a digest is added: the key extras are listed in `system.query_cache`.
+    fn add_authorization_value_to_result_cache_key(&self, key: AuthCacheKey, value: &str) {
+        self.ctx.result_cache_state().add_cache_key_extra(format!(
+            "{}:{:x}",
+            key.as_str(),
+            Sha256::digest(value)
+        ));
+    }
+
+    /// Records that a value depends on the roles enabled for the session. Granting or revoking
+    /// a role changes them without changing the statement or the tables it reads, and the plan
+    /// cache key does not hold them, so the plan is not cached. The result cache key holds the
+    /// value, so a cached result is only served to sessions that resolve the same value.
+    fn record_role_dependent_value(&self, key: AuthCacheKey, value: &str) -> Result<()> {
+        self.ctx
+            .get_function_context()?
+            .query_specific_values
+            .record();
+        self.add_authorization_value_to_result_cache_key(key, value);
+        Ok(())
     }
 }
 
@@ -153,6 +196,10 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
 
     fn enable_decimal_sum_widening(&self) -> Result<bool> {
         self.ctx.get_settings().get_enable_decimal_sum_widening()
+    }
+
+    fn enable_timestamp_ntz(&self) -> Result<bool> {
+        self.ctx.get_settings().get_enable_timestamp_ntz()
     }
 
     fn timezone(&self) -> Result<String> {
@@ -361,19 +408,30 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
     fn resolve_authorization_function(&self, function: AuthFunction) -> Result<Scalar> {
         let authorization: &dyn TableContextAuthorization = self.ctx.as_ref();
         match function {
-            AuthFunction::CurrentUser => Ok(Scalar::String(
-                authorization
+            // The secure plan cache key holds the user and the role, so the plan stays cacheable.
+            AuthFunction::CurrentUser => {
+                let user = authorization
                     .get_current_user()?
                     .identity()
                     .display()
-                    .to_string(),
-            )),
-            AuthFunction::CurrentRole => Ok(Scalar::String(
-                authorization
+                    .to_string();
+                self.add_authorization_value_to_result_cache_key(
+                    AuthCacheKey::Auth(function),
+                    &user,
+                );
+                Ok(Scalar::String(user))
+            }
+            AuthFunction::CurrentRole => {
+                let role = authorization
                     .get_current_role()
                     .map(|role| role.name)
-                    .unwrap_or_default(),
-            )),
+                    .unwrap_or_default();
+                self.add_authorization_value_to_result_cache_key(
+                    AuthCacheKey::Auth(function),
+                    &role,
+                );
+                Ok(Scalar::String(role))
+            }
             AuthFunction::CurrentSecondaryRoles => {
                 let mut roles = self
                     .block_on(authorization.get_all_effective_roles())?
@@ -387,7 +445,9 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
                 } else {
                     json!({ "roles": roles_comma_separated_string, "value": "None" })
                 };
-                Ok(Scalar::String(to_string(&value)?))
+                let value = to_string(&value)?;
+                self.record_role_dependent_value(AuthCacheKey::Auth(function), &value)?;
+                Ok(Scalar::String(value))
             }
             AuthFunction::CurrentAvailableRoles => {
                 let mut roles = self
@@ -396,7 +456,9 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
                     .map(|role| role.name)
                     .collect::<Vec<_>>();
                 roles.sort();
-                Ok(Scalar::String(to_string(&roles)?))
+                let value = to_string(&roles)?;
+                self.record_role_dependent_value(AuthCacheKey::Auth(function), &value)?;
+                Ok(Scalar::String(value))
             }
             AuthFunction::CurrentTenantId => {
                 // Resolved from the server-side session tenant (see
@@ -413,11 +475,16 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
 
     fn resolve_effective_role_names(&self) -> Result<Vec<String>> {
         let authorization: &dyn TableContextAuthorization = self.ctx.as_ref();
-        Ok(self
+        let mut roles = self
             .block_on(authorization.get_all_effective_roles())?
             .into_iter()
             .map(|role| role.name)
-            .collect())
+            .collect::<Vec<_>>();
+        // The roles come in search order, which depends on how they were granted and listed:
+        // sort them so that the same roles give the same result cache key.
+        roles.sort();
+        self.record_role_dependent_value(AuthCacheKey::IsRoleInSession, &to_string(&roles)?)?;
+        Ok(roles)
     }
 
     fn set_result_cache_uncacheable(&self) {

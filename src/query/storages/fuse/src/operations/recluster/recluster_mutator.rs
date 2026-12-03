@@ -1225,6 +1225,7 @@ impl ReclusterMutator {
                     level: candidate.base_level,
                     input_level_stats: candidate.input_level_stats.clone(),
                     kind: candidate.kind,
+                    overlap_depth: candidate.score.max_depth,
                     virtual_column_layout,
                     inverted_index_sources: match self
                         .ctx
@@ -1567,6 +1568,7 @@ impl ReclusterMutator {
                         &self.properties,
                         block_meta.cluster_stats.as_ref(),
                         &block_meta.col_stats,
+                        block_meta.row_count,
                     ))
                 };
                 segment_blocks.push(ReclusterBlock {

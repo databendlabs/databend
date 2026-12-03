@@ -20,6 +20,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::FieldIndex;
 use databend_common_expression::RemoteExpr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::schema::TableInfo;
@@ -51,6 +52,20 @@ pub struct ColumnMutation {
     pub has_filter_column: bool,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub udf_col_num: usize,
+    /// How a partial UPDATE writes the blocks it changes. `None` writes whole blocks.
+    #[serde(default)]
+    pub partial_update: Option<PartialUpdateWrite>,
+}
+
+/// How a partial UPDATE writes the blocks it changes. `fields` are the fields of
+/// `schema_with_stream()` it writes, sorted.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PartialUpdateWrite {
+    /// The input holds only `fields`, written as a column group file of each block.
+    ColumnGroup { fields: Vec<FieldIndex> },
+    /// The input holds every field. Each block is written whole, which older binaries read,
+    /// and its `fields` also as a column group file, which this binary reads.
+    DualWrite { fields: Vec<FieldIndex> },
 }
 
 #[typetag::serde]
@@ -98,6 +113,7 @@ impl IPhysicalPlan for ColumnMutation {
             has_filter_column: self.has_filter_column,
             table_meta_timestamps: self.table_meta_timestamps,
             udf_col_num: self.udf_col_num,
+            partial_update: self.partial_update.clone(),
         })
     }
 
@@ -165,7 +181,8 @@ impl IPhysicalPlan for ColumnMutation {
 
             // Keep only table fields in their schema order. Mutation input may
             // carry derived UDF argument/result columns that must not be
-            // serialized back into the table.
+            // serialized back into the table. For a partial UPDATE that writes only column
+            // group files, the map holds only the fields it writes.
             let mut projection = field_id_to_schema_index.iter().collect::<Vec<_>>();
             projection.sort_by_key(|(field_id, _)| *field_id);
             let projection = projection
@@ -188,6 +205,20 @@ impl IPhysicalPlan for ColumnMutation {
             .build_table_by_table_info(&self.table_info, None)?;
         let table = FuseTable::try_from_table(table.as_ref())?;
 
+        if let Some(PartialUpdateWrite::ColumnGroup { fields }) = &self.partial_update {
+            return builder.main_pipeline.add_transform(|input, output| {
+                TransformSerializeBlock::try_create_for_column_group(
+                    builder.ctx.clone(),
+                    input,
+                    output,
+                    table,
+                    fields,
+                    self.table_meta_timestamps,
+                )?
+                .into_processor()
+            });
+        }
+
         let block_thresholds = table.get_block_thresholds();
         let cluster_stats_gen = if matches!(self.mutation_kind, MutationKind::Delete) {
             let input_schema = DataSchema::from(table.schema_with_stream()).into();
@@ -202,15 +233,28 @@ impl IPhysicalPlan for ColumnMutation {
         };
 
         builder.main_pipeline.add_transform(|input, output| {
-            let proc = TransformSerializeBlock::try_create(
-                builder.ctx.clone(),
-                input,
-                output,
-                table,
-                cluster_stats_gen.clone(),
-                self.mutation_kind,
-                self.table_meta_timestamps,
-            )?;
+            let proc = match &self.partial_update {
+                Some(PartialUpdateWrite::DualWrite { fields }) => {
+                    TransformSerializeBlock::try_create_for_dual_write(
+                        builder.ctx.clone(),
+                        input,
+                        output,
+                        table,
+                        cluster_stats_gen.clone(),
+                        fields,
+                        self.table_meta_timestamps,
+                    )?
+                }
+                _ => TransformSerializeBlock::try_create(
+                    builder.ctx.clone(),
+                    input,
+                    output,
+                    table,
+                    cluster_stats_gen.clone(),
+                    self.mutation_kind,
+                    self.table_meta_timestamps,
+                )?,
+            };
             proc.into_processor()
         })
     }

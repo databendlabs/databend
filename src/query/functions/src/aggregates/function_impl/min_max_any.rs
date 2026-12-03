@@ -51,6 +51,9 @@ use databend_common_expression::with_number_mapped_type;
 
 use super::AggregateRegistration;
 use super::adaptors::*;
+use super::arg_min_max::ExtremeRow;
+use super::arg_min_max::ExtremeValue;
+use super::arg_min_max::batch_extreme_row;
 use super::serialized_scalar_at;
 
 fn nullable_value_state(data_type: &DataType) -> bool {
@@ -172,7 +175,7 @@ where
 
 impl<T, const CMP_TYPE: u8> UnaryState<T, T> for MinMaxAnyState<T, CMP_TYPE>
 where
-    T: ValueType,
+    T: ExtremeValue,
     T::Scalar: BorshSerialize + BorshDeserialize,
     for<'a, 'b> T::ScalarRef<'a>: PartialOrd<T::ScalarRef<'b>>,
 {
@@ -202,6 +205,16 @@ where
         validity: Option<&Bitmap>,
         function_info: &Self::FunctionInfo,
     ) -> Result<()> {
+        if CMP_TYPE != TYPE_ANY {
+            match batch_extreme_row::<T, CMP_TYPE>(&values, validity) {
+                // SAFETY: the kernel returns a row of `values`.
+                ExtremeRow::Row(row) => {
+                    return self.add(unsafe { values.index_unchecked(row) }, function_info);
+                }
+                ExtremeRow::NoValidRow => return Ok(()),
+                ExtremeRow::Fallback => {}
+            }
+        }
         // Keep candidates borrowed until the batch winner is known.
         let choose = |current, value| {
             if should_change::<T, CMP_TYPE>(&current, &value) {
@@ -413,7 +426,7 @@ impl MinMaxAnyBuilder {
         need_manual_drop: bool,
     ) -> Result<AggregateCallRef>
     where
-        T: ValueType,
+        T: ExtremeValue,
         T::Scalar: BorshSerialize + BorshDeserialize,
         for<'a, 'b> T::ScalarRef<'a>: PartialOrd<T::ScalarRef<'b>>,
     {
@@ -445,7 +458,7 @@ where T: ValueType
 
 impl<T, const CMP_TYPE: u8> UnaryEval<T, T> for MinMaxAnyEval<T, CMP_TYPE>
 where
-    T: ValueType,
+    T: ExtremeValue,
     T::Scalar: BorshSerialize + BorshDeserialize,
     for<'a, 'b> T::ScalarRef<'a>: PartialOrd<T::ScalarRef<'b>>,
 {
@@ -573,6 +586,7 @@ fn need_manual_drop_state(data_type: &DataType) -> bool {
         | DataType::Decimal(_)
         | DataType::Timestamp
         | DataType::TimestampTz
+        | DataType::TimestampNtz
         | DataType::Date
         | DataType::Interval
         | DataType::Opaque(_)

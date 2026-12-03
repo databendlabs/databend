@@ -701,7 +701,7 @@ fn build_neighbor_row(
         return Ok(None);
     }
     let column_neighbors = parse_value(&serde_json::to_vec(&column_neighbors)?)
-        .map(|value| value.to_vec())
+        .and_then(|value| value.to_vec())
         .map_err(|error| {
             ErrorCode::Internal(format!(
                 "failed to encode lineage column neighbors: {error}"
@@ -716,7 +716,7 @@ fn build_neighbor_row(
     };
     Ok(Some(NeighborRow {
         direction,
-        object_domain: neighbor.object_type.as_str().to_string(),
+        object_domain: neighbor.display_type.as_str().to_string(),
         catalog,
         database,
         object_name: neighbor.name.clone(),

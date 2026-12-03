@@ -106,10 +106,9 @@ impl UserApiProvider {
         self.check_login(tenant, user_info, client_ip).await
     }
 
-    /// The user of a request that authenticates it and writes nothing back from it: a login, or
-    /// a request with a session token. The user may come from the watched copy, see `user` in
-    /// `cache.meta_service_caches`, and lag a change by the watch delay. A user with a password
-    /// policy is read from meta-service, so that its login failures are all counted.
+    /// Reads the user for login. The user may come from the watched copy (`user` in
+    /// `cache.meta_service_caches`) and lag a change by the watch delay. A user with a password
+    /// policy is read from meta-service so that its login failures are all counted.
     #[async_backtrace::framed]
     pub async fn get_auth_user(&self, tenant: &Tenant, user: UserIdentity) -> Result<UserInfo> {
         match self.configured_user_info(&user) {
@@ -141,19 +140,24 @@ impl UserApiProvider {
         user_info: UserInfo,
         client_ip: Option<&str>,
     ) -> Result<UserInfo> {
-        if let Some(disabled) = user_info.option.disabled() {
-            if *disabled {
-                return Err(ErrorCode::AuthenticateFailure(format!(
-                    "AuthenticateFailure: user {} is disabled. Not allowed to login",
-                    user_info.name
-                )));
-            }
-        }
+        Self::check_user_enabled(&user_info)?;
 
         if let Some(name) = user_info.option.network_policy() {
             self.enforce_network_policy(tenant, name, client_ip).await?;
         }
         Ok(user_info)
+    }
+
+    /// Fails if the user is disabled: on login, and before each query of a connection that
+    /// authenticated before the user was disabled.
+    pub fn check_user_enabled(user_info: &UserInfo) -> Result<()> {
+        if user_info.option.disabled() == Some(&true) {
+            return Err(ErrorCode::AuthenticateFailure(format!(
+                "AuthenticateFailure: user {} is disabled. Not allowed to login",
+                user_info.name
+            )));
+        }
+        Ok(())
     }
 
     pub async fn enforce_network_policy(

@@ -1,0 +1,61 @@
+# Read by an older query that does not know column groups. It reads the whole
+# block of each dual-write block and its statistics, so it sees the values the
+# partial UPDATE statements set, and pruning by statistics and Bloom filters agrees.
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM compat_dual_write_kept
+----
+300 87900 300
+
+query IITT
+SELECT id, a, s, c FROM compat_dual_write_kept WHERE id IN (0, 7, 8, 150, 287) ORDER BY id
+----
+0 1001 u0 c0
+7 1008 u7 c7
+8 9 s8 c8
+150 150 s150 c150
+287 1287 u287 c287
+
+query IT
+SELECT id, s FROM compat_dual_write_kept WHERE s = 'u287'
+----
+287 u287
+
+query I
+SELECT count(*) FROM compat_dual_write_kept WHERE s = 's287'
+----
+0
+
+query I
+SELECT id FROM compat_dual_write_kept WHERE a = 1001
+----
+0
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM compat_dual_write_rewritten
+----
+300 87900 300
+
+query IITT
+SELECT id, a, s, c FROM compat_dual_write_rewritten WHERE id IN (0, 7, 8, 150, 287) ORDER BY id
+----
+0 1001 u0 c0
+7 1008 u7 c7
+8 9 s8 c8
+150 150 s150 c150
+287 1287 u287 c287
+
+query IT
+SELECT id, s FROM compat_dual_write_rewritten WHERE s = 'u287'
+----
+287 u287
+
+query I
+SELECT count(*) FROM compat_dual_write_rewritten WHERE s = 's287'
+----
+0
+
+query I
+SELECT id FROM compat_dual_write_rewritten WHERE a = 1001
+----
+0

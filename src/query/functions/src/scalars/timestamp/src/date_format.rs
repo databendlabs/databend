@@ -21,6 +21,8 @@ use chrono::format::Item;
 use chrono::format::StrftimeItems;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::display::error_value;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::NullableType;
 use databend_common_expression::types::StringType;
@@ -32,7 +34,6 @@ use databend_common_expression::types::timestamp::timestamp_from_micros;
 use databend_common_expression::types::timestamp::timestamp_to_string;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
 use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
 
 /// PostgreSQL to strftime format specifier mappings
 ///
@@ -222,25 +223,22 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<TimestampType, StringType, StringType, _, _>(
         "to_string",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<TimestampType, StringType, NullableType<StringType>>(
+        try_vectorize_with_builder_2_arg::<TimestampType, StringType, NullableType<StringType>, _>(
             |micros, format, output, ctx| {
                 let ts = timestamp_from_micros(micros, &ctx.func_ctx.tz);
                 let format = prepare_format_string(format, &ctx.func_ctx.date_format_style);
                 let items = StrftimeItems::new(&format).collect::<Vec<_>>();
-                if items.iter().any(|item| matches!(item, Item::Error)) {
-                    ctx.set_error(output.len(), format!("{format} is invalid time format"));
+                let mut rendered = String::new();
+                if items.iter().any(|item| matches!(item, Item::Error))
+                    || write!(rendered, "{}", ts.format_with_items(items.iter())).is_err()
+                {
                     output.builder.commit_row();
                     output.validity.push(true);
-                } else {
-                    let mut rendered = String::new();
-                    if write!(rendered, "{}", ts.format_with_items(items.iter())).is_err() {
-                        ctx.set_error(output.len(), format!("{format} is invalid time format"));
-                        output.builder.commit_row();
-                    } else {
-                        output.builder.put_and_commit(rendered);
-                    }
-                    output.validity.push(true);
+                    return Err(format!("{} is invalid time format", error_value(&format)));
                 }
+                output.builder.put_and_commit(rendered);
+                output.validity.push(true);
+                Ok(())
             },
         ),
     );

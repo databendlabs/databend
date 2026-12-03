@@ -27,6 +27,8 @@ pub const FUSE_OPT_KEY_ENABLE_AUTO_VACUUM: &str = "enable_auto_vacuum";
 pub const FUSE_OPT_KEY_ENABLE_AUTO_ANALYZE: &str = "enable_auto_analyze";
 pub const FUSE_OPT_KEY_ENABLE_SEGMENT_ZONE_MAP: &str = "enable_segment_zone_map";
 pub const FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN: &str = "enable_virtual_column";
+/// Lets an eligible UPDATE write only the columns it changes, into a new column group file.
+pub const FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE: &str = "enable_partial_update";
 pub const FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS: &str =
     "virtual_column_max_direct_columns";
 pub const FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS: &str =
@@ -41,10 +43,23 @@ pub const FUSE_OPT_KEY_ATTACH_COLUMN_IDS: &str = "attach_column_ids";
 pub const FUSE_OPT_KEY_ENABLE_PARQUET_DICTIONARY: &str = "enable_parquet_dictionary";
 pub const FUSE_OPT_KEY_DATA_PAGE_ROWS: &str = "data_page_rows";
 pub const FUSE_OPT_KEY_DATA_PAGE_BYTES: &str = "data_page_bytes";
+/// Size limit of the dictionary page of a `String` column, beyond which the writer falls back to
+/// `DELTA_LENGTH_BYTE_ARRAY` pages for the rest of the column chunk. Such a page keeps the lengths
+/// of its values first, so that a scan that reads only the lengths of the values, as one for
+/// `WHERE c = ''` or `WHERE octet_length(c) > 0` does, decompresses only the start of a page.
+///
+/// A dictionary encodes a value once, so a column of a few thousand distinct values is smaller
+/// with one; the option is for columns where that is not worth the price of reading them whole.
+/// Unset keeps the limit of the other columns.
+pub const FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE: &str = "string_dictionary_page_size";
 /// Deprecated: kept only so old tables can unset this legacy option.
 pub const FUSE_OPT_KEY_ROW_AVG_DEPTH_THRESHOLD: &str = "row_avg_depth_threshold";
 
 pub const FUSE_TBL_BLOCK_PREFIX: &str = "_b";
+/// Column group files, which store some columns of a block. Binaries that predate this prefix
+/// do not list it, so their vacuum never removes a group file, which they cannot see in a
+/// segment.
+pub const FUSE_TBL_COLUMN_GROUP_PREFIX: &str = "_cg";
 pub const FUSE_TBL_BLOCK_INDEX_PREFIX: &str = "_i";
 pub const FUSE_TBL_XOR_BLOOM_INDEX_PREFIX: &str = "_i_b_v2";
 pub const FUSE_TBL_SEGMENT_PREFIX: &str = "_sg";

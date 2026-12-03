@@ -24,7 +24,6 @@ use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_NODE_ID;
 use databend_common_base::headers::HEADER_QUERY_CONTEXT;
 use databend_common_base::headers::HEADER_QUERY_ID;
-use databend_common_base::headers::HEADER_QUERY_TOKEN;
 use databend_common_base::headers::HEADER_STICKY;
 use databend_common_base::headers::HEADER_TENANT;
 use databend_common_base::headers::HEADER_VERSION;
@@ -34,14 +33,11 @@ use databend_common_catalog::session_type::SessionType;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_meta_app::principal::user_token::TokenType;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_metrics::http::metrics_incr_http_response_errors_count;
 use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::NodeInfo;
 use fastrace::func_name;
-use headers::Authorization;
-use headers::HeaderMapExt;
 use headers::authorization::Basic;
 use headers::authorization::Bearer;
 use headers::authorization::Credentials;
@@ -85,7 +81,6 @@ use crate::servers::http::v1::HttpQueryContext;
 use crate::servers::http::v1::HttpQueryManager;
 use crate::servers::http::v1::HttpSessionConf;
 use crate::servers::http::v1::QueryResponse;
-use crate::servers::http::v1::SessionClaim;
 use crate::servers::login_history::LoginEventType;
 use crate::servers::login_history::LoginHandler;
 use crate::servers::login_history::LoginHistory;
@@ -98,7 +93,6 @@ const TRACE_PARENT: &str = "traceparent";
 pub enum EndpointKind {
     Login,
     Logout,
-    Refresh,
     HeartBeat,
     StartQuery,
     PollQuery,
@@ -112,10 +106,6 @@ pub enum EndpointKind {
 }
 
 impl EndpointKind {
-    /// avoid the cost of get user from meta
-    pub fn need_user_info(&self) -> bool {
-        !matches!(self, EndpointKind::NoAuth | EndpointKind::PollQuery)
-    }
     pub fn may_need_sticky(&self) -> bool {
         matches!(
             self,
@@ -125,30 +115,6 @@ impl EndpointKind {
                 | EndpointKind::HeartBeat
                 | EndpointKind::Catalog
         )
-    }
-    pub fn require_databend_token_type(&self) -> Result<Option<TokenType>> {
-        match self {
-            EndpointKind::Verify | EndpointKind::NoAuth => Ok(None),
-            EndpointKind::Refresh => Ok(Some(TokenType::Refresh)),
-            EndpointKind::StartQuery
-            | EndpointKind::PollQuery
-            | EndpointKind::Logout
-            | EndpointKind::SystemInfo
-            | EndpointKind::HeartBeat
-            | EndpointKind::StreamingLoad
-            | EndpointKind::UploadToStage
-            | EndpointKind::Metadata
-            | EndpointKind::Catalog => {
-                if GlobalConfig::instance().query.common.management_mode {
-                    Ok(None)
-                } else {
-                    Ok(Some(TokenType::Session))
-                }
-            }
-            EndpointKind::Login => Err(ErrorCode::AuthenticateFailure(format!(
-                "Invalid token usage: databend token cannot be used for {self:?}",
-            ))),
-        }
     }
 }
 
@@ -216,47 +182,23 @@ fn get_credential(
         );
         return Err(ErrorCode::AuthenticateFailure(msg));
     }
-    let auth_methods: Vec<_> = req.headers().get_all(HEADER_AUTH_METHOD).iter().collect();
-    if auth_methods.len() > 1 {
+    let mut auth_methods = req.headers().get_all(HEADER_AUTH_METHOD).iter();
+    let is_keypair = auth_methods
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("keypair"));
+    if auth_methods.next().is_some() {
         return Err(ErrorCode::AuthenticateFailure(
             "Authentication error: multiple authentication methods provided",
         ));
     }
-    if auth_methods.first().is_some_and(|v| {
-        v.to_str()
-            .is_ok_and(|method| method.eq_ignore_ascii_case("query-token"))
-    }) {
-        if !matches!(endpoint_kind, EndpointKind::PollQuery) {
-            return Err(ErrorCode::AuthenticateFailure(
-                "Query tokens only authorize query state/page/final/kill requests",
-            ));
-        }
-        let query_id = req.raw_path_param("id").ok_or_else(|| {
-            ErrorCode::AuthenticateFailure("Missing query ID for query authentication")
-        })?;
-        let bearer = req
-            .headers()
-            .typed_get::<Authorization<Bearer>>()
-            .ok_or_else(|| {
-                ErrorCode::AuthenticateFailure("Query authentication requires a Bearer token")
-            })?;
-        return Ok(Credential::QueryToken {
-            query_id: query_id.to_string(),
-            token: bearer.token().to_string(),
-        });
-    }
     let client_ip = get_client_ip(req);
-    let is_keypair = req
-        .headers()
-        .get(databend_common_base::headers::HEADER_AUTH_METHOD)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("keypair"));
     if std_auth_headers.is_empty() {
         Err(ErrorCode::AuthenticateFailure(
             "Authentication error: no authorization header provided",
         ))
     } else {
-        get_credential_from_header(&std_auth_headers, client_ip, endpoint_kind, is_keypair)
+        get_credential_from_header(&std_auth_headers, client_ip, is_keypair)
     }
 }
 
@@ -265,26 +207,30 @@ fn get_credential(
 /// please note that when it comes with network policy, we need make sure the incoming
 /// traffic comes from a trustworthy proxy instance.
 fn get_client_ip(req: &Request) -> Option<String> {
-    let headers = ["X-Real-IP", "X-Forwarded-For", "CF-Connecting-IP"];
-    for &header in headers.iter() {
-        if let Some(value) = req.headers().get(header) {
-            if let Ok(mut ip_str) = value.to_str() {
-                if header == "X-Forwarded-For" {
-                    ip_str = ip_str.split(',').next().unwrap_or("");
-                }
-                return Some(ip_str.to_string());
-            }
+    get_proxy_client_ip(req.headers())
+        .map(str::to_owned)
+        .or_else(|| get_connection_ip(req))
+}
+
+fn get_proxy_client_ip(headers: &HeaderMap) -> Option<&str> {
+    for name in ["X-Real-IP", "X-Forwarded-For", "CF-Connecting-IP"] {
+        if let Some(ip) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            return if name == "X-Forwarded-For" {
+                ip.split(',').next()
+            } else {
+                Some(ip)
+            };
         }
     }
+    None
+}
 
-    // fallback to the connection's remote address, take care
-    let client_ip = match req.remote_addr().0 {
+fn get_connection_ip(req: &Request) -> Option<String> {
+    match req.remote_addr().0 {
         Addr::SocketAddr(addr) => Some(addr.ip().to_string()),
         Addr::Custom(..) => Some("127.0.0.1".to_string()),
         _ => None,
-    };
-
-    client_ip
+    }
 }
 
 fn network_policy_applies(session: &Session) -> bool {
@@ -316,7 +262,6 @@ fn decode_client_session(
 fn get_credential_from_header(
     std_auth_headers: &[&HeaderValue],
     client_ip: Option<String>,
-    endpoint_kind: EndpointKind,
     is_keypair: bool,
 ) -> Result<Credential> {
     let value = &std_auth_headers[0];
@@ -341,16 +286,7 @@ fn get_credential_from_header(
         match Bearer::decode(value) {
             Some(bearer) => {
                 let token = bearer.token().to_string();
-                if SessionClaim::is_databend_token(&token) {
-                    if let Some(t) = endpoint_kind.require_databend_token_type()? {
-                        if t != SessionClaim::get_type(&token)? {
-                            return Err(ErrorCode::AuthenticateFailure(
-                                "Authentication error: incorrect token type for this endpoint",
-                            ));
-                        }
-                    }
-                    Ok(Credential::DatabendToken { token })
-                } else if is_keypair {
+                if is_keypair {
                     Ok(Credential::KeyPair { token, client_ip })
                 } else {
                     Ok(Credential::Jwt { token, client_ip })
@@ -445,23 +381,14 @@ impl<E> HTTPSessionEndpoint<E> {
 
         let mut session = session_manager.create_session(SessionType::Dummy).await?;
 
-        let requested_tenant = req
-            .headers()
-            .get(HEADER_TENANT)
-            .map(|value| -> Result<Tenant> {
-                let name = value
-                    .to_str()
-                    .map_err(|_| ErrorCode::AuthenticateFailure("Invalid tenant header"))?;
-                Ok(Tenant::new_or_err(name, func_name!())?)
-            })
-            .transpose()?;
-        if let Some(tenant) = &requested_tenant {
-            session.set_current_tenant(tenant.clone())?;
+        if let Some(value) = req.headers().get(HEADER_TENANT) {
+            let name = value
+                .to_str()
+                .map_err(|_| ErrorCode::AuthenticateFailure("Invalid tenant header"))?;
+            session.set_current_tenant(Tenant::new_or_err(name, func_name!())?)?;
         }
         // Compute against the tenant requested before authentication: a follow-up
         // repeats the submission's request, not its resolved (e.g. JWT) tenant.
-        // Native session tokens are not bound: they are cheap to verify and
-        // must keep honoring explicit logout.
         let credential_binding = match (&credential, self.endpoint_kind) {
             (
                 Credential::Password { .. } | Credential::Jwt { .. } | Credential::KeyPair { .. },
@@ -500,59 +427,23 @@ impl<E> HTTPSessionEndpoint<E> {
             None => None,
         };
         let is_bound_query = bound_query.is_some();
-        let (user_name, authed_client_session_id, authenticated_query) =
-            if let Credential::QueryToken { query_id, token } = &credential {
-                // Retain exactly the object whose capability was verified. A
-                // second lookup here could bind authorization to a reused ID.
-                let manager = HttpQueryManager::instance();
-                let query = manager.get_query(query_id).ok_or_else(|| {
-                    ErrorCode::UnknownQuery(format!(
-                        "Query ID {query_id} not found on node {}",
-                        manager.server_info.id
-                    ))
-                })?;
-                if !query.query_token.verify(token) {
-                    return Err(ErrorCode::AuthenticateFailure("Invalid query token"));
-                }
-                session.set_current_tenant(query.owner_tenant.clone())?;
-                (
-                    query.user_name.clone(),
-                    query.client_session_id.clone(),
-                    Some(query),
-                )
-            } else if let Some(query) = bound_query {
-                // The submitter repeating its own credential keeps access to this
-                // query even if the credential has since expired or changed. On a
-                // mismatch, fall through to ordinary authentication instead.
-                session.set_current_tenant(query.owner_tenant.clone())?;
-                (query.user_name.clone(), None, Some(query))
+        let (user_name, authenticated_query) = if let Some(query) = bound_query {
+            // Repeating the submission credential grants access to this query
+            // even if the credential has since expired or changed.
+            session.set_current_tenant(query.owner_tenant.clone())?;
+            (query.user_name.clone(), Some(query))
+        } else {
+            let user_name = self.auth_manager.auth(&mut session, &credential).await?;
+            let query = if matches!(self.endpoint_kind, EndpointKind::PollQuery) {
+                req.raw_path_param("id")
+                    .and_then(|id| HttpQueryManager::instance().get_query(id))
             } else {
-                let (user_name, client_session_id) = self
-                    .auth_manager
-                    .auth(
-                        &mut session,
-                        &credential,
-                        self.endpoint_kind.need_user_info(),
-                    )
-                    .await?;
-                let query = if matches!(self.endpoint_kind, EndpointKind::PollQuery) {
-                    req.raw_path_param("id")
-                        .and_then(|id| HttpQueryManager::instance().get_query(id))
-                } else {
-                    None
-                };
-                (user_name, client_session_id, query)
+                None
             };
+            (user_name, query)
+        };
         login_history.user_name = user_name.clone();
         let authenticated_tenant = session.get_current_tenant();
-        if matches!(&credential, Credential::QueryToken { .. })
-            && GlobalConfig::instance().query.common.management_mode
-            && requested_tenant.is_some_and(|tenant| tenant != authenticated_tenant)
-        {
-            return Err(ErrorCode::AuthenticateFailure(
-                "Query token tenant mismatch",
-            ));
-        }
 
         let mut client_session = match decoded_client_session {
             Some(client_session) => client_session,
@@ -566,14 +457,6 @@ impl<E> HTTPSessionEndpoint<E> {
             );
         }
 
-        if let (Some(id1), Some(c)) = (&authed_client_session_id, &client_session) {
-            if *id1 != c.header.id {
-                return Err(ErrorCode::AuthenticateFailure(format!(
-                    "Session ID mismatch: token session ID '{}' does not match header session ID '{}'",
-                    id1, c.header.id
-                )));
-            }
-        }
         login_history.disable_write = false;
         if let Some(s) = &mut client_session {
             let sid = s.header.id.clone();
@@ -586,11 +469,8 @@ impl<E> HTTPSessionEndpoint<E> {
                 //     log every request, which can be distinguished by `session_id = ''`
                 login_history.disable_write = true;
             }
-            // Query-scoped authorization must not renew a client session.
-            if ClientSessionType::IDOnly != s.typ
-                && !matches!(&credential, Credential::QueryToken { .. })
-                && !is_bound_query
-            {
+            // A bound follow-up must not renew a client session.
+            if ClientSessionType::IDOnly != s.typ && !is_bound_query {
                 s.try_refresh_state(session.get_current_tenant(), &user_name, req.cookie())
                     .await?;
             }
@@ -658,6 +538,15 @@ async fn forward_request(mut req: Request, node: Arc<NodeInfo>) -> PoemResult<Re
     let body = req.take_body().into_bytes().await?;
     let mut headers = req.headers().clone();
     headers.remove(http::header::HOST);
+    // Without a proxy IP, the peer must use the client's address, not ours.
+    if get_proxy_client_ip(&headers).is_none()
+        && let Some(client_ip) = get_connection_ip(&req)
+    {
+        headers.insert(
+            "x-real-ip",
+            HeaderValue::from_str(&client_ip).map_err(poem::error::BadRequest)?,
+        );
+    }
     forward_request_with_body(
         node,
         &req.uri().to_string(),
@@ -716,10 +605,6 @@ pub async fn forward_request_with_body<T: Into<reqwest::Body>>(
     let headers_ref = poem_resp.headers_mut();
     for (key, value) in headers.iter() {
         headers_ref.insert(key, value.to_owned());
-    }
-    // Sensitivity is an in-memory flag, not part of the forwarded HTTP headers.
-    if let Some(token) = headers_ref.get_mut(HEADER_QUERY_TOKEN) {
-        token.set_sensitive(true);
     }
     Ok(poem_resp)
 }
@@ -944,13 +829,7 @@ impl<E: Endpoint> Endpoint for HTTPSessionEndpoint<E> {
                         r
                     })
                 }
-                Err(err) => Ok(auth_error_response(
-                    self.endpoint_kind,
-                    err,
-                    &mut login_history,
-                    &req,
-                    &headers,
-                )),
+                Err(err) => Ok(auth_error_response(err, &mut login_history, &req, &headers)),
             }
         })
         .await
@@ -958,23 +837,11 @@ impl<E: Endpoint> Endpoint for HTTPSessionEndpoint<E> {
 }
 
 fn auth_error_response(
-    endpoint_kind: EndpointKind,
     err: ErrorCode,
     login_history: &mut LoginHistory,
     req: &Request,
     headers: &HeaderMap,
 ) -> Response {
-    if err.code() == ErrorCode::UNKNOWN_QUERY && matches!(endpoint_kind, EndpointKind::PollQuery) {
-        // Query-state loss is not an authentication failure. Keep it out of
-        // the security audit log, just like a handler-side query-not-found.
-        info!(
-            "Query state unavailable: {} {}, error={err}",
-            req.method(),
-            req.uri()
-        );
-        return HttpErrorCode::new(err, StatusCode::NOT_FOUND).as_response();
-    }
-
     login_history.event_type = LoginEventType::LoginFailed;
     login_history.error_message = err.to_string();
     login_history.write_to_log();
@@ -1001,7 +868,6 @@ pub fn sanitize_request_headers(headers: &poem::http::HeaderMap) -> HashMap<Stri
     let sensitive_headers = [
         "authorization",
         "proxy-authorization",
-        "x-databend-query-token",
         "cookie",
         "x-clickhouse-key",
         // May contain a credential-bearing SQL statement, even when the
@@ -1058,25 +924,24 @@ pub async fn json_response<E: Endpoint>(next: E, req: Request) -> PoemResult<Res
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use databend_common_base::headers::HEADER_QUERY_ID;
-    use databend_common_base::headers::HEADER_QUERY_TOKEN;
     use databend_common_exception::ErrorCode;
     use databend_meta_client::types::NodeInfo;
     use poem::Request;
+    use poem::Server;
+    use poem::endpoint::make;
     use poem::http::HeaderMap;
-    use poem::http::HeaderValue;
-    use poem::http::Method;
     use poem::http::StatusCode;
+    use poem::listener::TcpAcceptor;
+    use tokio::net::TcpListener;
     use wiremock::Mock;
     use wiremock::MockServer;
     use wiremock::ResponseTemplate;
-    use wiremock::matchers::method;
     use wiremock::matchers::path;
 
-    use super::EndpointKind;
     use super::auth_error_response;
-    use super::forward_request_with_body;
+    use super::forward_request;
     use crate::servers::http::middleware::session::get_client_ip;
     use crate::servers::http::middleware::session::get_request_info;
     use crate::servers::http::middleware::session::sanitize_request_headers;
@@ -1085,75 +950,47 @@ mod tests {
     use crate::test_kits::TestFixture;
 
     #[tokio::test(flavor = "current_thread")]
-    async fn test_forwarded_query_token_is_sensitive() -> anyhow::Result<()> {
+    async fn test_forward_request_preserves_client_ip() -> anyhow::Result<()> {
         let _fixture = TestFixture::setup().await?;
-        let server = MockServer::start().await;
-        let node = Arc::new(NodeInfo {
-            http_address: server.address().to_string(),
-            ..Default::default()
-        });
-        for with_token in [true, false] {
-            let mut template = ResponseTemplate::new(202)
-                .insert_header(HEADER_QUERY_ID, "forwarded-query")
-                .insert_header("cache-control", "no-store")
-                .set_body_string("forwarded body");
-            if with_token {
-                let mut token = HeaderValue::from_static("forwarded-query-token-secret");
-                token.set_sensitive(true);
-                template = template.insert_header(HEADER_QUERY_TOKEN, token);
-            }
-            let _mock = Mock::given(method("POST"))
-                .and(path("/v1/query"))
-                .respond_with(template)
-                .expect(1)
-                .mount_as_scoped(&server)
-                .await;
-            // Exercise the actual HTTP hop: received headers do not inherit
-            // the target node's in-memory sensitive flag.
-            let response = forward_request_with_body(
-                node.clone(),
-                "/query",
-                "submitted body",
-                Method::POST,
-                HeaderMap::new(),
-            )
-            .await?;
-            assert_eq!(response.status(), StatusCode::ACCEPTED);
-            assert_eq!(response.headers()[HEADER_QUERY_ID], "forwarded-query");
-            assert!(!response.headers()[HEADER_QUERY_ID].is_sensitive());
-            assert_eq!(response.headers()["cache-control"], "no-store");
-            if with_token {
-                let token = &response.headers()[HEADER_QUERY_TOKEN];
-                assert!(token.is_sensitive());
-                assert_eq!(token.to_str()?, "forwarded-query-token-secret");
-                assert!(
-                    !format!("{:?}", response.headers()).contains("forwarded-query-token-secret")
-                );
-            } else {
-                assert!(response.headers().get(HEADER_QUERY_TOKEN).is_none());
-            }
-            assert_eq!(response.into_body().into_string().await?, "forwarded body");
-        }
-        Ok(())
-    }
+        let peer = MockServer::start().await;
+        Mock::given(path("/v1/query"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&peer)
+            .await;
+        let node = Arc::new(NodeInfo::create(
+            "forward-peer".to_string(),
+            String::new(),
+            peer.address().to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ));
 
-    #[test]
-    fn test_missing_query_does_not_record_login_failure() {
-        let req = Request::builder()
-            .uri("/v1/query/missing/page/1".parse().unwrap())
-            .finish();
-        let mut history = LoginHistory::new();
-        assert!(!history.disable_write);
-        let before = serde_json::to_value(&history).unwrap();
-        let response = auth_error_response(
-            EndpointKind::PollQuery,
-            ErrorCode::UnknownQuery("Query ID missing not found on node test"),
-            &mut history,
-            &req,
-            req.headers(),
-        );
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(serde_json::to_value(&history).unwrap(), before);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/query", listener.local_addr()?);
+        let server = Server::new_with_acceptor(TcpAcceptor::from_tokio(listener)?);
+        let endpoint = make(move |req| forward_request(req, node.clone()));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let proxy_ips = "192.0.2.1, 198.51.100.1";
+        tokio::select! {
+            result = server.run(endpoint) => anyhow::bail!("ingress server exited: {result:?}"),
+            result = async {
+                client.get(&url).send().await?.error_for_status()?;
+                client.get(&url).header("x-forwarded-for", proxy_ips).send().await?.error_for_status()?;
+                Ok::<_, reqwest::Error>(())
+            } => result?,
+        }
+
+        let requests = peer.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].headers["x-real-ip"], "127.0.0.1");
+        assert!(!requests[1].headers.contains_key("x-real-ip"));
+        assert_eq!(requests[1].headers["x-forwarded-for"], proxy_ips);
+        Ok(())
     }
 
     #[test]
@@ -1161,26 +998,14 @@ mod tests {
         let req = Request::builder()
             .uri("/v1/query/existing/page/1".parse().unwrap())
             .finish();
-        for (kind, err, expected_status) in [
-            (
-                EndpointKind::PollQuery,
-                ErrorCode::AuthenticateFailure("Invalid query token"),
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                EndpointKind::StartQuery,
-                ErrorCode::UnknownQuery("not a poll request"),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-        ] {
-            let mut history = LoginHistory::new();
-            let message = err.to_string();
-            let response = auth_error_response(kind, err, &mut history, &req, req.headers());
-            assert_eq!(response.status(), expected_status);
-            assert!(matches!(history.event_type, LoginEventType::LoginFailed));
-            assert_eq!(history.error_message, message);
-            assert!(!history.disable_write);
-        }
+        let mut history = LoginHistory::new();
+        let err = ErrorCode::AuthenticateFailure("Incorrect password");
+        let message = err.to_string();
+        let response = auth_error_response(err, &mut history, &req, req.headers());
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(matches!(history.event_type, LoginEventType::LoginFailed));
+        assert_eq!(history.error_message, message);
+        assert!(!history.disable_write);
     }
 
     #[test]
@@ -1218,20 +1043,12 @@ mod tests {
         headers.insert("authorization", "Bearer secret".parse().unwrap());
         headers.insert("cookie", "session=secret".parse().unwrap());
         headers.insert("x-clickhouse-key", "secret-key".parse().unwrap());
-        headers.insert(
-            "x-databend-query-token",
-            "secret-query-token".parse().unwrap(),
-        );
         headers.insert("x-clickhouse-user", "databend".parse().unwrap());
 
         let sanitized = sanitize_request_headers(&headers);
 
         assert_eq!(sanitized.get("authorization"), Some(&"******".to_string()));
         assert_eq!(sanitized.get("cookie"), Some(&"******".to_string()));
-        assert_eq!(
-            sanitized.get("x-databend-query-token"),
-            Some(&"******".to_string())
-        );
         assert_eq!(
             sanitized.get("x-clickhouse-key"),
             Some(&"******".to_string())

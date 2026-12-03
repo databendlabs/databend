@@ -766,6 +766,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_materialized_view_rewrite")? != 0)
     }
 
+    pub fn get_enable_partial_update_dual_write(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partial_update_dual_write")? != 0)
+    }
+
     pub fn get_enable_compact_after_write(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_compact_after_write")? != 0)
     }
@@ -817,6 +821,10 @@ impl Settings {
 
     pub fn get_enable_recluster_multiway_merge(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
+    }
+
+    pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
+        self.try_get_u64("recluster_depth_reduction")
     }
 
     pub fn set_recluster_block_size(&self, val: u64) -> Result<()> {
@@ -935,6 +943,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_auto_detect_datetime_format")? != 0)
     }
 
+    pub fn get_enable_timestamp_ntz(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_timestamp_ntz")? != 0)
+    }
+
     pub fn get_enable_dst_hour_fix(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_dst_hour_fix")? != 0)
     }
@@ -964,10 +976,6 @@ impl Settings {
 
     pub fn get_idle_transaction_timeout_secs(&self) -> Result<u64> {
         self.try_get_u64("idle_transaction_timeout_secs")
-    }
-
-    pub fn get_use_legacy_query_executor(&self) -> Result<bool> {
-        Ok(self.try_get_u64("use_legacy_query_executor")? == 1)
     }
 
     pub fn get_enable_decimal_sum_widening(&self) -> Result<bool> {
@@ -1098,6 +1106,10 @@ impl Settings {
 
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_pruning")? == 1)
+    }
+
+    pub fn get_enable_partition_cache_affinity(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partition_cache_affinity")? == 1)
     }
 
     pub fn get_enable_segment_zone_map(&self) -> Result<bool> {

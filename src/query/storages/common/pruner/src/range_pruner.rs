@@ -35,6 +35,9 @@ use crate::ProjectedVirtualSegmentSchema;
 
 pub struct RangeIndexInput<'a> {
     pub col_stats: &'a StatisticsOfColumns,
+    /// Number of rows `col_stats` covers, when the source knows it. A column
+    /// is known to hold no values only when its null count equals it.
+    pub row_count: Option<u64>,
     pub spatial_stats: Option<&'a StatisticsOfSpatialColumns>,
     /// Range statistics of direct virtual columns referenced by filters or TopN.
     pub virtual_col_stats: Option<VirtualColumnStatsOfNames>,
@@ -43,21 +46,30 @@ pub struct RangeIndexInput<'a> {
 impl<'a> RangeIndexInput<'a> {
     pub fn new(
         col_stats: &'a StatisticsOfColumns,
+        row_count: u64,
         spatial_stats: Option<&'a StatisticsOfSpatialColumns>,
     ) -> Self {
         Self {
             col_stats,
+            row_count: Some(row_count),
             spatial_stats,
             virtual_col_stats: None,
         }
     }
 
+    /// Statistics whose row count is unknown.
     pub fn from_columns(col_stats: &'a StatisticsOfColumns) -> Self {
         Self {
             col_stats,
+            row_count: None,
             spatial_stats: None,
             virtual_col_stats: None,
         }
+    }
+
+    pub fn with_row_count(mut self, row_count: Option<u64>) -> Self {
+        self.row_count = row_count;
+        self
     }
 
     pub fn from_block_meta(
@@ -67,6 +79,7 @@ impl<'a> RangeIndexInput<'a> {
     ) -> Self {
         Self {
             col_stats: &block_meta.col_stats,
+            row_count: Some(block_meta.row_count),
             spatial_stats: block_meta.spatial_stats.as_ref(),
             virtual_col_stats: build_virtual_col_stats(
                 block_meta,
@@ -143,47 +156,69 @@ fn build_virtual_col_stats(
     (!stats.is_empty()).then_some(stats)
 }
 
+/// What the statistics of a segment or block show of a filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeResult {
+    /// The filter is false for every row: the target is pruned.
+    Drop,
+    /// The filter may be true for some rows.
+    KeepSome,
+    /// The filter is true for every row.
+    KeepAll,
+}
+
 pub trait RangePruner {
+    /// What the statistics show of the filter. `KeepSome` when they show nothing.
+    fn evaluate(
+        &self,
+        input: &RangeIndexInput,
+        metas: Option<&HashMap<ColumnId, ColumnMeta>>,
+    ) -> RangeResult;
+
     // returns true, if target should NOT be pruned (false positive allowed)
     fn should_keep(
         &self,
         input: &RangeIndexInput,
         metas: Option<&HashMap<ColumnId, ColumnMeta>>,
-    ) -> bool;
+    ) -> bool {
+        self.evaluate(input, metas) != RangeResult::Drop
+    }
 }
 
+/// The pruner without a filter.
 struct KeepTrue;
 
 impl RangePruner for KeepTrue {
-    fn should_keep(
+    fn evaluate(
         &self,
         _input: &RangeIndexInput,
         _metas: Option<&HashMap<ColumnId, ColumnMeta>>,
-    ) -> bool {
-        true
+    ) -> RangeResult {
+        RangeResult::KeepSome
     }
 }
 
 struct KeepFalse;
 
 impl RangePruner for KeepFalse {
-    fn should_keep(
+    fn evaluate(
         &self,
         _input: &RangeIndexInput,
         _metas: Option<&HashMap<ColumnId, ColumnMeta>>,
-    ) -> bool {
-        false
+    ) -> RangeResult {
+        RangeResult::Drop
     }
 }
 
 impl RangePruner for RangeIndex {
-    fn should_keep(
+    fn evaluate(
         &self,
         input: &RangeIndexInput,
         metas: Option<&HashMap<ColumnId, ColumnMeta>>,
-    ) -> bool {
-        let apply = self.apply(
+    ) -> RangeResult {
+        let fold = self.fold(
             input.col_stats,
+            input.row_count,
             input.spatial_stats,
             input.virtual_col_stats.as_ref(),
             |k| {
@@ -195,12 +230,14 @@ impl RangePruner for RangeIndex {
             },
         );
 
-        match apply {
-            Ok(r) => r,
+        match fold {
+            Ok(Some(false)) => RangeResult::Drop,
+            Ok(Some(true)) => RangeResult::KeepAll,
+            Ok(None) => RangeResult::KeepSome,
             Err(e) => {
                 // swallow exceptions intentionally, corrupted index should not prevent execution
                 warn!("failed to range filter, returning true. {}", e);
-                true
+                RangeResult::KeepSome
             }
         }
     }
