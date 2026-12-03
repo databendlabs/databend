@@ -16,6 +16,7 @@ use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use databend_common_exception::Result;
+use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Scalar;
@@ -24,10 +25,12 @@ use databend_common_sql::plans::Plan;
 use databend_common_sql::resolve_context_values;
 use databend_common_version::BUILD_INFO;
 use databend_query::sessions::TableContextCluster;
+use databend_query::sessions::TableContextVariables;
 use databend_query::test_kits::ClusterDescriptor;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_query;
 use futures_util::TryStreamExt;
+use itertools::Itertools;
 
 /// Plans `sql` on a cluster of `nodes`, the first of them local, and tells whether the plan is
 /// distributed.
@@ -126,5 +129,24 @@ async fn test_every_context_dependency_resolves() -> Result<()> {
     let ctx = fixture.new_query_ctx().await?;
     let values = resolve_context_values(ctx.as_ref(), ContextDeps::all()).await?;
     assert_eq!(values.len(), ContextDeps::all().len());
+    Ok(())
+}
+
+// Session variables of the same digits but distinct types key the caches apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_variables_key_values_by_type() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let mut keys = Vec::new();
+    for value in [
+        Scalar::Date(19000),
+        Scalar::Timestamp(19000),
+        Scalar::Number(19000i32.into()),
+        Scalar::String("19000".to_string()),
+    ] {
+        let ctx = fixture.new_query_ctx().await?;
+        ctx.set_variable("v".to_string(), value);
+        keys.extend(resolve_context_values(ctx.as_ref(), ContextDep::Variables.into()).await?);
+    }
+    assert_eq!(keys.iter().unique().count(), keys.len(), "{keys:?}");
     Ok(())
 }

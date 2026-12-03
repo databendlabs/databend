@@ -46,12 +46,16 @@ async fn resolve_context_value(ctx: &dyn TableContext, dep: ContextDep) -> Resul
         ContextDep::ConnectionId => ctx.get_connection_id(),
         ContextDep::ClientSessionId => ctx.get_current_client_session_id().unwrap_or_default(),
         ContextDep::Variables => {
-            // The debug form tells the type of each value, e.g. a date from its text, and
-            // escapes strings, so that distinct variables get distinct values.
+            // Each value with its type, so that a date and a string or a number of the same
+            // text get distinct keys. The debug form escapes strings.
             let variables = ctx
                 .get_all_variables()
                 .into_iter()
                 .sorted_by(|a, b| a.0.cmp(&b.0))
+                .map(|(name, value)| {
+                    let data_type = value.as_ref().infer_data_type().to_string();
+                    (name, data_type, value)
+                })
                 .collect::<Vec<_>>();
             format!("{variables:?}")
         }
