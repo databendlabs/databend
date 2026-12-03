@@ -170,8 +170,10 @@ select id from t_column_oriented where a[1] = 5 and m['k'] = 5;
 ----
 2
 
-# A longer upper bound must survive compaction and remain safe for MAX, TopN,
-# and the range checks that REPLACE uses to find conflicts.
+# No string of four characters is an upper bound of a value that starts with
+# four U+10FFFF. The max is then stored as NULL, an unknown upper bound, and
+# the min and the null count are kept. It must survive compaction and remain
+# safe for MAX, TopN, and the range checks that REPLACE uses to find conflicts.
 statement ok
 create table t_string(id int not null, s string stats_truncate_len 4);
 
@@ -183,6 +185,17 @@ insert into t_string values (2, 'a');
 
 statement ok
 insert into t_string values (3, null);
+
+# f48fbfbf is U+10FFFF encoded as UTF-8.
+query TTT
+select to_hex(statistics:min::string), statistics:max, statistics:null_count
+from fuse_block_statistics('db_column_statistics_null_bounds', 't_string')
+where column_name = 's'
+order by to_hex(statistics:min::string) nulls last;
+----
+61 "a" 0
+f48fbfbff48fbfbff48fbfbff48fbfbf null 0
+NULL null 1
 
 statement ok
 optimize table t_string compact segment;
@@ -207,6 +220,11 @@ select max(s) = concat(repeat(char(0x10FFFF), 4), 'z-tail') from t_string;
 ----
 1
 
+query B
+select min(s) = 'a' from t_string;
+----
+1
+
 query I
 select id from t_string order by s desc nulls last limit 1;
 ----
@@ -223,6 +241,55 @@ select id from t_string order by id;
 ----
 3
 9
+
+# Null bounds alone do not show that every row is NULL. The summary of the
+# compacted segment has null bounds for `k`, from the block of the NULL row,
+# but does not cover the block written before `k` was added, whose row reads
+# as the default.
+statement ok
+create table t_added(id int not null);
+
+statement ok
+insert into t_added values (1);
+
+statement ok
+alter table t_added add column k int null default 7;
+
+statement ok
+insert into t_added values (2, null);
+
+statement ok
+optimize table t_added compact segment;
+
+query I
+select id from t_added where k = 7;
+----
+1
+
+query I
+select id from t_added where k is not null;
+----
+1
+
+query I
+select id from t_added where k is null;
+----
+2
+
+query II
+select min(k), max(k) from t_added;
+----
+7 7
+
+# REPLACE finds the row that reads as the default.
+statement ok
+replace into t_added on (k) values (99, 7);
+
+query II
+select id, k from t_added order by id;
+----
+2 NULL
+99 7
 
 statement ok
 drop database db_column_statistics_null_bounds;
