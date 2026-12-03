@@ -410,20 +410,24 @@ impl VectorIndexPruner {
                     let mode = block_modes
                         .as_ref()
                         .map(|block_modes| &block_modes[block_idx]);
-                    if let Some(BlockSearchMode::BruteForce(rows)) = mode {
-                        let mut scores = reader
-                            .generate_scores(row_count, &location, Some(rows))
-                            .await?;
-                        if !keep_ties && scores.len() > candidate_limit {
-                            scores.sort_by(|a, b| a.score.total_cmp(&b.score));
-                            scores.truncate(candidate_limit);
-                        }
-                        return Ok(scores);
-                    }
                     let rows = mode.and_then(BlockSearchMode::rows);
-                    reader
-                        .prune(candidate_limit, keep_ties, row_count, &location, rows)
-                        .await
+                    if !matches!(mode, Some(BlockSearchMode::BruteForce(_))) {
+                        let found = reader
+                            .prune(candidate_limit, keep_ties, row_count, &location, rows)
+                            .await?;
+                        // A filtered search may find fewer than `candidate_limit` rows
+                        // although more pass. The rows it misses would be output with
+                        // the placeholder score: score them all instead.
+                        if rows.is_none() || found.len() >= candidate_limit {
+                            return Ok(found);
+                        }
+                    }
+                    let mut scores = reader.generate_scores(row_count, &location, rows).await?;
+                    if !keep_ties && scores.len() > candidate_limit {
+                        scores.sort_by(|a, b| a.score.total_cmp(&b.score));
+                        scores.truncate(candidate_limit);
+                    }
+                    Ok(scores)
                 }
             })
             .await?;
@@ -923,7 +927,8 @@ const MIN_GRAPH_SEARCH_ROWS: usize = 1000;
 enum BlockSearchMode {
     /// Every row passes.
     Unfiltered,
-    /// Graph search skipping the rows that fail.
+    /// Graph search skipping the rows that fail; scored row by row when it finds
+    /// fewer than the candidates.
     Graph(Bitmap),
     /// Few rows pass: scored row by row.
     BruteForce(Bitmap),

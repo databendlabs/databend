@@ -803,6 +803,42 @@ SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM
 2
 11
 
+# A block passing more than `MIN_GRAPH_SEARCH_ROWS` rows, and more than
+# `ACORN_MAX_SELECTIVITY` of them, takes the plain filtered search. On a line,
+# the graph links a row mostly to its adjacent rows, which `id % 2 = 1` rejects:
+# the search stops near its entry point, and the block is scored row by row.
+statement ok
+CREATE TABLE t_filter_graph(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+SET max_threads = 1
+
+statement ok
+INSERT INTO t_filter_graph SELECT number, [number,0,0,0]::Vector(4) FROM numbers(3000)
+
+statement ok
+UNSET max_threads
+
+query II
+SELECT block_count, row_count FROM fuse_snapshot('test_vector_index', 't_filter_graph')
+----
+1 3000
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter_graph WHERE id % 2 = 1 ORDER BY d LIMIT 10)
+----
+1
+3
+5
+7
+9
+11
+13
+15
+17
+19
+
 statement ok
 use default
 
