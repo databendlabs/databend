@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::CaptureLogSettings;
+use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::MemStat;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
@@ -28,6 +29,7 @@ use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_exception::ResultExt;
 use databend_common_expression::DataBlock;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
@@ -225,10 +227,10 @@ impl GlobalHistoryLog {
         tracking_payload.mem_stat = Some(MemStat::create(format!("Query-{}", query_id)));
         // prevent log table from logging its own logs
         tracking_payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
-        tracking_payload
-            .tracking(self.do_execute(sql, query_id))
-            .await?;
-        Ok(())
+        CatchUnwindFuture::create(tracking_payload.tracking(self.do_execute(sql, query_id)))
+            .await
+            .with_context(|| "history table SQL panicked")
+            .flatten()
     }
 
     async fn do_execute(&self, sql: &str, query_id: String) -> Result<()> {
