@@ -51,6 +51,7 @@ use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::columns::TransformAddStreamColumns;
 use databend_common_sql::BaseTableColumn;
 use databend_common_sql::ColumnEntry;
+use databend_common_sql::ColumnSet;
 use databend_common_sql::IndexType;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::StreamContext;
@@ -90,6 +91,10 @@ pub struct MutationSource {
     pub source_filter: Option<RemoteExpr<String>>,
     /// The columns of the filters, as fields of the table.
     pub read_partition_fields: Vec<FieldIndex>,
+    /// The fields of `schema_with_stream()` a partial UPDATE reads, sorted. `None` reads every
+    /// column.
+    #[serde(default)]
+    pub read_columns: Option<Vec<FieldIndex>>,
     pub truncate_table: bool,
 
     pub partitions: Partitions,
@@ -135,6 +140,7 @@ impl IPhysicalPlan for MutationSource {
             input_type: self.input_type.clone(),
             source_filter: self.source_filter.clone(),
             read_partition_fields: self.read_partition_fields.clone(),
+            read_columns: self.read_columns.clone(),
             truncate_table: self.truncate_table,
             partitions: self.partitions.clone(),
             statistics: self.statistics.clone(),
@@ -237,19 +243,31 @@ impl IPhysicalPlan for MutationSource {
             builder.ctx.clone(),
             filter,
             col_indices,
+            self.read_columns.clone(),
             &mut builder.main_pipeline,
             mutation_action,
             partition_receiver,
         )?;
 
         if table.change_tracking_enabled() {
-            let stream_ctx = StreamContext::try_create(
-                builder.ctx.get_function_context()?,
-                table.schema_with_stream(),
-                table.get_table_info().ident.seq,
-                is_delete,
-                update_mutation_with_filter,
-            )?;
+            let func_ctx = builder.ctx.get_function_context()?;
+            let table_version = table.get_table_info().ident.seq;
+            let stream_ctx = match &self.read_columns {
+                Some(read_columns) => StreamContext::try_create_with_input_schema(
+                    func_ctx,
+                    &table.schema_with_stream().project(read_columns),
+                    table_version,
+                    is_delete,
+                    update_mutation_with_filter,
+                )?,
+                None => StreamContext::try_create(
+                    func_ctx,
+                    table.schema_with_stream(),
+                    table_version,
+                    is_delete,
+                    update_mutation_with_filter,
+                )?,
+            };
             builder
                 .main_pipeline
                 .add_transformer(|| TransformAddStreamColumns::new(stream_ctx.clone()));
@@ -263,6 +281,7 @@ impl PhysicalPlanBuilder {
     pub async fn build_mutation_source(
         &mut self,
         mutation_source: &databend_common_sql::plans::MutationSource,
+        required: ColumnSet,
     ) -> Result<PhysicalPlan> {
         let all_predicates: Vec<ScalarExpr> = mutation_source
             .secure_predicates
@@ -288,6 +307,8 @@ impl PhysicalPlanBuilder {
         };
         let mutation_info = self.mutation_build_info.as_ref().unwrap();
 
+        // A partial UPDATE reads only the columns it reads or writes.
+        let partial_update = mutation_info.partial_update;
         let metadata = self.metadata.read();
         // The symbols of the columns are not their positions in the table: the fields of a
         // tuple are columns too, and the source reads the tuple they belong to.
@@ -347,10 +368,26 @@ impl PhysicalPlanBuilder {
             let column = metadata.column(*column_index);
             // Ignore virtual computed columns.
             if let Ok(column_id) = mutation_source.schema.index_of(&column.name()) {
+                // A partial UPDATE reads the columns it reads or writes, and the columns of the
+                // filters, which for a field of a tuple is the whole tuple.
+                if partial_update
+                    && !required.contains(column_index)
+                    && !read_partition_fields.contains(&column_id)
+                {
+                    continue;
+                }
                 fields.push((column.name(), *column_index, column_id));
             }
         }
         fields.sort_by_key(|(_, _, id)| *id);
+        // `mutation_source.schema` lacks only the virtual computed columns of
+        // `schema_with_stream()`, which a table that takes partial updates does not have.
+        let read_columns = partial_update.then(|| {
+            fields
+                .iter()
+                .map(|(_, _, field_index)| *field_index)
+                .collect::<Vec<_>>()
+        });
 
         let mut fields = fields
             .into_iter()
@@ -381,6 +418,7 @@ impl PhysicalPlanBuilder {
             input_type: mutation_source.mutation_type.clone(),
             source_filter,
             read_partition_fields: read_partition_fields.into_iter().collect(),
+            read_columns,
             truncate_table,
             meta: PhysicalPlanMeta::new("MutationSource"),
             partitions: mutation_info.partitions.clone(),

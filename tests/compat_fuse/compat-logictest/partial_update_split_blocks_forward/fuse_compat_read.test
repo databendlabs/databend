@@ -1,0 +1,14 @@
+# Read by an older query that does not know segment version 5. It fails to read
+# the segment instead of reading the split blocks as legacy blocks, which
+# returned NULLs. Its answers from the snapshot alone stay right.
+
+statement error unknown segment version 5
+SELECT count(*), sum(a), count(DISTINCT s) FROM compat_split_blocks
+
+statement error unknown segment version 5
+SELECT id, a FROM compat_split_blocks WHERE id = 7
+
+query I
+SELECT count(*) FROM compat_split_blocks
+----
+300

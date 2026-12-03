@@ -28,6 +28,7 @@ mod internal_column;
 mod mutation;
 mod navigate;
 mod optimize;
+mod partial_update;
 mod prewhere;
 mod pruning_differential;
 mod purge_drop;
