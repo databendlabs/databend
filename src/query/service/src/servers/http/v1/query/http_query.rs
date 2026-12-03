@@ -906,6 +906,10 @@ impl HttpQuery {
 
         self.record_result_cache_key(&session_state).await?;
 
+        if is_stopped && txn_state == TxnState::Active {
+            self.save_active_txn(&session_state);
+        }
+
         let internal = HttpSessionStateInternal::new(
             &session_state.variables,
             session_state.last_query_result_cache_key,
@@ -913,10 +917,6 @@ impl HttpQuery {
             Some(HttpQueryManager::instance().server_info.id.clone()),
             vec![self.id.clone()],
         );
-
-        if is_stopped && txn_state == TxnState::Active {
-            self.save_active_txn(&session_state);
-        }
 
         let need_sticky = txn_state == TxnState::Active || has_temp_table;
         let need_keep_alive = need_sticky;
