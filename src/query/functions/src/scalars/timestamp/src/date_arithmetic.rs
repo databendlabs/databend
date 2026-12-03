@@ -18,9 +18,9 @@ use chrono::TimeDelta;
 use chrono_tz::Tz;
 use databend_common_column::types::months_days_micros;
 use databend_common_column::types::timestamp_tz;
-use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::F64;
 use databend_common_expression::types::Float64Type;
@@ -631,12 +631,15 @@ fn scale_delta(delta: i64, multiplier: i64) -> Result<i64, String> {
         .ok_or_else(|| "Invalid date: interval arithmetic overflow".to_string())
 }
 
-fn push_result<T: Default>(result: Result<T, String>, output: &mut Vec<T>, ctx: &mut EvalContext) {
+fn push_result<T: Default>(result: Result<T, String>, output: &mut Vec<T>) -> Result<(), String> {
     match result {
-        Ok(value) => output.push(value),
+        Ok(value) => {
+            output.push(value);
+            Ok(())
+        }
         Err(err) => {
-            ctx.set_error(output.len(), err);
             output.push(T::default());
+            Err(err)
         }
     }
 }
@@ -649,23 +652,23 @@ fn register_year_arith_function(
     registry.register_passthrough_nullable_2_arg::<DateType, Int64Type, DateType, _, _>(
         name,
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<DateType, Int64Type, DateType>(
-            move |date, delta, output, ctx| {
+        try_vectorize_with_builder_2_arg::<DateType, Int64Type, DateType, _>(
+            move |date, delta, output, _| {
                 let result = scale_delta(delta, delta_sign)
                     .and_then(|delta| EvalYearsImpl::eval_date(date, delta, false));
-                push_result(result, output, ctx);
+                push_result(result, output)
             },
         ),
     );
     registry.register_passthrough_nullable_2_arg::<TimestampType, Int64Type, TimestampType, _, _>(
         name,
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<TimestampType, Int64Type, TimestampType>(
+        try_vectorize_with_builder_2_arg::<TimestampType, Int64Type, TimestampType, _>(
             move |ts, delta, output, ctx| {
                 let result = scale_delta(delta, delta_sign).and_then(|delta| {
                     EvalYearsImpl::eval_timestamp(ts, &ctx.func_ctx.tz, delta, false)
                 });
-                push_result(result, output, ctx);
+                push_result(result, output)
             },
         ),
     );
@@ -680,23 +683,23 @@ fn register_month_based_arith_function(
     registry.register_passthrough_nullable_2_arg::<DateType, Int64Type, DateType, _, _>(
         name,
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<DateType, Int64Type, DateType>(
-            move |date, delta, output, ctx| {
+        try_vectorize_with_builder_2_arg::<DateType, Int64Type, DateType, _>(
+            move |date, delta, output, _| {
                 let result = scale_delta(delta, month_multiplier)
                     .and_then(|delta| EvalMonthsImpl::eval_date(date, delta, keep_end_of_month));
-                push_result(result, output, ctx);
+                push_result(result, output)
             },
         ),
     );
     registry.register_passthrough_nullable_2_arg::<TimestampType, Int64Type, TimestampType, _, _>(
         name,
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<TimestampType, Int64Type, TimestampType>(
+        try_vectorize_with_builder_2_arg::<TimestampType, Int64Type, TimestampType, _>(
             move |ts, delta, output, ctx| {
                 let result = scale_delta(delta, month_multiplier).and_then(|delta| {
                     EvalMonthsImpl::eval_timestamp(ts, &ctx.func_ctx.tz, delta, keep_end_of_month)
                 });
-                push_result(result, output, ctx);
+                push_result(result, output)
             },
         ),
     );

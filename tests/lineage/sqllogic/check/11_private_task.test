@@ -1,0 +1,62 @@
+# Private task coverage corresponds to setup/11_private_task.test.
+
+# The task body records a DML edge whose process is the body statement with its own hash.
+query TTTBB
+SELECT source_name, target_name, lineage_kind,
+       query_info['query_text']::STRING LIKE 'INSERT INTO lineage_history_task.task_dst%',
+       length(query_parameterized_hash) = 32
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_task'
+  AND target_name = 'task_dst'
+----
+src task_dst DML 1 1
+
+query ISS
+SELECT distance, source_column_name, target_column_name
+FROM get_lineage('lineage_history_task.task_dst.x', 'COLUMN', 'UPSTREAM', 1)
+----
+1 a x
+
+# The task body is no query that query_history records, so its edge names the task run, which
+# task_run records.
+query TBB
+SELECT l.query_info['task_name']::STRING,
+       l.query_info['parent_query_id'] IS NULL,
+       count(r.run_id) > 0
+FROM system_history.lineage_history AS l
+LEFT JOIN system_task.task_run AS r
+  ON r.task_name = l.query_info['task_name']::STRING
+ AND r.run_id = l.query_info['task_run_id']::UInt64
+ AND r.state = 'SUCCEEDED'
+WHERE l.target_database = 'lineage_history_task'
+  AND l.target_name = 'task_dst'
+GROUP BY 1, 2
+----
+lineage_history_task_insert 1 1
+
+# A task skipped by a false WHEN condition never runs its body, and the condition check itself
+# writes nothing.
+query I
+SELECT count(*)
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_task'
+  AND target_name = 'when_dst'
+----
+0
+
+# Task bookkeeping writes system_task tables without lineage.
+query I
+SELECT count(*)
+FROM system_history.lineage_history
+WHERE target_database = 'system_task' OR source_database = 'system_task'
+----
+0
+
+statement ok
+DROP TASK lineage_history_task_insert
+
+statement ok
+DROP TASK lineage_history_task_when_false
+
+statement ok
+DROP DATABASE lineage_history_task

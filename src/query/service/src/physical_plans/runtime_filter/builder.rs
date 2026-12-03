@@ -497,7 +497,6 @@ mod tests {
     use databend_common_expression::Expr;
     use databend_common_expression::FunctionContext;
     use databend_common_expression::LambdaFunctionCall;
-    use databend_common_expression::RemoteExpr;
     use databend_common_expression::Scalar;
     use databend_common_expression::type_check::check_cast;
     use databend_common_expression::type_check::check_function;
@@ -663,11 +662,11 @@ mod tests {
             span: None,
             name: "test_lambda".to_string(),
             args: vec![column("a", DataType::Number(NumberDataType::Int64))],
-            lambda_expr: Box::new(RemoteExpr::Constant {
+            lambda_expr: Box::new(Expr::Constant(Constant {
                 span: None,
                 scalar: Scalar::Number(NumberScalar::Int32(1)),
                 data_type: DataType::Number(NumberDataType::Int32),
-            }),
+            })),
             lambda_display: "x -> 1".to_string(),
             return_type: DataType::Number(NumberDataType::Int64),
         });

@@ -62,6 +62,7 @@ fn test_datetime() {
     test_current_time(file);
     test_date_from_parts(file);
     test_timestamp_from_parts(file);
+    test_timezone_argument(file);
 }
 
 fn test_to_timestamp(file: &mut impl Write) {
@@ -1246,6 +1247,33 @@ fn test_timestamp_from_parts(file: &mut impl Write) {
     run_ast(file, "timestamp_from_parts(2013, 4, 5, 12, 0, -3600)", &[]);
 }
 
+fn test_timezone_argument(file: &mut impl Write) {
+    run_ast(file, "to_yyyymmdd(to_timestamp(0), 'UTC')", &[]);
+    // An invalid time zone of a call on constants fails the whole call.
+    run_ast(file, "to_yyyymmdd(to_timestamp(0), 'Mars/Base')", &[]);
+    run_ast(file, "to_yyyymmdd(a, 'Mars/Base')", &[(
+        "a",
+        TimestampType::from_data(vec![0, 86_400_000_000]),
+    )]);
+    // A NULL timestamp skips its row, so its invalid time zone does not fail.
+    run_ast(file, "to_yyyymmdd(a, tz)", &[
+        (
+            "a",
+            TimestampType::from_data_with_validity(vec![0, 0, 86_400_000_000], vec![
+                true, false, true,
+            ]),
+        ),
+        (
+            "tz",
+            StringType::from_data(vec!["UTC", "Mars/Base", "Asia/Shanghai"]),
+        ),
+    ]);
+    run_ast(file, "to_yyyymmdd(a, tz)", &[
+        ("a", TimestampType::from_data(vec![0, 86_400_000_000])),
+        ("tz", StringType::from_data(vec!["UTC", "Mars/Base"])),
+    ]);
+}
+
 // ===================================================================
 // Unit tests for AUTO datetime format detection
 // ===================================================================
@@ -1549,4 +1577,76 @@ fn test_parse_epoch_str_unit() {
     // not a number
     assert_eq!(parse_epoch_str("abc"), None);
     assert_eq!(parse_epoch_str(""), None);
+}
+
+#[test]
+fn test_timezone_argument_functions() {
+    use databend_common_expression::Constant;
+    use databend_common_expression::Expr;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::expr::ColumnRef;
+    use databend_common_expression::type_check::check_function;
+    use databend_common_functions::scalars::dt_func::TIMEZONE_ARGUMENT_FUNCTIONS;
+
+    // Each listed function has an exact `(Timestamp, String)` overload that does not read
+    // the session, so a partition key can name its time zone.
+    let args = [
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: DataType::Timestamp,
+            display_name: String::new(),
+        }),
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::String("UTC".to_string()),
+            data_type: DataType::String,
+        }),
+    ];
+    for name in TIMEZONE_ARGUMENT_FUNCTIONS {
+        let call = check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS)
+            .unwrap_or_else(|err| panic!("{name}: {err}"))
+            .into_function_call()
+            .unwrap_or_else(|_| panic!("{name} is not a function call"));
+        assert_eq!(
+            call.function.signature.args_type,
+            [DataType::Timestamp, DataType::String],
+            "{name}"
+        );
+        assert!(!BUILTIN_FUNCTIONS.is_context_dependent(&call.id), "{name}");
+    }
+}
+
+#[test]
+fn test_timestamp_context_dependence() {
+    use databend_common_expression::Expr;
+    use databend_common_expression::expr::ColumnRef;
+    use databend_common_expression::type_check::check_function;
+
+    // Seconds since the epoch are read from UTC microseconds, while calendar fields are
+    // read in the session time zone.
+    for (name, context_dependent) in [
+        ("to_unix_timestamp", false),
+        ("epoch", false),
+        ("to_yyyymm", true),
+        ("to_hour", true),
+    ] {
+        for data_type in [DataType::Timestamp, DataType::Timestamp.wrap_nullable()] {
+            let arg = Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                data_type: data_type.clone(),
+                display_name: String::new(),
+            });
+            let call = check_function(None, name, &[], &[arg], &BUILTIN_FUNCTIONS)
+                .unwrap_or_else(|err| panic!("{name}({data_type}): {err}"))
+                .into_function_call()
+                .unwrap_or_else(|_| panic!("{name}({data_type}) is not a function call"));
+            assert_eq!(
+                BUILTIN_FUNCTIONS.is_context_dependent(&call.id),
+                context_dependent,
+                "{name}({data_type})"
+            );
+        }
+    }
 }

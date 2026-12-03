@@ -85,7 +85,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     let scalar_json_path = match path_arg {
                         Value::Scalar(Scalar::String(ref path)) => {
                             let Ok(json_path) = parse_json_path(path.as_bytes()) else {
-                                ctx.set_error(0, format_args!("Invalid JSON Path '{}'", path));
+                                ctx.set_all_error(format_args!("Invalid JSON Path '{}'", path));
                                 return results;
                             };
                             Some(json_path)
@@ -108,7 +108,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                     ScalarRef::String(path) => {
                                         let Ok(json_path) = parse_json_path(path.as_bytes()) else {
                                             ctx.set_error(
-                                                0,
+                                                row,
                                                 format_args!("Invalid JSON Path '{}'", path),
                                             );
                                             return results;
@@ -128,10 +128,10 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 }
                             }
                             Err(err) => {
-                                ctx.set_error(
-                                    0,
-                                    format_args!("Select json path failed err: '{}'", err),
-                                );
+                                ctx.set_all_error(format_args!(
+                                    "Select json path failed err: '{}'",
+                                    err
+                                ));
                                 break;
                             }
                         }
@@ -294,16 +294,14 @@ pub fn register(registry: &mut FunctionRegistry) {
                                         json_path = Some((v, jsonpath));
                                     }
                                     Err(_) => {
-                                        ctx.set_error(0, format_args!("Invalid JSON Path {v:?}",));
+                                        ctx.set_all_error(format_args!("Invalid JSON Path {v:?}",));
                                         return results;
                                     }
                                 }
                             }
                             Value::Column(_) => {
-                                ctx.set_error(
-                                    0,
-                                    "argument `path` to function FLATTEN needs to be constant"
-                                        .to_string(),
+                                ctx.set_all_error(
+                                    "argument `path` to function FLATTEN needs to be constant",
                                 );
                                 return results;
                             }
@@ -316,10 +314,8 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 outer = *v;
                             }
                             Value::Column(_) => {
-                                ctx.set_error(
-                                    0,
-                                    "argument `outer` to function FLATTEN needs to be constant"
-                                        .to_string(),
+                                ctx.set_all_error(
+                                    "argument `outer` to function FLATTEN needs to be constant",
                                 );
                                 return results;
                             }
@@ -332,10 +328,8 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 recursive = *v;
                             }
                             Value::Column(_) => {
-                                ctx.set_error(
-                                    0,
-                                    "argument `recursive` to function FLATTEN needs to be constant"
-                                        .to_string(),
+                                ctx.set_all_error(
+                                    "argument `recursive` to function FLATTEN needs to be constant",
                                 );
                                 return results;
                             }
@@ -355,15 +349,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                                     mode = FlattenMode::Both;
                                 }
                                 _ => {
-                                    ctx.set_error(0, format_args!("Invalid mode {v:?}"));
+                                    ctx.set_all_error(format_args!("Invalid mode {v:?}"));
                                     return results;
                                 }
                             },
                             Value::Column(_) => {
-                                ctx.set_error(
-                                    0,
-                                    "argument `mode` to function FLATTEN needs to be constant"
-                                        .to_string(),
+                                ctx.set_all_error(
+                                    "argument `mode` to function FLATTEN needs to be constant",
                                 );
                                 return results;
                             }
@@ -390,7 +382,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                             Ok(res_jsonb) => res_jsonb,
                                             Err(err) => {
                                                 ctx.set_error(
-                                                    0,
+                                                    row,
                                                     format_args!(
                                                         "Select json path failed err: '{}'",
                                                         err
@@ -464,7 +456,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     let jq_filter = match jq_filter_col.index(0) {
                         Some(ScalarRef::String(s)) => s,
                         _ => {
-                            ctx.set_error(0, "jq filter must be a scalar string");
+                            ctx.set_all_error("jq filter must be a scalar string");
                             return vec![];
                         }
                     };
@@ -479,13 +471,13 @@ pub fn register(registry: &mut FunctionRegistry) {
                         path: (),
                         code: jq_filter,
                     }) else {
-                        ctx.set_error(0, "Invalid jq filter load error");
+                        ctx.set_all_error("Invalid jq filter load error");
                         return vec![];
                     };
 
                     let Ok(filter) = Compiler::default().with_funs(jq_funs()).compile(modules)
                     else {
-                        ctx.set_error(0, "Invalid jq filter compile error");
+                        ctx.set_all_error("Invalid jq filter compile error");
                         return vec![];
                     };
 

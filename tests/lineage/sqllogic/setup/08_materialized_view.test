@@ -75,3 +75,19 @@ DROP TABLE lineage_history_mv.other
 
 statement ok
 CREATE TABLE lineage_history_mv.other(k INT, a INT, b INT)
+
+# Renaming columns the MV reads marks it invalid for good, although its source keeps its id. The
+# stored query now binds `a` to the former `b`, so REFRESH LINEAGE must keep the original edge
+# instead of re-deriving it. The check suite asserts the edge is unchanged.
+statement ok
+CREATE TABLE lineage_history_mv.changed_src(k INT, a INT, b INT)
+
+statement ok
+CREATE MATERIALIZED VIEW lineage_history_mv.changed_mv AS
+SELECT k, a FROM lineage_history_mv.changed_src
+
+statement ok
+ALTER TABLE lineage_history_mv.changed_src RENAME COLUMN a TO old_a
+
+statement ok
+ALTER TABLE lineage_history_mv.changed_src RENAME COLUMN b TO a

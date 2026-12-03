@@ -31,11 +31,11 @@ use super::register_vectorize::VectorizedFn1;
 use super::register_vectorize::VectorizedFn2;
 use super::register_vectorize::passthrough_nullable_1_arg;
 use super::register_vectorize::passthrough_nullable_2_arg;
+use super::register_vectorize::try_vectorize_with_builder_1_arg;
 use super::register_vectorize::vectorize_1_arg;
 use super::register_vectorize::vectorize_1_arg_with_policy;
 use super::register_vectorize::vectorize_2_arg;
 use super::register_vectorize::vectorize_2_arg_with_policy;
-use super::register_vectorize::vectorize_with_builder_1_arg;
 use crate::EvalContext;
 use crate::FunctionContext;
 use crate::FunctionDomain;
@@ -509,13 +509,16 @@ impl<I: AccessType, O: ReturnType, B: ScalarFunctionCollect> TypedUnaryFunctionB
             + Copy
             + 'static,
     {
-        self.finish_with(vectorize_with_builder_1_arg::<I, O>(
+        self.finish_with(try_vectorize_with_builder_1_arg::<I, O, E>(
             move |a, output, ctx| match func(a, ctx) {
                 Err(msg) => {
-                    ctx.set_error(O::builder_len(output), msg);
                     O::push_default(output);
+                    Err(msg)
                 }
-                Ok(val) => O::push_item(output, O::to_scalar_ref(&val)),
+                Ok(val) => {
+                    O::push_item(output, O::to_scalar_ref(&val));
+                    Ok(())
+                }
             },
         ))
     }
@@ -786,7 +789,7 @@ where
         let signature = FunctionSignature {
             name: builder.name().to_string(),
             args_type: args_type.to_vec(),
-            return_type: return_type.clone(),
+            return_type,
         };
 
         let calc_wrapper = TypedBinaryCalcDomain::<I1, I2, O> {

@@ -391,7 +391,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             local_re = Some(re);
                         }
                         Err(err) => {
-                            ctx.set_error(builder.len(), err);
+                            ctx.set_output_error(len.is_none(), idx, err);
                             builder.push_default();
                             continue;
                         }
@@ -403,7 +403,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 let captures = re.captures_iter(source).last();
                 if let Some(captures) = &captures
                     && name_list.len() + 1 > captures.len() {
-                        ctx.set_error(builder.len(), "Not enough group names in regexp_extract");
+                        ctx.set_output_error(len.is_none(), idx, "Not enough group names in regexp_extract");
                         builder.push_default();
                         continue;
                     }
@@ -592,7 +592,7 @@ fn regexp_extract_all(
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     builder.push_default();
                     continue;
                 }
@@ -604,11 +604,12 @@ fn regexp_extract_all(
             .unwrap_or_else(|| local_re.as_ref().unwrap());
         let mut row = StringColumnBuilder::with_capacity(0);
         if group > 9 {
-            ctx.set_error(builder.len(), "Group index must be between 0 and 9!");
+            ctx.set_output_error(len.is_none(), idx, "Group index must be between 0 and 9!");
         }
         for caps in re.captures_iter(source) {
             if group >= caps.len() {
-                ctx.set_error(
+                ctx.set_output_error(
+                    len.is_none(),
                     builder.len(),
                     format!(
                         "Pattern has {} groups. Cannot access group {}",
@@ -672,7 +673,7 @@ fn inner_regexp_extract(
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     StringType::push_default(&mut builder);
                     continue;
                 }
@@ -683,7 +684,7 @@ fn inner_regexp_extract(
             .unwrap_or_else(|| local_re.as_ref().unwrap());
         if let Some(caps) = re.captures(source) {
             if group > 9 {
-                ctx.set_error(builder.len(), "Group index must be between 0 and 9!");
+                ctx.set_output_error(len.is_none(), idx, "Group index must be between 0 and 9!");
                 builder.put_str("");
             } else if let Some(ma) = caps.get(group) {
                 builder.put_str(ma.as_str());
@@ -805,7 +806,7 @@ fn regexp_instr_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyT
             .map(|mt_arg| unsafe { mt_arg.index_unchecked(idx) });
 
         if let Err(err) = regexp::validate_regexp_arguments("regexp_instr", pos, occur, ro) {
-            ctx.set_error(builder.len(), err);
+            ctx.set_output_error(len.is_none(), idx, err);
             builder.push(0);
             continue;
         }
@@ -822,7 +823,7 @@ fn regexp_instr_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyT
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     builder.push(0);
                     continue;
                 }
@@ -905,7 +906,7 @@ fn regexp_like_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyTy
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     builder.push(false);
                     continue;
                 }
@@ -986,7 +987,7 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
         if let Some(occur) = occur
             && occur < 0
         {
-            ctx.set_error(builder.len(), format!(
+            ctx.set_output_error(len.is_none(), idx, format!(
                     "Incorrect arguments to regexp_replace: occurrence must not be negative, but got {}",
                     occur
                 ));
@@ -995,7 +996,7 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
         }
 
         if let Err(err) = regexp::validate_regexp_arguments("regexp_replace", pos, None, None) {
-            ctx.set_error(builder.len(), err);
+            ctx.set_output_error(len.is_none(), idx, err);
             StringType::push_default(&mut builder);
             continue;
         }
@@ -1012,7 +1013,7 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     StringType::push_default(&mut builder);
                     continue;
                 }
@@ -1097,7 +1098,7 @@ fn regexp_substr_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<Any
             .map(|mt_arg| unsafe { mt_arg.index_unchecked(idx) });
 
         if let Err(err) = regexp::validate_regexp_arguments("regexp_substr", pos, occur, None) {
-            ctx.set_error(builder.len(), err);
+            ctx.set_output_error(len.is_none(), idx, err);
             StringType::push_default(&mut builder);
             validity.push(false);
             continue;
@@ -1119,7 +1120,7 @@ fn regexp_substr_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<Any
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     StringType::push_default(&mut builder);
                     validity.push(false);
                     continue;
@@ -1180,7 +1181,11 @@ fn char_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
             if val < 0 || val > u32::MAX as i64 {
                 builder.put_str("");
                 builder.commit_row();
-                ctx.set_error(row, "Invalid character code in the CHR input");
+                ctx.set_output_error(
+                    len.is_none(),
+                    row,
+                    "Invalid character code in the CHR input",
+                );
                 continue 'F;
             }
 
@@ -1189,7 +1194,11 @@ fn char_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
             } else {
                 builder.put_str("");
                 builder.commit_row();
-                ctx.set_error(row, "Invalid character code in the CHR input");
+                ctx.set_output_error(
+                    len.is_none(),
+                    row,
+                    "Invalid character code in the CHR input",
+                );
                 continue 'F;
             }
         }

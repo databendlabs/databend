@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_column::bitmap::Bitmap;
 use databend_common_expression::Domain;
 use databend_common_expression::EvalContext;
 use databend_common_expression::FromData;
@@ -23,6 +24,7 @@ use databend_common_expression::FunctionSignature;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
+use databend_common_expression::error_to_null;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
@@ -192,4 +194,40 @@ fn test_error_to_null_all_null() {
     let (output_domain, output) = evaluate(function, 2);
     assert_eq!(output_domain, FunctionDomain::Domain(domain));
     assert_eq!(output, Value::Column(column));
+}
+
+/// An error of the whole call turns every active row into NULL, and takes the error out of the
+/// call. The inactive rows may hold any value, so they are not told apart.
+#[test]
+fn test_error_to_null_of_an_error_of_the_whole_call() {
+    let func_ctx = FunctionContext::default();
+    let failing = error_to_null(|value: Value<Int32Type>, ctx: &mut EvalContext| {
+        ctx.set_all_error("error");
+        value
+    });
+    for validity in [None, Some(Bitmap::from_iter([false, true, false]))] {
+        let context = || EvalContext {
+            generics: &[],
+            num_rows: 3,
+            func_ctx: &func_ctx,
+            validity: validity.clone(),
+            errors: None,
+            suppress_error: false,
+            strict_eval: false,
+        };
+        let mut ctx = context();
+        assert_eq!(failing(Value::Scalar(1), &mut ctx), Value::Scalar(None));
+        assert_eq!(ctx.errors, None);
+
+        let mut ctx = context();
+        let Value::Column(column) = failing(Value::Column(vec![1, 2, 3].into()), &mut ctx) else {
+            unreachable!("a column call returns a column")
+        };
+        for row in 0..3 {
+            if validity.as_ref().is_none_or(|v| v.get_bit(row)) {
+                assert_eq!(column.index(row), Some(None), "row {row}");
+            }
+        }
+        assert_eq!(ctx.errors, None);
+    }
 }
