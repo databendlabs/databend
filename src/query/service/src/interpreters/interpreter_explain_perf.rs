@@ -115,6 +115,10 @@ impl ExplainPerfInterpreter {
             ))),
         );
         let previous_query_lineage = self.ctx.get_query_lineage();
+        // The run is diagnostic and records no lineage, including for statements it runs as
+        // queries of their own, such as those of a called procedure.
+        let previously_suppressed = self.ctx.is_lineage_suppressed();
+        self.ctx.suppress_lineage(true);
         let result = async {
             let (plan, _extras) = planner.plan_sql(&self.sql).await?;
             let interpreter = InterpreterFactory::get(self.ctx.clone(), &plan).await?;
@@ -125,6 +129,7 @@ impl ExplainPerfInterpreter {
             Ok(())
         }
         .await;
+        self.ctx.suppress_lineage(previously_suppressed);
         self.ctx.attach_query_lineage(previous_query_lineage);
         result
     }

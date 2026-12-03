@@ -28,6 +28,7 @@ use databend_common_sql::QueryLineageColumn;
 use databend_common_sql::QueryLineageKind;
 use databend_common_sql::QueryLineageRelation;
 use databend_common_sql::QueryLineageRelationKind;
+use databend_storages_common_table_meta::table_id_ranges::is_temp_table_id;
 use log::info;
 use log::warn;
 use serde::Serialize;
@@ -36,6 +37,7 @@ use sha2::Sha256;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
+use crate::sessions::TableContextSession;
 use crate::sessions::convert_query_log_timestamp;
 
 const LINEAGE_LOG_TARGET: &str = "databend::log::lineage";
@@ -130,6 +132,31 @@ pub(crate) struct LineageQueryInfo {
     pub scan_rows: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backfilled_at: Option<String>,
+    /// Where a nested statement comes from. Omitted for top-level queries, so their entries
+    /// keep the shape older readers already parse.
+    #[serde(flatten)]
+    pub origin: LineageOrigin,
+}
+
+/// The query or task run that ran a nested statement. A nested statement runs as a query of its
+/// own that `query_history` does not record, so its lineage names this origin to be traceable.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct LineageOrigin {
+    /// The top-level query, e.g. `CALL PROCEDURE` or `EXECUTE IMMEDIATE`, recorded in
+    /// `query_history`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_query_id: Option<String>,
+    /// The private task run, recorded in `task_history`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_run_id: Option<u64>,
+}
+
+impl LineageOrigin {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -152,6 +179,12 @@ struct ColumnIdentity {
 }
 
 pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
+    // A diagnostic execution such as EXPLAIN PERF records no lineage for what it runs, including
+    // the statements nested under it.
+    if ctx.is_lineage_suppressed() {
+        return;
+    }
+
     if let Some(lineage) = ctx.get_query_lineage() {
         let process = LineageProcessMetadata {
             // Successful lineage logging runs after log_query_finished, so this is the query
@@ -172,18 +205,46 @@ pub fn log_query_lineage(ctx: &Arc<QueryContext>) {
                 written_rows: Some(ctx.get_write_progress_value().rows as u64),
                 scan_rows: Some(ctx.get_scan_progress_value().rows as u64),
                 backfilled_at: None,
+                origin: ctx.get_lineage_origin(),
             },
         };
 
+        let txn_mgr = ctx.txn_mgr();
+        let mut txn_mgr = txn_mgr.lock();
+        let mut deferred = Vec::new();
+        let mut published = Vec::new();
         for edge in build_semantic_edges(lineage) {
+            // A write to a table of the default catalog reaches the table only when the session
+            // transaction commits, so keep its lineage, with this statement's process, until then;
+            // a rollback discards it. This holds for a write that changes nothing as well. Other
+            // targets, e.g. a stage or an external catalog table, are written independently of
+            // the session transaction and keep their lineage.
+            let in_txn = txn_mgr.is_active() && commits_with_session_txn(&edge.target);
             match serialize_upsert_edge(edge, process.clone()) {
-                Ok(json) => info!(target: LINEAGE_LOG_TARGET, "{}", json),
+                Ok(json) if in_txn => deferred.push(json),
+                Ok(json) => published.push(json),
                 Err(err) => warn!("Failed to serialize query lineage log: {:?}", err),
             }
         }
+        txn_mgr.defer_lineage_logs(deferred);
+        drop(txn_mgr);
+        publish_lineage_logs(published);
     }
 
     for json in ctx.take_pending_lineage_logs() {
+        info!(target: LINEAGE_LOG_TARGET, "{}", json);
+    }
+}
+
+/// Whether a write to `target` in an active transaction commits with it. Every table write of the
+/// default catalog goes through the session catalog, which buffers it in the transaction.
+fn commits_with_session_txn(target: &LineageEndpoint) -> bool {
+    target.catalog_type == Some("DEFAULT")
+}
+
+/// Publish lineage that a committed transaction deferred, see `log_query_lineage`.
+pub fn publish_lineage_logs(logs: impl IntoIterator<Item = String>) {
+    for json in logs {
         info!(target: LINEAGE_LOG_TARGET, "{}", json);
     }
 }
@@ -207,7 +268,7 @@ pub fn log_lineage_object_deletion(ctx: &Arc<QueryContext>, object_id: u64) {
     }
 }
 
-fn lineage_enabled() -> bool {
+pub(crate) fn lineage_enabled() -> bool {
     GlobalConfig::instance().lineage.enabled()
 }
 
@@ -227,9 +288,14 @@ pub(crate) fn build_semantic_edges(lineage: QueryLineage) -> Vec<SemanticLineage
     let mut entries = Vec::new();
 
     for lineage_target in lineage.targets {
+        if is_temp_table(&lineage_target.relation) {
+            continue;
+        }
         let target = endpoint_from_relation(lineage.kind, false, &lineage_target.relation);
         for lineage_source in lineage_target.sources {
-            if is_ignored_system_source(&lineage_source.relation) {
+            if is_ignored_system_source(&lineage_source.relation)
+                || is_temp_table(&lineage_source.relation)
+            {
                 continue;
             }
             let source = endpoint_from_relation(lineage.kind, true, &lineage_source.relation);
@@ -260,6 +326,13 @@ pub(crate) fn build_semantic_edges(lineage: QueryLineage) -> Vec<SemanticLineage
     }
 
     entries
+}
+
+/// A temporary table belongs to one session and is gone when the session ends. Its id is also
+/// only unique within the session, as every session allocates temporary table ids from the same
+/// range, so it cannot address a lineage object.
+fn is_temp_table(relation: &QueryLineageRelation) -> bool {
+    relation.catalog_type == Some(CatalogType::Default) && relation.id.is_some_and(is_temp_table_id)
 }
 
 fn is_ignored_system_source(relation: &QueryLineageRelation) -> bool {
@@ -491,6 +564,7 @@ mod tests {
     use databend_common_sql::LineageSource;
     use databend_common_sql::LineageTarget;
     use databend_common_sql::QueryLineageColumnEdge;
+    use databend_storages_common_table_meta::table_id_ranges::TEMP_TBL_ID_BEGIN;
 
     use super::*;
 
@@ -530,6 +604,13 @@ mod tests {
         );
         assert!(json.get("query_id").is_none());
         assert!(json.get("query_kind").is_none());
+        // A top-level query has no origin, so its entry keeps the shape older readers parse.
+        for key in ["parent_query_id", "task_name", "task_run_id"] {
+            assert!(
+                json["query_info"].get(key).is_none(),
+                "{key} must be omitted"
+            );
+        }
         assert_eq!(
             entries[0].column_lineage,
             Some(ColumnLineage {
@@ -630,6 +711,19 @@ mod tests {
     }
 
     #[test]
+    fn test_build_log_entries_skips_temp_tables() {
+        let temp = relation("temp", Some(TEMP_TBL_ID_BEGIN));
+        let table = relation("table", Some(10));
+        let edges = || vec![edge(1, "a", 1, "a")];
+
+        let to_temp = lineage(QueryLineageKind::Dml, table.clone(), temp.clone(), edges());
+        assert!(build_log_entries(to_temp, process("query-1", 1)).is_empty());
+
+        let from_temp = lineage(QueryLineageKind::Dml, temp, table, edges());
+        assert!(build_log_entries(from_temp, process("query-1", 1)).is_empty());
+    }
+
+    #[test]
     fn test_copy_stage_uses_name_addressing_without_column_lineage() {
         let lineage = lineage(
             QueryLineageKind::Dml,
@@ -645,6 +739,38 @@ mod tests {
         assert_eq!(entries[0].source.catalog_type, None);
         assert_eq!(entries[0].source.lineage_key, "STAGE::NAME::named_stage");
         assert_eq!(entries[0].column_lineage, None);
+    }
+
+    #[test]
+    fn test_only_default_catalog_targets_commit_with_session_txn() {
+        let target_of = |target| {
+            let lineage = lineage(
+                QueryLineageKind::Dml,
+                relation("src", Some(10)),
+                target,
+                vec![edge(1, "a", 1, "x")],
+            );
+            build_semantic_edges(lineage).pop().unwrap().target
+        };
+        let iceberg = QueryLineageRelation {
+            catalog: "iceberg_catalog".to_string(),
+            database: "db".to_string(),
+            name: "dst".to_string(),
+            id: None,
+            catalog_type: Some(CatalogType::Iceberg),
+            kind: QueryLineageRelationKind::Table,
+        };
+
+        assert!(commits_with_session_txn(&target_of(relation(
+            "dst",
+            Some(20)
+        ))));
+        assert!(!commits_with_session_txn(&target_of(relation_with_kind(
+            "stage",
+            None,
+            QueryLineageRelationKind::Stage
+        ))));
+        assert!(!commits_with_session_txn(&target_of(iceberg)));
     }
 
     #[test]
@@ -684,6 +810,49 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn test_nested_statement_entry_names_its_origin() {
+        let captured = lineage(
+            QueryLineageKind::Dml,
+            relation("source", Some(10)),
+            relation("target", Some(20)),
+            vec![edge(1, "a", 3, "x")],
+        );
+        for (origin, expected) in [
+            (
+                LineageOrigin {
+                    parent_query_id: Some("outer-query".to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({"parent_query_id": "outer-query"}),
+            ),
+            (
+                LineageOrigin {
+                    task_name: Some("task".to_string()),
+                    task_run_id: Some(7),
+                    ..Default::default()
+                },
+                serde_json::json!({"task_name": "task", "task_run_id": 7}),
+            ),
+        ] {
+            let mut process = process("inner-query", 1);
+            process.query_info.origin = origin;
+            let entries = build_log_entries(captured.clone(), process);
+            let json = serde_json::to_value(&entries[0]).expect("lineage entry must serialize");
+            let query_info = json["query_info"].as_object().unwrap();
+            assert_eq!(query_info["query_id"], "inner-query");
+            let origin = ["parent_query_id", "task_name", "task_run_id"]
+                .into_iter()
+                .filter_map(|key| {
+                    query_info
+                        .get(key)
+                        .map(|value| (key.to_string(), value.clone()))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            assert_eq!(serde_json::Value::Object(origin), expected);
+        }
     }
 
     #[test]
@@ -739,6 +908,7 @@ mod tests {
                 written_rows: Some(10),
                 scan_rows: Some(20),
                 backfilled_at: None,
+                origin: LineageOrigin::default(),
             },
         }
     }

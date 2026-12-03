@@ -14,49 +14,62 @@
 
 use std::sync::Arc;
 
-use async_channel::Receiver;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline::sources::AsyncSource;
-use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_pipeline::sources::SyncSource;
+use databend_common_pipeline::sources::SyncSourcer;
+use parking_lot::Mutex;
 
 use crate::SegmentLocation;
 use crate::pruning_pipeline::LazySegmentMeta;
 
+/// Shared work-stealing queue of materialized lazy segment locations.
+///
+/// Feeding segments synchronously avoids allocating an async channel and
+/// scheduling every segment pull through the global IO runtime.
+pub struct LazySegmentQueue {
+    segments: Mutex<std::vec::IntoIter<SegmentLocation>>,
+}
+
+impl LazySegmentQueue {
+    pub fn new(segments: Vec<SegmentLocation>) -> Arc<Self> {
+        Arc::new(Self {
+            segments: Mutex::new(segments.into_iter()),
+        })
+    }
+
+    fn next(&self) -> Option<SegmentLocation> {
+        self.segments.lock().next()
+    }
+}
+
 pub struct LazySegmentReceiverSource {
-    pub meta_receiver: Receiver<SegmentLocation>,
+    segments: Arc<LazySegmentQueue>,
 }
 
 impl LazySegmentReceiverSource {
     pub fn create(
         ctx: Arc<dyn TableContext>,
-        receiver: Receiver<SegmentLocation>,
+        segments: Arc<LazySegmentQueue>,
         output_port: Arc<OutputPort>,
     ) -> Result<ProcessorPtr> {
-        AsyncSourcer::create(ctx.get_scan_progress(), output_port, Self {
-            meta_receiver: receiver,
-        })
+        SyncSourcer::create(ctx.get_scan_progress(), output_port, Self { segments })
     }
 }
 
-#[async_trait::async_trait]
-impl AsyncSource for LazySegmentReceiverSource {
+impl SyncSource for LazySegmentReceiverSource {
     const NAME: &'static str = "LazySegmentReceiverSource";
-    const SKIP_EMPTY_DATA_BLOCK: bool = false;
+    const RECORD_SCAN_PROGRESS: bool = false;
 
-    #[async_backtrace::framed]
-    async fn generate(&mut self) -> Result<Option<DataBlock>> {
-        match self.meta_receiver.recv().await {
-            Ok(segments) => Ok(Some(DataBlock::empty_with_meta(LazySegmentMeta::create(
-                segments,
+    fn generate(&mut self) -> Result<Option<DataBlock>> {
+        match self.segments.next() {
+            Some(segment) => Ok(Some(DataBlock::empty_with_meta(LazySegmentMeta::create(
+                segment,
             )))),
-            Err(_) => {
-                // The channel is closed, we should return None to stop generating
-                Ok(None)
-            }
+            None => Ok(None),
         }
     }
 }

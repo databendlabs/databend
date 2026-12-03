@@ -1,0 +1,32 @@
+# Table clone traversal corresponds to setup/10_table_clone.test.
+
+# Each clone is a CTAS hop from its direct source.
+query ITTTTTTT rowsort
+SELECT distance, source_object_domain, source_object_database, source_object_name,
+       target_object_domain, target_object_database, target_object_name,
+       parse_json(process)['lineage_kind']::STRING
+FROM get_lineage('lineage_history_clone.cloned_twice', 'TABLE', 'UPSTREAM', 2)
+----
+1 TABLE lineage_history_clone cloned TABLE lineage_history_clone cloned_twice CTAS
+2 TABLE lineage_history_clone src TABLE lineage_history_clone cloned CTAS
+
+# Columns map one to one by id, so the source column renamed after the clone still resolves.
+query ITTTTTT rowsort
+SELECT distance, source_object_database, source_object_name, source_column_name,
+       target_object_database, target_object_name, target_column_name
+FROM get_lineage('lineage_history_clone.cloned_twice.b', 'COLUMN', 'UPSTREAM', 2)
+----
+1 lineage_history_clone cloned b lineage_history_clone cloned_twice b
+2 lineage_history_clone src b_renamed lineage_history_clone cloned b
+
+query BB
+SELECT source_address_kind = 'ID',
+       column_lineage['target_column_address_kind']::STRING = 'ID'
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_clone'
+  AND target_name = 'cloned'
+----
+1 1
+
+statement ok
+DROP DATABASE lineage_history_clone

@@ -136,6 +136,26 @@ impl CastPlan {
         }
     }
 
+    /// Whether partition keys can use this cast across sessions. Keep composite
+    /// conversions conservative until their context independence is established.
+    pub(crate) fn is_context_independent(&self, registry: &FunctionRegistry) -> bool {
+        match &self.step {
+            // A NULL cast does not read the function context.
+            CastStep::Identity | CastStep::Null => true,
+            CastStep::Function { call, value_call } => {
+                !registry.is_context_dependent(&call.id)
+                    && !registry.is_context_dependent(&value_call.id)
+            }
+            CastStep::Nullable(inner)
+            | CastStep::FromNullable(inner)
+            | CastStep::ToNullable(inner) => inner.is_context_independent(registry),
+            CastStep::Chain(steps) => steps
+                .iter()
+                .all(|step| step.is_context_independent(registry)),
+            _ => false,
+        }
+    }
+
     /// Whether the step runs a function that returns NULL for some non-NULL values, to a
     /// destination that is not nullable, so that a NULL is an error.
     pub fn rejects_null(&self) -> bool {

@@ -1,0 +1,86 @@
+# Partitions placed on their home nodes (`enable_partition_cache_affinity`) return the same
+# results as the default placement.
+statement ok
+create or replace database partition_cache_affinity;
+
+statement ok
+use partition_cache_affinity;
+
+statement ok
+create or replace table t (id int, value int) row_per_block = 10 block_per_segment = 100;
+
+statement ok
+insert into t select number, number * 2 from numbers(200);
+
+statement ok
+set enable_partition_cache_affinity = 1;
+
+# One segment, fewer than the nodes: pruning runs on the coordinator and the projected blocks
+# are listed as `Seq`, placed as `Mod` with the setting on.
+query II
+select count(*), sum(value) from t where id between 37 and 83;
+----
+47 5640
+
+# A single block left after pruning goes to its home node, which may not be the local one.
+query II
+select id, value from t where id = 42;
+----
+42 84
+
+query II
+select id, value from t where id in (3, 177) order by id;
+----
+3 6
+177 354
+
+query II rowsort
+select id % 4, count(*) from t group by id % 4;
+----
+0 50
+1 50
+2 50
+3 50
+
+# Top-k reads keep their order.
+query II
+select id, value from t order by id desc limit 3;
+----
+199 398
+198 396
+197 394
+
+# Coordinator pruning with distributed pruning off.
+statement ok
+set enable_distributed_pruning = 0;
+
+query II
+select count(*), sum(value) from t where id >= 150;
+----
+50 17450
+
+statement ok
+unset enable_distributed_pruning;
+
+# Mutations.
+statement ok
+update t set value = value + 1 where id < 10;
+
+statement ok
+delete from t where id >= 190;
+
+query III
+select count(*), sum(value), max(id) from t;
+----
+190 35920 189
+
+statement ok
+unset enable_partition_cache_affinity;
+
+query III
+select count(*), sum(value), max(id) from t;
+----
+190 35920 189
+
+statement ok
+drop database partition_cache_affinity;
