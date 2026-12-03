@@ -1,0 +1,33 @@
+# Back on the current query, the table and its column group files are intact.
+# A dual-write UPDATE rewrites the split blocks it changes whole again.
+
+query I
+SELECT count(*) FROM fuse_block('default', 'compat_split_blocks') WHERE position('/_cg/' IN block_location) > 0
+----
+3
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM compat_split_blocks
+----
+300 87900 300
+
+query IITT
+SELECT id, a, s, c FROM compat_split_blocks WHERE id IN (0, 7, 8, 150, 287) ORDER BY id
+----
+0 1001 u0 c0
+7 1008 u7 c7
+8 9 s8 c8
+150 150 s150 c150
+287 1287 u287 c287
+
+statement ok
+SET enable_partial_update_dual_write = 1
+
+statement ok
+UPDATE compat_split_blocks SET c = 'new' WHERE id = 150
+
+query IITT
+SELECT id, a, s, c FROM compat_split_blocks WHERE id IN (7, 150) ORDER BY id
+----
+7 1008 u7 c7
+150 150 s150 new

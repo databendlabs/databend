@@ -1,0 +1,135 @@
+# Dynamic table traversal corresponds to setup/12_dynamic_table.test.
+
+# The dynamic table is a distinct hop shown in its own object domain, with its own lineage kind:
+# distance 1 stops at the dynamic table, distance 2 reaches the source through the
+# CREATE_DYNAMIC_TABLE edge.
+query ITTTTTTT rowsort
+SELECT distance, source_object_domain, source_object_database, source_object_name,
+       target_object_domain, target_object_database, target_object_name,
+       parse_json(process)['lineage_kind']::STRING
+FROM get_lineage('lineage_history_dt.from_dt', 'TABLE', 'UPSTREAM', 2)
+----
+1 DYNAMIC_TABLE lineage_history_dt dt TABLE lineage_history_dt from_dt CTAS
+2 TABLE lineage_history_dt src DYNAMIC_TABLE lineage_history_dt dt CREATE_DYNAMIC_TABLE
+
+query ITTTTTT rowsort
+SELECT distance, source_object_database, source_object_name, source_column_name,
+       target_object_database, target_object_name, target_column_name
+FROM get_lineage('lineage_history_dt.from_dt.v', 'COLUMN', 'UPSTREAM', 2)
+----
+1 lineage_history_dt dt v lineage_history_dt from_dt v
+2 lineage_history_dt src a lineage_history_dt dt v
+2 lineage_history_dt src b lineage_history_dt dt v
+
+# The dynamic table resolves in the DYNAMIC_TABLE domain, and in the TABLE domain as before
+# dynamic table lineage, with the same result either way.
+query ITTTTT
+SELECT distance, source_object_database, source_object_name, target_object_domain,
+       target_object_database, target_object_name
+FROM get_lineage('lineage_history_dt.dt', 'DYNAMIC_TABLE', 'UPSTREAM', 1)
+----
+1 lineage_history_dt src DYNAMIC_TABLE lineage_history_dt dt
+
+query ITTTTT
+SELECT distance, source_object_database, source_object_name, target_object_domain,
+       target_object_database, target_object_name
+FROM get_lineage('lineage_history_dt.dt', 'TABLE', 'UPSTREAM', 1)
+----
+1 lineage_history_dt src DYNAMIC_TABLE lineage_history_dt dt
+
+query TTTT
+SELECT direction, object_domain, database, object_name
+FROM get_lineage_neighbors('lineage_history_dt.src', 'TABLE')
+WHERE object_name = 'dt'
+----
+DOWNSTREAM DYNAMIC_TABLE lineage_history_dt dt
+
+# The history records a dynamic table as TABLE, the type older versions sharing it already record
+# and read, so its edges share one key with those versions' edges for it: the definition edge
+# targets the key that from_dt's CTAS edge reads from.
+query TTB
+SELECT source_object_type, target_object_type,
+       target_lineage_key = (
+           SELECT any(source_lineage_key) FROM system_history.lineage_history
+           WHERE target_database = 'lineage_history_dt' AND target_name = 'from_dt'
+       )
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_dt'
+  AND target_name = 'dt'
+----
+TABLE TABLE 1
+
+# The definition edge is the lineage of the object: REFRESH DYNAMIC TABLE adds no DML edge.
+query TTI rowsort
+SELECT target_name, lineage_kind, count(*)
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_dt'
+  AND target_name IN ('dt', 'other_dt', 'view_dt', 'join_dt', 'star_dt', 'drift_dt')
+GROUP BY target_name, lineage_kind
+----
+drift_dt CREATE_DYNAMIC_TABLE 1
+dt CREATE_DYNAMIC_TABLE 1
+join_dt CREATE_DYNAMIC_TABLE 1
+other_dt CREATE_DYNAMIC_TABLE 1
+star_dt CREATE_DYNAMIC_TABLE 1
+view_dt CREATE_DYNAMIC_TABLE 1
+
+# REFRESH LINEAGE skipped the invalid dynamic tables, so their edges still name the original
+# table sources and none was re-pointed at the same-name view.
+query TTTB rowsort
+SELECT target_name, source_object_type, source_name, query_info['backfilled_at'] IS NULL
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_dt'
+  AND target_name IN ('view_dt', 'join_dt')
+----
+join_dt TABLE join_left 1
+view_dt TABLE view_src 1
+
+# star_dt keeps its original column mapping a -> a.
+query TTB
+SELECT column_lineage['mappings'][0]['sources'][0]['name']::STRING,
+       column_lineage['mappings'][0]['target']['name']::STRING,
+       query_info['backfilled_at'] IS NULL
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_dt'
+  AND target_name = 'star_dt'
+----
+a a 1
+
+# drift_dt keeps its original mappings a -> a and c -> c.
+query TB
+SELECT column_lineage['mappings']::STRING, query_info['backfilled_at'] IS NULL
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_dt'
+  AND target_name = 'drift_dt'
+----
+[{"sources":[{"id":0,"name":"a"}],"target":{"id":0,"name":"a"}},{"sources":[{"id":1,"name":"c"}],"target":{"id":1,"name":"c"}}] 1
+
+# Sources are pinned by table id and the columns are the table schema, so both ends and their
+# columns are id-addressed.
+query I
+SELECT count_if(
+    source_address_kind = 'ID'
+    AND target_address_kind = 'ID'
+    AND target_object_type = 'TABLE'
+    AND target_lineage_key LIKE 'TABLE::ID::%'
+    AND column_lineage['source_column_address_kind']::STRING = 'ID'
+    AND column_lineage['target_column_address_kind']::STRING = 'ID'
+)
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_dt'
+  AND lineage_kind = 'CREATE_DYNAMIC_TABLE'
+----
+6
+
+# The source of other_dt was dropped and recreated under the same name, which permanently
+# invalidates the dynamic table. The id-addressed edge follows the binding and goes inactive
+# rather than attaching itself to the new table.
+query I
+SELECT count(*)
+FROM get_lineage('lineage_history_dt.other_dt', 'DYNAMIC_TABLE', 'UPSTREAM', 1)
+----
+0
+
+statement ok
+DROP DATABASE lineage_history_dt

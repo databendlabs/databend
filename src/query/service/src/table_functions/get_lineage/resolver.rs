@@ -26,6 +26,7 @@ use databend_common_expression::infer_table_schema;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_ENGINE;
 use databend_common_meta_app::schema::TableIdToName;
+use databend_common_meta_app::schema::is_dynamic_table_engine;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_sql::Planner;
 use databend_common_sql::planner::NameResolutionContext;
@@ -48,7 +49,11 @@ use crate::sessions::TableContext;
 
 #[derive(Clone, Debug)]
 pub(super) struct ResolvedObject {
+    /// The type in the lineage history, which addresses the object.
     pub object_type: LineageObjectType,
+    /// The type shown in results. A dynamic table is persisted as a table, so only this one
+    /// tells it apart.
+    pub display_type: LineageObjectType,
     pub catalog_type: String,
     pub catalog: String,
     pub database: String,
@@ -127,8 +132,10 @@ impl ObjectResolver {
             ObjectDomain::Table => LineageObjectType::Table,
             ObjectDomain::View => LineageObjectType::View,
             ObjectDomain::MaterializedView => LineageObjectType::MaterializedView,
+            ObjectDomain::DynamicTable => LineageObjectType::DynamicTable,
             ObjectDomain::Column => {
                 let (catalog, database, table_name) = parse_object_name(&self.ctx, value)?;
+                // A dynamic table resolves as a table.
                 for expected in [
                     LineageObjectType::Table,
                     LineageObjectType::View,
@@ -292,7 +299,15 @@ impl ObjectResolver {
         let address_kind = captured
             .map(|captured| captured.address_kind)
             .unwrap_or(AddressKind::Id);
-        let object_type = expected;
+        let (object_type, display_type) = match expected {
+            LineageObjectType::DynamicTable => {
+                (LineageObjectType::Table, LineageObjectType::DynamicTable)
+            }
+            LineageObjectType::Table if is_dynamic_table_engine(table.engine()) => {
+                (LineageObjectType::Table, LineageObjectType::DynamicTable)
+            }
+            expected => (expected, expected),
+        };
         let id = Some(table_id);
         let lookup_keys =
             object_lookup_keys(object_type, catalog_name, database_name, table_name, id);
@@ -342,10 +357,13 @@ impl ObjectResolver {
                 };
                 Some(Arc::new(definition.data.logical_schema))
             }
-            LineageObjectType::Table | LineageObjectType::Stage => Some(table.schema()),
+            LineageObjectType::Table
+            | LineageObjectType::DynamicTable
+            | LineageObjectType::Stage => Some(table.schema()),
         };
         Ok(Some(ResolvedObject {
             object_type,
+            display_type,
             catalog_type: captured
                 .map(|captured| captured.catalog_type.clone())
                 .unwrap_or_else(|| {
@@ -392,6 +410,7 @@ impl ObjectResolver {
         let key = format!("STAGE::NAME::{name}");
         Ok(Some(ResolvedObject {
             object_type: LineageObjectType::Stage,
+            display_type: LineageObjectType::Stage,
             catalog_type: "STAGE".to_string(),
             catalog: String::new(),
             database: String::new(),
@@ -413,6 +432,9 @@ fn matches_expected_type(table: &dyn Table, expected: LineageObjectType) -> bool
         }
         LineageObjectType::MaterializedView => {
             !table.is_temp() && is_materialized_view_engine(table.engine())
+        }
+        LineageObjectType::DynamicTable => {
+            !table.is_temp() && is_dynamic_table_engine(table.engine())
         }
         LineageObjectType::Table => is_lineage_table_endpoint(table.engine(), table.is_temp()),
         LineageObjectType::Stage => false,
@@ -494,11 +516,14 @@ pub(super) fn parse_object_name(
 
 #[cfg(test)]
 mod tests {
+    use databend_common_meta_app::schema::DYNAMIC_TABLE_ENGINE;
+
     use super::*;
 
     #[test]
     fn test_lineage_table_endpoint_engines() {
-        for engine in ["FUSE", "ICEBERG", "PAIMON"] {
+        // A dynamic table is persisted as a table.
+        for engine in ["FUSE", "ICEBERG", "PAIMON", DYNAMIC_TABLE_ENGINE] {
             assert!(is_lineage_table_endpoint(engine, false), "engine={engine}");
         }
         for engine in [VIEW_ENGINE, STREAM_ENGINE, "MEMORY"] {

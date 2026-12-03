@@ -560,6 +560,8 @@ fn test_pad(file: &mut impl Write) {
     run_ast(file, "rpad('', 1, '?')", &[]);
     run_ast(file, "rpad('hi', -1, '?')", &[]);
     run_ast(file, "rpad('hi', 2000000, '?')", &[]);
+    // A long string is cut in the error, and the rest of the message is kept.
+    run_ast(file, "rpad(repeat('a', 300), 301, '')", &[]);
     run_ast(file, "rpad(a, b, c)", &table);
     run_ast(file, "rpad(a, b, c)", &table_error);
 }

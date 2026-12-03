@@ -69,6 +69,10 @@ pub struct PlanCacheItem {
     /// only by a query with the same values.
     pub(crate) context_deps: ContextDeps,
     pub(crate) context_values: Vec<String>,
+    /// Values binding added to the result cache key, such as the value of `current_role()` in
+    /// a masking policy. A plan cache hit skips binding, so they are kept here and added on hit:
+    /// without them, a result would be cached under a key that other users and roles share.
+    pub(crate) result_cache_key_extras: Vec<String>,
 }
 
 static PLAN_CACHE: LazyLock<InMemoryLruCache<PlanCacheItem>> =
@@ -259,6 +263,11 @@ impl Planner {
         if plan_item.result_cache_uncacheable {
             self.ctx.result_cache_state().set_cacheable(false);
         }
+        for extra in &plan_item.result_cache_key_extras {
+            self.ctx
+                .result_cache_state()
+                .add_cache_key_extra(extra.clone());
+        }
         Some(plan_item.as_ref().clone())
     }
 
@@ -288,6 +297,7 @@ impl Planner {
             result_cache_uncacheable: !self.ctx.result_cache_state().cacheable(),
             context_deps,
             context_values,
+            result_cache_key_extras: self.ctx.result_cache_state().cache_key_extras(),
         };
         let cache = LazyLock::force(&PLAN_CACHE);
         cache.insert(cache_ctx.cache_key, plan_item);
