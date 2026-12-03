@@ -69,6 +69,182 @@ async fn test_window_input_reuse_preserves_nondeterministic_expressions() -> Res
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_recursive_cte_subquery() -> Result<()> {
+    run_binder_cases(
+        "binder_recursive_cte_subquery.txt",
+        &[
+            SqlTestCase {
+                name: "recursive_reference_in_filter",
+                description: "IN subqueries must scan the active recursive CTE, not expand it again.",
+                setup_sqls: &[],
+                sql: "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+                      SELECT m.n + 1 FROM m WHERE m.n < 3 AND m.n IN (SELECT n FROM m)) \
+                      SELECT count(*) FROM m",
+            },
+            SqlTestCase {
+                name: "recursive_reference_in_projection",
+                description: "Aliased recursive references in CASE/NOT IN inherit the recursive scope.",
+                setup_sqls: &[],
+                sql: "WITH RECURSIVE m(n, v) AS (SELECT 0, 1::BIGINT UNION ALL \
+                      SELECT m.n + 1, CASE WHEN m.v + 1 NOT IN (SELECT m2.v FROM m m2) \
+                      THEN m.v + 2 ELSE m.v + 1 END FROM m WHERE m.n < 3) \
+                      SELECT count(*), max(v) FROM m",
+            },
+            SqlTestCase {
+                name: "recursive_reference_in_derived_table",
+                description: "Derived tables inside scalar subqueries preserve the recursive scope.",
+                setup_sqls: &[],
+                sql: "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+                      SELECT x.n + 1 FROM (SELECT n FROM m) x WHERE x.n < 3 AND x.n IN \
+                      (SELECT n FROM (SELECT n FROM m) nested)) SELECT count(*) FROM m",
+            },
+            SqlTestCase {
+                name: "recursive_reference_in_cte",
+                description: "A non-recursive CTE inside a scalar subquery can scan the recursive step.",
+                setup_sqls: &[],
+                sql: "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+                      SELECT n + 1 FROM m WHERE n < 3 AND n IN \
+                      (WITH q AS (SELECT n FROM m) SELECT n FROM q)) SELECT count(*) FROM m",
+            },
+            SqlTestCase {
+                name: "independent_recursive_cte_in_subquery",
+                description: "An independent recursive CTE must bind its own definition and restore the outer scope.",
+                setup_sqls: &[],
+                sql: "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+                      SELECT n + 1 FROM m WHERE n < 3 AND \
+                      (WITH RECURSIVE other(x) AS (SELECT 1 UNION ALL \
+                      SELECT x + 1 FROM other WHERE x < 2) SELECT max(x) FROM other) = 2 \
+                      AND n IN (SELECT n FROM m)) SELECT count(*) FROM m",
+            },
+            SqlTestCase {
+                name: "recursive_cte_reused_in_main_query",
+                description: "Leaving a recursive member must restore the main query's binding scope.",
+                setup_sqls: &[],
+                sql: "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+                      SELECT n + 1 FROM m WHERE n < 3 AND n IN (SELECT n FROM m)) \
+                      SELECT (SELECT count(*) FROM m), count(*) FROM m",
+            },
+        ],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_recursive_cte_materialized_reference() -> Result<()> {
+    let case = SqlTestCase {
+        name: "recursive_cte_materialized_reference",
+        description: "Explicit materialization cannot capture the active recursive generation.",
+        setup_sqls: &[],
+        sql: "SELECT 1",
+    };
+    let ctx = setup_context(&case).await?;
+    for query in [
+        "WITH q AS MATERIALIZED (SELECT n FROM m) SELECT n FROM q",
+        "WITH q AS MATERIALIZED (SELECT (SELECT n FROM m) AS n) SELECT n FROM q",
+        "WITH q AS (SELECT n FROM m), r AS MATERIALIZED (SELECT n FROM q) SELECT n FROM r",
+    ] {
+        let sql = format!(
+            "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+             SELECT n + 1 FROM m WHERE n < 3 AND n IN ({query})) SELECT n FROM m"
+        );
+        let err = ctx.bind_sql(&sql).await.unwrap_err();
+        assert_eq!(err.code(), 1002);
+        assert_eq!(
+            err.message(),
+            "AS MATERIALIZED CTEs cannot reference the active recursive CTE"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_recursive_cte_reference_in_anchor() -> Result<()> {
+    let case = SqlTestCase {
+        name: "recursive_cte_reference_in_anchor",
+        description: "A self reference in the anchor must not expand the CTE again.",
+        setup_sqls: &[],
+        sql: "SELECT 1",
+    };
+    let ctx = setup_context(&case).await?;
+    for anchor in [
+        "SELECT n FROM m",
+        "SELECT 0 WHERE 0 NOT IN (SELECT n FROM m)",
+        "SELECT n FROM (SELECT n FROM m) t",
+        "(WITH q AS (SELECT n FROM m) SELECT n FROM q)",
+        "SELECT x FROM (WITH RECURSIVE o(x) AS (SELECT n FROM m UNION ALL \
+         SELECT x + 1 FROM o WHERE x < 1) SELECT x FROM o) t",
+        "SELECT x FROM (WITH RECURSIVE o(x) AS (SELECT 0 UNION ALL \
+         SELECT x + 1 FROM o, m WHERE x < 1) SELECT x FROM o) t",
+    ] {
+        let sql = format!(
+            "WITH RECURSIVE m(n) AS ({anchor} UNION ALL \
+             SELECT n + 1 FROM m WHERE n < 3) SELECT n FROM m"
+        );
+        let err = ctx.bind_sql(&sql).await.unwrap_err();
+        assert_eq!(err.code(), 1065, "{sql}: {}", err.message());
+        assert_eq!(
+            err.message(),
+            "recursive reference to query 'm' must not appear within its non-recursive term",
+            "{sql}"
+        );
+    }
+
+    // Members after the first UNION ALL are bound inside the anchor's set operation,
+    // but they are recursive members and keep scanning the current generation.
+    ctx.bind_sql(
+        "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM m WHERE n < 2 \
+         UNION ALL SELECT n + 10 FROM m WHERE n = 0) SELECT n FROM m",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_recursive_cte_reference_in_nested_recursive_cte() -> Result<()> {
+    let case = SqlTestCase {
+        name: "recursive_cte_reference_in_nested_recursive_cte",
+        description: "A nested recursive CTE must not expand the enclosing recursive CTE again.",
+        setup_sqls: &[],
+        sql: "SELECT 1",
+    };
+    let ctx = setup_context(&case).await?;
+    for inner in [
+        // Reference from the nested member.
+        "WITH RECURSIVE o(x) AS (SELECT 0 UNION ALL \
+         SELECT o.x + 1 FROM o, m WHERE o.x < m.n) SELECT x FROM o",
+        // Reference from the nested anchor.
+        "WITH RECURSIVE o(x) AS (SELECT n FROM m UNION ALL \
+         SELECT x + 1 FROM o WHERE x < 1) SELECT x FROM o",
+        // Reference from a subquery in the nested member.
+        "WITH RECURSIVE o(x) AS (SELECT 0 UNION ALL \
+         SELECT x + 1 FROM o WHERE x < (SELECT max(n) FROM m)) SELECT x FROM o",
+    ] {
+        let sql = format!(
+            "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+             SELECT n + 1 FROM m WHERE n < 3 AND n IN ({inner})) SELECT n FROM m"
+        );
+        let err = ctx.bind_sql(&sql).await.unwrap_err();
+        assert_eq!(err.code(), 1002, "{sql}: {}", err.message());
+        assert_eq!(
+            err.message(),
+            "recursive reference to query 'm' inside a nested recursive CTE is not supported",
+            "{sql}"
+        );
+    }
+
+    // The nested recursive CTE still scans its own generation, and the outer member
+    // scans its own generation after the nested CTE is bound.
+    ctx.bind_sql(
+        "WITH RECURSIVE m(n) AS (SELECT 0 UNION ALL \
+         SELECT n + 1 FROM m WHERE n < 3 AND n IN (WITH RECURSIVE o(x) AS \
+         (SELECT 0 UNION ALL SELECT x + 1 FROM o WHERE x < 3) SELECT x FROM o) \
+         AND n IN (SELECT n FROM m)) SELECT n FROM m",
+    )
+    .await?;
+    Ok(())
+}
+
 #[test]
 fn test_deep_left_join_binding() -> Result<()> {
     // Leave room for AST cloning without letting the debug query runtime's larger
