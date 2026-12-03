@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::Result;
 use databend_common_expression::ConstantFolder;
@@ -45,8 +46,10 @@ use databend_common_sql::plans::RelOp;
 use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::ScalarItem;
 use databend_common_sql::plans::Visitor;
+use databend_common_storages_fuse::operations::read::length_only::length_only_columns_of;
 use itertools::Itertools;
 
+use crate::physical_plans::TableScan;
 use crate::physical_plans::explain::PlanStatsInfo;
 use crate::physical_plans::format::EvalScalarFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -298,6 +301,7 @@ impl PhysicalPlanBuilder {
                 projections.insert(index + input_column_nums);
             }
         }
+        let input = scan_length_only_columns(input, &exprs, &projections);
         Ok(PhysicalPlan::new(EvalScalar {
             input,
             exprs,
@@ -453,4 +457,65 @@ impl<'a> Visitor<'a> for FlattenColumnsVisitor {
         }
         Ok(())
     }
+}
+
+/// `input` with the columns of a fuse scan that `exprs` read only the byte lengths of
+/// (`octet_length`, comparisons with `''`) and do not pass on (`projections`), and that the
+/// filters and order of the scan read at most the lengths of, read as their lengths: see
+/// `PushDownInfo::length_only_columns`. Nothing above reads them, as they are not output. The
+/// scan keeps those of its `String` columns only.
+fn scan_length_only_columns(
+    input: PhysicalPlan,
+    exprs: &[(RemoteExpr, Symbol)],
+    projections: &BTreeSet<usize>,
+) -> PhysicalPlan {
+    let Some(scan) = input.as_any().downcast_ref::<TableScan>() else {
+        return input;
+    };
+    let (DataSourceInfo::TableSource(table_info), Some(push_downs), Ok(schema)) = (
+        &scan.source.source_info,
+        &scan.source.push_downs,
+        scan.output_schema(),
+    ) else {
+        return input;
+    };
+    if table_info.engine() != "FUSE" {
+        return input;
+    }
+    let scan_exprs = [&push_downs.filters, &push_downs.secure_filters]
+        .into_iter()
+        .flatten()
+        .flat_map(|filters| [&filters.filter, &filters.inverted_filter])
+        .chain(push_downs.prewhere.iter().map(|prewhere| &prewhere.filter))
+        .chain(push_downs.order_by.iter().map(|(expr, _, _)| expr))
+        .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
+        .collect::<Vec<_>>();
+    let scan_reads = scan_exprs
+        .iter()
+        .flat_map(|expr| expr.column_refs().into_keys())
+        .collect::<HashSet<_>>();
+    let mut columns = length_only_columns_of(
+        exprs
+            .iter()
+            .map(|(expr, _)| expr.as_expr(&BUILTIN_FUNCTIONS)),
+    )
+    .filter(|offset| !projections.contains(offset))
+    .filter_map(|offset| {
+        let symbol = schema.field(offset).name();
+        let (column, _) = scan.name_mapping.iter().find(|(_, s)| *s == symbol)?;
+        // The scan reads it at most for its lengths too.
+        (!scan_reads.contains(column)
+            || length_only_columns_of(&scan_exprs).any(|scan_column| scan_column == *column))
+        .then(|| column.clone())
+    })
+    .collect::<Vec<_>>();
+    if columns.is_empty() {
+        return input;
+    }
+    columns.sort();
+    let mut scan = scan.clone();
+    if let Some(push_downs) = scan.source.push_downs.as_mut() {
+        push_downs.length_only_columns = columns;
+    }
+    PhysicalPlan::new(scan)
 }

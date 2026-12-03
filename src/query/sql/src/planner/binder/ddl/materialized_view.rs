@@ -13,17 +13,22 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_ast::ast::AlterMaterializedViewStmt;
 use databend_common_ast::ast::AlterTableAction;
 use databend_common_ast::ast::ClusterType as AstClusterType;
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::CreateMaterializedViewStmt;
 use databend_common_ast::ast::DropMaterializedViewStmt;
 use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::ExplainKind;
+use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
+use databend_common_ast::ast::OrderByExpr;
 use databend_common_ast::ast::RefreshMaterializedViewStmt;
 use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::ShowCreateMaterializedViewStmt;
@@ -49,18 +54,19 @@ use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN;
 use databend_common_meta_app::schema::MVDefinition;
+use databend_common_meta_app::schema::MVSourceColumn;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::is_materialized_view_engine;
-use databend_enterprise_materialized_view::get_materialized_view_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::table::OPT_KEY_AGGRESSIVE_RECLUSTER;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING_BEGIN_VER;
 use databend_storages_common_table_meta::table::OPT_KEY_COMMENT;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
+use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS;
 use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_DATABASE_NAME;
 use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_NAME;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
@@ -72,6 +78,8 @@ use databend_storages_common_table_meta::table::is_fuse_engine;
 use log::debug;
 
 use crate::BindContext;
+use crate::ColumnEntry;
+use crate::ColumnSet;
 use crate::MaterializedViewCandidate;
 use crate::MaterializedViewCandidateReadMode;
 use crate::MetadataRef;
@@ -81,6 +89,9 @@ use crate::binder::Binder;
 use crate::binder::ViewIdent;
 use crate::binder::bind_table_reference::MaterializedViewReadMode;
 use crate::check_materialized_view_source_without_policy;
+use crate::expand_materialized_view_star;
+use crate::materialized_view_ident;
+use crate::materialized_view_star_queries;
 use crate::optimizer::ir::SExpr;
 use crate::parse_materialized_view_query;
 use crate::planner::semantic::MaterializedViewChecker;
@@ -95,6 +106,7 @@ use crate::plans::DropMaterializedViewPlan;
 use crate::plans::DropTableClusterKeyPlan;
 use crate::plans::MaintenanceTarget;
 use crate::plans::ModifyTableCommentPlan;
+use crate::plans::Operator;
 use crate::plans::Plan;
 use crate::plans::RefreshMaterializedViewPlan;
 use crate::plans::RelOperator;
@@ -197,27 +209,25 @@ impl Binder {
             }
 
             let source_table_id = source_table.get_id();
+            let catalog = self.ctx.get_catalog(source_entry.catalog()).await?;
             let source_key = (source_entry.catalog().to_string(), source_table_id);
             // A table read twice in the statement, as in a self join, reads its bindings once.
-            let snapshot = match self.pre_resolved_mv_bindings.get(&source_key).cloned() {
-                Some(snapshot) => snapshot,
+            let materialized_views = match self.pre_resolved_mv_bindings.get(&source_key).cloned() {
+                Some(materialized_views) => materialized_views,
                 None => {
-                    let snapshot = Arc::new(
-                        self.ctx
-                            .get_catalog(source_entry.catalog())
-                            .await?
-                            .get_mv_source_binding_snapshot(&tenant, source_table_id)
+                    let materialized_views = Arc::new(
+                        catalog
+                            .list_valid_mvs_by_source_table_id(&tenant, source_table_id)
                             .await?,
                     );
                     self.pre_resolved_mv_bindings
-                        .insert(source_key, snapshot.clone());
-                    snapshot
+                        .insert(source_key, materialized_views.clone());
+                    materialized_views
                 }
             };
-            if snapshot.materialized_views.is_empty() {
+            if materialized_views.is_empty() {
                 continue;
             }
-            let catalog = self.ctx.get_catalog(source_entry.catalog()).await?;
 
             let source_info = source_table.get_table_info();
             let source_table_seq = source_info.ident.seq;
@@ -226,14 +236,25 @@ impl Binder {
                 .options
                 .get(OPT_KEY_SNAPSHOT_LOCATION)
                 .cloned();
-            let mut candidates = Vec::with_capacity(snapshot.materialized_views.len());
-            for mv in &snapshot.materialized_views {
+            let mut candidates = Vec::with_capacity(materialized_views.len());
+            for mv in materialized_views.iter() {
                 if mv
                     .table_meta
                     .data
                     .materialized_view_source_table_id()
                     .map_err(ErrorCode::from)?
                     != source_table_id
+                {
+                    continue;
+                }
+                // The definition reads the source by its name at CREATE: skip an MV whose source
+                // or source database was renamed without binding it.
+                let bound_name =
+                    |key: &str| mv.table_meta.data.options.get(key).map(String::as_str);
+                if bound_name(OPT_KEY_MATERIALIZED_VIEW_SOURCE_DATABASE_NAME)
+                    .is_some_and(|name| name != source_entry.database())
+                    || bound_name(OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_NAME)
+                        .is_some_and(|name| name != source_entry.name())
                 {
                     continue;
                 }
@@ -281,12 +302,22 @@ impl Binder {
                 };
                 let mut candidate_context = bind_context.new_view_scope(view_ident.clone())?;
                 candidate_context.planning_materialized_view_rewrite = true;
+                // A definition that no longer binds does not match the source: skip it.
                 let (definition, definition_context) =
-                    self.bind_query(&mut candidate_context, &logical_query)?;
+                    match self.bind_query(&mut candidate_context, &logical_query) {
+                        Ok(bound) => bound,
+                        Err(error) => {
+                            debug!(
+                                "skip materialized view candidate {}.{}: {}",
+                                mv_database, mv_name, error
+                            );
+                            continue;
+                        }
+                    };
 
                 let mut read_context = bind_context.new_view_scope(view_ident)?;
                 read_context.planning_materialized_view_rewrite = true;
-                let read_result = self.bind_materialized_view_with_mode(
+                let read_result = match self.bind_materialized_view_with_mode(
                     &mut read_context,
                     source_entry.catalog(),
                     &mv_database,
@@ -298,7 +329,11 @@ impl Binder {
                     None,
                     Some((source_table.clone(), source_entry.database().to_string())),
                     false,
-                )?;
+                ) {
+                    Ok(read_result) => read_result,
+                    Err(error) if error.code() == ErrorCode::INVALID_MATERIALIZED_VIEW => continue,
+                    Err(error) => return Err(error),
+                };
                 let read_plan = read_result.s_expr;
                 let read_context = read_result.bind_context;
                 let read_mode = match read_result.read_mode {
@@ -378,6 +413,40 @@ impl Binder {
             .cloned()
             .collect();
         TableSchemaRefExt::create(fields)
+    }
+
+    /// The columns of `source_schema` that the storage definition `s_expr` reads.
+    fn materialized_view_read_columns(
+        s_expr: &SExpr,
+        bind_context: &BindContext,
+        metadata: &MetadataRef,
+        source_schema: &TableSchemaRef,
+    ) -> Vec<MVSourceColumn> {
+        let mut used = ColumnSet::new();
+        let mut stack = vec![s_expr];
+        while let Some(s_expr) = stack.pop() {
+            for scalar in s_expr.plan().scalar_expr_iter() {
+                scalar.collect_used_columns(&mut used);
+            }
+            stack.extend(s_expr.children());
+        }
+        used.extend(bind_context.columns.iter().map(|column| column.index));
+
+        let metadata = metadata.read();
+        let column_ids = used
+            .into_iter()
+            .filter_map(|index| match metadata.column(index) {
+                ColumnEntry::BaseTableColumn(column) => Some(column.column_id),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        // An inner column id of a nested field reads the whole field.
+        source_schema
+            .fields()
+            .iter()
+            .filter(|field| field.column_ids().iter().any(|id| column_ids.contains(id)))
+            .map(MVSourceColumn::from_field)
+            .collect()
     }
 
     /// Build the physical schema from rewriter names and types inferred by binding.
@@ -494,6 +563,46 @@ impl Binder {
         Ok(metadata.tables()[0].clone())
     }
 
+    /// Resolve the ORDER BY of a bound top-N definition to output column positions, with the
+    /// direction and NULLS placement chosen by binding.
+    fn materialized_view_top_n_order(
+        s_expr: &SExpr,
+        bind_context: &BindContext,
+        order_by_len: usize,
+    ) -> Result<Vec<(usize, bool, bool)>> {
+        let mut current = s_expr;
+        let sort = loop {
+            if let RelOperator::Sort(sort) = current.plan() {
+                break sort;
+            }
+            current = current.child(0).map_err(|_| {
+                ErrorCode::Internal("top-N materialized view definition has no Sort")
+            })?;
+        };
+        // The binder drops constant ORDER BY keys. Persisted keys pair with the remaining
+        // items by position, so require one bound item per key.
+        if sort.items.len() != order_by_len {
+            return Err(ErrorCode::InvalidMaterializedView(
+                "ORDER BY of a top-N materialized view must not contain constant expressions",
+            ));
+        }
+        sort.items
+            .iter()
+            .map(|item| {
+                let position = bind_context
+                    .columns
+                    .iter()
+                    .position(|column| column.index == item.index)
+                    .ok_or_else(|| {
+                        ErrorCode::InvalidMaterializedView(
+                            "ORDER BY of a top-N materialized view must only use columns of its select list",
+                        )
+                    })?;
+                Ok((position, item.asc, item.nulls_first))
+            })
+            .collect()
+    }
+
     #[async_backtrace::framed]
     pub(in crate::planner::binder) async fn bind_create_materialized_view(
         &mut self,
@@ -532,7 +641,7 @@ impl Binder {
         let checker = MaterializedViewChecker::check_query(query);
         if !checker.is_supported() {
             return Err(ErrorCode::SemanticError(format!(
-                "Materialized View only supports simple SELECT queries over one table, with optional WHERE/GROUP BY clauses, registered aggregate functions, and deterministic expressions",
+                "Materialized View only supports simple SELECT queries over one table, with optional WHERE/GROUP BY clauses, registered aggregate functions, and deterministic expressions, or a non-aggregate SELECT with ORDER BY and a constant LIMIT",
             )));
         }
 
@@ -568,6 +677,7 @@ impl Binder {
             );
         let original_query_plan = self.as_query_plan(query).await?;
         let Plan::Query {
+            s_expr: original_expr,
             metadata: original_metadata,
             bind_context: original_bind_context,
             ..
@@ -657,10 +767,6 @@ impl Binder {
                 ]),
             });
         let source_catalog = self.ctx.get_catalog(&source_catalog_name).await?;
-        let expected_source_generation = get_materialized_view_handler()
-            .get_mv_current_source_generation(source_catalog.as_ref(), &tenant, source_table_id)
-            .await?
-            .unwrap_or(0);
 
         // The source option update is intentionally deferred to CREATE so publishing the MV and
         // enabling CHANGE_TRACKING remain atomic. Bind the physical definition against an exact,
@@ -688,6 +794,43 @@ impl Binder {
             source_database.clone(),
             self.name_resolution_ctx.clone(),
         ))?;
+        // Expand each star target by binding it alone against the same source, which applies
+        // its qualification and EXCLUDE/COLUMNS filter exactly as an ordinary query does.
+        if checker.has_star() {
+            let mut expansions = Vec::new();
+            for star_query in materialized_view_star_queries(&original_query)? {
+                let Plan::Query { bind_context, .. } = self.as_query_plan(&star_query).await?
+                else {
+                    return Err(ErrorCode::Internal(
+                        "materialized view star expansion must produce a Query plan",
+                    ));
+                };
+                expansions.push(
+                    bind_context
+                        .columns
+                        .iter()
+                        .map(|column| column.column_name.clone())
+                        .collect(),
+                );
+            }
+            expand_materialized_view_star(&mut original_query, &expansions)?;
+        }
+        // Persist the top-N order with the direction and NULLS placement resolved under the
+        // creating session, so later sessions with other defaults keep the same rows.
+        let top_n_order = if checker.is_top_n() {
+            let order = Self::materialized_view_top_n_order(
+                original_expr.logical()?,
+                original_bind_context,
+                original_query.order_by.len(),
+            )?;
+            for (item, (_, asc, nulls_first)) in original_query.order_by.iter_mut().zip(&order) {
+                item.asc = Some(*asc);
+                item.nulls_first = Some(*nulls_first);
+            }
+            Some(order)
+        } else {
+            None
+        };
 
         // 2. Rewrite the qualified definition into storage form, recording logical-to-physical
         // output mapping in the same pass.
@@ -700,8 +843,31 @@ impl Binder {
             checker.is_aggregating(),
             &source_database,
             specified_columns,
+            self.name_resolution_ctx.clone(),
         );
         physical_rewriter.rewrite_query(&mut physical_query)?;
+        // Storage rows keep the same order keys as physical columns. Reads and refreshes then order
+        // persisted rows without re-evaluating source expressions.
+        if let Some(order) = &top_n_order {
+            let physical_names = physical_rewriter.physical_names();
+            physical_query.order_by = order
+                .iter()
+                .map(|(position, asc, nulls_first)| OrderByExpr {
+                    expr: Expr::ColumnRef {
+                        span: None,
+                        column: ColumnRef {
+                            database: None,
+                            table: None,
+                            column: ColumnID::Name(materialized_view_ident(
+                                &physical_names[*position],
+                            )),
+                        },
+                    },
+                    asc: Some(*asc),
+                    nulls_first: Some(*nulls_first),
+                })
+                .collect();
+        }
 
         // 3. Bind storage SQL independently: aggregate outputs now have physical serialized-state
         // semantics, so this plan cannot be shared with the logical definition bind above.
@@ -787,6 +953,16 @@ impl Binder {
             OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_NAME.to_owned(),
             source_table_name,
         );
+        // A later change of a column the MV reads invalidates it.
+        options.insert(
+            OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS.to_owned(),
+            MVSourceColumn::encode(&Self::materialized_view_read_columns(
+                storage_expr.logical()?,
+                physical_bind_context,
+                physical_metadata,
+                &source_table.get_table_info().meta.schema,
+            )),
+        );
         // CreateTableInterpreter removes this transport option and stores it in TableMeta.comment;
         // ALTER MATERIALIZED VIEW SET OPTIONS does not accept COMMENT.
         if let Some(comment) = comment {
@@ -853,7 +1029,6 @@ impl Binder {
             mv_definition,
             source_table_option,
             query_plan: Box::new(original_query_plan),
-            expected_source_generation,
         };
 
         Ok(Plan::CreateMaterializedView(Box::new(plan)))

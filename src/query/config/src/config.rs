@@ -1743,12 +1743,6 @@ pub struct QueryConfig {
     #[clap(long, value_name = "VALUE", default_value = "14400")]
     pub http_session_timeout_secs: u64,
 
-    #[clap(long, value_name = "VALUE", default_value = "127.0.0.1")]
-    pub flight_sql_handler_host: String,
-
-    #[clap(long, value_name = "VALUE", default_value = "8900")]
-    pub flight_sql_handler_port: u16,
-
     #[clap(long, value_name = "VALUE", default_value = "127.0.0.1:9090")]
     pub flight_api_address: String,
 
@@ -1769,12 +1763,6 @@ pub struct QueryConfig {
 
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub http_handler_tls_server_root_ca_cert: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub flight_sql_tls_server_cert: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub flight_sql_tls_server_key: String,
 
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub api_tls_server_cert: String,
@@ -2044,9 +2032,6 @@ pub struct QueryConfig {
 
     #[clap(skip)]
     pub resources_management: Option<ResourcesManagementConfig>,
-
-    #[clap(long, value_name = "VALUE", default_value = "false")]
-    pub enable_queries_executor: bool,
 
     /// Controls how table hooks after write are executed. Supported values: sync, async.
     #[clap(long, value_name = "VALUE", default_value = "sync")]
@@ -3709,10 +3694,9 @@ impl CacheConfig {
 #[serde(rename_all = "snake_case")]
 #[value(rename_all = "snake_case")]
 pub enum MetaServiceCache {
-    /// The users of the tenant, read by the HTTP password and key-pair logins, by the MySQL and
-    /// FlightSQL logins, and by the HTTP requests authenticated by a session token. A stale copy
-    /// can keep a `DROP USER`, a password or key change, `DISABLED`, a revoked grant or role, or
-    /// a new network policy of the user from taking effect for these on this node.
+    /// The users of the tenant, read by HTTP password and key-pair authentication and MySQL
+    /// logins. A stale copy can delay a `DROP USER`, a password or key change, `DISABLED`, a
+    /// revoked grant or role, or a new user network policy from taking effect on this node.
     User,
     /// The global settings of the tenant, read by every new session. A stale copy can keep a
     /// change of a global setting, such as the `network_policy` that logins enforce, from taking

@@ -92,12 +92,7 @@ impl ResponseError for HttpErrorCode {
             return s;
         }
         match self.error_code.code() {
-            ErrorCode::AUTHENTICATE_FAILURE
-            | ErrorCode::SESSION_TOKEN_EXPIRED
-            | ErrorCode::SESSION_TOKEN_NOT_FOUND
-            | ErrorCode::REFRESH_TOKEN_EXPIRED
-            | ErrorCode::REFRESH_TOKEN_NOT_FOUND
-            | ErrorCode::UNKNOWN_USER => StatusCode::UNAUTHORIZED,
+            ErrorCode::AUTHENTICATE_FAILURE | ErrorCode::UNKNOWN_USER => StatusCode::UNAUTHORIZED,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

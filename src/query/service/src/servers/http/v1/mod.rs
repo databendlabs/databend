@@ -41,6 +41,7 @@ use poem::Request;
 use poem::Response;
 #[cfg(not(feature = "storage-stage"))]
 use poem::web::Multipart;
+pub use query::CredentialBinding;
 pub use query::ExecuteStateKind;
 pub use query::ExpiringMap;
 pub use query::ExpiringState;
@@ -56,13 +57,9 @@ use serde::Deserialize;
 #[cfg(not(feature = "storage-stage"))]
 use serde::Serialize;
 pub use session::ClientSessionManager;
-pub(crate) use session::SessionClaim;
 pub use session::login_handler::LoginResponse;
 pub use session::login_handler::login_handler;
 pub use session::logout_handler::logout_handler;
-pub use session::refresh_handler::RefreshResponse;
-pub use session::refresh_handler::refresh_handler;
-pub(crate) use session::unix_ts;
 pub use stage::UploadToStageResponse;
 pub use stage::upload_to_stage;
 #[cfg(feature = "storage-stage")]

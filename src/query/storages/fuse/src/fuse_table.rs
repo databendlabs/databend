@@ -85,6 +85,7 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::ApproxDistinctColumns;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::bind_normalized_key_exprs;
+use databend_common_sql::bind_partition_keys_for_pruning;
 use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
 use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::plans::TruncateMode;
@@ -147,6 +148,7 @@ use crate::FUSE_OPT_KEY_ENABLE_PARQUET_DICTIONARY;
 use crate::FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN;
 use crate::FUSE_OPT_KEY_FILE_SIZE;
 use crate::FUSE_OPT_KEY_ROW_PER_BLOCK;
+use crate::FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
 use crate::FuseSegmentFormat;
@@ -410,6 +412,12 @@ impl FuseTable {
             .get(FUSE_OPT_KEY_DATA_PAGE_BYTES)
             .and_then(|v| v.parse::<usize>().ok());
 
+        let string_dictionary_page_size = self
+            .table_info
+            .options()
+            .get(FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE)
+            .and_then(|v| v.parse::<usize>().ok());
+
         WriteSettings {
             storage_format: self.storage_format,
             table_compression: self.table_compression,
@@ -418,6 +426,7 @@ impl FuseTable {
             enable_parquet_dictionary: enable_parquet_dictionary_encoding,
             data_page_rows,
             data_page_bytes,
+            string_dictionary_page_size,
             col_stats_truncate_lens: self
                 .table_info
                 .meta
@@ -738,9 +747,13 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
     ) -> Option<PartitionPruningInfo> {
-        let partition_keys = self.linear_partition_keys(ctx);
-        (!partition_keys.is_empty()).then_some(PartitionPruningInfo {
-            partition_keys,
+        let key_exprs = self.resolve_partition_keys()?;
+        let keys = bind_partition_keys_for_pruning(ctx, Arc::new(self.clone()), key_exprs).ok()?;
+        Some(PartitionPruningInfo {
+            partition_keys: keys
+                .into_iter()
+                .map(|key| key.map(|key| self.key_to_remote_expr(key)))
+                .collect(),
             partition_key_id: self.partition_key_id(),
         })
     }
@@ -767,12 +780,14 @@ impl FuseTable {
 
     fn keys_to_remote_exprs(&self, keys: Vec<Expr<usize>>) -> Vec<RemoteExpr<String>> {
         keys.into_iter()
-            .map(|key| {
-                key.project_column_ref(|index| Ok(self.schema().field(*index).name().to_string()))
-                    .unwrap()
-                    .as_remote_expr()
-            })
+            .map(|key| self.key_to_remote_expr(key))
             .collect()
+    }
+
+    fn key_to_remote_expr(&self, key: Expr<usize>) -> RemoteExpr<String> {
+        key.project_column_ref(|index| Ok(self.schema().field(*index).name().to_string()))
+            .unwrap()
+            .as_remote_expr()
     }
 
     pub fn bloom_index_cols(&self) -> BloomIndexColumns {

@@ -786,7 +786,7 @@ where
         let signature = FunctionSignature {
             name: builder.name().to_string(),
             args_type: args_type.to_vec(),
-            return_type: return_type.clone(),
+            return_type,
         };
 
         let calc_wrapper = TypedBinaryCalcDomain::<I1, I2, O> {

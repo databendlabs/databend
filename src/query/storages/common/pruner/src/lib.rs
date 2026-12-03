@@ -36,6 +36,7 @@ pub use limiter_pruner::LimiterPrunerCreator;
 pub use range_pruner::RangeIndexInput;
 pub use range_pruner::RangePruner;
 pub use range_pruner::RangePrunerCreator;
+pub use range_pruner::RangeResult;
 pub use topn_pruner::TopNPruner;
 pub use virtual_segment_schema::ProjectedVirtualPath;
 pub use virtual_segment_schema::ProjectedVirtualSegmentField;

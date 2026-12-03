@@ -17,17 +17,17 @@ authenticated user with limited grants inside one tenant; an authenticated user 
 administrator, and a tenant's process is not the cluster.
 
 Prioritize privilege checks on every plan, row access policy and data masking on every read path,
-authentication on the HTTP, MySQL and Arrow Flight SQL handlers, anything that lets a process act on a
-tenant other than its configured `tenant_id` (meta requests, storage paths that escape the configured
-root, `ATTACH TABLE` and shared-storage metadata), exposure of stage/connection credentials, session
-tokens, or credentials the process itself holds, outbound requests driven by user-supplied
+authentication on the HTTP and MySQL handlers, anything that lets a process act on a tenant other
+than its configured `tenant_id` (meta requests, storage paths that escape the configured root,
+`ATTACH TABLE` and shared-storage metadata), exposure of stage/connection credentials or
+credentials the process itself holds, outbound requests driven by user-supplied
 URIs, parsing of attacker-controlled files and table metadata, and the embedded UDF runtimes.
 
 ## Components and trust boundaries
 
-- `src/query/service/src/servers/http/` (`:8000`), `servers/mysql/` (`:3307`, on `opensrv-mysql`),
-  `servers/flight_sql/` (`:8900`): client-facing protocol handling, session and token lifecycle
-  (`http/v1/session/`), stage upload and streaming load, catalog browsing. `servers/flight/` (`:9091`)
+- `src/query/service/src/servers/http/` (`:8000`) and `servers/mysql/` (`:3307`, on `opensrv-mysql`):
+  client-facing protocol handling, session lifecycle (`http/v1/session/`), stage upload and streaming
+  load, catalog browsing. `servers/flight/` (`:9091`)
   is the node-to-node API and must still authenticate peers. `servers/admin/` (`:8080`) and metrics
   are operator-only and expected to be firewalled.
 - `src/query/service/src/auth.rs`, `src/query/users/` (users, roles, grants, password and network
@@ -83,7 +83,7 @@ bash ./scripts/ci/deploy/databend-query-standalone.sh
 
 This passes `--internal-enable-sandbox-tenant`. For default tenant handling run
 `target/debug/databend-query -c scripts/ci/deploy/config/databend-query-node-1.toml` directly. Ports:
-HTTP `8000`, MySQL `3307`, Flight SQL `8900`, admin `8080`, meta gRPC `9191`. The config defines user
+HTTP `8000`, MySQL `3307`, admin `8080`, meta gRPC `9191`. The config defines user
 `root` with `no_password` from `127.0.0.1`; create more users with `CREATE USER` to test RBAC.
 
 ```bash
@@ -117,8 +117,8 @@ local fixtures.
 Acting on another tenant's metadata or storage from a tenant process, authentication bypass on any
 handler, disclosure of credentials the process holds, UDF sandbox escape, and memory
 corruption reachable from SQL, a staged file, or table metadata merit critical severity. Privilege
-escalation past the caller's grants, row access policy or data masking bypass, credential or session
-token disclosure, SSRF with the node's credentials, and silent corruption of committed data generally
+escalation past the caller's grants, row access policy or data masking bypass, credential
+disclosure, SSRF with the node's credentials, and silent corruption of committed data generally
 merit high. For process abort, unbounded allocation or hangs from crafted input, consider
 authentication, amplification, and how ordinary the triggering input looks rather than a fixed rating.
 Operator-only surfaces (admin API, metrics, config, CLI), licence-gating, vulnerable dependencies

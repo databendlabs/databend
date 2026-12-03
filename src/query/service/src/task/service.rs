@@ -65,6 +65,7 @@ use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::UserApiProvider;
 use databend_common_version::BUILD_INFO;
 use databend_meta_client::kvapi::StructKey;
+use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::SeqV;
 use databend_meta_client::types::protobuf::WatchRequest;
 use databend_meta_client::types::protobuf::WatchResponse;
@@ -81,7 +82,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::InterpreterFactory;
+use crate::interpreters::attach_query_hash;
+use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::lineage_enabled;
 use crate::interpreters::util::ScriptClient;
 use crate::meta_client_error;
 use crate::meta_service_error;
@@ -503,7 +507,7 @@ impl TaskService {
             }
             TaskMessage::ExecuteTask(task) => {
                 if !task_mgr
-                    .accept(&task_key)
+                    .accept(&task_key, MatchSeq::Exact(message_seq))
                     .await
                     .map_err(meta_service_error)?
                 {
@@ -560,7 +564,9 @@ impl TaskService {
                 runtime.spawn(async move {
                     let mut fn_work = async move || {
                         while task_run.attempt_number >= 0 {
-                            let task_result = Self::spawn_task(task.clone(), owner.clone()).await;
+                            let task_result =
+                                Self::spawn_task(task.clone(), owner.clone(), task_run.run_id)
+                                    .await;
 
                             match task_result {
                                 Ok(()) => {
@@ -654,7 +660,7 @@ impl TaskService {
                     return Ok(());
                 }
                 if task_mgr
-                    .accept(&task_key)
+                    .accept(&task_key, MatchSeq::Exact(message_seq))
                     .await
                     .map_err(meta_service_error)?
                 {
@@ -668,17 +674,16 @@ impl TaskService {
                         .await?;
                     }
                 }
+                // The schedule message of the dropped task, unless a task created with the same
+                // name after the drop has replaced it.
                 task_mgr
-                    .accept(&TaskMessageIdent::new(
-                        tenant,
-                        TaskMessage::key_with_type(TaskMessageType::Schedule, &task_name),
-                    ))
+                    .remove_dropped_schedule(&task_name, task_id)
                     .await
                     .map_err(meta_service_error)?;
             }
             TaskMessage::AfterTask(task) => {
                 if !task_mgr
-                    .accept(&task_key)
+                    .accept(&task_key, MatchSeq::Exact(message_seq))
                     .await
                     .map_err(meta_service_error)?
                 {
@@ -756,16 +761,32 @@ impl TaskService {
             .await
     }
 
-    async fn spawn_task(task: Task, user: UserInfo) -> Result<()> {
+    async fn spawn_task(task: Task, user: UserInfo, run_id: u64) -> Result<()> {
         let task_service = TaskService::instance();
         let context = task_service.create_task_context(user, &task).await?;
+        if lineage_enabled() {
+            // The task body is no query that query_history records, so its lineage names the run.
+            context.attach_lineage_origin(LineageOrigin {
+                task_name: Some(task.task_name.clone()),
+                task_run_id: Some(run_id),
+                ..Default::default()
+            });
+        }
         // Task ownership remains on this node, while the SQL planner must see the complete
         // warehouse before constructing a distributed physical plan.
         context.set_cluster(context.get_warehouse_cluster().await?);
 
         match &task.task_sql {
             TaskSql::Sql(sql) => {
-                task_service.execute_sql_in_context(context, sql).await?;
+                // The task body is a user statement, so it emits lineage like a script
+                // statement does. Task bookkeeping SQL keeps lineage off.
+                task_service
+                    .execute_sql_in_context(
+                        context,
+                        sql,
+                        QueryFinishHooks::nested_with_hooks().with_lineage(),
+                    )
+                    .await?;
             }
             TaskSql::Script(sqls) => {
                 task_service
@@ -853,7 +874,11 @@ impl TaskService {
         };
         let context = task_service.create_task_context(user.clone(), task).await?;
         let result = task_service
-            .execute_sql_in_context(context, &format!("SELECT {when_condition}"))
+            .execute_sql_in_context(
+                context,
+                &format!("SELECT {when_condition}"),
+                QueryFinishHooks::nested_with_hooks(),
+            )
             .await?;
         Ok(result
             .first()
@@ -1393,13 +1418,15 @@ WHERE ta.task_name = {task_name}
 
     async fn execute_sql(&self, other_user: Option<UserInfo>, sql: &str) -> Result<Vec<DataBlock>> {
         let context = self.create_context(other_user).await?;
-        self.execute_sql_in_context(context, sql).await
+        self.execute_sql_in_context(context, sql, QueryFinishHooks::nested_with_hooks())
+            .await
     }
 
     async fn execute_sql_in_context(
         &self,
         context: Arc<QueryContext>,
         sql: &str,
+        hooks: QueryFinishHooks,
     ) -> Result<Vec<DataBlock>> {
         let mut planner = Planner::new_with_query_executor(
             context.clone(),
@@ -1407,11 +1434,13 @@ WHERE ta.task_name = {task_name}
                 context.as_ref(),
             ))),
         );
-        let (plan, _) = planner.plan_sql(sql).await?;
+        let (plan, extras) = planner.plan_sql(sql).await?;
+        if hooks.log_lineage && lineage_enabled() {
+            // The task body's lineage reports its own hash, as a top-level query does.
+            attach_query_hash(&context, &mut Some(extras.statement), sql)?;
+        }
         let executor = InterpreterFactory::get(context.clone(), &plan).await?;
-        let stream = executor
-            .execute_with_hooks(context, QueryFinishHooks::nested_with_hooks())
-            .await?;
+        let stream = executor.execute_with_hooks(context, hooks).await?;
         stream.try_collect::<Vec<DataBlock>>().await
     }
 

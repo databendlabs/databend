@@ -51,6 +51,7 @@ use super::rewrite_function;
 use super::rewrite_function::rewrite_function_name;
 use super::scalar_fold::BoundScalar;
 use super::scalar_fold::ScalarFacts;
+use crate::planner::semantic::check_timestamp_ntz_enabled;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
@@ -312,6 +313,8 @@ where A: TypeCheckAdapter
             }
         }
 
+        check_timestamp_ntz_enabled(target_type, self.adapter.enable_timestamp_ntz()?)
+            .map_err(|e| e.set_span(span))?;
         let raw_expr = RawExpr::Cast {
             span,
             is_try,
@@ -319,6 +322,7 @@ where A: TypeCheckAdapter
             dest_type: DataType::from(&resolve_type_name(target_type, true)?),
         };
         let checked_expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        self.check_context_independent(&checked_expr)?;
         let data_type = &child.data_type;
 
         // cast variant to other type should nest wrap nullable,
@@ -461,6 +465,14 @@ where A: TypeCheckAdapter
         mut params: Vec<Scalar>,
         mut args: Vec<BoundScalar>,
     ) -> Result<BoundScalar> {
+        if matches!(func_name, "to_timestamp_ntz" | "try_to_timestamp_ntz") {
+            check_timestamp_ntz_enabled(
+                &TypeName::TimestampNtz,
+                self.adapter.enable_timestamp_ntz()?,
+            )
+            .map_err(|e| e.set_span(span))?;
+        }
+
         // rewrite substr('xx', 0, xx) -> substr('xx', 1, xx)
         if (func_name == "substr" || func_name == "substring")
             && self
@@ -644,6 +656,7 @@ where A: TypeCheckAdapter
             },
         };
         let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        self.check_context_independent(&expr)?;
         match type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS) {
             EExpr::FunctionCall(call) => self.fold_bound_call(span, func_name, params, call, args),
             EExpr::Cast(cast) => {
@@ -663,6 +676,16 @@ where A: TypeCheckAdapter
                 Ok(self.bind_derived(scalar, return_type))
             }
         }
+    }
+
+    /// Check before constant folding, including implicit casts of arguments.
+    fn check_context_independent(&self, expr: &EExpr) -> Result<()> {
+        if self.require_context_independent && !expr.is_context_independent(&BUILTIN_FUNCTIONS) {
+            return Err(ErrorCode::SemanticError(
+                "The expression may depend on the session context",
+            ));
+        }
+        Ok(())
     }
 }
 

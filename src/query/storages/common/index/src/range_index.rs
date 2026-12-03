@@ -35,6 +35,7 @@ use databend_common_expression::types::Decimal64Type;
 use databend_common_expression::types::DecimalScalar;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
+use databend_common_expression::types::TimestampNtzType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::decimal::Decimal128Type;
 use databend_common_expression::types::decimal::Decimal256Type;
@@ -182,6 +183,8 @@ impl RangeIndex {
         ))
     }
 
+    /// Whether a block with these statistics may have a row where the expression is true:
+    /// `false` only when it folds to a constant false.
     pub fn apply<F>(
         &self,
         stats: &StatisticsOfColumns,
@@ -189,6 +192,21 @@ impl RangeIndex {
         virtual_col_stats: Option<&VirtualColumnStatsOfNames>,
         column_is_default: F,
     ) -> Result<bool>
+    where
+        F: Fn(&ColumnId) -> bool,
+    {
+        Ok(self.fold(stats, spatial_stats, virtual_col_stats, column_is_default)? != Some(false))
+    }
+
+    /// The constant the expression folds to on a block with these statistics, if it folds to
+    /// one: `Some(true)` when it is true for every row of the block, `Some(false)` for none.
+    pub fn fold<F>(
+        &self,
+        stats: &StatisticsOfColumns,
+        spatial_stats: Option<&StatisticsOfSpatialColumns>,
+        virtual_col_stats: Option<&VirtualColumnStatsOfNames>,
+        column_is_default: F,
+    ) -> Result<Option<bool>>
     where
         F: Fn(&ColumnId) -> bool,
     {
@@ -280,14 +298,13 @@ impl RangeIndex {
             &BUILTIN_FUNCTIONS,
         );
 
-        // Only return false, which means to skip this block, when the expression is folded to a constant false.
-        Ok(!matches!(
-            new_expr.as_ref(),
+        Ok(match new_expr.as_ref() {
             Expr::Constant(Constant {
-                scalar: Scalar::Boolean(false),
+                scalar: Scalar::Boolean(value),
                 ..
-            })
-        ))
+            }) => Some(*value),
+            _ => None,
+        })
     }
 
     pub fn supported_table_type(data_type: &TableDataType) -> bool {
@@ -413,6 +430,10 @@ pub fn statistics_to_domain(mut stats: Vec<&ColumnStatistics>, data_type: &DataT
                 DataType::Timestamp => TimestampType::upcast_domain(SimpleDomain {
                     min: TimestampType::try_downcast_scalar(&min.as_ref()).unwrap(),
                     max: TimestampType::try_downcast_scalar(&max.as_ref()).unwrap(),
+                }),
+                DataType::TimestampNtz => TimestampNtzType::upcast_domain(SimpleDomain {
+                    min: TimestampNtzType::try_downcast_scalar(&min.as_ref()).unwrap(),
+                    max: TimestampNtzType::try_downcast_scalar(&max.as_ref()).unwrap(),
                 }),
                 DataType::Date => DateType::upcast_domain(SimpleDomain {
                     min: DateType::try_downcast_scalar(&min.as_ref()).unwrap(),

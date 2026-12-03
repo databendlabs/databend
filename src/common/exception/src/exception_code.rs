@@ -734,14 +734,7 @@ build_exceptions! {
 build_exceptions! {
     /// Authentication failure
     AuthenticateFailure(5100),
-    /// Session token expired
-    SessionTokenExpired(5101),
-    /// Refresh token expired
-    RefreshTokenExpired(5102),
-    /// Session token not found
-    SessionTokenNotFound(5103),
-    /// Refresh token not found
-    RefreshTokenNotFound(5104),
+    // 5101-5104 were used by the removed HTTP session and refresh tokens.
 }
 
 // Client Session Errors [5110-5115]

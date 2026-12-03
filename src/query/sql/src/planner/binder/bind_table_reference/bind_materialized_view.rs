@@ -43,7 +43,7 @@ use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_enterprise_materialized_view::get_materialized_view_handler;
 use databend_storages_common_table_meta::table::ChangeType;
-use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
+use databend_storages_common_table_meta::table::MATERIALIZED_VIEW_SOURCE_SCHEMA_CHANGED_REASON;
 use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_SNAPSHOT_LOCATION;
 use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
@@ -55,6 +55,7 @@ use log::warn;
 
 use crate::BindContext;
 use crate::LineageSourceRelation;
+use crate::MaterializedViewTopN;
 use crate::Metadata;
 use crate::QueryLineageRelationKind;
 use crate::ScalarExpr;
@@ -65,13 +66,17 @@ use crate::binder::ScalarBinder;
 use crate::binder::ViewIdent;
 use crate::binder::ddl::materialized_view::find_materialized_view_aggregate;
 use crate::binder::lineage_enabled;
+use crate::check_materialized_view_invalid;
 use crate::optimizer::ir::SExpr;
 use crate::parse_materialized_view_query;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
 use crate::plans::BoundColumnRef;
 use crate::plans::EvalScalar;
+use crate::plans::Limit;
 use crate::plans::ScalarItem;
+use crate::plans::Sort;
+use crate::plans::SortItem;
 use crate::validate_materialized_view_source;
 
 /// Result of binding a materialized view reference, including the definition that was
@@ -292,6 +297,59 @@ impl Binder {
         Ok((s_expr, output_context))
     }
 
+    /// Keep the first rows of MV storage under the persisted top-N order. Fresh storage already
+    /// holds at most `limit` rows; a hybrid read appends the live delta and must cut it back.
+    fn build_materialized_view_top_n(
+        physical_context: &BindContext,
+        child: SExpr,
+        top_n: &MaterializedViewTopN,
+    ) -> Result<SExpr> {
+        let items = top_n
+            .keys
+            .iter()
+            .map(|key| {
+                let column = physical_context
+                    .columns
+                    .iter()
+                    .find(|column| column.column_name == key.column)
+                    .ok_or_else(|| {
+                        ErrorCode::InvalidMaterializedView(format!(
+                            "materialized view order column '{}' does not exist; drop and recreate it",
+                            key.column
+                        ))
+                    })?;
+                Ok(SortItem {
+                    index: column.index,
+                    asc: key.asc,
+                    nulls_first: key.nulls_first,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let limit = usize::try_from(top_n.limit).map_err(|_| {
+            ErrorCode::InvalidMaterializedView(format!(
+                "materialized view LIMIT {} is too large",
+                top_n.limit
+            ))
+        })?;
+        let sort = Sort {
+            items,
+            limit: None,
+            after_exchange: None,
+            pre_projection: None,
+            window_partition: None,
+        };
+        let limit = Limit {
+            before_exchange: false,
+            limit: Some(limit),
+            offset: 0,
+            lazy_columns: Default::default(),
+        };
+        Ok(SExpr::create_unary(
+            Arc::new(limit.into()),
+            Arc::new(SExpr::create_unary(Arc::new(sort.into()), Arc::new(child))),
+        ))
+    }
+
     fn build_materialized_view_final_projection(
         &mut self,
         physical_context: &BindContext,
@@ -426,6 +484,7 @@ impl Binder {
         table_meta: Arc<dyn Table>,
         mv_definition: &MVDefinition,
         is_aggregating: bool,
+        top_n: Option<&MaterializedViewTopN>,
         source_table: Arc<dyn Table>,
         source_database: &str,
         checkpoint_seq: u64,
@@ -597,6 +656,10 @@ impl Binder {
         } else {
             (union_expr, union_context)
         };
+        let union_expr = match top_n {
+            Some(top_n) => Self::build_materialized_view_top_n(&union_context, union_expr, top_n)?,
+            None => union_expr,
+        };
         let (union_expr, mut logical_context) = self.build_materialized_view_final_projection(
             &union_context,
             &mv_definition.logical_schema,
@@ -634,32 +697,29 @@ impl Binder {
         LicenseManagerSwitch::instance()
             .check_enterprise_enabled(self.ctx.get_license_key(), Feature::MaterializedView)?;
 
-        let tenant = self.ctx.get_tenant();
         let source_table_id = table_meta
             .get_table_info()
             .meta
             .materialized_view_source_table_id()
             .map_err(ErrorCode::from)?;
+        check_materialized_view_invalid(&table_meta.get_table_info().meta, table_meta.name())?;
+        let tenant = self.ctx.get_tenant();
         let mv_definition = databend_common_base::runtime::block_on(async {
             let catalog = self.ctx.get_catalog(catalog_name).await?;
             get_materialized_view_handler()
-                .get_active_mv_definition(
-                    catalog.as_ref(),
-                    &tenant,
-                    source_table_id,
-                    table_meta.get_id(),
-                )
+                .get_mv_definition(catalog.as_ref(), &tenant, table_meta.get_id())
                 .await?
                 .ok_or_else(|| {
                     ErrorCode::InvalidMaterializedView(format!(
-                        "materialized view {} has an invalid source binding; recreate the materialized view",
+                        "materialized view {} has no definition; recreate the materialized view",
                         table_meta.name()
                     ))
                 })
         })?;
 
-        // Bind the persisted physical definition to validate its source identity and determine
-        // whether hybrid reads must merge aggregate states before the logical projection.
+        // Bind the persisted physical definition, which reads the source by the name captured
+        // by CREATE, to validate its source identity and determine whether hybrid reads must
+        // merge aggregate states before the logical projection.
         let query = parse_materialized_view_query(
             &mv_definition.data.query,
             "invalid materialized view physical query",
@@ -674,103 +734,58 @@ impl Binder {
         .with_subquery_executor(self.subquery_executor.clone());
         let mut definition_context = BindContext::new();
         definition_context.binding_depth = bind_context.next_depth()?;
-        // The persisted definition names the source captured by CREATE. A missing database or
-        // table means the source was dropped, renamed, or replaced, which REFRESH also reports as
-        // InvalidMaterializedView. Other errors keep their original code.
         let (definition_expr, _) = definition_binder
             .bind_query(&mut definition_context, &query)
-            .map_err(|error| match error.code() {
-                ErrorCode::UNKNOWN_DATABASE | ErrorCode::UNKNOWN_TABLE => {
-                    ErrorCode::InvalidMaterializedView(format!(
-                        "materialized view {} source table changed: expected table id {}: {}",
-                        table_meta.name(),
-                        source_table_id,
-                        error
-                    ))
-                }
-                _ => error,
+            .map_err(|error| {
+                // The definition reads the source by the database and table name it had at
+                // CREATE.
+                let reason = match error.code() {
+                    ErrorCode::UNKNOWN_DATABASE => "source database was dropped or renamed",
+                    ErrorCode::UNKNOWN_TABLE => "source table was dropped or renamed",
+                    _ => "definition no longer binds to the source table",
+                };
+                ErrorCode::InvalidMaterializedView(format!(
+                    "materialized view {} is invalid: {reason}, expected source table id {source_table_id}: {error}",
+                    table_meta.name()
+                ))
             })?;
         validate_materialized_view_source(
             &definition_metadata,
             source_table_id,
             table_meta.name(),
         )?;
-        let is_aggregating = find_materialized_view_aggregate(&definition_expr).is_some();
-
-        let (source_table, source_database, source_seq, source_snapshot_location) = if let Some((
-            source_table,
-            source_database,
-        )) =
-            source_override
-        {
-            if source_table.get_id() != source_table_id {
-                return Err(ErrorCode::InvalidMaterializedView(format!(
-                    "materialized view {} source table changed: expected table id {}, got {}",
-                    table_meta.name(),
-                    source_table_id,
-                    source_table.get_id()
-                )));
+        // The source the definition bound to, unless the caller already resolved it.
+        let (source_table, source_database) = match source_override {
+            Some(source) => source,
+            None => {
+                let metadata = definition_metadata.read();
+                let entry = &metadata.tables()[0];
+                (entry.table(), entry.database().to_string())
             }
-            let source_info = source_table.get_table_info();
-            (
-                source_table.clone(),
-                source_database,
-                source_info.ident.seq,
-                source_info
-                    .meta
-                    .options
-                    .get(OPT_KEY_SNAPSHOT_LOCATION)
-                    .cloned(),
-            )
-        } else {
-            databend_common_base::runtime::block_on(async {
-                let catalog = self.ctx.get_catalog(catalog_name).await?;
-                let source_meta = catalog
-                    .get_table_meta_by_id(source_table_id)
-                    .await?
-                    .ok_or_else(|| {
-                        ErrorCode::InvalidMaterializedView(format!(
-                            "materialized view {} source table changed: expected table id {} no longer exists",
-                            table_meta.name(), source_table_id
-                        ))
-                    })?;
-                let source_database_id = source_meta
-                    .data
-                    .options
-                    .get(OPT_KEY_DATABASE_ID)
-                    .ok_or_else(|| ErrorCode::Internal("source table database id is missing"))?
-                    .parse::<u64>()?;
-                let source_database = catalog.get_db_name_by_id(source_database_id).await?;
-                let source_table_name = catalog
-                    .get_table_name_by_id(source_table_id)
-                    .await?
-                    .ok_or_else(|| {
-                        ErrorCode::InvalidMaterializedView(format!(
-                            "materialized view {} source table changed: expected table id {} no longer exists",
-                            table_meta.name(), source_table_id
-                        ))
-                    })?;
-                let current_source = catalog
-                    .get_table(&tenant, &source_database, &source_table_name)
-                    .await?;
-                let source_table = catalog.get_table_by_info(&TableInfo {
-                    ident: TableIdent::new(source_table_id, source_meta.seq),
-                    meta: source_meta.data.clone(),
-                    ..current_source.get_table_info().clone()
-                })?;
-                let source_snapshot_location = source_meta
-                    .data
-                    .options
-                    .get(OPT_KEY_SNAPSHOT_LOCATION)
-                    .cloned();
-                Ok::<_, ErrorCode>((
-                    source_table,
-                    source_database,
-                    source_meta.seq,
-                    source_snapshot_location,
-                ))
-            })?
         };
+        let source_info = source_table.get_table_info();
+        // A change of a column the MV reads that still binds, recorded only on a best-effort
+        // basis after the DDL.
+        if table_meta
+            .get_table_info()
+            .meta
+            .is_materialized_view_source_schema_changed(&source_info.meta.schema)
+            .map_err(ErrorCode::from)?
+        {
+            return Err(ErrorCode::InvalidMaterializedView(format!(
+                "materialized view {} is invalid: {MATERIALIZED_VIEW_SOURCE_SCHEMA_CHANGED_REASON}; recreate the materialized view",
+                table_meta.name()
+            )));
+        }
+        let source_seq = source_info.ident.seq;
+        let source_snapshot_location = source_info
+            .meta
+            .options
+            .get(OPT_KEY_SNAPSHOT_LOCATION)
+            .cloned();
+        let is_aggregating = find_materialized_view_aggregate(&definition_expr).is_some();
+        let top_n = MaterializedViewTopN::from_physical_query(&query)?;
+
         // MV results depend on both persisted storage and the live source endpoint. Include both
         // identities in the result-cache key so a source append cannot reuse a previously fresh
         // storage-only result. Sequence values distinguish no-snapshot endpoints and metadata
@@ -838,6 +853,7 @@ impl Binder {
                 table_meta.clone(),
                 &mv_definition.data,
                 is_aggregating,
+                top_n.as_ref(),
                 source_table,
                 &source_database,
                 checkpoint_seq,
@@ -906,6 +922,10 @@ impl Binder {
             self.build_materialized_view_state_merge(&physical_context, s_expr)?
         } else {
             (s_expr, physical_context)
+        };
+        let s_expr = match &top_n {
+            Some(top_n) => Self::build_materialized_view_top_n(&physical_context, s_expr, top_n)?,
+            None => s_expr,
         };
         let (s_expr, mut logical_context) = self.build_materialized_view_final_projection(
             &physical_context,
