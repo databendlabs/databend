@@ -812,16 +812,18 @@ CREATE TABLE t_filter_graph(id Int NOT NULL, embedding Vector(4) NOT NULL,
   VECTOR INDEX idx(embedding) distance='l2' refine=true)
 
 statement ok
-SET max_threads = 1
-
-statement ok
 INSERT INTO t_filter_graph SELECT number, [number,0,0,0]::Vector(4) FROM numbers(3000)
 
+# The insert may write several blocks (one per node in cluster mode): merge them
+# into one.
 statement ok
-UNSET max_threads
+OPTIMIZE TABLE t_filter_graph COMPACT
+
+statement ok
+REFRESH VECTOR INDEX idx ON t_filter_graph
 
 query II
-SELECT block_count, row_count FROM fuse_snapshot('test_vector_index', 't_filter_graph')
+SELECT count(), sum(row_count) FROM fuse_block('test_vector_index', 't_filter_graph')
 ----
 1 3000
 
