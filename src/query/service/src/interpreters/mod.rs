@@ -239,6 +239,8 @@ pub use hook::HookOperator;
 pub use hook::TableHookScheduler;
 pub use interpreter::Interpreter;
 pub use interpreter::InterpreterPtr;
+#[cfg(feature = "task-support")]
+pub(crate) use interpreter::attach_query_hash;
 pub use interpreter::interpreter_plan_sql;
 pub use interpreter_alter_database::AlterDatabaseInterpreter;
 pub use interpreter_catalog_use::UseCatalogInterpreter;
@@ -264,7 +266,6 @@ pub use interpreter_insert::InsertInterpreter;
 pub use interpreter_insert::build_insert_select_physical_plan;
 pub use interpreter_insert_multi_table::InsertMultiTableInterpreter;
 pub use interpreter_kill::KillInterpreter;
-pub use interpreter_kill::KillQueryAccess;
 pub use interpreter_materialized_view_create::CreateMaterializedViewInterpreter;
 pub use interpreter_materialized_view_drop::DropMaterializedViewInterpreter;
 pub use interpreter_materialized_view_refresh::RefreshMaterializedViewInterpreter;

@@ -939,6 +939,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_auto_detect_datetime_format")? != 0)
     }
 
+    pub fn get_enable_timestamp_ntz(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_timestamp_ntz")? != 0)
+    }
+
     pub fn get_enable_dst_hour_fix(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_dst_hour_fix")? != 0)
     }
@@ -1098,6 +1102,10 @@ impl Settings {
 
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_pruning")? == 1)
+    }
+
+    pub fn get_enable_partition_cache_affinity(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partition_cache_affinity")? == 1)
     }
 
     pub fn get_enable_segment_zone_map(&self) -> Result<bool> {

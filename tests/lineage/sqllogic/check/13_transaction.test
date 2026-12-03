@@ -1,0 +1,87 @@
+# Transaction coverage corresponds to setup/13_transaction.test.
+
+query TI rowsort
+SELECT 'rollback_dst', count(*) FROM lineage_history_txn.rollback_dst
+UNION ALL SELECT 'commit_dst', count(*) FROM lineage_history_txn.commit_dst
+UNION ALL SELECT 'fail_dst', count(*) FROM lineage_history_txn.fail_dst
+UNION ALL SELECT 'kept_dst', count(*) FROM lineage_history_txn.kept_dst
+UNION ALL SELECT 'mixed_dst', count(*) FROM lineage_history_txn.mixed_dst
+----
+commit_dst 1
+fail_dst 0
+kept_dst 1
+mixed_dst 0
+rollback_dst 0
+
+# Only committed writes have lineage. The committed edge keeps its own statement's process.
+query TTB rowsort
+SELECT target_name, lineage_kind,
+       query_info['query_text']::STRING = 'INSERT INTO lineage_history_txn.' || target_name
+           || ' SELECT a FROM lineage_history_txn.src'
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_txn'
+----
+commit_dst DML 1
+empty_kept_dst DML 1
+kept_dst DML 1
+
+# Stage exports and the Iceberg write took effect and keep their lineage after a rollback or a
+# failure, while the rolled-back mixed_dst write has none.
+query TTT rowsort
+SELECT target_object_type, coalesce(target_catalog, ''), target_name
+FROM system_history.lineage_history
+WHERE source_database = 'lineage_history_txn'
+  AND source_name = 'src'
+  AND (target_object_type = 'STAGE' OR target_catalog = 'lineage_history_txn_catalog')
+----
+STAGE (empty) lineage_history_txn_fail_stage
+STAGE (empty) lineage_history_txn_mixed_stage
+STAGE (empty) lineage_history_txn_rollback_stage
+TABLE lineage_history_txn_catalog txn_dst
+
+query I rowsort
+SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_rollback_stage')
+UNION ALL SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_fail_stage')
+UNION ALL SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_mixed_stage')
+UNION ALL SELECT count(*) = 1 FROM lineage_history_txn_catalog.lineage_txn_db.txn_dst
+----
+1
+1
+1
+1
+
+# Writes to temporary tables recorded no lineage.
+query I
+SELECT count(*)
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_txn'
+  AND target_name IN ('temp_dst', 'temp_ctas')
+----
+0
+
+statement ok
+DROP STAGE lineage_history_txn_rollback_stage
+
+statement ok
+DROP STAGE lineage_history_txn_fail_stage
+
+statement ok
+DROP STAGE lineage_history_txn_mixed_stage
+
+statement ok
+USE CATALOG lineage_history_txn_catalog
+
+statement ok
+DROP TABLE lineage_txn_db.txn_dst
+
+statement ok
+DROP DATABASE lineage_txn_db
+
+statement ok
+USE CATALOG default
+
+statement ok
+DROP CATALOG lineage_history_txn_catalog
+
+statement ok
+DROP DATABASE lineage_history_txn

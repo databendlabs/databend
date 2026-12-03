@@ -1,0 +1,40 @@
+# A private task body is a user statement, so the task emits its lineage. Task bookkeeping and a
+# false WHEN condition emit none. The lineage runner waits for both tasks after this suite.
+
+statement ok
+DROP TASK IF EXISTS lineage_history_task_insert
+
+statement ok
+DROP TASK IF EXISTS lineage_history_task_when_false
+
+statement ok
+DROP DATABASE IF EXISTS lineage_history_task
+
+statement ok
+CREATE DATABASE lineage_history_task
+
+statement ok
+CREATE TABLE lineage_history_task.src(a INT)
+
+statement ok
+INSERT INTO lineage_history_task.src VALUES (1)
+
+statement ok
+CREATE TABLE lineage_history_task.task_dst(x INT)
+
+statement ok
+CREATE TABLE lineage_history_task.when_dst(x INT)
+
+statement ok
+CREATE TASK lineage_history_task_insert SCHEDULE = 3600 SECOND
+AS INSERT INTO lineage_history_task.task_dst SELECT a + 1 FROM lineage_history_task.src
+
+statement ok
+EXECUTE TASK lineage_history_task_insert
+
+statement ok
+CREATE TASK lineage_history_task_when_false SCHEDULE = 500 MILLISECOND WHEN 1 = 0
+AS INSERT INTO lineage_history_task.when_dst SELECT a FROM lineage_history_task.src
+
+statement ok
+ALTER TASK lineage_history_task_when_false RESUME

@@ -113,7 +113,7 @@ statement ok
 INSERT INTO altered SELECT number, DATE_ADD(SECOND, (number * 7919) % 5184000, TIMESTAMP '2026-09-01'), (number % 50)::INT FROM numbers(60000)
 
 statement ok
-ALTER TABLE altered PARTITION BY (DATE_TRUNC(day, ts))
+ALTER TABLE altered PARTITION BY (to_start_of_day(ts, 'UTC'))
 
 # Reads over the pre-existing blocks are correct, only unpruned.
 query II

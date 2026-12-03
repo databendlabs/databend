@@ -195,6 +195,10 @@ pub(crate) struct LineageQueryInfo {
     pub written_rows: Option<u64>,
     pub scan_rows: Option<u64>,
     pub backfilled_at: Option<String>,
+    /// Set for nested statements only; see `LineageOrigin`.
+    pub parent_query_id: Option<String>,
+    pub task_name: Option<String>,
+    pub task_run_id: Option<u64>,
 }
 
 #[derive(Deserialize)]

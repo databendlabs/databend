@@ -34,6 +34,7 @@ use log::info;
 use log::warn;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::publish_lineage_logs;
 use crate::interpreters::hook::execute_deferred_table_hooks;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -130,7 +131,7 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
             )
         };
         commit_with_backoff(ctx.clone(), &tenant, req).await?;
-        let (need_purge_files, tables_need_purge, table_hooks, txn_id) = {
+        let (need_purge_files, tables_need_purge, table_hooks, txn_id, lineage_logs) = {
             let txn_mgr = ctx.txn_mgr();
             let mut txn_mgr = txn_mgr.lock();
             (
@@ -138,8 +139,11 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
                 txn_mgr.table_need_purge(),
                 txn_mgr.take_table_hooks(),
                 txn_mgr.txn_id().to_string(),
+                txn_mgr.take_lineage_logs(),
             )
         };
+        // The writes are committed, so their deferred lineage is now true.
+        publish_lineage_logs(lineage_logs);
         // set_auto_commit only changed the state. Clear the actual buffer before any
         // post-commit work, and finish the guard before handing tasks to another context.
         drop(guard);
