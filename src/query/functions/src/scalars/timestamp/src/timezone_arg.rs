@@ -20,14 +20,15 @@ use chrono_tz::Tz;
 use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::number::SimpleDomain;
 use databend_common_expression::types::string::StringDomain;
-use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
 
 /// Functions registered with a `(timestamp, time_zone)` overload by
 /// [`register_timestamp_with_timezone`], by canonical name.
@@ -133,36 +134,36 @@ where
     if let Value::Scalar(name) = &tz
         && let Ok(tz) = name.parse::<Tz>()
     {
-        return vectorize_with_builder_1_arg::<TimestampType, O>(move |ts, output, ctx| {
-            push_result::<O>(eval(ts, &tz), output, ctx)
+        return try_vectorize_with_builder_1_arg::<TimestampType, O, _>(move |ts, output, _| {
+            push_result::<O>(eval(ts, &tz), output)
         })(ts, ctx);
     }
 
-    vectorize_with_builder_2_arg::<TimestampType, StringType, O>(move |ts, tz, output, ctx| {
-        if let Some(validity) = &ctx.validity
-            && !validity.get_bit(O::builder_len(output))
-        {
-            O::push_default(output);
-            return;
-        }
-        let result = tz
-            .parse::<Tz>()
-            .map_err(|err| format!("cannot parse time zone `{tz}`: {err}"))
-            .and_then(|tz| eval(ts, &tz));
-        push_result::<O>(result, output, ctx)
-    })(ts, tz, ctx)
+    try_vectorize_with_builder_2_arg_with_policy::<TimestampType, StringType, O, _>(
+        PartialEvalPolicy::SkipInactiveRows,
+        move |ts, tz, output, _| {
+            let result = tz
+                .parse::<Tz>()
+                .map_err(|err| format!("cannot parse time zone `{tz}`: {err}"))
+                .and_then(|tz| eval(ts, &tz));
+            push_result::<O>(result, output)
+        },
+    )(ts, tz, ctx)
 }
 
+/// Pushes the value of `result`, or the default value when it failed, and returns its error.
 fn push_result<O: ArgType>(
     result: Result<O::Scalar, String>,
     output: &mut O::ColumnBuilder,
-    ctx: &mut EvalContext,
-) {
+) -> Result<(), String> {
     match result {
-        Ok(value) => O::push_item(output, O::to_scalar_ref(&value)),
+        Ok(value) => {
+            O::push_item(output, O::to_scalar_ref(&value));
+            Ok(())
+        }
         Err(err) => {
-            ctx.set_error(O::builder_len(output), err);
             O::push_default(output);
+            Err(err)
         }
     }
 }

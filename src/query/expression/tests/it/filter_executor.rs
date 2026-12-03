@@ -586,3 +586,32 @@ fn test_select_string_comparisons() {
         );
     }
 }
+
+/// An error of a whole call, e.g. of a call on scalars, belongs to every row that the selector
+/// evaluates the call for, and not to row 0 alone.
+#[test]
+fn test_select_scalar_call_error() {
+    let block = DataBlock::new(vec![Int32Type::from_data(vec![0, 1, 2, 3]).into()], 4);
+    let columns = [("x", DataType::Number(NumberDataType::Int32))];
+    let select = |text: &str| {
+        let raw_expr = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
+        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let func_ctx = FunctionContext::default();
+        FilterExecutor::new(expr, func_ctx, 4, None, &BUILTIN_FUNCTIONS, true).select(&block)
+    };
+
+    // The rows that reach the failing call do not include row 0. The call fails as a whole, for
+    // scalars or for a constant argument.
+    for (text, function) in [
+        ("x > 1 AND regexp_like('a', '(')", "regexp_like"),
+        ("x < 2 OR regexp_like('a', '(')", "regexp_like"),
+        ("x > 1 AND x % 0 = 1", "modulo"),
+    ] {
+        let err = select(text).expect_err(text);
+        assert!(err.message().contains(function), "{text}: {err}");
+    }
+
+    // No row reaches the call, so it fails for none.
+    assert_eq!(select("x > 5 AND regexp_like('a', '(')").unwrap(), 0);
+    assert_eq!(select("x < 5 OR regexp_like('a', '(')").unwrap(), 4);
+}

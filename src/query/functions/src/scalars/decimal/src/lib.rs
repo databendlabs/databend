@@ -30,7 +30,6 @@ mod decimal;
 mod hash;
 mod math;
 mod uuid;
-mod vectorize;
 
 #[cfg(test)]
 mod testing;
