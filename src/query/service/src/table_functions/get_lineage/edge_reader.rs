@@ -110,6 +110,8 @@ pub(crate) enum LineageObjectType {
     Table,
     View,
     MaterializedView,
+    /// Shown for a dynamic table, which the lineage history records as `TABLE`.
+    DynamicTable,
     Stage,
 }
 
@@ -131,6 +133,7 @@ impl LineageObjectType {
             Self::Table => "TABLE",
             Self::View => "VIEW",
             Self::MaterializedView => "MATERIALIZED_VIEW",
+            Self::DynamicTable => "DYNAMIC_TABLE",
             Self::Stage => "STAGE",
         }
     }

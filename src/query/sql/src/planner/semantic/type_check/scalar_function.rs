@@ -421,6 +421,8 @@ where A: TypeCheckAdapter
         let mut new_arguments = func.arguments.clone();
         new_arguments[constant_arg_index] = wrap_new_arg;
 
+        // The comparison of two variants is null only where one of them is, unlike that of a
+        // variant with a string, which casts the variant with `TRY_CAST`.
         let new_func = FunctionCall::new(
             func.span,
             func.func_name.clone(),

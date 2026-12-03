@@ -22,7 +22,6 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Constant;
-use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
@@ -65,7 +64,6 @@ pub struct DefaultExprBinder {
     metadata: MetadataRef,
 
     rewriter: DefaultValueRewriter,
-    dummy_block: DataBlock,
     func_ctx: FunctionContext,
 }
 
@@ -91,7 +89,6 @@ impl DefaultExprBinder {
         let name_resolution_ctx = NameResolutionContext::try_from(settings.as_ref())?;
         let metadata = Arc::new(RwLock::new(Metadata::default()));
 
-        let dummy_block = DataBlock::new(vec![], 1);
         let func_ctx = ctx.get_function_context()?;
         let rewriter = DefaultValueRewriter::new();
 
@@ -103,7 +100,6 @@ impl DefaultExprBinder {
             name_resolution_ctx,
             metadata,
             rewriter,
-            dummy_block,
             func_ctx,
         })
     }
@@ -114,7 +110,7 @@ impl DefaultExprBinder {
     }
 
     fn evaluator(&self) -> Evaluator<'_> {
-        Evaluator::new(&self.dummy_block, &self.func_ctx, &BUILTIN_FUNCTIONS)
+        Evaluator::new_constant(&self.func_ctx, &BUILTIN_FUNCTIONS)
     }
 
     pub fn parse_default_expr_to_string(

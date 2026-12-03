@@ -24,6 +24,7 @@ use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Value;
 use databend_common_expression::error_to_null;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::NullableType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampNtzType;
@@ -83,16 +84,17 @@ fn eval_string_to_timestamp_ntz(
     val: Value<StringType>,
     ctx: &mut EvalContext,
 ) -> Value<TimestampNtzType> {
-    vectorize_with_builder_1_arg::<StringType, TimestampNtzType>(|val, output, ctx| {
+    try_vectorize_with_builder_1_arg::<StringType, TimestampNtzType, _>(|val, output, _| {
         match string_to_timestamp_ntz(val) {
             Ok(micros) => output.push(micros),
             Err(e) => {
-                ctx.set_error(
-                    output.len(),
-                    format!("cannot parse to type `TIMESTAMP_NTZ`. {}", e.message()),
-                );
                 output.push(0);
+                return Err(format!(
+                    "cannot parse to type `TIMESTAMP_NTZ`. {}",
+                    e.message()
+                ));
             }
         }
+        Ok(())
     })(val, ctx)
 }

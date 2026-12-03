@@ -40,6 +40,7 @@ use databend_common_expression::expr::Constant;
 use databend_common_expression::expr::Expr;
 use databend_common_expression::expr::FunctionCall;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalScalar;
 use databend_common_expression::types::DecimalSize;
@@ -350,16 +351,24 @@ fn test_constant_folder_golden() {
     );
 
     let mut registry = FunctionRegistry::empty();
-    registry.register_1_arg::<UInt64Type, UInt64Type, _>(
-        "fallible_identity",
-        |_, _| FunctionDomain::Full,
-        |value, ctx| {
-            if value == 10 {
-                ctx.set_error(0, "lower boundary failed");
-            }
-            value
-        },
-    );
+    // Only the lower bound fails, so only it falls back to the minimum of the type: the domain is
+    // `{0..=20}`. The folder evaluates the bounds as one column, so the kernel fails for its row.
+    registry
+        .scalar_builder("fallible_identity")
+        .function()
+        .typed_1_arg::<UInt64Type, UInt64Type>()
+        .passthrough_nullable()
+        .calc_domain(|_, _| FunctionDomain::Full)
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<UInt64Type, UInt64Type, _>(|value, builder, _| {
+                builder.push(value);
+                if value == 10 {
+                    return Err("lower boundary failed");
+                }
+                Ok(())
+            }),
+        )
+        .register();
     registry.properties.insert(
         "fallible_identity".to_string(),
         FunctionProperty::default().monotonicity(),

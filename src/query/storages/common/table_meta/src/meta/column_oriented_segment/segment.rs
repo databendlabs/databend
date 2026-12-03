@@ -49,10 +49,12 @@ use super::stat_name;
 use crate::meta::BlockIndexMeta;
 use crate::meta::BlockMeta;
 use crate::meta::CompactSegmentInfo;
+use crate::meta::FormatVersion;
 use crate::meta::MetaCompression;
 use crate::meta::MetaEncoding;
 use crate::meta::SegmentInfo;
 use crate::meta::Statistics;
+use crate::meta::Versioned;
 use crate::meta::column_oriented_segment::LOCATION;
 use crate::meta::format::compress;
 use crate::meta::format::decode;
@@ -64,6 +66,8 @@ pub trait AbstractSegment: Send + Sync + 'static + Sized {
     fn block_metas(&self) -> Result<Vec<Arc<Self::BlockMeta>>>;
     fn summary(&self) -> &Statistics;
     fn serialize(&self) -> Result<Vec<u8>>;
+    /// The version this segment is written as, the version of its location.
+    fn format_version(&self) -> FormatVersion;
     fn concat(v: Vec<Self>, summary: Statistics) -> Result<Self>;
 }
 
@@ -76,6 +80,10 @@ impl AbstractSegment for SegmentInfo {
 
     fn serialize(&self) -> Result<Vec<u8>> {
         self.to_bytes()
+    }
+
+    fn format_version(&self) -> FormatVersion {
+        SegmentInfo::version_of(&self.blocks)
     }
 
     fn summary(&self) -> &Statistics {
@@ -103,6 +111,10 @@ impl AbstractSegment for CompactSegmentInfo {
 
     fn serialize(&self) -> Result<Vec<u8>> {
         unimplemented!()
+    }
+
+    fn format_version(&self) -> FormatVersion {
+        self.format_version
     }
 
     fn concat(_v: Vec<Self>, _summary: Statistics) -> Result<Self> {
@@ -276,6 +288,11 @@ impl AbstractSegment for ColumnOrientedSegment {
 
     fn summary(&self) -> &Statistics {
         &self.summary
+    }
+
+    // Partial UPDATE does not split the blocks of column-oriented segments.
+    fn format_version(&self) -> FormatVersion {
+        SegmentInfo::VERSION
     }
 
     fn serialize(&self) -> Result<Vec<u8>> {

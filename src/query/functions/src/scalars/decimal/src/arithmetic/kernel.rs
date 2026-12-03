@@ -26,13 +26,13 @@ use databend_common_expression::EvalContext;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::ScalarFunction;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
 use databend_common_expression::types::compute_view::Compute;
 use databend_common_expression::types::compute_view::ComputeView;
 use databend_common_expression::types::decimal::*;
 use databend_common_expression::types::*;
 use databend_common_expression::vectorize_2_arg;
 use databend_common_expression::vectorize_2_arg_with_policy;
-use databend_common_expression::vectorize_with_builder_2_arg;
 
 use super::plan::InputPlan;
 use super::row;
@@ -252,48 +252,19 @@ where
     R: for<'a> AccessType<ScalarRef<'a> = T>,
     F: Fn(T, T) -> Result<U, &'static str> + Sync,
 {
-    if let (Value::Scalar(a), Value::Scalar(b)) = (&a, &b) {
-        // Broadcast scalar work executes once. Report errors at active rows,
-        // not just row zero (which may be excluded by partial evaluation).
-        let value = match f(L::to_scalar_ref(a), R::to_scalar_ref(b)) {
-            Ok(value) => value,
-            Err(message) => {
-                for row in 0..ctx.num_rows {
-                    ctx.set_error(row, message);
-                }
-                fallback
-            }
-        };
-        return Value::Scalar(U::upcast_scalar(value, size));
-    }
-    if SKIP && let Some(active) = PartialEvalPolicy::SkipInactiveRows.active_rows(ctx) {
-        return vectorize_with_builder_2_arg::<L, R, DecimalType<U>>(
-            |a, b, out: &mut Vec<U>, ctx| {
-                if !active.get_bit(out.len()) {
-                    out.push(U::zero());
-                    return;
-                }
-                match f(a, b) {
-                    Ok(value) => out.push(value),
-                    Err(message) => {
-                        ctx.set_error(out.len(), message);
-                        out.push(fallback);
-                    }
-                }
-            },
-        )(a, b, ctx)
-        .upcast_with_type(&DataType::Decimal(size));
-    }
-    // No mask: keep the original builder loop without a row-level mask branch.
-    vectorize_with_builder_2_arg::<L, R, DecimalType<U>>(|a, b, out: &mut Vec<U>, ctx| {
-        match f(a, b) {
-            Ok(value) => out.push(value),
-            Err(message) => {
-                ctx.set_error(out.len(), message);
-                out.push(fallback);
-            }
-        }
-    })(a, b, ctx)
+    let policy = if SKIP {
+        PartialEvalPolicy::SkipInactiveRows
+    } else {
+        PartialEvalPolicy::EvaluateAll
+    };
+    try_vectorize_with_builder_2_arg_with_policy::<L, R, DecimalType<U>, _>(
+        policy,
+        |a, b, out: &mut Vec<U>, _| {
+            let result = f(a, b);
+            out.push(*result.as_ref().unwrap_or(&fallback));
+            result.map(|_| ())
+        },
+    )(a, b, ctx)
     .upcast_with_type(&DataType::Decimal(size))
 }
 

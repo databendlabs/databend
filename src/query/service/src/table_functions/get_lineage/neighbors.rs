@@ -716,7 +716,7 @@ fn build_neighbor_row(
     };
     Ok(Some(NeighborRow {
         direction,
-        object_domain: neighbor.object_type.as_str().to_string(),
+        object_domain: neighbor.display_type.as_str().to_string(),
         catalog,
         database,
         object_name: neighbor.name,

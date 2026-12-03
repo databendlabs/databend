@@ -29,6 +29,7 @@ use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
@@ -44,10 +45,11 @@ use databend_common_expression::with_number_mapped_type;
 use num_traits::AsPrimitive;
 
 pub(crate) mod typed;
+use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
+use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
+
 use crate::cast_from_jsonb::variant_to_decimal;
 use crate::decimal::DecimalExt;
-use crate::vectorize::skip_inactive_with_builder_1_arg;
-use crate::vectorize::skip_inactive_with_builder_2_arg;
 
 // int float to decimal
 pub fn register_to_decimal(registry: &mut FunctionRegistry) {
@@ -496,14 +498,15 @@ where
             let input = input.try_downcast().unwrap();
             if size.scale() == size.precision() {
                 // With no leading digits only FALSE (zero) is representable.
-                skip_inactive_with_builder_1_arg::<BooleanType, DecimalType<T>>(
-                    |a, out: &mut Vec<T>, ctx| {
+                try_vectorize_with_builder_1_arg_with_policy::<BooleanType, DecimalType<T>, _>(
+                    PartialEvalPolicy::SkipInactiveRows,
+                    |a, out: &mut Vec<T>, _| {
                         if a {
-                            ctx.set_error(out.len(), DecimalOverflow(size));
                             out.push(T::one());
-                        } else {
-                            out.push(T::zero());
+                            return Err(DecimalOverflow(size));
                         }
+                        out.push(T::zero());
+                        Ok(())
                     },
                 )(input, ctx)
             } else {
@@ -627,9 +630,8 @@ fn string_to_decimal<T: DecimalExt>(
                 Some(format) => match decimal_format(source, format) {
                     Ok(value) => Cow::Owned(value),
                     Err(error) => {
-                        ctx.set_error(builder.len(), error);
                         builder.push(T::zero());
-                        return;
+                        return Err(error.to_string());
                     }
                 },
             };
@@ -639,22 +641,27 @@ fn string_to_decimal<T: DecimalExt>(
                 true,
                 ctx.func_ctx.rounding_mode,
             ) {
-                Ok((value, _)) => builder.push(value),
+                Ok((value, _)) => {
+                    builder.push(value);
+                    Ok(())
+                }
                 Err(error) => {
-                    ctx.set_error(builder.len(), error);
                     builder.push(T::zero());
+                    Err(error.to_string())
                 }
             }
         };
     match format {
-        None => {
-            skip_inactive_with_builder_1_arg::<StringType, DecimalType<T>>(|source, out, ctx| {
-                parse(source, None, out, ctx)
-            })(from, ctx)
+        None => try_vectorize_with_builder_1_arg_with_policy::<StringType, DecimalType<T>, _>(
+            PartialEvalPolicy::SkipInactiveRows,
+            |source, out, ctx| parse(source, None, out, ctx),
+        )(from, ctx),
+        Some(format) => {
+            try_vectorize_with_builder_2_arg_with_policy::<StringType, StringType, DecimalType<T>, _>(
+                PartialEvalPolicy::SkipInactiveRows,
+                |source, format, out, ctx| parse(source, Some(format), out, ctx),
+            )(from, format, ctx)
         }
-        Some(format) => skip_inactive_with_builder_2_arg::<StringType, StringType, DecimalType<T>>(
-            |source, format, out, ctx| parse(source, Some(format), out, ctx),
-        )(from, format, ctx),
     }
 }
 
@@ -693,31 +700,19 @@ where
         )
     } else {
         let overflow = DecimalOverflow(size);
-        if let Value::Scalar(value) = &from {
-            let x = S::to_scalar_ref(value);
-            if let Some(x) = T::from_i128(x).and_then(|x| x.checked_mul(multiplier))
-                && range.contains(&x)
-            {
-                return Value::Scalar(x);
-            }
-            // Scalar casts broadcast too: row zero may be inactive while later
-            // rows still need the error. EvalContext filters invisible rows.
-            for row in 0..ctx.num_rows {
-                ctx.set_error(row, overflow);
-            }
-            return Value::Scalar(T::one());
-        }
-        let f = |x: S::ScalarRef<'_>, builder: &mut Vec<T>, ctx: &mut EvalContext| {
+        let f = |x: S::ScalarRef<'_>, builder: &mut Vec<T>, _: &mut EvalContext| {
             if let Some(x) = T::from_i128(x).and_then(|x| x.checked_mul(multiplier))
                 && range.contains(&x)
             {
                 builder.push(x);
-            } else {
-                ctx.set_error(builder.len(), overflow);
-                builder.push(T::one());
+                return Ok(());
             }
+            builder.push(T::one());
+            Err(overflow)
         };
-        skip_inactive_with_builder_1_arg(f)(from, ctx)
+        try_vectorize_with_builder_1_arg_with_policy(PartialEvalPolicy::SkipInactiveRows, f)(
+            from, ctx,
+        )
     }
 }
 
@@ -733,19 +728,22 @@ where
         let rounding_mode = ctx.func_ctx.rounding_mode;
         let x: f64 = x.as_();
         match T::from_float(x, size, rounding_mode) {
-            Some(x) => builder.push(x),
-            None if !x.is_finite() => {
-                ctx.set_error(builder.len(), NonFiniteDecimal(x));
-                builder.push(T::one());
+            Some(x) => {
+                builder.push(x);
+                Ok(())
             }
             None => {
-                ctx.set_error(builder.len(), DecimalOverflow(size));
                 builder.push(T::one());
+                Err(if x.is_finite() {
+                    DecimalOverflow(size).to_string()
+                } else {
+                    NonFiniteDecimal(x).to_string()
+                })
             }
         }
     };
 
-    skip_inactive_with_builder_1_arg(f)(from, ctx)
+    try_vectorize_with_builder_1_arg_with_policy(PartialEvalPolicy::SkipInactiveRows, f)(from, ctx)
 }
 
 /// Decimal to decimal cast from storage `F` to `T`, computing in `W`, the
@@ -809,15 +807,19 @@ where
     W: DecimalExt,
     T: DecimalExt,
 {
-    skip_inactive_with_builder_1_arg::<DecimalType<F>, DecimalType<T>>(
+    try_vectorize_with_builder_1_arg_with_policy::<DecimalType<F>, DecimalType<T>, _>(
+        PartialEvalPolicy::SkipInactiveRows,
         move |x: F, builder: &mut Vec<T>, ctx: &mut EvalContext| match rescale(
             x.as_decimal::<W>(),
             ctx.func_ctx.rounding_mode,
         ) {
-            Some(y) => builder.push(y.as_decimal::<T>()),
+            Some(y) => {
+                builder.push(y.as_decimal::<T>());
+                Ok(())
+            }
             None => {
-                ctx.set_error(builder.len(), DecimalOverflow(dest));
                 builder.push(T::one());
+                Err(DecimalOverflow(dest))
             }
         },
     )(value, ctx)
@@ -986,14 +988,17 @@ fn decimal_to_int<T: Number>(arg: &Value<AnyType>, ctx: &mut EvalContext) -> Val
         |DECIMAL| match DecimalDataType::from_value(arg).unwrap().0 {
             DecimalDataType::DECIMAL(size) => {
                 let value = arg.try_downcast().unwrap();
-                skip_inactive_with_builder_1_arg::<DecimalType<DECIMAL>, NumberType<T>>(
+                try_vectorize_with_builder_1_arg_with_policy::<DecimalType<DECIMAL>, NumberType<T>, _>(PartialEvalPolicy::SkipInactiveRows,
                     |x, builder: &mut Vec<T>, ctx: &mut EvalContext| match x
                         .to_int(size.scale(), ctx.func_ctx.rounding_mode)
                     {
-                        Some(x) => builder.push(x),
+                        Some(x) => {
+                            builder.push(x);
+                            Ok(())
+                        }
                         None => {
-                            ctx.set_error(builder.len(), "decimal cast to int overflow");
-                            builder.push(T::default())
+                            builder.push(T::default());
+                            Err("decimal cast to int overflow")
                         }
                     },
                 )(value, ctx)
@@ -1062,8 +1067,8 @@ fn strict_decimal_data_type_value(value: Value<AnyType>) -> Result<Value<AnyType
         }
     });
 
-    if let Some((_, msg)) = ctx.errors.take() {
-        Err(msg)
+    if let Some(errors) = ctx.errors.take() {
+        Err(errors.into_message())
     } else {
         Ok(value)
     }

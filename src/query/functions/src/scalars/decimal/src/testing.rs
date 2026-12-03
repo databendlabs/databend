@@ -272,14 +272,18 @@ pub fn context(
     }
 }
 
+/// The rows of `ctx` that failed. An error of the whole call fails the active rows, as the
+/// evaluator scopes it.
 pub fn error_rows(ctx: &EvalContext) -> Vec<bool> {
-    let mut rows = vec![false; ctx.num_rows];
-    if let Some((valid, _)) = &ctx.errors {
-        for (row, valid) in valid.iter().enumerate() {
-            rows[row] = !valid;
-        }
-    }
-    rows
+    (0..ctx.num_rows)
+        .map(|row| {
+            ctx.validity.as_ref().is_none_or(|v| v.get_bit(row))
+                && ctx
+                    .errors
+                    .as_ref()
+                    .is_some_and(|errors| errors.is_failed(row))
+        })
+        .collect()
 }
 
 pub fn bind_function(

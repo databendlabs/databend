@@ -38,6 +38,7 @@ use databend_common_expression::cast_plan::casts_through;
 use databend_common_expression::cast_plan::resolve_cast_plan;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::type_check;
 use databend_common_expression::type_check::function_call_to_cast;
 use databend_common_expression::types::*;
@@ -234,11 +235,9 @@ fn recording_registry(chain: bool) -> FunctionRegistry {
     registry.register_1_arg_core::<Int32Type, Int64Type, _, _>(
         "to_int64",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<Int32Type, Int64Type>(|value, output, ctx| {
-            if value < 0 {
-                ctx.set_error(output.len(), "negative");
-            }
+        try_vectorize_with_builder_1_arg::<Int32Type, Int64Type, _>(|value, output, _| {
             output.push(value as i64);
+            if value < 0 { Err("negative") } else { Ok(()) }
         }),
     );
     registry.register_1_arg_core::<Int64Type, Int16Type, _, _>(

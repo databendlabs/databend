@@ -1003,6 +1003,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_partial_update_dual_write", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Makes an UPDATE of a table with enable_partial_update also rewrite each changed block whole, so that binaries before v1.2.964, which do not know column groups, can still read the table after a rollback. Turn off once rolling back is no longer needed.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",

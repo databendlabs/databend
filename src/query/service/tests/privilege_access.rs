@@ -857,6 +857,17 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
     )
     .await?;
 
+    // A restricted AUTH ROLE must not activate a secondary role outside it.
+    let restricted_session = fixture.new_session_with_type(SessionType::Dummy).await?;
+    restricted_session
+        .set_authed_user(user.clone(), Some("limited".into()))
+        .await?;
+    let error = restricted_session
+        .set_secondary_roles_checked(Some(vec!["reader".into()]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::INVALID_ROLE);
+
     // A restricted AUTH ROLE must not acquire grants from the user's other available roles.
     let error = check_access(
         user_context(&fixture, user.clone(), Some("limited".into())).await?,

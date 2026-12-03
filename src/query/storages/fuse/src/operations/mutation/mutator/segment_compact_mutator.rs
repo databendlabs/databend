@@ -400,11 +400,13 @@ impl<'a> SegmentCompactor<'a> {
         let replace_idx = *result.indexes.iter().min().expect("nonempty merge group");
         self.compacted_state
             .replaced_segments
-            .insert(replace_idx, (result.location.clone(), SegmentInfo::VERSION));
+            .insert(replace_idx, result.location.clone());
         self.compacted_state
             .removed_segment_indexes
             .extend(result.indexes.into_iter().filter(|idx| *idx != replace_idx));
-        self.compacted_state.new_segment_paths.push(result.location);
+        self.compacted_state
+            .new_segment_paths
+            .push(result.location.0);
     }
 }
 
@@ -440,7 +442,7 @@ struct DecodedGroup {
 
 struct MergeResult {
     indexes: Vec<usize>,
-    location: String,
+    location: Location,
     statistics: Statistics,
 }
 
@@ -587,7 +589,7 @@ impl MergeTasks {
             None
         };
         let output_location = location.clone();
-        let (segment_data, cached_segment, stats_output, statistics) =
+        let (segment_data, cached_segment, stats_output, statistics, segment_location) =
             run_cpu(decode_permits, move || {
                 let mut stats_output = None;
                 if let Some(sources) = stats {
@@ -616,7 +618,8 @@ impl MergeTasks {
                     .is_enabled()
                     .then(|| CompactSegmentInfo::from_reader(segment_data.as_slice()))
                     .transpose()?;
-                Ok((segment_data, cached_segment, stats_output, new_segment.summary))
+                let segment_location = new_segment.location(output_location);
+                Ok((segment_data, cached_segment, stats_output, new_segment.summary, segment_location))
             }).await?;
         Self::write_outputs(
             &operator,
@@ -628,7 +631,7 @@ impl MergeTasks {
         .await?;
         Ok(MergeResult {
             indexes,
-            location,
+            location: segment_location,
             statistics,
         })
     }
