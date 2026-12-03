@@ -110,6 +110,8 @@ pub(crate) enum LineageObjectType {
     Table,
     View,
     MaterializedView,
+    /// Shown for a dynamic table, which the lineage history records as `TABLE`.
+    DynamicTable,
     Stage,
 }
 
@@ -131,6 +133,7 @@ impl LineageObjectType {
             Self::Table => "TABLE",
             Self::View => "VIEW",
             Self::MaterializedView => "MATERIALIZED_VIEW",
+            Self::DynamicTable => "DYNAMIC_TABLE",
             Self::Stage => "STAGE",
         }
     }
@@ -195,6 +198,10 @@ pub(crate) struct LineageQueryInfo {
     pub written_rows: Option<u64>,
     pub scan_rows: Option<u64>,
     pub backfilled_at: Option<String>,
+    /// Set for nested statements only; see `LineageOrigin`.
+    pub parent_query_id: Option<String>,
+    pub task_name: Option<String>,
+    pub task_run_id: Option<u64>,
 }
 
 #[derive(Deserialize)]

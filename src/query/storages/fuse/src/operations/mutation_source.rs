@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use async_channel::Receiver;
-use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartStatistics;
@@ -55,6 +54,7 @@ use crate::pruning::FusePruner;
 use crate::pruning::SegmentPruner;
 use crate::pruning::create_segment_location_vector;
 use crate::pruning_pipeline::AsyncMutationBlockPruneTransform;
+use crate::pruning_pipeline::LazySegmentQueue;
 use crate::pruning_pipeline::LazySegmentReceiverSource;
 use crate::pruning_pipeline::MutationBlockPruneTransform;
 use crate::pruning_pipeline::MutationPruneStats;
@@ -353,12 +353,12 @@ impl FuseTable {
         let pruner = self.create_mutation_pruner(ctx.clone(), filters, projection)?;
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let max_io_requests = self.adjust_io_request(&ctx)?;
-        let (segment_tx, segment_rx) = async_channel::bounded(max_io_requests);
         let (part_info_tx, part_info_rx) = async_channel::bounded(max_io_requests);
 
         let mut prune_pipeline = Pipeline::create();
+        let segments = LazySegmentQueue::new(segment_locations);
         prune_pipeline.add_source(
-            |output| LazySegmentReceiverSource::create(ctx.clone(), segment_rx.clone(), output),
+            |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
             max_threads,
         )?;
 
@@ -436,19 +436,6 @@ impl FuseTable {
                     num_whole_block_mutation
                 );
             }
-            Ok(())
-        });
-
-        prune_pipeline.set_on_init(move || {
-            // We cannot use the runtime associated with the query to avoid increasing its lifetime.
-            GlobalIORuntime::instance().spawn(async move {
-                for segment in segment_locations {
-                    // The query may be killed or finished early, ignore the error.
-                    if segment_tx.send(segment).await.is_err() {
-                        break;
-                    }
-                }
-            });
             Ok(())
         });
 

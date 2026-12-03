@@ -1585,6 +1585,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_partition_cache_affinity", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Send each partition shuffled by hash to the node whose disk cache holds it from earlier queries, unless that node already has its share of the query's partitions. Off: partitions sorted by hash are cut into even slices, so a partition's node depends on the other partitions the query reads.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_segment_zone_map", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Maintain segment zone maps (per-segment min/max of every column) after each committed recluster round. Turn off to stop building them; existing zone maps stay usable. A table opts out with the table option enable_segment_zone_map = 0.",

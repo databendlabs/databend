@@ -168,6 +168,7 @@ use uuid::Uuid;
 use crate::catalogs::Catalog;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterHelper;
+use crate::interpreters::common::LineageOrigin;
 use crate::locks::CoordinationManager;
 use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
@@ -596,6 +597,26 @@ impl QueryContext {
 
     pub fn get_query_lineage(&self) -> Option<QueryLineage> {
         self.shared.get_query_lineage()
+    }
+
+    /// Record where this nested statement comes from, for its lineage process.
+    pub fn attach_lineage_origin(&self, origin: LineageOrigin) {
+        self.shared.attach_lineage_origin(origin);
+    }
+
+    pub fn get_lineage_origin(&self) -> LineageOrigin {
+        self.shared.get_lineage_origin()
+    }
+
+    /// Stop statements that this query runs as queries of their own, e.g. statements of a
+    /// procedure it calls, from emitting lineage. Diagnostic executions such as EXPLAIN PERF
+    /// use it, as they do not record lineage for what they run.
+    pub fn suppress_lineage(&self, suppressed: bool) {
+        self.shared.suppress_lineage(suppressed);
+    }
+
+    pub fn is_lineage_suppressed(&self) -> bool {
+        self.shared.is_lineage_suppressed()
     }
 
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {

@@ -692,11 +692,20 @@ impl<T: StatNumberValue, Op: StatComparisonOp> HistogramBucketComparison<'_, T, 
             return (0.0, equality);
         }
 
-        let strict_less = if const_value == lower_bound {
+        // The constant is compared with the bounds by `Ord`, as in `overlap`: NaN sorts last and
+        // equals NaN, which `f64` comparison does not.
+        let strict_less = if self.constant == self.bucket.lower_bound() {
             0.0
-        } else if const_value == upper_bound {
+        } else if self.constant == self.bucket.upper_bound() {
             1.0 - equality
+        } else if !bucket_range.is_finite() {
+            // A bucket touching NaN or infinity, or whose width overflows, has no usable width
+            // (see `NumericValue::distance` for floats): the constant has no position between
+            // the bounds, and half of the bucket is taken to be below it.
+            0.5 * (1.0 - equality)
         } else {
+            // The constant is strictly between the bounds and the width is finite, so
+            // `const_value - lower_bound` is finite and at most `bucket_range`.
             let range_selectivity = (const_value - lower_bound) / bucket_range;
             debug_assert!(
                 (0.0..=1.0).contains(&range_selectivity),
@@ -2913,6 +2922,83 @@ mod tests {
         assert_eq!(selected_count.lower, 0.0);
         assert!((selected_count.expected - 0.5).abs() < 1e-12);
         assert_eq!(selected_count.upper, 10.0);
+    }
+
+    /// The rows of a float bucket of 10 rows and 5 distinct values that `x <op> constant` selects.
+    fn float_bucket_selected_count<Op: StatComparisonOp>(
+        lower: f64,
+        upper: f64,
+        constant: f64,
+    ) -> f64 {
+        let bucket = TypedHistogramBucket::new(F64::from(lower), F64::from(upper), 10.0, 5.0);
+        let constant = F64::from(constant);
+        let comparison = HistogramBucketComparison::<_, Op> {
+            bucket: &bucket,
+            constant: &constant,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!(
+            matches!(comparison.overlap(), HistogramBucketOverlap::Partial),
+            "[{lower}, {upper}] is not partially selected by {constant:?}"
+        );
+        comparison.number_selected_count().expected
+    }
+
+    #[test]
+    fn test_float_histogram_partial_bucket_without_usable_width() {
+        let assert_rows = |selected: f64, expected: f64, case: &str| {
+            assert!(
+                (selected - expected).abs() < 1e-9,
+                "{case}: selected {selected}, expected {expected}"
+            );
+        };
+        // One value of the 5 is the equality mass (2 rows); the other 8 rows are split by the
+        // position of the constant between the bounds.
+        assert_rows(
+            float_bucket_selected_count::<LtOp>(0.0, 10.0, 2.5),
+            2.0,
+            "[0, 10] < 2.5",
+        );
+
+        // A bound that is infinite or NaN, or a width that overflows, leaves the constant without
+        // a position: half of the other rows are taken to be below it, whichever operand made the
+        // width unusable and whether or not the subtraction from the lower bound overflows too.
+        for (lower, upper, constant) in [
+            (f64::NEG_INFINITY, 1.0, 0.0),
+            (f64::NEG_INFINITY, f64::INFINITY, 0.0),
+            (-1.0, f64::INFINITY, 0.0),
+            (-1e308, f64::INFINITY, 1.0),
+            (-1e308, f64::INFINITY, 1e308),
+            (-1e308, 1e308, 0.0),
+            (-1e308, 1e308, 9e307),
+            (1.0, f64::NAN, 2.0),
+            (1.0, f64::NAN, f64::INFINITY),
+        ] {
+            assert_rows(
+                float_bucket_selected_count::<LtOp>(lower, upper, constant),
+                4.0,
+                &format!("[{lower}, {upper}] < {constant}"),
+            );
+            assert_rows(
+                float_bucket_selected_count::<GteOp>(lower, upper, constant),
+                6.0,
+                &format!("[{lower}, {upper}] >= {constant}"),
+            );
+        }
+
+        // NaN equals the NaN upper bound under the order of the histogram, so every value but
+        // the equality mass is below it.
+        assert_rows(
+            float_bucket_selected_count::<LtOp>(1.0, f64::NAN, f64::NAN),
+            8.0,
+            "[1, NaN] < NaN",
+        );
+        assert_rows(
+            float_bucket_selected_count::<GteOp>(1.0, f64::NAN, f64::NAN),
+            2.0,
+            "[1, NaN] >= NaN",
+        );
     }
 
     #[test]

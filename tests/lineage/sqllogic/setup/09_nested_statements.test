@@ -1,0 +1,86 @@
+# Statements run by a script or a procedure are queries of their own, and each emits its own
+# lineage. The outer EXECUTE IMMEDIATE or CALL has no lineage of its own.
+
+statement ok
+DROP DATABASE IF EXISTS lineage_history_nested
+
+statement ok
+CREATE DATABASE lineage_history_nested
+
+statement ok
+CREATE TABLE lineage_history_nested.src(a INT, b INT)
+
+statement ok
+INSERT INTO lineage_history_nested.src VALUES (1, 2)
+
+# A single statement is bound in place of EXECUTE IMMEDIATE.
+statement ok
+CREATE TABLE lineage_history_nested.immediate_stmt_dst(x INT)
+
+statement ok
+EXECUTE IMMEDIATE 'INSERT INTO lineage_history_nested.immediate_stmt_dst SELECT a FROM lineage_history_nested.src'
+
+# A script runs each statement as a nested query.
+statement ok
+CREATE TABLE lineage_history_nested.script_dst(x INT, y INT)
+
+statement ok
+EXECUTE IMMEDIATE $$
+BEGIN
+    INSERT INTO lineage_history_nested.script_dst SELECT a, b FROM lineage_history_nested.src;
+    CREATE TABLE lineage_history_nested.script_ctas_dst AS
+    SELECT x + y AS z FROM lineage_history_nested.script_dst;
+    RETURN 1;
+END;
+$$
+
+# A procedure body is always a script, even with a single statement.
+statement ok
+CREATE TABLE lineage_history_nested.procedure_dst(x INT)
+
+statement ok
+DROP PROCEDURE IF EXISTS lineage_history_nested_proc(INT)
+
+statement ok
+CREATE PROCEDURE lineage_history_nested_proc(delta INT) RETURNS INT NOT NULL LANGUAGE SQL AS $$
+BEGIN
+    INSERT INTO lineage_history_nested.procedure_dst SELECT b + :delta FROM lineage_history_nested.src;
+    RETURN 1;
+END;
+$$
+
+statement ok
+CALL PROCEDURE lineage_history_nested_proc(1)
+
+# EXPLAIN PERF runs its statement for diagnosis and records no lineage, either for a write it runs
+# directly or for one in a procedure it calls.
+statement ok
+CREATE TABLE lineage_history_nested.perf_dst(x INT)
+
+statement ok
+DROP PROCEDURE IF EXISTS lineage_history_nested_perf_proc()
+
+statement ok
+CREATE PROCEDURE lineage_history_nested_perf_proc() RETURNS INT NOT NULL LANGUAGE SQL AS $$
+BEGIN
+    INSERT INTO lineage_history_nested.perf_dst SELECT a FROM lineage_history_nested.src;
+    RETURN 1;
+END;
+$$
+
+statement ok
+EXPLAIN PERF INSERT INTO lineage_history_nested.perf_dst SELECT a FROM lineage_history_nested.src
+
+statement ok
+EXPLAIN PERF CALL PROCEDURE lineage_history_nested_perf_proc()
+
+statement ok
+DROP PROCEDURE lineage_history_nested_perf_proc()
+
+statement ok
+DROP PROCEDURE lineage_history_nested_proc(INT)
+
+# The lineage runner writes this table from a script it runs itself, to compare the nested edge's
+# parent_query_id with the id of the outer EXECUTE IMMEDIATE.
+statement ok
+CREATE TABLE lineage_history_nested.parent_dst(x INT)
