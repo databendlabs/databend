@@ -2197,6 +2197,44 @@ async fn test_txn_error() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_retried_final_reply_carries_session() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+
+    let ep = create_endpoint()?;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-databend-query-id", "retried-begin".parse()?);
+    let json = serde_json::json!({"sql": "begin", "pagination": {"wait_time_secs": 5}});
+
+    // The server builds this reply, but the client never reads it.
+    let (status, lost) = post_json_to_endpoint(&ep, &json, headers.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{lost:?}");
+    assert_eq!(lost.state, ExecuteStateKind::Succeeded, "{lost:?}");
+    assert_eq!(lost.next_uri, lost.final_uri, "{lost:?}");
+    assert_eq!(lost.session.unwrap().txn_state, Some(TxnState::Active));
+
+    // The client retries with the same query ID and stops at this reply.
+    let (status, retried) = post_json_to_endpoint(&ep, &json, headers).await?;
+    assert_eq!(status, StatusCode::OK, "{retried:?}");
+    assert_eq!(retried.state, ExecuteStateKind::Succeeded, "{retried:?}");
+    assert_eq!(retried.next_uri, retried.final_uri, "{retried:?}");
+    let session = retried
+        .session
+        .expect("a reply pointing to /final must carry the session");
+    assert_eq!(session.txn_state, Some(TxnState::Active));
+
+    let commit = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "commit",
+        "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(commit.state, ExecuteStateKind::Succeeded, "{commit:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_txn_finalize_without_draining_results() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
 
