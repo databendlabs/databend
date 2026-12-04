@@ -530,7 +530,7 @@ async fn query_final_handler(
             .await?
         {
             Some(query) => {
-                let mut response = query.get_final_response();
+                let mut response = query.get_response_state_only();
                 let encoding = ResponseEncoding {
                     format: query_result_format,
                     arrow_result_version: require_negotiated_arrow_result_version(

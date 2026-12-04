@@ -32,6 +32,7 @@ use databend_common_settings::Settings;
 use databend_common_storage::DataOperator;
 use databend_storages_common_cache::TempDirManager;
 use databend_storages_common_session::TxnManagerRef;
+use databend_storages_common_session::TxnState;
 use futures::StreamExt;
 use log::debug;
 use log::error;
@@ -40,7 +41,9 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::http_query::HttpSessionConf;
 use super::http_query::ResponseState;
+use super::http_query_manager::HttpQueryManager;
 use super::sized_spsc::SizedChannelSender;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterFactory;
@@ -164,6 +167,8 @@ pub struct ExecuteStopped {
 pub struct Executor {
     pub query_id: String,
     pub state: ExecuteState,
+    pub(super) last_session_conf: Option<HttpSessionConf>,
+    pub(super) txn_saved: bool,
 }
 
 // ExecutorSessionState is used to record the session state when the query is stopped.
@@ -205,6 +210,36 @@ impl ExecutorSessionState {
 }
 
 impl Executor {
+    pub(super) fn save_active_txn(&mut self) {
+        if self.txn_saved
+            || !self
+                .last_session_conf
+                .as_ref()
+                .is_some_and(|conf| conf.txn_state == Some(TxnState::Active))
+        {
+            return;
+        }
+        let Stopped(stopped) = &self.state else {
+            return;
+        };
+        if stopped.reason.is_err() {
+            return;
+        }
+        let session = &stopped.session_state;
+        if session.txn_manager.lock().state() == TxnState::Active {
+            let timeout = session
+                .settings
+                .get_idle_transaction_timeout_secs()
+                .unwrap();
+            HttpQueryManager::instance().add_txn(
+                self.query_id.clone(),
+                session.txn_manager.clone(),
+                timeout,
+            );
+            self.txn_saved = true;
+        }
+    }
+
     pub fn get_response_state(&self) -> ResponseState {
         let (exe_state, err) = self.state.extract();
         let schema = match &self.state {
@@ -307,7 +342,7 @@ impl Executor {
     pub fn start_to_running(this: &Arc<Mutex<Executor>>, state: ExecuteState) {
         let mut guard = this.lock();
         if let Starting(_) = &guard.state {
-            guard.state = state
+            guard.state = state;
         }
     }
 
@@ -393,6 +428,7 @@ impl Executor {
             guard.query_id, reason
         );
         guard.state = Stopped(Box::new(state));
+        guard.save_active_txn();
     }
 }
 

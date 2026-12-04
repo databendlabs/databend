@@ -671,12 +671,6 @@ pub enum TimeoutResult {
     Remove,
 }
 
-#[derive(Default)]
-struct ResponseSession {
-    last_conf: Option<HttpSessionConf>,
-    txn_saved: bool,
-}
-
 pub struct HttpQuery {
     pub(crate) id: String,
     pub(crate) owner_tenant: Tenant,
@@ -698,7 +692,6 @@ pub struct HttpQuery {
     // client states
     client_state: Arc<Mutex<ClientState>>,
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
-    response_session: Mutex<ResponseSession>,
     /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
     saved_result_cache_key: Mutex<String>,
 }
@@ -781,6 +774,8 @@ impl HttpQuery {
                 arrow_result_version,
                 arrow_features,
             }),
+            last_session_conf: None,
+            txn_saved: false,
         }));
 
         let settings = session.get_settings();
@@ -805,7 +800,6 @@ impl HttpQuery {
             temp_tbl_mgr: session.temp_tbl_mgr().clone(),
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
-            response_session: Default::default(),
             saved_result_cache_key: Default::default(),
         })
     }
@@ -829,31 +823,6 @@ impl HttpQuery {
 
     pub fn get_response_state_only(&self) -> HttpQueryResponseInternal {
         self.state_only_response(self.get_state())
-    }
-
-    pub(crate) fn get_final_response(&self) -> HttpQueryResponseInternal {
-        let finalized = self
-            .check_closed()
-            .is_some_and(|closed| closed.reason == CloseReason::Finalized);
-        let mut response_session = self.response_session.lock();
-        let executor = self.execute_state.lock();
-        // /final does not return a session. Only save a transaction that a page
-        // has already made available for the client to resume.
-        if finalized
-            && response_session
-                .last_conf
-                .as_ref()
-                .is_some_and(|conf| conf.txn_state == Some(TxnState::Active))
-            && let ExecuteState::Stopped(stopped) = &executor.state
-            && stopped.reason.is_ok()
-        {
-            let session = &stopped.session_state;
-            let txn_state = session.txn_manager.lock().state();
-            if txn_state == TxnState::Active {
-                self.save_active_txn(session, &mut response_session);
-            }
-        }
-        self.state_only_response(executor.get_response_state())
     }
 
     fn state_only_response(&self, state: ResponseState) -> HttpQueryResponseInternal {
@@ -906,20 +875,10 @@ impl HttpQuery {
             vec![self.id.clone()],
         );
 
-        // Serialize the stopped-state check and the session update with /final.
-        // If /final did not see this Active session, this page saves it itself
-        // when the query has already stopped.
-        let mut response_session = self.response_session.lock();
-        let txn_state = {
-            let executor = self.execute_state.lock();
-            let txn_state = session_state.txn_manager.lock().state();
-            if txn_state == TxnState::Active
-                && let ExecuteState::Stopped(stopped) = &executor.state
-            {
-                self.save_active_txn(&stopped.session_state, &mut response_session);
-            }
-            txn_state
-        };
+        // The result page and the worker's successful stop both check whether
+        // they are the second to arrive, under the same lock.
+        let mut executor = self.execute_state.lock();
+        let txn_state = session_state.txn_manager.lock().state();
         let need_sticky = txn_state == TxnState::Active || has_temp_table;
         let need_keep_alive = need_sticky;
 
@@ -935,32 +894,14 @@ impl HttpQuery {
 
             internal: Some(internal),
         };
-        if response_session.last_conf.as_ref() == Some(&session) {
-            Ok(None)
+        let session = if executor.last_session_conf.as_ref() == Some(&session) {
+            None
         } else {
-            response_session.last_conf = Some(session.clone());
-            Ok(Some(session))
-        }
-    }
-
-    fn save_active_txn(
-        &self,
-        session: &ExecutorSessionState,
-        response_session: &mut ResponseSession,
-    ) {
-        // Once the next statement takes it, retries must not insert it again.
-        if !response_session.txn_saved {
-            let timeout = session
-                .settings
-                .get_idle_transaction_timeout_secs()
-                .unwrap();
-            HttpQueryManager::instance().add_txn(
-                self.id.clone(),
-                session.txn_manager.clone(),
-                timeout,
-            );
-            response_session.txn_saved = true;
-        }
+            executor.last_session_conf = Some(session.clone());
+            Some(session)
+        };
+        executor.save_active_txn();
+        Ok(session)
     }
 
     /// Records the query's result cache key in meta, so that the next request of the session
@@ -1270,7 +1211,7 @@ mod tests {
             assert_eq!(state, ExecuteStateKind::Succeeded);
 
             query.mark_closed(CloseReason::Finalized).unwrap();
-            let finalized = query.get_final_response();
+            let finalized = query.get_response_state_only();
             assert_eq!(finalized.state.state, ExecuteStateKind::Succeeded);
             assert!(finalized.session.is_none());
             assert!(HttpQueryManager::instance().get_txn(&query.id).is_none());

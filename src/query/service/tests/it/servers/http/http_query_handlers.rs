@@ -2238,16 +2238,7 @@ async fn test_txn_finalize_without_draining_results() -> anyhow::Result<()> {
     .await??;
     assert_eq!(state, ExecuteStateKind::Succeeded);
 
-    let (status, finalized, _) = query.do_request(Method::GET, &final_uri).await?;
-    assert_eq!(status, StatusCode::OK, "{finalized:?}");
-    let finalized = finalized.unwrap();
-    assert_eq!(
-        finalized.state,
-        ExecuteStateKind::Succeeded,
-        "{finalized:?}"
-    );
-    assert!(finalized.session.is_none(), "{finalized:?}");
-
+    // The next statement may arrive before the client's background /final.
     let next = TestHttpQueryRequest::new(serde_json::json!({
         "sql": "select 1",
         "session": session,
@@ -2260,9 +2251,14 @@ async fn test_txn_finalize_without_draining_results() -> anyhow::Result<()> {
     let next_session = next.session.unwrap();
     assert_eq!(next_session.txn_state, Some(TxnState::Active));
 
-    // Repeating /final after resuming must not republish the old transaction key.
-    let (status, _, _) = query.do_request(Method::GET, &final_uri).await?;
-    assert_eq!(status, StatusCode::OK);
+    // Neither a late /final nor a retry may republish the consumed key.
+    for _ in 0..2 {
+        let (status, finalized, _) = query.do_request(Method::GET, &final_uri).await?;
+        assert_eq!(status, StatusCode::OK, "{finalized:?}");
+        let finalized = finalized.unwrap();
+        assert_eq!(finalized.state, ExecuteStateKind::Succeeded);
+        assert!(finalized.session.is_none());
+    }
     let stale = TestHttpQueryRequest::new(serde_json::json!({
         "sql": "select 2",
         "session": session,
