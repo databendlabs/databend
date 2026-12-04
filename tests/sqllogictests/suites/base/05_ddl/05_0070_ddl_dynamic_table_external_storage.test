@@ -1,0 +1,157 @@
+# Dynamic tables are stored at their own database's default location, like base tables,
+# and take the storage class of their own database, never of their sources.
+# Stored S3 object classes are tested against real AWS S3 in storage_class_tests.rs.
+
+statement ok
+DROP DATABASE IF EXISTS dt_ext
+
+statement ok
+DROP DATABASE IF EXISTS dt_ext_plain
+
+statement ok
+DROP DATABASE IF EXISTS dt_ext_internal
+
+statement ok
+CREATE OR REPLACE CONNECTION dt_ext_conn STORAGE_TYPE = 'fs'
+
+statement ok
+CREATE DATABASE dt_ext OPTIONS (
+    DEFAULT_STORAGE_CONNECTION = 'dt_ext_conn',
+    DEFAULT_STORAGE_PATH = 'fs:///tmp/05_0070/dt_ext/',
+    DEFAULT_S3_STORAGE_CLASS = 'intelligent_tiering'
+)
+
+statement ok
+CREATE DATABASE dt_ext_plain OPTIONS (
+    DEFAULT_STORAGE_CONNECTION = 'dt_ext_conn',
+    DEFAULT_STORAGE_PATH = 'fs:///tmp/05_0070/dt_ext_plain/'
+)
+
+statement ok
+CREATE DATABASE dt_ext_internal
+
+statement ok
+CREATE TABLE dt_ext.src(id INT NOT NULL)
+
+statement ok
+INSERT INTO dt_ext.src VALUES (1), (2)
+
+# Inherits the location and storage class of its own database.
+statement ok
+CREATE DYNAMIC TABLE dt_ext.dt AS SELECT id FROM dt_ext.src
+
+# An explicit class wins over the database default.
+statement ok
+CREATE DYNAMIC TABLE dt_ext.dt_standard S3_STORAGE_CLASS = 'standard' AS SELECT id FROM dt_ext.src
+
+# The source's database has a storage class, but this database does not.
+statement ok
+CREATE DYNAMIC TABLE dt_ext_plain.dt AS SELECT id FROM dt_ext.src
+
+# Internal storage stays the default when the database has no default location.
+statement ok
+CREATE DYNAMIC TABLE dt_ext_internal.dt AS SELECT id FROM dt_ext.src
+
+query TTTT rowsort
+SELECT database, name, storage_param,
+    regexp_substr(table_option, 'S3_STORAGE_CLASS=''[a-z_]+''')
+FROM system.tables
+WHERE database IN ('dt_ext', 'dt_ext_plain', 'dt_ext_internal') AND engine = 'DYNAMIC_TABLE'
+----
+dt_ext dt fs | root=/tmp/05_0070/dt_ext/ S3_STORAGE_CLASS='intelligent_tiering'
+dt_ext dt_standard fs | root=/tmp/05_0070/dt_ext/ S3_STORAGE_CLASS='standard'
+dt_ext_internal dt (empty) NULL
+dt_ext_plain dt fs | root=/tmp/05_0070/dt_ext_plain/ NULL
+
+# Creation and refresh both write to the external location.
+query I
+SELECT id FROM dt_ext.dt ORDER BY id
+----
+1
+2
+
+statement ok
+INSERT INTO dt_ext.src VALUES (3)
+
+statement ok
+REFRESH DYNAMIC TABLE dt_ext.dt
+
+query I
+SELECT id FROM dt_ext.dt ORDER BY id
+----
+1
+2
+3
+
+# The storage class can be changed on a dynamic table; other options stay read-only.
+statement ok
+ALTER TABLE dt_ext.dt SET OPTIONS(S3_STORAGE_CLASS = 'standard')
+
+statement ok
+REFRESH DYNAMIC TABLE dt_ext.dt
+
+query T
+SELECT regexp_substr(table_option, 'S3_STORAGE_CLASS=''[a-z_]+''')
+FROM system.tables WHERE database = 'dt_ext' AND name = 'dt'
+----
+S3_STORAGE_CLASS='standard'
+
+statement ok
+ALTER TABLE dt_ext.dt UNSET OPTIONS(S3_STORAGE_CLASS)
+
+query B
+SELECT table_option LIKE '%S3_STORAGE_CLASS=%'
+FROM system.tables WHERE database = 'dt_ext' AND name = 'dt'
+----
+0
+
+statement error 3905
+ALTER TABLE dt_ext.dt SET OPTIONS(block_per_segment = 10)
+
+statement error 3905
+ALTER TABLE dt_ext.dt SET OPTIONS(S3_STORAGE_CLASS = 'standard', block_per_segment = 10)
+
+statement error 3905
+ALTER TABLE dt_ext.dt UNSET OPTIONS(block_per_segment)
+
+# An internal dynamic table still rejects a storage class.
+statement error 1301
+ALTER TABLE dt_ext_internal.dt SET OPTIONS(S3_STORAGE_CLASS = 'standard')
+
+statement error 1301
+CREATE DYNAMIC TABLE dt_ext_internal.dt_class S3_STORAGE_CLASS = 'standard' AS SELECT id FROM dt_ext.src
+
+# SHOW CREATE stays re-executable: the location comes from the database, not the statement.
+statement ok
+SET hide_options_in_show_create_table = 0
+
+query TT
+SHOW CREATE TABLE dt_ext.dt_standard
+----
+dt_standard CREATE DYNAMIC TABLE `dt_ext`.`dt_standard` ( id INT NOT NULL ) COMPRESSION='zstd' ENABLE_AUTO_ANALYZE='1' S3_STORAGE_CLASS='standard' STORAGE_FORMAT='parquet' AS SELECT id FROM dt_ext.src
+
+statement ok
+UNSET hide_options_in_show_create_table
+
+statement ok
+CREATE OR REPLACE DYNAMIC TABLE `dt_ext`.`dt_standard` (
+  id INT NOT NULL
+) COMPRESSION='zstd' ENABLE_AUTO_ANALYZE='1' S3_STORAGE_CLASS='standard' STORAGE_FORMAT='parquet' AS SELECT id FROM dt_ext.src
+
+query TT
+SELECT storage_param, regexp_substr(table_option, 'S3_STORAGE_CLASS=''[a-z_]+''')
+FROM system.tables WHERE database = 'dt_ext' AND name = 'dt_standard'
+----
+fs | root=/tmp/05_0070/dt_ext/ S3_STORAGE_CLASS='standard'
+
+statement ok
+DROP DATABASE dt_ext
+
+statement ok
+DROP DATABASE dt_ext_plain
+
+statement ok
+DROP DATABASE dt_ext_internal
+
+statement ok
+DROP CONNECTION dt_ext_conn

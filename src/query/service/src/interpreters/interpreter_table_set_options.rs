@@ -67,7 +67,7 @@ use databend_storages_common_table_meta::table::is_reserved_opt_key;
 use log::error;
 
 use crate::interpreters::Interpreter;
-use crate::interpreters::common::check_maintenance_target;
+use crate::interpreters::common::check_table_options_target;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_count_min_sketch_error_rate;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_frequency_columns;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_histogram_algorithm;
@@ -217,7 +217,11 @@ impl Interpreter for SetOptionsInterpreter {
             let table = catalog
                 .get_table(&self.ctx.get_tenant(), database, table_name)
                 .await?;
-            check_maintenance_target(table.as_ref(), &self.plan.target)?;
+            check_table_options_target(
+                table.as_ref(),
+                &self.plan.target,
+                self.plan.set_options.keys(),
+            )?;
             is_valid_s3_storage_class(
                 &self.plan.set_options,
                 table.get_table_info().meta.storage_params.as_ref(),
