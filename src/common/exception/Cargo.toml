@@ -23,7 +23,6 @@ hyper = { workspace = true }
 jiff = { workspace = true }
 libc = { workspace = true }
 object = { workspace = true }
-once_cell = { workspace = true }
 opendal = { workspace = true }
 parquet = { workspace = true }
 paste = { workspace = true }

@@ -16,9 +16,8 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
-
-use once_cell::sync::OnceCell;
 
 use crate::base::convert_byte_size;
 use crate::base::convert_number_size;
@@ -122,12 +121,12 @@ impl ProfileDesc {
     }
 }
 
-pub static PROFILES_DESC: OnceCell<Arc<BTreeMap<ProfileStatisticsName, ProfileDesc>>> =
-    OnceCell::new();
+pub static PROFILES_DESC: OnceLock<Arc<BTreeMap<ProfileStatisticsName, ProfileDesc>>> =
+    OnceLock::new();
 
-pub static PROFILES_INDEX: OnceCell<
+pub static PROFILES_INDEX: OnceLock<
     Arc<[Option<ProfileStatisticsName>; std::mem::variant_count::<ProfileStatisticsName>()]>,
-> = OnceCell::new();
+> = OnceLock::new();
 
 pub fn get_statistics_name_index()
 -> Arc<[Option<ProfileStatisticsName>; std::mem::variant_count::<ProfileStatisticsName>()]> {
