@@ -44,7 +44,6 @@ prometheus-client = { workspace = true }
 prometheus-parse = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-replace_with = { workspace = true }
 reqwest = { workspace = true }
 reqwest-hickory-resolver = { workspace = true }
 rustix = { workspace = true }
