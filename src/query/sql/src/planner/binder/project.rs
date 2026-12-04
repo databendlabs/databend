@@ -91,6 +91,14 @@ impl VisitorMut for RemoveIdentifierQuote {
     }
 }
 
+/// A column that `*` expands to: its name, the expression it binds to, which
+/// is not the column itself for a computed or masked column, and the column.
+pub(super) struct StarColumn {
+    pub(super) alias: String,
+    pub(super) scalar: ScalarExpr,
+    pub(super) column: Symbol,
+}
+
 pub struct SelectInfo {
     pub(super) source_scalars: HashMap<Symbol, ScalarItem>,
     pub(super) projection_scalars: HashMap<Symbol, ScalarItem>,
@@ -425,19 +433,17 @@ impl Binder {
                 select_target: clauses.target(position),
                 scalar,
                 alias: item.alias.clone(),
-                column: None,
             });
         }
         Ok(output)
     }
 
-    fn build_select_item<'a>(
+    fn build_star_column(
         &self,
         span: Span,
         input_context: &BindContext,
-        select_target: &'a SelectTarget,
         column_binding: ColumnBinding,
-    ) -> Result<SelectItem<'a>> {
+    ) -> Result<StarColumn> {
         let scalar = match column_binding.virtual_expr {
             Some(virtual_expr) => {
                 let mut input_context = input_context.clone();
@@ -484,22 +490,20 @@ impl Binder {
             }
         };
 
-        Ok(SelectItem {
-            select_target,
-            scalar,
+        Ok(StarColumn {
             alias: column_binding.column_name,
-            column: Some(column_binding.index),
+            scalar,
+            column: column_binding.index,
         })
     }
 
-    pub(super) fn resolve_star_columns<'a>(
+    pub(super) fn resolve_star_columns(
         &self,
         span: Span,
         input_context: &BindContext,
-        select_target: &'a SelectTarget,
         names: &[Indirection],
         column_filter: &Option<ColumnFilter>,
-        output: &mut SelectList<'a>,
+        output: &mut Vec<StarColumn>,
     ) -> Result<()> {
         let excludes = column_filter.as_ref().and_then(|c| c.get_excludes());
         let mut to_exclude_columns = HashSet::new();
@@ -587,13 +591,7 @@ impl Binder {
                 column_ids.push(column_binding.index);
                 column_names.push(column_binding.column_name.clone())
             } else {
-                let item = self.build_select_item(
-                    span,
-                    input_context,
-                    select_target,
-                    column_binding.clone(),
-                )?;
-                output.items.push(item);
+                output.push(self.build_star_column(span, input_context, column_binding.clone())?);
                 adds += 1;
             }
         }
@@ -679,13 +677,11 @@ impl Binder {
                         .iter()
                         .filter(|x| new_column_idx.contains(&x.index))
                     {
-                        let item = self.build_select_item(
+                        output.push(self.build_star_column(
                             span,
                             input_context,
-                            select_target,
                             column_binding.clone(),
-                        )?;
-                        output.items.push(item);
+                        )?);
                     }
                 }
                 new_expr => {
@@ -921,7 +917,7 @@ fn bind_grouped_star_item(
     } else if let Some(identities) = key_identities {
         identities
             .column_key(column)
-            .and_then(|key| aggregate_info.lookup_grouping_key_output(key))
+            .and_then(|key| aggregate_info.grouping_sets_key_output(key))
     } else if !scalar.used_columns().is_empty() {
         aggregate_info.lookup_grouping_key_output(&scalar)
     } else {
@@ -934,11 +930,9 @@ fn bind_grouped_star_item(
         }
         .into();
     }
+    let used_columns = scalar.used_columns();
     if let Some(column) = input_context.columns.iter().find(|column| {
-        scalar.used_columns().contains(&column.index)
-            && !input_context
-                .aggregate_info
-                .is_grouping_key_output(column.index)
+        used_columns.contains(&column.index) && !aggregate_info.is_grouping_key_output(column.index)
     }) {
         return Err(ErrorCode::SemanticError(format!(
             "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",

@@ -287,8 +287,8 @@ EvalScalar
                     └── limit: NONE
 
 
-=== where_alias_of_grouping_sets_key_keeps_structure ===
-description: An alias in WHERE binds the pre-aggregate form of its item first, with the policy of the grouping-sets keys, so the form stays unfolded and is the key `a + (1 + 1)`.
+=== where_alias_of_grouping_sets_key_is_the_key ===
+description: An alias in WHERE binds the pre-aggregate form of its item first, which is the key the item names in ROLLUP, folded as every expression is.
 sql: SELECT a + (1 + 1) AS k, count(*) FROM t WHERE k > 0 GROUP BY ROLLUP(k)
 status: ok
 EvalScalar
@@ -297,9 +297,9 @@ EvalScalar
     ├── group items: [k (#2) AS (#2), _grouping_id (#3) AS (#3)]
     ├── aggregate functions: [count() AS (#4)]
     └── EvalScalar
-        ├── scalars: [CAST(plus(t.a (#0), plus(1, 1)) AS Int64 NULL) AS (#2)]
+        ├── scalars: [CAST(plus(t.a (#0), 2) AS Int64 NULL) AS (#2)]
         └── Filter
-            ├── filters: [gt(plus(t.a (#0), plus(1, 1)), 0)]
+            ├── filters: [gt(plus(t.a (#0), 2), 0)]
             └── Scan
                 ├── table: default.t (#0)
                 ├── filters: []
@@ -494,7 +494,7 @@ EvalScalar
 
 
 === ordinary_key_is_folded ===
-description: An ordinary key folds like any expression, here to a constant, while grouping-set keys keep their column structure.
+description: An ordinary key folds like any expression, here to a constant.
 sql: SELECT a IS NULL, count(*) FROM t GROUP BY a IS NULL
 status: ok
 EvalScalar
@@ -512,16 +512,16 @@ EvalScalar
 
 
 === constant_grouping_set_key_is_read_as_its_output ===
-description: `1 + 1` reads the output of the grouping-set key `1 + 1`, which is NULL in the sets without it, and `coalesce(1 + 1, 100)` is an expression over that output, as the key is not folded. The literal `2` is a constant above the aggregate.
+description: `1 + 1` reads the output of the grouping-set key `1 + 1`, which is NULL in the sets without it, and `coalesce(1 + 1, 100)` is an expression over that output, though the key folds to 2. The literal `2` is a constant above the aggregate.
 sql: SELECT 2, 1 + 1, coalesce(1 + 1, 100), count(*) FROM t GROUP BY ROLLUP(1 + 1)
 status: ok
 EvalScalar
-├── scalars: [1 + 1 (#2) AS (#2), COUNT(*) (#4) AS (#4), 2 AS (#5), CAST(if(is_not_null(1 + 1 (#2)), assume_not_null(1 + 1 (#2)), 100) AS UInt16 NULL) AS (#6)]
+├── scalars: [1 + 1 (#2) AS (#2), COUNT(*) (#4) AS (#4), 2 AS (#5), CAST(if(is_not_null(1 + 1 (#2)), assume_not_null(1 + 1 (#2)), 100) AS UInt8 NULL) AS (#6)]
 └── Aggregate(Initial)
     ├── group items: [1 + 1 (#2) AS (#2), _grouping_id (#3) AS (#3)]
     ├── aggregate functions: [count() AS (#4)]
     └── EvalScalar
-        ├── scalars: [CAST(plus(1, 1) AS UInt16 NULL) AS (#2)]
+        ├── scalars: [CAST(2 AS UInt8 NULL) AS (#2)]
         └── Scan
             ├── table: default.t (#0)
             ├── filters: []
@@ -800,8 +800,51 @@ EvalScalar
             └── limit: NONE
 
 
+=== grouping_sets_key_folds ===
+description: A key of grouping sets folds like any expression: the shift amount `1 - 1` folds to a UInt8, which bit_shift_left takes, and the key reads as its output.
+sql: SELECT bit_shift_left(1, 1 - 1) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+status: ok
+EvalScalar
+├── scalars: [k (#2) AS (#2), COUNT(*) (#4) AS (#4)]
+└── Aggregate(Initial)
+    ├── group items: [k (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#4)]
+    └── EvalScalar
+        ├── scalars: [CAST(1 AS UInt8 NULL) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== grouping_sets_key_with_folded_constant_argument ===
+description: The sort order of `array_sort` folds to a constant in a key of grouping sets too.
+sql: SELECT array_sort([2, 1], concat('A', 'SC')) FROM t GROUP BY ROLLUP(array_sort([2, 1], concat('A', 'SC')))
+status: ok
+EvalScalar
+├── scalars: [array_sort([2, 1], concat('A', 'SC')) (#2) AS (#2)]
+└── Aggregate(Initial)
+    ├── group items: [array_sort([2, 1], concat('A', 'SC')) (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [CAST([1, 2] AS Array(UInt8) NULL) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== session_function_key_binds_before_rejection ===
+description: A key that depends on the session is bound, folding its argument, and then rejected as a key.
+sql: SELECT count(*) FROM t GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))
+status: error
+code: 1065
+message: a function that depends on the session cannot be part of a key of grouping sets; compute the key in a subquery and group by its output
+
 === unrelated_projection_binds_after_aggregate ===
-description: A projection that is no key is not bound before the aggregate, where its sort order would not fold.
+description: A projection that is no key is bound after the aggregate only.
 sql: SELECT array_sort([2, 1], concat('A', 'SC')) FROM t GROUP BY ROLLUP(a)
 status: ok
 EvalScalar
@@ -863,6 +906,44 @@ EvalScalar
                 └── limit: NONE
 
 
+=== outer_key_is_read_through_global_aggregate ===
+description: A subquery that aggregates without keys has no key to match, so `t.a + 1` after its aggregate is the key of the enclosing SELECT, and its own columns are still checked.
+sql: SELECT a + 1, (SELECT count(*) + (t.a + 1) FROM u) FROM t GROUP BY a + 1
+status: ok
+EvalScalar
+├── scalars: [a + 1 (#2) AS (#2), SUBQUERY AS (#5) AS (#6)]
+├── subquerys
+│   └── Subquery (Scalar)
+│       ├── output_column: COUNT(*) + (a + 1) (#5)
+│       └── EvalScalar
+│           ├── scalars: [plus(COUNT(*) (#4), a + 1 (#2)) AS (#5)]
+│           └── Aggregate(Initial)
+│               ├── group items: []
+│               ├── aggregate functions: [count() AS (#4)]
+│               └── Scan
+│                   ├── table: default.u (#1)
+│                   ├── filters: []
+│                   ├── order by: []
+│                   └── limit: NONE
+└── Aggregate(Initial)
+    ├── group items: [plus(t.a (#0), 1) AS (#2)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [plus(t.a (#0), 1) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== global_aggregate_in_subquery_checks_its_columns ===
+description: An ungrouped column of a subquery that aggregates without keys is rejected.
+sql: SELECT a + 1, (SELECT n + count(*) FROM u) FROM t GROUP BY a + 1
+status: error
+code: 1065
+message: column "n" must appear in the GROUP BY clause or be used in an aggregate function
+
 === outer_composite_key_is_read_in_subquery ===
 description: `t.a + 1` in a correlated subquery is the key `a + 1` of the enclosing SELECT, NULL in the sets without it, rather than the key `a` plus one.
 sql: SELECT a, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(a + 1), a
@@ -921,7 +1002,7 @@ EvalScalar
     ├── group items: [1 + 1 (#2) AS (#2), _grouping_id (#3) AS (#3)]
     ├── aggregate functions: [count() AS (#6)]
     └── EvalScalar
-        ├── scalars: [CAST(plus(1, 1) AS UInt16 NULL) AS (#2)]
+        ├── scalars: [CAST(2 AS UInt8 NULL) AS (#2)]
         └── Scan
             ├── table: default.t (#0)
             ├── filters: []

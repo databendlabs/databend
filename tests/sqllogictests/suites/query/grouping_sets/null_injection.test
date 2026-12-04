@@ -143,8 +143,8 @@ FROM t GROUP BY GROUPING SETS ((a), (a + 1), (CAST(a + 1 AS BIGINT)))
 2 100 100
 3 100 100
 
-# The pre-aggregate form of a key keeps its non-null predicate, even though
-# ordinary bind-time folding could decide it from the input type.
+# A key that folds to a constant, as `a IS NULL` over a NOT NULL `a` does, is
+# still NULL in the sets without it.
 query I rowsort
 SELECT coalesce(CAST(a IS NULL AS INT), 100) FROM t GROUP BY ROLLUP(a IS NULL)
 ----

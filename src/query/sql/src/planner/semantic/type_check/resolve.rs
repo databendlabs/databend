@@ -61,7 +61,6 @@ where A: TypeCheckAdapter
         let func_ctx = adapter.function_context()?;
         let dialect = adapter.sql_dialect()?;
         Ok(Self {
-            inherited_folding_policy: None,
             bind_context,
             adapter,
             dialect,
@@ -70,7 +69,6 @@ where A: TypeCheckAdapter
             metadata,
             aliases,
             select_items: None,
-            pre_aggregate_alias: None,
             in_aggregate_function: false,
             in_window_function: false,
             in_masking_policy: false,

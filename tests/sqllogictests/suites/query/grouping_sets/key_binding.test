@@ -103,9 +103,8 @@ SELECT a, a + 1 AS b, coalesce(b, 100) FROM t GROUP BY a, ROLLUP(a + 1)
 2 NULL 100
 
 # Bottom-up folding recurses through calls and casts directly. Each nested
-# node still matches its outermost key before binding children to other keys,
-# and the pre-aggregate form of a key keeps its non-null predicate; the cases
-# are in null_injection.test, under every execution strategy.
+# node still matches its outermost key before binding children to other keys;
+# the cases are in null_injection.test, under every execution strategy.
 
 # Keys are compared as written, so `1 + a` is the key `a` plus one.
 query II rowsort
@@ -307,7 +306,8 @@ SELECT a, a + 1 FROM t GROUP BY GROUPING SETS ((1), (2))
 NULL 2
 NULL 3
 
-# A key that would fold on its own, since `a` is NOT NULL, stays a key.
+# A key that folds to a constant, since `a` is NOT NULL, is still a key, NULL
+# in the grand total.
 query BI rowsort
 SELECT a IS NULL, count(*) FROM t GROUP BY ROLLUP(a IS NULL)
 ----
@@ -483,11 +483,8 @@ SELECT number AS a, if(true, number, sleep(0)) AS b, sum(if(true, number, sleep(
 1 1 1
 NULL NULL 1
 
-# Under grouping sets, a call is a key, or a part of one, only if its
-# arguments are and the call bound over them is; otherwise it is not type
-# checked before the aggregate. The shift amount is no part of the key `a`:
-# before the aggregate it would be Int64, which no overload of bit_shift_left
-# takes, while after it the amount folds to a UInt8 literal.
+# A node that is no key binds after the aggregate, where the shift amount
+# folds to a UInt8 literal, which bit_shift_left takes.
 query ITI rowsort
 SELECT a, ['x', 'y'] AS f, bit_shift_left(1, length(f) - array_indexof(f, 'y')) FROM t GROUP BY ROLLUP(a)
 ----
@@ -502,10 +499,8 @@ SELECT a, bit_and(grouping(a), bit_shift_left(1, length(['a']) - array_indexof([
 2 0
 NULL 1
 
-# Its arguments are parts of the key `a + (1 - 1)`, so the call is bound over
-# them, where its unfolded shift amount is Int16, which bit_shift_left does
-# not take. Its form ends in the type check, so it is no key, and binds after
-# the aggregate.
+# The shift amount `1 - 1` is a part of the key `a + (1 - 1)`, but no key, so
+# the call binds after the aggregate, folding it.
 query II rowsort
 SELECT bit_shift_left(1, 1 - 1), count(*) FROM t GROUP BY ROLLUP(a + (1 - 1))
 ----
@@ -554,14 +549,11 @@ INSERT INTO v VALUES (1.26), (2.54)
 statement error (?s)1065.*function round with parameters cannot be part of a key of grouping sets
 SELECT d, round(d), round(1)(d) FROM v GROUP BY ROLLUP(d, round(1)(d))
 
-# A form that also fails after the aggregate is still an error.
+# A call that fails after the aggregate is an error.
 statement error (?s)1065.*no function matches signature `bit_shift_left
 SELECT a, bit_shift_left(1, a - 5) FROM t GROUP BY ROLLUP(a)
 
-# A form that ends in the type check of a call is no key, and the node binds
-# after the aggregate. The form of the cast is bound as a whole, so the
-# unfolded shift amount of the call in it is Int64, which bit_shift_left does
-# not take.
+# So is a cast over such a call.
 query IT rowsort
 SELECT a, bit_shift_left(1, length(['x', 'y']) - array_indexof(['x', 'y'], 'y'))::STRING FROM t GROUP BY ROLLUP(a)
 ----
@@ -569,9 +561,8 @@ SELECT a, bit_shift_left(1, length(['x', 'y']) - array_indexof(['x', 'y'], 'y'))
 2 1
 NULL 1
 
-# So does the type check of a call with parameters, and a node that refers by
-# alias to an item whose form ends there, as the expression of the item
-# would: the alias reads the item after the aggregate, where the amount folds.
+# So is a call with parameters, and an alias of such an item, which reads the
+# item after the aggregate.
 query I rowsort
 SELECT bit_shift_left(0)(1, 1 - 1) FROM numbers(1) GROUP BY ROLLUP(number)
 ----
@@ -590,14 +581,15 @@ SELECT bit_shift_left(1, 1 - 1) AS b FROM numbers(1) GROUP BY ROLLUP(number) HAV
 1
 1
 
-# Where the pre-aggregate form is the binding, as of a key, it is an error.
-statement error (?s)1065.*no function matches signature `bit_shift_left
+# A key folds as well, so the call binds as a key too.
+query I rowsort
 SELECT bit_shift_left(1, 1 - 1) AS b FROM numbers(1) GROUP BY ROLLUP(b)
+----
+1
+NULL
 
-# A check that an argument is a constant only depends on the forms of the
-# arguments too, so a form that fails it, unfolded, is no key, and the node
-# binds after the aggregate, where its argument folds. A key is not folded,
-# so as a key it fails.
+# An argument that must be a constant folds to one before it is checked,
+# after the aggregate and in a key alike.
 query T rowsort
 SELECT array_sort([2, 1], concat('A', 'SC')) FROM numbers(1) GROUP BY ROLLUP(number)
 ----
@@ -627,10 +619,14 @@ SELECT count(*) FROM (SELECT last_query_id(1 - 1) AS q FROM numbers(1) GROUP BY 
 ----
 2
 
-statement error (?s)1065.*Sorting order must be a constant string
+query T rowsort
 SELECT array_sort([2, 1], concat('A', 'SC')) FROM numbers(1) GROUP BY ROLLUP(array_sort([2, 1], concat('A', 'SC')))
+----
+NULL
+[1,2]
 
-statement error (?s)1065.*Variable name must be a constant string
+# A key that depends on the session is bound, and then rejected as a key.
+statement error (?s)1065.*a function that depends on the session cannot be part of a key of grouping sets
 SELECT count(*) FROM numbers(1) GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))
 
 query T rowsort
@@ -656,10 +652,10 @@ SELECT a AS k, count(*) FROM t WHERE k IS NOT NULL GROUP BY ROLLUP(k)
 2 1
 NULL 2
 
-# WHERE reads the input through an alias, before the aggregate, which is not
-# folded although `a` is NOT NULL. After the aggregate, the alias stands for
-# the value of its item, so `k + 1` is NULL where `k` is, and `k OR a > 1` is
-# no key, so `a` is ungrouped in it; written out, it is the key.
+# WHERE reads the input through an alias, before the aggregate. After the
+# aggregate, the alias stands for the value of its item, so `k + 1` is NULL
+# where `k` is, and `k OR a > 1` is no key, so `a` is ungrouped in it; written
+# out, it is the key.
 query III rowsort
 SELECT coalesce(a, 0) AS k, k + 1, count(*) FROM t WHERE k > 0
 GROUP BY ROLLUP(coalesce(a, 0) + 1, coalesce(a, 0))
@@ -862,7 +858,7 @@ SELECT a AS x, a + 1 AS x FROM t WHERE x > 1 GROUP BY ROLLUP(a)
 # differ between the key and the SELECT list: an item named as a key, by alias
 # or position, refers to no alias, even one of a constant, and an expression
 # in GROUP BY refers to an alias only as a whole. Written out, the keys bind.
-statement error (?s)1065.*the SELECT item y, named as a key, cannot refer to the alias x under grouping sets
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
 SELECT 10 AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
 
 query III rowsort
@@ -872,20 +868,20 @@ SELECT 10 AS x, a + 10 AS y, count(*) FROM t GROUP BY ROLLUP(y)
 10 12 1
 10 NULL 2
 
-statement error (?s)1065.*the SELECT item y, named as a key, cannot refer to the alias x under grouping sets
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
 SELECT (SELECT 10) AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
 
-statement error (?s)1065.*the SELECT item y, named as a key, cannot refer to the alias x under grouping sets
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
 SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY ROLLUP(x, y)
 
-statement error (?s)1065.*the SELECT item y, named as a key, cannot refer to the alias x under grouping sets
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
 SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY ROLLUP(1, 2)
 
 # The form of the item is bound for WHERE first, which may refer to aliases.
-statement error (?s)1065.*the SELECT item y, named as a key, cannot refer to the alias x under grouping sets
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
 SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t WHERE y > 0 GROUP BY ROLLUP(y)
 
-statement error (?s)1065.*a GROUP BY expression cannot refer to the alias x under grouping sets
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
 SELECT a + 1 AS x, x * 2 AS j, count(*) FROM t GROUP BY ROLLUP(x, x * 2)
 
 query III rowsort

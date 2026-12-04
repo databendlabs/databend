@@ -23,40 +23,27 @@
 //! ranges and `if` branch selection. They come from
 //! `databend_common_expression::FoldRules`.
 //!
-//! # Folding policy
-//!
-//! The keys of a grouping scope and the pre-aggregate forms bound for it,
-//! which ordinary keys are compared with, are bound with the same folding
-//! policy, that of the scope; every other expression folds as it is
-//! evaluated. The policies differ only for grouping sets, whose keys keep
-//! the structure they are written with, see `may_fold`. Which nodes are keys
-//! of grouping sets does not depend on it, see `grouping_key/identity.rs`. A
-//! type checker derives the policy from the scope, see
-//! `scalar_folding_policy`; only the body of a SQL UDF, bound in a context
-//! without a parent, has it passed.
+//! Every expression folds the same way, keys included. Which nodes are keys
+//! of grouping sets does not depend on folding, see
+//! `grouping_key/identity.rs`, and ordinary keys are compared with forms
+//! folded as they are.
 //!
 //! # Layers of folding
 //!
 //! - `FoldRules`: the node-local rules, shared by the layers below.
 //! - Bind time, this module: applies the rules to `ScalarExpr` as it is
 //!   bound, with [`ScalarFacts`] for the parents. Its results are visible to
-//!   binding: ordinary keys and forms compare as folded, and a folded constant types
-//!   its parent as a literal does.
+//!   binding: ordinary keys and forms compare as folded, and a folded
+//!   constant types its parent as a literal does.
 //! - The optimizer: rules that evaluate predicates with `ConstantFolder`,
 //!   e.g. selectivity estimation and the conversion of outer joins to inner
 //!   joins.
 //! - Physical plans: `ConstantFolder::fold` on the expressions they evaluate,
 //!   e.g. of filters and project sets.
 //!
-//! Two known inconsistencies are kept:
-//!
-//! - A lambda body is compiled with `ConstantFolder::fold` whatever the
-//!   policy, see `compile_lambda_body`. Under `ROLLUP`, `x -> x + (1 + 1)`
-//!   is thus the key `x -> x + 2::UInt16`, the type of `1 + 1`, though not
-//!   `x -> x + 2`.
-//! - An ordinary GROUP BY compares keys and forms as folded, grouping sets as
-//!   written: `SELECT a + 2 FROM t GROUP BY a + (1 + 1)` binds, and with
-//!   `ROLLUP(a + (1 + 1))` it is rejected.
+//! An ordinary GROUP BY compares keys and forms as folded, grouping sets as
+//! written: `SELECT a + 2 FROM t GROUP BY a + (1 + 1)` binds, and with
+//! `ROLLUP(a + (1 + 1))` it is rejected.
 
 use databend_common_ast::Span;
 use databend_common_exception::Result;
@@ -81,7 +68,6 @@ use super::TypeCheckAdapter;
 use super::TypeChecker;
 use crate::ColumnBinding;
 use crate::Symbol;
-use crate::binder::ScalarFoldingPolicy;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
@@ -195,27 +181,8 @@ fn full_domain(data_type: &DataType) -> Option<Domain> {
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    /// The folding policy of the expression being bound: that of the
-    /// grouping scope whose keys, or the pre-aggregate forms for which, are
-    /// being bound, see `key_binding_scope`, and `Normal`
-    /// otherwise. The body of a SQL UDF folds as the expression it is
-    /// expanded in.
-    pub(super) fn scalar_folding_policy(&self) -> ScalarFoldingPolicy {
-        if let Some(policy) = self.inherited_folding_policy {
-            return policy;
-        }
-        self.key_binding_scope()
-            .map_or(ScalarFoldingPolicy::Normal, |scope| scope.folding_policy)
-    }
-
     /// Whether bind-time folding may make `step`, the one place that decides
-    /// it.
-    ///
-    /// Under `ScalarFoldingPolicy::PreserveStructure`, nothing is folded: the
-    /// keys of grouping sets and the pre-aggregate forms bound for their
-    /// scope keep the structure they are written with, so the keys are those
-    /// written, with their types: `ROLLUP(1 + 1)` has a UInt16 key, and
-    /// `1 + 1` and `2` are two keys. Otherwise:
+    /// it:
     ///
     /// - a constant cast always folds;
     /// - a call folds unless it is a set-returning function, which yields
@@ -228,9 +195,6 @@ where A: TypeCheckAdapter
     ///   type. The caller then keeps the constant only if it has the checked
     ///   type, so that the call binds as checked.
     pub(super) fn may_fold(&self, step: FoldStep<'_>) -> bool {
-        if !self.scalar_folding_policy().allows_folding() {
-            return false;
-        }
         match step {
             FoldStep::ConstantCast => true,
             FoldStep::Call(call) => {
@@ -364,7 +328,7 @@ where A: TypeCheckAdapter
 
     /// Facts of a function call over children with known facts, without
     /// folding it.
-    pub(super) fn call_facts(
+    fn call_facts(
         &self,
         span: Span,
         func_name: &str,

@@ -1052,8 +1052,8 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT unnest([a, a + 10]) AS s, count(*) FROM t WHERE s > 2 GROUP BY s",
         },
         SqlTestCase {
-            name: "where_alias_of_grouping_sets_key_keeps_structure",
-            description: "An alias in WHERE binds the pre-aggregate form of its item first, with the policy of the grouping-sets keys, so the form stays unfolded and is the key `a + (1 + 1)`.",
+            name: "where_alias_of_grouping_sets_key_is_the_key",
+            description: "An alias in WHERE binds the pre-aggregate form of its item first, which is the key the item names in ROLLUP, folded as every expression is.",
             setup_sqls: T,
             sql: "SELECT a + (1 + 1) AS k, count(*) FROM t WHERE k > 0 GROUP BY ROLLUP(k)",
         },
@@ -1114,13 +1114,13 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
         },
         SqlTestCase {
             name: "ordinary_key_is_folded",
-            description: "An ordinary key folds like any expression, here to a constant, while grouping-set keys keep their column structure.",
+            description: "An ordinary key folds like any expression, here to a constant.",
             setup_sqls: T,
             sql: "SELECT a IS NULL, count(*) FROM t GROUP BY a IS NULL",
         },
         SqlTestCase {
             name: "constant_grouping_set_key_is_read_as_its_output",
-            description: "`1 + 1` reads the output of the grouping-set key `1 + 1`, which is NULL in the sets without it, and `coalesce(1 + 1, 100)` is an expression over that output, as the key is not folded. The literal `2` is a constant above the aggregate.",
+            description: "`1 + 1` reads the output of the grouping-set key `1 + 1`, which is NULL in the sets without it, and `coalesce(1 + 1, 100)` is an expression over that output, though the key folds to 2. The literal `2` is a constant above the aggregate.",
             setup_sqls: T,
             sql: "SELECT 2, 1 + 1, coalesce(1 + 1, 100), count(*) FROM t GROUP BY ROLLUP(1 + 1)",
         },
@@ -1240,8 +1240,26 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT t.a + 1, 1 + a, count(*) FROM t GROUP BY GROUPING SETS ((a + 1), (a))",
         },
         SqlTestCase {
+            name: "grouping_sets_key_folds",
+            description: "A key of grouping sets folds like any expression: the shift amount `1 - 1` folds to a UInt8, which bit_shift_left takes, and the key reads as its output.",
+            setup_sqls: T,
+            sql: "SELECT bit_shift_left(1, 1 - 1) AS k, count(*) FROM t GROUP BY ROLLUP(k)",
+        },
+        SqlTestCase {
+            name: "grouping_sets_key_with_folded_constant_argument",
+            description: "The sort order of `array_sort` folds to a constant in a key of grouping sets too.",
+            setup_sqls: T,
+            sql: "SELECT array_sort([2, 1], concat('A', 'SC')) FROM t GROUP BY ROLLUP(array_sort([2, 1], concat('A', 'SC')))",
+        },
+        SqlTestCase {
+            name: "session_function_key_binds_before_rejection",
+            description: "A key that depends on the session is bound, folding its argument, and then rejected as a key.",
+            setup_sqls: T,
+            sql: "SELECT count(*) FROM t GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))",
+        },
+        SqlTestCase {
             name: "unrelated_projection_binds_after_aggregate",
-            description: "A projection that is no key is not bound before the aggregate, where its sort order would not fold.",
+            description: "A projection that is no key is bound after the aggregate only.",
             setup_sqls: T,
             sql: "SELECT array_sort([2, 1], concat('A', 'SC')) FROM t GROUP BY ROLLUP(a)",
         },
@@ -1262,6 +1280,18 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             description: "HAVING sees aliases first, and the alias of the item `a AS a` stands for the column, so `a + 1` is the key `a + 1`.",
             setup_sqls: T,
             sql: "SELECT a AS a, a + 1 FROM t GROUP BY ROLLUP(a + 1), a HAVING a + 1 > 0",
+        },
+        SqlTestCase {
+            name: "outer_key_is_read_through_global_aggregate",
+            description: "A subquery that aggregates without keys has no key to match, so `t.a + 1` after its aggregate is the key of the enclosing SELECT, and its own columns are still checked.",
+            setup_sqls: T_U,
+            sql: "SELECT a + 1, (SELECT count(*) + (t.a + 1) FROM u) FROM t GROUP BY a + 1",
+        },
+        SqlTestCase {
+            name: "global_aggregate_in_subquery_checks_its_columns",
+            description: "An ungrouped column of a subquery that aggregates without keys is rejected.",
+            setup_sqls: T_U,
+            sql: "SELECT a + 1, (SELECT n + count(*) FROM u) FROM t GROUP BY a + 1",
         },
         SqlTestCase {
             name: "outer_composite_key_is_read_in_subquery",
@@ -1406,6 +1436,53 @@ async fn test_grouping_sets_binds_select_subqueries_once() -> Result<()> {
         assert_eq!(metadata.read().tables().len(), tables, "{name}");
     }
 
+    Ok(())
+}
+
+/// The sets of the grouping-sets Aggregate in a plan, as the positions of
+/// their keys among its group items.
+fn grouping_sets_by_key_position(s_expr: &SExpr) -> Option<Vec<Vec<usize>>> {
+    if let RelOperator::Aggregate(aggregate) = s_expr.plan()
+        && let Some(grouping_sets) = &aggregate.grouping_sets
+    {
+        let position = |index| {
+            aggregate
+                .group_items
+                .iter()
+                .position(|item| item.index == index)
+                .unwrap()
+        };
+        return Some(
+            grouping_sets
+                .sets
+                .iter()
+                .map(|set| set.iter().map(|index| position(*index)).collect())
+                .collect(),
+        );
+    }
+    s_expr.children().find_map(grouping_sets_by_key_position)
+}
+
+/// A GROUP BY item that ROLLUP or CUBE repeats in sets is the same key in
+/// each, as is the same key written elsewhere, by alias, position or
+/// expression.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_grouping_sets_members_are_keys() -> Result<()> {
+    let case = SqlTestCase {
+        name: "grouping_sets_members_are_keys",
+        description: "",
+        setup_sqls: &["CREATE TABLE t(a Int32 NOT NULL, b Int32 NOT NULL)"],
+        sql: "SELECT a + 1 AS k, b, count(*) FROM t GROUP BY CUBE(k, 2), ROLLUP(a + 1)",
+    };
+    let ctx = setup_context(&case).await?;
+    let Plan::Query { s_expr, .. } = ctx.bind_sql(case.sql).await? else {
+        panic!("expected a query plan");
+    };
+    // CUBE(k, 2) times ROLLUP(a + 1), where `k` and `a + 1` are one key.
+    assert_eq!(
+        grouping_sets_by_key_position(s_expr.logical()?),
+        Some(vec![vec![0], vec![], vec![0, 1], vec![1]])
+    );
     Ok(())
 }
 

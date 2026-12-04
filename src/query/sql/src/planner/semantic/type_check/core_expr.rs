@@ -585,9 +585,7 @@ where A: TypeCheckAdapter
                     .iter()
                     .map(|arg| self.resolve_core_bound(arena, *arg))
                     .collect::<Result<Vec<_>>>()?;
-                // As for a call without parameters, see `resolve_call`.
-                let result = self.resolve_bound_function_call(*span, func_name, params, args);
-                return self.end_match_on_error(result);
+                return self.resolve_bound_function_call(*span, func_name, params, args);
             }
             CoreExpr::Cast {
                 span,
@@ -596,8 +594,9 @@ where A: TypeCheckAdapter
                 target_type,
             } => {
                 // The pushdown binds the base of the access directly, which
-                // would skip matching the access itself to a grouping key.
-                if !self.matches_grouping_keys()
+                // would skip matching the access itself to a grouping key, and
+                // checking that the column it reads is grouped.
+                if !self.in_active_grouping_scope()
                     && let Some(result) = self.try_resolve_variant_cast_pushdown(
                         arena,
                         *span,

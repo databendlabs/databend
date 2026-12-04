@@ -258,10 +258,7 @@ where A: TypeCheckAdapter
             }
         }
 
-        // The check depends only on the forms of the arguments, so a form of a
-        // call that fails it is no part of a key, bound with the same policy.
-        let result = self.resolve_bound_function_call(span, func_name, vec![], args);
-        let result = self.end_match_on_error(result)?;
+        let result = self.resolve_bound_function_call(span, func_name, vec![], args)?;
         if (func_name == "eq" || func_name == "noteq")
             && Self::compares_variant_with_constant(&result.scalar)
         {

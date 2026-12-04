@@ -57,12 +57,10 @@ use crate::planner::binder::BindContext;
 use crate::planner::binder::Binder;
 use crate::planner::binder::GroupedSelectItems;
 use crate::planner::binder::GroupingScopeState;
-use crate::planner::binder::ScalarFoldingPolicy;
 use crate::planner::binder::SelectClauseExprs;
 use crate::planner::binder::SelectClauses;
 use crate::planner::binder::SelectItemForms;
 use crate::planner::binder::SelectItems;
-use crate::planner::binder::aggregate::ExpandedGroup;
 use crate::planner::binder::project::SelectInfo;
 use crate::planner::binder::select::SelectAliasCatalog;
 use crate::planner::binder::select::SelectList;
@@ -229,12 +227,7 @@ impl Binder {
         udaf_names: &HashSet<String>,
     ) -> Result<(SelectList<'a>, GroupedSelect<'a>)> {
         let group_by = self.expand_group_by(clauses, udaf_names, from_context);
-        // The keys, and every pre-aggregate form matched against them, are
-        // bound with the policy of the scope.
-        let folding_policy = group_by
-            .as_ref()
-            .map_or(ScalarFoldingPolicy::Normal, ExpandedGroup::folding_policy);
-        Self::open_grouping_scope(from_context, folding_policy);
+        Self::open_grouping_scope(from_context);
         let mut items = GroupedSelectItems::new(clauses);
         if let Some(group_by) = &group_by {
             self.analyze_group_items(
@@ -256,7 +249,7 @@ impl Binder {
             .map(|root| self.bind_grouped_where(from_context, items.lend(), root))
             .transpose()?;
 
-        Self::prepare_grouping_scope(from_context)?;
+        Self::prepare_grouping_scope(from_context);
         let select_list = self.bind_select_list(from_context, clauses, &mut items.forms)?;
         Ok((select_list, GroupedSelect {
             items,

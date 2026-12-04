@@ -422,23 +422,6 @@ pub struct ViewIdent {
     pub name: String,
 }
 
-/// Which scalar simplifications are allowed while binding an expression.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ScalarFoldingPolicy {
-    #[default]
-    Normal,
-    /// Retain the structure as written, for matching grouping-set keys:
-    /// nothing is folded, not even literal-only expressions, so that `1 + 1`
-    /// is not the same key as `2`, or as `coalesce(1 + 1, 100)`.
-    PreserveStructure,
-}
-
-impl ScalarFoldingPolicy {
-    pub(crate) fn allows_folding(self) -> bool {
-        self == Self::Normal
-    }
-}
-
 /// `BindContext` stores all the free variables in a query and tracks the context of binding procedure.
 #[derive(Clone, Debug)]
 pub struct BindContext {
@@ -543,10 +526,6 @@ impl GroupingScopeState {
 #[derive(Clone, Debug, Default)]
 pub struct GroupingKeyScope {
     pub state: GroupingScopeState,
-    /// The folding policy of the keys and of the pre-aggregate forms bound
-    /// for the scope, which ordinary keys are compared with, see
-    /// `scalar_fold.rs`.
-    pub folding_policy: ScalarFoldingPolicy,
     /// Input symbols owned by this SELECT, excluding later lambda parameters.
     /// Known from the SELECT list on.
     pub input_columns: crate::ColumnSet,

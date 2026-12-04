@@ -40,7 +40,6 @@ use databend_common_users::UserApiProvider;
 
 use super::aggregate::LoweredGroupBy;
 use super::project::select_item_name;
-use super::select::SelectList;
 use crate::NameResolutionContext;
 use crate::Symbol;
 use crate::planner::binder::AliasLookup;
@@ -285,23 +284,20 @@ impl Binder {
                         Some(Indirection::Star(span)) => *span,
                         _ => None,
                     };
-                    let mut star = SelectList::default();
+                    let mut star = Vec::new();
                     self.resolve_star_columns(
                         span,
                         input_context,
-                        target,
                         names.as_slice(),
                         column_filter,
                         &mut star,
                     )?;
-                    for item in star.items {
+                    for item in star {
                         clauses.items.push(SelectItemExpr {
                             alias: item.alias,
                             source: SelectItemSource::Star {
                                 scalar: item.scalar,
-                                column: item.column.ok_or_else(|| {
-                                    ErrorCode::Internal("a column expanded from * has a symbol")
-                                })?,
+                                column: item.column,
                             },
                             target: target_position,
                         });

@@ -50,8 +50,6 @@ use crate::BindContext;
 use crate::ColumnBinding;
 use crate::MetadataRef;
 use crate::binder::AliasLookup;
-use crate::binder::AliasRef;
-use crate::binder::ScalarFoldingPolicy;
 use crate::binder::SelectItems;
 use crate::optimizer::ir::SExpr;
 use crate::planner::expression::UDFValidator;
@@ -100,7 +98,7 @@ mod variant;
 mod vector;
 mod window;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CoreExprId {
     index: usize,
 }
@@ -585,10 +583,6 @@ pub struct TypeChecker<'a, A> {
     // The SELECT items of a grouped query whose pre-aggregate forms the
     // aliases may resolve to, see `type_check/pre_aggregate.rs`.
     select_items: Option<SelectItems<'a>>,
-    // The first SELECT alias resolved to the pre-aggregate form of an item,
-    // which tells whether a key of grouping sets passes through an alias,
-    // see `AliasRef`.
-    pre_aggregate_alias: Option<AliasRef>,
 
     // true if current expr is inside an aggregate function.
     // This is used to check if there is nested aggregate function.
@@ -608,10 +602,6 @@ pub struct TypeChecker<'a, A> {
     resolving_masking_where_aliases: Vec<String>,
     forbid_virtual_computed_column: bool,
 
-    // The folding policy of the expression that the body of a SQL UDF bound
-    // by this type checker is expanded in. The bind context of the body has
-    // no parent to derive it from, see `scalar_folding_policy`.
-    inherited_folding_policy: Option<ScalarFoldingPolicy>,
     // Grouping-key matching state, see `grouping_key.rs`.
     grouping_key: grouping_key::GroupingKeyState,
     // Grouping-key matching work memoized for the arena being bound, see

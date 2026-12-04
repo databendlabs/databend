@@ -628,12 +628,10 @@ where A: TypeCheckAdapter
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let index = if let Some(scalar) = scalar {
             if scalar.as_expr()?.as_constant().is_none() {
-                return self.not_constant_argument(
-                    ErrorCode::BadArguments(
-                        "last_query_id argument only support constant argument",
-                    )
-                    .set_span(span),
-                );
+                return Err(ErrorCode::BadArguments(
+                    "last_query_id argument only support constant argument",
+                )
+                .set_span(span));
             }
             self.constant_number::<i32>(span, scalar)?
         } else {
@@ -757,7 +755,7 @@ where A: TypeCheckAdapter
         let mut nulls_first = None;
         if let Some(sort_order) = sort_order {
             let Ok(arg) = ConstantExpr::try_from(sort_order.clone()) else {
-                return self.not_constant_argument(ErrorCode::SemanticError(
+                return Err(ErrorCode::SemanticError(
                     "Sorting order must be a constant string",
                 ));
             };
@@ -778,7 +776,7 @@ where A: TypeCheckAdapter
         }
         if let Some(nulls_order) = nulls_order {
             let Ok(arg) = ConstantExpr::try_from(nulls_order.clone()) else {
-                return self.not_constant_argument(ErrorCode::SemanticError(
+                return Err(ErrorCode::SemanticError(
                     "Null sorting order must be a constant string",
                 ));
             };
@@ -817,7 +815,7 @@ where A: TypeCheckAdapter
         function: &ScalarExpr,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let Ok(arg) = ConstantExpr::try_from(function.clone()) else {
-            return self.not_constant_argument(ErrorCode::SemanticError(
+            return Err(ErrorCode::SemanticError(
                 "Array aggregate function name be must a constant string",
             ));
         };
@@ -867,7 +865,7 @@ where A: TypeCheckAdapter
     }
 
     fn resolve_get_variable(
-        &mut self,
+        &self,
         span: Span,
         scalar: &ScalarExpr,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
@@ -887,18 +885,9 @@ where A: TypeCheckAdapter
                 data_type,
             )));
         }
-        self.not_constant_argument(ErrorCode::SemanticError(
+        Err(ErrorCode::SemanticError(
             "Variable name must be a constant string",
         ))
-    }
-
-    /// Fail with `err` for an argument that must be a constant but is not
-    /// one as bound. The check only depends on the forms of the arguments, so
-    /// a form of a node that fails it, unfolded under grouping sets, is no
-    /// part of a key, see `end_match_on_error`; after the aggregate, where
-    /// the argument folds, the node binds.
-    fn not_constant_argument<T>(&mut self, err: ErrorCode) -> Result<T> {
-        self.end_match_on_error(Err(err))
     }
 
     fn resolve_decode_string(

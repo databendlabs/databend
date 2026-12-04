@@ -30,7 +30,6 @@ use super::TypeChecker;
 use crate::BindContext;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
-use crate::binder::AliasRef;
 use crate::binder::ExprContext;
 use crate::binder::GroupingScopeState;
 use crate::binder::ItemForm;
@@ -79,10 +78,6 @@ where A: TypeCheckAdapter
         alias: &str,
         positions: &[usize],
     ) -> Result<ScalarExpr> {
-        self.pre_aggregate_alias.get_or_insert_with(|| AliasRef {
-            span,
-            alias: alias.to_string(),
-        });
         let mut resolved: Option<ScalarExpr> = None;
         for position in positions {
             let Some(form) = self.pre_aggregate_form(*position)? else {
@@ -147,12 +142,6 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// The first alias resolved to the pre-aggregate form of an item since
-    /// the last call, see [`AliasRef`].
-    pub(crate) fn take_pre_aggregate_alias(&mut self) -> Option<AliasRef> {
-        self.pre_aggregate_alias.take()
-    }
-
     /// The pre-aggregate form of the SELECT item at `position` if it has one.
     pub(super) fn pre_aggregate_form(&mut self, position: usize) -> Result<Option<ScalarExpr>> {
         let Some(items) = &mut self.select_items else {
@@ -205,7 +194,7 @@ where A: TypeCheckAdapter
             .is_some_and(GroupingScopeState::after_aggregate);
 
         let expr_context = bind_context.replace_expr_context(ExprContext::SelectClause);
-        let result = (|| -> Result<Option<(ScalarExpr, Option<AliasRef>)>> {
+        let result = (|| -> Result<Option<ScalarExpr>> {
             let mut type_checker = TypeChecker::try_create_with_adapter_and_aliases(
                 &mut *bind_context,
                 adapter.clone(),
@@ -222,7 +211,6 @@ where A: TypeCheckAdapter
             let Some(mut scalar) = type_checker.resolve_pre_aggregate_node(arena, root)? else {
                 return Ok(None);
             };
-            let alias = type_checker.take_pre_aggregate_alias();
             #[cfg(debug_assertions)]
             if let Some(effects) = effects {
                 debug_assert_eq!(
@@ -232,19 +220,18 @@ where A: TypeCheckAdapter
                 );
             }
             SetReturningAnalyzer::new(bind_context, metadata.clone()).visit(&mut scalar)?;
-            Ok(Some((scalar, alias)))
+            Ok(Some(scalar))
         })();
         bind_context.expr_context = expr_context;
 
         items.set_form(position, match &result {
-            Ok(Some((scalar, alias))) => ItemForm::Bound {
+            Ok(Some(scalar)) => ItemForm::Bound {
                 scalar: scalar.clone(),
-                alias: alias.clone(),
             },
             Ok(None) => ItemForm::Unavailable,
             Err(err) => ItemForm::Failed(err.clone()),
         });
-        result.map(|form| form.map(|(scalar, _)| scalar))
+        result
     }
 
     /// Whether binding the item at `root` registers nothing: the item is

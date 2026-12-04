@@ -94,8 +94,6 @@ pub struct SelectItem<'a> {
     pub select_target: &'a SelectTarget,
     pub scalar: ScalarExpr,
     pub alias: String,
-    /// The column of an item expanded from `*`.
-    pub column: Option<Symbol>,
 }
 
 impl Binder {

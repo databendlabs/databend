@@ -59,7 +59,6 @@ use crate::binder::NameResolutionResult;
 use crate::binder::SelectItemSource;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
-use crate::plans::ScalarExpr;
 
 /// A node of a key without its children.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -90,13 +89,14 @@ type PartChildren = SmallVec<[PartId; 4]>;
 
 /// The subtrees of the keys of grouping sets of a SELECT, by identity, see
 /// the module documentation. Several parts may be one key, e.g. `1 + 1` and
-/// `2` if the keys fold to the same expression.
+/// `2`, which fold to the same expression.
 #[derive(Clone, Debug, Default)]
 pub struct GroupingKeyIdentities {
     parts: HashMap<(NodeTag, PartChildren), PartId>,
     /// Whether the subtree of each part, by id, references no column.
     column_free: Vec<bool>,
-    keys: HashMap<PartId, ScalarExpr>,
+    /// The position in the group items of the key that a part is written as.
+    keys: HashMap<PartId, usize>,
 }
 
 impl GroupingKeyIdentities {
@@ -116,22 +116,22 @@ impl GroupingKeyIdentities {
         part
     }
 
-    fn insert_key(&mut self, part: PartId, key: &ScalarExpr) {
-        self.keys.entry(part).or_insert_with(|| key.clone());
+    fn insert_key(&mut self, part: PartId, key: usize) {
+        self.keys.entry(part).or_insert(key);
     }
 
-    /// Add the key, bound to `key`, that a SELECT item expanded from `*`,
-    /// the column `column`, is.
-    pub(crate) fn insert_column_key(&mut self, column: Symbol, key: &ScalarExpr) {
+    /// Add the key at position `key` in the group items that a SELECT item
+    /// expanded from `*`, the column `column`, is.
+    pub(crate) fn insert_column_key(&mut self, column: Symbol, key: usize) {
         let part = self.insert((NodeTag::Column(column), smallvec![]));
         self.insert_key(part, key);
     }
 
-    /// The key that the column `column` is, as a SELECT item expanded from
-    /// `*` is.
-    pub(crate) fn column_key(&self, column: Symbol) -> Option<&ScalarExpr> {
+    /// The position in the group items of the key that the column `column`
+    /// is, as a SELECT item expanded from `*` is.
+    pub(crate) fn column_key(&self, column: Symbol) -> Option<usize> {
         let part = self.get(&(NodeTag::Column(column), smallvec![]))?;
-        self.keys.get(&part)
+        self.keys.get(&part).copied()
     }
 }
 
@@ -383,13 +383,13 @@ where A: TypeCheckAdapter
         Ok(identities.insert((tag, children)))
     }
 
-    /// Add the key of grouping sets written at `root`, bound to `key`, to
-    /// `identities`. A key out of the domain is rejected.
+    /// Add the key of grouping sets written at `root`, at position `key` in
+    /// the group items, to `identities`. A key out of the domain is rejected.
     pub(crate) fn add_grouping_sets_key(
         &self,
         arena: &CoreExprArena<'_>,
         root: CoreExprId,
-        key: &ScalarExpr,
+        key: usize,
         identities: &mut GroupingKeyIdentities,
     ) -> Result<(), ErrorCode> {
         match self.insert_grouping_key_parts(arena, root, identities) {
@@ -399,12 +399,33 @@ where A: TypeCheckAdapter
             }
             Err(node) => {
                 let expr = arena.get(node);
-                Err(ErrorCode::SemanticError(format!(
-                    "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
-                    describe_out_of_domain(expr)
-                ))
-                .set_span(node_span(expr)))
+                let message = match self.out_of_domain_alias(expr) {
+                    // An alias stands for the value of its item after the
+                    // aggregate, so a key through it would have another
+                    // value than the item.
+                    Some(alias) => format!(
+                        "a key of grouping sets cannot refer to the alias {alias}, where an alias stands for the value of its item; write out the expression that {alias} names"
+                    ),
+                    None => format!(
+                        "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
+                        describe_out_of_domain(expr)
+                    ),
+                };
+                Err(ErrorCode::SemanticError(message).set_span(node_span(expr)))
             }
+        }
+    }
+
+    /// The alias that a node out of the domain refers to, if it is one: a
+    /// SELECT alias of an item that is not the column of its name.
+    fn out_of_domain_alias(&self, expr: &CoreExpr<'_>) -> Option<String> {
+        let CoreExpr::ColumnRef { column, .. } = expr else {
+            return None;
+        };
+        match self.resolve_column_name(column).ok()? {
+            NameResolutionResult::Alias { alias, .. }
+            | NameResolutionResult::SelectItems { alias, .. } => Some(alias),
+            NameResolutionResult::Column(_) | NameResolutionResult::InternalColumn(_) => None,
         }
     }
 
@@ -457,11 +478,7 @@ where A: TypeCheckAdapter
         args.iter()
             .map(|arg| {
                 let position = match &identities {
-                    Some(identities) => self
-                        .grouping_argument_key(arena, *arg, identities)?
-                        .and_then(|key| {
-                            self.bind_context.aggregate_info.grouping_key_position(&key)
-                        }),
+                    Some(identities) => self.grouping_argument_key(arena, *arg, identities)?,
                     None => None,
                 };
                 position.ok_or_else(|| {
@@ -474,15 +491,16 @@ where A: TypeCheckAdapter
             .collect()
     }
 
-    /// The key that a `grouping()` argument is: an alias, as a whole, is the
-    /// key that each of its SELECT items is written as, and any other
-    /// argument the key that it is written as.
+    /// The position in the group items of the key that a `grouping()`
+    /// argument is: an alias, as a whole, is the key that each of its SELECT
+    /// items is written as, and any other argument the key that it is
+    /// written as.
     fn grouping_argument_key(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         identities: &GroupingKeyIdentities,
-    ) -> databend_common_exception::Result<Option<ScalarExpr>> {
+    ) -> databend_common_exception::Result<Option<usize>> {
         if arena.bare_name(id).is_some()
             && let CoreExpr::ColumnRef { column, .. } = arena.get(id)
         {
@@ -498,24 +516,21 @@ where A: TypeCheckAdapter
                     .iter()
                     .map(|position| self.select_item_key(*position, identities));
                 let first = keys.next().flatten();
-                return Ok(first
-                    .filter(|first| keys.all(|key| key == Some(*first)))
-                    .cloned());
+                return Ok(first.filter(|first| keys.all(|key| key == Some(*first))));
             }
         }
         Ok(self
             .grouping_key_part(arena, id, identities, Some(0))
-            .and_then(|part| identities.keys.get(&part))
-            .cloned())
+            .and_then(|part| identities.keys.get(&part).copied()))
     }
 
     /// The key that the SELECT item at `position` is as a whole, if any. The
     /// item is not in the arena being bound, so its parts are not memoized.
-    fn select_item_key<'i>(
+    fn select_item_key(
         &mut self,
         position: usize,
-        identities: &'i GroupingKeyIdentities,
-    ) -> Option<&'i ScalarExpr> {
+        identities: &GroupingKeyIdentities,
+    ) -> Option<usize> {
         let items = self.select_items.as_ref()?.exprs();
         let part = match &items.item(position).source {
             SelectItemSource::Expr { root, .. } => {
@@ -525,7 +540,7 @@ where A: TypeCheckAdapter
                 identities.get(&(NodeTag::Column(*column), smallvec![]))?
             }
         };
-        identities.keys.get(&part)
+        identities.keys.get(&part).copied()
     }
 
     /// The output of the key of grouping sets of the scope at `position`,
@@ -542,11 +557,11 @@ where A: TypeCheckAdapter
         if position != 0 && identities.column_free[part as usize] {
             return None;
         }
-        let key = identities.keys.get(&part)?;
+        let key = *identities.keys.get(&part)?;
         let column = context_chain(self.bind_context)
             .nth(position)?
             .aggregate_info
-            .lookup_grouping_key_output(key)?;
+            .grouping_sets_key_output(key)?;
         let data_type = (*column.data_type).clone();
         let span = node_span(arena.get(id));
         Some(self.bind_derived(BoundColumnRef { span, column }.into(), data_type))

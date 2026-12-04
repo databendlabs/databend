@@ -56,7 +56,8 @@
 //! as in DuckDB and Spark. The alias of an item that is the column of its
 //! name, `a` or `a AS a` but not `a::BIGINT`, stands for the column, so
 //! `a + 1` in HAVING, which sees aliases first, is still the key `a + 1`. Nor
-//! are keys of grouping sets defined through aliases, see `AliasRef`. A
+//! are keys of grouping sets defined through aliases: such a key is out of
+//! the domain, see `add_grouping_sets_key`. A
 //! `grouping()` argument must be a key, written as one or, as a whole, an
 //! alias of SELECT items written as one, see `resolve_grouping`. A
 //! column expanded from `*` is the key that is the column, see
@@ -74,8 +75,8 @@
 //!   folded, any expression that folds to the same constant would match it;
 //! - its pre-aggregate form equals the pre-aggregate expression of `K`,
 //!   compared with `ScalarExpr::eq` without any normalization. The
-//!   pre-aggregate form is the node bound again with matching suspended and
-//!   the folding policy of the keys, resolving SELECT aliases to the
+//!   pre-aggregate form is the node bound again with matching suspended,
+//!   folded as every expression is, resolving SELECT aliases to the
 //!   pre-aggregate forms of their items, see `pre_aggregate.rs`.
 //!
 //! As with GROUP BY, an alias stands for the expression of its item, so with
@@ -123,19 +124,14 @@
 //! the form is used as the binding of the node, e.g. as the pre-aggregate form
 //! of a SELECT item.
 //!
-//! A form that ends in a branch where no key can be is no key of the scope,
-//! and the node binds as usual. Such a branch is the type check of a call
-//! over the forms of its arguments, or the check that an argument, such as
-//! the sort order of `array_sort`, is a constant, which only depend on them:
-//! a key is bound with the same policy and passed it. The branch marks the
-//! form in its [`MatchState`], rather than the error telling it apart: an
-//! error does not show where it comes from, and one that does not depend on
-//! the forms alone, such as a failure to read the catalog, would not show
-//! that the node is no key. The end is memoized like a form, so that the
-//! forms that contain the node end without binding it again. Where the form
-//! is the binding of the node, as the pre-aggregate form of a SELECT item is,
-//! an end is raised. Any other error is raised, as when binding the node as
-//! usual.
+//! A form that fails to bind fails the query with its error; the node is not
+//! bound again. Keys, forms and the expressions after the aggregate fold the
+//! same way, so where a form fails, the node fails as bound after the
+//! aggregate too: a node matched in
+//! it binds to the output of a key equal to its form, which has the same type
+//! and is at most less constant. The error may differ from the one that
+//! binding the node would raise first, e.g. a constant argument that is not
+//! one before an ungrouped column of this SELECT, which forms do not check.
 //!
 //! Binding a form must have no other effect that depends on the phase: it
 //! registers no aggregate or set-returning function, binds no subquery and
@@ -171,7 +167,6 @@ use crate::binder::Any;
 use crate::binder::ColumnBindingBuilder;
 use crate::binder::ExprContext;
 use crate::binder::Finder;
-use crate::binder::GroupingKeyScope;
 use crate::binder::GroupingScopeState;
 use crate::binder::SetReturningAnalyzer;
 use crate::planner::semantic::normalize_identifier;
@@ -209,10 +204,6 @@ pub(super) struct MatchState {
     input_unavailable: bool,
     /// The first error deferred while binding the form.
     deferred_error: Option<ErrorCode>,
-    /// Set where binding the form ends in a branch where no key can be, see
-    /// the module documentation. The error that binding then returns ends
-    /// matching the node rather than the query.
-    no_key: bool,
 }
 
 impl MatchState {
@@ -221,7 +212,6 @@ impl MatchState {
             scope,
             input_unavailable: false,
             deferred_error: None,
-            no_key: false,
         }
     }
 
@@ -234,8 +224,7 @@ impl MatchState {
     }
 }
 
-/// The grouping-key state of a type checker. Folding policy is kept
-/// separately so mode changes do not implicitly change scalar facts.
+/// The grouping-key state of a type checker.
 #[derive(Clone, Debug, Default)]
 pub(super) struct GroupingKeyState {
     mode: GroupingKeyMode,
@@ -257,25 +246,12 @@ pub(super) struct GroupingKeyMemo {
     marks: HashMap<(usize, usize), Option<BoundScalar>>,
     /// The pre-aggregate forms of candidate nodes, by node and position of
     /// the scope in the context chain.
-    forms: HashMap<(usize, usize), Form>,
+    forms: HashMap<(usize, usize), Box<PreAggregateForm>>,
     /// The parts of the keys of grouping sets that nodes are, or `None`, by
     /// node and position of the scope in the context chain, see
     /// `identity.rs`.
     parts: HashMap<(usize, usize), Option<identity::PartId>>,
 }
-
-#[derive(Clone)]
-enum Form {
-    Bound(Box<PreAggregateForm>),
-    /// The form ends in a branch where no key can be, so the node is no key
-    /// of the scope, see the module documentation. Binding
-    /// the form again ends with the error.
-    NoKey(ErrorCode),
-}
-
-/// The pre-aggregate form of a node, or the error of the branch where no key
-/// can be that binding it ended in.
-type FormResult = std::result::Result<PreAggregateForm, ErrorCode>;
 
 #[derive(Clone, Copy)]
 struct Eligibility {
@@ -649,23 +625,6 @@ where A: TypeCheckAdapter
         eligibility
     }
 
-    /// The grouping scope whose keys, or the pre-aggregate forms for which,
-    /// are being bound: the scope that a pre-aggregate form is
-    /// bound for, or the scope of this SELECT while its GROUP BY is bound.
-    pub(super) fn key_binding_scope(&self) -> Option<&GroupingKeyScope> {
-        match self.grouping_key_input_scope() {
-            Some(position) => context_chain(self.bind_context)
-                .nth(position)?
-                .grouping_key_scope
-                .as_ref(),
-            None => self
-                .bind_context
-                .grouping_key_scope
-                .as_ref()
-                .filter(|scope| scope.state == GroupingScopeState::GroupBy),
-        }
-    }
-
     /// The position of the scope whose pre-aggregate form is being bound.
     pub(super) fn grouping_key_input_scope(&self) -> Option<usize> {
         match &self.grouping_key.mode {
@@ -682,8 +641,7 @@ where A: TypeCheckAdapter
     }
 
     /// Run `bind` in the match mode for the scope at `scope`, restoring the
-    /// mode even on error, and return the state it ends with. The form is
-    /// bound with the folding policy of the scope, see `scalar_folding_policy`.
+    /// mode even on error, and return the state it ends with.
     fn with_match_mode<R>(
         &mut self,
         scope: usize,
@@ -720,8 +678,9 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// The positions in the context chain of the scopes whose keys are matched.
-    fn matched_scopes(&self) -> Vec<usize> {
+    /// The positions in the context chain of the active scopes, whose input
+    /// columns are checked, from the innermost.
+    fn active_scopes(&self) -> impl Iterator<Item = (usize, &BindContext)> {
         let first = self
             .grouping_key_input_scope()
             .map_or(0, |position| position + 1);
@@ -729,6 +688,15 @@ where A: TypeCheckAdapter
             .enumerate()
             .skip(first)
             .filter(|(_, context)| active_scope(context))
+    }
+
+    /// The positions in the context chain of the active scopes with keys,
+    /// which nodes are matched to. A scope without keys, a global aggregate,
+    /// is skipped: no node is its key, though its input columns are still
+    /// checked, see `check_grouping_column`.
+    fn matched_scopes(&self) -> Vec<usize> {
+        self.active_scopes()
+            .filter(|(_, context)| context.aggregate_info.has_grouping_keys())
             .map(|(position, _)| position)
             .collect()
     }
@@ -843,9 +811,10 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Whether nodes are matched to the keys of some grouping scope.
-    pub(super) fn matches_grouping_keys(&self) -> bool {
-        !self.matched_scopes().is_empty()
+    /// Whether some grouping scope is active, whose input columns are
+    /// checked, with keys or not.
+    pub(super) fn in_active_grouping_scope(&self) -> bool {
+        self.active_scopes().next().is_some()
     }
 
     /// Resolve the node to the output of the grouping key it matches, from
@@ -936,13 +905,10 @@ where A: TypeCheckAdapter
         if is_srf && position != 0 {
             return Ok(ControlFlow::Break(None));
         }
-        let Some(input) = self
-            .bind_form(arena, id, position)?
-            .ok()
-            .filter(PreAggregateForm::is_comparable)
-        else {
+        let input = self.bind_form(arena, id, position)?;
+        if !input.is_comparable() {
             return Ok(ControlFlow::Continue(()));
-        };
+        }
         let input = input.bound;
         // A deterministic form without columns is no ordinary key, see the
         // module documentation, nor a key of an enclosing SELECT.
@@ -969,36 +935,26 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// Bind the pre-aggregate form of the node for the scope at `scope`, or
-    /// return the error of the branch where no key can be that it ends in. The
-    /// form of a candidate node is memoized, so that the forms of the nodes in
-    /// it are bound only once, and so is its end, so that the forms that
-    /// contain it end without binding it again. Other errors are raised.
+    /// Bind the pre-aggregate form of the node for the scope at `scope`; an
+    /// error fails the query, see the module documentation. The form of a
+    /// candidate node is memoized, so that the forms of the nodes in it are
+    /// bound only once.
     fn bind_form(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         scope: usize,
-    ) -> Result<FormResult> {
-        match self.grouping_key_memo.forms.get(&(id.index, scope)) {
-            Some(Form::Bound(form)) => return Ok(Ok(form.as_ref().clone())),
-            Some(Form::NoKey(err)) => return Ok(Err(err.clone())),
-            None => {}
+    ) -> Result<PreAggregateForm> {
+        if let Some(form) = self.grouping_key_memo.forms.get(&(id.index, scope)) {
+            return Ok(form.as_ref().clone());
         }
         let (result, state) =
             self.with_match_mode(scope, |checker| checker.resolve_core_bound_node(arena, id));
-        let no_key = state.no_key;
-        let form = match result {
-            Ok(bound) => Ok(PreAggregateForm::new(bound, state)),
-            Err(err) if no_key => Err(err),
-            Err(err) => return Err(err),
-        };
+        let form = PreAggregateForm::new(result?, state);
         if self.is_grouping_key_candidate(arena, id) {
-            let memo = match &form {
-                Ok(form) => Form::Bound(Box::new(form.clone())),
-                Err(err) => Form::NoKey(err.clone()),
-            };
-            self.grouping_key_memo.forms.insert((id.index, scope), memo);
+            self.grouping_key_memo
+                .forms
+                .insert((id.index, scope), Box::new(form.clone()));
         }
         Ok(form)
     }
@@ -1006,8 +962,7 @@ where A: TypeCheckAdapter
     /// Bind the pre-aggregate form of the node for the current scope, as the
     /// binding of the node: an error deferred while binding it is returned,
     /// and `None` if it refers to an alias whose item has no pre-aggregate
-    /// form. A form that ends in a branch where no key can be is an error
-    /// here, as the node is bound as it.
+    /// form.
     pub(super) fn resolve_pre_aggregate_node(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -1023,8 +978,7 @@ where A: TypeCheckAdapter
     }
 
     /// Resolve a node in the match mode for the scope at `scope`, as a part of
-    /// the form being bound, see `bind_form`. If the node ends in a branch
-    /// where no key can be, so does the form being bound.
+    /// the form being bound, see `bind_form`.
     pub(super) fn resolve_grouping_key_form_node(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -1032,44 +986,24 @@ where A: TypeCheckAdapter
         scope: usize,
     ) -> Result<BoundScalar> {
         let form = self.bind_form(arena, id, scope)?;
-        let state = self.match_state();
-        match form {
-            Ok(form) => {
-                if let Some(state) = state {
-                    state.add(&form);
-                }
-                Ok(form.bound)
-            }
-            Err(err) => {
-                if let Some(state) = state {
-                    state.no_key = true;
-                }
-                Err(err)
-            }
+        if let Some(state) = self.match_state() {
+            state.add(&form);
         }
-    }
-
-    /// Mark the form being bound, if any, as ending here, where `result`
-    /// fails in a branch where no key can be, see the module documentation.
-    pub(super) fn end_match_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err()
-            && let Some(state) = self.match_state()
-        {
-            state.no_key = true;
-        }
-        result
+        Ok(form.bound)
     }
 
     /// Resolve an alias of the SELECT item at `position`, whose form after the
     /// aggregate is `scalar`. Where the expression around the alias is
     /// evaluated before the aggregate, in the arguments of an aggregate
     /// function, and while a node is matched to ordinary keys, the alias
-    /// stands for the pre-aggregate form of the item instead. While a node is
-    /// matched to keys of grouping sets, the alias stands for the value of the
-    /// item after the aggregate, so the node is not matched, see the module
-    /// documentation. A node that refers to an item without a pre-aggregate
-    /// form is not matched either, and in aggregate arguments the alias
-    /// cannot consume an aggregate output, which would nest aggregates.
+    /// stands for the pre-aggregate form of the item instead. Keys of grouping
+    /// sets are matched without binding, see `identity.rs`, and the
+    /// pre-aggregate forms of SELECT items resolve aliases through their own
+    /// table, see `resolve_pre_aggregate_alias`, so no form for a scope with
+    /// grouping sets resolves an alias here. A node that refers to an item
+    /// without a pre-aggregate form is not matched, and in aggregate
+    /// arguments the alias cannot consume an aggregate output, which would
+    /// nest aggregates.
     pub(super) fn resolve_grouped_alias(
         &mut self,
         position: usize,
@@ -1085,18 +1019,7 @@ where A: TypeCheckAdapter
         if !matching && !suspended {
             return Ok(scalar);
         }
-        let matches_grouping_sets = match &self.grouping_key.mode {
-            GroupingKeyMode::Match(state) => context_chain(self.bind_context)
-                .nth(state.scope)
-                .is_some_and(|context| context.aggregate_info.grouping_sets().is_some()),
-            _ => false,
-        };
-        let form = if matches_grouping_sets && !self.is_same_name_column_item(position) {
-            None
-        } else {
-            self.pre_aggregate_form(position)?
-        };
-        match form {
+        match self.pre_aggregate_form(position)? {
             Some(form) => Ok(form),
             None => {
                 if let Some(state) = self.match_state() {
@@ -1186,9 +1109,8 @@ fn lookup_grouping_key_srf(
     if let Some(column) = context.aggregate_info.lookup_grouping_key_output(&input) {
         return Ok(Some(column));
     }
-    // A remaining SRF cannot read an input hidden inside a composite key.
-    // Compare the pre-aggregate form with the key's folding policy, just as
-    // for a successful match, rather than expanding it again after grouping.
+    // A remaining SRF cannot read an input hidden inside a composite key,
+    // rather than expanding it again after grouping.
     let refers_to_srf_input = |scalar: &ScalarExpr| match scalar {
         ScalarExpr::BoundColumnRef(column) => context
             .srf_info
@@ -1234,7 +1156,6 @@ mod tests {
     use crate::Symbol;
     use crate::binder::GroupingKeyScope;
     use crate::binder::GroupingScopeState;
-    use crate::binder::ScalarFoldingPolicy;
     use crate::planner::semantic::type_check::persisted::PersistedTypeCheckAdapter;
 
     fn number_context() -> BindContext {
@@ -1250,7 +1171,6 @@ mod tests {
         );
         context.grouping_key_scope = Some(GroupingKeyScope {
             state: GroupingScopeState::Suspended,
-            folding_policy: ScalarFoldingPolicy::PreserveStructure,
             input_columns: context.column_set(),
             key_identities: None,
         });
@@ -1280,76 +1200,24 @@ mod tests {
         check(&mut checker)
     }
 
-    // Integration tests cannot see which forms end in a branch where no key
-    // can be.
+    // Integration tests cannot see the memoized forms.
     #[test]
-    fn forms_end_where_no_key_can_be() -> Result<()> {
-        // Forms bound without folding, matched to the ordinary keys of an
-        // active scope.
+    fn failed_form_fails_the_node() -> Result<()> {
+        // Forms matched to the ordinary keys of an active scope.
         let mut context = number_context();
         context.grouping_key_scope.as_mut().unwrap().state = GroupingScopeState::Active;
         with_context_checker(&mut context, |checker| {
-            // Unfolded, the shift amount `1 - 1` is Int16, which
-            // `bit_shift_left` does not take, so the forms of the call and of
-            // the cast over it end in the type check of the call; after the
-            // aggregate, the amount folds to UInt8.
-            for (sql, fails) in [
-                ("1 + 1", false),
-                ("bit_shift_left(1, 1 - 1)", true),
-                ("bit_shift_left(1, 1 - 1)::STRING", true),
-            ] {
-                let tokens = tokenize_sql(sql)?;
-                let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
-                let mut arena = checker.core_expr_arena();
-                let root = arena.lower_ast_expr(&expr)?;
-                let form = checker.with_own_grouping_key_memo(|checker| {
-                    checker.resolve_core_bound(&arena, root)?;
-                    let form = checker
-                        .grouping_key_memo
-                        .forms
-                        .get(&(root.index, 0))
-                        .cloned();
-                    Ok::<_, ErrorCode>(form)
-                })?;
-                assert_eq!(matches!(form, Some(Form::NoKey(_))), fails, "{sql}");
-                assert_eq!(matches!(form, Some(Form::Bound(_))), !fails, "{sql}");
-            }
-
-            // The form of the cast ends as the memoized form of the call in
-            // it did, without binding the call again.
-            let tokens = tokenize_sql("bit_shift_left(1, 1 - 1)::STRING")?;
-            let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
-            let mut arena = checker.core_expr_arena();
-            let root = arena.lower_ast_expr(&expr)?;
-            let CoreExpr::Cast { expr: call, .. } = arena.get(root) else {
-                panic!("a cast lowers to a cast");
-            };
-            let call = *call;
-            let form = checker.with_own_grouping_key_memo(|checker| {
-                let failed = Form::NoKey(ErrorCode::SemanticError("memoized"));
-                checker
-                    .grouping_key_memo
-                    .forms
-                    .insert((call.index, 0), failed);
-                checker.resolve_core_bound(&arena, root)?;
-                let form = checker
-                    .grouping_key_memo
-                    .forms
-                    .get(&(root.index, 0))
-                    .cloned();
-                Ok::<_, ErrorCode>(form)
-            })?;
-            assert!(matches!(form, Some(Form::NoKey(err)) if err.message() == "memoized"));
-
-            // Any other failure of a form is raised, and not memoized as an
-            // end: the check of a cast is not a branch where no key can be.
-            let tokens = tokenize_sql("CAST([number] AS DATE)")?;
+            let tokens = tokenize_sql("CAST([abs(1)] AS DATE)")?;
             let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
             let mut arena = checker.core_expr_arena();
             let root = arena.lower_ast_expr(&expr)?;
             let (result, form) = checker.with_own_grouping_key_memo(|checker| {
                 assert!(checker.is_grouping_key_candidate(&arena, root));
+                #[cfg(debug_assertions)]
+                let effects = checker.phase_effects();
                 let result = checker.resolve_core_bound(&arena, root);
+                #[cfg(debug_assertions)]
+                assert_eq!(effects, checker.phase_effects());
                 let form = checker
                     .grouping_key_memo
                     .forms
@@ -1357,9 +1225,47 @@ mod tests {
                     .cloned();
                 (result, form)
             });
-            assert!(result.is_err());
+            // The form of the cast fails, which fails the cast with its error,
+            // and is not memoized.
+            let err = result.unwrap_err();
+            assert!(
+                err.message().contains("to type `Date`"),
+                "{}",
+                err.message()
+            );
             assert!(form.is_none());
+            Ok(())
+        })
+    }
 
+    // Integration tests cannot see which forms are bound.
+    #[test]
+    fn scope_without_keys_binds_no_form() -> Result<()> {
+        // A global aggregate: an active scope without keys.
+        let mut context = number_context();
+        context.grouping_key_scope.as_mut().unwrap().state = GroupingScopeState::Active;
+        with_context_checker(&mut context, |checker| {
+            for (sql, ungrouped) in [("abs(1) + 1", false), ("number + 1", true)] {
+                let tokens = tokenize_sql(sql)?;
+                let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
+                let mut arena = checker.core_expr_arena();
+                let root = arena.lower_ast_expr(&expr)?;
+                let (result, forms) = checker.with_own_grouping_key_memo(|checker| {
+                    assert!(checker.is_grouping_key_candidate(&arena, root));
+                    let result = checker.resolve_core_bound(&arena, root);
+                    (result, checker.grouping_key_memo.forms.len())
+                });
+                // No node is a key, so none is bound as a form, but the input
+                // column is still checked.
+                assert_eq!(forms, 0, "{sql}");
+                match result {
+                    Ok(_) => assert!(!ungrouped, "{sql}"),
+                    Err(err) => {
+                        assert!(ungrouped, "{sql}");
+                        assert!(err.message().contains("must appear in the GROUP BY"));
+                    }
+                }
+            }
             Ok(())
         })
     }
@@ -1368,23 +1274,18 @@ mod tests {
     #[test]
     fn input_memo_preserves_facts_and_reported_type() -> Result<()> {
         with_checker(|checker| {
-            let tokens = tokenize_sql("is_null(number)")?;
+            let tokens = tokenize_sql("number + 1")?;
             let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
             let mut arena = checker.core_expr_arena();
             let root = arena.lower_ast_expr(&expr)?;
             let (result, _) =
                 checker.with_match_mode(0, |checker| checker.resolve_core_bound(&arena, root));
             let first = result?;
-            // Preserving structure does not compute the call's domain. Deriving
-            // facts again would infer the singleton false from the input type.
-            assert!(first.facts.domain.is_none());
-            assert!(checker.derive_facts(&first.scalar).domain.is_some());
             assert!(!first.facts.column_free);
 
             // A producer's declared type need not equal scalar.data_type().
             let reported_type = DataType::Boolean.wrap_nullable();
-            let Some(Form::Bound(form)) = checker.grouping_key_memo.forms.get_mut(&(root.index, 0))
-            else {
+            let Some(form) = checker.grouping_key_memo.forms.get_mut(&(root.index, 0)) else {
                 panic!("the form of a candidate is memoized");
             };
             form.bound.data_type = reported_type.clone();
@@ -1400,7 +1301,7 @@ mod tests {
             );
             assert_eq!(cached.scalar, first.scalar);
             assert_eq!(cached.data_type, reported_type);
-            assert!(cached.facts.domain.is_none());
+            assert_eq!(cached.facts.domain, first.facts.domain);
             assert_eq!(cached.facts.column_free, first.facts.column_free);
             assert_eq!(cached.facts.removable, first.facts.removable);
             assert_eq!(cached.facts.deterministic, first.facts.deterministic);
@@ -1412,15 +1313,10 @@ mod tests {
     #[test]
     fn pair_adapter_and_bound_entry_agree() -> Result<()> {
         with_checker(|checker| {
-            for policy in [
-                ScalarFoldingPolicy::Normal,
-                ScalarFoldingPolicy::PreserveStructure,
-            ] {
-                // A key of GROUP BY is bound with the policy of the scope.
+            {
+                // A key of GROUP BY.
                 let scope = checker.bind_context.grouping_key_scope.as_mut().unwrap();
                 scope.state = GroupingScopeState::GroupBy;
-                scope.folding_policy = policy;
-                assert_eq!(checker.scalar_folding_policy(), policy);
                 for sql in [
                     "number + (40 + 2)",
                     "CAST(is_null(number) AS INT)",
@@ -1437,8 +1333,8 @@ mod tests {
                     })?;
                     let pair = checker
                         .with_own_grouping_key_memo(|checker| checker.resolve_core(&arena, root))?;
-                    assert_eq!(bound.scalar, pair.0, "{policy:?}: {sql}");
-                    assert_eq!(bound.data_type, pair.1, "{policy:?}: {sql}");
+                    assert_eq!(bound.scalar, pair.0, "{sql}");
+                    assert_eq!(bound.data_type, pair.1, "{sql}");
                 }
             }
             Ok(())
@@ -1446,50 +1342,20 @@ mod tests {
     }
 
     #[test]
-    fn match_mode_restores_after_nested_errors_and_policy_follows_scope() -> Result<()> {
+    fn match_mode_restores_after_nested_errors() -> Result<()> {
         with_checker(|checker| {
-            let ordinary = BindContext {
-                grouping_key_scope: Some(GroupingKeyScope {
-                    state: GroupingScopeState::Active,
-                    folding_policy: ScalarFoldingPolicy::Normal,
-                    input_columns: Default::default(),
-                    key_identities: None,
-                }),
-                ..BindContext::new()
-            };
-            let grouping_sets = BindContext {
-                grouping_key_scope: Some(GroupingKeyScope {
-                    state: GroupingScopeState::Active,
-                    folding_policy: ScalarFoldingPolicy::PreserveStructure,
-                    input_columns: Default::default(),
-                    key_identities: None,
-                }),
-                parent: Some(Box::new(ordinary)),
-                ..BindContext::new()
-            };
-            checker.bind_context.parent = Some(Box::new(grouping_sets));
             let (result, _) = checker.with_match_mode(1, |checker| {
                 assert_eq!(checker.grouping_key_input_scope(), Some(1));
-                assert_eq!(
-                    checker.scalar_folding_policy(),
-                    ScalarFoldingPolicy::PreserveStructure
-                );
                 let (nested, _) = checker.with_match_mode(2, |checker| {
                     assert_eq!(checker.grouping_key_input_scope(), Some(2));
-                    assert_eq!(checker.scalar_folding_policy(), ScalarFoldingPolicy::Normal);
                     Err::<(), _>(ErrorCode::SemanticError("nested binding failed"))
                 });
                 assert!(nested.is_err());
                 assert_eq!(checker.grouping_key_input_scope(), Some(1));
-                assert_eq!(
-                    checker.scalar_folding_policy(),
-                    ScalarFoldingPolicy::PreserveStructure
-                );
                 nested
             });
             assert!(result.is_err());
             assert_eq!(checker.grouping_key_input_scope(), None);
-            assert_eq!(checker.scalar_folding_policy(), ScalarFoldingPolicy::Normal);
             Ok(())
         })
     }
