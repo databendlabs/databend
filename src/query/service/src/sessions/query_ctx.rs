@@ -565,6 +565,16 @@ impl QueryContext {
         self.shared.kill(cause)
     }
 
+    /// Kills this query when called, if it is still running, without keeping it alive.
+    pub(crate) fn weak_killer(&self) -> impl FnOnce(ErrorCode) + Send + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move |cause| {
+            if let Some(shared) = shared.upgrade() {
+                shared.kill(cause);
+            }
+        }
+    }
+
     pub fn attach_stage(&self, attachment: StageAttachment) {
         self.shared.attach_stage(attachment);
     }

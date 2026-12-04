@@ -43,7 +43,6 @@ use tokio::time::timeout;
 use crate::locks::lease_keeper::LeaseKeeper;
 use crate::locks::lease_keeper::LeaseOps;
 use crate::meta_service_error;
-use crate::sessions::SessionManager;
 
 /// How long a waiter whose watch failed waits before it lists the revisions again.
 const WATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -110,6 +109,10 @@ impl LeaseOps for TableLockLeaseOps {
     }
 }
 
+/// Stops the lock's owner after the keeper fails to renew its lease, as another query may own the
+/// lock once the lease is gone.
+pub(crate) type OnLeaseLost = Box<dyn FnOnce(ErrorCode) + Send + 'static>;
+
 #[derive(Default)]
 pub struct LockHolder {
     keeper: Arc<LeaseKeeper>,
@@ -131,6 +134,7 @@ impl LockHolder {
         req: CreateLockRevReq,
         should_retry: bool,
         acquire_timeout: Duration,
+        on_lease_lost: OnLeaseLost,
     ) -> Result<u64> {
         let meta_api = UserApiProvider::instance().get_meta_store_client();
         self.acquire(
@@ -138,6 +142,7 @@ impl LockHolder {
             req,
             should_retry,
             acquire_timeout,
+            on_lease_lost,
             meta_api.as_ref(),
         )
         .await
@@ -150,6 +155,7 @@ impl LockHolder {
         req: CreateLockRevReq,
         should_retry: bool,
         acquire_timeout: Duration,
+        on_lease_lost: OnLeaseLost,
         prev_api: &dyn PrevRevisionApi,
     ) -> Result<u64> {
         let start = Instant::now();
@@ -160,7 +166,7 @@ impl LockHolder {
         let lock_type = lock_key.lock_type().to_string();
         let table_id = lock_key.get_table_id();
 
-        let revision = self.start(catalog.clone(), req).await?;
+        let revision = self.start(catalog.clone(), req, on_lease_lost).await?;
 
         let list_table_lock_req = ListLockRevReq::new(lock_key.clone());
 
@@ -279,9 +285,9 @@ impl LockHolder {
         self: &Arc<Self>,
         catalog: Arc<dyn Catalog>,
         req: CreateLockRevReq,
+        on_lease_lost: OnLeaseLost,
     ) -> Result<u64> {
         let lock_key = req.lock_key.clone();
-        let query_id = req.query_id.clone();
         let ttl = req.ttl;
 
         // A queued lock revision is itself a lease, so start keeping it alive before waiting for
@@ -300,13 +306,9 @@ impl LockHolder {
                 revision
             ),
         };
-        self.keeper.start(ttl, ops, move |error| {
-            if let Some(session) = SessionManager::instance().get_session_by_id(&query_id) {
-                session.force_kill_query(error);
-            }
-            // The keeper does not delete after renewal failure. Retain the lease until TTL expiry
-            // while query cancellation propagates.
-        });
+        // The keeper does not delete after renewal failure. Retain the lease until TTL expiry
+        // while query cancellation propagates.
+        self.keeper.start(ttl, ops, on_lease_lost);
 
         Ok(revision)
     }
@@ -403,7 +405,13 @@ mod tests {
 
         let holder = Arc::new(LockHolder::default());
         holder
-            .try_acquire_lock(catalog.clone(), req("holder"), true, acquire_timeout)
+            .try_acquire_lock(
+                catalog.clone(),
+                req("holder"),
+                true,
+                acquire_timeout,
+                Box::new(|_| {}),
+            )
             .await?;
 
         let prev_api = RefusingWatches {
@@ -425,7 +433,14 @@ mod tests {
             holder.shutdown();
         };
         let (acquired, _) = tokio::join!(
-            waiter.acquire(catalog, req("waiter"), true, acquire_timeout, &prev_api),
+            waiter.acquire(
+                catalog,
+                req("waiter"),
+                true,
+                acquire_timeout,
+                Box::new(|_| {}),
+                &prev_api,
+            ),
             release_after_refusals
         );
         waiter.shutdown();
