@@ -493,23 +493,6 @@ where A: TypeCheckAdapter
             }
         }
 
-        // `age(ts)` is the age of `ts` at midnight of the current date. Bind it as
-        // `age(to_timestamp(today()), ts)`, which computes the same and tells the caches that the
-        // value depends on the date. A `TIMESTAMP_TZ` is aged at midnight in its own offset,
-        // which depends on the instant the query started: like a value of `now()`, it is not
-        // cached.
-        if func_name == "age" && params.is_empty() && args.len() == 1 {
-            if args[0].scalar.data_type().remove_nullable() == DataType::TimestampTz {
-                self.adapter.set_result_cache_uncacheable();
-                self.func_ctx.query_specific_values.record();
-            } else {
-                let today = self.resolve_bound_function_call(span, "today", vec![], vec![])?;
-                let midnight =
-                    self.resolve_bound_function_call(span, "to_timestamp", vec![], vec![today])?;
-                args.insert(0, midnight);
-            }
-        }
-
         // inject the params
         if ["round", "truncate"].contains(&func_name)
             && !args.is_empty()

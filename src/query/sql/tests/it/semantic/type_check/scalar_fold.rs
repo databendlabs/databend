@@ -301,14 +301,8 @@ async fn test_binding_records_query_context() -> Result<()> {
             false,
             date | ContextDep::WeekStart,
         ),
-        // The age at midnight of the current date; in the offset of a TIMESTAMP_TZ, the
-        // midnight depends on the instant the query started.
-        ("age(number::TIMESTAMP)", false, date),
-        (
-            "age(number::TIMESTAMP::TIMESTAMP_TZ)",
-            true,
-            ContextDeps::EMPTY,
-        ),
+        // `age` reads the current date: like `now()`, no cache reuses its value.
+        ("age(number::TIMESTAMP)", true, ContextDeps::EMPTY),
         ("timezone() = 'UTC'", false, ContextDep::Timezone.into()),
         (
             "getvariable('v') IS NULL",

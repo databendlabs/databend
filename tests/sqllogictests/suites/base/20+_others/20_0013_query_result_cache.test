@@ -519,11 +519,16 @@ UNSET numeric_cast_option;
 statement ok
 DROP TABLE t_settings;
 
-# age(ts) is the age at midnight of the current date.
+# age(ts) is the age at midnight of the current date: like now(), it is not cached.
 query TI
 SELECT age(today()::TIMESTAMP - INTERVAL 1 DAY), count(*) FROM t_current_date;
 ----
 1 day 3
+
+query I
+SELECT count() FROM system.query_cache WHERE query_id = last_query_id();
+----
+0
 
 # A sequence gives new values: a query calling nextval() is not cached.
 
