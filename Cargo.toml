@@ -385,7 +385,6 @@ ordered-float = { version = "5.1.0", default-features = false }
 p256 = "0.13"
 parking_lot = "0.12.1"
 parquet = { version = "58.1.0", features = ["async"] }
-passwords = { version = "3.1.16" }
 paste = "1.0.15"
 percent-encoding = "2.3.1"
 petgraph = { version = "0.8.3", features = ["serde-1"] }
