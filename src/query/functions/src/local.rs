@@ -331,6 +331,11 @@ fn without_cast<I: ColumnIndex>(
     function: &Function,
 ) -> Option<(Vec<DataType>, DataType)> {
     let signature = &function.signature;
+    // A factory may create a function of another number of arguments, which `zip` would not
+    // notice.
+    if signature.args_type.len() != args.len() {
+        return None;
+    }
     if !signature.args_type.iter().any(DataType::has_generic) {
         let same = args
             .iter()
