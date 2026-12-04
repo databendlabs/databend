@@ -69,7 +69,8 @@ pub mod register_vectorize;
 pub mod stat_distribution;
 
 pub type AutoCastRules<'a> = &'a [(DataType, DataType)];
-pub type DynamicCastRules = Vec<Arc<dyn Fn(&DataType, &DataType) -> bool + Send + Sync>>;
+pub type DynamicCastRule = Arc<dyn Fn(&DataType, &DataType) -> bool + Send + Sync>;
+pub type DynamicCastRules = Vec<DynamicCastRule>;
 
 /// A function to build function depending on the const parameters and the type of arguments (before coercion).
 ///
@@ -903,11 +904,10 @@ impl FunctionRegistry {
             .push(rule);
     }
 
-    pub fn get_dynamic_cast_rules(&self, fn_name: &str) -> DynamicCastRules {
+    pub fn get_dynamic_cast_rules(&self, fn_name: &str) -> &[DynamicCastRule] {
         self.dynamic_cast_rules
             .get(fn_name)
-            .cloned()
-            .unwrap_or_default()
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Registers that a cast step from `src` to `dest` runs the conversion function of `dest`;
@@ -1023,7 +1023,7 @@ impl FunctionRegistry {
                             latter.signature.args_type.iter(),
                             former.signature.args_type.iter(),
                             auto_cast_rules,
-                            &dynamic_cast_rules,
+                            dynamic_cast_rules,
                         ) {
                             if subst.apply(&former.signature.return_type).is_ok()
                                 && former

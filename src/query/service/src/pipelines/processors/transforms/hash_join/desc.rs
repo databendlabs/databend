@@ -26,8 +26,8 @@ use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::arrow::and_validities;
-use databend_common_expression::type_check::check_function;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use parking_lot::RwLock;
 
@@ -181,9 +181,7 @@ impl HashJoinDesc {
         let expr = non_equi_conditions
             .iter()
             .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
-            .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
-            });
+            .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]));
         // For RIGHT MARK join, we can't use is_true to cast filter into non_null boolean
         match expr {
             Ok(Some(expr)) => match expr {
@@ -196,13 +194,7 @@ impl HashJoinDesc {
                     {
                         Ok(Some(expr))
                     } else {
-                        Ok(Some(check_function(
-                            None,
-                            "is_true",
-                            &[],
-                            vec![expr],
-                            &BUILTIN_FUNCTIONS,
-                        )?))
+                        Ok(Some(local_fn!("is_true").call(vec![expr])?))
                     }
                 }
             },
