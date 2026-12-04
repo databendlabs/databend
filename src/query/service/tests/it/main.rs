@@ -25,6 +25,7 @@ mod databases;
 mod distributed;
 mod frame;
 mod indexes;
+mod local_functions;
 mod metrics;
 mod parquet_rs;
 mod pipelines;
