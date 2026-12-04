@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_meta_app::schema::TableInfo;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::MemCache;
 use databend_storages_common_cache::Reader;
@@ -23,6 +24,9 @@ use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
 use databend_storages_common_table_meta::meta::column_oriented_segment::ColumnOrientedSegment;
+
+use crate::io::SegmentInfoReader;
+use crate::io::missing_table_file_error;
 
 pub type BlockMetas = Arc<Vec<Arc<BlockMeta>>>;
 
@@ -44,6 +48,17 @@ impl SegmentCache {
     ) -> Result<Arc<CompactSegmentInfo>> {
         let value = self.segments.get(reader, location).await?;
         Ok(Arc::clone(&value))
+    }
+
+    pub(crate) async fn get_for_table(
+        &self,
+        table: &TableInfo,
+        reader: &SegmentInfoReader,
+        location: &Location,
+    ) -> Result<Arc<CompactSegmentInfo>> {
+        self.get(reader, location.clone())
+            .await
+            .map_err(|err| missing_table_file_error(table, "Segment file", err))
     }
 
     /// Caches a segment just written, so later reads skip storage.
@@ -134,7 +149,6 @@ mod tests {
 
     use super::*;
     use crate::io::FuseCaches;
-    use crate::io::SegmentInfoReader;
     use crate::io::SegmentStatsReader;
 
     fn caches() -> Arc<FuseCaches> {

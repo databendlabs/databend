@@ -41,6 +41,7 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::UInt64Type;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::*;
 use databend_common_sql::StreamContext;
 use databend_common_sql::evaluator::BlockOperator;
@@ -81,6 +82,7 @@ use crate::operations::replace_into::mutator::key_range::may_hold_keys;
 use crate::operations::replace_into::mutator::row_hash_of_columns;
 
 pub(crate) struct AggregationContext {
+    table_info: Arc<TableInfo>,
     segment_locations: AHashMap<SegmentIndex, Location>,
     block_slots_in_charge: Option<BlockSlotDescription>,
     // the fields specified in ON CONFLICT clause
@@ -297,7 +299,7 @@ impl ReplaceIntoMutatorParams {
         } else {
             Some(BlockReader::create(
                 ctx.clone(),
-                table_info,
+                table_info.clone(),
                 data_accessor.clone(),
                 table_schema.clone(),
                 Projection::Columns(remain_column_field_ids.clone()),
@@ -317,6 +319,7 @@ impl ReplaceIntoMutatorParams {
         };
 
         Ok(Arc::new(AggregationContext {
+            table_info,
             segment_locations: AHashMap::from_iter(segment_locations),
             block_slots_in_charge: self.block_slots,
             on_conflict_fields: self.on_conflict_fields,
@@ -367,11 +370,15 @@ impl ReplaceIntoOperationAggregator {
         let start = Instant::now();
         match replace_into_operation {
             ReplaceIntoOperation::Delete(partitions) => {
-                for (segment_index, (path, ver)) in &aggregation_ctx.segment_locations {
+                for (segment_index, location) in &aggregation_ctx.segment_locations {
                     // segment level
                     let compact_segment_info = aggregation_ctx
                         .segment_cache
-                        .get(&aggregation_ctx.segment_reader, (path.clone(), *ver))
+                        .get_for_table(
+                            &aggregation_ctx.table_info,
+                            &aggregation_ctx.segment_reader,
+                            location,
+                        )
                         .await?;
                     let mut segment_info: Option<SegmentInfo> = None;
 
@@ -456,8 +463,7 @@ impl ReplaceIntoOperationAggregator {
         let mut tasks = Vec::new();
         let mut num_rows_mutated = 0;
         for (segment_idx, block_deletion) in self.deletion_accumulator.deletions.drain() {
-            let (segment_path, ver) = self
-                .aggregation_ctx
+            let location = aggregation_ctx
                 .segment_locations
                 .get(&segment_idx)
                 .ok_or_else(|| {
@@ -471,20 +477,21 @@ impl ReplaceIntoOperationAggregator {
             // the segment block metas cache.
             let block_metas = match aggregation_ctx
                 .segment_cache
-                .lookup_block_metas(segment_path)
+                .lookup_block_metas(&location.0)
             {
                 Some(block_metas) => block_metas,
                 None => {
                     let segment = aggregation_ctx
                         .segment_cache
-                        .get(
+                        .get_for_table(
+                            &aggregation_ctx.table_info,
                             &aggregation_ctx.segment_reader,
-                            (segment_path.clone(), *ver),
+                            location,
                         )
                         .await?;
                     aggregation_ctx
                         .segment_cache
-                        .block_metas(segment_path, || segment.block_metas())?
+                        .block_metas(&location.0, || segment.block_metas())?
                 }
             };
 

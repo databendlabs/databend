@@ -24,7 +24,7 @@ use databend_common_meta_app::schema::TableInfo;
 /// `INSERT OVERWRITE`, `COMPACT`) may remove them, and a read that started on the old
 /// snapshot then does not find them. The error of the object store gives only the path
 /// of the file.
-pub fn missing_table_file_error(
+pub(crate) fn missing_table_file_error(
     table_info: &TableInfo,
     file_kind: &str,
     err: ErrorCode,
@@ -44,10 +44,10 @@ pub fn missing_table_file_error(
     } else {
         format!(
             "{file_kind} of table {table} is missing. A concurrent VACUUM or `DROP TABLE ... \
-             ALL` may have purged the file during this read. Check table options \
-             `data_retention_period_in_hours` and `data_retention_num_snapshots_to_keep`, or \
-             settings `data_retention_num_snapshots_to_keep` and \
-             `data_retention_time_in_days`."
+             ALL` may have purged the file during this read. For automatic cleanup, check \
+             `enable_auto_vacuum`. Check table options `data_retention_num_snapshots_to_keep` \
+             and `data_retention_period_in_hours`, or settings \
+             `data_retention_num_snapshots_to_keep` and `data_retention_time_in_days`."
         )
     };
     err.add_message(hint)

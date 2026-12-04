@@ -40,6 +40,7 @@ use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::NumberDataType;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::*;
 use databend_common_sql::StreamContext;
 use databend_common_storage::MutationStatus;
@@ -281,6 +282,7 @@ impl PreparedMatchedMutation {
 
 pub struct MatchedAggregatorConfig {
     ctx: Arc<dyn TableContext>,
+    table_info: Arc<TableInfo>,
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
     aggregation_ctx: Arc<AggregationContext>,
@@ -297,9 +299,10 @@ impl MatchedAggregatorConfig {
         let segment_reader =
             SegmentInfoReader::new(data_accessor.clone(), target_table_schema.clone());
         let projection = Projection::Columns((0..target_table_schema.num_fields()).collect_vec());
+        let table_info = Arc::new(table.get_table_info().clone());
         let block_reader = BlockReader::create(
             ctx.clone(),
-            Arc::new(table.get_table_info().clone()),
+            table_info.clone(),
             data_accessor,
             target_table_schema.clone(),
             projection,
@@ -317,6 +320,7 @@ impl MatchedAggregatorConfig {
             None
         };
         Ok(Self {
+            table_info,
             segment_cache: FuseCaches::instance()
                 .segments
                 .with_policy(ctx.cache_policy()),
@@ -462,7 +466,7 @@ impl MatchedAggregator {
 
         for segment_idx in segment_indexes {
             if let Entry::Vacant(entry) = segment_infos.entry(segment_idx) {
-                let (path, ver) = self.segment_locations.get(&segment_idx).ok_or_else(|| {
+                let location = self.segment_locations.get(&segment_idx).ok_or_else(|| {
                     ErrorCode::Internal(format!(
                         "unexpected, segment (idx {}) not found, during applying mutation log",
                         segment_idx
@@ -471,7 +475,11 @@ impl MatchedAggregator {
                 let compact_segment_info = self
                     .config
                     .segment_cache
-                    .get(&self.config.segment_reader, (path.clone(), *ver))
+                    .get_for_table(
+                        &self.config.table_info,
+                        &self.config.segment_reader,
+                        location,
+                    )
                     .await?;
                 entry.insert(compact_segment_info.try_into()?);
             }

@@ -50,7 +50,7 @@ pub use meta::SegmentInfoReader;
 pub use meta::SegmentStatsReader;
 pub use meta::SnapshotReader;
 pub use meta::SnapshotStatsReader;
-pub use missing_file::missing_table_file_error;
+pub(crate) use missing_file::missing_table_file_error;
 pub use segment_reader::ColumnOrientedSegmentReader;
 pub use segment_reader::RowOrientedSegmentReader;
 pub use segment_reader::SegmentReader;

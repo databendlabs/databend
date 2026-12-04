@@ -127,32 +127,26 @@ async fn test_failed_snapshot_write_fails_the_statement_and_leaves_the_table_int
 async fn test_missing_block_is_reported_as_an_error() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let (fixture, prefix) = setup().await?;
-
-    let fault = FaultInjection::install(
-        FaultRule::new(FaultOp::Read, format!("{prefix}/_b/"), FaultKind::NotFound)
-            .in_root(fixture.storage_root()),
-    );
-    let err = count(&fixture).await.unwrap_err();
-    assert_ne!(
-        err.code(),
-        ErrorCode::UNWIND_ERROR,
-        "storage failure must not panic: {err}"
-    );
+    let db = fixture.default_db_name();
+    let name = fixture.default_table_name();
+    let sql = format!("SELECT sum(id) FROM {db}.{name} WHERE id > 0");
+    let err = run_with_missing_files(&fixture, &prefix, "_b", &sql).await;
     assert_eq!(err.code(), ErrorCode::STORAGE_NOT_FOUND, "{err}");
-    let table = format!(
-        "Block file of table '{}'.'{}' is missing",
-        fixture.default_db_name(),
-        fixture.default_table_name()
-    );
+    let table = format!("Block file of table '{db}'.'{name}' is missing");
     assert!(err.message().contains(&table), "{err}");
     assert!(
         err.message()
             .contains("A concurrent VACUUM or `DROP TABLE ... ALL` may have purged the file"),
         "{err}"
     );
+    assert!(err.message().contains("`enable_auto_vacuum`"), "{err}");
+    assert!(
+        err.message().contains(
+            "settings `data_retention_num_snapshots_to_keep` and `data_retention_time_in_days`"
+        ),
+        "{err}"
+    );
     assert!(!err.message().contains("TRANSIENT"), "{err}");
-    assert!(fault.hits() >= 1, "the fault was never exercised");
-    fault.remove();
 
     assert_eq!(count(&fixture).await?, 2);
     Ok(())
@@ -194,8 +188,7 @@ async fn transient_table(fixture: &TestFixture, db: &str) -> Result<FuseTable> {
     Ok(FuseTable::try_from_table(table.as_ref())?.clone())
 }
 
-/// Runs `sql` while every read of a file under `dir` of the table finds no file: what a read
-/// of a TRANSIENT table finds when a concurrent commit purges the files of the older snapshot.
+/// Runs `sql` with reads under this table's `dir` returning NotFound.
 async fn run_with_missing_files(
     fixture: &TestFixture,
     prefix: &str,
@@ -270,18 +263,21 @@ async fn test_missing_block_in_writes_of_transient_table_names_the_cause() -> Re
 async fn test_missing_segment_of_transient_table_names_the_cause() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let (fixture, db, prefix) = setup_transient(1).await?;
-    // The write cached the segment: drop it, so that pruning reads the file.
     let snapshot = transient_table(&fixture, &db)
         .await?
         .read_table_snapshot()
         .await?
         .expect("the insert wrote a snapshot");
-    for (location, _) in &snapshot.segments {
-        FuseCaches::instance().segments.evict(location);
+    for sql in [
+        format!("SELECT sum(id) FROM {db}.t_transient WHERE id > 0"),
+        format!("REPLACE INTO {db}.t_transient ON (id) VALUES (1)"),
+    ] {
+        for (location, _) in &snapshot.segments {
+            FuseCaches::instance().segments.evict(location);
+        }
+        let err = run_with_missing_files(&fixture, &prefix, "_sg", &sql).await;
+        assert_names_transient_table(&err, "Segment file", &db, &prefix);
     }
-    let sql = format!("SELECT sum(id) FROM {db}.t_transient WHERE id > 0");
-    let err = run_with_missing_files(&fixture, &prefix, "_sg", &sql).await;
-    assert_names_transient_table(&err, "Segment file", &db, &prefix);
     Ok(())
 }
 

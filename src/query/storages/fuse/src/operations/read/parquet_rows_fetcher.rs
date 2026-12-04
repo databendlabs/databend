@@ -54,7 +54,6 @@ use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
 use crate::io::cache::BlockMetas;
-use crate::io::missing_table_file_error;
 
 struct AbortOnDropTasks<T> {
     inner: FuturesUnordered<JoinHandle<T>>,
@@ -161,20 +160,17 @@ impl RowsFetcher for ParquetRowsFetcher {
             .fetched_segments
             .get_or_load(segment, || async {
                 let snapshot = self.snapshot.as_ref().unwrap();
-                let (location, ver) = snapshot.segments[segment as usize].clone();
+                let location = &snapshot.segments[segment as usize];
                 // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
-                if let Some(blocks) = self.segment_cache.lookup_block_metas(&location) {
+                if let Some(blocks) = self.segment_cache.lookup_block_metas(&location.0) {
                     return Ok(blocks);
                 }
                 let compact_segment_info = self
                     .segment_cache
-                    .get(&self.segment_reader, (location.clone(), ver))
-                    .await
-                    .map_err(|err| {
-                        missing_table_file_error(self.table.get_table_info(), "Segment file", err)
-                    })?;
+                    .get_for_table(self.table.get_table_info(), &self.segment_reader, location)
+                    .await?;
                 self.segment_cache
-                    .block_metas(&location, || compact_segment_info.block_metas())
+                    .block_metas(&location.0, || compact_segment_info.block_metas())
             })
             .await?;
         let block_idx = block_idx_in_segment(blocks.len(), block as usize);

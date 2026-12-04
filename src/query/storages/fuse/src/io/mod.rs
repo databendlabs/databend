@@ -57,7 +57,7 @@ pub use read::SnapshotStatsReader;
 pub use read::VirtualBlockReadResult;
 pub use read::VirtualColumnReader;
 pub use read::build_columns_meta;
-pub use read::missing_table_file_error;
+pub(crate) use read::missing_table_file_error;
 pub use read::read_segment_stats;
 pub use read::snapshot_history;
 pub use segments::SegmentsIO;
