@@ -2286,6 +2286,35 @@ async fn test_txn_finalize_without_draining_results() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_txn_planning_failure_allows_rollback() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let begin = TestHttpQueryRequest::new(serde_json::json!({"sql": "begin"}))
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    let failed = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "1;", "session": begin.session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(failed.state, ExecuteStateKind::Failed, "{failed:?}");
+    let session = failed.session.unwrap();
+    assert_eq!(session.txn_state, Some(TxnState::Fail));
+    let rollback = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "rollback", "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(rollback.state, ExecuteStateKind::Succeeded, "{rollback:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_txn_timeout() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
     let wait_time_secs = 5;

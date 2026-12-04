@@ -346,10 +346,12 @@ impl Executor {
         }
     }
 
-    pub fn start_to_stop(this: &Arc<Mutex<Executor>>, state: ExecuteState) {
+    pub fn fail_to_start(this: &Arc<Mutex<Executor>>, stopped: ExecuteStopped) {
         let mut guard = this.lock();
         if let Starting(_) = &guard.state {
-            guard.state = state
+            // Publish the failed transaction state before any page can return it.
+            stopped.session_state.txn_manager.lock().set_fail();
+            guard.state = Stopped(Box::new(stopped));
         }
     }
 

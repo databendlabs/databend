@@ -1017,10 +1017,7 @@ impl HttpQuery {
                             "Query state changed to Stopped, failed to start: {}",
                             query_context.query_secrets().scrub(&format!("{e:?}"))
                         );
-                        Executor::start_to_stop(
-                            &query_state,
-                            ExecuteState::Stopped(Box::new(state)),
-                        );
+                        Executor::fail_to_start(&query_state, state);
                         block_sender_closer.abort();
                     }
                 }
