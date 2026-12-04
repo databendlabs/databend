@@ -28,7 +28,6 @@ jiff = { workspace = true }
 lexical-core = { workspace = true }
 micromarshal = { workspace = true }
 roaring = { workspace = true }
-scroll = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
 wkt = { workspace = true }
