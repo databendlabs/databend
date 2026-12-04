@@ -38,6 +38,7 @@ use opendal::Operator;
 
 use crate::BlockReadResult;
 use crate::io::FuseCaches;
+use crate::io::TableFileOwner;
 use crate::io::read::block::parquet::ColumnEncoding;
 use crate::io::read::block::parquet::ParquetReadSchema;
 use crate::io::read::block::parquet::column_name_paths;
@@ -77,6 +78,8 @@ pub struct BlockReader {
     pub(crate) length_only_columns: Arc<HashSet<ColumnId>>,
 
     pub original_schema: TableSchemaRef,
+    /// The table whose blocks this reader reads, named in the error of a missing block file.
+    file_owner: Arc<TableFileOwner>,
 }
 
 #[derive(Clone)]
@@ -91,6 +94,7 @@ pub struct BlockReadContext {
     projection: BlockReadProjection,
     policy: CachePolicy,
     column_encodings: Arc<HashMap<ColumnId, ColumnEncoding>>,
+    pub(crate) file_owner: Arc<TableFileOwner>,
 }
 
 fn inner_project_field_default_values(default_vals: &[Scalar], paths: &[usize]) -> Result<Scalar> {
@@ -151,6 +155,7 @@ impl BlockReader {
     #[allow(clippy::too_many_arguments)]
     fn build_reader(
         ctx: Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
         operator: Operator,
         original_schema: TableSchemaRef,
         all_field_default_vals: Vec<Scalar>,
@@ -238,6 +243,7 @@ impl BlockReader {
             parquet_name_paths,
             length_only_columns,
             original_schema,
+            file_owner,
         }))
     }
 
@@ -259,6 +265,7 @@ impl BlockReader {
 
     pub fn create(
         ctx: Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
         operator: Operator,
         schema: TableSchemaRef,
         projection: Projection,
@@ -272,6 +279,7 @@ impl BlockReader {
 
         Self::build_reader(
             ctx,
+            file_owner,
             operator,
             schema,
             all_field_default_vals,
@@ -285,6 +293,7 @@ impl BlockReader {
     pub fn change_projection(&self, projection: Projection) -> Result<Arc<BlockReader>> {
         Self::build_reader(
             self.ctx.clone(),
+            self.file_owner.clone(),
             self.operator.clone(),
             self.original_schema.clone(),
             self.all_field_default_vals.clone(),
@@ -344,6 +353,7 @@ impl BlockReader {
             },
             policy: self.policy,
             column_encodings: self.column_encodings.clone(),
+            file_owner: self.file_owner.clone(),
         }
     }
 }

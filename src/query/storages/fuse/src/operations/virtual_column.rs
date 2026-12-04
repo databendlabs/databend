@@ -155,6 +155,7 @@ pub async fn prepare_refresh_virtual_column(
         fuse_table.create_block_reader(ctx.clone(), projection, CachePolicy::READ_ONLY)?;
 
     let segment_reader = SegmentInfoReader::new(fuse_table.get_operator(), table_schema);
+    let file_owner = fuse_table.file_owner();
     let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
     let segment_cache = FuseCaches::instance().segments.with_policy(policy);
 
@@ -192,7 +193,7 @@ pub async fn prepare_refresh_virtual_column(
             matched_selection = true;
         }
         let segment_info = segment_cache
-            .get(&segment_reader, (location.to_string(), *ver))
+            .get_for_table(&file_owner, &segment_reader, &(location.to_string(), *ver))
             .await?;
         let block_metas = segment_info.block_metas()?;
         let stats = match segment_info.summary.additional_stats_loc() {
@@ -396,6 +397,7 @@ pub async fn commit_refresh_virtual_column(
     };
     let table_schema = fuse_table.schema();
     let segment_reader = SegmentInfoReader::new(fuse_table.get_operator(), table_schema);
+    let file_owner = fuse_table.file_owner();
     let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
     let segment_cache = FuseCaches::instance().segments.with_policy(policy);
 
@@ -408,7 +410,7 @@ pub async fn commit_refresh_virtual_column(
     let mut applied_blocks = 0;
     for (segment_idx, (location, ver)) in latest_snapshot.segments.iter().enumerate() {
         let segment_info = segment_cache
-            .get(&segment_reader, (location.to_string(), *ver))
+            .get_for_table(&file_owner, &segment_reader, &(location.to_string(), *ver))
             .await?;
         for (block_idx, block_meta) in segment_info.block_metas()?.into_iter().enumerate() {
             let block_location = &block_meta.location.0;
@@ -609,13 +611,14 @@ pub async fn cleanup_vacuum_virtual_column_files(
 
     let table_schema = fuse_table.schema();
     let segment_reader = SegmentInfoReader::new(fuse_table.get_operator(), table_schema);
+    let file_owner = fuse_table.file_owner();
     let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
     let segment_cache = FuseCaches::instance().segments.with_policy(policy);
 
     let mut referenced_virtual_locations = HashSet::new();
     for (location, ver) in &snapshot_referenced_segments {
         let segment = segment_cache
-            .get(&segment_reader, (location.to_string(), *ver))
+            .get_for_table(&file_owner, &segment_reader, &(location.to_string(), *ver))
             .await?;
 
         for block_meta in segment.block_metas()?.into_iter() {
@@ -660,6 +663,7 @@ async fn prepare_vacuum_virtual_column_mutations(
 ) -> Result<Vec<MutationLogEntry>> {
     let table_schema = fuse_table.schema();
     let segment_reader = SegmentInfoReader::new(fuse_table.get_operator(), table_schema.clone());
+    let file_owner = fuse_table.file_owner();
     let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
     let segment_cache = FuseCaches::instance().segments.with_policy(policy);
 
@@ -667,7 +671,7 @@ async fn prepare_vacuum_virtual_column_mutations(
 
     for (segment_idx, (location, ver)) in latest_snapshot.segments.iter().enumerate() {
         let segment_info = segment_cache
-            .get(&segment_reader, (location.to_string(), *ver))
+            .get_for_table(&file_owner, &segment_reader, &(location.to_string(), *ver))
             .await?;
 
         let additional_stats_loc = segment_info.summary.additional_stats_loc();

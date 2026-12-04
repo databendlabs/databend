@@ -74,6 +74,7 @@ async fn apply_snapshot_pruning(
     let segment_locs = create_segment_location_vector(segment_locs, None);
     let fuse_pruner = Arc::new(FusePruner::create(
         &ctx,
+        fuse_table.file_owner(),
         op,
         schema.clone(),
         push_down,

@@ -430,6 +430,7 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
 
     let block_reader = BlockReader::create(
         ctx.clone(),
+        Default::default(),
         operator.clone(),
         schema.clone(),
         prewhere_info.output_columns.clone(),

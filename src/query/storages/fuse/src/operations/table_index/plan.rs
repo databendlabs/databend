@@ -107,6 +107,7 @@ pub async fn collect_refresh_plan(
         .any(|spec| spec.index.index_type == TableIndexType::Spatial);
     let targets = segment_locs.map(|locations| locations.into_iter().collect::<HashSet<_>>());
     let segment_reader = SegmentInfoReader::new(operator.clone(), schema.clone());
+    let file_owner = table.file_owner();
     let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
     let cache = FuseCaches::instance().segments.with_policy(policy);
     let check_policy = ctx.cache_policy();
@@ -120,7 +121,9 @@ pub async fn collect_refresh_plan(
         {
             continue;
         }
-        let segment = cache.get(&segment_reader, location.clone()).await?;
+        let segment = cache
+            .get_for_table(&file_owner, &segment_reader, location)
+            .await?;
         let metas = segment.block_metas()?;
         let stats = match segment.summary.additional_stats_loc() {
             Some(location) => {

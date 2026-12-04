@@ -165,7 +165,8 @@ impl BlockReadContext {
                 self.policy().disk,
                 settings,
             )
-            .await?;
+            .await
+            .map_err(|err| self.file_owner.missing_file_error("Block file", err))?;
         let remote: Vec<_> = ranges
             .iter()
             .filter(|(id, _)| !units.cached.contains_key(id))

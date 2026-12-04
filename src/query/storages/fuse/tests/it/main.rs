@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod missing_file;
 mod selected_row_offsets;
 mod statistics_reducers;
 mod vector_index_bundle_loader;
