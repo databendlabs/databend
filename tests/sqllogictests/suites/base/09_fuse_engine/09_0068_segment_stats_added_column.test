@@ -157,6 +157,22 @@ SELECT id FROM t_tz WHERE ts = '2024-01-01 00:00:00' ORDER BY id
 1
 2
 
+# ADD COLUMN with a non-deterministic default rewrites every row by UPDATE: the
+# snapshot takes the statistics of the rewritten rows.
+statement ok
+CREATE TABLE t_rewrite (id INT) ENABLE_AUTO_ANALYZE = 0
+
+statement ok
+INSERT INTO t_rewrite VALUES (1), (2)
+
+statement ok
+ALTER TABLE t_rewrite ADD COLUMN c STRING DEFAULT uuid()
+
+query I
+SELECT count(*) FROM fuse_statistic('db_09_0068', 't_rewrite') WHERE column_name = 'c'
+----
+1
+
 # Without a filter, min/max come from the metadata only if every segment has them.
 statement ok
 CREATE TABLE t_minmax (id INT)
