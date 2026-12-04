@@ -77,6 +77,7 @@ use crate::types::number::SimpleDomain;
 use crate::types::opaque::OpaqueColumn;
 use crate::types::opaque::OpaqueScalarRef;
 use crate::types::string::StringDomain;
+use crate::types::timestamp::timestamp_from_micros;
 use crate::types::timestamp::timestamp_to_string;
 use crate::types::timestamp_ntz::timestamp_ntz_to_string;
 use crate::types::vector::VectorDataType;
@@ -385,9 +386,11 @@ impl Display for SqlScalar<'_, '_> {
         match self.0 {
             ScalarRef::Number(NumberScalar::Float32(v)) => write_sql_float(f, **v, "Float32"),
             ScalarRef::Number(NumberScalar::Float64(v)) => write_sql_float(f, **v, "Float64"),
-            ScalarRef::Timestamp(t) => {
-                write!(f, "'{}+00:00'", timestamp_to_string(*t, &Tz::UTC))
-            }
+            ScalarRef::Timestamp(t) => write!(
+                f,
+                "'{}'",
+                timestamp_from_micros(*t, &Tz::UTC).format("%Y-%m-%d %H:%M:%S%.6f%:z")
+            ),
             ScalarRef::Binary(_) => write!(f, "from_hex('{}')::string", self.0),
             ScalarRef::Array(col) => {
                 write!(f, "[")?;
