@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::Once;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -672,6 +671,12 @@ pub enum TimeoutResult {
     Remove,
 }
 
+#[derive(Default)]
+struct ResponseSession {
+    last_conf: Option<HttpSessionConf>,
+    txn_saved: bool,
+}
+
 pub struct HttpQuery {
     pub(crate) id: String,
     pub(crate) owner_tenant: Tenant,
@@ -693,8 +698,7 @@ pub struct HttpQuery {
     // client states
     client_state: Arc<Mutex<ClientState>>,
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
-    last_session_conf: Arc<Mutex<Option<HttpSessionConf>>>,
-    save_txn_once: Once,
+    response_session: Mutex<ResponseSession>,
     /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
     saved_result_cache_key: Mutex<String>,
 }
@@ -801,8 +805,7 @@ impl HttpQuery {
             temp_tbl_mgr: session.temp_tbl_mgr().clone(),
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
-            save_txn_once: Once::new(),
-            last_session_conf: Default::default(),
+            response_session: Default::default(),
             saved_result_cache_key: Default::default(),
         })
     }
@@ -813,15 +816,6 @@ impl HttpQuery {
         let data = Some(self.get_page(page_no).await?);
         let state = self.get_state();
         let session = self.get_response_session().await?;
-        let session = {
-            let mut last = self.last_session_conf.lock();
-            if Some(&session) == last.as_ref() {
-                None
-            } else {
-                *last = Some(session.clone());
-                Some(session)
-            }
-        };
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -841,16 +835,22 @@ impl HttpQuery {
         let finalized = self
             .check_closed()
             .is_some_and(|closed| closed.reason == CloseReason::Finalized);
+        let mut response_session = self.response_session.lock();
         let executor = self.execute_state.lock();
-        // The client may close a completed query without fetching its remaining pages.
+        // /final does not return a session. Only save a transaction that a page
+        // has already made available for the client to resume.
         if finalized
+            && response_session
+                .last_conf
+                .as_ref()
+                .is_some_and(|conf| conf.txn_state == Some(TxnState::Active))
             && let ExecuteState::Stopped(stopped) = &executor.state
             && stopped.reason.is_ok()
         {
             let session = &stopped.session_state;
             let txn_state = session.txn_manager.lock().state();
             if txn_state == TxnState::Active {
-                self.save_active_txn(session);
+                self.save_active_txn(session, &mut response_session);
             }
         }
         self.state_only_response(executor.get_response_state())
@@ -873,7 +873,7 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_response_session(&self) -> Result<HttpSessionConf> {
+    async fn get_response_session(&self) -> Result<Option<HttpSessionConf>> {
         // reply the updated session state, includes:
         // - current_database: updated by USE XXX;
         // - role: updated by SET ROLE;
@@ -881,14 +881,7 @@ impl HttpQuery {
         // - settings: updated by SET XXX = YYY;
         // - query cache: last_query_id and result_scan
 
-        let (session_state, is_stopped) = {
-            let executor = self.execute_state.lock();
-
-            let session_state = executor.get_session_state();
-            let is_stopped = matches!(executor.state, ExecuteState::Stopped(_));
-
-            (session_state, is_stopped)
-        };
+        let session_state = self.execute_state.lock().get_session_state();
 
         let settings = session_state
             .settings
@@ -901,14 +894,9 @@ impl HttpQuery {
         let database = session_state.current_database.clone();
         let role = session_state.current_role.clone();
         let secondary_roles = session_state.secondary_roles.clone();
-        let txn_state = session_state.txn_manager.lock().state();
         let has_temp_table = self.temp_tbl_mgr.lock().has_session_scoped_tables();
 
         self.record_result_cache_key(&session_state).await?;
-
-        if is_stopped && txn_state == TxnState::Active {
-            self.save_active_txn(&session_state);
-        }
 
         let internal = HttpSessionStateInternal::new(
             &session_state.variables,
@@ -918,10 +906,24 @@ impl HttpQuery {
             vec![self.id.clone()],
         );
 
+        // Serialize the stopped-state check and the session update with /final.
+        // If /final did not see this Active session, this page saves it itself
+        // when the query has already stopped.
+        let mut response_session = self.response_session.lock();
+        let txn_state = {
+            let executor = self.execute_state.lock();
+            let txn_state = session_state.txn_manager.lock().state();
+            if txn_state == TxnState::Active
+                && let ExecuteState::Stopped(stopped) = &executor.state
+            {
+                self.save_active_txn(&stopped.session_state, &mut response_session);
+            }
+            txn_state
+        };
         let need_sticky = txn_state == TxnState::Active || has_temp_table;
         let need_keep_alive = need_sticky;
 
-        Ok(HttpSessionConf {
+        let session = HttpSessionConf {
             catalog: Some(catalog),
             database: Some(database),
             role,
@@ -932,13 +934,22 @@ impl HttpQuery {
             need_keep_alive,
 
             internal: Some(internal),
-        })
+        };
+        if response_session.last_conf.as_ref() == Some(&session) {
+            Ok(None)
+        } else {
+            response_session.last_conf = Some(session.clone());
+            Ok(Some(session))
+        }
     }
 
-    fn save_active_txn(&self, session: &ExecutorSessionState) {
-        // Wait for any concurrent page or final request to publish the transaction.
+    fn save_active_txn(
+        &self,
+        session: &ExecutorSessionState,
+        response_session: &mut ResponseSession,
+    ) {
         // Once the next statement takes it, retries must not insert it again.
-        self.save_txn_once.call_once(|| {
+        if !response_session.txn_saved {
             let timeout = session
                 .settings
                 .get_idle_transaction_timeout_secs()
@@ -948,7 +959,8 @@ impl HttpQuery {
                 session.txn_manager.clone(),
                 timeout,
             );
-        });
+            response_session.txn_saved = true;
+        }
     }
 
     /// Records the query's result cache key in meta, so that the next request of the session
@@ -1199,7 +1211,91 @@ impl HttpQuery {
 
 #[cfg(test)]
 mod tests {
+    use headers::Authorization;
+    use poem::Endpoint;
+    use poem::EndpointExt;
+    use poem::Request;
+    use poem::middleware::CookieJarManager;
+
+    use super::CloseReason;
+    use super::Duration;
+    use super::ExecuteStateKind;
+    use super::HttpQuery;
+    use super::HttpQueryContext;
+    use super::HttpQueryManager;
     use super::HttpQueryRequest;
+    use super::TxnState;
+    use crate::servers::HttpHandlerKind;
+    use crate::servers::http::error::HttpErrorCode;
+    use crate::servers::http::middleware::EndpointKind;
+    use crate::servers::http::middleware::HTTPSessionMiddleware;
+    use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn final_does_not_save_an_unannounced_transaction() -> anyhow::Result<()> {
+        #[poem::handler]
+        async fn run(ctx: &HttpQueryContext) -> poem::Result<()> {
+            let req: HttpQueryRequest = serde_json::from_value(serde_json::json!({
+                "sql": "BEGIN",
+                "pagination": {"wait_time_secs": 0},
+            }))
+            .unwrap();
+            let mut query = HttpQuery::try_create(ctx, &req, None, None)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+
+            // Assemble the first page before starting the interpreter, so that its
+            // AutoCommit session does not depend on which runtime wins the race.
+            let first = query
+                .get_response_page(0)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+            assert_eq!(first.state.state, ExecuteStateKind::Starting);
+            assert_eq!(first.session.unwrap().txn_state, Some(TxnState::AutoCommit));
+            query
+                .start_query(req.sql, None)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+            let state = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let state = query.get_response_state_only().state.state;
+                    if state.is_stopped() {
+                        break state;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("BEGIN did not finish");
+            assert_eq!(state, ExecuteStateKind::Succeeded);
+
+            query.mark_closed(CloseReason::Finalized).unwrap();
+            let finalized = query.get_final_response();
+            assert_eq!(finalized.state.state, ExecuteStateKind::Succeeded);
+            assert!(finalized.session.is_none());
+            assert!(HttpQueryManager::instance().get_txn(&query.id).is_none());
+            Ok(())
+        }
+
+        let _fixture = TestFixture::setup().await?;
+        let endpoint = run
+            .with(HTTPSessionMiddleware::create(
+                HttpHandlerKind::Query,
+                EndpointKind::StartQuery,
+            ))
+            .with(CookieJarManager::new());
+        let response = endpoint
+            .call(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/v1/query".parse()?)
+                    .typed_header(Authorization::basic("root", ""))
+                    .finish(),
+            )
+            .await?;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        Ok(())
+    }
 
     #[test]
     fn debug_masks_sql_and_hides_parameters() {
