@@ -132,20 +132,11 @@ async fn test_missing_block_is_reported_as_an_error() -> Result<()> {
     let sql = format!("SELECT sum(id) FROM {db}.{name} WHERE id > 0");
     let err = run_with_missing_files(&fixture, &prefix, "_b", &sql).await;
     assert_eq!(err.code(), ErrorCode::STORAGE_NOT_FOUND, "{err}");
-    let table = format!("Block file of table '{db}'.'{name}' is missing");
-    assert!(err.message().contains(&table), "{err}");
-    assert!(
-        err.message()
-            .contains("A concurrent VACUUM or `DROP TABLE ... ALL` may have purged the file"),
-        "{err}"
+    let expected = format!(
+        "Block file of table '{db}'.'{name}' is missing. A concurrent VACUUM or \
+         `DROP TABLE ... ALL` may have purged the file during this read."
     );
-    assert!(err.message().contains("`enable_auto_vacuum`"), "{err}");
-    assert!(
-        err.message().contains(
-            "settings `data_retention_num_snapshots_to_keep` and `data_retention_time_in_days`"
-        ),
-        "{err}"
-    );
+    assert!(err.message().contains(&expected), "{err}");
     assert!(!err.message().contains("TRANSIENT"), "{err}");
 
     assert_eq!(count(&fixture).await?, 2);

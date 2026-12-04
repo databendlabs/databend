@@ -44,10 +44,7 @@ pub(crate) fn missing_table_file_error(
     } else {
         format!(
             "{file_kind} of table {table} is missing. A concurrent VACUUM or `DROP TABLE ... \
-             ALL` may have purged the file during this read. For automatic cleanup, check \
-             `enable_auto_vacuum`. Check table options `data_retention_num_snapshots_to_keep` \
-             and `data_retention_period_in_hours`, or settings \
-             `data_retention_num_snapshots_to_keep` and `data_retention_time_in_days`."
+             ALL` may have purged the file during this read."
         )
     };
     err.add_message(hint)
