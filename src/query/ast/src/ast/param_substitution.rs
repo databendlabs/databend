@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::Cell;
-use std::cell::RefCell;
-
 use crate::ast::Expr;
 use crate::ast::FunctionCall;
 use crate::ast::Identifier;
@@ -79,35 +76,53 @@ fn json_to_expr(value: &serde_json::Value) -> Expr {
 }
 
 pub fn substitute_params(stmt: &mut Statement, params: &serde_json::Value) -> Result<(), String> {
-    let pos_index = Cell::new(0usize);
-    let error: RefCell<Option<String>> = RefCell::new(None);
+    let mut positions = Vec::new();
+    if params.is_array() {
+        // AST traversal is not always in SQL order (e.g. CASE visits all WHEN
+        // conditions before the THEN results). Use the original token positions.
+        StatementReplacer::new(
+            |expr| {
+                if let Expr::Placeholder { span: Some(span) } = expr {
+                    positions.push(span.start);
+                }
+            },
+            |_| {},
+        )
+        .visit(stmt);
+        positions.sort_unstable();
+        positions.dedup();
+    }
 
+    let mut error = None;
     let replace_expr = |expr: &mut Expr| {
-        if error.borrow().is_some() {
+        if error.is_some() {
             return;
         }
         match expr {
-            Expr::Placeholder { .. } => {
+            Expr::Placeholder { span } => {
                 let arr = match params.as_array() {
                     Some(arr) => arr,
                     None => {
-                        *error.borrow_mut() = Some(
+                        error = Some(
                             "params must be a JSON array for positional placeholders (?)".into(),
                         );
                         return;
                     }
                 };
-                let idx = pos_index.get();
-                pos_index.set(idx + 1);
-                if idx >= arr.len() {
-                    *error.borrow_mut() = Some(format!(
+                let Some(idx) = span.and_then(|span| positions.binary_search(&span.start).ok())
+                else {
+                    error = Some("positional placeholder has no source position".into());
+                    return;
+                };
+                let Some(value) = arr.get(idx) else {
+                    error = Some(format!(
                         "not enough parameters: placeholder index {} but only {} params provided",
                         idx + 1,
                         arr.len()
                     ));
                     return;
-                }
-                *expr = json_to_expr(&arr[idx]);
+                };
+                *expr = json_to_expr(value);
             }
             Expr::Hole { name, .. } => {
                 if let Some(obj) = params.as_object() {
@@ -116,11 +131,11 @@ pub fn substitute_params(stmt: &mut Statement, params: &serde_json::Value) -> Re
                             *expr = json_to_expr(val);
                         }
                         None => {
-                            *error.borrow_mut() = Some(format!("missing named parameter: :{name}"));
+                            error = Some(format!("missing named parameter: :{name}"));
                         }
                     }
                 } else {
-                    *error.borrow_mut() =
+                    error =
                         Some("params must be a JSON object for named placeholders (:name)".into());
                 }
             }
@@ -128,14 +143,8 @@ pub fn substitute_params(stmt: &mut Statement, params: &serde_json::Value) -> Re
         }
     };
 
-    let mut replacer = StatementReplacer::new(replace_expr, |_: &mut crate::ast::Identifier| {});
-    replacer.visit(stmt);
-
-    let error = error.into_inner();
-    if let Some(err) = error {
-        return Err(err);
-    }
-    Ok(())
+    StatementReplacer::new(replace_expr, |_| {}).visit(stmt);
+    error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -189,6 +198,18 @@ mod tests {
         let result = stmt.to_string();
         assert!(result.contains("42"), "expected 42 in: {result}");
         assert!(result.contains("'hello'"), "expected 'hello' in: {result}");
+    }
+
+    #[test]
+    fn test_positional_placeholders_follow_sql_order() {
+        let mut stmt =
+            parse_stmt("SELECT CASE WHEN ? = 1 THEN ? WHEN ? = 2 THEN ? ELSE 0 END, '?', ?");
+        let params = serde_json::json!([1, 10, 2, 20, 30]);
+        substitute_params(&mut stmt, &params).unwrap();
+        assert_eq!(
+            stmt.to_string(),
+            "SELECT CASE WHEN 1 = 1 THEN 10 WHEN 2 = 2 THEN 20 ELSE 0 END, '?', 30"
+        );
     }
 
     #[test]
