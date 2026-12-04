@@ -1,0 +1,107 @@
+{
+  "module": "QueryQueueAdmission",
+  "constants": {
+    "T": 2,
+    "QT": 2,
+    "MaxTime": 7,
+    "WG": true,
+    "Global": true,
+    "DeadlineBudget": true,
+    "BoundedMutex": true,
+    "CheckRemoved": true
+  },
+  "invariants": [
+    "TypeOK",
+    "NoPanic",
+    "WaitWithinTimeout",
+    "KillNotLost",
+    "EntryOnlyWhileQueued",
+    "NoPermitAfterFailure"
+  ],
+  "matrix": {
+    "WG": [
+      false,
+      true
+    ],
+    "Global": [
+      false,
+      true
+    ],
+    "T": [
+      2,
+      3
+    ],
+    "QT": [
+      1,
+      2,
+      4
+    ]
+  },
+  "cases": {
+    "regression_budget_underflow_panics": {
+      "constants": {
+        "DeadlineBudget": false
+      },
+      "invariants": [
+        "TypeOK",
+        "NoPanic"
+      ],
+      "violation": "NoPanic"
+    },
+    "regression_global_stage_overwaits": {
+      "constants": {
+        "DeadlineBudget": false,
+        "WG": false
+      },
+      "violation": "WaitWithinTimeout"
+    },
+    "regression_unbounded_mutex_wait": {
+      "constants": {
+        "BoundedMutex": false
+      },
+      "violation": "WaitWithinTimeout"
+    },
+    "mutation_no_removed_check": {
+      "constants": {
+        "CheckRemoved": false
+      },
+      "violation": "KillNotLost"
+    },
+    "witness_kill_removes_queued_entry": {
+      "witness": "NeverKillRemovedEntry"
+    },
+    "witness_abort_during_mutex_wait": {
+      "witness": "NeverAbortWhileMutex"
+    },
+    "witness_admitted_at_deadline": {
+      "witness": "NeverAdmittedAfterWait"
+    },
+    "witness_stage_timeout": {
+      "witness": "NeverStageTimeout"
+    }
+  },
+  "scope": [
+    "One queued query B on one node; competing queries and other nodes are the environment: any held semaphore, meta permit or mutex may be released at any tick. The distributed semaphore internals (new_acquired_by_time, retry_timeout re-queue, lease) are one atomic grant; see src/meta/plugins/semaphore for its own protocol.",
+    "Time is integer ticks (T in {2,3}, QT in {1,2,4}, MaxTime 7); B starts at 0 with statement timeout T. query_queued_timeout quota is QT. A tokio timeout polls its inner future first, so a grant at exactly the deadline is admitted (Grant at now = limitAt). The task is polled as soon as the timer fires (no scheduler delay); MaxTime bounds how long an unbounded wait is observed.",
+    "Stages follow acquire_inner: optional workload group (local semaphore, workload mutex, meta semaphore), then warehouse local semaphore, then optional global statement queue (warehouse mutex, meta semaphore). Stage results are grant or timeout; semaphore close errors are not modeled.",
+    "AcquireQueueFuture::poll is split into the is_abort check and inner poll plus remove_entity, so KILL can interleave between them. QueueManager::remove is split into removal under the lock and the later is_abort store plus wake.",
+    "A KILL is one of: session KILL (remove; if it removed nothing, force_kill_query) or KILL by query id (remove, then ctx.kill). One KILL per run. KILL CONNECTION adds a ctx kill after removal and is covered by the query-id shape.",
+    "select(acquire_inner, abort_notify) takes the abort branch only while acquire_inner is suspended (pending stage or mutex wait); dropping it runs PinnedDrop remove_entity and drops held guards.",
+    "Abort before registration is covered because WatchNotify::notified sees an earlier notify_waiters (tokio watch receiver clone keeps the unseen version); not separately modeled.",
+    "Metrics (running/queued gauges) and status strings are not checked. Safety only within these bounds; no liveness or fairness claim."
+  ],
+  "source_map": {
+    "Init,StageStart,Advance": "src/query/service/src/sessions/queue_mgr.rs::QueueManager::acquire_inner, acquire_workload_queue, acquire_warehouse_queue",
+    "Poll1Grant,Poll1Timeout,Poll1Pending,PollCheck,PollInner": "src/query/service/src/sessions/queue_mgr.rs::impl_acquire_queue_future (AcquireQueueFuture::poll), QueueManager::add_entity, remove_entity",
+    "Grant,TimerFires,Tick": "tokio::time::timeout around Semaphore::acquire_owned and MetaStore::new_acquired_by_time (environment)",
+    "MutexAcquired,MutexTimeout": "src/query/service/src/sessions/queue_mgr.rs::acquire_inner (workload_group.mutex.lock_owned), acquire_warehouse_queue (tokio_mutex.lock_owned)",
+    "AbortSelected": "src/query/service/src/sessions/queue_mgr.rs::QueueManager::acquire (select with abort_notify); AcquireQueueFuture PinnedDrop",
+    "KillRemove,KillSetAbort,KillCtx": "src/query/service/src/interpreters/interpreter_kill.rs::KillInterpreter (session branch); src/query/service/src/sessions/session_ctx.rs::SessionContext::force_kill_query_if_id; src/query/service/src/sessions/queue_mgr.rs::QueueManager::remove; src/query/service/src/sessions/query_ctx_shared.rs::QueryContextShared::kill"
+  },
+  "audit": [
+    "qq-01 (current code): WaitWithinTimeout violated whenever a mutex stage exists: lock_owned() is not bounded by the statement timeout, and the holder waits on the meta semaphore while holding it.",
+    "qq-02 (current code with bounded mutex, exploration): NoPanic violated with a workload group: `timeout -= instant.elapsed()` runs twice with total elapsed time, so 2*e1 + g > T underflows Duration; WaitWithinTimeout violated without a workload group because the global stage gets the same `timeout` as the local one, measured from its own start.",
+    "Both confirmed natively: tests/it/sessions/queue_mgr.rs::test_workload_group_timeout_budget_does_not_panic and test_global_queue_mutex_wait_honors_timeout fail on the code before the fix.",
+    "qq-04: widened bounds to T in {2,3}, QT in {1,2,4}, MaxTime 7 after the fix; invariants unchanged."
+  ]
+}
