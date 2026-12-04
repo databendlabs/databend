@@ -44,6 +44,7 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
 use crate::locks::lock_holder::LockHolder;
+use crate::locks::lock_holder::OnLeaseLost;
 use crate::locks::segment_claim::SegmentClaimHolder;
 use crate::locks::table_lock::TableLock;
 use crate::sessions::QueryContext;
@@ -203,9 +204,15 @@ impl CoordinationManager {
         );
         let catalog = ctx.get_catalog(catalog_name).await?;
         let holder = Arc::new(LockHolder::default());
+        // Kill the statement that holds the lock, not whatever its session runs later. Do not look
+        // the query up by id: SessionManager tracks sessions by session id, and not all of them.
+        let on_lease_lost: OnLeaseLost = match ctx.as_any().downcast_ref::<QueryContext>() {
+            Some(query_ctx) => Box::new(query_ctx.weak_killer()),
+            None => Box::new(drop),
+        };
 
         match holder
-            .try_acquire_lock(catalog, req, should_retry, acquire_timeout)
+            .try_acquire_lock(catalog, req, should_retry, acquire_timeout, on_lease_lost)
             .await
         {
             Ok(revision) => {
