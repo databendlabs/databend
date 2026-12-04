@@ -1,0 +1,46 @@
+#################################################################################################################
+# COPY INTO a table whose engine keeps no load history (here MEMORY, the same rule applies to ICEBERG)
+#################################################################################################################
+
+statement ok
+create or replace database test_copy_non_fuse;
+
+statement ok
+use test_copy_non_fuse;
+
+statement ok
+create table t(c int) engine = memory;
+
+# Without load history, files loaded before cannot be skipped, so FORCE is required.
+statement error 1006.*requires FORCE = TRUE
+copy into t from @data/csv/numbers.csv file_format = (type = CSV);
+
+statement error 1006.*requires FORCE = TRUE
+copy into t from @data/csv/numbers.csv file_format = (type = CSV) purge = true;
+
+statement error 1006.*requires FORCE = TRUE
+copy into t from (select $1 from @data/csv/numbers.csv) file_format = (type = CSV);
+
+query ?????
+copy into t from @data/csv/numbers.csv file_format = (type = CSV) force = true;
+----
+csv/numbers.csv 18 0 NULL NULL
+
+query I
+select count(*) from t;
+----
+18
+
+# Each forced COPY loads the file again.
+query ?????
+copy into t from (select $1 from @data/csv/numbers.csv) file_format = (type = CSV) force = true;
+----
+csv/numbers.csv 18 0 NULL NULL
+
+query II
+select count(*), sum(c) from t;
+----
+36 342
+
+statement ok
+drop database test_copy_non_fuse;
