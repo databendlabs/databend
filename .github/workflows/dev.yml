@@ -71,7 +71,7 @@ jobs:
 
   linux:
     needs: changes
-    if: needs.changes.outputs.any_src_changed == 'true' && needs.changes.outputs.hold_ci_reason == ''
+    if: github.head_ref == 'debug/jdbc-txn-conflict' && needs.changes.outputs.hold_ci_reason == ''
     uses: ./.github/workflows/reuse.linux.yml
     secrets: inherit
     with:

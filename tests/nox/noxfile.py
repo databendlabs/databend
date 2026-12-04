@@ -367,8 +367,9 @@ def build_jdbc_testng_suite(test_jar):
         ET.SubElement(run, "exclude", {"name": excluded_group})
 
     classes = ET.SubElement(test, "classes")
-    for class_name in discover_jdbc_test_classes(test_jar):
-        ET.SubElement(classes, "class", {"name": class_name})
+    cls = ET.SubElement(classes, "class", {"name": "com.databend.jdbc.TestTransaction"})
+    methods = ET.SubElement(cls, "methods")
+    ET.SubElement(methods, "include", {"name": "testConflict"})
 
     suite_xml = ET.tostring(suite, encoding="unicode")
     suite_path.write_text(
@@ -407,7 +408,7 @@ def run_jdbc_release_test(session, jdbc_target):
         external=True,
         env=jdbc_target["env"],
         # TestNG returns 2 when tests are only skipped. Keep failures non-zero.
-        success_codes=[0, TESTNG_EXIT_CODE_SKIPPED],
+        success_codes=[0],
     )
 
 
@@ -554,7 +555,9 @@ def java_client(session, driver_version):
         session.log(
             f"running databend-jdbc integration tests from {jdbc_target['resolved_ref']}"
         )
-        run_jdbc_release_test(session, jdbc_target)
+        for attempt in range(1, 101):
+            session.log(f"testConflict attempt {attempt}/100")
+            run_jdbc_release_test(session, jdbc_target)
 
 
 @nox.session
