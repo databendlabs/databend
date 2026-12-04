@@ -73,7 +73,7 @@ pub struct BlockCompactMutator {
     pub partition_key_id: Option<u32>,
     pub virtual_column_layout_policy: VirtualColumnLayoutPolicy,
     /// Named in the error of a missing segment file.
-    pub file_owner: Arc<TableFileOwner>,
+    file_owner: Arc<TableFileOwner>,
 }
 
 impl BlockCompactMutator {
@@ -83,6 +83,7 @@ impl BlockCompactMutator {
         compact_params: CompactOptions,
         operator: Operator,
         cluster_key_info: Option<ClusterKeyInfo>,
+        file_owner: Arc<TableFileOwner>,
     ) -> Self {
         Self {
             ctx,
@@ -93,7 +94,7 @@ impl BlockCompactMutator {
             partition_key_count: 0,
             partition_key_id: None,
             virtual_column_layout_policy: Default::default(),
-            file_owner: Default::default(),
+            file_owner,
         }
     }
 

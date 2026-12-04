@@ -28,11 +28,13 @@ use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberScalar;
+use databend_common_sql::Planner;
 use databend_common_storage::FaultInjection;
 use databend_common_storage::FaultKind;
 use databend_common_storage::FaultOp;
 use databend_common_storage::FaultRule;
 use databend_common_storages_fuse::io::FuseCaches;
+use databend_query::interpreters::InterpreterFactory;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::storages::fuse::FuseTable;
 use databend_query::test_kits::*;
@@ -285,15 +287,58 @@ async fn test_missing_segment_of_transient_table_names_the_cause() -> Result<()>
     for sql in [
         format!("SELECT sum(id) FROM {db}.t_transient WHERE id > 0"),
         format!("REPLACE INTO {db}.t_transient ON (id) VALUES (1)"),
-        format!(
-            "MERGE INTO {db}.t_transient AS t USING (SELECT 1 AS id) AS s ON t.id = s.id \
-             WHEN MATCHED THEN UPDATE SET t.id = s.id"
-        ),
         format!("OPTIMIZE TABLE {db}.t_transient COMPACT SEGMENT"),
         format!("OPTIMIZE TABLE {db}.t_transient COMPACT"),
     ] {
         evict_segments(&table).await?;
         let err = run_with_missing_files(&fixture, &prefix, "_sg", &sql).await;
+        assert_names_transient_table(&err, "Segment file", &db, &prefix);
+    }
+    Ok(())
+}
+
+/// Plans and builds `sql`, then runs its pipeline with reads under this table's `_sg` returning
+/// NotFound: the segments the plan pruned are gone once the pipeline reads them again.
+async fn run_pipeline_with_missing_segments(
+    fixture: &TestFixture,
+    table: &FuseTable,
+    prefix: &str,
+    sql: &str,
+) -> Result<ErrorCode> {
+    let ctx = fixture.new_query_ctx().await?;
+    let (plan, _) = Planner::new(ctx.clone()).plan_sql(sql).await?;
+    let build_res = InterpreterFactory::get(ctx.clone(), &plan)
+        .await?
+        .execute2()
+        .await?;
+    evict_segments(table).await?;
+    let fault = FaultInjection::install(
+        FaultRule::new(FaultOp::Read, format!("{prefix}/_sg/"), FaultKind::NotFound)
+            .in_root(fixture.storage_root()),
+    );
+    let err = execute_pipeline(ctx, build_res)
+        .await
+        .expect_err("the statement must fail");
+    assert!(fault.hits() >= 1, "the fault was never exercised: {err}");
+    fault.remove();
+    Ok(err)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_segment_after_pruning_of_transient_table_names_the_cause() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let (fixture, db, prefix) = setup_transient(2).await?;
+    let table = transient_table(&fixture, &db).await?;
+    // Pruning reads the segments while the pipeline is built; MERGE and DELETE read them
+    // again while the pipeline runs, before the commit.
+    for sql in [
+        format!(
+            "MERGE INTO {db}.t_transient AS t USING (SELECT 1 AS id) AS s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET t.id = s.id"
+        ),
+        format!("DELETE FROM {db}.t_transient WHERE id = 1"),
+    ] {
+        let err = run_pipeline_with_missing_segments(&fixture, &table, &prefix, &sql).await?;
         assert_names_transient_table(&err, "Segment file", &db, &prefix);
     }
     Ok(())

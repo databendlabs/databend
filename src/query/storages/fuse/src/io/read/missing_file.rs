@@ -35,9 +35,10 @@ impl TableFileOwner {
     }
 
     /// Adds the table and the likely cause to `err` if it is `StorageNotFound`. `file_kind`
-    /// names the file, such as "Block file" or "Segment file".
+    /// names the file, such as "Block file" or "Segment file". An owner without a table
+    /// (`Default`) leaves `err` as it is, as it can tell neither the table nor the cause.
     pub fn missing_file_error(&self, file_kind: &str, err: ErrorCode) -> ErrorCode {
-        if err.code() != ErrorCode::STORAGE_NOT_FOUND {
+        if err.code() != ErrorCode::STORAGE_NOT_FOUND || self.desc.is_empty() {
             return err;
         }
         let table = &self.desc;

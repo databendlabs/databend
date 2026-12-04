@@ -83,7 +83,7 @@ pub struct SegmentCompactMutator {
     pub(crate) partition_key_count: usize,
     pub(crate) partition_key_id: Option<u32>,
     /// Named in the error of a missing segment file.
-    pub(crate) file_owner: Arc<TableFileOwner>,
+    file_owner: Arc<TableFileOwner>,
     table_meta_timestamps: TableMetaTimestamps,
 }
 
@@ -95,6 +95,7 @@ impl SegmentCompactMutator {
         operator: Operator,
         cluster_key_info: Option<ClusterKeyInfo>,
         table_meta_timestamps: TableMetaTimestamps,
+        file_owner: Arc<TableFileOwner>,
     ) -> Result<Self> {
         Ok(Self {
             ctx,
@@ -105,7 +106,7 @@ impl SegmentCompactMutator {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
-            file_owner: Default::default(),
+            file_owner,
             table_meta_timestamps,
         })
     }
@@ -140,10 +141,10 @@ impl SegmentCompactMutator {
             &self.location_generator,
             self.table_meta_timestamps,
             self.ctx.cache_policy(),
+            self.file_owner.clone(),
         );
         compactor.partition_key_count = self.partition_key_count;
         compactor.partition_key_id = self.partition_key_id;
-        compactor.file_owner = self.file_owner.clone();
 
         self.compaction = compactor
             .compact(
@@ -205,6 +206,7 @@ impl<'a> SegmentCompactor<'a> {
         location_generator: &'a TableMetaLocationGenerator,
         table_meta_timestamps: TableMetaTimestamps,
         cache_policy: CachePolicy,
+        file_owner: Arc<TableFileOwner>,
     ) -> Self {
         let merge_tasks = MergeTasks {
             operator: operator.clone(),
@@ -223,7 +225,7 @@ impl<'a> SegmentCompactor<'a> {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
-            file_owner: Default::default(),
+            file_owner,
             accumulated_num_blocks: 0,
             num_planned: 0,
             fragmented_segments: vec![],
