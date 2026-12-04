@@ -132,7 +132,6 @@ derive-visitor = { workspace = true }
 dyn-clone = { workspace = true }
 ethnum = { workspace = true }
 fastrace = { workspace = true }
-flatbuffers = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 geo = { workspace = true }

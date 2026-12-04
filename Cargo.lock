@@ -5792,7 +5792,6 @@ dependencies = [
  "dyn-clone",
  "ethnum",
  "fastrace",
- "flatbuffers",
  "futures",
  "futures-util",
  "geo",
