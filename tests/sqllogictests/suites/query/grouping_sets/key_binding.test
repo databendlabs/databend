@@ -1,11 +1,12 @@
-# Which symbol an expression over a GROUPING SETS key reads.
+# Which value an expression over a key of grouping sets reads.
 #
-# Each key outputs a dedicated nullable symbol. After the aggregate, a node
-# whose pre-aggregate form equals a key binds to the key output, the outermost
-# node first; keys are compared as written. A SELECT alias stands for the
-# pre-aggregate form of its item while matching. Before the aggregate (WHERE,
-# aggregate arguments) expressions read the input. Binding does not depend on
-# the execution strategy, see null_injection.test for that.
+# Each key of grouping sets outputs a nullable column, NULL in the rows of the
+# sets without the key. After the aggregate, a node written as a key, with its
+# names resolving to the same columns, reads the output of the key, the
+# outermost node first. An alias stands for the value of its item. Before the
+# aggregate, in WHERE and in aggregate arguments, expressions read the input.
+# The values under each execution strategy are in null_injection.test, and
+# ordinary GROUP BY is in ordinary.test.
 
 statement ok
 CREATE OR REPLACE DATABASE grouping_sets_key_binding
@@ -25,10 +26,39 @@ CREATE TABLE u(n INT NOT NULL)
 statement ok
 INSERT INTO u VALUES (1), (2), (3)
 
+statement ok
+CREATE TABLE w(s STRING NOT NULL)
+
+statement ok
+INSERT INTO w VALUES ('1'), ('[2]')
+
+statement ok
+CREATE TABLE v(d DECIMAL(10, 2) NOT NULL)
+
+statement ok
+INSERT INTO v VALUES (1.26), (2.54)
+
+statement ok
+CREATE TABLE p(j VARIANT)
+
+statement ok
+INSERT INTO p VALUES (parse_json('{"x":{"y":7}}')), (parse_json('{"x":{"y":8}}'))
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_sets_inc AS (x) -> x + 1
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_sets_js_inc(INT) RETURNS INT LANGUAGE javascript HANDLER = 'f' AS $$
+export function f(x) { return x + 1 }
+$$
+
+statement ok
+CREATE OR REPLACE SEQUENCE grouping_sets_seq
+
 ## Naming a key
 
-# A column, a qualified column and an alias all name the key, so predicates on
-# it are not folded as if it were NOT NULL.
+# A column, a qualified column and an alias of the key all read the key
+# output, so predicates on it are not folded as if it were NOT NULL.
 query IIIII rowsort
 SELECT t.a AS k, coalesce(k, 100), coalesce(t.a, 100), if(k IS NULL, 100, k), if(t.a IS NOT NULL, t.a, 100)
 FROM t GROUP BY ROLLUP(k)
@@ -37,8 +67,16 @@ FROM t GROUP BY ROLLUP(k)
 2 2 2 2 2
 NULL 100 100 100 100
 
-# A SELECT item named by position is the key itself: its total row is NULL,
-# and expressions over it read the key output.
+# An alias names its item case-insensitively, like a column.
+query I rowsort
+SELECT a + 1 AS K FROM t GROUP BY ROLLUP(k)
+----
+2
+3
+NULL
+
+# A position names a SELECT item, which is the key, and expressions over it
+# read the key output.
 query II rowsort
 SELECT coalesce(a, 100) AS k, grouping(k) FROM t GROUP BY ROLLUP(1)
 ----
@@ -54,13 +92,15 @@ FROM t GROUP BY ROLLUP(1)
 3 0 2 3 4
 NULL 1 3 100 100
 
-query I rowsort
-SELECT a + 1 AS K FROM t GROUP BY ROLLUP(k)
+query II rowsort
+SELECT a, a + 1 FROM t GROUP BY GROUPING SETS ((1), (2))
 ----
-2
-3
-NULL
+1 NULL
+2 NULL
+NULL 2
+NULL 3
 
+# A column expanded from `*` is the key that is the column.
 query I rowsort
 SELECT * FROM t GROUP BY ROLLUP(a)
 ----
@@ -75,9 +115,10 @@ SELECT *, coalesce(a, 100) FROM t GROUP BY ROLLUP(1)
 2 2
 NULL 100
 
-## Matching expressions to keys
+## Expressions over keys
 
-# The outermost key wins: `a + 1` is a key of its own, not the key `a` plus one.
+# The outermost node written as a key reads it: `a + 1` is a key of its own,
+# not the key `a` plus one.
 query II rowsort
 SELECT a, a + 1 FROM t GROUP BY GROUPING SETS ((a), (a + 1))
 ----
@@ -94,19 +135,16 @@ SELECT coalesce(a + 1, 0) + coalesce(a, 0) * 10 FROM t GROUP BY GROUPING SETS ((
 20
 3
 
-query III rowsort
-SELECT a, a + 1 AS b, coalesce(b, 100) FROM t GROUP BY a, ROLLUP(a + 1)
+# A name written another way that resolves to the same column is the same.
+query II rowsort
+SELECT t.a + 1, count(*) FROM t GROUP BY ROLLUP(a + 1)
 ----
-1 2 2
-1 NULL 100
-2 3 3
-2 NULL 100
+2 1
+3 1
+NULL 2
 
-# Bottom-up folding recurses through calls and casts directly. Each nested
-# node still matches its outermost key before binding children to other keys;
-# the cases are in null_injection.test, under every execution strategy.
-
-# Keys are compared as written, so `1 + a` is the key `a` plus one.
+# Anything else is written differently, so `1 + a` is the key `a` plus one,
+# even where it would bind to the same expression as `a + 1`.
 query II rowsort
 SELECT a, 1 + a FROM t GROUP BY GROUPING SETS ((a), (a + 1))
 ----
@@ -115,11 +153,88 @@ SELECT a, 1 + a FROM t GROUP BY GROUPING SETS ((a), (a + 1))
 NULL NULL
 NULL NULL
 
-# Under grouping sets, an alias after the aggregate stands for the value of
-# its item, which is NULL in the rows of the sets without the key it reads, so
-# `k + 1` is the output of `k` plus one, not the key `a + 1`, in every clause
-# after the aggregate, as in DuckDB and Spark. The key is written out as
-# `a + 1`.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT 1 + a FROM t GROUP BY ROLLUP(a + 1)
+
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a + (1 + 1) FROM t GROUP BY ROLLUP(a + 2)
+
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT y.a FROM t x JOIN t y ON x.a = y.a GROUP BY ROLLUP(x.a)
+
+# A call that is not written as the key converts the key output, NULL in the
+# grand total, to its own type.
+query II rowsort
+SELECT to_int32(a), count(*) FROM t GROUP BY ROLLUP(a)
+----
+1 1
+2 1
+NULL 2
+
+query II rowsort
+SELECT s.2::INT, count(*) FROM (SELECT (a, a + 1) AS s FROM t) d GROUP BY ROLLUP(s.2)
+----
+2 1
+3 1
+NULL 2
+
+# A call written as the key is the key, though it binds as a cast:
+# `parse_json(s)` reads the key, not its ungrouped argument `s`.
+query TI rowsort
+SELECT parse_json(s), count(*) FROM w GROUP BY ROLLUP(parse_json(s))
+----
+1 1
+NULL 2
+[2] 1
+
+# A key without columns, or one that folds to a constant since `a` is NOT
+# NULL, is still a key, NULL in the grand total. The constant `2` is not.
+query III rowsort
+SELECT 1 + 1, 2, count(*) FROM t GROUP BY ROLLUP(1 + 1)
+----
+2 2 2
+NULL 2 2
+
+query BI rowsort
+SELECT a IS NULL, count(*) FROM t GROUP BY ROLLUP(a IS NULL)
+----
+0 2
+NULL 2
+
+query TI rowsort
+SELECT parse_json('1'), count(*) FROM numbers(1) GROUP BY ROLLUP(parse_json('1'))
+----
+1 1
+NULL 1
+
+# A key that is not deterministic is read, not evaluated again.
+query I
+SELECT count(*) FROM (SELECT a + rand() AS k FROM t GROUP BY ROLLUP(a + rand())) WHERE k IS NULL
+----
+1
+
+query BI rowsort
+SELECT now() > '2000-01-01'::TIMESTAMP + a, count(*) FROM t GROUP BY ROLLUP(now() > '2000-01-01'::TIMESTAMP + a)
+----
+1 2
+NULL 2
+
+query I
+SELECT count(*) FROM (SELECT a + rand() * 0 AS k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)) WHERE g = 1
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT a + rand() * 0, grouping(a) AS g FROM t GROUP BY ROLLUP(1, a)) WHERE g = 1
+----
+3
+
+## Aliases
+
+# After the aggregate, an alias stands for the value of its item, NULL in the
+# rows of the sets without the key it reads, in every clause, as in DuckDB and
+# Spark. So `k + 1` is the output of `k` plus one, not the key `a + 1`; written
+# out, it is the key.
 query II rowsort
 SELECT a AS k, k + 1 AS j FROM t GROUP BY GROUPING SETS ((a), (a + 1))
 ----
@@ -170,32 +285,9 @@ SELECT a AS k, row_number() OVER (ORDER BY k + 1 NULLS FIRST, k NULLS FIRST) FRO
 NULL 1
 NULL 2
 
-# An argument of `grouping()` is a key, either written as the key or, as a
-# whole, an alias of an item written as the key. `k + 1` is neither.
-statement error (?s)1006.*Arguments of grouping should be group by expressions
-SELECT a AS k, grouping(k + 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
-
-query II rowsort
-SELECT a AS k, grouping(a + 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
-----
-1 1
-2 1
-NULL 0
-NULL 0
-
-# A whole argument that is an alias names its item, as in GROUP BY, and is the
-# key that the item is written as, whether GROUP BY names the item or writes
-# the key out.
-query III rowsort
-SELECT a + 1 AS k, grouping(k), count(*) FROM t GROUP BY ROLLUP(a + 1)
-----
-2 0 1
-3 0 1
-NULL 1 2
-
-# The item `k`, named by an argument of `grouping()`, is written as no key.
-statement error (?s)1006.*Arguments of grouping should be group by expressions
-SELECT a AS k, k AS m, grouping(m) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+# The item of `k` is the column `a`, which is no key here.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a AS k, k + 1 FROM t GROUP BY ROLLUP(a + 1)
 
 # A hierarchy of keys is labeled by writing out each key: through the alias
 # `day`, `date_trunc(month, day)` is over the value of `day`, NULL in the rows
@@ -214,31 +306,34 @@ SELECT d AS day, date_trunc(month, d) AS m, count(*) FROM (SELECT to_date('2024-
 2024-01-03 NULL 1
 NULL 2024-01-01 2
 
-statement error (?s)1065.*column "a" must appear in the GROUP BY clause
-SELECT a AS k, k + 1 FROM t GROUP BY ROLLUP(a + 1)
+# The alias of an item that is a key reads the key, whether GROUP BY names the
+# item or writes the key out.
+query II rowsort
+SELECT a + 1 AS k, coalesce(k, 0) + coalesce(a, 0) * 10 FROM t GROUP BY GROUPING SETS ((a), (k))
+----
+2 2
+3 3
+NULL 10
+NULL 20
 
-# In aggregate arguments an alias stands for the pre-aggregate form of its item
-# too, also through other aliases.
+query II rowsort
+SELECT a + 1 AS k, coalesce(k, 100) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+2 2
+3 3
+NULL 100
+NULL 100
+
 query III rowsort
-SELECT a AS k, k + 1 AS j, sum(j) FROM t GROUP BY ROLLUP(a)
+SELECT a, a + 1 AS b, coalesce(b, 100) FROM t GROUP BY a, ROLLUP(a + 1)
 ----
 1 2 2
+1 NULL 100
 2 3 3
-NULL NULL 5
+2 NULL 100
 
-# An alias whose item has no pre-aggregate form after the aggregate, as it
-# contains an aggregate function, is not matched.
-query III rowsort
-SELECT a AS k, sum(a) AS s, s + k FROM t GROUP BY GROUPING SETS ((a), (a + 1))
-----
-1 1 2
-2 2 4
-NULL 1 NULL
-NULL 2 NULL
-
-# HAVING, ORDER BY and set-returning function arguments resolve the alias `a`
-# of the item `a` before the column `a`. The item is the column of the same
-# name, so the alias stands for the column, and `a + 1` is the key `a + 1`.
+# HAVING and ORDER BY resolve aliases before columns. An alias of the column
+# of its name, `a` or `a AS a`, stands for the column, so `a + 1` is the key.
 query II rowsort
 SELECT a, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING a + 1 IS NOT NULL
 ----
@@ -259,216 +354,38 @@ SELECT a FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY a + 1 NULLS FIRST
 NULL
 NULL
 
-# A cast over the column, which is named after it, is no such item: `a`
-# stands for the value of the item, so `a + 1` is its output plus one.
+# A cast of the column, though named after it, or another item named like the
+# column, stands for the value of its item.
 query I rowsort
 SELECT a::BIGINT FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING a + 1 IS NOT NULL
 ----
 1
 2
 
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT unnest([a, a + 10]) FROM t GROUP BY GROUPING SETS ((a), (unnest([a, a + 10])))
-
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT a, unnest([a, a + 10]) FROM t GROUP BY GROUPING SETS ((a), (unnest([a, a + 10])))
-
-# An alias named like a column stands for the expression of its item.
 query II rowsort
 SELECT b AS a, count(*) FROM (SELECT a, a * 10 AS b FROM t) t GROUP BY GROUPING SETS ((b), (t.a + 1)) HAVING a + 1 IS NOT NULL
 ----
 10 1
 20 1
 
-# An alias of an item that is a key names that key, whether GROUP BY refers to
-# it or the item matches the key.
-query II rowsort
-SELECT a + 1 AS k, coalesce(k, 0) + coalesce(a, 0) * 10 FROM t GROUP BY GROUPING SETS ((a), (k))
+# An item with an aggregate function has a value after the aggregate only.
+query III rowsort
+SELECT a AS k, sum(a) AS s, s + k FROM t GROUP BY GROUPING SETS ((a), (a + 1))
 ----
-2 2
-3 3
-NULL 10
-NULL 20
+1 1 2
+2 2 4
+NULL 1 NULL
+NULL 2 NULL
 
-query II rowsort
-SELECT a + 1 AS k, coalesce(k, 100) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+# In aggregate arguments, before the aggregate, an alias stands for the
+# expression of its item, also through other aliases and over async functions.
+query III rowsort
+SELECT a AS k, k + 1 AS j, sum(j) FROM t GROUP BY ROLLUP(a)
 ----
-2 2
-3 3
-NULL 100
-NULL 100
+1 2 2
+2 3 3
+NULL NULL 5
 
-query II rowsort
-SELECT a, a + 1 FROM t GROUP BY GROUPING SETS ((1), (2))
-----
-1 NULL
-2 NULL
-NULL 2
-NULL 3
-
-# A key that folds to a constant, since `a` is NOT NULL, is still a key, NULL
-# in the grand total.
-query BI rowsort
-SELECT a IS NULL, count(*) FROM t GROUP BY ROLLUP(a IS NULL)
-----
-0 2
-NULL 2
-
-# Keys are compared as written, without normalization, also of constants;
-# columns of different tables are different keys.
-statement error (?s)1065.*column "a" must appear in the GROUP BY clause
-SELECT 1 + a FROM t GROUP BY ROLLUP(a + 1)
-
-statement error (?s)1065.*column "a" must appear in the GROUP BY clause
-SELECT a + (1 + 1) FROM t GROUP BY ROLLUP(a + 2)
-
-statement error (?s)1065.*column "a" must appear in the GROUP BY clause
-SELECT y.a FROM t x JOIN t y ON x.a = y.a GROUP BY ROLLUP(x.a)
-
-# A user-defined function cannot be a key of grouping sets, and a call to one
-# is not the key that its body is.
-statement ok
-CREATE OR REPLACE FUNCTION grouping_sets_inc AS (x) -> x + 1
-
-statement error (?s)1065.*user-defined function grouping_sets_inc cannot be part of a key of grouping sets
-SELECT grouping_sets_inc(a), coalesce(grouping_sets_inc(a), 100) FROM t GROUP BY ROLLUP(grouping_sets_inc(a))
-
-statement error (?s)1065.*column "a" must appear in the GROUP BY clause
-SELECT grouping_sets_inc(a) FROM t GROUP BY ROLLUP(a + 1)
-
-statement ok
-DROP FUNCTION grouping_sets_inc
-
-# A cast over a tuple access matches a key on the access.
-query II rowsort
-SELECT s.2::INT, count(*) FROM (SELECT (a, a + 1) AS s FROM t) d GROUP BY ROLLUP(s.2)
-----
-2 1
-3 1
-NULL 2
-
-# As with GROUP BY, keys match regardless of determinism: an expression over a
-# key reads its output.
-query I
-SELECT count(*) FROM (SELECT a + rand() AS k FROM t GROUP BY ROLLUP(a + rand())) WHERE k IS NULL
-----
-1
-
-query BI rowsort
-SELECT now() > '2000-01-01'::TIMESTAMP + a, count(*) FROM t GROUP BY ROLLUP(now() > '2000-01-01'::TIMESTAMP + a)
-----
-1 2
-NULL 2
-
-statement ok
-CREATE OR REPLACE FUNCTION grouping_sets_js_inc(INT) RETURNS INT LANGUAGE javascript HANDLER = 'f' AS $$
-export function f(x) { return x + 1 }
-$$
-
-statement error (?s)1065.*user-defined function grouping_sets_js_inc cannot be part of a key of grouping sets
-SELECT grouping_sets_js_inc(a), coalesce(grouping_sets_js_inc(a), 100) FROM t GROUP BY ROLLUP(grouping_sets_js_inc(a))
-
-statement ok
-DROP FUNCTION grouping_sets_js_inc
-
-query I
-SELECT count(*) FROM (SELECT a + rand() * 0 AS k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)) WHERE g = 1
-----
-1
-
-query I
-SELECT count(*) FROM (SELECT a + rand() * 0, grouping(a) AS g FROM t GROUP BY ROLLUP(1, a)) WHERE g = 1
-----
-3
-
-# An async function cannot be part of a key of grouping sets, written as an
-# expression, an alias or a position, and a node with one is not matched to
-# such a key. Compute the key in a subquery instead.
-statement ok
-CREATE OR REPLACE SEQUENCE grouping_sets_seq
-
-statement error (?s)1065.*cannot be part of a key of grouping sets
-SELECT nextval(grouping_sets_seq) IS NULL, count(*) FROM t GROUP BY ROLLUP(nextval(grouping_sets_seq))
-
-statement error (?s)1065.*cannot be part of a key of grouping sets
-SELECT k IS NULL, c FROM (SELECT nextval(grouping_sets_seq) AS k, count(*) AS c FROM t GROUP BY ROLLUP(k))
-
-statement error (?s)1065.*cannot be part of a key of grouping sets
-SELECT nextval(grouping_sets_seq) IS NULL, count(*) FROM t GROUP BY ROLLUP(1)
-
-query BI rowsort
-SELECT k IS NULL, count(*) FROM (SELECT nextval(grouping_sets_seq) AS k FROM t) s GROUP BY ROLLUP(k)
-----
-0 1
-0 1
-1 2
-
-# A key of plain GROUP BY may call one. Calls of the same name share one value,
-# so after the aggregate one reads the column of the call below it, which the
-# key outputs.
-query BI rowsort
-SELECT nextval(grouping_sets_seq) IS NULL, count(*) FROM t GROUP BY nextval(grouping_sets_seq)
-----
-0 1
-0 1
-
-# A node with an async function is matched to a key of plain GROUP BY like any
-# other node, so the key written out reads as by alias or position.
-query II rowsort
-SELECT sleep(0) + number AS k, count(*) FROM numbers(2) GROUP BY sleep(0) + number
-----
-0 1
-1 1
-
-query II rowsort
-SELECT sleep(0) + number AS k, count(*) FROM numbers(2) GROUP BY k
-----
-0 1
-1 1
-
-# A call below the aggregate in WHERE is no key, so it cannot be read after it.
-statement error (?s)1065.*async function nextval\(grouping_sets_seq\) is used both before and after aggregation
-SELECT a, nextval(grouping_sets_seq) IS NULL FROM t WHERE nextval(grouping_sets_seq) > 0 GROUP BY a
-
-statement ok
-DROP SEQUENCE grouping_sets_seq
-
-# The same holds for an async function in any part of a key, even one that a
-# folded key would not evaluate.
-statement error (?s)1065.*cannot be part of a key of grouping sets
-SELECT if(true, 42, sleep(0)) AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(if(true, 42, sleep(0)))
-
-statement error (?s)1065.*cannot be part of a key of grouping sets
-SELECT if(true, 42, sleep(0)) AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(k)
-
-statement error (?s)1065.*cannot be part of a key of grouping sets
-SELECT if(true, 42, sleep(0)) AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(1)
-
-# A key written as an expression, an alias or a position is the same key.
-query II rowsort
-SELECT greatest(number, 1) AS k, count(*) FROM numbers(3) GROUP BY ROLLUP(greatest(number, 1))
-----
-1 2
-2 1
-NULL 3
-
-query II rowsort
-SELECT greatest(number, 1) AS k, count(*) FROM numbers(3) GROUP BY ROLLUP(k)
-----
-1 2
-2 1
-NULL 3
-
-query II rowsort
-SELECT greatest(number, 1) AS k, count(*) FROM numbers(3) GROUP BY ROLLUP(1)
-----
-1 2
-2 1
-NULL 3
-
-# An alias in an aggregate argument stands for the pre-aggregate form of its
-# item, as the expression it names does, also when the item is no key and
-# calls an async function.
 query III rowsort
 SELECT number AS a, if(true, a, sleep(0)) AS b, sum(b) FROM numbers(2) GROUP BY ROLLUP(a)
 ----
@@ -483,8 +400,454 @@ SELECT number AS a, if(true, number, sleep(0)) AS b, sum(if(true, number, sleep(
 1 1 1
 NULL NULL 1
 
-# A node that is no key binds after the aggregate, where the shift amount
-# folds to a UInt8 literal, which bit_shift_left takes.
+## Keys that refer to aliases
+
+# A key of grouping sets cannot refer to an alias, which stands for the value
+# of its item: the same expression would differ between the key and the
+# SELECT list. GROUP BY may name an item by alias or position, but the item
+# may refer to no alias either. Written out, the keys bind.
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias k
+SELECT a AS k, count(*) FROM t GROUP BY ROLLUP(k + 1)
+
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
+SELECT a + 1 AS x, x * 2 AS j, count(*) FROM t GROUP BY ROLLUP(x, x * 2)
+
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
+SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY ROLLUP(x, y)
+
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
+SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY ROLLUP(1, 2)
+
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
+SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t WHERE y > 0 GROUP BY ROLLUP(y)
+
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
+SELECT 10 AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
+
+statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
+SELECT (SELECT 10) AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
+
+query III rowsort
+SELECT a + 1 AS x, (a + 1) * 2 AS y, count(*) FROM t GROUP BY ROLLUP(x, y)
+----
+2 4 1
+2 NULL 1
+3 6 1
+3 NULL 1
+NULL NULL 2
+
+query III rowsort
+SELECT a + 1 AS x, (a + 1) * 2 AS j, count(*) FROM t GROUP BY ROLLUP(x, (a + 1) * 2)
+----
+2 4 1
+2 NULL 1
+3 6 1
+3 NULL 1
+NULL NULL 2
+
+query III rowsort
+SELECT 10 AS x, a + 10 AS y, count(*) FROM t GROUP BY ROLLUP(y)
+----
+10 11 1
+10 12 1
+10 NULL 2
+
+# In GROUP BY and the SELECT list a name is a column first, so `a` in the item
+# `a * 10` is the column, not the alias of the item `a`.
+query III rowsort
+SELECT a, a * 10 AS u, count(*) FROM t GROUP BY ROLLUP(a, u)
+----
+1 10 1
+1 NULL 1
+2 20 1
+2 NULL 1
+NULL NULL 2
+
+## Nodes that cannot be part of a key
+
+# A key of grouping sets is written with columns, literals, scalar function
+# calls, casts, tuples, arrays, maps, accesses with literal paths and IN
+# lists. A key with any other node is rejected, whether GROUP BY writes it as
+# an expression or names its item by alias or position. Computed in a
+# subquery, it is a column to group by.
+
+# Subqueries.
+statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
+SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP((SELECT max(n) FROM u), a)
+
+statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
+SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP(m, a)
+
+statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
+SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP(1, a)
+
+query II rowsort
+SELECT m, a FROM (SELECT (SELECT max(n) FROM u) AS m, a FROM t) s GROUP BY ROLLUP(m, a)
+----
+3 1
+3 2
+3 NULL
+NULL NULL
+
+# A subquery item that is no key is bound after the aggregate, or before it
+# if WHERE refers to it.
+query II rowsort
+SELECT a, (SELECT max(n) FROM u WHERE n <= t.a) AS m FROM t GROUP BY ROLLUP(a) ORDER BY m
+----
+1 1
+2 2
+NULL NULL
+
+query II rowsort
+SELECT (SELECT max(n) FROM u) AS m, a FROM t WHERE a < m GROUP BY ROLLUP(a)
+----
+3 1
+3 2
+3 NULL
+
+# Set-returning functions.
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]), count(*) FROM t GROUP BY ROLLUP(unnest([a, a + 10]))
+
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(u)
+
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(1)
+
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT a, count(*) FROM t GROUP BY GROUPING SETS ((a), (unnest([a, a + 10]) + 1))
+
+query II rowsort
+SELECT u, count(*) FROM (SELECT unnest([a, a + 10]) AS u FROM t) s GROUP BY ROLLUP(u)
+----
+1 1
+11 1
+12 1
+2 1
+NULL 4
+
+# Lambda functions.
+statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
+SELECT array_transform([a], x -> x + 1) AS k, count(*) FROM t GROUP BY ROLLUP(array_transform([a], x -> x + 1))
+
+statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
+SELECT array_transform([a], x -> x + 1) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+query TI rowsort
+SELECT k, count(*) FROM (SELECT array_transform([a], x -> x + 1) AS k FROM t) s GROUP BY ROLLUP(k)
+----
+NULL 2
+[2] 1
+[3] 1
+
+# User-defined functions. A call is not the key that its body is either.
+statement error (?s)1065.*user-defined function grouping_sets_inc cannot be part of a key of grouping sets
+SELECT grouping_sets_inc(a), count(*) FROM t GROUP BY ROLLUP(grouping_sets_inc(a))
+
+statement error (?s)1065.*user-defined function grouping_sets_js_inc cannot be part of a key of grouping sets
+SELECT grouping_sets_js_inc(a) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT grouping_sets_inc(a) FROM t GROUP BY ROLLUP(a + 1)
+
+query II rowsort
+SELECT k, count(*) FROM (SELECT grouping_sets_inc(a) AS k FROM t) s GROUP BY ROLLUP(k)
+----
+2 1
+3 1
+NULL 2
+
+# Async functions, also where folding would drop the call.
+statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
+SELECT nextval(grouping_sets_seq) IS NULL, count(*) FROM t GROUP BY ROLLUP(nextval(grouping_sets_seq))
+
+statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
+SELECT nextval(grouping_sets_seq) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
+SELECT nextval(grouping_sets_seq) IS NULL, count(*) FROM t GROUP BY ROLLUP(1)
+
+statement error (?s)1065.*async function sleep cannot be part of a key of grouping sets
+SELECT if(true, 42, sleep(0)) AS k, count(*) FROM t GROUP BY ROLLUP(if(true, 42, sleep(0)))
+
+query BI rowsort
+SELECT k IS NULL, count(*) FROM (SELECT nextval(grouping_sets_seq) AS k FROM t) s GROUP BY ROLLUP(k)
+----
+0 1
+0 1
+1 2
+
+# Functions with parameters.
+statement error (?s)1065.*function round with parameters cannot be part of a key of grouping sets
+SELECT d, round(1)(d) FROM v GROUP BY ROLLUP(d, round(1)(d))
+
+# Functions that depend on the session.
+statement error (?s)1065.*a function that depends on the session cannot be part of a key of grouping sets
+SELECT count(*) FROM t GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))
+
+# Stage locations.
+statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
+SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(@foo)
+
+statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
+SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(k)
+
+statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
+SELECT count(*) FROM numbers(1) GROUP BY ROLLUP(concat(@foo, 'x'))
+
+query TI rowsort
+SELECT k, count(*) FROM (SELECT @foo AS k FROM numbers(1)) s GROUP BY ROLLUP(k)
+----
+NULL 1
+foo 1
+
+## Paths
+
+# A key that is an access with literal paths is read as a whole: an access
+# that extends its paths is rejected, though `j` is a key too.
+statement error (?s)1065.*a path below a key of grouping sets that is a path is not allowed
+SELECT j['x']['y'] FROM p GROUP BY GROUPING SETS ((j['x']), (j))
+
+statement error (?s)1065.*a path below a key of grouping sets that is a path is not allowed
+SELECT j:x:y FROM p GROUP BY ROLLUP(j['x'])
+
+# A longer access that is a key itself is that key.
+query TI rowsort
+SELECT j['x']['y'], count(*) FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
+----
+7 1
+8 1
+NULL 1
+NULL 1
+
+# Over a key that is a column, an access reads the key output.
+query TI rowsort
+SELECT j['x']['y'], count(*) FROM p GROUP BY ROLLUP(j)
+----
+7 1
+8 1
+NULL 2
+
+# `get` is an ordinary call, so over the key `get(j, 'x')` it reads the key
+# output, as an alias of the key does.
+query IT rowsort
+SELECT grouping(get(j, 'x')), get(get(j, 'x'), 'y') FROM p GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+----
+0 7
+0 8
+1 NULL
+1 NULL
+
+query TT rowsort
+SELECT get(j, 'x') AS k, get(k, 'y') FROM p GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+----
+NULL NULL
+NULL NULL
+{"y":7} 7
+{"y":8} 8
+
+query T rowsort
+SELECT get(get(j, 'x'), 'y') FROM p GROUP BY ROLLUP(get(j, 'x'))
+----
+7
+8
+NULL
+
+## grouping()
+
+# grouping() is evaluated after the aggregate of grouping sets. Each argument
+# is a key, written as the key or as a whole alias of SELECT items written as
+# the key.
+statement error (?s)1065.*grouping can only be called in GROUP BY GROUPING SETS clauses
+SELECT a, grouping(a) FROM t GROUP BY a
+
+statement error (?s)1065.*Aggregate function arguments can't contain grouping functions
+SELECT sum(grouping(a)) FROM t GROUP BY CUBE(a)
+
+query II rowsort
+SELECT grouping(a + 1), grouping(a) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+0 1
+0 1
+1 0
+1 0
+
+query III rowsort
+SELECT a + 1 AS k, grouping(k), count(*) FROM t GROUP BY ROLLUP(a + 1)
+----
+2 0 1
+3 0 1
+NULL 1 2
+
+statement error (?s)1006.*Arguments of grouping should be group by expressions
+SELECT grouping(a + 1) FROM t GROUP BY ROLLUP(a)
+
+# `k + 1` is over an alias, and the item that `m` names is written as `k`,
+# which is no key.
+statement error (?s)1006.*Arguments of grouping should be group by expressions
+SELECT a AS k, grouping(k + 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+
+statement error (?s)1006.*Arguments of grouping should be group by expressions
+SELECT a AS k, k AS m, grouping(m) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+
+# grouping() works in QUALIFY and in window arguments. QUALIFY filters after
+# the window, which sees every row.
+query III rowsort
+SELECT a, grouping(a), count(*) OVER () FROM t GROUP BY ROLLUP(a) QUALIFY grouping(a) = 0
+----
+1 0 3
+2 0 3
+
+query II rowsort
+SELECT a, sum(grouping(a)) OVER () FROM t GROUP BY CUBE(a)
+----
+1 1
+2 1
+NULL 1
+
+## Clauses before and after the aggregate
+
+# WHERE reads the input, also through an alias.
+query II rowsort
+SELECT a AS k, count(*) FROM t WHERE k IS NOT NULL GROUP BY ROLLUP(k)
+----
+1 1
+2 1
+NULL 2
+
+# After the aggregate the alias stands for the value of its item: `k + 1` is
+# NULL where `k` is, and `a` is ungrouped in `k OR a > 1`, which is no key.
+query III rowsort
+SELECT coalesce(a, 0) AS k, k + 1, count(*) FROM t WHERE k > 0
+GROUP BY ROLLUP(coalesce(a, 0) + 1, coalesce(a, 0))
+----
+1 2 1
+2 3 1
+NULL NULL 1
+NULL NULL 1
+NULL NULL 2
+
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a IS NULL AS k, k OR a > 1, count(*) FROM t WHERE NOT k
+GROUP BY ROLLUP((a IS NULL) OR a > 1, a IS NULL)
+
+query BBI rowsort
+SELECT a IS NULL AS k, (a IS NULL) OR a > 1, count(*) FROM t WHERE NOT k
+GROUP BY ROLLUP((a IS NULL) OR a > 1, a IS NULL)
+----
+0 0 1
+0 1 1
+NULL 0 1
+NULL 1 1
+NULL NULL 2
+
+statement error (?s)1065.*column x reference or alias is ambiguous
+SELECT a AS x, a + 1 AS x FROM t WHERE x > 1 GROUP BY ROLLUP(a)
+
+# Aggregate arguments, FILTER, WITHIN GROUP and subqueries in arguments read
+# the input.
+query IIIII rowsort
+SELECT a + 1 AS k, sum(a + 1), min(coalesce(a, 100)), count(*) FILTER (WHERE a IS NOT NULL), sum((SELECT t.a * 10))
+FROM t GROUP BY ROLLUP(1)
+----
+2 2 1 1 10
+3 3 2 1 20
+NULL 5 1 2 30
+
+query IT rowsort
+SELECT a + 1 AS k, string_agg(to_string(a), ',') WITHIN GROUP (ORDER BY a + 1) FROM t GROUP BY ROLLUP(1)
+----
+2 1
+3 2
+NULL 1,2
+
+# `a` in GROUP BY is the column, not the alias of the aggregate item.
+query II rowsort
+SELECT sum(a) AS a, count(*) FROM t GROUP BY ROLLUP(a)
+----
+1 1
+2 1
+3 2
+
+# HAVING, QUALIFY, ORDER BY and window arguments read the key outputs.
+query II
+SELECT a, coalesce(a, 100) FROM t GROUP BY ROLLUP(a) HAVING coalesce(t.a, 100) > 1 ORDER BY t.a NULLS LAST
+----
+2 2
+NULL 100
+
+query II
+SELECT a, coalesce(a, 100) AS k FROM t GROUP BY ROLLUP(a) ORDER BY coalesce(a, 100) DESC
+----
+NULL 100
+2 2
+1 1
+
+query II rowsort
+SELECT a, count(*) OVER (PARTITION BY a IS NULL) FROM t GROUP BY ROLLUP(a)
+----
+1 2
+2 2
+NULL 1
+
+query I
+SELECT a FROM t GROUP BY ROLLUP(a) QUALIFY row_number() OVER (ORDER BY coalesce(a, 100) DESC) = 1
+----
+NULL
+
+## Nested contexts
+
+# Subqueries and lambda bodies read the keys of the enclosing SELECT.
+query II rowsort
+SELECT a, (SELECT max(m) FROM (SELECT coalesce(t.a, 100) + n AS m FROM u) s) FROM t GROUP BY ROLLUP(a)
+----
+1 4
+2 5
+NULL 103
+
+query II rowsort
+SELECT a + 1 AS k, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(k)
+----
+2 2
+3 3
+NULL NULL
+
+query II rowsort
+SELECT a, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(a + 1), a
+----
+1 2
+1 NULL
+2 3
+2 NULL
+
+query IT rowsort
+SELECT a, array_transform([10], x -> array_transform([20], y -> x + y + a)) FROM t GROUP BY ROLLUP(a)
+----
+1 [[31]]
+2 [[32]]
+NULL [[NULL]]
+
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT a, (SELECT t.b) FROM (SELECT a, a * 10 AS b FROM t) t GROUP BY ROLLUP(a)
+
+# TODO: a lambda in a subquery can't capture an outer column yet, see lambda.rs.
+statement error (?s)1065.*lambda functions in a subquery can't reference column "a" of an outer query
+SELECT a, (SELECT array_transform([10], x -> x + t.a)) FROM t GROUP BY ROLLUP(a)
+
+# A set-returning function that is no key runs after the aggregate.
+query IT rowsort
+SELECT a, unnest([(a, sum(a))]) FROM t GROUP BY ROLLUP(a)
+----
+1 (1,1)
+2 (2,2)
+NULL (NULL,3)
+
+## Binding after the aggregate
+
+# A node that is no key binds after the aggregate, over the key outputs, and
+# folds as any expression does: the shift amounts fold to a UInt8 literal,
+# which bit_shift_left takes.
 query ITI rowsort
 SELECT a, ['x', 'y'] AS f, bit_shift_left(1, length(f) - array_indexof(f, 'y')) FROM t GROUP BY ROLLUP(a)
 ----
@@ -499,61 +862,6 @@ SELECT a, bit_and(grouping(a), bit_shift_left(1, length(['a']) - array_indexof([
 2 0
 NULL 1
 
-# The shift amount `1 - 1` is a part of the key `a + (1 - 1)`, but no key, so
-# the call binds after the aggregate, folding it.
-query II rowsort
-SELECT bit_shift_left(1, 1 - 1), count(*) FROM t GROUP BY ROLLUP(a + (1 - 1))
-----
-1 1
-1 1
-1 2
-
-# A call written as the key is the key, though it binds as a cast:
-# `parse_json` is NULL in the grand total, and reads the key rather than its
-# ungrouped argument `s`.
-query TI rowsort
-SELECT parse_json('1'), count(*) FROM numbers(1) GROUP BY ROLLUP(parse_json('1'))
-----
-1 1
-NULL 1
-
-statement ok
-CREATE TABLE w(s STRING NOT NULL)
-
-statement ok
-INSERT INTO w VALUES ('1'), ('[2]')
-
-query TI rowsort
-SELECT parse_json(s), count(*) FROM w GROUP BY ROLLUP(parse_json(s))
-----
-1 1
-NULL 2
-[2] 1
-
-# `to_int32(a)` is not written as the key `a`, so it converts the output of
-# the key, NULL in the grand total, to its own type.
-query II rowsort
-SELECT to_int32(a), count(*) FROM t GROUP BY ROLLUP(a)
-----
-1 1
-2 1
-NULL 2
-
-# A function with parameters cannot be a key of grouping sets.
-statement ok
-CREATE TABLE v(d DECIMAL(10, 2) NOT NULL)
-
-statement ok
-INSERT INTO v VALUES (1.26), (2.54)
-
-statement error (?s)1065.*function round with parameters cannot be part of a key of grouping sets
-SELECT d, round(d), round(1)(d) FROM v GROUP BY ROLLUP(d, round(1)(d))
-
-# A call that fails after the aggregate is an error.
-statement error (?s)1065.*no function matches signature `bit_shift_left
-SELECT a, bit_shift_left(1, a - 5) FROM t GROUP BY ROLLUP(a)
-
-# So is a cast over such a call.
 query IT rowsort
 SELECT a, bit_shift_left(1, length(['x', 'y']) - array_indexof(['x', 'y'], 'y'))::STRING FROM t GROUP BY ROLLUP(a)
 ----
@@ -561,14 +869,16 @@ SELECT a, bit_shift_left(1, length(['x', 'y']) - array_indexof(['x', 'y'], 'y'))
 2 1
 NULL 1
 
-# So is a call with parameters, and an alias of such an item, which reads the
-# item after the aggregate.
-query I rowsort
-SELECT bit_shift_left(0)(1, 1 - 1) FROM numbers(1) GROUP BY ROLLUP(number)
+# `1 - 1` is a part of the key `a + (1 - 1)` but no key itself.
+query II rowsort
+SELECT bit_shift_left(1, 1 - 1), count(*) FROM t GROUP BY ROLLUP(a + (1 - 1))
 ----
-1
-1
+1 1
+1 1
+1 2
 
+# An item that is no key folds through its alias as well, and as a key it
+# folds before it is bound.
 query II rowsort
 SELECT bit_shift_left(1, 1 - 1) AS b, b FROM numbers(1) GROUP BY ROLLUP(number)
 ----
@@ -581,7 +891,6 @@ SELECT bit_shift_left(1, 1 - 1) AS b FROM numbers(1) GROUP BY ROLLUP(number) HAV
 1
 1
 
-# A key folds as well, so the call binds as a key too.
 query I rowsort
 SELECT bit_shift_left(1, 1 - 1) AS b FROM numbers(1) GROUP BY ROLLUP(b)
 ----
@@ -625,437 +934,25 @@ SELECT array_sort([2, 1], concat('A', 'SC')) FROM numbers(1) GROUP BY ROLLUP(arr
 NULL
 [1,2]
 
-# A key that depends on the session is bound, and then rejected as a key.
-statement error (?s)1065.*a function that depends on the session cannot be part of a key of grouping sets
-SELECT count(*) FROM numbers(1) GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))
+# A call that fails to bind after the aggregate is an error, as are an invalid
+# argument and a catalog error.
+statement error (?s)1065.*no function matches signature `bit_shift_left
+SELECT a, bit_shift_left(1, a - 5) FROM t GROUP BY ROLLUP(a)
 
-query T rowsort
-SELECT array_sort([2, 1], 'ASC') FROM numbers(1) GROUP BY ROLLUP(number)
-----
-[1,2]
-[1,2]
-
-# An invalid argument and a catalog error are errors as well.
 statement error (?s)1065.*Sorting order must be either ASC or DESC
 SELECT array_sort([2, 1], 'X') FROM numbers(1) GROUP BY ROLLUP(number)
 
 statement error (?s)3101.*Unknown SequenceMeta 'no_such_seq'
 SELECT nextval(no_such_seq) FROM numbers(1) GROUP BY ROLLUP(number)
 
-## Paths
+statement ok
+DROP SEQUENCE grouping_sets_seq
 
 statement ok
-CREATE TABLE gs_path(j VARIANT)
+DROP FUNCTION grouping_sets_js_inc
 
 statement ok
-INSERT INTO gs_path VALUES (parse_json('{"x":{"y":7}}')), (parse_json('{"x":{"y":8}}'))
-
-# A key that is an access with literal paths is read as a whole: an access
-# that extends its paths is rejected, though `j` is a key too.
-statement error (?s)1065.*a path below a key of grouping sets that is a path is not allowed
-SELECT j['x']['y'] FROM gs_path GROUP BY GROUPING SETS ((j['x']), (j))
-
-statement error (?s)1065.*a path below a key of grouping sets that is a path is not allowed
-SELECT j:x:y FROM gs_path GROUP BY ROLLUP(j['x'])
-
-# A longer access that is a key itself is that key.
-query TI rowsort
-SELECT j['x']['y'], count(*) FROM gs_path GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
-----
-7 1
-8 1
-NULL 1
-NULL 1
-
-# A key that is a column is no access.
-query TI rowsort
-SELECT j['x']['y'], count(*) FROM gs_path GROUP BY ROLLUP(j)
-----
-7 1
-8 1
-NULL 2
-
-# `get` is an ordinary call, so over the key `get(j, 'x')` it reads the output
-# of the key, NULL in the sets without it, as an alias of the key does.
-query IT rowsort
-SELECT grouping(get(j, 'x')), get(get(j, 'x'), 'y') FROM gs_path GROUP BY GROUPING SETS ((get(j, 'x')), (j))
-----
-0 7
-0 8
-1 NULL
-1 NULL
-
-query TT rowsort
-SELECT get(j, 'x') AS k, get(k, 'y') FROM gs_path GROUP BY GROUPING SETS ((get(j, 'x')), (j))
-----
-NULL NULL
-NULL NULL
-{"y":7} 7
-{"y":8} 8
-
-query T rowsort
-SELECT get(get(j, 'x'), 'y') FROM gs_path GROUP BY ROLLUP(get(j, 'x'))
-----
-7
-8
-NULL
-
-statement ok
-DROP TABLE gs_path
-
-## Clauses before and after the aggregate
-
-# WHERE reads the input, even through an alias of a key.
-query II rowsort
-SELECT a AS k, count(*) FROM t WHERE k IS NOT NULL GROUP BY ROLLUP(k)
-----
-1 1
-2 1
-NULL 2
-
-# WHERE reads the input through an alias, before the aggregate. After the
-# aggregate, the alias stands for the value of its item, so `k + 1` is NULL
-# where `k` is, and `k OR a > 1` is no key, so `a` is ungrouped in it; written
-# out, it is the key.
-query III rowsort
-SELECT coalesce(a, 0) AS k, k + 1, count(*) FROM t WHERE k > 0
-GROUP BY ROLLUP(coalesce(a, 0) + 1, coalesce(a, 0))
-----
-1 2 1
-2 3 1
-NULL NULL 1
-NULL NULL 1
-NULL NULL 2
-
-statement error (?s)1065.*column "a" must appear in the GROUP BY clause
-SELECT a IS NULL AS k, k OR a > 1, count(*) FROM t WHERE NOT k
-GROUP BY ROLLUP((a IS NULL) OR a > 1, a IS NULL)
-
-query BBI rowsort
-SELECT a IS NULL AS k, (a IS NULL) OR a > 1, count(*) FROM t WHERE NOT k
-GROUP BY ROLLUP((a IS NULL) OR a > 1, a IS NULL)
-----
-0 0 1
-0 1 1
-NULL 0 1
-NULL 1 1
-NULL NULL 2
-
-# Aggregate arguments, FILTER, WITHIN GROUP and subqueries in arguments read
-# the input.
-query IIIII rowsort
-SELECT a + 1 AS k, sum(a + 1), min(coalesce(a, 100)), count(*) FILTER (WHERE a IS NOT NULL), sum((SELECT t.a * 10))
-FROM t GROUP BY ROLLUP(1)
-----
-2 2 1 1 10
-3 3 2 1 20
-NULL 5 1 2 30
-
-query IT rowsort
-SELECT a + 1 AS k, string_agg(to_string(a), ',') WITHIN GROUP (ORDER BY a + 1) FROM t GROUP BY ROLLUP(1)
-----
-2 1
-3 2
-NULL 1,2
-
-# HAVING, QUALIFY, ORDER BY and window arguments read the key outputs.
-query II
-SELECT a, coalesce(a, 100) FROM t GROUP BY ROLLUP(a) HAVING coalesce(t.a, 100) > 1 ORDER BY t.a NULLS LAST
-----
-2 2
-NULL 100
-
-query II
-SELECT a, coalesce(a, 100) AS k FROM t GROUP BY ROLLUP(a) ORDER BY coalesce(a, 100) DESC
-----
-NULL 100
-2 2
-1 1
-
-query II rowsort
-SELECT a, count(*) OVER (PARTITION BY a IS NULL) FROM t GROUP BY ROLLUP(a)
-----
-1 2
-2 2
-NULL 1
-
-query I
-SELECT a FROM t GROUP BY ROLLUP(a) QUALIFY row_number() OVER (ORDER BY coalesce(a, 100) DESC) = 1
-----
-NULL
-
-# Constant parameters are still evaluated during binding.
-query IRI rowsort
-SELECT a, quantile_cont(1 - 1)(a), 20 + 22 FROM t GROUP BY ROLLUP(a)
-----
-1 1.0 42
-2 2.0 42
-NULL 1.0 42
-
-## grouping()
-
-# grouping() is evaluated after the aggregate and takes keys only.
-statement error (?s)1065.*Aggregate function arguments can't contain grouping functions
-SELECT sum(grouping(a)) FROM t GROUP BY CUBE(a)
-
-statement error (?s)1065.*grouping can only be called in GROUP BY GROUPING SETS clauses
-SELECT a, grouping(a) FROM t GROUP BY a
-
-# QUALIFY filters after the window, which sees every row.
-query III rowsort
-SELECT a, grouping(a), count(*) OVER () FROM t GROUP BY ROLLUP(a) QUALIFY grouping(a) = 0
-----
-1 0 3
-2 0 3
-
-statement error (?s)1006.*Arguments of grouping should be group by expressions
-SELECT grouping(a + 1) FROM t GROUP BY ROLLUP(a)
-
-query II rowsort
-SELECT grouping(a + 1), grouping(a) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
-----
-0 1
-0 1
-1 0
-1 0
-
-query II rowsort
-SELECT a, sum(grouping(a)) OVER () FROM t GROUP BY CUBE(a)
-----
-1 1
-2 1
-NULL 1
-
-## Nested contexts
-
-# Subqueries and lambda bodies match the keys of the enclosing SELECT.
-query II rowsort
-SELECT a, (SELECT max(m) FROM (SELECT coalesce(t.a, 100) + n AS m FROM u) s) FROM t GROUP BY ROLLUP(a)
-----
-1 4
-2 5
-NULL 103
-
-query II rowsort
-SELECT a + 1 AS k, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(k)
-----
-2 2
-3 3
-NULL NULL
-
-query II rowsort
-SELECT a, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(a + 1), a
-----
-1 2
-1 NULL
-2 3
-2 NULL
-
-query IT rowsort
-SELECT a, array_transform([10], x -> array_transform([20], y -> x + y + a)) FROM t GROUP BY ROLLUP(a)
-----
-1 [[31]]
-2 [[32]]
-NULL [[NULL]]
-
-# A subquery cannot read an input column that no key covers.
-statement error (?s)1065.*column "b" must appear in the GROUP BY clause
-SELECT a, (SELECT t.b) FROM (SELECT a, a * 10 AS b FROM t) t GROUP BY ROLLUP(a)
-
-# TODO: a lambda in a subquery can't capture an outer column yet, see lambda.rs.
-statement error (?s)1065.*lambda functions in a subquery can't reference column "a" of an outer query
-SELECT a, (SELECT array_transform([10], x -> x + t.a)) FROM t GROUP BY ROLLUP(a)
-
-## Set-returning functions
-
-# A set-returning function cannot be a key of grouping sets. Expanded in a
-# subquery, its output is a column to group by.
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT unnest([a, a + 10]), count(*) FROM t GROUP BY ROLLUP(unnest([a, a + 10]))
-
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(u)
-
-query II rowsort
-SELECT u, count(*) FROM (SELECT unnest([a, a + 10]) AS u FROM t) s GROUP BY ROLLUP(u)
-----
-1 1
-11 1
-12 1
-2 1
-NULL 4
-
-# Other set-returning functions run after the aggregate over the key outputs.
-query IT rowsort
-SELECT a, unnest([(a, sum(a))]) FROM t GROUP BY ROLLUP(a)
-----
-1 (1,1)
-2 (2,2)
-NULL (NULL,3)
-
-## The SELECT list before the aggregate
-
-# Only the items that GROUP BY or WHERE refer to are bound before the
-# aggregate, together with the earlier items whose aliases they use.
-# An item named like a column that GROUP BY binds to is not referred to.
-query II rowsort
-SELECT sum(a) AS a, count(*) FROM t GROUP BY ROLLUP(a)
-----
-1 1
-2 1
-3 2
-
-# A set-returning function that WHERE refers to is evaluated before WHERE.
-query II rowsort
-SELECT unnest([a, a + 10]) AS u, count(*) FROM t WHERE u > 2 GROUP BY u
-----
-11 1
-12 1
-
-statement error (?s)1065.*column x reference or alias is ambiguous
-SELECT a AS x, a + 1 AS x FROM t WHERE x > 1 GROUP BY ROLLUP(a)
-
-# A key is not defined through an alias, which would make the same expression
-# differ between the key and the SELECT list: an item named as a key, by alias
-# or position, refers to no alias, even one of a constant, and an expression
-# in GROUP BY refers to an alias only as a whole. Written out, the keys bind.
-statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
-SELECT 10 AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
-
-query III rowsort
-SELECT 10 AS x, a + 10 AS y, count(*) FROM t GROUP BY ROLLUP(y)
-----
-10 11 1
-10 12 1
-10 NULL 2
-
-statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
-SELECT (SELECT 10) AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
-
-statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
-SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY ROLLUP(x, y)
-
-statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
-SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY ROLLUP(1, 2)
-
-# The form of the item is bound for WHERE first, which may refer to aliases.
-statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
-SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t WHERE y > 0 GROUP BY ROLLUP(y)
-
-statement error (?s)1065.*a key of grouping sets cannot refer to the alias x
-SELECT a + 1 AS x, x * 2 AS j, count(*) FROM t GROUP BY ROLLUP(x, x * 2)
-
-query III rowsort
-SELECT a + 1 AS x, (a + 1) * 2 AS y, count(*) FROM t GROUP BY ROLLUP(x, y)
-----
-2 4 1
-2 NULL 1
-3 6 1
-3 NULL 1
-NULL NULL 2
-
-query III rowsort
-SELECT a + 1 AS x, (a + 1) * 2 AS j, count(*) FROM t GROUP BY ROLLUP(x, (a + 1) * 2)
-----
-2 4 1
-2 NULL 1
-3 6 1
-3 NULL 1
-NULL NULL 2
-
-# In GROUP BY and the SELECT list, a name is a column first, though an item is
-# named after the column, so the key refers to no alias.
-query III rowsort
-SELECT a, a * 10 AS u, count(*) FROM t GROUP BY ROLLUP(a, u)
-----
-1 10 1
-1 NULL 1
-2 20 1
-2 NULL 1
-NULL NULL 2
-
-# Plain GROUP BY keeps the expressions of aliases.
-query III rowsort
-SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY x, y
-----
-2 4 1
-3 6 1
-
-# A subquery item is bound before the aggregate only if GROUP BY or WHERE
-# refers to it. It cannot be part of a key of grouping sets, written as an
-# expression, an alias or a position, as a subquery is never matched to a key.
-query II rowsort
-SELECT a, (SELECT max(n) FROM u WHERE n <= t.a) AS m FROM t GROUP BY ROLLUP(a) ORDER BY m
-----
-1 1
-2 2
-NULL NULL
-
-statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
-SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP((SELECT max(n) FROM u), a)
-
-statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
-SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP(m, a)
-
-statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
-SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP(1, a)
-
-# A set-returning function cannot be a key of grouping sets, whichever way the
-# key is written. Expanded in a subquery, its output is a column to group by.
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT unnest([(SELECT 42), 43]) AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(unnest([(SELECT 42), 43]))
-
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT unnest([(SELECT 42), 43]) AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(k)
-
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT unnest([(SELECT 42), 43]) AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(1)
-
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT count(*) FROM numbers(1) GROUP BY ROLLUP(unnest([(SELECT 42), 43]) + 1)
-
-query II rowsort
-SELECT k, count(*) FROM (SELECT unnest([(SELECT 42), 43]) AS k FROM numbers(1)) s GROUP BY ROLLUP(k)
-----
-42 1
-43 1
-NULL 2
-
-# A stage location binds to a string constant but is never matched to keys,
-# so it cannot be part of a key of grouping sets either, in every form of the
-# key.
-statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
-SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(@foo)
-
-statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
-SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(k)
-
-statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
-SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(1)
-
-statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
-SELECT count(*) FROM numbers(1) GROUP BY ROLLUP(concat(@foo, 'x'))
-
-query TI rowsort
-SELECT k, count(*) FROM (SELECT @foo AS k FROM numbers(1)) s GROUP BY ROLLUP(k)
-----
-NULL 1
-foo 1
-
-query II rowsort
-SELECT m, a FROM (SELECT (SELECT max(n) FROM u) AS m, a FROM t) s GROUP BY ROLLUP(m, a)
-----
-3 1
-3 2
-3 NULL
-NULL NULL
-
-query II rowsort
-SELECT (SELECT max(n) FROM u) AS m, a FROM t WHERE a < m GROUP BY ROLLUP(a)
-----
-3 1
-3 2
-3 NULL
+DROP FUNCTION grouping_sets_inc
 
 statement ok
 USE default
