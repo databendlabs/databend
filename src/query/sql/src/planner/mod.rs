@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod context_values;
 mod format;
 mod lineage;
 mod metadata;
@@ -39,6 +40,7 @@ pub use binder::ScalarBinder;
 pub use binder::SelectBuilder;
 pub use binder::Visibility;
 pub use binder::parse_result_scan_args;
+pub use context_values::resolve_context_values;
 pub use execution::*;
 pub use expression::*;
 pub use format::*;

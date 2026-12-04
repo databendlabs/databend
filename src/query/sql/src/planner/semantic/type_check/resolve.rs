@@ -133,6 +133,7 @@ where A: TypeCheckAdapter
         root: CoreExprId,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         self.adapter.check_core_expr_context(arena)?;
+        self.record_context_deps(arena.context_deps);
         // The nodes below bind their values through the checks on scalar calls and
         // casts, and their children are nodes of the arena checked here too. A map
         // access becomes `get`-style calls or a virtual column, and a literal array

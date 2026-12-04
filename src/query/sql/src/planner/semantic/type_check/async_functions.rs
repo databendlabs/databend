@@ -203,13 +203,18 @@ where A: TypeCheckAdapter
                     return_type,
                 ))
             }
+            // A sequence gives new values, and a dictionary or a stage file may change, so the
+            // result of a query calling them is not cached.
             CoreAsyncFunction::NextVal { sequence } => {
+                self.adapter.set_result_cache_uncacheable();
                 self.resolve_nextval_async_function(span, sequence)?
             }
             CoreAsyncFunction::DictGet(function) => {
+                self.adapter.set_result_cache_uncacheable();
                 self.resolve_dict_get_async_function(arena, span, function)?
             }
             CoreAsyncFunction::ReadFile(function) => {
+                self.adapter.set_result_cache_uncacheable();
                 self.resolve_read_file_async_function(arena, span, function)?
             }
         };

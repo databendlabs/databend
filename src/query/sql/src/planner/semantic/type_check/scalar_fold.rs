@@ -322,6 +322,7 @@ where A: TypeCheckAdapter
                 )
             }
             ScalarExpr::FunctionCall(func) => {
+                self.record_call_context(&func.func_name);
                 let facts = func
                     .arguments
                     .iter()
@@ -451,6 +452,29 @@ where A: TypeCheckAdapter
     /// that the rewriter still sees and validates it, e.g. `GROUPING()`.
     fn is_grouping(call: &expr::FunctionCall<usize>) -> bool {
         call.function.signature.name == "grouping"
+    }
+
+    /// Records what a bound call of the builtin function `func_name` makes the query depend on
+    /// beyond its arguments. A non-deterministic function makes the query result uncacheable,
+    /// unless its value depends only on context that keys the caches, such as the date of
+    /// `today()`; that context is recorded instead, see `QuerySpecificValues`.
+    ///
+    /// Every bound call gets its facts from `fold_bound_call` or `derive_facts`, which both
+    /// record it, so the callers of an expression need not record its calls again.
+    fn record_call_context(&self, func_name: &str) {
+        let Some(property) = BUILTIN_FUNCTIONS.get_property(func_name) else {
+            return;
+        };
+        if !property.non_deterministic {
+            return;
+        }
+        if property.context_deps.is_empty() {
+            self.adapter.set_result_cache_uncacheable();
+        } else {
+            self.func_ctx
+                .query_specific_values
+                .record_deps(property.context_deps);
+        }
     }
 
     pub(super) fn is_call_deterministic(
@@ -763,9 +787,6 @@ where A: TypeCheckAdapter
     ) -> BoundScalar {
         let cast = EExpr::Cast(cast);
         let arg = self.arg_facts(&cast, &child.scalar, &child.facts);
-        if !arg.deterministic {
-            self.adapter.set_result_cache_uncacheable();
-        }
         if let Some(value) = arg.constant
             && self.may_fold(FoldStep::ConstantCast)
         {
@@ -806,9 +827,7 @@ where A: TypeCheckAdapter
         let arg_facts =
             self.call_arg_facts(&call, args.iter().map(|arg| (&arg.scalar, &arg.facts)));
         let deterministic = Self::is_call_deterministic(&call, &arg_facts);
-        if !deterministic {
-            self.adapter.set_result_cache_uncacheable();
-        }
+        self.record_call_context(&call.function.signature.name);
 
         let name = call.function.signature.name.as_str();
         let is_srf = matches!(call.function.eval, FunctionEval::SRF { .. });

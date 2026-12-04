@@ -19,7 +19,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::ops::Not;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use chrono::DateTime;
@@ -32,6 +32,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_io::GeometryDataType;
 use databend_common_io::prelude::BinaryDisplayFormat;
+use databend_common_timezone::local_datetime_at;
 use enum_as_inner::EnumAsInner;
 use itertools::Itertools;
 use serde::Deserialize;
@@ -40,6 +41,7 @@ use smallvec::SmallVec;
 
 use self::function_factory::FunctionFactoryHelper;
 use crate::ColumnIndex;
+use crate::ContextDeps;
 use crate::Expr;
 use crate::FunctionDomain;
 use crate::Scalar;
@@ -54,6 +56,7 @@ use crate::types::*;
 use crate::utils::display::MAX_ERROR_ARG_CHARS;
 use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
 use crate::utils::display::truncated_display;
+use crate::utils::serialize::uniform_date;
 use crate::values::Value;
 
 pub mod comparison;
@@ -165,30 +168,58 @@ pub struct FunctionContext {
     pub query_specific_values: QuerySpecificValues,
 }
 
-/// Records that a value valid only for the current query was computed, for example by
-/// evaluating `now()` or `rand()`. The planner cache does not store a logical plan built while
-/// such a value was computed.
+/// Records what the values computed for the current query depend on besides the data: either
+/// nothing that could key them, so that a value is valid only for this query, such as that of
+/// `now()` or `rand()`, or the `ContextDeps` that queries must agree on to share them, such as
+/// the date of `today()`. The planner cache does not store a logical plan built while a value
+/// of the first kind was computed, and keys one by the values of the context of the second.
 ///
 /// Clones share one record, and the record is never cleared within a query. Comparisons
 /// ignore it.
 #[derive(Debug, Clone, Default)]
-pub struct QuerySpecificValues(Option<Arc<AtomicBool>>);
+pub struct QuerySpecificValues(Option<Arc<AtomicU32>>);
 
 impl QuerySpecificValues {
+    /// Outside the bits of `ContextDep`.
+    const QUERY: u32 = 1 << 31;
+
     pub fn tracked() -> Self {
-        Self(Some(Arc::new(AtomicBool::new(false))))
+        Self(Some(Arc::new(AtomicU32::new(0))))
     }
 
+    /// Records that a value valid only for this query was computed.
     pub fn record(&self) {
+        self.set(Self::QUERY);
+    }
+
+    /// Records that a value depending on `deps` was computed or bound.
+    pub fn record_deps(&self, deps: impl Into<ContextDeps>) {
+        self.set(deps.into().bits());
+    }
+
+    /// Whether a value valid only for this query was computed.
+    pub fn recorded(&self) -> bool {
+        self.get() & Self::QUERY != 0
+    }
+
+    /// The context the recorded values depend on.
+    pub fn deps(&self) -> ContextDeps {
+        ContextDeps::from_bits_truncate(self.get() & !Self::QUERY)
+    }
+
+    fn set(&self, bits: u32) {
+        if bits == 0 {
+            return;
+        }
         if let Some(recorded) = &self.0 {
-            recorded.store(true, Ordering::Relaxed);
+            recorded.fetch_or(bits, Ordering::Relaxed);
         }
     }
 
-    pub fn recorded(&self) -> bool {
+    fn get(&self) -> u32 {
         self.0
             .as_ref()
-            .is_some_and(|recorded| recorded.load(Ordering::Relaxed))
+            .map_or(0, |recorded| recorded.load(Ordering::Relaxed))
     }
 }
 
@@ -199,6 +230,15 @@ impl PartialEq for QuerySpecificValues {
 }
 
 impl FunctionContext {
+    /// The date the query started on in the session time zone, as days since the epoch: the
+    /// value of `today()`.
+    pub fn today(&self) -> i32 {
+        let Some((local, _)) = local_datetime_at(&self.tz, self.now.timestamp()) else {
+            return 0;
+        };
+        uniform_date(local.date())
+    }
+
     /// A copy whose evaluations are not recorded, for values used only in estimates.
     pub fn untracked(&self) -> Self {
         Self {

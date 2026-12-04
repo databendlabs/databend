@@ -626,11 +626,7 @@ where A: TypeCheckAdapter
         if let Some(dest_type) = &own_type
             && dest_type == &args[0].data_type
         {
-            let argument = args.pop().unwrap();
-            if !argument.facts.deterministic {
-                self.adapter.set_result_cache_uncacheable();
-            }
-            return Ok(argument);
+            return Ok(args.pop().unwrap());
         }
 
         let mut placeholders = args
