@@ -43,17 +43,6 @@ impl Profiling {
             .map_err(|e| ErrorCode::UnknownException(e.message()))
     }
 
-    pub async fn dump_flamegraph(&self) -> Result<Vec<u8>> {
-        let mut body: Vec<u8> = Vec::new();
-
-        let report = self.report().await?;
-        report
-            .flamegraph(&mut body)
-            .map_err(|e| ErrorCode::UnknownException(e.to_string()))?;
-
-        Ok(body)
-    }
-
     pub async fn dump_proto(&self) -> Result<Vec<u8>> {
         let mut body: Vec<u8> = Vec::new();
 

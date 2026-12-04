@@ -16,12 +16,32 @@ use std::io;
 use std::io::Cursor;
 use std::io::Error;
 use std::io::ErrorKind;
+use std::io::Read;
 use std::io::Seek;
 use std::ops::ControlFlow;
 
-use byteorder::LittleEndian;
-use byteorder::ReadBytesExt;
 use roaring::RoaringTreemap;
+
+#[inline]
+fn read_u16_le(reader: &mut impl Read) -> io::Result<u16> {
+    let mut buf = [0u8; 2];
+    reader.read_exact(&mut buf)?;
+    Ok(u16::from_le_bytes(buf))
+}
+
+#[inline]
+fn read_u32_le(reader: &mut impl Read) -> io::Result<u32> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+#[inline]
+fn read_u64_le(reader: &mut impl Read) -> io::Result<u64> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
 
 // Sizes of header structures
 const DESCRIPTION_BYTES: usize = 4;
@@ -43,9 +63,7 @@ pub struct TreemapReader<'a> {
 
 impl<'a> TreemapReader<'a> {
     pub fn new(mut buf: &'a [u8]) -> io::Result<Self> {
-        let size = buf
-            .read_u64::<LittleEndian>()
-            .map_err(|_| Error::other("fail to read size"))?;
+        let size = read_u64_le(&mut buf).map_err(|_| Error::other("fail to read size"))?;
 
         Ok(Self { buf, _size: size })
     }
@@ -174,16 +192,16 @@ pub struct BitmapReader<'a> {
 impl BitmapReader<'_> {
     pub fn decode(buf: &[u8]) -> io::Result<BitmapReader<'_>> {
         let mut reader = Cursor::new(buf);
-        let prefix = reader.read_u32::<LittleEndian>()?;
+        let prefix = read_u32_le(&mut reader)?;
 
         const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
         const SERIAL_COOKIE: u16 = 12347;
 
         // First read the cookie to determine which version of the format we are reading
         let containers = {
-            let cookie = reader.read_u32::<LittleEndian>()?;
+            let cookie = read_u32_le(&mut reader)?;
             if cookie == SERIAL_COOKIE_NO_RUNCONTAINER {
-                reader.read_u32::<LittleEndian>()?
+                read_u32_le(&mut reader)?
             } else if (cookie as u16) == SERIAL_COOKIE {
                 return Err(Error::other("does not support run containers"));
             } else {
@@ -205,10 +223,10 @@ impl BitmapReader<'_> {
 
         let last_container = (containers - 1) as i64;
         reader.seek_relative(last_container * DESCRIPTION_BYTES as i64 + 2)?;
-        let last_cardinality = reader.read_u16::<LittleEndian>()? as usize + 1;
+        let last_cardinality = read_u16_le(&mut reader)? as usize + 1;
 
         reader.seek_relative(last_container * OFFSET_BYTES as i64)?;
-        let last_offset = reader.read_u32::<LittleEndian>()?;
+        let last_offset = read_u32_le(&mut reader)?;
 
         let size = 4
             + last_offset as usize
@@ -246,8 +264,8 @@ impl BitmapReader<'_> {
         }
 
         let mut desc_buf = &self.buf[12 + i * DESCRIPTION_BYTES..];
-        let prefix = desc_buf.read_u16::<LittleEndian>()?;
-        let cardinality = desc_buf.read_u16::<LittleEndian>()?;
+        let prefix = read_u16_le(&mut desc_buf)?;
+        let cardinality = read_u16_le(&mut desc_buf)?;
         Ok(Description {
             prefix,
             cardinality,
@@ -268,7 +286,7 @@ impl BitmapReader<'_> {
             return Err(Error::other("offset table too short"));
         }
         let mut reader = Cursor::new(&self.buf[offset_pos..]);
-        let offset = reader.read_u32::<LittleEndian>()? as usize;
+        let offset = read_u32_le(&mut reader)? as usize;
         if offset > self.bitmap_buf().len() {
             return Err(Error::new(
                 ErrorKind::InvalidData,

@@ -8,7 +8,7 @@ edition = { workspace = true }
 
 [features]
 default = ["column-default"]
-serde_types = ["serde", "serde_derive"]
+serde_types = ["serde"]
 simd = []
 
 column-default = [
@@ -33,7 +33,6 @@ hex = { workspace = true }
 log = { workspace = true }
 num-traits = { workspace = true }
 serde = { workspace = true, optional = true }
-serde_derive = { workspace = true, optional = true }
 serde_json = { workspace = true }
 simdutf8 = { workspace = true }
 

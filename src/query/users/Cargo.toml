@@ -30,7 +30,6 @@ jwt-simple = { workspace = true }
 log = { workspace = true }
 p256 = { workspace = true }
 parking_lot = { workspace = true }
-passwords = { workspace = true }
 reqwest = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
