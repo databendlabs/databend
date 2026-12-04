@@ -375,7 +375,9 @@ impl Display for Scalar {
 /// truncated to a fixed number of fractional digits. `Expr::to_sql_string` text is
 /// parsed again, for example as a stored DEFAULT expression, so every float, including
 /// those nested in arrays, maps, tuples and vectors, keeps the shortest digits that
-/// round-trip.
+/// round-trip. A `TIMESTAMP` is an instant, but text without a zone is read in the
+/// session time zone of whoever parses it, so every timestamp carries the explicit
+/// UTC offset it is rendered in.
 struct SqlScalar<'a, 'b>(&'b ScalarRef<'a>);
 
 impl Display for SqlScalar<'_, '_> {
@@ -383,6 +385,9 @@ impl Display for SqlScalar<'_, '_> {
         match self.0 {
             ScalarRef::Number(NumberScalar::Float32(v)) => write_sql_float(f, **v, "Float32"),
             ScalarRef::Number(NumberScalar::Float64(v)) => write_sql_float(f, **v, "Float64"),
+            ScalarRef::Timestamp(t) => {
+                write!(f, "'{}+00:00'", timestamp_to_string(*t, &Tz::UTC))
+            }
             ScalarRef::Binary(_) => write!(f, "from_hex('{}')::string", self.0),
             ScalarRef::Array(col) => {
                 write!(f, "[")?;
