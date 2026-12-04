@@ -1115,6 +1115,113 @@ EvalScalar
             └── limit: NONE
 
 
+=== access_below_access_key_is_rejected ===
+description: A key that is an access with literal paths is read as a whole, so an access that extends its paths is rejected, though `j` is a key too.
+sql: SELECT j['x']['y'] FROM v GROUP BY GROUPING SETS ((j['x']), (j))
+status: error
+code: 1065
+message: a path below a key of grouping sets that is a path is not allowed, as such a key is read as a whole; alias the key and access the alias, e.g. `SELECT j['x'] AS k, k['y']`, or group by the longer path too
+
+=== colon_access_below_access_key_is_rejected ===
+description: `:` writes the same access as brackets.
+sql: SELECT j:x:y FROM v GROUP BY ROLLUP(j['x'])
+status: error
+code: 1065
+message: a path below a key of grouping sets that is a path is not allowed, as such a key is read as a whole; alias the key and access the alias, e.g. `SELECT j['x'] AS k, k['y']`, or group by the longer path too
+
+=== cast_over_access_below_key_is_rejected ===
+description: A cast is bound over its argument, which is an access below the key.
+sql: SELECT j['x']['y']::INT FROM v GROUP BY ROLLUP(j['x'])
+status: error
+code: 1065
+message: a path below a key of grouping sets that is a path is not allowed, as such a key is read as a whole; alias the key and access the alias, e.g. `SELECT j['x'] AS k, k['y']`, or group by the longer path too
+
+=== longer_access_that_is_a_key_reads_its_output ===
+description: A longer access that is a key itself is that key.
+sql: SELECT j['x']['y'] FROM v GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
+status: ok
+EvalScalar
+├── scalars: [j['x']['y'] (#2) AS (#2)]
+└── Aggregate(Initial)
+    ├── group items: [j['x'] (#1) AS (#1), j['x']['y'] (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [get_by_keypath(v.j (#0), '{"x"}') AS (#1), get_by_keypath(v.j (#0), '{"x","y"}') AS (#2)]
+        └── Scan
+            ├── table: default.v (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== access_over_column_key_reads_its_output ===
+description: A key that is a column is no access, so an access over it reads its output.
+sql: SELECT j['x']['y'] FROM v GROUP BY ROLLUP(j)
+status: ok
+EvalScalar
+├── scalars: [get_by_keypath(j (#1), '{"x","y"}') AS (#3)]
+└── Aggregate(Initial)
+    ├── group items: [j (#1) AS (#1), _grouping_id (#2) AS (#2)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [v.j (#0) AS (#1)]
+        └── Scan
+            ├── table: default.v (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== get_chain_over_get_key_reads_its_output ===
+description: `get` is an ordinary call: the inner call is the key `get(j, 'x')`, whose output the outer call reads, NULL in the sets without it, rather than the key `j`.
+sql: SELECT get(get(j, 'x'), 'y') FROM v GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+status: ok
+EvalScalar
+├── scalars: [get(get(j, 'x') (#1), 'y') AS (#4)]
+└── Aggregate(Initial)
+    ├── group items: [get(j, 'x') (#1) AS (#1), j (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [get(v.j (#0), 'x') AS (#1), v.j (#0) AS (#2)]
+        └── Scan
+            ├── table: default.v (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== get_is_not_access_key ===
+description: `get(j, 'x')` is not written as the key `j['x']`, so it is a call over the ungrouped `j`.
+sql: SELECT get(j, 'x') FROM v GROUP BY ROLLUP(j['x'])
+status: error
+code: 1065
+message: column "j" must appear in the GROUP BY clause or be used in an aggregate function
+
+=== get_over_access_key_reads_its_output ===
+description: A call over the key `j['x']`, `get` or `get_by_keypath`, reads its output.
+sql: SELECT get(j['x'], 'y'), j['x'] -> 'y', get_by_keypath(j['x'], '{"y"}') FROM v GROUP BY ROLLUP(j['x'])
+status: ok
+EvalScalar
+├── scalars: [get(j['x'] (#1), 'y') AS (#3), get(j['x'] (#1), 'y') AS (#4), get_by_keypath(j['x'] (#1), '{"y"}') AS (#5)]
+└── Aggregate(Initial)
+    ├── group items: [j['x'] (#1) AS (#1), _grouping_id (#2) AS (#2)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [get_by_keypath(v.j (#0), '{"x"}') AS (#1)]
+        └── Scan
+            ├── table: default.v (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== ordinary_get_chain_is_unchanged ===
+description: An ordinary GROUP BY is unchanged: binding takes the whole `get` chain, so the key `get(j, 'x')` in it is skipped and `j` is ungrouped.
+sql: SELECT get(get(j, 'x'), 'y') FROM v GROUP BY get(j, 'x')
+status: error
+code: 1065
+message: column "j" must appear in the GROUP BY clause or be used in an aggregate function
+
 === variant_cast_over_key_reads_key_output ===
 description: A cast over a variant path key is the cast of the key output.
 sql: SELECT j['a']::INT, count(*) FROM v GROUP BY ROLLUP(j['a'])

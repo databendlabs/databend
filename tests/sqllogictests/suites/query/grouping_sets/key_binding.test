@@ -642,6 +642,67 @@ SELECT array_sort([2, 1], 'X') FROM numbers(1) GROUP BY ROLLUP(number)
 statement error (?s)3101.*Unknown SequenceMeta 'no_such_seq'
 SELECT nextval(no_such_seq) FROM numbers(1) GROUP BY ROLLUP(number)
 
+## Paths
+
+statement ok
+CREATE TABLE gs_path(j VARIANT)
+
+statement ok
+INSERT INTO gs_path VALUES (parse_json('{"x":{"y":7}}')), (parse_json('{"x":{"y":8}}'))
+
+# A key that is an access with literal paths is read as a whole: an access
+# that extends its paths is rejected, though `j` is a key too.
+statement error (?s)1065.*a path below a key of grouping sets that is a path is not allowed
+SELECT j['x']['y'] FROM gs_path GROUP BY GROUPING SETS ((j['x']), (j))
+
+statement error (?s)1065.*a path below a key of grouping sets that is a path is not allowed
+SELECT j:x:y FROM gs_path GROUP BY ROLLUP(j['x'])
+
+# A longer access that is a key itself is that key.
+query TI rowsort
+SELECT j['x']['y'], count(*) FROM gs_path GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
+----
+7 1
+8 1
+NULL 1
+NULL 1
+
+# A key that is a column is no access.
+query TI rowsort
+SELECT j['x']['y'], count(*) FROM gs_path GROUP BY ROLLUP(j)
+----
+7 1
+8 1
+NULL 2
+
+# `get` is an ordinary call, so over the key `get(j, 'x')` it reads the output
+# of the key, NULL in the sets without it, as an alias of the key does.
+query IT rowsort
+SELECT grouping(get(j, 'x')), get(get(j, 'x'), 'y') FROM gs_path GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+----
+0 7
+0 8
+1 NULL
+1 NULL
+
+query TT rowsort
+SELECT get(j, 'x') AS k, get(k, 'y') FROM gs_path GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+----
+NULL NULL
+NULL NULL
+{"y":7} 7
+{"y":8} 8
+
+query T rowsort
+SELECT get(get(j, 'x'), 'y') FROM gs_path GROUP BY ROLLUP(get(j, 'x'))
+----
+7
+8
+NULL
+
+statement ok
+DROP TABLE gs_path
+
 ## Clauses before and after the aggregate
 
 # WHERE reads the input, even through an alias of a key.

@@ -282,8 +282,7 @@ where A: super::TypeCheckAdapter
     /// - `get_by_keypath(v, '{"a","b"}')` / `get_by_keypath_string(v, ...)`.
     ///
     /// Once the base has been resolved, failed pushdown is handled here by rebuilding the
-    /// original function chain from that scalar. `None` is reserved for calls that are not
-    /// recognized as static Variant access and have not resolved any argument.
+    /// original function chain from that scalar. `None` leaves all arguments to the caller.
     pub(super) fn try_resolve_variant_function(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -292,6 +291,10 @@ where A: super::TypeCheckAdapter
         args: &CoreExprArgs,
     ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
         let access = StaticVariantAccess::from_function_call(arena, func_name, args)?;
+        // Binding only the base would skip arguments that refer to grouping key outputs.
+        if self.matches_grouping_sets_keys() {
+            return None;
+        }
         let target = if access.string_result {
             PushdownTarget::string()
         } else {

@@ -28,15 +28,26 @@
 //! of grouping sets must be in it, see `add_grouping_sets_key`, so a node out
 //! of it is no key either.
 //!
+//! An access with literal paths, written with brackets, `:` or `.N`, is one
+//! node of its base and all its paths, as lowering merges them, so
+//! `j['x']['y']` and `j:x:y` are one node. A key that is such an access is
+//! read as a whole: an access that extends its paths over the same base is
+//! rejected rather than read from the output of the key, see
+//! `check_path_below_key`. Function calls, `get`, `->`, `get_by_keypath` and
+//! `json_extract_path_text` among them, are ordinary calls, so
+//! `get(j, 'x')` is not the key `j['x']`.
+//!
 //! As the tags hold no node of an arena, the parts of a SELECT are those of
 //! the nodes of its subqueries too, whose arenas are others.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 
 use databend_common_ast::Span;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::Literal;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::Scalar;
 use databend_common_expression::resolve_type_name;
@@ -81,6 +92,11 @@ enum NodeTag {
         not: bool,
     },
     Special(String),
+}
+
+/// The literal paths of an access, as identified.
+fn map_access_paths(paths: &VecDeque<(Span, Literal)>) -> Vec<String> {
+    paths.iter().map(|(_, path)| path.to_string()).collect()
 }
 
 pub(super) type PartId = u32;
@@ -281,10 +297,11 @@ where A: TypeCheckAdapter
                 NodeTag::Map(kvs.iter().map(|(key, _)| key.to_string()).collect()),
                 kvs.iter().map(|(_, value)| *value).collect(),
             ),
-            CoreExpr::MapAccess { expr, paths, .. } => (
-                NodeTag::MapAccess(paths.iter().map(|(_, path)| path.to_string()).collect()),
-                smallvec![*expr],
-            ),
+            CoreExpr::MapAccess { expr, paths, .. } => {
+                (NodeTag::MapAccess(map_access_paths(paths)), smallvec![
+                    *expr
+                ])
+            }
             CoreExpr::InList {
                 expr, list, not, ..
             } => (
@@ -545,25 +562,75 @@ where A: TypeCheckAdapter
 
     /// The output of the key of grouping sets of the scope at `position`,
     /// whose keys are `identities`, that the node is. A node that references
-    /// no column refers to no enclosing SELECT, so it is no key of one.
+    /// no column refers to no enclosing SELECT, so it is no key of one. A node
+    /// that is no key but a path below a key is rejected, see
+    /// `check_path_below_key`.
     pub(super) fn grouping_sets_key_output(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         position: usize,
         identities: &GroupingKeyIdentities,
-    ) -> Option<BoundScalar> {
-        let part = self.grouping_key_part(arena, id, identities, Some(position))?;
-        if position != 0 && identities.column_free[part as usize] {
-            return None;
-        }
-        let key = *identities.keys.get(&part)?;
-        let column = context_chain(self.bind_context)
-            .nth(position)?
-            .aggregate_info
-            .grouping_sets_key_output(key)?;
+    ) -> databend_common_exception::Result<Option<BoundScalar>> {
+        let key = self
+            .grouping_key_part(arena, id, identities, Some(position))
+            .filter(|part| position == 0 || !identities.column_free[*part as usize])
+            .and_then(|part| identities.keys.get(&part).copied());
+        let Some(key) = key else {
+            self.check_path_below_key(arena, id, position, identities)?;
+            return Ok(None);
+        };
+        let Some(column) = context_chain(self.bind_context)
+            .nth(position)
+            .and_then(|context| context.aggregate_info.grouping_sets_key_output(key))
+        else {
+            return Ok(None);
+        };
         let data_type = (*column.data_type).clone();
         let span = node_span(arena.get(id));
-        Some(self.bind_derived(BoundColumnRef { span, column }.into(), data_type))
+        Ok(Some(self.bind_derived(
+            BoundColumnRef { span, column }.into(),
+            data_type,
+        )))
+    }
+
+    /// Reject an access with literal paths that is no key but extends the
+    /// paths of a key that is such an access over the same base, e.g.
+    /// `j['x']['y']` for the key `j['x']`. A key that is a path is read as a
+    /// whole: below it, the node could read the output of the key, NULL in
+    /// the sets without it, or the input, as a path of its own, and lowering
+    /// merges the paths into one node, so no node is the key. A key that is a
+    /// column is no path, so `j['x']` over the key `j` reads the output of
+    /// `j`, and a call over the key, e.g. `get(j['x'], 'y')`, reads its
+    /// output.
+    fn check_path_below_key(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        position: usize,
+        identities: &GroupingKeyIdentities,
+    ) -> databend_common_exception::Result<()> {
+        let CoreExpr::MapAccess { expr, paths, .. } = arena.get(id) else {
+            return Ok(());
+        };
+        let paths = map_access_paths(paths);
+        let Some(base) = self
+            .grouping_key_part(arena, *expr, identities, Some(position))
+            .filter(|part| position == 0 || !identities.column_free[*part as usize])
+        else {
+            return Ok(());
+        };
+        let extends_key = (1..paths.len()).any(|len| {
+            identities
+                .get(&(NodeTag::MapAccess(paths[..len].to_vec()), smallvec![base]))
+                .is_some_and(|part| identities.keys.contains_key(&part))
+        });
+        if !extends_key {
+            return Ok(());
+        }
+        Err(ErrorCode::SemanticError(
+            "a path below a key of grouping sets that is a path is not allowed, as such a key is read as a whole; alias the key and access the alias, e.g. `SELECT j['x'] AS k, k['y']`, or group by the longer path too",
+        )
+        .set_span(node_span(arena.get(id))))
     }
 }

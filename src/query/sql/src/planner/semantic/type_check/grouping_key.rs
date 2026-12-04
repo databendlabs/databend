@@ -811,6 +811,17 @@ where A: TypeCheckAdapter
         }
     }
 
+    /// Whether expression nodes can match a key of an active grouping sets scope.
+    pub(super) fn matches_grouping_sets_keys(&self) -> bool {
+        self.active_scopes().any(|(_, context)| {
+            context.aggregate_info.has_grouping_keys()
+                && context
+                    .grouping_key_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.key_identities.is_some())
+        })
+    }
+
     /// Whether some grouping scope is active, whose input columns are
     /// checked, with keys or not.
     pub(super) fn in_active_grouping_scope(&self) -> bool {
@@ -868,7 +879,7 @@ where A: TypeCheckAdapter
             match identities {
                 Some(identities) => {
                     if let Some(bound) =
-                        self.grouping_sets_key_output(arena, id, position, &identities)
+                        self.grouping_sets_key_output(arena, id, position, &identities)?
                     {
                         return Ok(Some(bound));
                     }
