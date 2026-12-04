@@ -75,6 +75,7 @@ use crate::operations::recluster::ReclusterTaskBudget;
 use crate::operations::recluster::ReclusterTaskCandidate;
 use crate::operations::recluster::SelectedReclusterSegment;
 use crate::operations::recluster::VECTOR_LEVEL_MIXED;
+use crate::operations::recluster::linear_recluster::HotspotPeak;
 use crate::operations::recluster::task_candidate;
 use crate::statistics::VectorClusterInfo;
 use crate::statistics::partition_values;
@@ -828,32 +829,27 @@ impl ReclusterMutator {
                 continue;
             };
             let group_idx = groups.len();
-            for &(peak, height, width) in &scan.peaks {
-                peaks.push((group_idx, peak, height, width));
-            }
+            peaks.extend(scan.peaks().iter().map(|&peak| (group_idx, peak)));
             groups.push((group, indices, scan));
         }
-        peaks.sort_by(|left, right| {
+        peaks.sort_by(|(left_group, left), (right_group, right)| {
             right
-                .2
-                .cmp(&left.2)
-                .then_with(|| right.3.cmp(&left.3))
+                .depth
+                .cmp(&left.depth)
+                .then_with(|| right.width.cmp(&left.width))
                 .then_with(|| {
-                    let left_group = groups[left.0].0;
-                    let right_group = groups[right.0].0;
-                    (left_group, left.1).cmp(&(right_group, right.1))
+                    (groups[*left_group].0, left.pos).cmp(&(groups[*right_group].0, right.pos))
                 })
         });
         let selected_peaks = &peaks[..peaks.len().min(MULTI_PEAK_LIMIT)];
         let make_tasks = |group_idx: usize,
-                          peak: usize,
-                          height: usize,
+                          peak: HotspotPeak,
                           centered: bool,
                           contiguous: bool,
                           limit: usize| {
             let (group, indices, scan) = &groups[group_idx];
             scan.peak_packs(
-                peak,
+                peak.pos,
                 centered,
                 contiguous,
                 limit,
@@ -866,28 +862,21 @@ impl ReclusterMutator {
                 group: *group,
                 blocks: selected,
                 bytes,
-                max_depth: height,
-                average_depth: scan.average_depth,
+                max_depth: peak.depth,
+                average_depth: scan.average_depth(),
             })
             .collect::<Vec<_>>()
         };
 
         let mut spread = Vec::with_capacity(MULTI_PEAK_LIMIT);
-        for (rank, &(group_idx, peak, height, _)) in peaks.iter().enumerate() {
+        for (rank, &(group_idx, peak)) in peaks.iter().enumerate() {
             let quota =
                 MULTI_PEAK_LIMIT / peaks.len() + usize::from(rank < MULTI_PEAK_LIMIT % peaks.len());
             if quota == 0 {
                 break;
             }
-            spread.extend(make_tasks(
-                group_idx,
-                peak,
-                height,
-                true,
-                false,
-                quota.div_ceil(2),
-            ));
-            spread.extend(make_tasks(group_idx, peak, height, false, false, quota / 2));
+            spread.extend(make_tasks(group_idx, peak, true, false, quota.div_ceil(2)));
+            spread.extend(make_tasks(group_idx, peak, false, false, quota / 2));
         }
 
         let mut batches: Vec<Vec<PlannedLinearTask>> = Vec::new();
@@ -932,8 +921,8 @@ impl ReclusterMutator {
         let run_limit = task_budget.map_or(task_limit, |budget| task_limit.min(budget.nodes));
         let mut focus_runs = Vec::new();
         let mut first_groups = Vec::new();
-        for &(group_idx, peak, height, _) in selected_peaks {
-            let tasks = make_tasks(group_idx, peak, height, false, true, run_limit);
+        for &(group_idx, peak) in selected_peaks {
+            let tasks = make_tasks(group_idx, peak, false, true, run_limit);
             if task_budget.is_none()
                 && let Some(first) = tasks.first()
             {
@@ -941,13 +930,13 @@ impl ReclusterMutator {
             }
             focus_runs.push(tasks);
         }
-        if let Some(&(group_idx, peak, height, _)) = selected_peaks.first() {
-            focus_runs.push(make_tasks(group_idx, peak, height, true, false, run_limit));
+        if let Some(&(group_idx, peak)) = selected_peaks.first() {
+            focus_runs.push(make_tasks(group_idx, peak, true, false, run_limit));
             let (_, indices, scan) = &groups[group_idx];
             if spread.is_empty()
                 && focus_runs.iter().all(Vec::is_empty)
                 && !scan
-                    .peak_packs(peak, false, true, 1, indices, blocks, usize::MAX)
+                    .peak_packs(peak.pos, false, true, 1, indices, blocks, usize::MAX)
                     .is_empty()
             {
                 return Err(ErrorCode::NoResourcesAvailable(
