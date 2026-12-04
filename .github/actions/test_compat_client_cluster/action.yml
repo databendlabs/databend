@@ -71,7 +71,26 @@ runs:
     - name: Run java client compat tests
       if: ${{ inputs.nox_session == 'java_client' }}
       shell: bash
-      run: nox -f tests/nox/noxfile.py -s java_client
+      run: nox -f tests/nox/noxfile.py -s "java_client(driver_version='0.4.1')"
+
+    - name: Collect JDBC debug logs
+      if: ${{ failure() && inputs.nox_session == 'java_client' }}
+      shell: bash
+      run: |
+        mkdir -p .databend/jdbc-debug
+        docker logs nginx_db > .databend/jdbc-debug/nginx.log 2>&1 || true
+
+    - name: Upload JDBC debug logs
+      if: ${{ failure() && inputs.nox_session == 'java_client' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: jdbc-conflict-logs-attempt-${{ github.run_attempt }}
+        retention-days: 7
+        path: |
+          .databend/logs_*/**
+          .databend/jdbc-debug/nginx.log
+          tests/nox/cache/test-output/jdbc-0.4.1/**
+        include-hidden-files: true
 
     - name: Run go client compat tests
       if: ${{ inputs.nox_session == 'go_client' }}
