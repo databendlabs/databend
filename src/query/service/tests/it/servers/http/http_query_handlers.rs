@@ -2197,6 +2197,124 @@ async fn test_txn_error() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_txn_finalize_without_draining_results() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+
+    let begin = TestHttpQueryRequest::new(serde_json::json!({"sql": "begin"}))
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    assert_eq!(begin.state, ExecuteStateKind::Succeeded, "{begin:?}");
+
+    let mut query = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select sleep(1)",
+        "session": begin.session,
+        "pagination": {"wait_time_secs": 0},
+    }));
+    let (status, first, _) = query.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{first:?}");
+    assert!(!first.state.is_stopped(), "{first:?}");
+    assert!(first.data.is_empty(), "{first:?}");
+    let session = first.session.unwrap();
+    assert_eq!(session.txn_state, Some(TxnState::Active));
+    let final_uri = first.final_uri.unwrap();
+
+    // Wait for execution to finish without requesting any result page.
+    let stats_uri = first.stats_uri.unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = query.do_request_raw(Method::GET, &stats_uri).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&response.into_body().into_vec().await?)?;
+            let state: ExecuteStateKind = serde_json::from_value(body["state"].clone())?;
+            if state.is_stopped() {
+                break Ok::<_, anyhow::Error>(state);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    assert_eq!(state, ExecuteStateKind::Succeeded);
+
+    // The next statement may arrive before the client's background /final.
+    let next = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select 1",
+        "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(next.state, ExecuteStateKind::Succeeded, "{next:?}");
+    let next_session = next.session.unwrap();
+    assert_eq!(next_session.txn_state, Some(TxnState::Active));
+
+    // Neither a late /final nor a retry may republish the consumed key.
+    for _ in 0..2 {
+        let (status, finalized, _) = query.do_request(Method::GET, &final_uri).await?;
+        assert_eq!(status, StatusCode::OK, "{finalized:?}");
+        let finalized = finalized.unwrap();
+        assert_eq!(finalized.state, ExecuteStateKind::Succeeded);
+        assert!(finalized.session.is_none());
+    }
+    let stale = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select 2",
+        "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(stale.error.unwrap().code, ErrorCode::TRANSACTION_NOT_FOUND);
+
+    let commit = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "commit",
+        "session": next_session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(commit.state, ExecuteStateKind::Succeeded, "{commit:?}");
+    assert_eq!(
+        commit.session.unwrap().txn_state,
+        Some(TxnState::AutoCommit)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_txn_planning_failure_allows_rollback() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let begin = TestHttpQueryRequest::new(serde_json::json!({"sql": "begin"}))
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    let failed = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "1;", "session": begin.session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(failed.state, ExecuteStateKind::Failed, "{failed:?}");
+    let session = failed.session.unwrap();
+    assert_eq!(session.txn_state, Some(TxnState::Fail));
+    let rollback = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "rollback", "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(rollback.state, ExecuteStateKind::Succeeded, "{rollback:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_txn_timeout() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
     let wait_time_secs = 5;

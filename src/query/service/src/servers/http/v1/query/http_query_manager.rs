@@ -224,7 +224,7 @@ impl HttpQueryManager {
     }
 
     #[async_backtrace::framed]
-    pub(crate) async fn add_txn(
+    pub(crate) fn add_txn(
         self: &Arc<Self>,
         last_query_id: String,
         txn_mgr: TxnManagerRef,
