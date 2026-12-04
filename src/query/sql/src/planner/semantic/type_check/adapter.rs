@@ -394,11 +394,17 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
             SessionFunction::ClientSessionId => Ok(Scalar::String(
                 self.ctx.get_current_client_session_id().unwrap_or_default(),
             )),
-            SessionFunction::LastQueryId(index) => Ok(self
-                .ctx
-                .get_last_query_id(index)
-                .map(Scalar::String)
-                .unwrap_or(Scalar::Null)),
+            SessionFunction::LastQueryId(index) => {
+                // The id changes with every query of the session, so a result that holds it is
+                // keyed by it. `RESULT_SCAN(last_query_id())` finds its cached result by the id
+                // itself, whatever the key.
+                let last_query_id = self.ctx.get_last_query_id(index);
+                self.ctx.result_cache_state().add_cache_key_extra(format!(
+                    "last_query_id({index}):{:x}",
+                    Sha256::digest(last_query_id.as_deref().unwrap_or_default())
+                ));
+                Ok(last_query_id.map(Scalar::String).unwrap_or(Scalar::Null))
+            }
             SessionFunction::Variable(key) => {
                 Ok(self.ctx.get_variable(key).unwrap_or(Scalar::Null))
             }

@@ -315,8 +315,8 @@ impl InvertedIndexWriter {
 
         let index_builder = IndexBuilder::new()
             .settings(index_settings)
-            .schema(index_schema.clone())
-            .tokenizers(tokenizer_manager.clone());
+            .schema(index_schema)
+            .tokenizers(tokenizer_manager);
 
         let index = index_builder.open_or_create(directory.clone())?;
         let index_writer = SingleSegmentIndexWriter::new(index, INDEX_WRITER_TABLE_SIZING_HINT)?;

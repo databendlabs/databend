@@ -207,7 +207,7 @@ impl MatchedSplitProcessor {
                     let filter = item.0.as_ref().map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS));
                     ops.push(MutationKind::Delete(DeleteDataBlockMutation {
                         delete_mutator: DeleteByExprMutator::create(
-                            filter.clone(),
+                            filter,
                             ctx.get_function_context()?,
                             row_id_idx,
                             input_schema.num_fields(),
@@ -459,7 +459,7 @@ impl MatchedSplitProcessor {
             .enumerate()
             .map(|(idx, col)| {
                 check(
-                    &RawExpr::Cast {
+                    RawExpr::Cast {
                         span: None,
                         is_try: false,
                         expr: Box::new(RawExpr::ColumnRef {

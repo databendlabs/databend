@@ -69,7 +69,7 @@ impl AsyncSystemTable for RolesTable {
             .collect();
         let inherited_roles_names: Vec<String> = roles
             .iter()
-            .map(|x| x.grants.roles().iter().sorted().join(", ").to_string())
+            .map(|x| x.grants.roles().iter().sorted().join(", "))
             .collect();
 
         let created_on = roles

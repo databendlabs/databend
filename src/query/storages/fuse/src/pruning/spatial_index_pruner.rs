@@ -80,8 +80,7 @@ impl SpatialIndexPruner {
                 column_ids.push(predicate.column_id);
             }
         }
-        let reader =
-            SpatialIndexReader::create(operator.clone(), settings, cache_policy, column_ids);
+        let reader = SpatialIndexReader::create(operator, settings, cache_policy, column_ids);
 
         let base_domains = ConstantFolder::full_input_domains(&result.expr);
 

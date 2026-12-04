@@ -16,8 +16,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
-use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberDataType;
 
 use crate::ColumnBinding;
 use crate::Visibility;
@@ -126,19 +124,18 @@ impl RuleNormalizeAggregateOptimizer {
                     }
 
                     let scalar = if nullable {
-                        let not_null_check = ScalarExpr::FunctionCall(FunctionCall {
-                            span: None,
-                            func_name: "is_not_null".to_string(),
-                            params: vec![],
-                            arguments: vec![function.args[0].clone()],
-                            return_type: Box::new(DataType::Boolean),
-                        });
+                        let not_null_check = ScalarExpr::FunctionCall(FunctionCall::new(
+                            None,
+                            "is_not_null".to_string(),
+                            vec![],
+                            vec![function.args[0].clone()],
+                        )?);
 
-                        ScalarExpr::FunctionCall(FunctionCall {
-                            span: None,
-                            func_name: "if".to_string(),
-                            params: vec![],
-                            arguments: vec![
+                        ScalarExpr::FunctionCall(FunctionCall::new(
+                            None,
+                            "if".to_string(),
+                            vec![],
+                            vec![
                                 not_null_check,
                                 ScalarExpr::ConstantExpr(ConstantExpr {
                                     span: None,
@@ -149,8 +146,7 @@ impl RuleNormalizeAggregateOptimizer {
                                     value: 0u64.into(),
                                 }),
                             ],
-                            return_type: Box::new(DataType::Number(NumberDataType::UInt64)),
-                        })
+                        )?)
                     } else {
                         ScalarExpr::ConstantExpr(ConstantExpr {
                             span: None,

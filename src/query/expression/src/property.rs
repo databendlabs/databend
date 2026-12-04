@@ -17,6 +17,7 @@ use databend_common_column::types::timestamp_tz;
 use enum_as_inner::EnumAsInner;
 
 use crate::ColumnBuilder;
+use crate::ContextDeps;
 use crate::FunctionContext;
 use crate::Scalar;
 use crate::types::AccessType;
@@ -58,6 +59,11 @@ pub type MonotonicityCheck = fn(&FunctionContext, &[Domain]) -> Option<usize>;
 #[derive(Debug, Clone)]
 pub struct FunctionProperty {
     pub non_deterministic: bool,
+    /// For a non-deterministic function, the context its value depends on, e.g. the date the
+    /// query started on for `today()`: queries that agree on it get the same value, so caches
+    /// keyed by it may reuse what the value went into. Empty when the value differs for every
+    /// query, as for `now()`.
+    pub context_deps: ContextDeps,
     /// The result for a row also depends on the other rows of the input block, e.g. on the
     /// preceding rows. Removing input rows before the function is evaluated can change its
     /// result for the rows that remain, so a filter must not be moved below it.
@@ -87,6 +93,13 @@ impl FunctionProperty {
 
     pub fn non_deterministic(mut self) -> Self {
         self.non_deterministic = true;
+        self
+    }
+
+    /// The function is non-deterministic only through `deps`, see `context_deps`.
+    pub fn depends_on(mut self, deps: impl Into<ContextDeps>) -> Self {
+        self.non_deterministic = true;
+        self.context_deps = deps.into();
         self
     }
 
@@ -120,6 +133,7 @@ impl Default for FunctionProperty {
     fn default() -> Self {
         FunctionProperty {
             non_deterministic: false,
+            context_deps: ContextDeps::EMPTY,
             depends_on_other_rows: false,
             dictionary_eval: false,
             monotonicity: false,

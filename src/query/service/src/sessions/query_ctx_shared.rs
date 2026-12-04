@@ -416,7 +416,7 @@ impl QueryContextShared {
         let mut write_guard = self.warehouse_cache.write();
 
         if write_guard.is_none() {
-            *write_guard = Some(warehouse.clone());
+            *write_guard = Some(warehouse);
         }
 
         Ok(write_guard.as_ref().cloned().expect("expect cluster."))

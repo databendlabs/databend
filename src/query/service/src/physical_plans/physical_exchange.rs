@@ -21,7 +21,6 @@ use databend_common_expression::ConstantFolder;
 use databend_common_expression::RemoteExpr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::ColumnSet;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::optimizer::ir::PExpr;
 
@@ -117,9 +116,7 @@ impl PhysicalPlanBuilder {
         let kind = match exchange {
             databend_common_sql::plans::Exchange::NodeToNodeHash(scalars) => {
                 for scalar in scalars {
-                    let expr = scalar
-                        .type_check(input_schema.as_ref())?
-                        .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
+                    let expr = scalar.type_check_in(input_schema.as_ref())?;
                     let (expr, _) =
                         ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                     keys.push(expr.as_remote_expr());
@@ -128,9 +125,7 @@ impl PhysicalPlanBuilder {
             }
             databend_common_sql::plans::Exchange::GlobalHash(scalars) => {
                 for scalar in scalars {
-                    let expr = scalar
-                        .type_check(input_schema.as_ref())?
-                        .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
+                    let expr = scalar.type_check_in(input_schema.as_ref())?;
                     let (expr, _) =
                         ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                     keys.push(expr.as_remote_expr());

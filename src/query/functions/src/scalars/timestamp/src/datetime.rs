@@ -185,7 +185,7 @@ pub fn register_casts(registry: &mut FunctionRegistry) {
         (int64.clone(), DataType::Timestamp),
         (int64.clone(), DataType::Date),
         (DataType::Date, int64.clone()),
-        (DataType::Timestamp, int64.clone()),
+        (DataType::Timestamp, int64),
     ] {
         registry.register_cast(Some(src), dest);
     }
@@ -518,7 +518,7 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
                         }
                         Err(e) => {
                             output.push_null();
-                            return Err(e.to_string());
+                            return Err(e);
                         }
                     }
                 }
@@ -555,7 +555,7 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
 
 fn parse_date_with_format(value: &str, format: &str) -> Result<i32, String> {
     let date = NaiveDate::parse_from_str(value, format).map_err(|err| err.to_string())?;
-    check_input_year(date.year()).map_err(|err| err.message().to_string())?;
+    check_input_year(date.year()).map_err(|err| err.message())?;
     check_date(i64::from(date.num_days_from_ce() - EPOCH_DAYS_FROM_CE))
 }
 
@@ -1274,7 +1274,7 @@ fn normalize_date_parts(year: i64, month: i64, day: i64) -> Result<NaiveDate, St
     // bounds applied after timezone resolution.
     let year =
         i32::try_from(year).map_err(|_| "Invalid date: input year out of range".to_string())?;
-    check_input_year(year).map_err(|err| err.message().to_string())?;
+    check_input_year(year).map_err(|err| err.message())?;
     let year = i64::from(year);
     let month_offset = month
         .checked_sub(1)
@@ -1296,7 +1296,7 @@ fn normalize_date_parts(year: i64, month: i64, day: i64) -> Result<NaiveDate, St
     let date = base
         .checked_add_signed(duration)
         .ok_or_else(|| format!("Date out of range: year={year}, month={month}, day={day}"))?;
-    check_input_year(date.year()).map_err(|err| err.message().to_string())?;
+    check_input_year(date.year()).map_err(|err| err.message())?;
     Ok(date)
 }
 

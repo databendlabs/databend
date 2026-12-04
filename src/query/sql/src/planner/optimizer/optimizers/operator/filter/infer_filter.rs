@@ -401,17 +401,15 @@ impl<'a> InferFilterOptimizer<'a> {
                 {
                     continue;
                 }
-                let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [expr]);
-                result.push(ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: String::from(predicate.op.to_func_name()),
-                    params: vec![],
-                    arguments: vec![
+                result.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                    None,
+                    String::from(predicate.op.to_func_name()),
+                    vec![],
+                    vec![
                         expr.clone(),
                         ScalarExpr::ConstantExpr(predicate.constant.clone()),
                     ],
-                    return_type: Box::new(return_type),
-                }));
+                )?));
             }
         }
 
@@ -433,21 +431,15 @@ impl<'a> InferFilterOptimizer<'a> {
                             {
                                 continue;
                             }
-                            let return_type =
-                                ScalarExpr::passthrough_nullable_type(DataType::Boolean, [
-                                    &self.exprs[equal_indexes[i]],
-                                    &self.exprs[equal_indexes[j]],
-                                ]);
-                            result.push(ScalarExpr::FunctionCall(FunctionCall {
-                                span: None,
-                                func_name: String::from(ComparisonOp::Equal.to_func_name()),
-                                params: vec![],
-                                arguments: vec![
+                            result.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                                None,
+                                String::from(ComparisonOp::Equal.to_func_name()),
+                                vec![],
+                                vec![
                                     self.exprs[equal_indexes[i]].clone(),
                                     self.exprs[equal_indexes[j]].clone(),
                                 ],
-                                return_type: Box::new(return_type),
-                            }));
+                            )?));
                         }
                     }
                 }
@@ -1080,15 +1072,9 @@ mod tests {
     }
 
     fn comparison(left: ScalarExpr, op: ComparisonOp, right: ScalarExpr) -> ScalarExpr {
-        let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&left, &right]);
-        FunctionCall {
-            span: None,
-            func_name: op.to_func_name().to_string(),
-            params: vec![],
-            arguments: vec![left, right],
-            return_type: Box::new(return_type),
-        }
-        .into()
+        FunctionCall::new(None, op.to_func_name(), vec![], vec![left, right])
+            .unwrap()
+            .into()
     }
 
     fn filter(column: &ScalarExpr, op: ComparisonOp, value: Scalar) -> ScalarExpr {

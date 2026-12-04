@@ -751,7 +751,7 @@ impl ArrayMovingBuilder {
         };
         NameRoute::new(
             &["group_array_moving_avg"],
-            arguments.clone(),
+            arguments,
             metadata,
             NullInput::Native,
         )
@@ -777,7 +777,7 @@ impl ArrayMovingBuilder {
         };
         NameRoute::new(
             &["group_array_moving_sum"],
-            arguments.clone(),
+            arguments,
             metadata,
             NullInput::Native,
         )
@@ -906,7 +906,7 @@ impl ArrayMovingBuilder {
     {
         let return_type = info.return_type.clone();
         build.create(
-            return_type.clone(),
+            return_type,
             <State as ArrayMovingStateDescription>::state_description(serialized_type),
             ArrayMovingEval::new(info),
         )

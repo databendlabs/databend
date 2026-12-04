@@ -134,7 +134,7 @@ mod tests {
     }
 
     fn call(name: &str, args: &[Expr<String>]) -> Expr<String> {
-        check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
+        check_function(None, name, &[], args.to_vec(), &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn columns(filter: &Expr<String>) -> Vec<String> {

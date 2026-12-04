@@ -48,7 +48,14 @@ impl FuseTable {
         policy: CachePolicy,
     ) -> Result<Arc<BlockReader>> {
         let table_schema = self.schema_with_stream();
-        BlockReader::create(ctx, self.operator.clone(), table_schema, projection, policy)
+        BlockReader::create(
+            ctx,
+            self.file_owner(),
+            self.operator.clone(),
+            table_schema,
+            projection,
+            policy,
+        )
     }
 
     // Build the block reader.

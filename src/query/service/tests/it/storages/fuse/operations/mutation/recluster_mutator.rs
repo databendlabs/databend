@@ -131,7 +131,13 @@ async fn segment_pruning(
     segment_locations: Vec<SegmentLocation>,
 ) -> anyhow::Result<Vec<(SegmentLocation, Arc<CompactSegmentInfo>)>> {
     let (pruning_ctx, segment_pruner, max_concurrency) =
-        FuseTable::create_recluster_segment_pruner(ctx, schema, data_accessor, &None)?;
+        FuseTable::create_recluster_segment_pruner(
+            ctx,
+            Default::default(),
+            schema,
+            data_accessor,
+            &None,
+        )?;
     Ok(FuseTable::segment_pruning(
         pruning_ctx,
         segment_pruner,

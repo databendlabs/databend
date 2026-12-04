@@ -70,7 +70,7 @@ where S: Serializer {
     )
     .unwrap()
     .with_timezone(&chrono::Local);
-    s.serialize_str(t.to_rfc3339().to_string().as_str())
+    s.serialize_str(t.to_rfc3339().as_str())
 }
 
 #[derive(Clone, Serialize)]

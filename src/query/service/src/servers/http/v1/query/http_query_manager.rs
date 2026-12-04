@@ -156,7 +156,7 @@ impl HttpQueryManager {
     }
 
     pub(crate) fn get_query(self: &Arc<Self>, query_id: &str) -> Option<Arc<HttpQuery>> {
-        self.queries.read().get(query_id).map(|q| q.to_owned())
+        self.queries.read().get(query_id)
     }
 
     #[async_backtrace::framed]
@@ -224,7 +224,7 @@ impl HttpQueryManager {
     }
 
     #[async_backtrace::framed]
-    pub(crate) async fn add_txn(
+    pub(crate) fn add_txn(
         self: &Arc<Self>,
         last_query_id: String,
         txn_mgr: TxnManagerRef,

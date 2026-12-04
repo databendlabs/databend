@@ -132,7 +132,7 @@ impl SnapshotGenerator for AppendGenerator {
         let mut snapshot = TableSnapshot::try_new(
             Some(table_info.ident.seq),
             previous.clone(),
-            table_schema.clone(),
+            table_schema,
             new_summary,
             new_segments,
             cluster_key_info,

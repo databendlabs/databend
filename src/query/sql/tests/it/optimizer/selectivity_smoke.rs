@@ -75,24 +75,15 @@ fn constant_expr(value: Scalar) -> ScalarExpr {
 }
 
 fn comparison_expr(func_name: &str, left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
-    ScalarExpr::FunctionCall(ScalarFunctionCall {
-        span: None,
-        func_name: func_name.to_string(),
-        params: vec![],
-        arguments: vec![left, right],
-        return_type: Box::new(DataType::Boolean),
-    })
+    ScalarExpr::FunctionCall(
+        ScalarFunctionCall::new(None, func_name.to_string(), vec![], vec![left, right]).unwrap(),
+    )
 }
 
 fn function_expr(func_name: &str, arguments: Vec<ScalarExpr>) -> ScalarExpr {
-    let return_type = arguments[0].data_type().into_owned();
-    ScalarExpr::FunctionCall(ScalarFunctionCall {
-        span: None,
-        func_name: func_name.to_string(),
-        params: vec![],
-        arguments,
-        return_type: Box::new(return_type),
-    })
+    ScalarExpr::FunctionCall(
+        ScalarFunctionCall::new(None, func_name.to_string(), vec![], arguments).unwrap(),
+    )
 }
 
 #[test]

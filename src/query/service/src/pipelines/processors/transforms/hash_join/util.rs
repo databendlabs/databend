@@ -66,15 +66,15 @@ pub(crate) fn min_max_filter(
         probe_key.span(),
         "gte",
         &[],
-        &[probe_key.clone(), min],
+        vec![probe_key.clone(), min],
         &BUILTIN_FUNCTIONS,
     )?;
     let lte = check_function(
         probe_key.span(),
         "lte",
         &[],
-        &[probe_key.clone(), max],
+        vec![probe_key.clone(), max],
         &BUILTIN_FUNCTIONS,
     )?;
-    check_function(None, "and_filters", &[], &[gte, lte], &BUILTIN_FUNCTIONS)
+    check_function(None, "and_filters", &[], vec![gte, lte], &BUILTIN_FUNCTIONS)
 }

@@ -45,6 +45,7 @@ use tokio::sync::Semaphore;
 use crate::FuseTable;
 use crate::SegmentLocation;
 use crate::io::SegmentsIO;
+use crate::io::TableFileOwner;
 use crate::operations::recluster::CandidateScore;
 use crate::operations::recluster::ReclusterCandidateWindow;
 use crate::operations::recluster::ReclusterFinalCarry;
@@ -465,6 +466,7 @@ impl FuseTable {
                 if recluster_segment_pruner.is_none() {
                     recluster_segment_pruner = Some(Self::create_recluster_segment_pruner(
                         &ctx,
+                        self.file_owner(),
                         self.schema_with_stream(),
                         self.get_operator(),
                         &push_downs,
@@ -726,6 +728,7 @@ impl FuseTable {
 
     pub fn create_recluster_segment_pruner(
         ctx: &Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
         schema: TableSchemaRef,
         dal: Operator,
         push_down: &Option<PushDownInfo>,
@@ -742,6 +745,7 @@ impl FuseTable {
         // During re-cluster, we do not rebuild missing bloom index.
         let pruning_ctx = PruningContext::try_create(
             ctx,
+            file_owner,
             dal,
             schema.clone(),
             push_down,

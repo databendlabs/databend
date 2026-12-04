@@ -605,16 +605,11 @@ fn test_range_index_keeps_nullable_boolean_cast_under_is_true() {
         scalar: Scalar::Boolean(true),
         data_type: nullable_boolean,
     });
-    let eq_expr = check_function(None, "eq", &[], &[cast, constant], &BUILTIN_FUNCTIONS).unwrap();
-    let expr = check_function(None, "is_true", &[], &[eq_expr], &BUILTIN_FUNCTIONS).unwrap();
-    let inverted_expr = check_function(
-        None,
-        "not",
-        &[],
-        std::slice::from_ref(&expr),
-        &BUILTIN_FUNCTIONS,
-    )
-    .unwrap();
+    let eq_expr =
+        check_function(None, "eq", &[], vec![cast, constant], &BUILTIN_FUNCTIONS).unwrap();
+    let expr = check_function(None, "is_true", &[], vec![eq_expr], &BUILTIN_FUNCTIONS).unwrap();
+    let inverted_expr =
+        check_function(None, "not", &[], vec![expr.clone()], &BUILTIN_FUNCTIONS).unwrap();
     let input_domains = [("b".to_string(), Domain::full(&DataType::Boolean))]
         .into_iter()
         .collect();
@@ -668,12 +663,12 @@ fn test_range_index_plain_predicate_without_rewrite_candidates() {
         scalar: Scalar::Array(Int64Type::from_data(vec![1i64, 5, 9])),
         data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
     });
-    let eq = check_function(None, "eq", &[], &[site_code, target], &BUILTIN_FUNCTIONS).unwrap();
+    let eq = check_function(None, "eq", &[], vec![site_code, target], &BUILTIN_FUNCTIONS).unwrap();
     let contains = check_function(
         None,
         "contains",
         &[],
-        &[in_list, account],
+        vec![in_list, account],
         &BUILTIN_FUNCTIONS,
     )
     .unwrap();
@@ -681,7 +676,7 @@ fn test_range_index_plain_predicate_without_rewrite_candidates() {
         None,
         "and_filters",
         &[],
-        &[eq, contains],
+        vec![eq, contains],
         &BUILTIN_FUNCTIONS,
     )
     .unwrap();
@@ -797,12 +792,12 @@ fn test_range_index_int_column_string_literal_with_contains() {
         scalar: Scalar::Array(Int64Type::from_data(vec![1i64, 5, 9])),
         data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
     });
-    let eq = check_function(None, "eq", &[], &[site_code, target], &BUILTIN_FUNCTIONS).unwrap();
+    let eq = check_function(None, "eq", &[], vec![site_code, target], &BUILTIN_FUNCTIONS).unwrap();
     let contains = check_function(
         None,
         "contains",
         &[],
-        &[in_list, account],
+        vec![in_list, account],
         &BUILTIN_FUNCTIONS,
     )
     .unwrap();
@@ -810,7 +805,7 @@ fn test_range_index_int_column_string_literal_with_contains() {
         None,
         "and_filters",
         &[],
-        &[eq, contains],
+        vec![eq, contains],
         &BUILTIN_FUNCTIONS,
     )
     .unwrap();

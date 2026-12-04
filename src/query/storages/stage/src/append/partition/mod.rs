@@ -128,7 +128,7 @@ impl PartitionByRuntime {
             if let Some(indices) = groups.remove(&key) {
                 let partition_arc = key.as_ref().map(|k| Arc::<str>::from(k.as_str()));
                 let mut taken = block.clone().take(indices.as_slice())?;
-                if let Some(partition) = partition_arc.clone() {
+                if let Some(partition) = partition_arc {
                     let meta = CopyPartitionMeta::new(partition);
                     taken = taken.add_meta(Some(Box::new(meta)))?;
                 } else {

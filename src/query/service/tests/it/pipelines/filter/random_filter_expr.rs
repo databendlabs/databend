@@ -25,7 +25,6 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::ColumnBinding;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::Visibility;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::plans::BoundColumnRef;
@@ -196,9 +195,7 @@ fn convert_scalar_expr_to_remote_expr(
         "0",
         data_type.clone(),
     )]));
-    let expr = scalar_expr
-        .type_check(schema.as_ref())?
-        .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+    let expr = scalar_expr.type_check_in(schema.as_ref())?;
     Ok(expr.as_remote_expr())
 }
 

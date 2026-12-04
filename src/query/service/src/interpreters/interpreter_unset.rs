@@ -110,7 +110,7 @@ impl UnSetInterpreter {
                         Some(val) => {
                             let final_val = if global_settings.is_empty() {
                                 self.ctx.get_session_settings().unset_setting(&var);
-                                val.to_string()
+                                val
                             } else {
                                 global_settings
                                     .iter()
@@ -118,7 +118,7 @@ impl UnSetInterpreter {
                                     .map_or(
                                         {
                                             self.ctx.get_session_settings().unset_setting(&var);
-                                            val.to_string()
+                                            val
                                         },
                                         |setting| setting.value.to_string(),
                                     )

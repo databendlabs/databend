@@ -213,8 +213,7 @@ impl Binder {
             .map(|(pos, binding)| (binding.index, pos))
             .collect::<Vec<_>>();
         let remote_expr = scalar
-            .as_expr()?
-            .project_column_ref(|col| {
+            .try_as_expr_with(&|col| {
                 column_positions
                     .iter()
                     .find(|(index, _)| index == &col.index)

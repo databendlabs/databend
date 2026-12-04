@@ -195,7 +195,7 @@ impl PartitionPredicateRewriter<'_> {
             None,
             "eq",
             &[],
-            &[partition_expr.clone(), expected],
+            vec![partition_expr.clone(), expected],
             &BUILTIN_FUNCTIONS,
         ) else {
             return true;
@@ -339,7 +339,7 @@ mod tests {
     }
 
     fn call(name: &str, args: Vec<Expr<String>>) -> Expr<String> {
-        check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS).unwrap()
+        check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn assert_comparison_pruned(

@@ -1066,7 +1066,7 @@ impl CreateTableInterpreter {
         let constraints = self.plan.table_constraints.clone().unwrap_or_default();
 
         let mut table_meta = TableMeta {
-            schema: schema.clone(),
+            schema,
             engine: self.plan.engine.to_string(),
             storage_params: self.plan.storage_params.clone(),
             partition_key_seq: u32::from(options.contains_key(OPT_KEY_PARTITION_BY)),
@@ -1216,8 +1216,7 @@ impl CreateTableInterpreter {
         let session = self.ctx.get_current_session();
         if let Some(id) = session.get_client_session_id() {
             let client_session_manager = ClientSessionManager::instance();
-            client_session_manager
-                .add_temp_tbl_mgr(prefix.to_string(), session.temp_tbl_mgr().clone());
+            client_session_manager.add_temp_tbl_mgr(prefix.to_string(), session.temp_tbl_mgr());
             client_session_manager
                 .refresh_session_handle(
                     self.ctx.get_tenant(),

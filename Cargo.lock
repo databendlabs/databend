@@ -3080,7 +3080,6 @@ dependencies = [
  "micromarshal",
  "num-traits",
  "num_cpus",
- "once_cell",
  "parking_lot 0.12.3",
  "perf-event2",
  "pin-project-lite",
@@ -3091,7 +3090,6 @@ dependencies = [
  "quickcheck",
  "rand 0.8.5",
  "regex",
- "replace_with",
  "reqwest",
  "reqwest-hickory-resolver",
  "rustix 0.38.44",
@@ -3216,7 +3214,6 @@ dependencies = [
  "num-traits",
  "proptest",
  "serde",
- "serde_derive",
  "serde_json",
  "simdutf8",
 ]
@@ -3306,7 +3303,6 @@ dependencies = [
  "jiff",
  "libc",
  "object",
- "once_cell",
  "opendal 0.55.0",
  "parquet",
  "paste",
@@ -3361,6 +3357,7 @@ dependencies = [
  "databend_educe",
  "divan",
  "enum-as-inner",
+ "enumflags2",
  "ethnum",
  "futures",
  "geo",
@@ -3376,7 +3373,6 @@ dependencies = [
  "memchr",
  "micromarshal",
  "num-bigint",
- "num-derive",
  "num-traits",
  "pretty_assertions",
  "proptest",
@@ -3545,7 +3541,6 @@ version = "0.1.0"
 dependencies = [
  "ahash 0.8.12",
  "bumpalo",
- "cfg-if",
  "databend-common-base",
  "ethnum",
  "rand 0.8.5",
@@ -3580,7 +3575,6 @@ dependencies = [
  "base64 0.22.1",
  "bincode 2.0.1",
  "borsh",
- "byteorder",
  "bytes",
  "chrono",
  "chrono-tz 0.10.4",
@@ -3601,7 +3595,6 @@ dependencies = [
  "rand 0.8.5",
  "rmp-serde",
  "roaring 0.10.12",
- "scroll 0.12.0",
  "serde",
  "smallvec",
  "wkt",
@@ -3973,7 +3966,6 @@ dependencies = [
  "itertools 0.13.0",
  "log",
  "num_cpus",
- "once_cell",
  "serde",
  "serde_json",
  "tokio",
@@ -3988,6 +3980,7 @@ dependencies = [
  "async-backtrace",
  "async-recursion",
  "async-trait",
+ "borsh",
  "chrono",
  "chrono-tz 0.10.4",
  "cidr",
@@ -4541,7 +4534,6 @@ dependencies = [
  "itertools 0.13.0",
  "jsonb",
  "log",
- "once_cell",
  "opendal 0.55.0",
  "parking_lot 0.12.3",
  "regex",
@@ -4640,7 +4632,6 @@ dependencies = [
  "log",
  "p256",
  "parking_lot 0.12.3",
- "passwords",
  "pretty_assertions",
  "rand 0.8.5",
  "reqwest",
@@ -4925,7 +4916,6 @@ dependencies = [
  "hex",
  "jsonb",
  "num-traits",
- "once_cell",
  "proj4rs",
 ]
 
@@ -5710,10 +5700,8 @@ dependencies = [
  "base64 0.22.1",
  "buf-list",
  "bumpalo",
- "byteorder",
  "bytes",
  "bytesize",
- "cfg-if",
  "chrono",
  "chrono-tz 0.10.4",
  "concurrent-queue",
@@ -5794,7 +5782,6 @@ dependencies = [
  "dyn-clone",
  "ethnum",
  "fastrace",
- "flatbuffers",
  "futures",
  "futures-util",
  "geo",
@@ -7576,7 +7563,7 @@ dependencies = [
  "geo-types",
  "geojson",
  "log",
- "scroll 0.13.0",
+ "scroll",
  "serde_json",
  "thiserror 2.0.20",
  "wkt",
@@ -8724,18 +8711,16 @@ dependencies = [
 
 [[package]]
 name = "inferno"
-version = "0.11.21"
+version = "0.12.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "232929e1d75fe899576a3d5c7416ad0d88dbfbb3c3d6aa00873a7408a50ddb88"
+checksum = "0c460d4fa06223667240720ab69a8045133755ae6dfbe100cf481b95e3a014f1"
 dependencies = [
  "ahash 0.8.12",
- "indexmap 2.14.0",
- "is-terminal",
  "itoa",
  "log",
  "num-format",
  "once_cell",
- "quick-xml 0.26.0",
+ "quick-xml 0.41.0",
  "rgb",
  "str_stack",
 ]
@@ -8835,17 +8820,6 @@ checksum = "4f867b9d1d896b67beb18518eda36fdb77a32ea590de864f1325b294a6d14397"
 dependencies = [
  "memchr",
  "serde",
-]
-
-[[package]]
-name = "is-terminal"
-version = "0.4.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e04d7f318608d35d4b61ddd75cbdaee86b023ebe2bd5a66ee0915f0bf93095a9"
-dependencies = [
- "hermit-abi",
- "libc",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11003,15 +10977,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "passwords"
-version = "3.1.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11407193a7c2bd14ec6b0ec3394da6fdcf7a4d5dcbc8c3cc38dfb17802c8d59c"
-dependencies = [
- "random-pick",
-]
-
-[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11455,7 +11420,6 @@ dependencies = [
  "backtrace",
  "cfg-if",
  "findshlibs",
- "inferno",
  "libc",
  "log",
  "nix 0.26.4",
@@ -11613,12 +11577,6 @@ dependencies = [
  "quote",
  "syn 2.0.106",
 ]
-
-[[package]]
-name = "proc-macro-hack"
-version = "0.5.20+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc375e1527247fe1a97d8b7156678dfe7c1af2fc075c9a4db3690ecd2a148068"
 
 [[package]]
 name = "proc-macro2"
@@ -12153,15 +12111,6 @@ checksum = "5a651516ddc9168ebd67b24afd085a718be02f8858fe406591b013d101ce2f40"
 
 [[package]]
 name = "quick-xml"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f50b1c63b38611e7d4d7f68b82d3ad0cc71a2ad2e7f61fc10f1328d917c93cd"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "quick-xml"
 version = "0.37.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
@@ -12178,6 +12127,15 @@ checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
 dependencies = [
  "memchr",
  "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -12414,37 +12372,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "random-number"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fc8cdd49be664772ffc3dbfa743bb8c34b78f9cc6a9f50e56ae878546796067"
-dependencies = [
- "proc-macro-hack",
- "rand 0.8.5",
- "random-number-macro-impl",
-]
-
-[[package]]
-name = "random-number-macro-impl"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5135143cb48d14289139e4615bffec0d59b4cbfd4ea2398a3770bd2abfc4aa2"
-dependencies = [
- "proc-macro-hack",
- "quote",
- "syn 2.0.106",
-]
-
-[[package]]
-name = "random-pick"
-version = "1.2.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c179499072da789afe44127d5f4aa6012de2c2f96ef759990196b37387a2a0f8"
-dependencies = [
- "random-number",
-]
-
-[[package]]
 name = "rawpointer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12655,12 +12582,6 @@ checksum = "a35e8a6bf28cd121053a66aa2e6a2e3eaffad4a60012179f0e864aa5ffeff215"
 dependencies = [
  "bytecheck 0.8.3",
 ]
-
-[[package]]
-name = "replace_with"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3a8614ee435691de62bcffcf4a66d91b3594bf1428a5722e79103249a095690"
 
 [[package]]
 name = "reqsign"
@@ -13328,12 +13249,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "scroll"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ab8598aa408498679922eff7fa985c25d58a90771bd6be794434c5277eab1a6"
 
 [[package]]
 name = "scroll"

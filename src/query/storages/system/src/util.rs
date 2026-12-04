@@ -187,7 +187,7 @@ pub async fn collect_visible_tables(
             VisibilityStrategy::Optimized {
                 grants_checker,
                 effective_roles,
-                catalog_name: catalog.name().to_string(),
+                catalog_name: catalog.name(),
                 tenant: tenant.clone(),
             }
         }

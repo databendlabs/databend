@@ -1142,14 +1142,12 @@ mod tests {
         use crate::plans::ConstantExpr;
         use crate::plans::FunctionCall;
 
-        fn function(name: &str, arguments: Vec<ScalarExpr>) -> ScalarExpr {
-            ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: name.to_string(),
-                params: vec![],
-                arguments,
-                return_type: Box::new(DataType::Boolean),
-            })
+        fn function(name: &str, argument: ScalarExpr) -> ScalarExpr {
+            let arguments = match name {
+                "not" | "is_true" => vec![argument],
+                _ => vec![argument.clone(), argument],
+            };
+            ScalarExpr::FunctionCall(FunctionCall::new(None, name, vec![], arguments).unwrap())
         }
 
         let symbol = Symbol::new(42);
@@ -1167,22 +1165,18 @@ mod tests {
             span: None,
             value: Scalar::String("contract".to_string()),
         });
-        let equality = function("eq", vec![value, column]);
-        for name in ["not", "or", "or_filters", "is_null"] {
+        let equality = ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "eq", vec![], vec![value, column]).unwrap(),
+        );
+        for name in ["not", "or", "or_filters", "is_true"] {
             let mut columns = PredicateColumns::default();
-            collect_predicate_columns_from_scalar(
-                &function(name, vec![equality.clone()]),
-                &mut columns,
-            );
+            collect_predicate_columns_from_scalar(&function(name, equality.clone()), &mut columns);
             assert!(columns.equality.is_empty(), "{name}");
             assert!(columns.range.is_empty(), "{name}");
         }
         for name in ["and", "and_filters"] {
             let mut columns = PredicateColumns::default();
-            collect_predicate_columns_from_scalar(
-                &function(name, vec![equality.clone()]),
-                &mut columns,
-            );
+            collect_predicate_columns_from_scalar(&function(name, equality.clone()), &mut columns);
             assert_eq!(columns.equality, HashSet::from([symbol]));
         }
     }

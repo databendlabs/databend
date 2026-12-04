@@ -84,8 +84,8 @@ impl Settings {
 
     fn apply_local_config(&self, k: &str, v: String) -> Result<()> {
         let (key, value) = DefaultSettings::convert_value(k.to_string(), v)?;
-        self.changes.insert(key.clone(), ChangeValue {
-            value: value.clone(),
+        self.changes.insert(key, ChangeValue {
+            value,
             level: ScopeLevel::Local,
         });
         Ok(())
@@ -142,7 +142,7 @@ impl Settings {
                             },
                             UserSettingValue::String(_) => ChangeValue {
                                 level: ScopeLevel::Global,
-                                value: UserSettingValue::String(val.clone()),
+                                value: UserSettingValue::String(val),
                             },
                         }
                     }

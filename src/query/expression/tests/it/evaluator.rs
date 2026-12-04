@@ -92,7 +92,7 @@ fn run_on(text: &str, block: &DataBlock) -> Result<Value<AnyType>> {
         ("c", DataType::Nullable(Box::new(DataType::String))),
     ];
     let raw_expr = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
     let func_ctx = FunctionContext::default();
     Evaluator::new(block, &func_ctx, &BUILTIN_FUNCTIONS).run(&expr)
 }
@@ -275,11 +275,11 @@ fn test_constant_errors_need_rows() {
         assert!(run_on(text, &block).is_ok(), "{text}");
 
         let raw_expr = parse_raw_expr(text, &[], &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         assert!(constant.run(&expr).is_err(), "{text}");
     }
 
     let raw_expr = parse_raw_expr("TRY_CAST(300 AS UINT8)", &[], &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
     assert_eq!(constant.run(&expr).unwrap(), Value::Scalar(Scalar::Null));
 }

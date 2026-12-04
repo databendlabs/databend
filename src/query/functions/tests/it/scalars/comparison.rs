@@ -574,7 +574,7 @@ fn test_like_filter_operand_order() -> databend_common_exception::Result<()> {
             &[("s", column.data_type())],
             &BUILTIN_FUNCTIONS,
         );
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         let (expr, _) = ConstantFolder::fold(
             Cow::Owned(expr),
             &FunctionContext::default(),
@@ -642,7 +642,7 @@ fn test_empty_string_filter() -> databend_common_exception::Result<()> {
             &[("s", column.data_type())],
             &BUILTIN_FUNCTIONS,
         );
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         let (expr, _) = ConstantFolder::fold(
             Cow::Owned(expr),
             &FunctionContext::default(),

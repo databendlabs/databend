@@ -339,7 +339,7 @@ impl FromToProto for SecurityPolicyColumnMap {
 
         let v = Self {
             policy_id: p.policy_id,
-            columns_ids: p.columns_ids.clone(),
+            columns_ids: p.columns_ids,
         };
         Ok(v)
     }
@@ -465,7 +465,7 @@ impl FromToProto for mt::TableIndex {
             column_ids: p.column_ids,
             sync_creation: p.sync_creation,
             version: p.version.clone(),
-            options: p.options.clone(),
+            options: p.options,
         };
         Ok(v)
     }

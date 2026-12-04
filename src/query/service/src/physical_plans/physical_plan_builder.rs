@@ -469,7 +469,7 @@ impl PhysicalPlanBuilder {
             }
             PhysicalRelOperator::Sequence(_) => {
                 // The right child contains all consumers for the left CTE definition.
-                self.collect_cte_required_columns(s_expr.child(1)?, required.clone())?;
+                self.collect_cte_required_columns(s_expr.child(1)?, required)?;
 
                 let left_child = s_expr.child(0)?;
                 let PhysicalRelOperator::MaterializedCTE(cte) = left_child.plan() else {

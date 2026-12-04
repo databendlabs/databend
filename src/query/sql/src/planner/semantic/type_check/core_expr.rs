@@ -18,6 +18,7 @@ use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
 use databend_common_ast::ast::OrderByExpr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::Scalar;
 use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_expression::types::DataType;
@@ -76,6 +77,7 @@ impl<'a> CoreExprArena<'a> {
             nodes: Vec::new(),
             week_start,
             reads_session_context: false,
+            context_deps: ContextDeps::EMPTY,
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
         }
@@ -666,8 +668,8 @@ where A: TypeCheckAdapter
                     .replace_expr_context(ExprContext::InSetReturningFunction { alias_first });
                 let arguments_result = self.resolve_expr_args(arena, args);
                 self.bind_context.expr_context = original_context;
-                let (arguments, argument_types) = arguments_result?;
-                self.resolve_set_returning_function(*span, func_name, arguments, argument_types)
+                let (arguments, _) = arguments_result?;
+                self.resolve_set_returning_function(*span, func_name, arguments)
             }
             CoreExpr::AggregateFunction {
                 display_name,

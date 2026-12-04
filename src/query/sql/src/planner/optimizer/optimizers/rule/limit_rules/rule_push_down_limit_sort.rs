@@ -101,10 +101,10 @@ impl Rule for RulePushDownLimitSort {
             && !limit.before_exchange
         {
             let top_n = TopN {
-                items: sort_limit.items.clone(),
+                items: sort_limit.items,
                 limit: limit_rows,
                 offset: limit.offset,
-                lazy_columns: limit.lazy_columns.clone(),
+                lazy_columns: limit.lazy_columns,
                 after_exchange: None,
             };
 

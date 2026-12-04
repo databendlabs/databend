@@ -76,7 +76,12 @@ impl SegmentPruner {
                         self.pruning_ctx.ctx.cache_policy(),
                     ),
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    self.pruning_ctx
+                        .file_owner
+                        .missing_file_error("Segment file", err)
+                })?;
 
             let total_bytes = info.summary().uncompressed_byte_size;
             // Perf.

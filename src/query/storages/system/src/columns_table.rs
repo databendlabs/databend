@@ -209,7 +209,7 @@ impl ColumnsTable {
                             rows.push(TableColumnInfo {
                                 database_name: database.clone(),
                                 table_name: table.name().into(),
-                                column: field.clone(),
+                                column: field,
                                 column_comment: "".to_string(),
                             })
                         }

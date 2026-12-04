@@ -456,7 +456,7 @@ fn or_filters(left: Filters, right: Filters) -> Result<Filters> {
         None,
         "or_filters",
         &[],
-        &[
+        vec![
             left.filter.as_expr(&BUILTIN_FUNCTIONS),
             right.filter.as_expr(&BUILTIN_FUNCTIONS),
         ],
@@ -466,7 +466,7 @@ fn or_filters(left: Filters, right: Filters) -> Result<Filters> {
         None,
         "and_filters",
         &[],
-        &[
+        vec![
             left.inverted_filter.as_expr(&BUILTIN_FUNCTIONS),
             right.inverted_filter.as_expr(&BUILTIN_FUNCTIONS),
         ],
@@ -719,7 +719,7 @@ fn build_neighbor_row(
         object_domain: neighbor.display_type.as_str().to_string(),
         catalog,
         database,
-        object_name: neighbor.name.clone(),
+        object_name: neighbor.name,
         column_neighbors,
         process: process_json(&edge),
     }))

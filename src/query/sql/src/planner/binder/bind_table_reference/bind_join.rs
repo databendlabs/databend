@@ -25,7 +25,6 @@ use databend_common_ast::ast::split_equivalent_predicate_expr;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::types::DataType;
 
 use crate::BindContext;
 use crate::ColumnBinding;
@@ -86,11 +85,8 @@ impl Binder {
             .add_hash_join_build_cache(cache_column_bindings, cache_column_indexes);
 
         if join.right.is_lateral_table_function() {
-            let (result_expr, bind_context) = self.bind_lateral_table_function(
-                &mut left_context,
-                left_child.clone(),
-                &join.right,
-            )?;
+            let (result_expr, bind_context) =
+                self.bind_lateral_table_function(&mut left_context, left_child, &join.right)?;
             return Ok((result_expr, bind_context));
         }
         let (right_child, mut right_context) = if join.right.is_lateral_subquery() {
@@ -1068,17 +1064,12 @@ impl<'a> JoinConditionResolver<'a> {
             }
 
             if Some(index) == asof_range_column {
-                let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [
-                    &left_scalar,
-                    &right_scalar,
-                ]);
-                non_equi_conditions.push(ScalarExpr::FunctionCall(FunctionCall {
-                    span: *span,
-                    func_name: ASOF_USING_RANGE_FUNC.to_string(),
-                    params: vec![],
-                    arguments: vec![left_scalar, right_scalar],
-                    return_type: Box::new(return_type),
-                }));
+                non_equi_conditions.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                    *span,
+                    ASOF_USING_RANGE_FUNC.to_string(),
+                    vec![],
+                    vec![left_scalar, right_scalar],
+                )?));
             } else {
                 self.add_equi_conditions(
                     left_scalar,

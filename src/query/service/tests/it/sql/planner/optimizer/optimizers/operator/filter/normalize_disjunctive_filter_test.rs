@@ -17,9 +17,9 @@
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_sql::optimizer::optimizers::operator::NormalizeDisjunctiveFilterOptimizer;
+use databend_common_sql::planner::plans::ConstantExpr;
 use databend_common_sql::planner::plans::FunctionCall;
 use databend_common_sql::planner::plans::ScalarExpr;
 
@@ -31,6 +31,17 @@ fn run_optimizer(predicates: Vec<ScalarExpr>) -> Result<Vec<ScalarExpr>> {
     optimizer.optimize(predicates)
 }
 
+/// A call of the Boolean `name` with `arguments` that no overload takes, which the
+/// binder does not build, to test the optimizer on it.
+fn degenerate_call(name: &str, arguments: Vec<ScalarExpr>) -> FunctionCall {
+    let truth = ScalarExpr::ConstantExpr(ConstantExpr {
+        span: None,
+        value: Scalar::Boolean(true),
+    });
+    let call = FunctionCall::new(None, name, vec![], vec![truth.clone(), truth]).unwrap();
+    FunctionCall { arguments, ..call }
+}
+
 /// Converts a ScalarExpr to a readable string representation
 fn expr_to_string(expr: &ScalarExpr) -> String {
     match expr {
@@ -40,15 +51,9 @@ fn expr_to_string(expr: &ScalarExpr) -> String {
             Scalar::String(s) => format!("\"{}\"", s),
             _ => format!("{:?}", c.value),
         },
+        ScalarExpr::BoundColumnRef(column) => column.column.column_name.clone(),
         ScalarExpr::FunctionCall(func) => {
-            if func.func_name == "column" {
-                if let ScalarExpr::ConstantExpr(c) = &func.arguments[0] {
-                    if let Scalar::String(s) = &c.value {
-                        return format!("{}", s);
-                    }
-                }
-                "column(?)".to_string()
-            } else if matches!(func.func_name.as_str(), "and" | "and_filters") {
+            if matches!(func.func_name.as_str(), "and" | "and_filters") {
                 if func.arguments.is_empty() {
                     "true".to_string() // Empty AND is true
                 } else if func.arguments.len() == 1 {
@@ -171,32 +176,11 @@ fn test_different_table_columns() -> anyhow::Result<()> {
     let mut builder = ExprBuilder::new();
 
     // Create test expressions for columns from different tables
-    let t1_a = builder.column(
-        "t1.a",
-        1,
-        "a",
-        DataType::Number(NumberDataType::Int64),
-        "t1",
-        1,
-    );
+    let t1_a = builder.column("t1.a", 1, "a", DataType::Boolean, "t1", 1);
 
-    let t2_b = builder.column(
-        "t2.b",
-        2,
-        "b",
-        DataType::Number(NumberDataType::Int64),
-        "t2",
-        2,
-    );
+    let t2_b = builder.column("t2.b", 2, "b", DataType::Boolean, "t2", 2);
 
-    let t2_c = builder.column(
-        "t2.c",
-        3,
-        "c",
-        DataType::Number(NumberDataType::Int64),
-        "t2",
-        2,
-    );
+    let t2_c = builder.column("t2.c", 3, "c", DataType::Boolean, "t2", 2);
 
     // Create the expressions: (t1.a AND t2.b) OR (t1.a AND t2.c)
     let t1a_and_t2b = builder.and(t1_a.clone(), t2_b.clone());
@@ -548,13 +532,7 @@ fn test_empty_or_arguments() -> anyhow::Result<()> {
     // This is not a valid expression in normal SQL but testing edge case handling
     // Since ExprBuilder doesn't directly support creating an empty OR function call,
     // we'll create it manually
-    let or_expr = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "or".to_string(),
-        params: vec![],
-        arguments: vec![],
-        return_type: Box::new(DataType::Boolean),
-    });
+    let or_expr = ScalarExpr::FunctionCall(degenerate_call("or", vec![]));
 
     // Run the optimizer
     let before = vec![or_expr];
@@ -596,13 +574,7 @@ fn test_single_or_argument() -> anyhow::Result<()> {
 
     // Since ExprBuilder doesn't directly support creating an OR function call with a single argument,
     // we'll create it manually
-    let or_expr = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "or".to_string(),
-        params: vec![],
-        arguments: vec![a],
-        return_type: Box::new(DataType::Boolean),
-    });
+    let or_expr = ScalarExpr::FunctionCall(degenerate_call("or", vec![a]));
 
     // Run the optimizer
     let before = vec![or_expr];
@@ -820,13 +792,7 @@ fn test_normalize_predicate_scalar_boundary() -> anyhow::Result<()> {
 
     // Since ExprBuilder doesn't directly support creating an AND function call with a single argument,
     // we'll create it manually
-    let and_expr = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "and".to_string(),
-        params: vec![],
-        arguments: vec![a.clone()],
-        return_type: Box::new(DataType::Boolean),
-    });
+    let and_expr = ScalarExpr::FunctionCall(degenerate_call("and", vec![a.clone()]));
 
     // Run the optimizer
     let before = vec![and_expr];

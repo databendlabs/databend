@@ -212,7 +212,7 @@ fn less_than(left: usize, right: usize, data_type: DataType) -> Result<Expr> {
         None,
         "lt",
         &[],
-        &[column(left), column(right)],
+        vec![column(left), column(right)],
         &BUILTIN_FUNCTIONS,
     )
 }

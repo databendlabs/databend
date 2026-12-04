@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
-use databend_common_expression::types::DataType;
 
 use crate::ScalarExpr;
 use crate::optimizer::ir::Matcher;
@@ -85,7 +84,7 @@ impl RuleFilterNulls {
         }
 
         if (column_stats.null_count().expected() / cardinality) >= NULL_THRESHOLD_RATIO {
-            Some(join_key_null_filter(key_expr))
+            join_key_null_filter(key_expr).ok()
         } else {
             None
         }
@@ -182,14 +181,8 @@ impl Rule for RuleFilterNulls {
 }
 
 /// Creates a NOT NULL filter predicate for a given join key.
-fn join_key_null_filter(key: &ScalarExpr) -> ScalarExpr {
-    ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "is_not_null".to_string(),
-        params: vec![],
-        arguments: vec![key.clone()],
-        return_type: Box::new(DataType::Boolean),
-    })
+fn join_key_null_filter(key: &ScalarExpr) -> Result<ScalarExpr> {
+    Ok(FunctionCall::new(None, "is_not_null", vec![], vec![key.clone()])?.into())
 }
 
 /// Checks if an expression represents a single-path plan.

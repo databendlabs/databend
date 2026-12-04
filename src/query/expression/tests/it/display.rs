@@ -67,7 +67,7 @@ fn test_fmt_expr() {
         args: vec![raw_expr.clone(), raw_expr.clone()],
     };
 
-    let expr = type_check::check(&raw_expr, &fake_registry).unwrap();
+    let expr = type_check::check(raw_expr, &fake_registry).unwrap();
 
     assert_eq!(
         "test_fn<String, String>(CAST<Boolean>(aaa AS String), CAST<Boolean>(aaa AS String))",
@@ -85,7 +85,7 @@ fn fold(sql: &str) -> Expr {
 
 fn fold_with_columns(sql: &str, columns: &[(&str, DataType)]) -> Expr {
     let raw_expr = parse_raw_expr(sql, columns, &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
     ConstantFolder::fold(
         Cow::Owned(expr),
         &FunctionContext::default(),

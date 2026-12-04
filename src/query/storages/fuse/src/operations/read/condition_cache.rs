@@ -177,7 +177,7 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
     } else {
         "and_filters"
     };
-    check_function(None, name, &[], &conjuncts, &BUILTIN_FUNCTIONS)
+    check_function(None, name, &[], conjuncts, &BUILTIN_FUNCTIONS)
 }
 
 /// The cache entry of a block for the filter of a scan.
@@ -335,7 +335,7 @@ mod tests {
     }
 
     fn call(name: &str, args: &[Expr<String>]) -> Expr<String> {
-        check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
+        check_function(None, name, &[], args.to_vec(), &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn int(value: i32, span: Option<std::ops::Range<usize>>) -> Expr<String> {

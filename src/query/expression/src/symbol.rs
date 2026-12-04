@@ -15,11 +15,10 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 
-use num_traits::FromPrimitive;
 use serde::Deserialize;
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, num_derive::FromPrimitive)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum DummyColumnType {
     Default = 0,
@@ -65,14 +64,6 @@ impl Symbol {
 
     pub const fn is_dummy_column(&self) -> bool {
         self.0 >= Self::MIN_DUMMY_COLUMN.0
-    }
-
-    pub fn dummy_column_type(&self) -> Option<DummyColumnType> {
-        if !self.is_dummy_column() {
-            return None;
-        }
-
-        DummyColumnType::from_usize(usize::MAX - self.0)
     }
 }
 

@@ -24,6 +24,7 @@ use databend_common_ast::ast::InsertStmt;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::ReplaceStmt;
 use databend_common_ast::ast::Statement;
+use databend_common_ast::ast::substitute_params;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_raw_insert_stmt;
 use databend_common_ast::parser::parse_raw_replace_stmt;
@@ -37,11 +38,15 @@ use databend_common_catalog::session_type::SessionType;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDeps;
 use derive_visitor::DriveMut;
 use log::info;
 use log::warn;
 use parking_lot::RwLock;
+use sha2::Digest;
+use sha2::Sha256;
 
+use super::context_values::resolve_context_values;
 use super::execution::RecordingQueryExecutor;
 use super::semantic::AggregateRewriter;
 use super::semantic::DistinctToGroupBy;
@@ -147,15 +152,19 @@ impl Planner {
     }
 
     #[fastrace::trace]
-    pub fn parse_sql_with_params(&self, sql: &str) -> Result<PlanExtras> {
-        self.parse_sql_inner(sql, true)
+    pub fn parse_sql_with_params(
+        &self,
+        sql: &str,
+        params: &serde_json::Value,
+    ) -> Result<PlanExtras> {
+        self.parse_sql_inner(sql, Some(params))
     }
 
     pub fn parse_sql(&self, sql: &str) -> Result<PlanExtras> {
-        self.parse_sql_inner(sql, false)
+        self.parse_sql_inner(sql, None)
     }
 
-    fn parse_sql_inner(&self, sql: &str, has_params: bool) -> Result<PlanExtras> {
+    fn parse_sql_inner(&self, sql: &str, params: Option<&serde_json::Value>) -> Result<PlanExtras> {
         let settings = self.ctx.get_settings();
         let sql_dialect = settings.get_sql_dialect()?;
         // compile prql to sql for prql dialect
@@ -184,6 +193,7 @@ impl Planner {
         let first_token = tokenizer
             .peek()
             .and_then(|token| Some(token.as_ref().ok()?.kind));
+        let has_params = params.is_some();
         let is_insert_stmt = !has_params && matches!(first_token, Some(TokenKind::INSERT)) && {
             let mut tokenizer = Tokenizer::new(&final_sql);
             tokenizer.next_chunk::<3>().is_ok_and(|first_three_tokens| {
@@ -241,6 +251,12 @@ impl Planner {
                 // Before the rewrites below and the rest of planning can fail.
                 // The text is attached later, once it is final.
                 self.ctx.attach_query_kind(get_query_kind(&stmt));
+                // Bind before rewrites that can duplicate placeholders (e.g. AVG).
+                if let Some(params) = params {
+                    substitute_params(&mut stmt, params).map_err(|e| {
+                        ErrorCode::BadArguments(format!("parameter substitution failed: {e}"))
+                    })?;
+                }
                 self.replace_stmt(&mut stmt)?;
 
                 PlanExtras {
@@ -350,7 +366,7 @@ impl Planner {
             };
 
         if let Some(cache_ctx) = &plan_cache_context {
-            if let Some(plan) = self.get_cache(cache_ctx) {
+            if let Some(plan) = self.get_cache(cache_ctx).await {
                 info!(
                     "Logical plan retrieved from cache, elapsed: {:?}",
                     start.elapsed()
@@ -411,8 +427,28 @@ impl Planner {
 
         let optimized_plan = optimize(opt_ctx, plan).await?;
 
-        if let Some(cache_ctx) = plan_cache_context {
-            self.set_cache(cache_ctx, optimized_plan.clone())?;
+        let context_deps = self
+            .ctx
+            .get_function_context()?
+            .query_specific_values
+            .deps();
+        match resolve_context_values(self.ctx.as_ref(), context_deps).await {
+            Ok(context_values) => {
+                self.key_result_cache_by_context(context_deps, &context_values);
+                if let Some(cache_ctx) = plan_cache_context {
+                    self.set_cache(
+                        cache_ctx,
+                        optimized_plan.clone(),
+                        context_deps,
+                        context_values,
+                    )?;
+                }
+            }
+            Err(err) => {
+                // Neither cache can be keyed by the context, so neither may reuse the plan.
+                warn!("Query context of the plan cannot be resolved for caches: {err}");
+                self.ctx.result_cache_state().set_cacheable(false);
+            }
         }
 
         info!(
@@ -420,6 +456,18 @@ impl Planner {
             start.elapsed()
         );
         Ok(optimized_plan)
+    }
+
+    /// Keys the query result cache by `context_values`, the values of `context_deps`, which the
+    /// plan took values from: a cached result is reused only by a query that agrees on them.
+    /// The key extras are listed in `system.query_cache`, so a value, such as a session variable
+    /// or a user name, is listed by its digest.
+    fn key_result_cache_by_context(&self, context_deps: ContextDeps, context_values: &[String]) {
+        let result_cache_state = self.ctx.result_cache_state();
+        for (dep, value) in context_deps.iter().zip(context_values) {
+            let digest = Sha256::digest(value.as_bytes());
+            result_cache_state.add_cache_key_extra(format!("{}:{digest:x}", dep.name()));
+        }
     }
 
     /// Whether to optimize a statement for distributed execution: it runs on a cluster of more

@@ -422,7 +422,7 @@ impl Binder {
                         )));
                     }
 
-                    update_columns.insert(index, scalar_expr.clone());
+                    update_columns.insert(index, scalar_expr);
                 }
 
                 Some(update_columns)
@@ -486,7 +486,7 @@ impl Binder {
             let source_schema = if let Some(fields) = clause.insert_operation.columns.clone() {
                 self.schema_project(&table_schema, &fields, &dest_entity_name)?
             } else {
-                table_schema.clone()
+                table_schema
             };
             if clause.insert_operation.values.len() != source_schema.num_fields() {
                 return Err(ErrorCode::SemanticError(
@@ -508,7 +508,7 @@ impl Binder {
                     &DataType::from(source_schema.field(idx).data_type()),
                 );
 
-                values.push(scalar_expr.clone());
+                values.push(scalar_expr);
             }
 
             Ok(UnmatchedEvaluator {

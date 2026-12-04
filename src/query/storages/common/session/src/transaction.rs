@@ -171,7 +171,7 @@ impl TxnBuffer {
 
             self.mutated_tables.insert(table_id, TableInfo {
                 meta: req.new_table_meta.clone(),
-                ..table_info.clone()
+                ..table_info
             });
 
             self.base_snapshot_location
@@ -203,7 +203,7 @@ impl TxnBuffer {
                 db_name,
                 table_name,
                 meta: req.new_table_meta.clone(),
-                copied_files: req.copied_files.clone(),
+                copied_files: req.copied_files,
             });
         }
 

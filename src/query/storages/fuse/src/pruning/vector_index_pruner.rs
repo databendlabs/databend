@@ -1186,7 +1186,7 @@ mod tests {
     }
 
     fn call(name: &str, args: Vec<Expr<String>>) -> Expr<String> {
-        check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS).unwrap()
+        check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
     }
 
     /// Scores from (block index, row, score).

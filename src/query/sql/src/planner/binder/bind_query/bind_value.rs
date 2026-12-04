@@ -596,7 +596,7 @@ pub fn bind_expression_scan(
         let new_column_binding = ColumnBindingBuilder::new(
             format!("expr_scan_{}", idx + num_columns),
             new_column_index,
-            Box::new(data_type.clone()),
+            Box::new(data_type),
             Visibility::Visible,
         )
         .build();
@@ -663,9 +663,8 @@ pub fn bind_constant_scan(
             } else {
                 scalar.clone()
             };
-            let expr = scalar
-                .as_expr()?
-                .project_column_ref(|col| value_schema.index_of(&col.index.to_string()))?;
+            let expr =
+                scalar.try_as_expr_with(&|col| value_schema.index_of(&col.index.to_string()))?;
             let result = evaluator.run(&expr)?;
 
             match result.as_scalar() {

@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::DateTime;
 use chrono::Datelike;
 use chrono::Timelike;
-use chrono::Utc;
 use chrono_tz::Tz;
+use databend_common_expression::ContextDep;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionProperty;
@@ -30,17 +30,8 @@ use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::date::date_from_days;
 use databend_common_expression::types::number::Int64Type;
 use databend_common_expression::types::timestamp::check_timestamp;
-use databend_common_expression::utils::serialize::uniform_date;
 use databend_common_timezone::fast_utc_from_local;
 use databend_common_timezone::local_datetime_at;
-
-#[inline]
-pub(super) fn today_date(now: &DateTime<Utc>, tz: &Tz) -> i32 {
-    let Some((local, _)) = local_datetime_at(tz, now.timestamp()) else {
-        return 0;
-    };
-    uniform_date(local.date())
-}
 
 /// Midnight of a calendar date, as microseconds since the epoch.
 ///
@@ -95,6 +86,13 @@ fn current_time_string(func_ctx: &FunctionContext, precision: Option<u8>) -> Str
     value
 }
 
+/// What `today()` and its neighbors depend on: the date the query started on, and the time zone
+/// that date is in. A query in another time zone on the same date casts the date to a
+/// timestamp of another instant.
+fn current_date_in_timezone() -> ContextDeps {
+    ContextDep::CurrentDate | ContextDep::Timezone
+}
+
 pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
     registry.register_aliases("now", &["current_timestamp"]);
     registry.register_aliases("today", &["current_date"]);
@@ -109,15 +107,15 @@ pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
     );
     registry.properties.insert(
         "today".to_string(),
-        FunctionProperty::default().non_deterministic(),
+        FunctionProperty::default().depends_on(current_date_in_timezone()),
     );
     registry.properties.insert(
         "yesterday".to_string(),
-        FunctionProperty::default().non_deterministic(),
+        FunctionProperty::default().depends_on(current_date_in_timezone()),
     );
     registry.properties.insert(
         "tomorrow".to_string(),
-        FunctionProperty::default().non_deterministic(),
+        FunctionProperty::default().depends_on(current_date_in_timezone()),
     );
 
     // to_timestamp and to_date infer domains per overload: parsing a String does not
@@ -158,18 +156,18 @@ pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
     registry.register_0_arg_core::<DateType, _>(
         "today",
         |_| FunctionDomain::Full,
-        |ctx| Value::Scalar(today_date(&ctx.func_ctx.now, &ctx.func_ctx.tz)),
+        |ctx| Value::Scalar(ctx.func_ctx.today()),
     );
 
     registry.register_0_arg_core::<DateType, _>(
         "yesterday",
         |_| FunctionDomain::Full,
-        |ctx| Value::Scalar(today_date(&ctx.func_ctx.now, &ctx.func_ctx.tz) - 1),
+        |ctx| Value::Scalar(ctx.func_ctx.today() - 1),
     );
 
     registry.register_0_arg_core::<DateType, _>(
         "tomorrow",
         |_| FunctionDomain::Full,
-        |ctx| Value::Scalar(today_date(&ctx.func_ctx.now, &ctx.func_ctx.tz) + 1),
+        |ctx| Value::Scalar(ctx.func_ctx.today() + 1),
     );
 }

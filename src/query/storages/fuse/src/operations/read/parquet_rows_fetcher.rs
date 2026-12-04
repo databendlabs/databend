@@ -160,17 +160,17 @@ impl RowsFetcher for ParquetRowsFetcher {
             .fetched_segments
             .get_or_load(segment, || async {
                 let snapshot = self.snapshot.as_ref().unwrap();
-                let (location, ver) = snapshot.segments[segment as usize].clone();
+                let location = &snapshot.segments[segment as usize];
                 // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
-                if let Some(blocks) = self.segment_cache.lookup_block_metas(&location) {
+                if let Some(blocks) = self.segment_cache.lookup_block_metas(&location.0) {
                     return Ok(blocks);
                 }
                 let compact_segment_info = self
                     .segment_cache
-                    .get(&self.segment_reader, (location.clone(), ver))
+                    .get_for_table(&self.table.file_owner(), &self.segment_reader, location)
                     .await?;
                 self.segment_cache
-                    .block_metas(&location, || compact_segment_info.block_metas())
+                    .block_metas(&location.0, || compact_segment_info.block_metas())
             })
             .await?;
         let block_idx = block_idx_in_segment(blocks.len(), block as usize);

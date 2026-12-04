@@ -230,7 +230,7 @@ impl Processor for ParquetVariantSource {
                     let mut rows_start = 0;
                     add_internal_columns_with_meta(
                         &self.internal_columns,
-                        path.to_string(),
+                        path,
                         &mut block,
                         &mut rows_start,
                         meta.content_key.as_deref(),

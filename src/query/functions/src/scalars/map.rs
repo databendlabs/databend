@@ -141,7 +141,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<MapType<GenericType<0>, GenericType<1>>, ArrayType<GenericType<0>>>()
         .passthrough_nullable()
         .calc_domain(|_, domain| {
-            FunctionDomain::Domain(domain.clone().map(|(key_domain, _)| key_domain.clone()))
+            FunctionDomain::Domain(domain.clone().map(|(key_domain, _)| key_domain))
         })
         .vectorized(vectorize_1_arg::<
             MapType<GenericType<0>, GenericType<1>>,
@@ -161,7 +161,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<MapType<GenericType<0>, GenericType<1>>, ArrayType<GenericType<1>>>()
         .passthrough_nullable()
         .calc_domain(|_, domain| {
-            FunctionDomain::Domain(domain.clone().map(|(_, val_domain)| val_domain.clone()))
+            FunctionDomain::Domain(domain.clone().map(|(_, val_domain)| val_domain))
         })
         .vectorized(vectorize_1_arg::<
             MapType<GenericType<0>, GenericType<1>>,

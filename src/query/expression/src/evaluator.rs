@@ -267,15 +267,20 @@ impl<'a> Evaluator<'a> {
         ctx.call_function(eval.as_ref(), &function.signature.name, args)
     }
 
-    /// Records that a non-deterministic function computed a value valid only for this query.
+    /// Records that a non-deterministic function computed a value valid only for this query, or
+    /// for the queries that agree on the context it depends on.
     fn record_eval(&self, function: &Function) {
-        if self
-            .fn_registry
-            .properties
-            .get(&function.signature.name)
-            .is_some_and(|property| property.non_deterministic)
-        {
-            self.func_ctx.query_specific_values.record();
+        let Some(property) = self.fn_registry.properties.get(&function.signature.name) else {
+            return;
+        };
+        if !property.non_deterministic {
+            return;
+        }
+        let values = &self.func_ctx.query_specific_values;
+        if property.context_deps.is_empty() {
+            values.record();
+        } else {
+            values.record_deps(property.context_deps);
         }
     }
 

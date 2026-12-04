@@ -38,7 +38,6 @@ futures = { workspace = true }
 itertools = { workspace = true }
 jsonb = { workspace = true }
 log = { workspace = true }
-once_cell = { workspace = true }
 opendal = { workspace = true }
 parking_lot = { workspace = true }
 regex = { workspace = true }

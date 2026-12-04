@@ -167,7 +167,7 @@ impl TestFixture {
 
         let random_prefix: String = Uuid::new_v4().simple().to_string();
         let thread_name = std::thread::current().name().unwrap().to_string();
-        let guard = TestGuard::new(thread_name.clone());
+        let guard = TestGuard::new(thread_name);
         Ok(Self {
             default_ctx,
             default_session,
@@ -203,7 +203,7 @@ impl TestFixture {
 
         let random_prefix: String = Uuid::new_v4().simple().to_string();
         let thread_name = std::thread::current().name().unwrap().to_string();
-        let guard = TestGuard::new(thread_name.clone());
+        let guard = TestGuard::new(thread_name);
         Ok(Self {
             default_ctx,
             default_session,

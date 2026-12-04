@@ -40,7 +40,6 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinType;
@@ -293,7 +292,7 @@ impl IPhysicalPlan for HashJoin {
 
         // Build both phases of the Hash Join
         self.build_right(builder, state.clone())?;
-        self.build_left(builder, state.clone())?;
+        self.build_left(builder, state)?;
 
         // In the case of spilling, we need to share state among multiple threads
         // Quickly fetch all data from this round to quickly start the next round
@@ -348,7 +347,7 @@ impl HashJoin {
         let probe_state = Arc::new(HashJoinProbeState::create(
             builder.ctx.clone(),
             builder.func_ctx.clone(),
-            state.clone(),
+            state,
             &self.probe_projections,
             &self.build_projections,
             &self.probe_keys,
@@ -385,7 +384,7 @@ impl HashJoin {
             builder.func_ctx.clone(),
             &self.build_keys,
             &self.build_projections,
-            state.clone(),
+            state,
             output_len,
             self.broadcast_id,
         )?;
@@ -777,12 +776,8 @@ impl PhysicalPlanBuilder {
             let (left_condition, right_condition) = condition.canonical_keys();
 
             // Type check expressions
-            let right_expr = right_condition
-                .type_check(build_schema.as_ref())?
-                .project_column_ref(|index| build_schema.index_of(&index.to_string()))?;
-            let left_expr = left_condition
-                .type_check(probe_schema.as_ref())?
-                .project_column_ref(|index| probe_schema.index_of(&index.to_string()))?;
+            let right_expr = right_condition.type_check_in(build_schema.as_ref())?;
+            let left_expr = left_condition.type_check_in(probe_schema.as_ref())?;
 
             // Handle inner join column optimization
             if matches!(join.join_type, JoinType::Inner | JoinType::InnerAny) {
@@ -983,7 +978,7 @@ impl PhysicalPlanBuilder {
     fn create_output_schema(
         &self,
         join: &Join,
-        probe_fields: Vec<DataField>,
+        mut probe_fields: Vec<DataField>,
         build_fields: Vec<DataField>,
         column_projections: &[Symbol],
     ) -> Result<(Vec<DataField>, DataSchemaRef, BTreeSet<usize>)> {
@@ -999,9 +994,8 @@ impl PhysicalPlanBuilder {
             | JoinType::RightAny
             | JoinType::RightSingle
             | JoinType::Full => {
-                let mut result = probe_fields.clone();
-                result.extend(build_fields);
-                result
+                probe_fields.extend(build_fields);
+                probe_fields
             }
             JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightSemi | JoinType::RightAnti => {
                 let (result_fields, dropped_fields) = if join.join_type == JoinType::LeftSemi
@@ -1028,7 +1022,7 @@ impl PhysicalPlanBuilder {
                                     unexpected_column.name()
                                 )
                             } else {
-                                unexpected_column.name().to_string()
+                                unexpected_column.name()
                             };
                         return Err(ErrorCode::SemanticError(format!(
                             "cannot access the {} in ANTI or SEMI join",
@@ -1111,9 +1105,7 @@ impl PhysicalPlanBuilder {
             .non_equi_conditions
             .iter()
             .map(|scalar| {
-                let expr = scalar
-                    .type_check(merged_schema.as_ref())?
-                    .project_column_ref(|index| merged_schema.index_of(&index.to_string()))?;
+                let expr = scalar.type_check_in(merged_schema.as_ref())?;
                 let (expr, _) =
                     ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 Ok(expr.as_remote_expr())

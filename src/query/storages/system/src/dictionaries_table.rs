@@ -85,7 +85,7 @@ impl AsyncSystemTable for DictionariesTable {
             for (dict_name, dict_meta) in dictionaries {
                 db_names.push(database.get_db_name().to_string());
 
-                names.push(dict_name.clone());
+                names.push(dict_name);
 
                 let comment = dict_meta.comment;
                 comments.push(comment);

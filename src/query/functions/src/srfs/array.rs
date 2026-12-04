@@ -101,7 +101,7 @@ fn build_unnest(
             },
             eval: FunctionEval::SRF {
                 eval: Box::new(|args, ctx, max_nums_per_row| {
-                    let arg = args[0].clone().to_owned();
+                    let arg = args[0].clone();
                     (0..ctx.num_rows)
                         .map(|row| {
                             fn unnest_column(col: Column) -> Column {

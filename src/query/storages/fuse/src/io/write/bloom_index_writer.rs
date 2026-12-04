@@ -41,6 +41,7 @@ use opendal::Operator;
 
 use crate::FuseStorageFormat;
 use crate::io::BlockReader;
+use crate::io::TableFileOwner;
 use crate::io::write::block_index::BlockIndexSpec;
 use crate::io::write::block_index::BlockIndexWriteContext;
 use crate::io::write::block_index::BlockIndexWriter;
@@ -177,6 +178,7 @@ impl BlockIndexWriter for BloomIndexBlockWriter {
 #[derive(Clone)]
 pub struct BloomIndexRebuilder {
     pub table_ctx: Arc<dyn TableContext>,
+    pub file_owner: Arc<TableFileOwner>,
     pub table_schema: TableSchemaRef,
     pub table_dal: Operator,
     pub storage_format: FuseStorageFormat,
@@ -198,6 +200,7 @@ impl BloomIndexRebuilder {
 
         let block_reader = BlockReader::create(
             ctx,
+            self.file_owner.clone(),
             self.table_dal.clone(),
             self.table_schema.clone(),
             projection,

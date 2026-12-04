@@ -102,7 +102,7 @@ where A: super::TypeCheckAdapter
                     }
                     element_type = if let Some(current_ty) = element_type.clone() {
                         common_super_type(
-                            current_ty.clone(),
+                            current_ty,
                             data_type.clone(),
                             BUILTIN_FUNCTIONS.default_cast_rules(),
                         )

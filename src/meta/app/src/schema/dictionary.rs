@@ -179,7 +179,7 @@ impl RenameDictionaryReq {
     }
 
     pub fn dictionary_name(&self) -> String {
-        self.name_ident.dict_name().clone()
+        self.name_ident.dict_name()
     }
 
     pub fn new_db_id(&self) -> u64 {

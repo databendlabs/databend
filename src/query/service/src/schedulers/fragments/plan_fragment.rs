@@ -254,7 +254,7 @@ impl PlanFragment {
             let mut handle = ReadSourceDeriveHandle::create(sources);
             let plan = self.plan.derive_with(&mut handle);
 
-            fragment_actions.add_action(QueryFragmentAction::create(executor.clone(), plan));
+            fragment_actions.add_action(QueryFragmentAction::create(executor, plan));
         }
 
         Ok(())
@@ -341,7 +341,7 @@ impl PlanFragment {
         let local_id = ctx.get_cluster().local_id.clone();
         match ctx.get_settings().get_replace_into_shuffle_strategy()? {
             ReplaceIntoShuffleStrategy::SegmentLevelShuffling => {
-                let partition_reshuffle = Self::reshuffle(executors, partitions.clone())?;
+                let partition_reshuffle = Self::reshuffle(executors, partitions)?;
                 for (executor, parts) in partition_reshuffle.into_iter() {
                     let mut plan = self.plan.clone();
                     let need_insert = executor == local_id;

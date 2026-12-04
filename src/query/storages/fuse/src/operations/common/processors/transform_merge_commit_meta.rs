@@ -74,7 +74,7 @@ impl TransformMergeCommitMeta {
                             .chain(r.replaced_segments)
                             .collect(),
                         merged_statistics: merge_statistics(
-                            l.merged_statistics.clone(),
+                            l.merged_statistics,
                             &r.merged_statistics,
                             cluster_key_info,
                         ),
@@ -98,7 +98,7 @@ impl TransformMergeCommitMeta {
                             .chain(r.merged_segments)
                             .collect(),
                         merged_statistics: merge_statistics(
-                            l.merged_statistics.clone(),
+                            l.merged_statistics,
                             &r.merged_statistics,
                             cluster_key_info,
                         ),

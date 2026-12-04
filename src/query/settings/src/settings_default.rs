@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
@@ -25,11 +26,10 @@ use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
-use once_cell::sync::OnceCell;
 
 use super::settings_getter_setter::SpillFileFormat;
 
-static DEFAULT_SETTINGS: OnceCell<Arc<DefaultSettings>> = OnceCell::new();
+static DEFAULT_SETTINGS: OnceLock<Arc<DefaultSettings>> = OnceLock::new();
 
 // Default value of cost factor settings
 #[allow(dead_code)]
