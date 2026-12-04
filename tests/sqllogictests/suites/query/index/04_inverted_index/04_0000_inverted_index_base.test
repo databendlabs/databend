@@ -898,6 +898,49 @@ SELECT count(*) FROM fuse_snapshot('test_inverted_index', 'refresh_type_guard')
 ----
 2
 
+# A block without matches is pruned only when the filter requires a match.
+# The second block has no 'apple'.
+statement ok
+CREATE TABLE t_unmatched(id int, title string, INVERTED INDEX idx (title))
+
+statement ok
+INSERT INTO t_unmatched VALUES (1, 'apple pie'), (2, 'apple juice'), (3, 'banana')
+
+statement ok
+INSERT INTO t_unmatched VALUES (4, 'grape'), (5, 'melon')
+
+query I
+SELECT id FROM t_unmatched WHERE match(title, 'apple') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM t_unmatched WHERE match(title, 'apple') AND id > 1 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM t_unmatched WHERE NOT match(title, 'apple') ORDER BY id
+----
+3
+4
+5
+
+query I
+SELECT id FROM t_unmatched WHERE match(title, 'apple') OR id = 5 ORDER BY id
+----
+1
+2
+5
+
+query IB
+SELECT id, score() > 0 FROM t_unmatched WHERE match(title, 'apple') OR id = 5 ORDER BY id
+----
+1 1
+2 1
+5 0
+
 statement ok
 use default
 
