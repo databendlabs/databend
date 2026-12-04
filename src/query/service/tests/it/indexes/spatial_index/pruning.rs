@@ -33,7 +33,6 @@ use databend_common_io::geo_to_ewkb;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
-use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::parse_to_filters;
 use databend_common_sql::plans::CreateTablePlan;
@@ -72,7 +71,7 @@ async fn apply_block_pruning(
 
     FusePruner::create(
         &ctx,
-        Arc::new(TableInfo::default()),
+        Default::default(),
         dal,
         schema,
         push_down,

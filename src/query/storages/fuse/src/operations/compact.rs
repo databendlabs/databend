@@ -78,6 +78,7 @@ impl FuseTable {
             table_meta_timestamps,
         )?;
         segment_compactor.partition_key_count = self.partition_key_count();
+        segment_compactor.file_owner = self.file_owner();
         segment_compactor.partition_key_id = self.partition_key_id();
 
         if !segment_compactor.target_select().await? {
@@ -170,6 +171,7 @@ impl FuseTable {
         mutator.partition_key_count = self.partition_key_count();
         mutator.partition_key_id = self.partition_key_id();
         mutator.virtual_column_layout_policy = self.virtual_column_layout_policy();
+        mutator.file_owner = self.file_owner();
 
         let partitions = mutator.target_select().await?;
         if partitions.is_empty() {

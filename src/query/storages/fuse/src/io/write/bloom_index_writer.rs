@@ -24,7 +24,6 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
-use databend_common_meta_app::schema::TableInfo;
 use databend_storages_common_blocks::blocks_to_parquet;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_index::BloomIndex;
@@ -42,6 +41,7 @@ use opendal::Operator;
 
 use crate::FuseStorageFormat;
 use crate::io::BlockReader;
+use crate::io::TableFileOwner;
 use crate::io::write::block_index::BlockIndexSpec;
 use crate::io::write::block_index::BlockIndexWriteContext;
 use crate::io::write::block_index::BlockIndexWriter;
@@ -178,7 +178,7 @@ impl BlockIndexWriter for BloomIndexBlockWriter {
 #[derive(Clone)]
 pub struct BloomIndexRebuilder {
     pub table_ctx: Arc<dyn TableContext>,
-    pub table_info: Arc<TableInfo>,
+    pub file_owner: Arc<TableFileOwner>,
     pub table_schema: TableSchemaRef,
     pub table_dal: Operator,
     pub storage_format: FuseStorageFormat,
@@ -200,7 +200,7 @@ impl BloomIndexRebuilder {
 
         let block_reader = BlockReader::create(
             ctx,
-            self.table_info.clone(),
+            self.file_owner.clone(),
             self.table_dal.clone(),
             self.table_schema.clone(),
             projection,

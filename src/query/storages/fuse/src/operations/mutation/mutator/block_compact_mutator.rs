@@ -41,6 +41,7 @@ use tokio::sync::Semaphore;
 
 use crate::TableContext;
 use crate::io::SegmentsIO;
+use crate::io::TableFileOwner;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::io::read::read_segment_stats;
@@ -71,6 +72,8 @@ pub struct BlockCompactMutator {
     pub partition_key_count: usize,
     pub partition_key_id: Option<u32>,
     pub virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    /// Named in the error of a missing segment file.
+    pub file_owner: Arc<TableFileOwner>,
 }
 
 impl BlockCompactMutator {
@@ -90,6 +93,7 @@ impl BlockCompactMutator {
             partition_key_count: 0,
             partition_key_id: None,
             virtual_column_layout_policy: Default::default(),
+            file_owner: Default::default(),
         }
     }
 
@@ -147,11 +151,12 @@ impl BlockCompactMutator {
                 .await?
                 .into_iter()
                 .map(|sg| {
-                    sg.map(|v| {
-                        let idx = segment_idx;
-                        segment_idx += 1;
-                        (idx, v)
-                    })
+                    sg.map_err(|err| self.file_owner.missing_file_error("Segment file", err))
+                        .map(|v| {
+                            let idx = segment_idx;
+                            segment_idx += 1;
+                            (idx, v)
+                        })
                 })
                 .collect::<Result<Vec<_>>>()?;
 

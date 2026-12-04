@@ -50,7 +50,7 @@ impl FuseTable {
         let table_schema = self.schema_with_stream();
         BlockReader::create(
             ctx,
-            Arc::new(self.table_info.clone()),
+            self.file_owner(),
             self.operator.clone(),
             table_schema,
             projection,

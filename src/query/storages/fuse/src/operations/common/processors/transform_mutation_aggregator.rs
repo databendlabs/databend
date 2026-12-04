@@ -66,6 +66,7 @@ use opendal::Operator;
 use crate::FuseTable;
 use crate::io::CachedMetaWriter;
 use crate::io::SegmentsIO;
+use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::build_virtual_segment_schema;
 use crate::io::read::read_segment_stats;
@@ -314,6 +315,7 @@ impl TableMutationAggregator {
             partition_key_id: table.partition_key_id(),
             cluster_key_exprs: Arc::from(cluster_key_exprs),
             schema: table.schema(),
+            file_owner: table.file_owner(),
             kind,
             table_meta_timestamps,
             // The rewritten segments are not read again soon: look them up, do not cache them.
@@ -686,7 +688,12 @@ impl TableMutationAggregator {
                         write_segment_ctx.schema.clone(),
                         write_segment_ctx.cache_policy,
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        write_segment_ctx
+                            .file_owner
+                            .missing_file_error("Segment file", err)
+                    })?;
                     let mut segment_info = SegmentInfo::try_from(compact_segment_info)?;
                     let old_virtual_schema = segment_info
                         .summary
@@ -994,6 +1001,7 @@ struct WriteSegmentCtx {
     partition_key_id: Option<u32>,
     cluster_key_exprs: Arc<[Expr<usize>]>,
     schema: TableSchemaRef,
+    file_owner: Arc<TableFileOwner>,
     kind: MutationKind,
     table_meta_timestamps: TableMetaTimestamps,
     cache_policy: CachePolicy,

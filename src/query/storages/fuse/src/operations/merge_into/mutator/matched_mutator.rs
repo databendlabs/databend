@@ -40,7 +40,6 @@ use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::NumberDataType;
-use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::*;
 use databend_common_sql::StreamContext;
 use databend_common_storage::MutationStatus;
@@ -59,6 +58,7 @@ use crate::io::BlockWriter;
 use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
+use crate::io::TableFileOwner;
 use crate::io::WriteSettings;
 use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
@@ -282,7 +282,7 @@ impl PreparedMatchedMutation {
 
 pub struct MatchedAggregatorConfig {
     ctx: Arc<dyn TableContext>,
-    table_info: Arc<TableInfo>,
+    file_owner: Arc<TableFileOwner>,
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
     aggregation_ctx: Arc<AggregationContext>,
@@ -299,10 +299,10 @@ impl MatchedAggregatorConfig {
         let segment_reader =
             SegmentInfoReader::new(data_accessor.clone(), target_table_schema.clone());
         let projection = Projection::Columns((0..target_table_schema.num_fields()).collect_vec());
-        let table_info = Arc::new(table.get_table_info().clone());
+        let file_owner = table.file_owner();
         let block_reader = BlockReader::create(
             ctx.clone(),
-            table_info.clone(),
+            file_owner.clone(),
             data_accessor,
             target_table_schema.clone(),
             projection,
@@ -320,7 +320,7 @@ impl MatchedAggregatorConfig {
             None
         };
         Ok(Self {
-            table_info,
+            file_owner,
             segment_cache: FuseCaches::instance()
                 .segments
                 .with_policy(ctx.cache_policy()),
@@ -476,7 +476,7 @@ impl MatchedAggregator {
                     .config
                     .segment_cache
                     .get_for_table(
-                        &self.config.table_info,
+                        &self.config.file_owner,
                         &self.config.segment_reader,
                         location,
                     )

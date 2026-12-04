@@ -41,7 +41,6 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::UInt64Type;
-use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::*;
 use databend_common_sql::StreamContext;
 use databend_common_sql::evaluator::BlockOperator;
@@ -68,6 +67,7 @@ use crate::io::BlockWriter;
 use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
+use crate::io::TableFileOwner;
 use crate::io::WriteSettings;
 use crate::io::read::bloom::block_filter_reader::BloomBlockFilterReader;
 use crate::operations::common::BlockMetaIndex;
@@ -82,7 +82,7 @@ use crate::operations::replace_into::mutator::key_range::may_hold_keys;
 use crate::operations::replace_into::mutator::row_hash_of_columns;
 
 pub(crate) struct AggregationContext {
-    table_info: Arc<TableInfo>,
+    file_owner: Arc<TableFileOwner>,
     segment_locations: AHashMap<SegmentIndex, Location>,
     block_slots_in_charge: Option<BlockSlotDescription>,
     // the fields specified in ON CONFLICT clause
@@ -285,10 +285,10 @@ impl ReplaceIntoMutatorParams {
             }
         }
 
-        let table_info = Arc::new(table.get_table_info().clone());
+        let file_owner = table.file_owner();
         let key_column_reader = BlockReader::create(
             ctx.clone(),
-            table_info.clone(),
+            file_owner.clone(),
             data_accessor.clone(),
             table_schema.clone(),
             Projection::Columns(key_column_field_indexes),
@@ -299,7 +299,7 @@ impl ReplaceIntoMutatorParams {
         } else {
             Some(BlockReader::create(
                 ctx.clone(),
-                table_info.clone(),
+                file_owner.clone(),
                 data_accessor.clone(),
                 table_schema.clone(),
                 Projection::Columns(remain_column_field_ids.clone()),
@@ -319,7 +319,7 @@ impl ReplaceIntoMutatorParams {
         };
 
         Ok(Arc::new(AggregationContext {
-            table_info,
+            file_owner,
             segment_locations: AHashMap::from_iter(segment_locations),
             block_slots_in_charge: self.block_slots,
             on_conflict_fields: self.on_conflict_fields,
@@ -375,7 +375,7 @@ impl ReplaceIntoOperationAggregator {
                     let compact_segment_info = aggregation_ctx
                         .segment_cache
                         .get_for_table(
-                            &aggregation_ctx.table_info,
+                            &aggregation_ctx.file_owner,
                             &aggregation_ctx.segment_reader,
                             location,
                         )
@@ -484,7 +484,7 @@ impl ReplaceIntoOperationAggregator {
                     let segment = aggregation_ctx
                         .segment_cache
                         .get_for_table(
-                            &aggregation_ctx.table_info,
+                            &aggregation_ctx.file_owner,
                             &aggregation_ctx.segment_reader,
                             location,
                         )

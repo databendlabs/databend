@@ -33,7 +33,6 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::SEGMENT_NAME_COL_NAME;
 use databend_common_expression::TableSchemaRef;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_blocks_topn_pruning_after;
 use databend_common_metrics::storage::metrics_inc_blocks_topn_pruning_before;
 use databend_common_metrics::storage::metrics_inc_bytes_block_topn_pruning_after;
@@ -69,6 +68,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 
 use crate::io::BloomIndexRebuilder;
+use crate::io::TableFileOwner;
 use crate::operations::DeletedSegmentInfo;
 use crate::pruning::BlockPruner;
 use crate::pruning::BloomPruner;
@@ -147,7 +147,7 @@ impl PruningRuntime {
 pub struct PruningContext {
     pub ctx: Arc<dyn TableContext>,
     /// The table being pruned, named in the error of a missing segment or block file.
-    pub table_info: Arc<TableInfo>,
+    pub file_owner: Arc<TableFileOwner>,
     pub dal: Operator,
     pruning_runtime: PruningRuntime,
     pub pruning_semaphore: Arc<Semaphore>,
@@ -192,7 +192,7 @@ impl PruningContext {
     #[allow(clippy::too_many_arguments)]
     pub fn try_create(
         ctx: &Arc<dyn TableContext>,
-        table_info: Arc<TableInfo>,
+        file_owner: Arc<TableFileOwner>,
         dal: Operator,
         table_schema: TableSchemaRef,
         push_down: &Option<PushDownInfo>,
@@ -349,7 +349,7 @@ impl PruningContext {
         let pruning_semaphore = Arc::new(Semaphore::new(max_concurrency));
         let pruning_ctx = Arc::new(PruningContext {
             ctx: ctx.clone(),
-            table_info,
+            file_owner,
             dal,
             pruning_runtime: PruningRuntime::create(ctx)?,
             pruning_semaphore,
@@ -451,7 +451,7 @@ impl FusePruner {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         ctx: &Arc<dyn TableContext>,
-        table_info: Arc<TableInfo>,
+        file_owner: Arc<TableFileOwner>,
         dal: Operator,
         table_schema: TableSchemaRef,
         push_down: &Option<PushDownInfo>,
@@ -463,7 +463,7 @@ impl FusePruner {
     ) -> Result<Self> {
         Self::create_with_options(
             ctx,
-            table_info,
+            file_owner,
             dal,
             table_schema,
             push_down,
@@ -478,7 +478,7 @@ impl FusePruner {
     #[allow(clippy::too_many_arguments)]
     fn create_with_options(
         ctx: &Arc<dyn TableContext>,
-        table_info: Arc<TableInfo>,
+        file_owner: Arc<TableFileOwner>,
         dal: Operator,
         table_schema: TableSchemaRef,
         push_down: &Option<PushDownInfo>,
@@ -508,7 +508,7 @@ impl FusePruner {
 
         let pruning_ctx = PruningContext::try_create(
             ctx,
-            table_info,
+            file_owner,
             dal,
             table_schema.clone(),
             push_down,

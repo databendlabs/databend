@@ -13,10 +13,8 @@
 // limitations under the License.
 
 use databend_common_exception::ErrorCode;
-use databend_common_meta_app::schema::TableInfo;
 
-/// Names the table in the error of a table file that a read did not find. `file_kind`
-/// names the file in the message, such as "Block file" or "Segment file".
+/// The table whose files a reader reads, named in the error of a file the read did not find.
 ///
 /// A commit to a TRANSIENT table may purge the files that its new snapshot no longer
 /// references. An append-only `INSERT` still references the old files, so it removes none
@@ -24,26 +22,37 @@ use databend_common_meta_app::schema::TableInfo;
 /// `INSERT OVERWRITE`, `COMPACT`) may remove them, and a read that started on the old
 /// snapshot then does not find them. The error of the object store gives only the path
 /// of the file.
-pub(crate) fn missing_table_file_error(
-    table_info: &TableInfo,
-    file_kind: &str,
-    err: ErrorCode,
-) -> ErrorCode {
-    if err.code() != ErrorCode::STORAGE_NOT_FOUND {
-        return err;
+#[derive(Clone, Debug, Default)]
+pub struct TableFileOwner {
+    /// `TableInfo::desc`, such as `'db'.'t'`.
+    desc: String,
+    transient: bool,
+}
+
+impl TableFileOwner {
+    pub fn new(desc: String, transient: bool) -> Self {
+        Self { desc, transient }
     }
-    let table = &table_info.desc;
-    let hint = if table_info.meta.options.contains_key("TRANSIENT") {
-        format!(
-            "{file_kind} of TRANSIENT table {table} is missing. TRANSIENT tables keep no \
-             history by design, so concurrent writes can purge old files; retry or stagger \
-             their schedules."
-        )
-    } else {
-        format!(
-            "{file_kind} of table {table} is missing. A concurrent VACUUM or `DROP TABLE ... \
-             ALL` may have purged the file during this read."
-        )
-    };
-    err.add_message(hint)
+
+    /// Adds the table and the likely cause to `err` if it is `StorageNotFound`. `file_kind`
+    /// names the file, such as "Block file" or "Segment file".
+    pub fn missing_file_error(&self, file_kind: &str, err: ErrorCode) -> ErrorCode {
+        if err.code() != ErrorCode::STORAGE_NOT_FOUND {
+            return err;
+        }
+        let table = &self.desc;
+        let hint = if self.transient {
+            format!(
+                "{file_kind} of TRANSIENT table {table} is missing. TRANSIENT tables keep no \
+                 history by design, so concurrent writes can purge old files; retry or stagger \
+                 their schedules."
+            )
+        } else {
+            format!(
+                "{file_kind} of table {table} is missing. A concurrent VACUUM or `DROP TABLE ... \
+                 ALL` may have purged the file during this read."
+            )
+        };
+        err.add_message(hint)
+    }
 }

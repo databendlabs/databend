@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 use crate::TableContext;
 use crate::io::FuseCaches;
 use crate::io::SegmentsIO;
+use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::build_virtual_segment_schema;
 use crate::io::read_segment_stats;
@@ -81,6 +82,8 @@ pub struct SegmentCompactMutator {
     cluster_key_info: Option<ClusterKeyInfo>,
     pub(crate) partition_key_count: usize,
     pub(crate) partition_key_id: Option<u32>,
+    /// Named in the error of a missing segment file.
+    pub(crate) file_owner: Arc<TableFileOwner>,
     table_meta_timestamps: TableMetaTimestamps,
 }
 
@@ -102,6 +105,7 @@ impl SegmentCompactMutator {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
+            file_owner: Default::default(),
             table_meta_timestamps,
         })
     }
@@ -139,6 +143,7 @@ impl SegmentCompactMutator {
         );
         compactor.partition_key_count = self.partition_key_count;
         compactor.partition_key_id = self.partition_key_id;
+        compactor.file_owner = self.file_owner.clone();
 
         self.compaction = compactor
             .compact(
@@ -168,6 +173,8 @@ pub struct SegmentCompactor<'a> {
     cluster_key_info: Option<ClusterKeyInfo>,
     partition_key_count: usize,
     partition_key_id: Option<u32>,
+    /// Named in the error of a missing segment file.
+    file_owner: Arc<TableFileOwner>,
     // fragmented segment collected so far, it will be reset to empty if compaction occurs
     fragmented_segments: Vec<SegmentEntry>,
     // state which keep the number of blocks of all the fragmented segment collected so far,
@@ -216,6 +223,7 @@ impl<'a> SegmentCompactor<'a> {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
+            file_owner: Default::default(),
             accumulated_num_blocks: 0,
             num_planned: 0,
             fragmented_segments: vec![],
@@ -295,7 +303,11 @@ impl<'a> SegmentCompactor<'a> {
             .into_iter()
             .enumerate()
             .rev()
-            .map(|(idx, segment)| segment.map(|segment| (chunk_start + idx, segment)))
+            .map(|(idx, segment)| {
+                segment
+                    .map(|segment| (chunk_start + idx, segment))
+                    .map_err(|err| self.file_owner.missing_file_error("Segment file", err))
+            })
             .collect::<Result<Vec<_>>>()?;
             if let Some(key_id) = key_id {
                 chunk.sort_by(|a, b| {

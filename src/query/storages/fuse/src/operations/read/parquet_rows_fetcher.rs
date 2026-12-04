@@ -167,7 +167,7 @@ impl RowsFetcher for ParquetRowsFetcher {
                 }
                 let compact_segment_info = self
                     .segment_cache
-                    .get_for_table(self.table.get_table_info(), &self.segment_reader, location)
+                    .get_for_table(&self.table.file_owner(), &self.segment_reader, location)
                     .await?;
                 self.segment_cache
                     .block_metas(&location.0, || compact_segment_info.block_metas())

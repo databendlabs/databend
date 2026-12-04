@@ -22,7 +22,6 @@ use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractSegment;
 
-use crate::io::missing_table_file_error;
 use crate::io::read::SegmentReader;
 use crate::pruning::PruningContext;
 use crate::pruning::PruningCostKind;
@@ -79,7 +78,9 @@ impl SegmentPruner {
                 )
                 .await
                 .map_err(|err| {
-                    missing_table_file_error(&self.pruning_ctx.table_info, "Segment file", err)
+                    self.pruning_ctx
+                        .file_owner
+                        .missing_file_error("Segment file", err)
                 })?;
 
             let total_bytes = info.summary().uncompressed_byte_size;

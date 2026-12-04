@@ -164,6 +164,7 @@ use crate::io::SegmentsIO;
 use crate::io::SnapshotCache;
 use crate::io::SnapshotReader;
 use crate::io::SnapshotStatsReader;
+use crate::io::TableFileOwner;
 use crate::io::TableFiles;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnLayoutPolicy;
@@ -671,6 +672,14 @@ impl FuseTable {
 
     pub fn is_transient(&self) -> bool {
         self.table_info.meta.options.contains_key("TRANSIENT")
+    }
+
+    /// This table, as named in the error of a missing file of it.
+    pub fn file_owner(&self) -> Arc<TableFileOwner> {
+        Arc::new(TableFileOwner::new(
+            self.table_info.desc.clone(),
+            self.is_transient(),
+        ))
     }
 
     /// Stable identity shared by a base table and all of its zero-copy clones.

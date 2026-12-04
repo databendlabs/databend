@@ -244,22 +244,55 @@ async fn test_missing_block_in_writes_of_transient_table_names_the_cause() -> Re
     Ok(())
 }
 
+/// Drops the cached segments of `table`, so that the next statement reads the segment files.
+async fn evict_segments(table: &FuseTable) -> Result<()> {
+    let snapshot = table
+        .read_table_snapshot()
+        .await?
+        .expect("the inserts wrote a snapshot");
+    for (location, _) in &snapshot.segments {
+        FuseCaches::instance().segments.evict(location);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_segment_is_reported_with_the_table() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let (fixture, prefix) = setup().await?;
+    let db = fixture.default_db_name();
+    let name = fixture.default_table_name();
+    let table = fixture.latest_default_table().await?;
+    evict_segments(FuseTable::try_from_table(table.as_ref())?).await?;
+    let sql = format!("SELECT sum(id) FROM {db}.{name} WHERE id > 0");
+    let err = run_with_missing_files(&fixture, &prefix, "_sg", &sql).await;
+    assert_eq!(err.code(), ErrorCode::STORAGE_NOT_FOUND, "{err}");
+    let expected = format!(
+        "Segment file of table '{db}'.'{name}' is missing. A concurrent VACUUM or \
+         `DROP TABLE ... ALL` may have purged the file during this read."
+    );
+    assert!(err.message().contains(&expected), "{err}");
+    assert!(!err.message().contains("TRANSIENT"), "{err}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_missing_segment_of_transient_table_names_the_cause() -> Result<()> {
     let _serial = SERIAL.lock().await;
-    let (fixture, db, prefix) = setup_transient(1).await?;
-    let snapshot = transient_table(&fixture, &db)
-        .await?
-        .read_table_snapshot()
-        .await?
-        .expect("the insert wrote a snapshot");
+    // Two segments, so that both compactions have segments to merge.
+    let (fixture, db, prefix) = setup_transient(2).await?;
+    let table = transient_table(&fixture, &db).await?;
     for sql in [
         format!("SELECT sum(id) FROM {db}.t_transient WHERE id > 0"),
         format!("REPLACE INTO {db}.t_transient ON (id) VALUES (1)"),
+        format!(
+            "MERGE INTO {db}.t_transient AS t USING (SELECT 1 AS id) AS s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET t.id = s.id"
+        ),
+        format!("OPTIMIZE TABLE {db}.t_transient COMPACT SEGMENT"),
+        format!("OPTIMIZE TABLE {db}.t_transient COMPACT"),
     ] {
-        for (location, _) in &snapshot.segments {
-            FuseCaches::instance().segments.evict(location);
-        }
+        evict_segments(&table).await?;
         let err = run_with_missing_files(&fixture, &prefix, "_sg", &sql).await;
         assert_names_transient_table(&err, "Segment file", &db, &prefix);
     }

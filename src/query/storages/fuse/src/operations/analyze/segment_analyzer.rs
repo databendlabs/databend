@@ -64,6 +64,7 @@ use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
 use crate::io::SegmentStatsReader;
+use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::operations::acquire_task_permit;
 use crate::operations::analyze::AnalyzeAccumulator;
@@ -192,6 +193,7 @@ pub struct SegmentAnalyzer {
     storage_format: FuseStorageFormat,
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
+    file_owner: Arc<TableFileOwner>,
     stats_reader: SegmentStatsReader,
     cluster_key_info: Option<ClusterKeyInfo>,
 }
@@ -219,6 +221,7 @@ impl SegmentAnalyzer {
                 .segments
                 .with_policy(ctx.cache_policy()),
             segment_reader: SegmentInfoReader::new(dal.clone(), table_schema),
+            file_owner: table.file_owner(),
             stats_reader: SegmentStatsReader::new(dal.clone()),
             dal,
             cluster_key_info: table.cluster_key_info(),
@@ -293,7 +296,7 @@ impl SegmentAnalyzer {
 
     async fn read_segment(&self, location: &Location) -> Result<Arc<CompactSegmentInfo>> {
         self.segment_cache
-            .get(&self.segment_reader, location.clone())
+            .get_for_table(&self.file_owner, &self.segment_reader, location)
             .await
     }
 
