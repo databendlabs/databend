@@ -49,7 +49,6 @@ use databend_common_expression::TableSchemaRef;
 use databend_common_expression::Value;
 use databend_common_expression::conversion::classify_conversion;
 use databend_common_expression::converts::datavalues::scalar_to_datavalue;
-use databend_common_expression::eval_function;
 use databend_common_expression::expr::*;
 use databend_common_expression::generate_like_pattern;
 use databend_common_expression::types::AccessType;
@@ -75,6 +74,7 @@ use databend_common_expression::visit_expr;
 use databend_common_expression::with_integer_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_functions::scalars::CityHasher64;
 use databend_common_functions::scalars::DFHash;
 use databend_storages_common_table_meta::meta::SingleColumnMeta;
@@ -517,13 +517,10 @@ impl BloomIndex {
         data_type: &DataType,
         target_type: &DataType,
     ) -> Result<Column> {
-        let (value, _) = eval_function(
-            None,
-            "siphash",
+        let (value, _) = local_fn!("siphash").eval(
             [(Value::Column(column.clone()), data_type.clone())],
             func_ctx,
             column.len(),
-            &BUILTIN_FUNCTIONS,
         )?;
         let column = value.convert_to_full_column(target_type, column.len());
         Ok(column)
@@ -784,13 +781,10 @@ impl BloomIndex {
         scalar: &Scalar,
         data_type: &DataType,
     ) -> Result<u64> {
-        let (value, _) = eval_function(
-            None,
-            "siphash",
+        let (value, _) = local_fn!("siphash").eval(
             [(Value::Scalar(scalar.clone()), data_type.clone())],
             func_ctx,
             1,
-            &BUILTIN_FUNCTIONS,
         )?;
         let number_scalar = value.into_scalar().unwrap().into_number().unwrap();
         let digest = u64::try_downcast_scalar(&number_scalar).unwrap();

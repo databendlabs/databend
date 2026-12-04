@@ -38,11 +38,11 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionCall;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use opendal::Buffer;
 use roaring::RoaringTreemap;
 
@@ -108,12 +108,12 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
     if conjuncts.len() == 1 && conjuncts[0].data_type() == &DataType::Boolean {
         return Ok(conjuncts.pop().unwrap());
     }
-    let name = if conjuncts.len() == 1 {
-        "is_true"
+    let function = if conjuncts.len() == 1 {
+        local_fn!("is_true")
     } else {
-        "and_filters"
+        local_fn!("and_filters")
     };
-    check_function(None, name, &[], conjuncts, &BUILTIN_FUNCTIONS)
+    function.call(conjuncts)
 }
 
 /// The first stage of a prewhere: the leading conjuncts are evaluated on their columns first,
@@ -2358,6 +2358,7 @@ mod tests {
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
+    use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::MutableBitmap;
     use databend_common_expression::types::NumberDataType;

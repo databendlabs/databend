@@ -36,10 +36,10 @@ use databend_common_expression::Scalar;
 use databend_common_expression::TableSchema;
 use databend_common_expression::expr::*;
 use databend_common_expression::type_check::check_cast;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::basic::create_resize_item;
 use databend_common_pipeline::core::InputPort;
@@ -884,33 +884,21 @@ pub fn build_block_id_shuffle_exchange(
 
     let row_id_expr = row_id_column.type_check_in(mutation_input_schema.as_ref())?;
 
-    let block_id_shuffle_key = check_function(
-        None,
-        "bit_and",
-        &[],
-        vec![
-            check_function(
-                None,
-                "bit_shift_right",
-                &[],
-                vec![
-                    row_id_expr,
-                    Expr::Constant(Constant {
-                        span: None,
-                        scalar: Scalar::Number(((64 - NUM_ROW_ID_PREFIX_BITS) as u64).into()),
-                        data_type: DataType::Number(NumberDataType::UInt64),
-                    }),
-                ],
-                &BUILTIN_FUNCTIONS,
-            )?,
+    let block_id_shuffle_key = local_fn!("bit_and").call(vec![
+        local_fn!("bit_shift_right").call(vec![
+            row_id_expr,
             Expr::Constant(Constant {
                 span: None,
-                scalar: Scalar::Number((((1 << NUM_BLOCK_ID_BITS) - 1) as u64).into()),
+                scalar: Scalar::Number(((64 - NUM_ROW_ID_PREFIX_BITS) as u64).into()),
                 data_type: DataType::Number(NumberDataType::UInt64),
             }),
-        ],
-        &BUILTIN_FUNCTIONS,
-    )?;
+        ])?,
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Number((((1 << NUM_BLOCK_ID_BITS) - 1) as u64).into()),
+            data_type: DataType::Number(NumberDataType::UInt64),
+        }),
+    ])?;
 
     Ok(PhysicalPlan::new(Exchange {
         input: plan,

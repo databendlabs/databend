@@ -26,8 +26,7 @@ use databend_common_catalog::plan::ReclusterParts;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::type_check::check_function;
-use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_metrics::storage::metrics_inc_segment_claim_conflicts;
@@ -700,8 +699,7 @@ impl ReclusterTableInterpreter {
                     scalar.as_expr_with(&|col| col.column_name.clone())?,
                 )?;
                 // prepare the inverse filter expression
-                let inverted_filter =
-                    check_function(None, "not", &[], vec![filter.clone()], &BUILTIN_FUNCTIONS)?;
+                let inverted_filter = local_fn!("not").call(vec![filter.clone()])?;
                 *push_downs = Some(PushDownInfo {
                     filters: Some(Filters {
                         filter: filter.as_remote_expr(),

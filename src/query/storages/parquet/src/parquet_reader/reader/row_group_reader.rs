@@ -34,11 +34,10 @@ use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TopKSorter;
 use databend_common_expression::Value;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::NumberDataType;
-use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_metrics::storage::metrics_inc_omit_filter_rowgroups;
 use databend_common_metrics::storage::metrics_inc_omit_filter_rows;
 use databend_common_storage::OperatorRegistry;
@@ -223,13 +222,7 @@ impl RowGroupReader {
                         predicate,
                         related_columns,
                     } => {
-                        equality_expr = check_function(
-                            None,
-                            "and",
-                            &[],
-                            vec![equality_expr, predicate],
-                            &BUILTIN_FUNCTIONS,
-                        )?;
+                        equality_expr = local_fn!("and").call(vec![equality_expr, predicate])?;
                         prewhere_columns.extend_from_slice(&related_columns);
                     }
                 }
@@ -409,26 +402,15 @@ impl RowGroupReader {
                         data_type: data_type.clone(),
                         display_name: column_name,
                     });
-                    let scalar_ty = scala.infer_data_type();
+                    // The value is of the type of the column, so that `eq` takes it without a
+                    // cast.
                     let scalar_expr = Expr::Constant(Constant {
                         span: None,
                         scalar: scala.to_owned(),
-                        data_type: scalar_ty,
+                        data_type: data_type.clone(),
                     });
-                    let eq_expr = check_function(
-                        None,
-                        "eq",
-                        &[],
-                        vec![column_expr, scalar_expr],
-                        &BUILTIN_FUNCTIONS,
-                    )?;
-                    predicates.push(check_function(
-                        None,
-                        "not",
-                        &[],
-                        vec![eq_expr],
-                        &BUILTIN_FUNCTIONS,
-                    )?);
+                    let eq_expr = local_fn!("eq").call(vec![column_expr, scalar_expr])?;
+                    predicates.push(local_fn!("not").call(vec![eq_expr])?);
                 }
             }
         }
@@ -438,17 +420,11 @@ impl RowGroupReader {
                 scalar: Scalar::Boolean(true),
                 data_type: DataType::Boolean,
             }),
-            |acc, expr| check_function(None, "and", &[], vec![acc, expr], &BUILTIN_FUNCTIONS),
+            |acc, expr| local_fn!("and").call(vec![acc, expr]),
         )?;
 
         Ok((
-            check_function(
-                None,
-                "is_true",
-                &[],
-                vec![combined_predicate],
-                &BUILTIN_FUNCTIONS,
-            )?,
+            local_fn!("is_true").call(vec![combined_predicate])?,
             related_columns,
         ))
     }

@@ -27,6 +27,7 @@ use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_functions::scalars::nested_to_variant_function;
 use databend_common_meta_app::principal::NullAs;
 
@@ -349,13 +350,7 @@ fn project_tuple(
             Some(idx) => {
                 let from_field_type = from_fields_type.get(idx).unwrap();
                 let tuple_idx = Scalar::Number(NumberScalar::Int64((idx + 1) as i64));
-                let inner_column = check_function(
-                    None,
-                    "get",
-                    &[tuple_idx],
-                    vec![expr.clone()],
-                    &BUILTIN_FUNCTIONS,
-                )?;
+                let inner_column = local_fn!("get").check(&[tuple_idx], vec![expr.clone()])?;
                 if from_field_type != to_field_type {
                     check_cast(
                         None,
@@ -381,7 +376,7 @@ fn project_tuple(
         };
         inner_columns.push(inner_column);
     }
-    let tuple_column = check_function(None, "tuple", &[], inner_columns, &BUILTIN_FUNCTIONS)?;
+    let tuple_column = local_fn!("tuple").call(inner_columns)?;
     let tuple_column = if from_data_type != to_data_type {
         let dest_ty: DataType = to_data_type.into();
         check_cast(None, false, tuple_column, &dest_ty, &BUILTIN_FUNCTIONS)?
@@ -391,19 +386,13 @@ fn project_tuple(
 
     if from_data_type.is_nullable() && to_data_type.is_nullable() {
         // add if function to cast null value
-        let is_not_null = check_function(None, "is_not_null", &[], vec![expr], &BUILTIN_FUNCTIONS)?;
+        let is_not_null = local_fn!("is_not_null").call(vec![expr])?;
         let null_scalar = Expr::Constant(Constant {
             span: None,
             scalar: Scalar::Null,
             data_type: DataType::Null,
         });
-        check_function(
-            None,
-            "if",
-            &[],
-            vec![is_not_null, tuple_column, null_scalar],
-            &BUILTIN_FUNCTIONS,
-        )
+        local_fn!("if").call(vec![is_not_null, tuple_column, null_scalar])
     } else {
         Ok(tuple_column)
     }

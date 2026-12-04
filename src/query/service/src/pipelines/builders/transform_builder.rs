@@ -20,9 +20,9 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::RemoteExpr;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
@@ -59,9 +59,7 @@ impl PipelineBuilder {
         let predicate = predicates
             .iter()
             .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
-            .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
-            })
+            .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]))
             .transpose()
             .unwrap_or_else(|| {
                 Err(ErrorCode::Internal(
