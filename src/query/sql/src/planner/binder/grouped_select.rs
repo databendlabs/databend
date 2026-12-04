@@ -53,7 +53,10 @@ pub(crate) enum ItemForm {
     /// Being bound. An item only refers to the items before it, so this is
     /// never reached again.
     Binding,
-    Bound(ScalarExpr),
+    /// The form.
+    Bound {
+        scalar: ScalarExpr,
+    },
     /// The item has no pre-aggregate form after the aggregate.
     Unavailable,
     /// Binding the form failed with this error, deferred while binding it.
@@ -120,8 +123,8 @@ impl<'s> SelectItems<'s> {
     /// The pre-aggregate form of the item at `position` if it is bound.
     pub(crate) fn bound_form(&self, position: usize) -> Option<ScalarExpr> {
         match (&self.exprs.item(position).source, self.form(position)) {
-            (SelectItemSource::Star(scalar), _) => Some(scalar.clone()),
-            (SelectItemSource::Expr { .. }, ItemForm::Bound(scalar)) => Some(scalar.clone()),
+            (SelectItemSource::Star { scalar, .. }, _) => Some(scalar.clone()),
+            (SelectItemSource::Expr { .. }, ItemForm::Bound { scalar, .. }) => Some(scalar.clone()),
             (SelectItemSource::Expr { .. }, _) => None,
         }
     }

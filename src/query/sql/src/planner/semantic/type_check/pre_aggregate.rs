@@ -16,6 +16,9 @@
 //! query on reference, see `grouped_select.rs`.
 
 use databend_common_ast::Span;
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
+use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::types::DataType;
@@ -34,6 +37,7 @@ use crate::binder::NameResolutionResult;
 use crate::binder::SelectItemSource;
 use crate::binder::SelectItems;
 use crate::binder::SetReturningAnalyzer;
+use crate::planner::semantic::normalize_identifier;
 use crate::plans::ScalarExpr;
 use crate::plans::VisitorMut;
 
@@ -107,6 +111,37 @@ where A: TypeCheckAdapter
         resolved.ok_or_else(|| ErrorCode::Internal(format!("alias {alias} names no SELECT item")))
     }
 
+    /// Whether the SELECT item at `position` is a column named as written,
+    /// such as `a` or `a AS a`, whose alias then stands for the column, see
+    /// `resolve_grouped_alias`. A cast over the column, which takes its name
+    /// too, is not.
+    pub(super) fn is_same_name_column_item(&self, position: usize) -> bool {
+        let Some(items) = &self.select_items else {
+            return false;
+        };
+        let item = items.exprs().item(position);
+        match &item.source {
+            SelectItemSource::Expr {
+                expr:
+                    Expr::ColumnRef {
+                        column:
+                            ColumnRef {
+                                column: ColumnID::Name(ident),
+                                ..
+                            },
+                        ..
+                    },
+                ..
+            } => normalize_identifier(ident, self.name_resolution_ctx).name == item.alias,
+            // A column that `*` expands to.
+            SelectItemSource::Star {
+                scalar: ScalarExpr::BoundColumnRef(column),
+                ..
+            } => column.column.column_name == item.alias,
+            SelectItemSource::Expr { .. } | SelectItemSource::Star { .. } => false,
+        }
+    }
+
     /// The pre-aggregate form of the SELECT item at `position` if it has one.
     pub(super) fn pre_aggregate_form(&mut self, position: usize) -> Result<Option<ScalarExpr>> {
         let Some(items) = &mut self.select_items else {
@@ -137,12 +172,12 @@ where A: TypeCheckAdapter
     ) -> Result<Option<ScalarExpr>> {
         let exprs = items.exprs();
         let root = match &exprs.item(position).source {
-            SelectItemSource::Star(scalar) => return Ok(Some(scalar.clone())),
+            SelectItemSource::Star { scalar, .. } => return Ok(Some(scalar.clone())),
             SelectItemSource::Expr { root, .. } => *root,
         };
         match items.form(position) {
             ItemForm::Unbound => {}
-            ItemForm::Bound(scalar) => return Ok(Some(scalar.clone())),
+            ItemForm::Bound { scalar, .. } => return Ok(Some(scalar.clone())),
             ItemForm::Unavailable => return Ok(None),
             ItemForm::Failed(err) => return Err(err.clone()),
             ItemForm::Binding => {
@@ -190,7 +225,9 @@ where A: TypeCheckAdapter
         bind_context.expr_context = expr_context;
 
         items.set_form(position, match &result {
-            Ok(Some(scalar)) => ItemForm::Bound(scalar.clone()),
+            Ok(Some(scalar)) => ItemForm::Bound {
+                scalar: scalar.clone(),
+            },
             Ok(None) => ItemForm::Unavailable,
             Err(err) => ItemForm::Failed(err.clone()),
         });
