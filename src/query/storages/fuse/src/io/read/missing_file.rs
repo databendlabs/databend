@@ -36,10 +36,8 @@ pub(crate) fn missing_table_file_error(
     let hint = if table_info.meta.options.contains_key("TRANSIENT") {
         format!(
             "{file_kind} of TRANSIENT table {table} is missing. TRANSIENT tables keep no \
-             history: a concurrent commit (such as DELETE, UPDATE, MERGE, INSERT OVERWRITE, \
-             or COMPACT) may have purged the file during this read. Avoid concurrent reads \
-             and data-replacing writes, or recreate the table without TRANSIENT (for example \
-             with a short `data_retention_period_in_hours`)."
+             history by design, so concurrent writes can purge old files; retry or stagger \
+             their schedules."
         )
     } else {
         format!(

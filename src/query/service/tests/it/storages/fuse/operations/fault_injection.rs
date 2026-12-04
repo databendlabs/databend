@@ -208,18 +208,12 @@ async fn run_with_missing_files(
 
 fn assert_names_transient_table(err: &ErrorCode, file_kind: &str, db: &str, prefix: &str) {
     assert_eq!(err.code(), ErrorCode::STORAGE_NOT_FOUND, "{err}");
-    let table = format!("{file_kind} of TRANSIENT table '{db}'.'t_transient' is missing");
-    assert!(err.message().contains(&table), "{err}");
-    assert!(
-        err.message()
-            .contains("a concurrent commit (such as DELETE, UPDATE, MERGE, INSERT OVERWRITE"),
-        "{err}"
+    let expected = format!(
+        "{file_kind} of TRANSIENT table '{db}'.'t_transient' is missing. TRANSIENT tables keep \
+         no history by design, so concurrent writes can purge old files; retry or stagger their \
+         schedules."
     );
-    assert!(
-        err.message()
-            .contains("recreate the table without TRANSIENT"),
-        "{err}"
-    );
+    assert!(err.message().contains(&expected), "{err}");
     // The error of the object store is kept, with the path of the file.
     assert!(err.message().contains(prefix), "{err}");
 }
