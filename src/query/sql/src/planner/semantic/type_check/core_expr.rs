@@ -565,21 +565,14 @@ where A: TypeCheckAdapter
                 if let Some(result) = self.try_resolve_call(arena, *span, func_name, args) {
                     return result.map(|pair| self.bind_derived_pair(pair));
                 }
-                let is_grouping = func_name.eq_ignore_ascii_case("grouping");
-                let bound_args = if is_grouping {
-                    self.resolve_grouping_arguments(arena, args)?
-                } else {
-                    args.iter()
-                        .map(|arg| self.resolve_core_bound(arena, *arg))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let result = self.resolve_call(*span, func_name, bound_args)?;
-                if !is_grouping {
-                    return Ok(result);
+                if func_name.eq_ignore_ascii_case("grouping") {
+                    return self.resolve_grouping(arena, *span, func_name, args);
                 }
-                let mut scalar = result.scalar;
-                self.rewrite_grouped_output(&mut scalar)?;
-                return Ok(self.bind_derived(scalar, result.data_type));
+                let bound_args = args
+                    .iter()
+                    .map(|arg| self.resolve_core_bound(arena, *arg))
+                    .collect::<Result<Vec<_>>>()?;
+                return self.resolve_call(*span, func_name, bound_args);
             }
             CoreExpr::ScalarFunction {
                 span,
@@ -592,7 +585,9 @@ where A: TypeCheckAdapter
                     .iter()
                     .map(|arg| self.resolve_core_bound(arena, *arg))
                     .collect::<Result<Vec<_>>>()?;
-                return self.resolve_bound_function_call(*span, func_name, params, args);
+                // As for a call without parameters, see `resolve_call`.
+                let result = self.resolve_bound_function_call(*span, func_name, params, args);
+                return self.end_match_on_error(result);
             }
             CoreExpr::Cast {
                 span,

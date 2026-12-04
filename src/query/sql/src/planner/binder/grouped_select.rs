@@ -34,7 +34,9 @@
 //! have such forms too; other items have no form after the aggregate. Every
 //! item, in particular every subquery, is bound once after the aggregate.
 
+use databend_common_ast::Span;
 use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
 
 use super::select_clauses::SelectClauseExprs;
 use super::select_clauses::SelectItemSource;
@@ -53,11 +55,41 @@ pub(crate) enum ItemForm {
     /// Being bound. An item only refers to the items before it, so this is
     /// never reached again.
     Binding,
-    Bound(ScalarExpr),
+    /// The form, and the first alias it refers to, if any, see `AliasRef`.
+    Bound {
+        scalar: ScalarExpr,
+        alias: Option<AliasRef>,
+    },
     /// The item has no pre-aggregate form after the aggregate.
     Unavailable,
     /// Binding the form failed with this error, deferred while binding it.
     Failed(ErrorCode),
+}
+
+/// A SELECT alias that an expression refers to before the aggregate, as it
+/// is written. Under grouping sets, an alias stands for the value of its item
+/// after the aggregate, see `type_check/grouping_key.rs`, so a key is not
+/// defined through one, which would give the same expression another value
+/// in the key than in the SELECT list: an expression in GROUP BY refers to
+/// an alias only as a whole, and an item named as a key, by alias or
+/// position, refers to none.
+#[derive(Clone, Debug)]
+pub(crate) struct AliasRef {
+    pub(crate) span: Span,
+    pub(crate) alias: String,
+}
+
+impl AliasRef {
+    /// The error for a key of grouping sets defined by `what`, a GROUP BY
+    /// expression or a SELECT item named as a key, that refers to this
+    /// alias.
+    pub(crate) fn grouping_sets_key_error(&self, what: &str) -> ErrorCode {
+        ErrorCode::SemanticError(format!(
+            "{what} cannot refer to the alias {alias} under grouping sets, where an alias stands for the value of its item; write out the expression that {alias} names",
+            alias = self.alias
+        ))
+        .set_span(self.span)
+    }
 }
 
 impl SelectItemForms {
@@ -120,9 +152,26 @@ impl<'s> SelectItems<'s> {
     /// The pre-aggregate form of the item at `position` if it is bound.
     pub(crate) fn bound_form(&self, position: usize) -> Option<ScalarExpr> {
         match (&self.exprs.item(position).source, self.form(position)) {
-            (SelectItemSource::Star(scalar), _) => Some(scalar.clone()),
-            (SelectItemSource::Expr { .. }, ItemForm::Bound(scalar)) => Some(scalar.clone()),
+            (SelectItemSource::Star { scalar, .. }, _) => Some(scalar.clone()),
+            (SelectItemSource::Expr { .. }, ItemForm::Bound { scalar, .. }) => Some(scalar.clone()),
             (SelectItemSource::Expr { .. }, _) => None,
         }
+    }
+
+    /// Reject the bound items at `positions`, named as a key of grouping
+    /// sets, if one refers to an alias, see [`AliasRef`].
+    pub(crate) fn check_grouping_sets_key_items(&self, positions: &[usize]) -> Result<()> {
+        for position in positions {
+            if let ItemForm::Bound {
+                alias: Some(alias), ..
+            } = self.form(*position)
+            {
+                return Err(alias.grouping_sets_key_error(&format!(
+                    "the SELECT item {}, named as a key,",
+                    self.exprs.alias(*position)
+                )));
+            }
+        }
+        Ok(())
     }
 }

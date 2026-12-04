@@ -50,6 +50,7 @@ use crate::BindContext;
 use crate::ColumnBinding;
 use crate::MetadataRef;
 use crate::binder::AliasLookup;
+use crate::binder::AliasRef;
 use crate::binder::ScalarFoldingPolicy;
 use crate::binder::SelectItems;
 use crate::optimizer::ir::SExpr;
@@ -80,6 +81,7 @@ mod lambda;
 mod literal;
 mod persisted;
 mod pre_aggregate;
+pub use grouping_key::GroupingKeyIdentities;
 pub use persisted::PersistedTypeCheckAdapter;
 mod resolve;
 mod rewrite_function;
@@ -583,6 +585,10 @@ pub struct TypeChecker<'a, A> {
     // The SELECT items of a grouped query whose pre-aggregate forms the
     // aliases may resolve to, see `type_check/pre_aggregate.rs`.
     select_items: Option<SelectItems<'a>>,
+    // The first SELECT alias resolved to the pre-aggregate form of an item,
+    // which tells whether a key of grouping sets passes through an alias,
+    // see `AliasRef`.
+    pre_aggregate_alias: Option<AliasRef>,
 
     // true if current expr is inside an aggregate function.
     // This is used to check if there is nested aggregate function.

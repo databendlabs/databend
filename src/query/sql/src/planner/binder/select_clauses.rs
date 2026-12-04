@@ -42,6 +42,7 @@ use super::aggregate::LoweredGroupBy;
 use super::project::select_item_name;
 use super::select::SelectList;
 use crate::NameResolutionContext;
+use crate::Symbol;
 use crate::planner::binder::AliasLookup;
 use crate::planner::binder::AliasTable;
 use crate::planner::binder::BindContext;
@@ -94,8 +95,9 @@ pub(crate) struct SelectItemExpr<'a> {
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SelectItemSource<'a> {
-    /// A column expanded from `*`, bound when the star is expanded.
-    Star(ScalarExpr),
+    /// A column expanded from `*`, bound when the star is expanded to
+    /// `scalar`, which is the expression of a computed or masked column.
+    Star { scalar: ScalarExpr, column: Symbol },
     /// An expression, lowered to the node `root` of the arena.
     Expr { expr: &'a Expr, root: CoreExprId },
 }
@@ -120,7 +122,7 @@ impl<'a> SelectClauseExprs<'a> {
         let mut keys = Vec::new();
         for (position, item) in self.items.iter().enumerate() {
             let aggregate = match item.source {
-                SelectItemSource::Star(_) => false,
+                SelectItemSource::Star { .. } => false,
                 SelectItemSource::Expr { root, .. } => {
                     self.arena.contains_aggregate(root, &udafs)
                         || self
@@ -158,7 +160,7 @@ impl<'a> SelectClauseExprs<'a> {
     pub(crate) fn item_roots(&self) -> impl Iterator<Item = CoreExprId> + '_ {
         self.items.iter().filter_map(|item| match item.source {
             SelectItemSource::Expr { root, .. } => Some(root),
-            SelectItemSource::Star(_) => None,
+            SelectItemSource::Star { .. } => None,
         })
     }
 
@@ -171,7 +173,7 @@ impl<'a> SelectClauseExprs<'a> {
     pub(crate) fn alias_roots(&self) -> impl Iterator<Item = (String, CoreExprId)> + '_ {
         self.items.iter().filter_map(|item| match item.source {
             SelectItemSource::Expr { root, .. } => Some((item.alias.clone(), root)),
-            SelectItemSource::Star(_) => None,
+            SelectItemSource::Star { .. } => None,
         })
     }
 
@@ -295,7 +297,12 @@ impl Binder {
                     for item in star.items {
                         clauses.items.push(SelectItemExpr {
                             alias: item.alias,
-                            source: SelectItemSource::Star(item.scalar),
+                            source: SelectItemSource::Star {
+                                scalar: item.scalar,
+                                column: item.column.ok_or_else(|| {
+                                    ErrorCode::Internal("a column expanded from * has a symbol")
+                                })?,
+                            },
                             target: target_position,
                         });
                     }

@@ -380,10 +380,10 @@ impl Binder {
             // An item that GROUP BY refers to by position or alias is the key.
             let is_key = select_item_keys.contains(&position);
             let scalar = match &item.source {
-                SelectItemSource::Star(scalar) if grouped => {
-                    bind_grouped_star_item(input_context, scalar, is_key)?
+                SelectItemSource::Star { scalar, column } if grouped => {
+                    bind_grouped_star_item(input_context, scalar, *column, is_key)?
                 }
-                SelectItemSource::Star(scalar) => scalar.clone(),
+                SelectItemSource::Star { scalar, .. } => scalar.clone(),
                 SelectItemSource::Expr { expr, .. } => {
                     let key = is_key
                         .then(|| pre_group.bound_form(position))
@@ -425,6 +425,7 @@ impl Binder {
                 select_target: clauses.target(position),
                 scalar,
                 alias: item.alias.clone(),
+                column: None,
             });
         }
         Ok(output)
@@ -487,6 +488,7 @@ impl Binder {
             select_target,
             scalar,
             alias: column_binding.column_name,
+            column: Some(column_binding.index),
         })
     }
 
@@ -897,21 +899,35 @@ pub(super) fn select_item_name(
     }
 }
 
-/// Bind a column expanded from `*` in a grouped SELECT. It is built without
-/// the type checker, which matches the other items to keys: a key, or a
-/// column whose expression is a key, binds to the key output, and any other
-/// column must be a key output.
+/// Bind a column expanded from `*` in a grouped SELECT, the column `column`
+/// bound to `scalar`. It is built without the type checker, which matches the
+/// other items to keys: a key binds to the key output, as does a column that
+/// is a key of grouping sets, or whose expression is an ordinary key, and any
+/// other column must be a key output.
 fn bind_grouped_star_item(
     input_context: &BindContext,
     scalar: &ScalarExpr,
+    column: Symbol,
     is_key: bool,
 ) -> Result<ScalarExpr> {
     let mut scalar = scalar.clone();
-    if (is_key || !scalar.used_columns().is_empty())
-        && let Some(column) = input_context
-            .aggregate_info
-            .lookup_grouping_key_output(&scalar)
-    {
+    let aggregate_info = &input_context.aggregate_info;
+    let key_identities = input_context
+        .grouping_key_scope
+        .as_ref()
+        .and_then(|scope| scope.key_identities.as_ref());
+    let output = if is_key {
+        aggregate_info.lookup_grouping_key_output(&scalar)
+    } else if let Some(identities) = key_identities {
+        identities
+            .column_key(column)
+            .and_then(|key| aggregate_info.lookup_grouping_key_output(key))
+    } else if !scalar.used_columns().is_empty() {
+        aggregate_info.lookup_grouping_key_output(&scalar)
+    } else {
+        None
+    };
+    if let Some(column) = output {
         scalar = BoundColumnRef {
             span: scalar.span(),
             column,

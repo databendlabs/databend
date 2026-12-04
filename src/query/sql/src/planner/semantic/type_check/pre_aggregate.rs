@@ -16,6 +16,9 @@
 //! query on reference, see `grouped_select.rs`.
 
 use databend_common_ast::Span;
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
+use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::types::DataType;
@@ -27,6 +30,7 @@ use super::TypeChecker;
 use crate::BindContext;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
+use crate::binder::AliasRef;
 use crate::binder::ExprContext;
 use crate::binder::GroupingScopeState;
 use crate::binder::ItemForm;
@@ -34,6 +38,7 @@ use crate::binder::NameResolutionResult;
 use crate::binder::SelectItemSource;
 use crate::binder::SelectItems;
 use crate::binder::SetReturningAnalyzer;
+use crate::planner::semantic::normalize_identifier;
 use crate::plans::ScalarExpr;
 use crate::plans::VisitorMut;
 
@@ -74,6 +79,10 @@ where A: TypeCheckAdapter
         alias: &str,
         positions: &[usize],
     ) -> Result<ScalarExpr> {
+        self.pre_aggregate_alias.get_or_insert_with(|| AliasRef {
+            span,
+            alias: alias.to_string(),
+        });
         let mut resolved: Option<ScalarExpr> = None;
         for position in positions {
             let Some(form) = self.pre_aggregate_form(*position)? else {
@@ -107,6 +116,43 @@ where A: TypeCheckAdapter
         resolved.ok_or_else(|| ErrorCode::Internal(format!("alias {alias} names no SELECT item")))
     }
 
+    /// Whether the SELECT item at `position` is a column named as written,
+    /// such as `a` or `a AS a`, whose alias then stands for the column, see
+    /// `resolve_grouped_alias`. A cast over the column, which takes its name
+    /// too, is not.
+    pub(super) fn is_same_name_column_item(&self, position: usize) -> bool {
+        let Some(items) = &self.select_items else {
+            return false;
+        };
+        let item = items.exprs().item(position);
+        match &item.source {
+            SelectItemSource::Expr {
+                expr:
+                    Expr::ColumnRef {
+                        column:
+                            ColumnRef {
+                                column: ColumnID::Name(ident),
+                                ..
+                            },
+                        ..
+                    },
+                ..
+            } => normalize_identifier(ident, self.name_resolution_ctx).name == item.alias,
+            // A column that `*` expands to.
+            SelectItemSource::Star {
+                scalar: ScalarExpr::BoundColumnRef(column),
+                ..
+            } => column.column.column_name == item.alias,
+            SelectItemSource::Expr { .. } | SelectItemSource::Star { .. } => false,
+        }
+    }
+
+    /// The first alias resolved to the pre-aggregate form of an item since
+    /// the last call, see [`AliasRef`].
+    pub(crate) fn take_pre_aggregate_alias(&mut self) -> Option<AliasRef> {
+        self.pre_aggregate_alias.take()
+    }
+
     /// The pre-aggregate form of the SELECT item at `position` if it has one.
     pub(super) fn pre_aggregate_form(&mut self, position: usize) -> Result<Option<ScalarExpr>> {
         let Some(items) = &mut self.select_items else {
@@ -137,12 +183,12 @@ where A: TypeCheckAdapter
     ) -> Result<Option<ScalarExpr>> {
         let exprs = items.exprs();
         let root = match &exprs.item(position).source {
-            SelectItemSource::Star(scalar) => return Ok(Some(scalar.clone())),
+            SelectItemSource::Star { scalar, .. } => return Ok(Some(scalar.clone())),
             SelectItemSource::Expr { root, .. } => *root,
         };
         match items.form(position) {
             ItemForm::Unbound => {}
-            ItemForm::Bound(scalar) => return Ok(Some(scalar.clone())),
+            ItemForm::Bound { scalar, .. } => return Ok(Some(scalar.clone())),
             ItemForm::Unavailable => return Ok(None),
             ItemForm::Failed(err) => return Err(err.clone()),
             ItemForm::Binding => {
@@ -159,7 +205,7 @@ where A: TypeCheckAdapter
             .is_some_and(GroupingScopeState::after_aggregate);
 
         let expr_context = bind_context.replace_expr_context(ExprContext::SelectClause);
-        let result = (|| -> Result<Option<ScalarExpr>> {
+        let result = (|| -> Result<Option<(ScalarExpr, Option<AliasRef>)>> {
             let mut type_checker = TypeChecker::try_create_with_adapter_and_aliases(
                 &mut *bind_context,
                 adapter.clone(),
@@ -176,6 +222,7 @@ where A: TypeCheckAdapter
             let Some(mut scalar) = type_checker.resolve_pre_aggregate_node(arena, root)? else {
                 return Ok(None);
             };
+            let alias = type_checker.take_pre_aggregate_alias();
             #[cfg(debug_assertions)]
             if let Some(effects) = effects {
                 debug_assert_eq!(
@@ -185,16 +232,19 @@ where A: TypeCheckAdapter
                 );
             }
             SetReturningAnalyzer::new(bind_context, metadata.clone()).visit(&mut scalar)?;
-            Ok(Some(scalar))
+            Ok(Some((scalar, alias)))
         })();
         bind_context.expr_context = expr_context;
 
         items.set_form(position, match &result {
-            Ok(Some(scalar)) => ItemForm::Bound(scalar.clone()),
+            Ok(Some((scalar, alias))) => ItemForm::Bound {
+                scalar: scalar.clone(),
+                alias: alias.clone(),
+            },
             Ok(None) => ItemForm::Unavailable,
             Err(err) => ItemForm::Failed(err.clone()),
         });
-        result
+        result.map(|form| form.map(|(scalar, _)| scalar))
     }
 
     /// Whether binding the item at `root` registers nothing: the item is

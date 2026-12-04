@@ -185,41 +185,45 @@ where A: TypeCheckAdapter
             .replace_expr_context(ExprContext::InAsyncFunction { alias_first });
         let result = match function {
             CoreAsyncFunction::Sleep(argument) => {
-                let (scalar, _) = *self.resolve_core(arena, argument.expr)?;
-                let return_type = DataType::Number(NumberDataType::UInt8);
-                Box::new((
-                    AsyncFunctionCall {
-                        span,
-                        func_name: "sleep".to_string(),
-                        display_name: format!("sleep({})", argument.display),
-                        return_type: Box::new(return_type.clone()),
-                        arguments: vec![wrap_cast(
-                            &scalar,
-                            &DataType::Number(NumberDataType::Float64),
-                        )],
-                        func_arg: AsyncFunctionArgument::Sleep,
-                    }
-                    .into(),
-                    return_type,
-                ))
+                self.resolve_core(arena, argument.expr).map(|pair| {
+                    let (scalar, _) = *pair;
+                    let return_type = DataType::Number(NumberDataType::UInt8);
+                    Box::new((
+                        AsyncFunctionCall {
+                            span,
+                            func_name: "sleep".to_string(),
+                            display_name: format!("sleep({})", argument.display),
+                            return_type: Box::new(return_type.clone()),
+                            arguments: vec![wrap_cast(
+                                &scalar,
+                                &DataType::Number(NumberDataType::Float64),
+                            )],
+                            func_arg: AsyncFunctionArgument::Sleep,
+                        }
+                        .into(),
+                        return_type,
+                    ))
+                })
             }
             // A sequence gives new values, and a dictionary or a stage file may change, so the
             // result of a query calling them is not cached.
             CoreAsyncFunction::NextVal { sequence } => {
                 self.adapter.set_result_cache_uncacheable();
-                self.resolve_nextval_async_function(span, sequence)?
+                self.resolve_nextval_async_function(span, sequence)
             }
             CoreAsyncFunction::DictGet(function) => {
                 self.adapter.set_result_cache_uncacheable();
-                self.resolve_dict_get_async_function(arena, span, function)?
+                self.resolve_dict_get_async_function(arena, span, function)
             }
             CoreAsyncFunction::ReadFile(function) => {
                 self.adapter.set_result_cache_uncacheable();
-                self.resolve_read_file_async_function(arena, span, function)?
+                self.resolve_read_file_async_function(arena, span, function)
             }
         };
-        // Restore the original context
+        // Restore the original context even on error: matching a node to
+        // grouping keys goes on when its form does not bind.
         self.bind_context.expr_context = original_context;
+        let result = result?;
         self.bind_context.have_async_func = true;
         Ok(result)
     }

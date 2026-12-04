@@ -70,6 +70,7 @@ where A: TypeCheckAdapter
             metadata,
             aliases,
             select_items: None,
+            pre_aggregate_alias: None,
             in_aggregate_function: false,
             in_window_function: false,
             in_masking_policy: false,

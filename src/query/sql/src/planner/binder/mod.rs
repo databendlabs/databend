@@ -95,6 +95,7 @@ pub use definition_scope::DefinitionScope;
 pub use explain::ExplainConfig;
 pub use file_format::parse_file_format;
 pub use file_format::resolve_file_format;
+pub(crate) use grouped_select::AliasRef;
 pub(crate) use grouped_select::GroupedSelectItems;
 pub(crate) use grouped_select::ItemForm;
 pub(crate) use grouped_select::SelectItemForms;

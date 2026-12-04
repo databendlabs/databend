@@ -25,22 +25,22 @@
 //!
 //! # Folding policy
 //!
-//! The keys of a grouping scope and the pre-aggregate forms compared with
-//! them are bound with the same folding policy, that of the scope; every
-//! other expression folds as it is evaluated. The policies differ only for
-//! grouping sets, whose keys keep their structure, see `may_fold`: the
-//! aggregate injects NULLs into the outputs of the keys, so folding by value
-//! would turn `a IS NULL` over a NOT NULL key `a` into `false`. A type
-//! checker derives the policy from the scope, see `scalar_folding_policy`;
-//! only the body of a SQL UDF, bound in a context without a parent, has it
-//! passed.
+//! The keys of a grouping scope and the pre-aggregate forms bound for it,
+//! which ordinary keys are compared with, are bound with the same folding
+//! policy, that of the scope; every other expression folds as it is
+//! evaluated. The policies differ only for grouping sets, whose keys keep
+//! the structure they are written with, see `may_fold`. Which nodes are keys
+//! of grouping sets does not depend on it, see `grouping_key/identity.rs`. A
+//! type checker derives the policy from the scope, see
+//! `scalar_folding_policy`; only the body of a SQL UDF, bound in a context
+//! without a parent, has it passed.
 //!
 //! # Layers of folding
 //!
 //! - `FoldRules`: the node-local rules, shared by the layers below.
 //! - Bind time, this module: applies the rules to `ScalarExpr` as it is
 //!   bound, with [`ScalarFacts`] for the parents. Its results are visible to
-//!   binding: keys and forms compare as folded, and a folded constant types
+//!   binding: ordinary keys and forms compare as folded, and a folded constant types
 //!   its parent as a literal does.
 //! - The optimizer: rules that evaluate predicates with `ConstantFolder`,
 //!   e.g. selectivity estimation and the conversion of outer joins to inner
@@ -196,8 +196,8 @@ impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
     /// The folding policy of the expression being bound: that of the
-    /// grouping scope whose keys, or the pre-aggregate forms compared with
-    /// them, are being bound, see `key_binding_scope`, and `Normal`
+    /// grouping scope whose keys, or the pre-aggregate forms for which, are
+    /// being bound, see `key_binding_scope`, and `Normal`
     /// otherwise. The body of a SQL UDF folds as the expression it is
     /// expanded in.
     pub(super) fn scalar_folding_policy(&self) -> ScalarFoldingPolicy {
@@ -212,12 +212,10 @@ where A: TypeCheckAdapter
     /// it.
     ///
     /// Under `ScalarFoldingPolicy::PreserveStructure`, nothing is folded: the
-    /// keys of grouping sets and the pre-aggregate forms compared with them
-    /// keep the structure they are written with. The aggregate injects NULLs
-    /// into the outputs of the keys, so a constant derived from types, such
-    /// as `is_null(a)` over a NOT NULL key `a`, does not hold after it; and a
-    /// folded constant would be matched to any key that folds to the same
-    /// value. Otherwise:
+    /// keys of grouping sets and the pre-aggregate forms bound for their
+    /// scope keep the structure they are written with, so the keys are those
+    /// written, with their types: `ROLLUP(1 + 1)` has a UInt16 key, and
+    /// `1 + 1` and `2` are two keys. Otherwise:
     ///
     /// - a constant cast always folds;
     /// - a call folds unless it is a set-returning function, which yields

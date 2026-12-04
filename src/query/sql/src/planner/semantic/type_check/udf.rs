@@ -1008,8 +1008,8 @@ where A: super::TypeCheckAdapter
             &[],
         )?;
         // The body is a part of the expression around the call, and folds as
-        // it does: a key of grouping sets, or a form compared with one, stays
-        // unfolded with the bodies of the SQL UDFs in it. The bind context of
+        // it does: a key of grouping sets, or a pre-aggregate form for its
+        // scope, stays unfolded with the bodies of the SQL UDFs in it. The bind context of
         // the body has no parent, so the policy is passed on, the one place
         // where it crosses a context boundary.
         type_checker.inherited_folding_policy = Some(self.scalar_folding_policy());

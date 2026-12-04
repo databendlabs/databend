@@ -58,17 +58,9 @@ SELECT unnest([a, a + 1]), unnest([a + 10, a + 20, a + 30]), count(*) FROM (VALU
 2 21 1
 NULL 31 1
 
-# GROUPING distinguishes a real NULL key from subtotal/grand-total NULLs.
-query IIII rowsort
+# A set-returning function cannot be a key of grouping sets.
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
 SELECT unnest([1, 2]), unnest([10, 20, 30]), grouping(unnest([1, 2]), unnest([10, 20, 30])), count(*) FROM (VALUES (1)) v(a) GROUP BY ROLLUP(unnest([1, 2]), unnest([10, 20, 30]))
-----
-1 10 0 1
-1 NULL 1 1
-2 20 0 1
-2 NULL 1 1
-NULL 30 0 1
-NULL NULL 1 1
-NULL NULL 3 3
 
 # Empty SRFs still follow the ProjectSet padding and empty-input rules.
 query III rowsort
@@ -96,7 +88,7 @@ SELECT unnest([1, 2]) + 10, count(*) FROM (VALUES (1)) v(a) GROUP BY unnest([1, 
 statement error (?s)1065.*set-returning function.*is used inside a GROUP BY expression
 SELECT unnest([1, 2]), count(*) FROM (VALUES (1)) v(a) GROUP BY unnest([1, 2]) + 10
 
-statement error (?s)1065.*set-returning function.*is used inside a GROUP BY expression
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
 SELECT unnest([1, 2]) + 10, count(*) FROM (VALUES (1)) v(a) GROUP BY ROLLUP(unnest([1, 2]) + 10)
 
 statement error (?s)1065.*set-returning function.*is used inside a GROUP BY expression
@@ -106,8 +98,7 @@ SELECT count(*) FROM (VALUES (1)) v(a) GROUP BY unnest([1, 2]) + 10 ORDER BY unn
 statement error (?s)1065.*set-returning function.*is used inside a GROUP BY expression
 SELECT unnest([a, a + 1]) + 10, count(*) FROM (VALUES (1)) v(a) GROUP BY unnest([a, a + 1]) + 10
 
-# Grouping-set key comparison keeps the argument structure rather than folding it.
-statement error (?s)1065.*set-returning function.*is used inside a GROUP BY expression
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
 SELECT unnest([1 + 1, 3]) + 10, count(*) FROM (VALUES (1)) v(a) GROUP BY ROLLUP(unnest([1 + 1, 3]) + 10)
 
 # Alias and position paths can still read the whole composite key.
