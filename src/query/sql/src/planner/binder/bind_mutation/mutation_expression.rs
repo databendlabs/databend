@@ -458,24 +458,18 @@ impl MutationExpression {
         for (field_idx, field) in default_target_table_schema.fields.iter().enumerate() {
             let column = match name_map.get(field.name()) {
                 None => {
-                    return Err(ErrorCode::SemanticError(
-                        format!(
-                            "Column `{}` is not found in the mutation source output",
-                            field.name
-                        )
-                        .to_string(),
-                    ));
+                    return Err(ErrorCode::SemanticError(format!(
+                        "Column `{}` is not found in the mutation source output",
+                        field.name
+                    )));
                 }
                 Some(indices) => {
                     if indices.len() != 1 {
-                        return Err(ErrorCode::SemanticError(
-                            format!(
-                                "There should be only one column `{}` in the mutation source output, but we get {}",
-                                field.name,
-                                indices.len()
-                            )
-                            .to_string(),
-                        ));
+                        return Err(ErrorCode::SemanticError(format!(
+                            "There should be only one column `{}` in the mutation source output, but we get {}",
+                            field.name,
+                            indices.len()
+                        )));
                     }
 
                     indices[0].clone()
@@ -484,7 +478,7 @@ impl MutationExpression {
             let column = ColumnBindingBuilder::new(
                 field.name.to_string(),
                 column.index,
-                column.data_type.clone(),
+                column.data_type,
                 Visibility::Visible,
             )
             .build();
@@ -607,8 +601,8 @@ impl Binder {
         mutation_type: MutationType,
     ) -> Result<Symbol> {
         let row_id_column_binding = InternalColumnBinding {
-            database_name: Some(target_table_identifier.database_name().clone()),
-            table_name: Some(target_table_identifier.table_name().clone()),
+            database_name: Some(target_table_identifier.database_name()),
+            table_name: Some(target_table_identifier.table_name()),
             internal_column: InternalColumn {
                 column_name: ROW_ID_COL_NAME.to_string(),
                 column_type: InternalColumnType::RowId,

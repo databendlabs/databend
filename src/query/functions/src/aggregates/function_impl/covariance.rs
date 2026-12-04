@@ -242,7 +242,7 @@ impl CovarianceBuilder {
             _ => Err(ErrorCode::BadDataValueType(format!(
                 "{} does not support type '{:?}'",
                 display_name,
-                [left_type.clone(), right_type.clone()]
+                [left_type.clone(), right_type]
             ))),
         })
     }

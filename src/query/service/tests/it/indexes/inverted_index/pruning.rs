@@ -73,6 +73,7 @@ async fn apply_block_pruning(
 
     FusePruner::create(
         &ctx,
+        Default::default(),
         dal,
         schema,
         push_down,

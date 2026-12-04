@@ -62,6 +62,7 @@ fn test_datetime() {
     test_current_time(file);
     test_date_from_parts(file);
     test_timestamp_from_parts(file);
+    test_timezone_argument(file);
 }
 
 fn test_to_timestamp(file: &mut impl Write) {
@@ -154,7 +155,7 @@ fn test_string_to_timestamp_domain() {
         None,
         "to_timestamp",
         &[],
-        &[Expr::ColumnRef(ColumnRef {
+        vec![Expr::ColumnRef(ColumnRef {
             span: None,
             id: 0,
             data_type: DataType::String,
@@ -1246,6 +1247,33 @@ fn test_timestamp_from_parts(file: &mut impl Write) {
     run_ast(file, "timestamp_from_parts(2013, 4, 5, 12, 0, -3600)", &[]);
 }
 
+fn test_timezone_argument(file: &mut impl Write) {
+    run_ast(file, "to_yyyymmdd(to_timestamp(0), 'UTC')", &[]);
+    // An invalid time zone of a call on constants fails the whole call.
+    run_ast(file, "to_yyyymmdd(to_timestamp(0), 'Mars/Base')", &[]);
+    run_ast(file, "to_yyyymmdd(a, 'Mars/Base')", &[(
+        "a",
+        TimestampType::from_data(vec![0, 86_400_000_000]),
+    )]);
+    // A NULL timestamp skips its row, so its invalid time zone does not fail.
+    run_ast(file, "to_yyyymmdd(a, tz)", &[
+        (
+            "a",
+            TimestampType::from_data_with_validity(vec![0, 0, 86_400_000_000], vec![
+                true, false, true,
+            ]),
+        ),
+        (
+            "tz",
+            StringType::from_data(vec!["UTC", "Mars/Base", "Asia/Shanghai"]),
+        ),
+    ]);
+    run_ast(file, "to_yyyymmdd(a, tz)", &[
+        ("a", TimestampType::from_data(vec![0, 86_400_000_000])),
+        ("tz", StringType::from_data(vec!["UTC", "Mars/Base"])),
+    ]);
+}
+
 // ===================================================================
 // Unit tests for AUTO datetime format detection
 // ===================================================================
@@ -1492,7 +1520,7 @@ fn test_calendar_domain_fails_open_across_tz_fallback() {
             None,
             name,
             &[],
-            &[Expr::ColumnRef(ColumnRef {
+            vec![Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: 0,
                 data_type: DataType::Timestamp,
@@ -1576,7 +1604,7 @@ fn test_timezone_argument_functions() {
         }),
     ];
     for name in TIMEZONE_ARGUMENT_FUNCTIONS {
-        let call = check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS)
+        let call = check_function(None, name, &[], args.to_vec(), &BUILTIN_FUNCTIONS)
             .unwrap_or_else(|err| panic!("{name}: {err}"))
             .into_function_call()
             .unwrap_or_else(|_| panic!("{name} is not a function call"));
@@ -1610,7 +1638,7 @@ fn test_timestamp_context_dependence() {
                 data_type: data_type.clone(),
                 display_name: String::new(),
             });
-            let call = check_function(None, name, &[], &[arg], &BUILTIN_FUNCTIONS)
+            let call = check_function(None, name, &[], vec![arg], &BUILTIN_FUNCTIONS)
                 .unwrap_or_else(|err| panic!("{name}({data_type}): {err}"))
                 .into_function_call()
                 .unwrap_or_else(|_| panic!("{name}({data_type}) is not a function call"));

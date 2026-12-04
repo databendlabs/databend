@@ -55,7 +55,7 @@ fn test_empty_map_nullable_flags() {
         &[("flag", flags.data_type())],
         &BUILTIN_FUNCTIONS,
     );
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
     let block = DataBlock::new(vec![flags.into()], 4);
     let func_ctx = FunctionContext::default();
     let result = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS)

@@ -465,6 +465,7 @@ impl Binder {
 
         let mut output_context = BindContext::new();
         output_context.binding_depth = from_context.depth();
+        output_context.recursive_cte_scope = from_context.recursive_cte_scope;
         output_context.definition_scope = from_context.definition_scope;
         output_context.binding_views = from_context.binding_views;
         output_context.parent = from_context.parent;
@@ -589,7 +590,7 @@ impl SelectRewriter {
         }
         let pivot = stmt.from[0].pivot().unwrap();
         let (aggregate_name, aggregate_args) = Self::parse_aggregate_function(&pivot.aggregate)?;
-        let aggregate_args_names = aggregate_args
+        let mut exclude_columns = aggregate_args
             .iter()
             .map(|expr| match expr {
                 Expr::ColumnRef {
@@ -606,7 +607,6 @@ impl SelectRewriter {
                 .set_span(expr.span())),
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut exclude_columns = aggregate_args_names.clone();
         exclude_columns.push(pivot.value_column.clone());
         let mut star_target = SelectTarget::StarColumns {
             qualified: vec![Indirection::Star(None)],

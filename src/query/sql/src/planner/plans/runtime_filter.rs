@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use databend_common_expression::Scalar;
-use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 
 use crate::plans::FunctionCall;
@@ -43,14 +42,17 @@ pub struct ScanRuntimeFilter {
 }
 
 /// Build the predicate `__runtime_filter(id)(probe_key)`.
-pub fn runtime_filter_predicate(id: usize, probe_key: ScalarExpr) -> ScalarExpr {
-    ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: RUNTIME_FILTER_FUNC_NAME.to_string(),
-        params: vec![Scalar::Number(NumberScalar::UInt64(id as u64))],
-        arguments: vec![probe_key],
-        return_type: Box::new(DataType::Boolean),
-    })
+pub fn runtime_filter_predicate(
+    id: usize,
+    probe_key: ScalarExpr,
+) -> databend_common_exception::Result<ScalarExpr> {
+    Ok(FunctionCall::new(
+        None,
+        RUNTIME_FILTER_FUNC_NAME,
+        vec![Scalar::Number(NumberScalar::UInt64(id as u64))],
+        vec![probe_key],
+    )?
+    .into())
 }
 
 /// Return the runtime filter id and probe key if `predicate` is a runtime filter predicate.
@@ -74,6 +76,7 @@ pub fn is_runtime_filter_predicate(predicate: &ScalarExpr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::types::DataType;
     use databend_common_expression::types::NumberDataType;
 
     use super::*;
@@ -94,7 +97,7 @@ mod tests {
             )
             .build(),
         });
-        let predicate = runtime_filter_predicate(7, column.clone());
+        let predicate = runtime_filter_predicate(7, column.clone()).unwrap();
         assert_eq!(as_runtime_filter_predicate(&predicate), Some((7, &column)));
         assert!(!is_runtime_filter_predicate(&column));
     }

@@ -74,7 +74,7 @@ pub struct HttpQueryContext {
 impl HttpQueryContext {
     pub fn upgrade_session(&self, session_type: SessionType) -> Result<Arc<Session>, poem::Error> {
         SessionManager::instance()
-            .try_upgrade_session(self.session.clone(), session_type.clone())
+            .try_upgrade_session(self.session.clone(), session_type)
             .map_err(|err| {
                 poem::Error::from_string(err.message(), poem::http::StatusCode::TOO_MANY_REQUESTS)
             })?;

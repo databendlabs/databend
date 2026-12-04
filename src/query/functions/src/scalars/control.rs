@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use databend_common_expression::Domain;
+use databend_common_expression::EvalErrors;
 use databend_common_expression::Function;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionEval;
@@ -136,12 +137,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_1_arg_core::<GenericType<0>, BooleanType, _, _>(
         "is_not_error",
         |_, _| FunctionDomain::Full,
-        |arg, ctx| match ctx.errors.take() {
-            Some((bitmap, _)) => match arg {
-                Value::Column(_) => Value::Column(bitmap.into()),
-                Value::Scalar(_) => Value::Scalar(bitmap.get(0)),
-            },
+        |_, ctx| match ctx.errors.take() {
             None => Value::Scalar(true),
+            Some(EvalErrors::All(_)) => Value::Scalar(false),
+            // Also for a scalar argument: it is the value of the active rows, of which only some
+            // may fail, e.g. in a branch of `if`.
+            Some(EvalErrors::Rows(valids, _)) => Value::Column(valids.into()),
         },
     );
 }

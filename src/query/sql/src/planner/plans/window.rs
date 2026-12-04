@@ -711,7 +711,7 @@ impl PhysicalOperator for Window {
         if self.partition_by.is_empty() {
             required.distribution = Distribution::Serial;
         }
-        Ok(required.clone())
+        Ok(required)
     }
 
     fn compute_required_prop_children(
@@ -724,7 +724,7 @@ impl PhysicalOperator for Window {
         if self.partition_by.is_empty() {
             required.distribution = Distribution::Serial;
         }
-        Ok(vec![vec![required.clone()]])
+        Ok(vec![vec![required]])
     }
 }
 

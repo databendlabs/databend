@@ -133,9 +133,7 @@ fn evaluate_block(
     add_test_column(&mut context, 1, "flag", DataType::Boolean);
     let (scalar, data_type) =
         resolve_type_check_sql(&sql, TestTypeCheckAdapter::new(settings), &mut context)?;
-    let expr = scalar
-        .as_expr()?
-        .project_column_ref(|col| Ok(col.index.as_usize()))?;
+    let expr = scalar.as_expr_with(&|col| col.index.as_usize())?;
     let func_ctx = FunctionContext::default();
     let result: Value<AnyType> = Evaluator::new(block, &func_ctx, &BUILTIN_FUNCTIONS).run(&expr)?;
     let rows = (0..block.num_rows())

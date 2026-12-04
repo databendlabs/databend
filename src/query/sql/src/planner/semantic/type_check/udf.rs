@@ -574,7 +574,7 @@ impl UdfAdapter for FullTypeCheckAdapter {
                 .filter(|ty| ty.remove_nullable() != TableDataType::StageLocation),
         ) {
             let dest_type = table_type_to_data_type(dest_type);
-            let entry = BlockEntry::new_const_column(dest_type.clone(), arg, 1);
+            let entry = BlockEntry::new_const_column(dest_type, arg, 1);
             block_entries.push(entry);
         }
 
@@ -1217,7 +1217,7 @@ where A: UdfAdapter
                     ScalarExpr::ConstantExpr(constant) => constant.value.clone(),
                     ScalarExpr::CastExpr(cast) => {
                         let constant = ConstantExpr::try_from(*cast.argument.clone()).unwrap();
-                        constant.value.clone()
+                        constant.value
                     }
                     _ => unreachable!(),
                 };

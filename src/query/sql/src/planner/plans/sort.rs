@@ -162,10 +162,7 @@ impl Operator for Sort {
         let orderings = self.items.clone();
 
         let (orderings, partition_orderings) = match &self.window_partition {
-            Some(window) => (
-                vec![],
-                Some((window.partition_by.clone(), orderings.clone())),
-            ),
+            Some(window) => (vec![], Some((window.partition_by.clone(), orderings))),
             None => (self.items.clone(), None),
         };
 

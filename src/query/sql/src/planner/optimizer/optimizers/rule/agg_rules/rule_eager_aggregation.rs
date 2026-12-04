@@ -17,12 +17,10 @@ use std::sync::Arc;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
 use databend_common_expression::aggregate_function::EagerAggregation;
-use databend_common_expression::type_check::infer_function_return_type;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::number::NumberDataType;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::aggregates::AGGR_REGISTRY;
 
 use crate::ColumnSet;
@@ -1140,7 +1138,9 @@ impl EagerAnalysis {
         aggr_function.index = new_index;
 
         let mut success = false;
-        let count_output = was_count.then(|| Self::rewritten_count_output(new_index));
+        let count_output = was_count
+            .then(|| Self::rewritten_count_output(new_index))
+            .transpose()?;
 
         for scalar_item in eval_scalar_items {
             if !scalar_item.scalar.used_columns().contains(&old_index) {
@@ -1188,7 +1188,7 @@ impl EagerAnalysis {
         }
     }
 
-    fn rewritten_count_output(new_index: Symbol) -> ScalarExpr {
+    fn rewritten_count_output(new_index: Symbol) -> Result<ScalarExpr, ErrorCode> {
         let count = ScalarExpr::BoundColumnRef(BoundColumnRef {
             span: None,
             column: ColumnBindingBuilder::new(
@@ -1201,29 +1201,22 @@ impl EagerAnalysis {
         });
         // COUNT returns zero for an empty input, but the SUM combining eager
         // counts returns NULL. Restore that value before the non-nullable cast.
-        wrap_cast(
-            &ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "if".to_string(),
-                params: vec![],
-                arguments: vec![
-                    ScalarExpr::FunctionCall(FunctionCall {
-                        span: None,
-                        func_name: "is_not_null".to_string(),
-                        params: vec![],
-                        arguments: vec![count.clone()],
-                        return_type: Box::new(DataType::Boolean),
-                    }),
-                    count,
-                    ScalarExpr::ConstantExpr(ConstantExpr {
-                        span: None,
-                        value: 0u64.into(),
-                    }),
-                ],
-                return_type: Box::new(UInt64Type::data_type().wrap_nullable()),
-            }),
+        Ok(wrap_cast(
+            &ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                ScalarExpr::FunctionCall(FunctionCall::new(
+                    None,
+                    "is_not_null".to_string(),
+                    vec![],
+                    vec![count.clone()],
+                )?),
+                count,
+                ScalarExpr::ConstantExpr(ConstantExpr {
+                    span: None,
+                    value: 0u64.into(),
+                }),
+            ])?),
             &UInt64Type::data_type(),
-        )
+        ))
     }
 
     fn create_eager_count_multiply_scalar_item(
@@ -1248,20 +1241,11 @@ impl EagerAnalysis {
             unreachable!()
         };
 
-        let new_scalar_type = new_scalar.data_type();
-        let count_type = DataType::Number(NumberDataType::UInt64);
-        let return_type = infer_function_return_type(
+        let multiplied_scalar = ScalarExpr::FunctionCall(FunctionCall::new(
             None,
-            "multiply",
-            &[],
-            [new_scalar_type.as_ref(), &count_type].into_iter(),
-            &BUILTIN_FUNCTIONS,
-        )?;
-        let multiplied_scalar = ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "multiply".to_string(),
-            params: vec![],
-            arguments: vec![
+            "multiply".to_string(),
+            vec![],
+            vec![
                 new_scalar,
                 wrap_cast(
                     &ScalarExpr::BoundColumnRef(BoundColumnRef {
@@ -1279,8 +1263,7 @@ impl EagerAnalysis {
                     &DataType::Number(NumberDataType::UInt64),
                 ),
             ],
-            return_type: Box::new(return_type),
-        });
+        )?);
         let multiplied_scalar = if matches!(
             aggregate_function.return_type.remove_nullable(),
             DataType::Decimal(_)

@@ -185,7 +185,7 @@ async fn show_roles(ctx: Arc<dyn TableContext>) -> Result<Option<DataBlock>> {
         .collect();
     let inherited_roles_names: Vec<String> = roles
         .iter()
-        .map(|x| x.grants.roles().iter().sorted().join(", ").to_string())
+        .map(|x| x.grants.roles().iter().sorted().join(", "))
         .collect();
     let is_currents: Vec<bool> = roles.iter().map(|r| r.name == current_role_name).collect();
     let is_defaults: Vec<bool> = roles.iter().map(|r| r.name == default_role_name).collect();

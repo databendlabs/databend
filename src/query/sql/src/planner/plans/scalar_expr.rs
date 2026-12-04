@@ -1072,15 +1072,7 @@ impl SubqueryComparisonOp {
                 value: Scalar::String(escape.clone()),
             }))
         }
-        let mut function = FunctionCall {
-            span,
-            func_name: self.to_func_name().to_string(),
-            params: vec![],
-            arguments,
-            return_type: Box::new(DataType::Boolean),
-        };
-        function.refresh_return_type()?;
-        Ok(function)
+        FunctionCall::new(span, self.to_func_name(), vec![], arguments)
     }
 }
 
@@ -1300,20 +1292,51 @@ pub struct FunctionCall {
 }
 
 impl FunctionCall {
-    pub fn infer_return_type(&self) -> Result<DataType> {
-        type_check::infer_function_return_type(
-            self.span,
-            &self.func_name,
-            &self.params,
-            self.arguments.iter().map(ScalarExpr::data_type),
-            &BUILTIN_FUNCTIONS,
-        )
+    /// The call of `func_name` with `arguments`, typed as type checking resolves it.
+    pub fn new(
+        span: Span,
+        func_name: impl Into<String>,
+        params: Vec<Scalar>,
+        arguments: Vec<ScalarExpr>,
+    ) -> Result<Self> {
+        let func_name = func_name.into();
+        let return_type = resolve_return_type(span, &func_name, &params, &arguments)?;
+        Ok(FunctionCall {
+            span,
+            func_name,
+            params,
+            arguments,
+            return_type: Box::new(return_type),
+        })
     }
 
+    /// The return type of the call for the current arguments, resolved again, to
+    /// validate the stored `return_type`. Read `return_type` for the type of the call.
+    pub(crate) fn checked_return_type(&self) -> Result<DataType> {
+        resolve_return_type(self.span, &self.func_name, &self.params, &self.arguments)
+    }
+
+    /// Resolve the call again after its arguments changed.
     pub fn refresh_return_type(&mut self) -> Result<()> {
-        self.return_type = Box::new(self.infer_return_type()?);
+        self.return_type = Box::new(self.checked_return_type()?);
         Ok(())
     }
+}
+
+/// The return type of `func_name` for `arguments`, as type checking resolves the call.
+fn resolve_return_type(
+    span: Span,
+    func_name: &str,
+    params: &[Scalar],
+    arguments: &[ScalarExpr],
+) -> Result<DataType> {
+    type_check::infer_function_return_type(
+        span,
+        func_name,
+        params,
+        arguments.iter().map(ScalarExpr::data_type),
+        &BUILTIN_FUNCTIONS,
+    )
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1923,21 +1946,45 @@ pub fn walk_window_mut<'a, V: VisitorMut<'a>>(
     Ok(())
 }
 
+/// Classifies the columns a predicate reads: the matches and scores of an
+/// inverted index (`_search_matched`, `_search_score`), the vector score
+/// (`_vector_score`), or the columns of the table.
 pub struct IndexPredicateChecker {
-    allow_search_columns: bool,
-    allow_vector_columns: bool,
-    pub has_index_column: bool,
-    pub valid: bool,
+    /// Whether the columns of the table are allowed, besides the index columns:
+    /// the vector index pruner evaluates predicates on them per block.
+    allow_table_columns: bool,
+    has_search_column: bool,
+    has_vector_column: bool,
+    valid: bool,
 }
 
 impl IndexPredicateChecker {
-    pub fn new(allow_search_columns: bool, allow_vector_columns: bool) -> Self {
+    pub fn new(allow_table_columns: bool) -> Self {
         Self {
-            allow_search_columns,
-            allow_vector_columns,
-            has_index_column: false,
+            allow_table_columns,
+            has_search_column: false,
+            has_vector_column: false,
             valid: true,
         }
+    }
+
+    /// Whether the predicate reads the matches or scores of an inverted index.
+    pub fn has_search_column(&self) -> bool {
+        self.has_search_column
+    }
+
+    /// Whether the predicate reads the vector score.
+    pub fn has_vector_column(&self) -> bool {
+        self.has_vector_column
+    }
+
+    pub fn has_index_column(&self) -> bool {
+        self.has_search_column || self.has_vector_column
+    }
+
+    /// False once the predicate reads a column that is not allowed.
+    pub fn valid(&self) -> bool {
+        self.valid
     }
 }
 
@@ -1951,14 +1998,11 @@ impl<'a> Visitor<'a> for IndexPredicateChecker {
 
     fn visit_bound_column_ref(&mut self, column: &'a BoundColumnRef) -> Result<()> {
         let name = column.column.column_name.as_str();
-        let is_search_column = name == SEARCH_MATCHED_COL_NAME || name == SEARCH_SCORE_COL_NAME;
-        let is_vector_column = name == VECTOR_SCORE_COL_NAME;
-
-        if (is_search_column && self.allow_search_columns)
-            || (is_vector_column && self.allow_vector_columns)
-        {
-            self.has_index_column = true;
-        } else {
+        if name == SEARCH_MATCHED_COL_NAME || name == SEARCH_SCORE_COL_NAME {
+            self.has_search_column = true;
+        } else if name == VECTOR_SCORE_COL_NAME {
+            self.has_vector_column = true;
+        } else if !self.allow_table_columns {
             self.valid = false;
         }
 
@@ -2050,12 +2094,8 @@ mod tests {
     }
 
     fn tuple_expr(number: NumberScalar) -> ScalarExpr {
-        let number_type = DataType::Number(number.data_type());
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "tuple".to_string(),
-            params: vec![],
-            arguments: vec![
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "tuple".to_string(), vec![], vec![
                 ScalarExpr::ConstantExpr(ConstantExpr {
                     span: None,
                     value: Scalar::Number(number),
@@ -2064,9 +2104,9 @@ mod tests {
                     span: None,
                     value: Scalar::String("value".to_string()),
                 }),
-            ],
-            return_type: Box::new(DataType::Tuple(vec![number_type, DataType::String])),
-        })
+            ])
+            .unwrap(),
+        )
     }
 
     fn assert_stored_type_matches_inferred(expr: &ScalarExpr) {
@@ -2120,13 +2160,15 @@ mod tests {
 
     #[test]
     fn test_function_call_return_type_survives_type_preserving_rewrite() {
-        let mut expr = ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "get".to_string(),
-            params: vec![Scalar::Number(NumberScalar::Int64(2))],
-            arguments: vec![tuple_expr(NumberScalar::Int64(1))],
-            return_type: Box::new(DataType::String),
-        });
+        let mut expr = ScalarExpr::FunctionCall(
+            FunctionCall::new(
+                None,
+                "get".to_string(),
+                vec![Scalar::Number(NumberScalar::Int64(2))],
+                vec![tuple_expr(NumberScalar::Int64(1))],
+            )
+            .unwrap(),
+        );
         assert_stored_type_matches_inferred(&expr);
 
         let ScalarExpr::FunctionCall(function) = &mut expr else {
@@ -2148,26 +2190,23 @@ mod tests {
                 DataType::String,
             ])))),
         });
-        let return_type =
-            ScalarExpr::passthrough_nullable_type(DataType::String, [&nullable_tuple]);
-        let expr = ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "get".to_string(),
-            params: vec![Scalar::Number(NumberScalar::Int64(2))],
-            arguments: vec![nullable_tuple],
-            return_type: Box::new(return_type),
-        });
+        let expr = ScalarExpr::FunctionCall(
+            FunctionCall::new(
+                None,
+                "get".to_string(),
+                vec![Scalar::Number(NumberScalar::Int64(2))],
+                vec![nullable_tuple],
+            )
+            .unwrap(),
+        );
 
         assert_stored_type_matches_inferred(&expr);
     }
 
     #[test]
     fn test_replace_columns_visits_each_column_reference_once() -> Result<()> {
-        let mut expr = ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "test".to_string(),
-            params: vec![],
-            arguments: vec![
+        let mut expr = ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "tuple", vec![], vec![
                 column_expr(1),
                 ScalarExpr::CastExpr(CastExpr {
                     span: None,
@@ -2176,9 +2215,9 @@ mod tests {
                     target_type: Box::new(DataType::Number(NumberDataType::Int64)),
                 }),
                 column_expr(1),
-            ],
-            return_type: Box::new(DataType::Number(NumberDataType::Int32)),
-        });
+            ])
+            .unwrap(),
+        );
         let mut visited = Vec::new();
 
         expr.replace_columns(|column| {

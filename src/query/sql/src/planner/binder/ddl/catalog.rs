@@ -181,20 +181,16 @@ fn parse_iceberg_rest_catalog(
         .ok_or_else(|| ErrorCode::InvalidArgument("type for iceberg catalog is not specified"))?
         .to_lowercase();
 
-    let address = options
-        .remove("address")
-        .ok_or_else(|| ErrorCode::InvalidArgument("address for iceberg catalog is not specified"))?
-        .to_string();
+    let address = options.remove("address").ok_or_else(|| {
+        ErrorCode::InvalidArgument("address for iceberg catalog is not specified")
+    })?;
 
     // only storage catalog don't need warehouse param
     let mut warehouse = String::new();
     if typ != "storage" {
-        warehouse = options
-            .remove("warehouse")
-            .ok_or_else(|| {
-                ErrorCode::InvalidArgument("warehouse for iceberg catalog is not specified")
-            })?
-            .to_string();
+        warehouse = options.remove("warehouse").ok_or_else(|| {
+            ErrorCode::InvalidArgument("warehouse for iceberg catalog is not specified")
+        })?;
     }
 
     let option = match typ.as_str() {
@@ -214,14 +210,9 @@ fn parse_iceberg_rest_catalog(
             props: HashMap::from_iter(options),
         }),
         "storage" => {
-            let table_bucket_arn = options
-                .remove("table_bucket_arn")
-                .ok_or_else(|| {
-                    ErrorCode::InvalidArgument(
-                        "table_bucket_arn for iceberg catalog is not specified",
-                    )
-                })?
-                .to_string();
+            let table_bucket_arn = options.remove("table_bucket_arn").ok_or_else(|| {
+                ErrorCode::InvalidArgument("table_bucket_arn for iceberg catalog is not specified")
+            })?;
 
             IcebergCatalogOption::Storage(IcebergStorageCatalogOption {
                 address,

@@ -84,10 +84,7 @@ impl StatBounds {
 
     pub fn new_bytes(min: Vec<u8>, max: Vec<u8>) -> Result<Self> {
         if min > max {
-            return Err(Self::invalid_order(
-                Datum::Bytes(min.clone()),
-                Datum::Bytes(max.clone()),
-            ));
+            return Err(Self::invalid_order(Datum::Bytes(min), Datum::Bytes(max)));
         }
         Ok(Self::Bytes { min, max })
     }

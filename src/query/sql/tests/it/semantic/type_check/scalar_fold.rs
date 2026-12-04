@@ -1,3 +1,6 @@
+use databend_common_expression::ContextDep;
+use databend_common_expression::ContextDeps;
+use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::TableDataType;
 
 use super::*;
@@ -272,14 +275,47 @@ async fn test_type_check_bind_time_folding() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_non_deterministic_call_marks_result_uncacheable() -> Result<()> {
+async fn test_binding_records_query_context() -> Result<()> {
     init_testing_globals();
     let settings = Settings::create(Tenant::new_literal("default"));
-    for (sql, uncacheable) in [("rand() < 2", true), ("number + 1", false)] {
-        let adapter = TestTypeCheckAdapter::new(settings.clone());
+    // A value that differs for every query makes the result uncacheable. A value taken from
+    // the query context is recorded with that context, through calls, casts and conversions
+    // to its own type over it. The current date is a date in the session time zone.
+    let date = ContextDep::CurrentDate | ContextDep::Timezone;
+    for (sql, uncacheable, deps) in [
+        ("rand() < 2", true, ContextDeps::EMPTY),
+        ("number + 1", false, ContextDeps::EMPTY),
+        ("today() - 1", false, date),
+        ("current_date", false, date),
+        ("yesterday() < tomorrow()", false, date),
+        ("CAST(today() AS STRING)", false, date),
+        ("to_date(today())", false, date),
+        ("today() < to_date(now())", true, date),
+        (
+            "concat(current_user(), database())",
+            false,
+            ContextDep::CurrentUser | ContextDep::CurrentDatabase,
+        ),
+        (
+            "date_trunc(week, today())",
+            false,
+            date | ContextDep::WeekStart,
+        ),
+        // `age` reads the current date: like `now()`, no cache reuses its value.
+        ("age(number::TIMESTAMP)", true, ContextDeps::EMPTY),
+        ("timezone() = 'UTC'", false, ContextDep::Timezone.into()),
+        (
+            "getvariable('v') IS NULL",
+            false,
+            ContextDep::Variables.into(),
+        ),
+    ] {
+        let mut adapter = TestTypeCheckAdapter::new(settings.clone());
+        adapter.func_ctx.query_specific_values = QuerySpecificValues::tracked();
         let mut bind_context = folding_bind_context();
         resolve_type_check_sql(sql, adapter.clone(), &mut bind_context)?;
         assert_eq!(adapter.result_cache_uncacheable(), uncacheable, "{sql}");
+        assert_eq!(adapter.func_ctx.query_specific_values.deps(), deps, "{sql}");
     }
     Ok(())
 }

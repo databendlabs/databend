@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
-use databend_common_expression::types::DataType;
 
 use crate::MetadataRef;
 use crate::ScalarExpr;
@@ -145,17 +144,12 @@ impl PullUpFilterOptimizer {
         };
         if left_need_pull_up && right_need_pull_up {
             for condition in std::mem::take(&mut join.equi_conditions) {
-                let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [
-                    &condition.left,
-                    &condition.right,
-                ]);
-                let predicate = ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "eq".to_string(),
-                    params: vec![],
-                    arguments: vec![condition.left, condition.right],
-                    return_type: Box::new(return_type),
-                });
+                let predicate = ScalarExpr::FunctionCall(FunctionCall::new(
+                    None,
+                    "eq".to_string(),
+                    vec![],
+                    vec![condition.left, condition.right],
+                )?);
                 self.predicates.push(predicate);
             }
             for predicate in std::mem::take(&mut join.non_equi_conditions) {

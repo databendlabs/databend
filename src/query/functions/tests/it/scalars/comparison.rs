@@ -102,6 +102,13 @@ fn test_eq(file: &mut impl Write) {
     run_ast(file, "10='10'", &[]);
     run_ast(file, "'3.1'=3", &[]);
     run_ast(file, "'3.a'=5", &[]);
+    // Strings that are not numbers in the rows that `if` does not evaluate are not parsed.
+    let columns = &[
+        ("s", StringType::from_data(vec!["3", "x", "5", "y"])),
+        ("a", Int64Type::from_data(vec![1i64, 0, 1, 0])),
+    ];
+    run_ast(file, "if(a = 1, s = 3, false)", columns);
+    run_ast(file, "if(a = 1, s = 3::Float64, false)", columns);
     run_ast(file, "[]=[]", &[]);
     run_ast(file, "[1, 2]=[1, 2]", &[]);
     run_ast(file, "[true]=[]", &[]);
@@ -567,7 +574,7 @@ fn test_like_filter_operand_order() -> databend_common_exception::Result<()> {
             &[("s", column.data_type())],
             &BUILTIN_FUNCTIONS,
         );
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         let (expr, _) = ConstantFolder::fold(
             Cow::Owned(expr),
             &FunctionContext::default(),
@@ -635,7 +642,7 @@ fn test_empty_string_filter() -> databend_common_exception::Result<()> {
             &[("s", column.data_type())],
             &BUILTIN_FUNCTIONS,
         );
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         let (expr, _) = ConstantFolder::fold(
             Cow::Owned(expr),
             &FunctionContext::default(),

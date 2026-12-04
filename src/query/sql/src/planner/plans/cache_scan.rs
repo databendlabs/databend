@@ -118,6 +118,6 @@ impl PhysicalOperator for CacheScan {
     ) -> Result<RequiredProperty> {
         let mut required = required.clone();
         required.distribution = Distribution::Serial;
-        Ok(required.clone())
+        Ok(required)
     }
 }

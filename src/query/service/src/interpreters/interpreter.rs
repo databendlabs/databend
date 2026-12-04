@@ -366,16 +366,10 @@ async fn plan_sql(
         ))),
     );
 
-    let mut extras = if params.is_some() {
-        planner.parse_sql_with_params(sql)?
-    } else {
-        planner.parse_sql(sql)?
+    let extras = match params {
+        Some(params) => planner.parse_sql_with_params(sql, params)?,
+        None => planner.parse_sql(sql)?,
     };
-
-    if let Some(params) = params {
-        databend_common_ast::ast::substitute_params(&mut extras.statement, params)
-            .map_err(|e| ErrorCode::BadArguments(format!("parameter substitution failed: {e}")))?;
-    }
 
     auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
     if !acquire_queue {

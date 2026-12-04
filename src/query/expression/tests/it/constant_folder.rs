@@ -40,6 +40,7 @@ use databend_common_expression::expr::Constant;
 use databend_common_expression::expr::Expr;
 use databend_common_expression::expr::FunctionCall;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalScalar;
 use databend_common_expression::types::DecimalSize;
@@ -175,7 +176,7 @@ fn run_fold_case(
     registry: &FunctionRegistry,
 ) {
     let raw_expr = parse_raw_expr(text, columns, registry);
-    let expr = databend_common_expression::type_check::check(&raw_expr, registry).unwrap();
+    let expr = databend_common_expression::type_check::check(raw_expr.clone(), registry).unwrap();
     let input_domains = columns
         .iter()
         .enumerate()
@@ -240,7 +241,7 @@ fn test_fold_uses_supplied_context() {
         None,
         "identity",
         &[],
-        &[Expr::<usize>::Constant(Constant {
+        vec![Expr::<usize>::Constant(Constant {
             span: None,
             scalar: Scalar::Number(NumberScalar::UInt64(42)),
             data_type: DataType::Number(NumberDataType::UInt64),
@@ -350,16 +351,24 @@ fn test_constant_folder_golden() {
     );
 
     let mut registry = FunctionRegistry::empty();
-    registry.register_1_arg::<UInt64Type, UInt64Type, _>(
-        "fallible_identity",
-        |_, _| FunctionDomain::Full,
-        |value, ctx| {
-            if value == 10 {
-                ctx.set_error(0, "lower boundary failed");
-            }
-            value
-        },
-    );
+    // Only the lower bound fails, so only it falls back to the minimum of the type: the domain is
+    // `{0..=20}`. The folder evaluates the bounds as one column, so the kernel fails for its row.
+    registry
+        .scalar_builder("fallible_identity")
+        .function()
+        .typed_1_arg::<UInt64Type, UInt64Type>()
+        .passthrough_nullable()
+        .calc_domain(|_, _| FunctionDomain::Full)
+        .vectorized(
+            try_vectorize_with_builder_1_arg::<UInt64Type, UInt64Type, _>(|value, builder, _| {
+                builder.push(value);
+                if value == 10 {
+                    return Err("lower boundary failed");
+                }
+                Ok(())
+            }),
+        )
+        .register();
     registry.properties.insert(
         "fallible_identity".to_string(),
         FunctionProperty::default().monotonicity(),
@@ -470,7 +479,7 @@ fn builtin_call(name: &str, args: &[Expr<usize>]) -> Expr<usize> {
         None,
         name,
         &[],
-        args,
+        args.to_vec(),
         &BUILTIN_FUNCTIONS,
     )
     .unwrap()
@@ -727,7 +736,7 @@ fn test_range_constraints_keep_columns_and_types_separate() {
         "and_filters(eq(x, '1'), eq(x, 1))",
     ] {
         let raw = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
-        let expr = databend_common_expression::type_check::check(&raw, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = databend_common_expression::type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
         let folded = fold_with_registry(&expr, &BUILTIN_FUNCTIONS);
         assert!(folded.as_constant().is_none(), "{text}");
         let block = DataBlock::new(

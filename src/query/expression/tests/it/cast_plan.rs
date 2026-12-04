@@ -38,6 +38,7 @@ use databend_common_expression::cast_plan::casts_through;
 use databend_common_expression::cast_plan::resolve_cast_plan;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::type_check;
 use databend_common_expression::type_check::function_call_to_cast;
 use databend_common_expression::types::*;
@@ -234,11 +235,9 @@ fn recording_registry(chain: bool) -> FunctionRegistry {
     registry.register_1_arg_core::<Int32Type, Int64Type, _, _>(
         "to_int64",
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<Int32Type, Int64Type>(|value, output, ctx| {
-            if value < 0 {
-                ctx.set_error(output.len(), "negative");
-            }
+        try_vectorize_with_builder_1_arg::<Int32Type, Int64Type, _>(|value, output, _| {
             output.push(value as i64);
+            if value < 0 { Err("negative") } else { Ok(()) }
         }),
     );
     registry.register_1_arg_core::<Int64Type, Int16Type, _, _>(
@@ -314,7 +313,7 @@ fn run_on_block(
         expr: Box::new(expr),
         dest_type,
     };
-    let expr = type_check::check(&raw_expr, registry).unwrap();
+    let expr = type_check::check(raw_expr, registry).unwrap();
     let func_ctx = FunctionContext::default();
     let evaluator = Evaluator::new(block, &func_ctx, registry);
     CONVERTED.with(|rows| rows.borrow_mut().clear());
@@ -326,7 +325,7 @@ fn run_on_block(
 fn test_equality_with_out_of_range_literal() {
     let column = UInt8Type::from_data(vec![0]);
     let raw = parse_raw_expr("x = 300", &[("x", column.data_type())], &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
     let block = DataBlock::new_from_columns(vec![column]);
     let func_ctx = FunctionContext::default();
     let result = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS)
@@ -477,7 +476,7 @@ fn run_builtin(
         .map(|(name, column)| (*name, column.data_type()))
         .collect::<Vec<_>>();
     let raw_expr = parse_raw_expr(sql, &types, &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
     let entries = columns
         .iter()
         .map(|(_, column)| column.clone().into())

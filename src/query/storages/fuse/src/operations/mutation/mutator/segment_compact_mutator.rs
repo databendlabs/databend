@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 use crate::TableContext;
 use crate::io::FuseCaches;
 use crate::io::SegmentsIO;
+use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::build_virtual_segment_schema;
 use crate::io::read_segment_stats;
@@ -81,6 +82,8 @@ pub struct SegmentCompactMutator {
     cluster_key_info: Option<ClusterKeyInfo>,
     pub(crate) partition_key_count: usize,
     pub(crate) partition_key_id: Option<u32>,
+    /// Named in the error of a missing segment file.
+    file_owner: Arc<TableFileOwner>,
     table_meta_timestamps: TableMetaTimestamps,
 }
 
@@ -92,6 +95,7 @@ impl SegmentCompactMutator {
         operator: Operator,
         cluster_key_info: Option<ClusterKeyInfo>,
         table_meta_timestamps: TableMetaTimestamps,
+        file_owner: Arc<TableFileOwner>,
     ) -> Result<Self> {
         Ok(Self {
             ctx,
@@ -102,6 +106,7 @@ impl SegmentCompactMutator {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
+            file_owner,
             table_meta_timestamps,
         })
     }
@@ -136,6 +141,7 @@ impl SegmentCompactMutator {
             &self.location_generator,
             self.table_meta_timestamps,
             self.ctx.cache_policy(),
+            self.file_owner.clone(),
         );
         compactor.partition_key_count = self.partition_key_count;
         compactor.partition_key_id = self.partition_key_id;
@@ -168,6 +174,8 @@ pub struct SegmentCompactor<'a> {
     cluster_key_info: Option<ClusterKeyInfo>,
     partition_key_count: usize,
     partition_key_id: Option<u32>,
+    /// Named in the error of a missing segment file.
+    file_owner: Arc<TableFileOwner>,
     // fragmented segment collected so far, it will be reset to empty if compaction occurs
     fragmented_segments: Vec<SegmentEntry>,
     // state which keep the number of blocks of all the fragmented segment collected so far,
@@ -198,6 +206,7 @@ impl<'a> SegmentCompactor<'a> {
         location_generator: &'a TableMetaLocationGenerator,
         table_meta_timestamps: TableMetaTimestamps,
         cache_policy: CachePolicy,
+        file_owner: Arc<TableFileOwner>,
     ) -> Self {
         let merge_tasks = MergeTasks {
             operator: operator.clone(),
@@ -216,6 +225,7 @@ impl<'a> SegmentCompactor<'a> {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
+            file_owner,
             accumulated_num_blocks: 0,
             num_planned: 0,
             fragmented_segments: vec![],
@@ -295,7 +305,11 @@ impl<'a> SegmentCompactor<'a> {
             .into_iter()
             .enumerate()
             .rev()
-            .map(|(idx, segment)| segment.map(|segment| (chunk_start + idx, segment)))
+            .map(|(idx, segment)| {
+                segment
+                    .map(|segment| (chunk_start + idx, segment))
+                    .map_err(|err| self.file_owner.missing_file_error("Segment file", err))
+            })
             .collect::<Result<Vec<_>>>()?;
             if let Some(key_id) = key_id {
                 chunk.sort_by(|a, b| {
@@ -400,11 +414,13 @@ impl<'a> SegmentCompactor<'a> {
         let replace_idx = *result.indexes.iter().min().expect("nonempty merge group");
         self.compacted_state
             .replaced_segments
-            .insert(replace_idx, (result.location.clone(), SegmentInfo::VERSION));
+            .insert(replace_idx, result.location.clone());
         self.compacted_state
             .removed_segment_indexes
             .extend(result.indexes.into_iter().filter(|idx| *idx != replace_idx));
-        self.compacted_state.new_segment_paths.push(result.location);
+        self.compacted_state
+            .new_segment_paths
+            .push(result.location.0);
     }
 }
 
@@ -440,7 +456,7 @@ struct DecodedGroup {
 
 struct MergeResult {
     indexes: Vec<usize>,
-    location: String,
+    location: Location,
     statistics: Statistics,
 }
 
@@ -587,7 +603,7 @@ impl MergeTasks {
             None
         };
         let output_location = location.clone();
-        let (segment_data, cached_segment, stats_output, statistics) =
+        let (segment_data, cached_segment, stats_output, statistics, segment_location) =
             run_cpu(decode_permits, move || {
                 let mut stats_output = None;
                 if let Some(sources) = stats {
@@ -616,7 +632,8 @@ impl MergeTasks {
                     .is_enabled()
                     .then(|| CompactSegmentInfo::from_reader(segment_data.as_slice()))
                     .transpose()?;
-                Ok((segment_data, cached_segment, stats_output, new_segment.summary))
+                let segment_location = new_segment.location(output_location);
+                Ok((segment_data, cached_segment, stats_output, new_segment.summary, segment_location))
             }).await?;
         Self::write_outputs(
             &operator,
@@ -628,7 +645,7 @@ impl MergeTasks {
         .await?;
         Ok(MergeResult {
             indexes,
-            location,
+            location: segment_location,
             statistics,
         })
     }

@@ -51,10 +51,8 @@ backon = { workspace = true }
 base64 = { workspace = true }
 buf-list = { workspace = true }
 bumpalo = { workspace = true }
-byteorder = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
-cfg-if = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 concurrent-queue = { workspace = true }
@@ -132,7 +130,6 @@ derive-visitor = { workspace = true }
 dyn-clone = { workspace = true }
 ethnum = { workspace = true }
 fastrace = { workspace = true }
-flatbuffers = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 geo = { workspace = true }

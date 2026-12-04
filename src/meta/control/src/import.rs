@@ -170,7 +170,7 @@ fn build_nodes(initial_cluster: Vec<String>, id: u64) -> anyhow::Result<BTreeMap
             }
         };
 
-        let node = Node::new(id, endpoint.clone());
+        let node = Node::new(id, endpoint);
         eprintln!("new cluster node:{}", node);
 
         nodes.insert(id, node);

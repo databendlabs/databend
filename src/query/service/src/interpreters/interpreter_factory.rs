@@ -177,67 +177,63 @@ impl InterpreterFactory {
         other: impl FnOnce(Arc<QueryContext>, &Plan) -> Result<InterpreterPtr>,
     ) -> Result<InterpreterPtr> {
         match plan {
-            Plan::ShowWarehouses => Ok(Arc::new(ShowWarehousesInterpreter::try_create(
-                ctx.clone(),
-            )?)),
-            Plan::ShowWorkers => Ok(Arc::new(ShowWorkersInterpreter::try_create(ctx.clone())?)),
-            Plan::ShowOnlineNodes => Ok(Arc::new(ShowOnlineNodesInterpreter::try_create(
-                ctx.clone(),
-            )?)),
+            Plan::ShowWarehouses => Ok(Arc::new(ShowWarehousesInterpreter::try_create(ctx)?)),
+            Plan::ShowWorkers => Ok(Arc::new(ShowWorkersInterpreter::try_create(ctx)?)),
+            Plan::ShowOnlineNodes => Ok(Arc::new(ShowOnlineNodesInterpreter::try_create(ctx)?)),
             Plan::UseWarehouse(v) => Ok(Arc::new(UseWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::CreateWarehouse(v) => Ok(Arc::new(CreateWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::CreateWorker(v) => Ok(Arc::new(CreateWorkerInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::DropWarehouse(v) => Ok(Arc::new(DropWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::DropWorker(v) => Ok(Arc::new(DropWorkerInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::ResumeWarehouse(v) => Ok(Arc::new(ResumeWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::SuspendWarehouse(v) => Ok(Arc::new(SuspendWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::RenameWarehouse(v) => Ok(Arc::new(RenameWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::AlterWorker(v) => Ok(Arc::new(AlterWorkerInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::InspectWarehouse(v) => Ok(Arc::new(InspectWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::AddWarehouseCluster(v) => Ok(Arc::new(
-                AddWarehouseClusterInterpreter::try_create(ctx.clone(), *v.clone())?,
+                AddWarehouseClusterInterpreter::try_create(ctx, *v.clone())?,
             )),
             Plan::DropWarehouseCluster(v) => Ok(Arc::new(
-                DropWarehouseClusterInterpreter::try_create(ctx.clone(), *v.clone())?,
+                DropWarehouseClusterInterpreter::try_create(ctx, *v.clone())?,
             )),
             Plan::RenameWarehouseCluster(v) => Ok(Arc::new(
-                RenameWarehouseClusterInterpreter::try_create(ctx.clone(), *v.clone())?,
+                RenameWarehouseClusterInterpreter::try_create(ctx, *v.clone())?,
             )),
             Plan::AssignWarehouseNodes(v) => Ok(Arc::new(
-                AssignWarehouseNodesInterpreter::try_create(ctx.clone(), *v.clone())?,
+                AssignWarehouseNodesInterpreter::try_create(ctx, *v.clone())?,
             )),
             Plan::UnassignWarehouseNodes(v) => Ok(Arc::new(
-                UnassignWarehouseNodesInterpreter::try_create(ctx.clone(), *v.clone())?,
+                UnassignWarehouseNodesInterpreter::try_create(ctx, *v.clone())?,
             )),
             // We allow the execution of SET statements because this could be SET GLOBAL enterprise_license.
             Plan::Set(set_variable) => Ok(Arc::new(SetInterpreter::try_create(
@@ -706,19 +702,19 @@ impl InterpreterFactory {
             )),
             Plan::ShowFileFormats(_) => Ok(Arc::new(ShowFileFormatsInterpreter::try_create(ctx)?)),
             Plan::CreateTag(plan) => Ok(Arc::new(CreateTagInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *plan.clone(),
             )?)),
             Plan::DropTag(plan) => Ok(Arc::new(DropTagInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *plan.clone(),
             )?)),
             Plan::SetObjectTags(plan) => Ok(Arc::new(SetObjectTagsInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *plan.clone(),
             )?)),
             Plan::UnsetObjectTags(plan) => Ok(Arc::new(UnsetObjectTagsInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *plan.clone(),
             )?)),
 

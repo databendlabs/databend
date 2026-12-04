@@ -733,7 +733,7 @@ impl<'a, I: Iterator<Item = WithSpan<'a, ExprElement>>> PrattParser<I> for ExprP
                         filter: None,
                         window: None,
                         lambda: Some(LambdaArgument::Lambda(Lambda {
-                            params: vec![param.clone()],
+                            params: vec![param],
                             expr: Box::new(result),
                         })),
                     },

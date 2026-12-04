@@ -43,9 +43,6 @@ impl RowBasedFileFormat for TextInputFormat {
     }
 
     fn try_create_decoder(&self, load_ctx: Arc<LoadContext>) -> Result<Arc<dyn RowDecoder>> {
-        Ok(Arc::new(TextDecoder::create(
-            self.clone(),
-            load_ctx.clone(),
-        )))
+        Ok(Arc::new(TextDecoder::create(self.clone(), load_ctx)))
     }
 }

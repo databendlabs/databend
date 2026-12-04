@@ -330,7 +330,7 @@ struct ScalarTypeValidator<'a> {
 
 impl ScalarTypeValidator<'_> {
     fn validate_function_call(&mut self, function: &FunctionCall) -> Result<()> {
-        let inferred = function.infer_return_type()?;
+        let inferred = function.checked_return_type()?;
         if inferred != *function.return_type {
             return Err(ErrorCode::Internal(format!(
                 "{} function return type mismatch for {}: stored {:?}, inferred {inferred:?}",

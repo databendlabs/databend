@@ -30,7 +30,6 @@ use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::types::MatchSeq;
 use log::warn;
-use passwords::analyzer;
 
 use crate::UserApiProvider;
 use crate::meta_service_error;
@@ -297,49 +296,39 @@ impl UserApiProvider {
                 }
 
                 // Verify the password complexity meets the requirements of the password policy
-                let analyzed = analyzer::analyze(password);
+                let analyzed = analyze_password(password);
 
                 let mut invalids = Vec::new();
-                if analyzed.length() < password_policy.min_length as usize
-                    || analyzed.length() > password_policy.max_length as usize
+                if analyzed.length < password_policy.min_length as usize
+                    || analyzed.length > password_policy.max_length as usize
                 {
                     invalids.push(format!(
                         "expect length range {} to {}, but got {}",
-                        password_policy.min_length,
-                        password_policy.max_length,
-                        analyzed.length()
+                        password_policy.min_length, password_policy.max_length, analyzed.length
                     ));
                 }
-                if analyzed.uppercase_letters_count()
-                    < password_policy.min_upper_case_chars as usize
-                {
+                if analyzed.uppercase_letters < password_policy.min_upper_case_chars as usize {
                     invalids.push(format!(
                         "expect {} uppercase chars, but got {}",
-                        password_policy.min_upper_case_chars,
-                        analyzed.uppercase_letters_count()
+                        password_policy.min_upper_case_chars, analyzed.uppercase_letters
                     ));
                 }
-                if analyzed.lowercase_letters_count()
-                    < password_policy.min_lower_case_chars as usize
-                {
+                if analyzed.lowercase_letters < password_policy.min_lower_case_chars as usize {
                     invalids.push(format!(
                         "expect {} lowercase chars, but got {}",
-                        password_policy.min_lower_case_chars,
-                        analyzed.lowercase_letters_count()
+                        password_policy.min_lower_case_chars, analyzed.lowercase_letters
                     ));
                 }
-                if analyzed.numbers_count() < password_policy.min_numeric_chars as usize {
+                if analyzed.numbers < password_policy.min_numeric_chars as usize {
                     invalids.push(format!(
                         "expect {} numeric chars, but got {}",
-                        password_policy.min_numeric_chars,
-                        analyzed.numbers_count()
+                        password_policy.min_numeric_chars, analyzed.numbers
                     ));
                 }
-                if analyzed.symbols_count() < password_policy.min_special_chars as usize {
+                if analyzed.symbols < password_policy.min_special_chars as usize {
                     invalids.push(format!(
                         "expect {} special chars, but got {}",
-                        password_policy.min_special_chars,
-                        analyzed.symbols_count()
+                        password_policy.min_special_chars, analyzed.symbols
                     ));
                 }
                 if !invalids.is_empty() {
@@ -560,4 +549,71 @@ fn check_password_policy(password_policy: &PasswordPolicy) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+struct PasswordStats {
+    length: usize,
+    uppercase_letters: usize,
+    lowercase_letters: usize,
+    numbers: usize,
+    symbols: usize,
+}
+
+fn analyze_password(password: &str) -> PasswordStats {
+    let mut stats = PasswordStats::default();
+    for c in password.chars() {
+        if c.is_ascii_control() {
+            continue;
+        }
+        stats.length += 1;
+        if c.is_ascii_digit() {
+            stats.numbers += 1;
+        } else if c.is_ascii_uppercase() {
+            stats.uppercase_letters += 1;
+        } else if c.is_ascii_lowercase() {
+            stats.lowercase_letters += 1;
+        } else if c.is_ascii_punctuation() {
+            stats.symbols += 1;
+        }
+    }
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PasswordStats;
+    use super::analyze_password;
+
+    #[test]
+    fn test_analyze_password_character_classes() {
+        assert_eq!(analyze_password(""), PasswordStats::default());
+
+        assert_eq!(analyze_password("Ab1!"), PasswordStats {
+            length: 4,
+            uppercase_letters: 1,
+            lowercase_letters: 1,
+            numbers: 1,
+            symbols: 1,
+        });
+
+        // Spaces and non-ASCII chars count toward length only; ASCII control chars are ignored.
+        assert_eq!(analyze_password("A b\t\x7f密码9~"), PasswordStats {
+            length: 7,
+            uppercase_letters: 1,
+            lowercase_letters: 1,
+            numbers: 1,
+            symbols: 1,
+        });
+
+        // Verify all ASCII printable punctuation ranges match `passwords::analyzer::analyze`.
+        let all_ascii_symbols = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+        assert_eq!(analyze_password(all_ascii_symbols), PasswordStats {
+            length: all_ascii_symbols.len(),
+            uppercase_letters: 0,
+            lowercase_letters: 0,
+            numbers: 0,
+            symbols: all_ascii_symbols.len(),
+        });
+    }
 }

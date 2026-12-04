@@ -16,6 +16,7 @@ databend_common_tracing::register_module_tag!("[FUSE-MUTATION]");
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Instant;
@@ -52,6 +53,8 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::column_oriented_segment::VirtualBlockInput;
+use databend_storages_common_table_meta::meta::decode_column_hll;
+use databend_storages_common_table_meta::meta::encode_column_hll;
 use databend_storages_common_table_meta::meta::merge_column_hll_mut;
 use databend_storages_common_table_meta::meta::merge_column_top_n_mut;
 use itertools::Itertools;
@@ -63,6 +66,7 @@ use opendal::Operator;
 use crate::FuseTable;
 use crate::io::CachedMetaWriter;
 use crate::io::SegmentsIO;
+use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::build_virtual_segment_schema;
 use crate::io::read::read_segment_stats;
@@ -70,6 +74,7 @@ use crate::operations::common::CommitMeta;
 use crate::operations::common::ConflictResolveContext;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
+use crate::operations::common::RewrittenColumnGroup;
 use crate::operations::common::SnapshotChanges;
 use crate::operations::common::SnapshotMerged;
 use crate::operations::mutation::BlockIndex;
@@ -109,6 +114,46 @@ impl PendingSegmentBlock {
             top_n: block.top_n,
             virtual_input: VirtualBlockInput::Existing { schema },
         })
+    }
+
+    /// Records the column group file a partial UPDATE wrote for this block. The per-block HLL
+    /// and top-n of the rewritten columns describe their old values: the HLL takes the new
+    /// ones, the top-n drops them, as an UPDATE that rewrites the whole block does.
+    fn append_rewritten_column_group(&mut self, column_group: RewrittenColumnGroup) -> Result<()> {
+        let RewrittenColumnGroup {
+            group,
+            col_stats,
+            column_hlls,
+        } = column_group;
+        let rewritten = group
+            .leaf_column_metas
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>();
+        Arc::make_mut(&mut self.block_meta).append_rewritten_column_group(group, col_stats)?;
+
+        let mut hll = self
+            .hll
+            .as_ref()
+            .map(decode_column_hll)
+            .transpose()?
+            .flatten()
+            .unwrap_or_default();
+        hll.retain(|id, _| !rewritten.contains(id));
+        match column_hlls {
+            Some(BlockHLLState::Deserialized(new)) => hll.extend(new),
+            Some(BlockHLLState::Serialized(new)) => {
+                hll.extend(decode_column_hll(&new)?.unwrap_or_default())
+            }
+            None => {}
+        }
+        self.hll = (!hll.is_empty())
+            .then(|| encode_column_hll(&hll))
+            .transpose()?;
+        if let Some(top_n) = &mut self.top_n {
+            top_n.retain(|id, _| !rewritten.contains(id));
+        }
+        Ok(())
     }
 }
 
@@ -270,6 +315,7 @@ impl TableMutationAggregator {
             partition_key_id: table.partition_key_id(),
             cluster_key_exprs: Arc::from(cluster_key_exprs),
             schema: table.schema(),
+            file_owner: table.file_owner(),
             kind,
             table_meta_timestamps,
             // The rewritten segments are not read again soon: look them up, do not cache them.
@@ -360,6 +406,17 @@ impl TableMutationAggregator {
                 }
                 self.accumulate_top_n(block_meta.column_top_n.clone())?;
                 self.merged_blocks.push(block_meta);
+            }
+            MutationLogEntry::AppendColumnGroup {
+                index,
+                column_group,
+            } => {
+                BlockHLLState::merge_column_hll(&mut self.hll, &column_group.column_hlls);
+                self.mutations
+                    .entry(index.segment_idx)
+                    .or_default()
+                    .appended_column_groups
+                    .push((index.block_idx, *column_group));
             }
             MutationLogEntry::DeletedBlock { index } => {
                 self.extended_mutations
@@ -526,8 +583,7 @@ impl TableMutationAggregator {
                 &stats,
                 self.write_segment_ctx.cluster_key_info.as_ref(),
             );
-            self.appended_segments
-                .push((location, SegmentInfo::VERSION));
+            self.appended_segments.push(location);
         }
 
         Ok(())
@@ -554,7 +610,7 @@ impl TableMutationAggregator {
             for result in results {
                 if let Some((location, summary)) = result.new_segment_info {
                     // replace the old segment location with the new one.
-                    let new_segment_loc = (location, SegmentInfo::VERSION);
+                    let new_segment_loc = location;
                     new_segment_locs.push(new_segment_loc.clone());
                     merge_statistics_mut(
                         &mut merged_statistics,
@@ -632,7 +688,12 @@ impl TableMutationAggregator {
                         write_segment_ctx.schema.clone(),
                         write_segment_ctx.cache_policy,
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        write_segment_ctx
+                            .file_owner
+                            .missing_file_error("Segment file", err)
+                    })?;
                     let mut segment_info = SegmentInfo::try_from(compact_segment_info)?;
                     let old_virtual_schema = segment_info
                         .summary
@@ -690,6 +751,16 @@ impl TableMutationAggregator {
                             };
                         }
                         block_editor.insert(idx, new_meta);
+                    }
+                    for (idx, column_group) in segment_mutation.appended_column_groups {
+                        block_editor
+                            .get_mut(&idx)
+                            .ok_or_else(|| {
+                                ErrorCode::Internal(format!(
+                                    "column group of missing block {idx} of segment {index}"
+                                ))
+                            })?
+                            .append_rewritten_column_group(column_group)?;
                     }
                     for idx in segment_mutation.deleted_blocks {
                         block_editor.remove(&idx);
@@ -881,6 +952,7 @@ impl ExtendedBlockMutations {
 #[derive(Default)]
 struct BlockMutations {
     replaced_blocks: Vec<(BlockIndex, PendingSegmentBlock)>,
+    appended_column_groups: Vec<(BlockIndex, RewrittenColumnGroup)>,
     deleted_blocks: Vec<BlockIndex>,
 }
 
@@ -888,6 +960,7 @@ impl BlockMutations {
     fn new_replacement(block_idx: BlockIndex, replacement: PendingSegmentBlock) -> Self {
         BlockMutations {
             replaced_blocks: vec![(block_idx, replacement)],
+            appended_column_groups: vec![],
             deleted_blocks: vec![],
         }
     }
@@ -895,6 +968,7 @@ impl BlockMutations {
     fn new_deletion(block_idx: BlockIndex) -> Self {
         BlockMutations {
             replaced_blocks: vec![],
+            appended_column_groups: vec![],
             deleted_blocks: vec![block_idx],
         }
     }
@@ -912,7 +986,7 @@ struct SegmentLite {
     // segment index.
     index: usize,
     // new segment location and summary.
-    new_segment_info: Option<(String, Statistics)>,
+    new_segment_info: Option<(Location, Statistics)>,
     // origin segment summary.
     origin_summary: Option<Statistics>,
 }
@@ -927,6 +1001,7 @@ struct WriteSegmentCtx {
     partition_key_id: Option<u32>,
     cluster_key_exprs: Arc<[Expr<usize>]>,
     schema: TableSchemaRef,
+    file_owner: Arc<TableFileOwner>,
     kind: MutationKind,
     table_meta_timestamps: TableMetaTimestamps,
     cache_policy: CachePolicy,
@@ -939,7 +1014,7 @@ impl WriteSegmentCtx {
         stats: Option<Vec<u8>>,
         force_all_blocks_perfect: bool,
         mut virtual_inputs: Vec<VirtualBlockInput>,
-    ) -> Result<(String, Statistics)> {
+    ) -> Result<(Location, Statistics)> {
         let location = self
             .location_gen
             .gen_segment_info_location(self.table_meta_timestamps, false);
@@ -966,6 +1041,7 @@ impl WriteSegmentCtx {
             new_summary.cluster_stats = Some(cluster_stats_from_col_stats(
                 &prepared_exprs,
                 &new_summary.col_stats,
+                new_summary.row_count,
                 cluster_key_info.cluster_key_id(),
                 0,
             ));
@@ -989,7 +1065,7 @@ impl WriteSegmentCtx {
         new_segment
             .write_meta_through_cache(&self.dal, &location)
             .await?;
-        Ok((location, new_summary))
+        Ok((new_segment.location(location), new_summary))
     }
 }
 

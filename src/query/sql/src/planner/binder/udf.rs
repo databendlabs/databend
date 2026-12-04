@@ -481,12 +481,11 @@ impl Binder {
     pub(in crate::planner::binder) fn rewrite_udf(
         &mut self,
         bind_context: &mut BindContext,
-        s_expr: SExpr,
+        mut s_expr: SExpr,
     ) -> Result<SExpr> {
         if !bind_context.have_udf_script && !bind_context.have_udf_server {
             return Ok(s_expr);
         }
-        let mut s_expr = s_expr.clone();
         if bind_context.have_udf_script {
             // rewrite udf for interpreter udf
             let mut udf_rewriter = UdfRewriter::new(self.metadata.clone(), true);

@@ -133,7 +133,7 @@ impl RuntimeFilterPlanner<'_> {
                 probe_key: probe_key.clone(),
                 build_key: build_key.clone(),
             });
-            predicates.push(runtime_filter_predicate(id, probe_key.clone()));
+            predicates.push(runtime_filter_predicate(id, probe_key.clone())?);
         }
         if predicates.is_empty() {
             return Ok(s_expr);

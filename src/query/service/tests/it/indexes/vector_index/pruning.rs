@@ -82,6 +82,7 @@ async fn apply_block_pruning(
 
     FusePruner::create(
         &ctx,
+        Default::default(),
         dal,
         schema,
         push_down,
@@ -816,10 +817,11 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         None,
         "gt",
         &[],
-        &[filter_arg0_expr, filter_arg1_expr],
+        vec![filter_arg0_expr, filter_arg1_expr],
         &BUILTIN_FUNCTIONS,
     )?;
-    let inverted_filter = check_function(None, "not", &[], &[filter.clone()], &BUILTIN_FUNCTIONS)?;
+    let inverted_filter =
+        check_function(None, "not", &[], vec![filter.clone()], &BUILTIN_FUNCTIONS)?;
 
     let filters = Filters {
         filter: filter.as_remote_expr(),

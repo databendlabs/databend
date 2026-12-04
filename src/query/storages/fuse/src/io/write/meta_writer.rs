@@ -103,7 +103,11 @@ impl Marshal for SegmentInfo {
     fn marshal(&self) -> Result<Vec<u8>> {
         // make sure the table meta we write down to object store always has the current version
         // can we expressed as type constraint?
-        assert_eq!(self.format_version, SegmentInfo::VERSION);
+        assert_eq!(
+            self.format_version,
+            SegmentInfo::version_of(&self.blocks),
+            "a segment is written as the version of its blocks"
+        );
         self.to_bytes()
     }
 }

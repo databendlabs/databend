@@ -180,7 +180,7 @@ impl Settings {
     }
 
     unsafe fn unchecked_set_setting(&self, k: String, v: String) -> Result<()> {
-        let (key, value) = DefaultSettings::convert_value(k.clone(), v)?;
+        let (key, value) = DefaultSettings::convert_value(k, v)?;
 
         if key == "sandbox_tenant" {
             log::info!("switch sandbox tenant to {}", value);
@@ -764,6 +764,10 @@ impl Settings {
 
     pub fn get_enable_materialized_view_rewrite(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_materialized_view_rewrite")? != 0)
+    }
+
+    pub fn get_enable_partial_update_dual_write(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partial_update_dual_write")? != 0)
     }
 
     pub fn get_enable_compact_after_write(&self) -> Result<bool> {

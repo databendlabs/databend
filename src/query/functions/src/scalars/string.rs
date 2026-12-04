@@ -20,8 +20,13 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionProperty;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
+use databend_common_expression::display::error_value;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_3_arg;
 use databend_common_expression::types::ArrayType;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::StringType;
@@ -197,16 +202,16 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<StringType, NumberType<u64>, StringType, StringType, _, _>(
         "lpad",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<StringType, NumberType<u64>, StringType, StringType>(
-            |s, pad_len, pad, output, ctx| {
+        try_vectorize_with_row_builder_3_arg::<StringType, NumberType<u64>, StringType, StringType, _>(PartialEvalPolicy::EvaluateAll,
+            |s, pad_len, pad, output, _| {
                 let pad_len = pad_len as usize;
                 let s_len = s.chars().count();
                 if pad_len > MAX_PADDING_LENGTH {
-                    ctx.set_error(output.len(), format!("padding length '{}' is too big, max is: '{}'", pad_len, MAX_PADDING_LENGTH));
+                    return Err(format!("padding length '{}' is too big, max is: '{}'", pad_len, MAX_PADDING_LENGTH));
                 } else if pad_len <= s_len {
                     output.put_str(s.slice(..pad_len));
                 } else if pad.is_empty() {
-                    ctx.set_error(output.len(), format_args!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len));
+                    return Err(format!("can't fill the '{}' length to '{}' with an empty pad string", error_value(s), pad_len));
                 } else {
                     let mut remain_pad_len = pad_len - s_len;
                     let p_len = pad.chars().count();
@@ -221,7 +226,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     }
                     output.put_str(s);
                 }
-                output.commit_row();
+                Ok(())
             }
         ),
     );
@@ -251,16 +256,16 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_3_arg::<StringType, NumberType<u64>, StringType, StringType, _, _>(
         "rpad",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<StringType, NumberType<u64>, StringType, StringType>(
-            |s, pad_len, pad, output, ctx| {
+        try_vectorize_with_row_builder_3_arg::<StringType, NumberType<u64>, StringType, StringType, _>(PartialEvalPolicy::EvaluateAll,
+            |s, pad_len, pad, output, _| {
                 let pad_len = pad_len as usize;
                 let s_len = s.chars().count();
                 if pad_len > MAX_PADDING_LENGTH {
-                    ctx.set_error(output.len(), format!("padding length '{}' is too big, max is: '{}'", pad_len, MAX_PADDING_LENGTH));
+                    return Err(format!("padding length '{}' is too big, max is: '{}'", pad_len, MAX_PADDING_LENGTH));
                 } else if pad_len <= s_len {
                     output.put_str(s.slice(..pad_len));
                 } else if pad.is_empty() {
-                    ctx.set_error(output.len(), format_args!("can't fill the '{}' length to '{}' with an empty pad string", s, pad_len));
+                    return Err(format!("can't fill the '{}' length to '{}' with an empty pad string", error_value(s), pad_len));
                 } else {
                     output.put_str(s);
                     let mut remain_pad_len = pad_len - s_len;
@@ -275,7 +280,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                         }
                     }
                 }
-                output.commit_row();
+                Ok(())
             }),
     );
 
@@ -730,14 +735,10 @@ pub fn register(registry: &mut FunctionRegistry) {
     >(
         "conv",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<
-            StringType,
-            NumberType<i64>,
-            NumberType<i64>,
-            StringType,
-        >(|num, from_base, to_base, output, ctx| {
-            conv(num, from_base, to_base, output, ctx);
-        }),
+        try_vectorize_with_row_builder_3_arg::<StringType, NumberType<i64>, NumberType<i64>, StringType, _>(
+            PartialEvalPolicy::EvaluateAll,
+            |num, from_base, to_base, output, _| conv(num, from_base, to_base, output),
+        ),
     );
 
     registry.register_passthrough_nullable_3_arg::<
@@ -750,13 +751,8 @@ pub fn register(registry: &mut FunctionRegistry) {
     >(
         "conv",
         |_, _, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_3_arg::<
-            NumberType<i64>,
-            NumberType<i64>,
-            NumberType<i64>,
-            StringType,
-        >(|num, from_base, to_base, output, ctx| {
-            conv(&num.to_string(), from_base, to_base, output, ctx);
+        try_vectorize_with_row_builder_3_arg::<NumberType<i64>, NumberType<i64>, NumberType<i64>, StringType, _>(PartialEvalPolicy::EvaluateAll, |num, from_base, to_base, output, _| {
+            conv(&num.to_string(), from_base, to_base, output)
         }),
     );
 
@@ -820,20 +816,17 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<StringType, NumberType<u64>, StringType, _, _>(
         "repeat",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<StringType, NumberType<u64>, StringType>(
-            |a, times, output, ctx| {
+        try_vectorize_with_row_builder_2_arg::<StringType, NumberType<u64>, StringType, _>(
+            PartialEvalPolicy::EvaluateAll,
+            |a, times, output, _| {
                 if times > MAX_REPEAT_TIMES {
-                    ctx.set_error(
-                        output.len(),
-                        format!(
-                            "Too many times to repeat: ({}), maximum is: {}",
-                            times, MAX_REPEAT_TIMES
-                        ),
-                    );
-                } else {
-                    (0..times).for_each(|_| output.put_str(a));
+                    return Err(format!(
+                        "Too many times to repeat: ({}), maximum is: {}",
+                        times, MAX_REPEAT_TIMES
+                    ));
                 }
-                output.commit_row();
+                (0..times).for_each(|_| output.put_str(a));
+                Ok(())
             },
         ),
     );
@@ -881,19 +874,23 @@ pub fn register(registry: &mut FunctionRegistry) {
         .typed_1_arg::<NumberType<u64>, StringType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<NumberType<u64>, StringType>(
-            |times, output, ctx| {
+        .vectorized(try_vectorize_with_row_builder_1_arg::<
+            NumberType<u64>,
+            StringType,
+            _,
+        >(
+            PartialEvalPolicy::EvaluateAll,
+            |times, output, _| {
                 if times > MAX_SPACE_LENGTH {
-                    ctx.set_error(
-                        output.len(),
-                        format!("space length is too big, max is: {}", MAX_SPACE_LENGTH),
-                    );
-                } else {
-                    for _ in 0..times {
-                        output.put_char(' ');
-                    }
+                    return Err(format!(
+                        "space length is too big, max is: {}",
+                        MAX_SPACE_LENGTH
+                    ));
                 }
-                output.commit_row();
+                for _ in 0..times {
+                    output.put_char(' ');
+                }
+                Ok(())
             },
         ))
         .register();
@@ -1018,28 +1015,26 @@ pub fn register(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<StringType, StringType, ArrayType<StringType>, _, _>(
             "regexp_split_to_array",
             |_, _, _| FunctionDomain::Full,
-            vectorize_with_builder_2_arg::<StringType, StringType, ArrayType<StringType>>(
-                |s, sep, output, ctx| {
-                    let res = srfs::string::regexp_split_to_vec(s, sep, None, ctx);
-                    for v in res {
-                        output.builder.put_and_commit(v);
-                    }
-                    output.commit_row();
-                },
-            ),
+            try_vectorize_with_row_builder_2_arg::<StringType, StringType, ArrayType<StringType>, _>(PartialEvalPolicy::EvaluateAll, |s, sep, output, _| {
+                let res = srfs::string::regexp_split_to_vec(s, sep, None);
+                for v in res.iter().flatten() {
+                    output.builder.put_and_commit(v);
+                }
+                res.map(|_| ())
+            }),
         );
 
     registry
         .register_passthrough_nullable_3_arg::<StringType, StringType, StringType, ArrayType<StringType>, _, _>(
             "regexp_split_to_array",
             |_, _, _, _| FunctionDomain::Full,
-            vectorize_with_builder_3_arg::<StringType, StringType, StringType, ArrayType<StringType>>(
-                |s, sep, flag, output, ctx| {
-                    let res = srfs::string::regexp_split_to_vec(s, sep, Some(flag), ctx);
-                    for v in res {
+            try_vectorize_with_row_builder_3_arg::<StringType, StringType, StringType, ArrayType<StringType>, _>(PartialEvalPolicy::EvaluateAll,
+                |s, sep, flag, output, _| {
+                    let res = srfs::string::regexp_split_to_vec(s, sep, Some(flag));
+                    for v in res.iter().flatten() {
                         output.builder.put_and_commit(v);
                     }
-                    output.commit_row();
+                    res.map(|_| ())
                 },
             ),
         );
@@ -1175,36 +1170,26 @@ fn substr(builder: &mut StringColumnBuilder, str: &str, pos: i64, len: u64) {
     builder.commit_row();
 }
 
+/// Writes `num` from base `from_base` in base `to_base`. The caller commits the row.
 fn conv(
     num: &str,
     from_base: i64,
     to_base: i64,
     output: &mut StringColumnBuilder,
-    ctx: &mut databend_common_expression::EvalContext,
-) {
+) -> Result<(), String> {
     let Some(from_base) = validate_conv_base(from_base) else {
-        ctx.set_error(
-            output.len(),
-            format!(
-                "from_base absolute value must be between 2 and 36, but got {}",
-                from_base
-            ),
-        );
-        output.commit_row();
-        return;
+        return Err(format!(
+            "from_base absolute value must be between 2 and 36, but got {}",
+            from_base
+        ));
     };
 
     let signed_to_base = to_base < 0;
     let Some(to_base) = validate_conv_base(to_base) else {
-        ctx.set_error(
-            output.len(),
-            format!(
-                "to_base absolute value must be between 2 and 36, but got {}",
-                to_base
-            ),
-        );
-        output.commit_row();
-        return;
+        return Err(format!(
+            "to_base absolute value must be between 2 and 36, but got {}",
+            to_base
+        ));
     };
 
     let mut num = parse_conv_num(num, from_base);
@@ -1216,7 +1201,7 @@ fn conv(
         }
     }
     write_conv_num(num, to_base, output);
-    output.commit_row();
+    Ok(())
 }
 
 fn validate_conv_base(base: i64) -> Option<u32> {

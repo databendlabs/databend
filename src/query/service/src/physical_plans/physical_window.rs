@@ -733,7 +733,7 @@ impl PhysicalPlanBuilder {
                         }),
                         dest_type: common_ty.clone(),
                     };
-                    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+                    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
                     if let Some(new_scalar) =
                         FoldRules::eval_constant(&func_ctx, &BUILTIN_FUNCTIONS, &expr)
                     {

@@ -168,7 +168,7 @@ impl<'a> VisitorMut<'a> for SetReturningAnalyzer<'a> {
                 srf_info.srfs.push(SrfItem {
                     item: ScalarItem {
                         index,
-                        scalar: replaced_expr.clone(),
+                        scalar: replaced_expr,
                     },
                     phase,
                 });

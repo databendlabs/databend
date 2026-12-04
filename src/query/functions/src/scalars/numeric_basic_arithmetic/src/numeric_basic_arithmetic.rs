@@ -14,7 +14,6 @@
 
 use std::ops::Rem;
 
-use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Scalar;
@@ -25,6 +24,7 @@ use databend_common_expression::stat_distribution::NdvEstimate;
 use databend_common_expression::stat_distribution::OwnedDistribution;
 use databend_common_expression::stat_distribution::ReturnStat;
 use databend_common_expression::stat_distribution::StatBinaryArg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::AccessType;
@@ -145,8 +145,22 @@ fn number_is_nan<N: Number>(value: N) -> bool {
     }
 }
 
-fn domain_or_full<N: Number>(min: N, max: N) -> FunctionDomain<NumberType<N>> {
-    if number_is_nan(min) || number_is_nan(max) {
+fn number_is_finite<N: Number>(value: N) -> bool {
+    match N::upcast_scalar(value) {
+        NumberScalar::Float32(value) => value.is_finite(),
+        NumberScalar::Float64(value) => value.is_finite(),
+        _ => true,
+    }
+}
+
+/// The domain `[min, max]` of the sum, difference or product of two numbers, computed from
+/// `bounds`, the bounds of their domains.
+///
+/// With a bound that is not finite the result is not within the results of the bounds:
+/// `inf - inf` and `0 * inf` are NaN, the greatest float, and a domain whose max is NaN (NaN
+/// sorts last) holds any float. The domain is then full.
+fn domain_or_full<N: Number>(bounds: [N; 4], min: N, max: N) -> FunctionDomain<NumberType<N>> {
+    if number_is_nan(min) || number_is_nan(max) || !bounds.into_iter().all(number_is_finite) {
         FunctionDomain::Full
     } else {
         FunctionDomain::Domain(SimpleDomain { min, max })
@@ -271,7 +285,7 @@ where
                 let rm: AddMulResult<L, R> = num_traits::cast::cast(rhs.max)?;
                 let rn: AddMulResult<L, R> = num_traits::cast::cast(rhs.min)?;
 
-                domain_or_full(ln.checked_add(rn)?, lm.checked_add(rm)?)
+                domain_or_full([ln, lm, rn, rm], ln.checked_add(rn)?, lm.checked_add(rm)?)
             }
             .unwrap_or(FunctionDomain::Full)
         })
@@ -362,7 +376,11 @@ where
                 let rm: MinusResult<L, R> = num_traits::cast::cast(rhs.max)?;
                 let rn: MinusResult<L, R> = num_traits::cast::cast(rhs.min)?;
 
-                Some(domain_or_full(ln.checked_sub(rm)?, lm.checked_sub(rn)?))
+                Some(domain_or_full(
+                    [ln, lm, rn, rm],
+                    ln.checked_sub(rm)?,
+                    lm.checked_sub(rn)?,
+                ))
             })()
             .unwrap_or(FunctionDomain::Full)
         },
@@ -394,6 +412,7 @@ where
                 let n = ln.checked_mul(rn)?;
 
                 Some(domain_or_full(
+                    [ln, lm, rn, rm],
                     x.min(y).min(m).min(n),
                     x.max(y).max(m).max(n),
                 ))
@@ -411,15 +430,14 @@ pub fn divide_function<L: AsPrimitive<F64>, R: AsPrimitive<F64>>(
     a: L,
     b: R,
     output: &mut Vec<F64>,
-    ctx: &mut EvalContext,
-) {
+) -> Result<(), &'static str> {
     let b: F64 = b.as_();
     if std::intrinsics::unlikely(b == 0.0) {
-        ctx.set_error(output.len(), "divided by zero");
         output.push(F64::default());
-    } else {
-        output.push((AsPrimitive::<F64>::as_(a)) / b);
+        return Err("divided by zero");
     }
+    output.push((AsPrimitive::<F64>::as_(a)) / b);
+    Ok(())
 }
 
 pub fn register_divide<L, R>(registry: &mut FunctionRegistry)
@@ -432,8 +450,8 @@ where
         .register_passthrough_nullable_2_arg::<NumberType<L>, NumberType<R>, NumberType<T>, _, _>(
             "divide",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<NumberType<L>, NumberType<R>, NumberType<T>>(
-                |a, b, output, ctx| divide_function(a, b, output, ctx),
+            try_vectorize_with_builder_2_arg::<NumberType<L>, NumberType<R>, NumberType<T>, _>(
+                |a, b, output, _| divide_function(a, b, output),
             ),
         );
 }
@@ -472,19 +490,20 @@ where
     >(
         "div",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<
+        try_vectorize_with_builder_2_arg::<
             NumberType<L>,
             NumberType<R>,
             NumberType<IntDivResult<L, R>>,
-        >(|a, b, output, ctx| {
+            _,
+        >(|a, b, output, _| {
             let b_value: F64 = b.as_();
             if std::intrinsics::unlikely(b_value == 0.0) {
-                ctx.set_error(output.len(), "divided by zero");
                 output.push(IntDivResult::<L, R>::default());
-            } else {
-                let lhs = F64::from(AsPrimitive::<f64>::as_(a));
-                output.push(AsPrimitive::<IntDivResult<L, R>>::as_(lhs / b_value));
+                return Err("divided by zero");
             }
+            let lhs = F64::from(AsPrimitive::<f64>::as_(a));
+            output.push(AsPrimitive::<IntDivResult<L, R>>::as_(lhs / b_value));
+            Ok(())
         }),
     );
 }

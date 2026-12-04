@@ -961,7 +961,7 @@ fn derived_shuffle_key_is_covered(
     // Resolve overloads, including implicit casts, to inspect function-context dependencies.
     // Failure to resolve an expression is not evidence that its shuffle key is redundant.
     scalar
-        .as_symbol_expr()
+        .as_expr_with(&|col| col.index)
         .is_ok_and(|expr| shuffle_expr_is_covered(&expr, direct, side))
 }
 
@@ -1059,13 +1059,9 @@ mod tests {
         arguments: Vec<ScalarExpr>,
         return_type: DataType,
     ) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: func_name.to_string(),
-            params: vec![],
-            arguments,
-            return_type: Box::new(return_type),
-        })
+        let call = FunctionCall::new(None, func_name, vec![], arguments).unwrap();
+        assert_eq!(*call.return_type, return_type);
+        ScalarExpr::FunctionCall(call)
     }
 
     fn column_set(indices: &[usize]) -> ColumnSet {

@@ -381,7 +381,7 @@ impl InsertInterpreter {
                 span: None,
                 id: input_columns + index,
                 data_type,
-                display_name: display_name.clone(),
+                display_name,
             });
         }
 

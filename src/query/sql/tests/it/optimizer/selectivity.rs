@@ -242,7 +242,7 @@ fn raw_expr_to_typed_scalar(
                 span: None,
                 value: scalar.clone(),
             }),
-            type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap(),
+            type_check::check(raw_expr.clone(), &BUILTIN_FUNCTIONS).unwrap(),
         ),
         RawExpr::ColumnRef { span, id, .. } => {
             let index = *id;
@@ -290,6 +290,7 @@ fn raw_expr_to_typed_scalar(
             name,
             args,
             params,
+            ..
         } => {
             let (arguments, typed_arguments): (Vec<_>, Vec<_>) = args
                 .iter()
@@ -299,19 +300,14 @@ fn raw_expr_to_typed_scalar(
                 *span,
                 name,
                 params,
-                &typed_arguments,
+                typed_arguments,
                 &BUILTIN_FUNCTIONS,
             )
             .unwrap();
-            let return_type = typed_expr.data_type().clone();
             (
-                ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: name.clone(),
-                    params: params.clone(),
-                    arguments,
-                    return_type: Box::new(return_type),
-                }),
+                ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, name.clone(), params.clone(), arguments).unwrap(),
+                ),
                 typed_expr,
             )
         }
@@ -807,31 +803,33 @@ fn test_selectivity_typed_comparison_outcomes() -> Result<()> {
         &[("number", DataType::Number(NumberDataType::Int32))],
         number_stats.clone(),
     )?;
-    let typed_number_predicate = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: ComparisonOp::Equal.to_func_name().to_string(),
-        params: vec![],
-        arguments: vec![
-            ScalarExpr::BoundColumnRef(BoundColumnRef {
-                span: None,
-                column: ColumnBindingBuilder::new(
-                    "number".to_string(),
-                    Symbol::new(0),
-                    Box::new(DataType::Number(NumberDataType::Int32)),
-                    Visibility::Visible,
-                )
-                .build(),
-            }),
-            ScalarExpr::TypedConstantExpr(
-                ConstantExpr {
+    let typed_number_predicate = ScalarExpr::FunctionCall(
+        FunctionCall::new(
+            None,
+            ComparisonOp::Equal.to_func_name().to_string(),
+            vec![],
+            vec![
+                ScalarExpr::BoundColumnRef(BoundColumnRef {
                     span: None,
-                    value: Scalar::Number(NumberScalar::UInt64(5)),
-                },
-                DataType::Number(NumberDataType::UInt64),
-            ),
-        ],
-        return_type: Box::new(DataType::Boolean),
-    });
+                    column: ColumnBindingBuilder::new(
+                        "number".to_string(),
+                        Symbol::new(0),
+                        Box::new(DataType::Number(NumberDataType::Int32)),
+                        Visibility::Visible,
+                    )
+                    .build(),
+                }),
+                ScalarExpr::TypedConstantExpr(
+                    ConstantExpr {
+                        span: None,
+                        value: Scalar::Number(NumberScalar::UInt64(5)),
+                    },
+                    DataType::Number(NumberDataType::UInt64),
+                ),
+            ],
+        )
+        .unwrap(),
+    );
     run_scalar_case_with_predicates(
         &mut file,
         &["number = UInt64(5)"],
@@ -1181,13 +1179,13 @@ fn test_selectivity_histogram_outcomes() -> Result<()> {
         )
     };
     let float_predicate = |op: ComparisonOp, value| {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: op.to_func_name().to_string(),
-            params: vec![],
-            arguments: vec![float_column(), float_constant(value)],
-            return_type: Box::new(DataType::Boolean),
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, op.to_func_name().to_string(), vec![], vec![
+                float_column(),
+                float_constant(value),
+            ])
+            .unwrap(),
+        )
     };
     let float_gte_15 = float_predicate(ComparisonOp::GTE, 15.0);
     let float_lte_19 = float_predicate(ComparisonOp::LTE, 19.0);
@@ -1321,22 +1319,24 @@ fn test_selectivity_histogram_outcomes() -> Result<()> {
             )
             .build(),
         });
-        let predicate = ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: ComparisonOp::LT.to_func_name().to_string(),
-            params: vec![],
-            arguments: vec![
-                column,
-                ScalarExpr::TypedConstantExpr(
-                    ConstantExpr {
-                        span: None,
-                        value: constant,
-                    },
-                    data_type.clone(),
-                ),
-            ],
-            return_type: Box::new(DataType::Boolean),
-        });
+        let predicate = ScalarExpr::FunctionCall(
+            FunctionCall::new(
+                None,
+                ComparisonOp::LT.to_func_name().to_string(),
+                vec![],
+                vec![
+                    column,
+                    ScalarExpr::TypedConstantExpr(
+                        ConstantExpr {
+                            span: None,
+                            value: constant,
+                        },
+                        data_type.clone(),
+                    ),
+                ],
+            )
+            .unwrap(),
+        );
         for survival in [1.0, 0.9, 0.75] {
             writeln!(file, "type: {data_type:?}; NDV survival: {survival}")?;
             let mut histogram = histogram.clone();

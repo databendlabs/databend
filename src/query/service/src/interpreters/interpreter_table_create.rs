@@ -109,6 +109,7 @@ use crate::interpreters::common::table_option_validation::is_valid_data_page_byt
 use crate::interpreters::common::table_option_validation::is_valid_data_page_rows;
 use crate::interpreters::common::table_option_validation::is_valid_data_retention_period;
 use crate::interpreters::common::table_option_validation::is_valid_fuse_parquet_dictionary_opt;
+use crate::interpreters::common::table_option_validation::is_valid_fuse_partial_update_opt;
 use crate::interpreters::common::table_option_validation::is_valid_fuse_virtual_column_opt;
 use crate::interpreters::common::table_option_validation::is_valid_option_of_type;
 use crate::interpreters::common::table_option_validation::is_valid_random_seed;
@@ -1065,7 +1066,7 @@ impl CreateTableInterpreter {
         let constraints = self.plan.table_constraints.clone().unwrap_or_default();
 
         let mut table_meta = TableMeta {
-            schema: schema.clone(),
+            schema,
             engine: self.plan.engine.to_string(),
             storage_params: self.plan.storage_params.clone(),
             partition_key_seq: u32::from(options.contains_key(OPT_KEY_PARTITION_BY)),
@@ -1131,6 +1132,7 @@ impl CreateTableInterpreter {
         is_valid_data_retention_period(&table_meta.options)?;
         // check enable_parquet_encoding
         is_valid_fuse_parquet_dictionary_opt(&table_meta.options)?;
+        is_valid_fuse_partial_update_opt(&table_meta.options)?;
         // check enable_virtual_column
         is_valid_fuse_virtual_column_opt(&table_meta.options)?;
         is_valid_virtual_column_layout_options(&table_meta.options)?;
@@ -1214,8 +1216,7 @@ impl CreateTableInterpreter {
         let session = self.ctx.get_current_session();
         if let Some(id) = session.get_client_session_id() {
             let client_session_manager = ClientSessionManager::instance();
-            client_session_manager
-                .add_temp_tbl_mgr(prefix.to_string(), session.temp_tbl_mgr().clone());
+            client_session_manager.add_temp_tbl_mgr(prefix.to_string(), session.temp_tbl_mgr());
             client_session_manager
                 .refresh_session_handle(
                     self.ctx.get_tenant(),

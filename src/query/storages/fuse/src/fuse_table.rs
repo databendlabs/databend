@@ -145,6 +145,7 @@ use crate::FUSE_OPT_KEY_DATA_PAGE_ROWS;
 use crate::FUSE_OPT_KEY_DATA_RETENTION_NUM_SNAPSHOTS_TO_KEEP;
 use crate::FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS;
 use crate::FUSE_OPT_KEY_ENABLE_PARQUET_DICTIONARY;
+use crate::FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE;
 use crate::FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN;
 use crate::FUSE_OPT_KEY_FILE_SIZE;
 use crate::FUSE_OPT_KEY_ROW_PER_BLOCK;
@@ -163,6 +164,7 @@ use crate::io::SegmentsIO;
 use crate::io::SnapshotCache;
 use crate::io::SnapshotReader;
 use crate::io::SnapshotStatsReader;
+use crate::io::TableFileOwner;
 use crate::io::TableFiles;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnLayoutPolicy;
@@ -492,6 +494,10 @@ impl FuseTable {
         self.get_option(FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN, false)
     }
 
+    pub fn enable_partial_update(&self) -> bool {
+        self.get_option(FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE, false)
+    }
+
     pub fn virtual_column_layout_policy(&self) -> VirtualColumnLayoutPolicy {
         VirtualColumnLayoutPolicy {
             max_direct_columns: self.get_option(
@@ -666,6 +672,14 @@ impl FuseTable {
 
     pub fn is_transient(&self) -> bool {
         self.table_info.meta.options.contains_key("TRANSIENT")
+    }
+
+    /// This table, as named in the error of a missing file of it.
+    pub fn file_owner(&self) -> Arc<TableFileOwner> {
+        Arc::new(TableFileOwner::new(
+            self.table_info.desc.clone(),
+            self.is_transient(),
+        ))
     }
 
     /// Stable identity shared by a base table and all of its zero-copy clones.
@@ -1081,7 +1095,7 @@ impl FuseTable {
                 // update table meta options
                 table_info
                     .options_mut()
-                    .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), location.clone());
+                    .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), location);
 
                 // tweak schema
                 if let Some(ids_string) = table_info
@@ -1519,6 +1533,7 @@ impl Table for FuseTable {
             ctx.set_status_info(&format!("processed {} segments", (idx + 1) * chunk_size));
         }
 
+        let row_count = snapshot.summary.row_count;
         let col_stats_truncate_lens = &self.table_info.meta.field_stats_truncate_len;
         // ATTACH does not preserve the source column's STATS_TRUNCATE_LEN option.
         // Its string bounds may have been truncated at any number of characters.
@@ -1538,16 +1553,24 @@ impl Table for FuseTable {
                 // A stored min/max shorter than truncate_len cannot have been truncated.
                 // Otherwise, metadata cannot distinguish an unchanged original value
                 // from a result of truncation, so mark it as possibly truncated.
+                //
+                // A null bound is the exact answer only for a column whose rows
+                // are all NULL. Otherwise it is an unknown bound: the max of a
+                // string that has no truncated upper bound, or the bounds of
+                // statistics that do not cover every row.
+                let all_null = v.is_all_null(row_count);
                 let min_may_be_truncated = match &v.min {
                     Scalar::String(s) => {
                         unknown_string_truncation || s.chars().count() >= truncate_len
                     }
+                    Scalar::Null => !all_null,
                     _ => false,
                 };
                 let max_may_be_truncated = match &v.max {
                     Scalar::String(s) => {
                         unknown_string_truncation || s.chars().count() >= truncate_len
                     }
+                    Scalar::Null => !all_null,
                     _ => false,
                 };
                 (k, ColumnRange {

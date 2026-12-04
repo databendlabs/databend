@@ -124,7 +124,7 @@ fn normalize_key_expr(expr: Expr<usize>) -> Result<Expr<usize>> {
         None,
         "substr",
         &[],
-        &[
+        vec![
             expr,
             Constant {
                 span: None,
@@ -316,7 +316,7 @@ pub fn parse_to_filters(
             None,
             "not",
             &[],
-            &[filter.as_expr(&BUILTIN_FUNCTIONS)],
+            vec![filter.as_expr(&BUILTIN_FUNCTIONS)],
             &BUILTIN_FUNCTIONS,
         )?;
 
@@ -553,8 +553,7 @@ fn bind_key_exprs<T>(
     let mut bind = |ast: &AExpr| -> Result<Expr<usize>> {
         let (scalar, _) = *checker.resolve(ast)?;
         scalar
-            .as_expr()?
-            .project_column_ref(|col| schema.index_of(&col.column_name))
+            .try_as_expr_with(&|col| schema.index_of(&col.column_name))
             .and_then(normalize_key_expr)
     };
     ast_exprs.iter().map(|ast| on_key(bind(ast))).collect()
@@ -592,7 +591,7 @@ pub fn analyze_cluster_keys(
             )));
         }
 
-        let expr = scalar.as_symbol_expr()?;
+        let expr = scalar.as_expr_with(&|col| col.index)?;
         if !expr.is_deterministic(&BUILTIN_FUNCTIONS) {
             return Err(ErrorCode::InvalidClusterKeys(format!(
                 "Cluster by expression `{:#}` is not deterministic",

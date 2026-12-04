@@ -65,7 +65,7 @@ impl Interpreter for DescConnectionInterpreter {
             let types = vec![connection.storage_type.clone()];
             let conn = Connection::new(connection.storage_params).mask_secrets();
             connection.storage_params = conn.conns;
-            let params = vec![connection.storage_params_display().clone()];
+            let params = vec![connection.storage_params_display()];
 
             PipelineBuildResult::from_blocks(vec![DataBlock::new_from_columns(vec![
                 StringType::from_data(names),

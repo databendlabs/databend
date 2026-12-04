@@ -41,7 +41,6 @@ use databend_common_sql::optimizer::ir::PlannedQuery;
 use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::Mutation;
 use databend_common_storages_basic::ResultCacheReader;
-use databend_common_storages_basic::gen_result_cache_key;
 use databend_common_storages_fuse::FuseLazyPartInfo;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_users::UserApiProvider;
@@ -52,6 +51,7 @@ use super::InsertMultiTableInterpreter;
 use super::InterpreterFactory;
 use crate::interpreters::Interpreter;
 use crate::interpreters::QueryFinishHooks;
+use crate::interpreters::common::result_cache_key;
 use crate::interpreters::interpreter_mutation::MutationInterpreter;
 use crate::interpreters::interpreter_mutation::build_mutation_info;
 use crate::physical_plans::FormatContext;
@@ -396,13 +396,7 @@ impl ExplainInterpreter {
             && self.ctx.result_cache_state().cacheable()
             && formatted_ast.is_some()
         {
-            let extras = self.ctx.result_cache_state().cache_key_extras();
-            let key_source = if extras.is_empty() {
-                formatted_ast.as_ref().unwrap().clone()
-            } else {
-                format!("{}|{}", formatted_ast.as_ref().unwrap(), extras.join("|"))
-            };
-            let key = gen_result_cache_key(&key_source);
+            let key = result_cache_key(self.ctx.as_ref(), formatted_ast.as_ref().unwrap())?;
             let kv_store = UserApiProvider::instance().get_meta_store_client();
             let cache_reader = ResultCacheReader::create(
                 self.ctx.clone(),
@@ -570,7 +564,7 @@ impl ExplainInterpreter {
                     profs: query_profiles.clone(),
                     metadata: &metadata,
                     scan_id_to_runtime_filters: HashMap::new(),
-                    runtime_filter_reports: runtime_filter_reports.clone(),
+                    runtime_filter_reports,
                 };
 
                 let formatter = plan.formatter()?;
@@ -583,7 +577,7 @@ impl ExplainInterpreter {
                     profs: query_profiles.clone(),
                     metadata: &metadata,
                     scan_id_to_runtime_filters: HashMap::new(),
-                    runtime_filter_reports: runtime_filter_reports.clone(),
+                    runtime_filter_reports,
                 };
                 let formatter = plan.formatter()?;
                 let format_node = formatter.dispatch(&mut context)?;
@@ -596,7 +590,7 @@ impl ExplainInterpreter {
         if self.graphical {
             let profiles = GraphicalProfiles {
                 query_id: self.ctx.clone().get_id(),
-                profiles: query_profiles.clone().values().cloned().collect(),
+                profiles: query_profiles.values().cloned().collect(),
                 statistics_desc: get_statistics_desc(),
             };
             return Ok(Self::graphical_profiles_to_datablocks(profiles));

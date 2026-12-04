@@ -420,7 +420,7 @@ impl From<ErrorCode> for tonic::Status {
                 // To distinguish from that, we use Code::Unknown here
                 tonic::Status::with_details(
                     tonic::Code::Unknown,
-                    serialized_error.message.clone(),
+                    serialized_error.message,
                     serialized_error_json.into(),
                 )
             }

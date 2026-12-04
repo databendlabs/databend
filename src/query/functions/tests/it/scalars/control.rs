@@ -81,7 +81,7 @@ fn test_if_accepts_non_strict_decimal_columns() {
             } else {
                 vec![condition, zero, value]
             };
-            let expr = check_function(None, "if", &[], &args, &BUILTIN_FUNCTIONS).unwrap();
+            let expr = check_function(None, "if", &[], args, &BUILTIN_FUNCTIONS).unwrap();
             let ctx = FunctionContext::default();
             let result = Evaluator::new(&block, &ctx, &BUILTIN_FUNCTIONS)
                 .run(&expr)
@@ -142,12 +142,12 @@ fn test_if_accepts_nested_non_strict_decimal_columns() {
             then_column.clone(),
             else_column.clone(),
         ]);
-        let args = [
+        let args = vec![
             column_ref(0, DataType::Boolean),
             column_ref(1, data_type.clone()),
             column_ref(2, data_type.clone()),
         ];
-        let expr = check_function(None, "if", &[], &args, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = check_function(None, "if", &[], args, &BUILTIN_FUNCTIONS).unwrap();
         let ctx = FunctionContext::default();
         let result = Evaluator::new(&block, &ctx, &BUILTIN_FUNCTIONS)
             .run(&expr)
@@ -232,7 +232,7 @@ fn test_if_with_opaque_result() {
             ),
         ];
         for (args, then_expected, else_expected) in cases {
-            let expr = check_function(None, "if", &[], &args, &BUILTIN_FUNCTIONS).unwrap();
+            let expr = check_function(None, "if", &[], args, &BUILTIN_FUNCTIONS).unwrap();
             let ctx = FunctionContext::default();
             let result = Evaluator::new(&block, &ctx, &BUILTIN_FUNCTIONS)
                 .run(&expr)

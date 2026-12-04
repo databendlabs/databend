@@ -13,21 +13,21 @@
 // limitations under the License.
 
 use std::fmt::Debug;
+use std::sync::OnceLock;
 
-use once_cell::sync::OnceCell;
 use state::TypeMap;
 
 /// SINGLETON_TYPE is the global singleton type.
-static SINGLETON_TYPE: OnceCell<SingletonType> = OnceCell::new();
+static SINGLETON_TYPE: OnceLock<SingletonType> = OnceLock::new();
 
 /// GLOBAL is a static type that holding all global data.
-static GLOBAL: OnceCell<TypeMap![Send + Sync]> = OnceCell::new();
+static GLOBAL: OnceLock<TypeMap![Send + Sync]> = OnceLock::new();
 
 #[cfg(debug_assertions)]
 /// LOCAL is a static type that holding all global data only for local tests.
-static LOCAL: OnceCell<
+static LOCAL: OnceLock<
     parking_lot::RwLock<std::collections::HashMap<String, TypeMap![Send + Sync]>>,
-> = OnceCell::new();
+> = OnceLock::new();
 
 /// Singleton is a wrapper enum for `Container![Send + Sync]`.
 ///

@@ -233,7 +233,7 @@ impl Binder {
                     })],
                     return_type: Box::new(binding.data_type.wrap_nullable()),
                     sort_descs: vec![],
-                    display_name: display_name.clone(),
+                    display_name,
                 }
                 .into();
 

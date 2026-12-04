@@ -20,7 +20,6 @@ databend-common-users = { workspace = true }
 itertools = { workspace = true }
 log = { workspace = true }
 num_cpus = { workspace = true }
-once_cell = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]

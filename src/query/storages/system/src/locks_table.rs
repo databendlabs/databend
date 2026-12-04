@@ -127,7 +127,7 @@ impl AsyncSystemTable for LocksTable {
             for info in lock_infos {
                 lock_table_id.push(info.table_id);
                 lock_revision.push(info.revision);
-                lock_type.push(info.meta.lock_type.to_string().clone());
+                lock_type.push(info.meta.lock_type.to_string());
                 if info.meta.acquired_on.is_some() {
                     lock_status.push("HOLDING");
                 } else {

@@ -71,6 +71,7 @@ async fn apply_block_pruning(
     let segment_locs = create_segment_location_vector(segment_locs, None);
     FusePruner::create(
         &ctx,
+        Default::default(),
         op,
         schema,
         push_down,
@@ -301,6 +302,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
             let segment_locs = create_segment_location_vector(snapshot.segments.clone(), None);
             let mut blocks = FusePruner::create(
                 &ctx,
+                fuse_table.file_owner(),
                 fuse_table.get_operator(),
                 table.get_table_info().schema(),
                 &push_down,
@@ -357,6 +359,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
         let pruner = FusePruner::create(
             &ctx,
+            fuse_table.file_owner(),
             fuse_table.get_operator(),
             table.get_table_info().schema(),
             &bloom_filter,

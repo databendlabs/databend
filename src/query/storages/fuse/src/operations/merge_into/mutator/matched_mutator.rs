@@ -58,6 +58,7 @@ use crate::io::BlockWriter;
 use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
+use crate::io::TableFileOwner;
 use crate::io::WriteSettings;
 use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
@@ -281,6 +282,7 @@ impl PreparedMatchedMutation {
 
 pub struct MatchedAggregatorConfig {
     ctx: Arc<dyn TableContext>,
+    file_owner: Arc<TableFileOwner>,
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
     aggregation_ctx: Arc<AggregationContext>,
@@ -297,8 +299,10 @@ impl MatchedAggregatorConfig {
         let segment_reader =
             SegmentInfoReader::new(data_accessor.clone(), target_table_schema.clone());
         let projection = Projection::Columns((0..target_table_schema.num_fields()).collect_vec());
+        let file_owner = table.file_owner();
         let block_reader = BlockReader::create(
             ctx.clone(),
+            file_owner.clone(),
             data_accessor,
             target_table_schema.clone(),
             projection,
@@ -316,6 +320,7 @@ impl MatchedAggregatorConfig {
             None
         };
         Ok(Self {
+            file_owner,
             segment_cache: FuseCaches::instance()
                 .segments
                 .with_policy(ctx.cache_policy()),
@@ -461,7 +466,7 @@ impl MatchedAggregator {
 
         for segment_idx in segment_indexes {
             if let Entry::Vacant(entry) = segment_infos.entry(segment_idx) {
-                let (path, ver) = self.segment_locations.get(&segment_idx).ok_or_else(|| {
+                let location = self.segment_locations.get(&segment_idx).ok_or_else(|| {
                     ErrorCode::Internal(format!(
                         "unexpected, segment (idx {}) not found, during applying mutation log",
                         segment_idx
@@ -470,7 +475,11 @@ impl MatchedAggregator {
                 let compact_segment_info = self
                     .config
                     .segment_cache
-                    .get(&self.config.segment_reader, (path.clone(), *ver))
+                    .get_for_table(
+                        &self.config.file_owner,
+                        &self.config.segment_reader,
+                        location,
+                    )
                     .await?;
                 entry.insert(compact_segment_info.try_into()?);
             }

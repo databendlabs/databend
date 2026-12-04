@@ -296,7 +296,7 @@ pub(crate) fn create_state_null_result_function(
     state_version: u64,
 ) -> Result<AggregateCallRef> {
     let (data_type, result) = call_metadata.null_argument_result.value();
-    let serde_item = StateSerdeItem::DataType(data_type.clone());
+    let serde_item = StateSerdeItem::DataType(data_type);
     let physical_type = StateSerdeType::new(vec![serde_item.clone()]).data_type();
     let function_name = request
         .name

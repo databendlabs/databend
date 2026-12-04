@@ -124,13 +124,13 @@ impl<SP: SpawnApi> HttpService<SP> {
                     async move { Self::status_handler(mh, &version).await }
                 }))
             })
-            .at("/v1/metrics", {
-                let mh = mh.clone();
+            .at(
+                "/v1/metrics",
                 get(poem::endpoint::make(move |_req: Request| {
                     let mh = mh.clone();
                     async move { Self::metrics_handler(mh).await }
-                }))
-            })
+                })),
+            )
             .at("/debug/home", get(debug_home_handler))
             .at("/debug/pprof/profile", get(debug_pprof_handler));
 

@@ -38,7 +38,7 @@ use databend_common_expression_test_support::parse_raw_expr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 fn builtin_call(name: &str, args: &[Expr<usize>]) -> Expr<usize> {
-    type_check::check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
+    type_check::check_function(None, name, &[], args.to_vec(), &BUILTIN_FUNCTIONS).unwrap()
 }
 
 fn uint8_domain(min: u8, max: u8) -> Domain {
@@ -305,7 +305,7 @@ fn test_eval_constant_rule() {
     let columns = [("a", DataType::Number(NumberDataType::UInt8))];
     let eval = |text: &str| {
         let raw_expr = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         FoldRules::eval_constant(&FunctionContext::default(), &BUILTIN_FUNCTIONS, &expr)
     };
 

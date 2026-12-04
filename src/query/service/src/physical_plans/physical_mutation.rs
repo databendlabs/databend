@@ -54,7 +54,6 @@ use databend_common_sql::ColumnSet;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::Visibility;
 use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::binder::MutationType;
@@ -62,6 +61,7 @@ use databend_common_sql::binder::wrap_cast;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::optimizer::ir::PExpr;
+use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::parse_computed_field_index_expr;
 use databend_common_sql::plans::BoundColumnRef;
 use databend_common_sql::plans::ConstantExpr;
@@ -83,6 +83,7 @@ use crate::physical_plans::Exchange;
 use crate::physical_plans::MutationManipulate;
 use crate::physical_plans::MutationOrganize;
 use crate::physical_plans::MutationSplit;
+use crate::physical_plans::PartialUpdateWrite;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::RowFetch;
 use crate::physical_plans::format::MutationFormatter;
@@ -95,6 +96,99 @@ use crate::sessions::TableContext;
 
 // The predicate column symbol should not conflict with update expr column bindings.
 pub const PREDICATE_COLUMN_INDEX: Symbol = Symbol::DUMMY_COLUMN;
+
+/// A Direct UPDATE that writes only the columns it changes, into a new column group file of
+/// each block it changes.
+struct PartialUpdate {
+    /// The fields of `schema_with_stream()` the UPDATE writes, sorted: the SET columns and the
+    /// stream columns.
+    fields: Vec<FieldIndex>,
+    /// The columns of `fields`.
+    written_columns: ColumnSet,
+    /// Also writes each changed block whole, so that older binaries can read the table. See
+    /// the setting `enable_partial_update_dual_write`.
+    dual_write: bool,
+}
+
+impl PartialUpdate {
+    /// `None` if the UPDATE rewrites whole blocks: the table does not set
+    /// `enable_partial_update`, the table uses what a partial UPDATE does not maintain, or the
+    /// UPDATE writes every column or a cluster key column.
+    ///
+    /// A partial UPDATE does not maintain table indexes (Bloom filters excepted), computed
+    /// columns, virtual columns, PARTITION BY statistics or column-oriented segments.
+    fn try_create(
+        ctx: Arc<dyn TableContext>,
+        table: &dyn Table,
+        bind_context: &BindContext,
+        database: Option<&str>,
+        table_name: &str,
+        update_list: &HashMap<FieldIndex, ScalarExpr>,
+    ) -> Result<Option<Self>> {
+        let Ok(fuse_table) = FuseTable::try_from_table(table) else {
+            return Ok(None);
+        };
+        if !fuse_table.enable_partial_update() || update_list.is_empty() {
+            return Ok(None);
+        }
+        if !fuse_table.get_table_info().meta.indexes.is_empty()
+            || fuse_table
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.computed_expr().is_some())
+            || fuse_table.enable_virtual_column()
+            || fuse_table.partition_key_id().is_some()
+            || fuse_table.is_column_oriented()
+        {
+            return Ok(None);
+        }
+        let schema = fuse_table.schema_with_stream();
+        let mut fields = update_list.keys().copied().collect::<BTreeSet<_>>();
+        for stream_column in fuse_table.stream_columns() {
+            fields.insert(schema.index_of(stream_column.column_name())?);
+        }
+        if fields.len() >= fuse_table.all_column_indices().len() {
+            return Ok(None);
+        }
+        if let Some(cluster_keys) = fuse_table.resolve_cluster_keys() {
+            let cluster_keys =
+                parse_cluster_keys(ctx.clone(), Arc::new(fuse_table.clone()), cluster_keys)?
+                    .into_keys();
+            if cluster_keys
+                .iter()
+                .any(|key| key.column_refs().keys().any(|index| fields.contains(index)))
+            {
+                return Ok(None);
+            }
+        }
+
+        let mut written_columns = ColumnSet::new();
+        for index in &fields {
+            let name = schema.field(*index).name();
+            let Some(binding) = bind_context.columns.iter().find(|binding| {
+                BindContext::match_column_binding(database, Some(table_name), name, binding)
+            }) else {
+                return Ok(None);
+            };
+            written_columns.insert(binding.index);
+        }
+        Ok(Some(PartialUpdate {
+            fields: fields.into_iter().collect(),
+            written_columns,
+            dual_write: ctx.get_settings().get_enable_partial_update_dual_write()?,
+        }))
+    }
+
+    fn into_write(self) -> PartialUpdateWrite {
+        let fields = self.fields;
+        if self.dual_write {
+            PartialUpdateWrite::DualWrite { fields }
+        } else {
+            PartialUpdateWrite::ColumnGroup { fields }
+        }
+    }
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mutation {
@@ -300,6 +394,46 @@ impl PhysicalPlanBuilder {
             ..
         } = mutation;
 
+        let table = self
+            .ctx
+            .get_table(catalog_name, database_name, table_name)
+            .await?;
+        let (target_database, target_table_name) = match table_name_alias {
+            None => (Some(database_name.as_str()), table_name.clone()),
+            Some(table_name_alias) => (None, table_name_alias.to_lowercase()),
+        };
+        let partial_update = match (strategy, &matched_evaluators[..]) {
+            (MutationStrategy::Direct, [evaluator]) => match &evaluator.update {
+                Some(update_list) => PartialUpdate::try_create(
+                    self.ctx.clone(),
+                    table.as_ref(),
+                    bind_context,
+                    target_database,
+                    &target_table_name,
+                    update_list,
+                )?,
+                None => None,
+            },
+            _ => None,
+        };
+        // A dual-write UPDATE reads every column, to write whole blocks.
+        let reads_only_used_columns = partial_update
+            .as_ref()
+            .is_some_and(|partial_update| !partial_update.dual_write);
+        if let Some(partial_update) = partial_update.as_ref().filter(|_| reads_only_used_columns) {
+            // The mutation source reads only the columns the UPDATE reads or writes.
+            required = partial_update.written_columns.clone();
+            for update_scalar in matched_evaluators[0].update.iter().flat_map(|u| u.values()) {
+                update_scalar.collect_used_columns(&mut required);
+            }
+            for filter_value in direct_filter {
+                filter_value.collect_used_columns(&mut required);
+            }
+        }
+        if let Some(mutation_build_info) = self.mutation_build_info.as_mut() {
+            mutation_build_info.partial_update = reads_only_used_columns;
+        }
+
         let mut maybe_udfs = BTreeSet::new();
         for matched_evaluator in matched_evaluators {
             if let Some(condition) = &matched_evaluator.condition {
@@ -339,10 +473,6 @@ impl PhysicalPlanBuilder {
             return Ok(plan);
         }
 
-        let table = self
-            .ctx
-            .get_table(catalog_name, database_name, table_name)
-            .await?;
         let table_info = table.get_table_info();
         let table_name = table_name.clone();
 
@@ -373,12 +503,15 @@ impl PhysicalPlanBuilder {
             // MutationStrategy::Direct: If the mutation filter is a simple expression,
             // we use MutationSource to execute the mutation directly.
             let mut field_id_to_schema_index = HashMap::new();
+            let partial_update = partial_update.map(PartialUpdate::into_write);
+            // A table that takes partial updates has no computed columns.
+            let takes_partial_update = partial_update.is_some();
+            let only_fields = match &partial_update {
+                Some(PartialUpdateWrite::ColumnGroup { fields }) => Some(fields.as_slice()),
+                _ => None,
+            };
             let (mutation_expr, computed_expr, mutation_kind) =
                 if let Some(update_list) = &matched_evaluators[0].update {
-                    let (database, table_name) = match table_name_alias {
-                        None => (Some(database_name.as_str()), table_name.clone()),
-                        Some(table_name_alias) => (None, table_name_alias.to_lowercase()),
-                    };
                     let mutation_expr = mutation_update_expr(
                         self.ctx.clone(),
                         bind_context,
@@ -386,28 +519,33 @@ impl PhysicalPlanBuilder {
                         table.schema_with_stream().into(),
                         mutation_input_schema.clone(),
                         *predicate_column_index,
-                        database,
-                        &table_name,
+                        target_database,
+                        &target_table_name,
                     )?;
 
                     build_field_id_to_schema_index(
-                        database,
-                        &table_name,
+                        target_database,
+                        &target_table_name,
                         bind_context,
                         table.schema_with_stream(),
                         mutation_input_schema.clone(),
+                        only_fields,
                         &mut field_id_to_schema_index,
                     );
 
-                    let computed_expr = generate_stored_computed_list(
-                        self.ctx.clone(),
-                        bind_context,
-                        Arc::new(table.schema().into()),
-                        mutation_input_schema.clone(),
-                        database,
-                        &table_name,
-                        update_list,
-                    )?;
+                    let computed_expr = if takes_partial_update {
+                        vec![]
+                    } else {
+                        generate_stored_computed_list(
+                            self.ctx.clone(),
+                            bind_context,
+                            Arc::new(table.schema().into()),
+                            mutation_input_schema.clone(),
+                            target_database,
+                            &target_table_name,
+                            update_list,
+                        )?
+                    };
 
                     (
                         Some(mutation_expr),
@@ -430,6 +568,7 @@ impl PhysicalPlanBuilder {
                 has_filter_column: predicate_column_index.is_some(),
                 table_meta_timestamps: mutation_build_info.table_meta_timestamps,
                 udf_col_num,
+                partial_update,
             });
 
             if *distributed {
@@ -507,7 +646,7 @@ impl PhysicalPlanBuilder {
                 metadata.clone(),
                 mutation_input_schema.clone(),
                 strategy.clone(),
-                lazy_columns.clone(),
+                lazy_columns,
                 *target_table_index,
                 row_id_offset,
             );
@@ -634,7 +773,7 @@ impl PhysicalPlanBuilder {
             strategy: strategy.clone(),
             row_id_idx: row_id_offset,
             can_try_update_column_only: *can_try_update_column_only,
-            unmatched_schema: mutation_input_schema.clone(),
+            unmatched_schema: mutation_input_schema,
             meta: PhysicalPlanMeta::new("MutationManipulate"),
             target_table_index: *target_table_index,
         });
@@ -657,7 +796,7 @@ impl PhysicalPlanBuilder {
             input: plan,
             table_info: table_info.clone(),
             unmatched,
-            segments: segments.clone(),
+            segments,
             distributed: *distributed,
             strategy: strategy.clone(),
             target_table_index: *target_table_index,
@@ -709,9 +848,7 @@ impl PhysicalPlanBuilder {
         scalar_expr: &ScalarExpr,
         schema: DataSchemaRef,
     ) -> Result<RemoteExpr> {
-        let scalar_expr = scalar_expr
-            .type_check(schema.as_ref())?
-            .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+        let scalar_expr = scalar_expr.type_check_in(schema.as_ref())?;
         let (filer, _) = ConstantFolder::fold(
             Cow::Owned(scalar_expr),
             &self.ctx.get_function_context().unwrap(),
@@ -745,20 +882,18 @@ pub fn build_block_id_shuffle_exchange(
     }
     let row_id_column = row_id_column.ok_or_else(|| ErrorCode::Internal("It's a bug"))?;
 
-    let row_id_expr = row_id_column
-        .type_check(mutation_input_schema.as_ref())?
-        .project_column_ref(|index| mutation_input_schema.index_of(&index.to_string()))?;
+    let row_id_expr = row_id_column.type_check_in(mutation_input_schema.as_ref())?;
 
     let block_id_shuffle_key = check_function(
         None,
         "bit_and",
         &[],
-        &[
+        vec![
             check_function(
                 None,
                 "bit_shift_right",
                 &[],
-                &[
+                vec![
                     row_id_expr,
                     Expr::Constant(Constant {
                         span: None,
@@ -907,10 +1042,11 @@ pub fn generate_update_list(
                 }
 
                 let right = right.ok_or_else(|| {
-                    ErrorCode::Internal(
-                        format!("Can not find column {} in table {}", field.name(), table)
-                            .to_string(),
-                    )
+                    ErrorCode::Internal(format!(
+                        "Can not find column {} in table {}",
+                        field.name(),
+                        table
+                    ))
                 })?;
 
                 // If right is nullable, left must also be wrapped in nullable to ensure both have the same type.
@@ -929,17 +1065,13 @@ pub fn generate_update_list(
                 // change into nullable, so we need to cast this. but we will do cast after all matched clauses,please
                 // see `cast_data_type_for_merge()`.
 
-                ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "if".to_string(),
-                    params: vec![],
-                    arguments: vec![predicate.clone(), left, right],
-                    return_type: Box::new(target_type),
-                })
+                ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                    predicate.clone(),
+                    left,
+                    right,
+                ])?)
             };
-            let expr = scalar
-                .as_expr()?
-                .project_column_ref(|col| Ok(col.index.to_string()))?;
+            let expr = scalar.as_expr_with(&|col| col.index.to_string())?;
             let (expr, _) = ConstantFolder::fold(
                 Cow::Owned(expr),
                 &ctx.get_function_context()?,
@@ -1003,9 +1135,11 @@ pub fn mutation_update_expr(
                 }
             }
             let right = right.ok_or_else(|| {
-                ErrorCode::Internal(
-                    format!("Can not find column {} in table {}", field.name(), table).to_string(),
-                )
+                ErrorCode::Internal(format!(
+                    "Can not find column {} in table {}",
+                    field.name(),
+                    table
+                ))
             })?;
 
             // If right is nullable, left must also be wrapped in nullable to ensure both have the same type.
@@ -1020,16 +1154,13 @@ pub fn mutation_update_expr(
                 scalar.clone()
             };
 
-            let scalar = ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "if".to_string(),
-                params: vec![],
-                arguments: vec![predicate.clone(), left, right],
-                return_type: Box::new(target_type),
-            });
-            let expr = scalar
-                .type_check(input_schema.as_ref())?
-                .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
+            let scalar =
+                ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                    predicate.clone(),
+                    left,
+                    right,
+                ])?);
+            let expr = scalar.type_check_in(input_schema.as_ref())?;
             let (expr, _) = ConstantFolder::fold(
                 Cow::Owned(expr),
                 &ctx.get_function_context()?,
@@ -1099,10 +1230,13 @@ fn build_field_id_to_schema_index(
     bind_context: &BindContext,
     table_schema_with_stream: Arc<TableSchema>,
     mutation_input_schema: Arc<DataSchema>,
+    only_fields: Option<&[FieldIndex]>,
     field_id_to_schema_index: &mut HashMap<usize, usize>,
 ) {
     for (field_id, field) in table_schema_with_stream.fields().iter().enumerate() {
-        if matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))) {
+        if matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+            || only_fields.is_some_and(|fields| !fields.contains(&field_id))
+        {
             continue;
         }
         for column_binding in bind_context.columns.iter() {
