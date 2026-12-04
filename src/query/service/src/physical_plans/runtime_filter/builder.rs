@@ -497,7 +497,6 @@ mod tests {
     use databend_common_expression::Expr;
     use databend_common_expression::FunctionContext;
     use databend_common_expression::LambdaFunctionCall;
-    use databend_common_expression::RemoteExpr;
     use databend_common_expression::Scalar;
     use databend_common_expression::type_check::check_cast;
     use databend_common_expression::type_check::check_function;
@@ -558,7 +557,7 @@ mod tests {
             None,
             "plus",
             &[],
-            &[column("a", int32_type.clone()), int32(10)],
+            vec![column("a", int32_type.clone()), int32(10)],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -568,7 +567,7 @@ mod tests {
             None,
             "plus",
             &[],
-            &[
+            vec![
                 column("a", int32_type.clone()),
                 column("a", int32_type.clone()),
             ],
@@ -581,7 +580,7 @@ mod tests {
             None,
             "replace",
             &[],
-            &[column("s", DataType::String), string("a"), string("b")],
+            vec![column("s", DataType::String), string("a"), string("b")],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -617,7 +616,7 @@ mod tests {
             None,
             "plus",
             &[],
-            &[
+            vec![
                 column("a", int32_type.clone()),
                 column("b", int32_type.clone()),
             ],
@@ -630,7 +629,7 @@ mod tests {
             None,
             "divide",
             &[],
-            &[column("a", int32_type), int32(1)],
+            vec![column("a", int32_type), int32(1)],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -640,7 +639,7 @@ mod tests {
             None,
             "rand",
             &[],
-            &[column("a", DataType::Number(NumberDataType::UInt64))],
+            vec![column("a", DataType::Number(NumberDataType::UInt64))],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -650,7 +649,7 @@ mod tests {
             None,
             "generate_series",
             &[],
-            &[
+            vec![
                 column("a", DataType::Number(NumberDataType::Int64)),
                 int32(10),
             ],
@@ -663,11 +662,11 @@ mod tests {
             span: None,
             name: "test_lambda".to_string(),
             args: vec![column("a", DataType::Number(NumberDataType::Int64))],
-            lambda_expr: Box::new(RemoteExpr::Constant {
+            lambda_expr: Box::new(Expr::Constant(Constant {
                 span: None,
                 scalar: Scalar::Number(NumberScalar::Int32(1)),
                 data_type: DataType::Number(NumberDataType::Int32),
-            }),
+            })),
             lambda_display: "x -> 1".to_string(),
             return_type: DataType::Number(NumberDataType::Int64),
         });

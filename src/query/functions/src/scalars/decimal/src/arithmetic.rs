@@ -277,7 +277,7 @@ pub fn register_decimal_minus(registry: &mut FunctionRegistry) {
             let signature = FunctionSignature {
                 name: "minus".to_string(),
                 args_type: vec![arg_type.clone()],
-                return_type: arg_type.clone(),
+                return_type: arg_type,
             };
 
             Some(Arc::new(Function::with_passthrough_nullable(

@@ -141,7 +141,7 @@ where
                         }
                         new_table_meta
                             .column_mask_policy_columns_ids
-                            .insert(*column_id, policy_map.clone());
+                            .insert(*column_id, policy_map);
                     }
                 }
                 SetSecurityPolicyAction::Unset(column_id) => {

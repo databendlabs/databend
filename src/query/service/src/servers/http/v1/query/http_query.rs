@@ -491,10 +491,9 @@ impl HttpSessionConf {
                 session.set_current_role_checked(role).await?;
             }
         }
-        // if the secondary_roles are None (which is the common case), it will not send any rpc on validation.
-        session
-            .set_secondary_roles_checked(self.secondary_roles.clone())
-            .await?;
+        // Keep the client's list even if some roles were revoked since it was set: only the roles
+        // still available take effect, and a re-granted role takes effect again.
+        session.set_secondary_roles_unchecked(self.secondary_roles.clone());
         if let Some(state) = &self.internal {
             if !state.variables.is_empty() {
                 session.set_all_variables(state.get_variables()?)
@@ -799,7 +798,7 @@ impl HttpQuery {
                 is_drained: false,
                 is_polling: true,
             })),
-            temp_tbl_mgr: session.temp_tbl_mgr().clone(),
+            temp_tbl_mgr: session.temp_tbl_mgr(),
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
             is_txn_mgr_saved: Default::default(),

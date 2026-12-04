@@ -14,6 +14,7 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fmt::Write;
 
 use databend_common_ast::Span;
@@ -53,7 +54,7 @@ const MAX_FUNCTION_MISMATCH_HINT_CANDIDATES: usize = 10;
 
 #[recursive::recursive]
 pub fn check<Index: ColumnIndex>(
-    expr: &RawExpr<Index>,
+    expr: RawExpr<Index>,
     fn_registry: &FunctionRegistry,
 ) -> Result<Expr<Index>> {
     match expr {
@@ -61,25 +62,25 @@ pub fn check<Index: ColumnIndex>(
             span,
             scalar,
             data_type,
-        } => Ok(Constant {
-            span: *span,
-            scalar: scalar.clone(),
-            data_type: data_type
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|| scalar.as_ref().infer_data_type()),
+        } => {
+            let data_type = data_type.unwrap_or_else(|| scalar.as_ref().infer_data_type());
+            Ok(Constant {
+                span,
+                scalar,
+                data_type,
+            }
+            .into())
         }
-        .into()),
         RawExpr::ColumnRef {
             span,
             id,
             data_type,
             display_name,
         } => Ok(ColumnRef {
-            span: *span,
-            id: id.clone(),
-            data_type: data_type.clone(),
-            display_name: display_name.clone(),
+            span,
+            id,
+            data_type,
+            display_name,
         }
         .into()),
         RawExpr::Cast {
@@ -88,8 +89,8 @@ pub fn check<Index: ColumnIndex>(
             expr,
             dest_type,
         } => {
-            let expr = check(expr, fn_registry)?;
-            check_cast(*span, *is_try, expr, dest_type, fn_registry)
+            let expr = check(*expr, fn_registry)?;
+            check_cast(span, is_try, expr, &dest_type, fn_registry)
         }
         RawExpr::FunctionCall {
             span,
@@ -98,48 +99,13 @@ pub fn check<Index: ColumnIndex>(
             params,
         } => {
             let mut args_expr: Vec<_> = args
-                .iter()
+                .into_iter()
                 .map(|arg| check(arg, fn_registry))
                 .try_collect()?;
-
-            // https://github.com/datafuselabs/databend/issues/11541
-            // c:int16 = 12456 will be resolve as `to_int32(c) == to_int32(12456)`
-            // This may hurt the bloom filter, we should try cast to literal as the datatype of column
-            if name == "eq" && args_expr.len() == 2 {
-                match args_expr.as_mut_slice() {
-                    [
-                        e,
-                        Expr::Constant(Constant {
-                            span,
-                            scalar,
-                            data_type,
-                        }),
-                    ]
-                    | [
-                        Expr::Constant(Constant {
-                            span,
-                            scalar,
-                            data_type,
-                        }),
-                        e,
-                    ] => {
-                        let src_ty = data_type.remove_nullable();
-                        let dest_ty = e.data_type().remove_nullable();
-
-                        if dest_ty.is_integer() && src_ty.is_integer() {
-                            if let Ok(casted_scalar) =
-                                cast_scalar(*span, scalar.clone(), &dest_ty, fn_registry)
-                            {
-                                *scalar = casted_scalar;
-                                *data_type = scalar.as_ref().infer_data_type();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+            if name == "eq" {
+                cast_integer_literal_to_operand(&mut args_expr, fn_registry);
             }
-
-            check_function(*span, name, params, &args_expr, fn_registry)
+            check_function(span, &name, &params, args_expr, fn_registry)
         }
         RawExpr::LambdaFunctionCall {
             span,
@@ -150,20 +116,49 @@ pub fn check<Index: ColumnIndex>(
             return_type,
         } => {
             let args: Vec<_> = args
-                .iter()
+                .into_iter()
                 .map(|arg| check(arg, fn_registry))
                 .try_collect()?;
 
             Ok(LambdaFunctionCall {
-                span: *span,
-                name: name.clone(),
+                span,
+                name,
                 args,
-                lambda_expr: lambda_expr.clone(),
-                lambda_display: lambda_display.clone(),
-                return_type: return_type.clone(),
+                lambda_expr: Box::new(lambda_expr.as_expr(fn_registry)),
+                lambda_display,
+                return_type,
             }
             .into())
         }
+    }
+}
+
+/// In `eq` of an integer expression and an integer literal, cast the literal to the
+/// type of the expression where it fits, so that `c = 12456` of an Int16 `c` compares
+/// Int16 values instead of casting `c` to Int32, which bloom filters on `c` cannot use.
+/// See https://github.com/datafuselabs/databend/issues/11541.
+fn cast_integer_literal_to_operand<Index: ColumnIndex>(
+    args: &mut [Expr<Index>],
+    fn_registry: &FunctionRegistry,
+) {
+    let (operand, literal) = match args {
+        [operand, Expr::Constant(literal)] | [Expr::Constant(literal), operand] => {
+            (operand, literal)
+        }
+        _ => return,
+    };
+    let operand_type = operand.data_type().remove_nullable();
+    if !operand_type.is_integer() || !literal.data_type.remove_nullable().is_integer() {
+        return;
+    }
+    if let Ok(scalar) = cast_scalar(
+        literal.span,
+        literal.scalar.clone(),
+        &operand_type,
+        fn_registry,
+    ) {
+        literal.data_type = scalar.as_ref().infer_data_type();
+        literal.scalar = scalar;
     }
 }
 
@@ -174,18 +169,29 @@ pub fn check_cast<Index: ColumnIndex>(
     dest_type: &DataType,
     fn_registry: &FunctionRegistry,
 ) -> Result<Expr<Index>> {
+    let dest_type = cast_type(span, is_try, expr.data_type(), dest_type, fn_registry)?;
+    Ok(cast_to(span, is_try, expr, dest_type))
+}
+
+/// The type that `check_cast` casts a value of `src_type` to, or `None` if it keeps the
+/// value. It depends on the types alone.
+fn cast_type(
+    span: Span,
+    is_try: bool,
+    src_type: &DataType,
+    dest_type: &DataType,
+    fn_registry: &FunctionRegistry,
+) -> Result<Option<DataType>> {
     let wrapped_dest_type = if is_try {
         wrap_nullable_for_try_cast(span, dest_type)?
     } else {
         dest_type.clone()
     };
 
-    if expr.data_type() == &DataType::String
-        && dest_type.remove_nullable() == DataType::StageLocation
-    {
-        return Ok(expr);
+    if src_type == &DataType::String && dest_type.remove_nullable() == DataType::StageLocation {
+        return Ok(None);
     }
-    let source_aggregate_state = match expr.data_type().remove_nullable() {
+    let source_aggregate_state = match src_type.remove_nullable() {
         DataType::AggregateState(state) => Some(state),
         _ => None,
     };
@@ -207,23 +213,33 @@ pub fn check_cast<Index: ColumnIndex>(
     }
     // A cast type checks when it has a plan, and needs no node when its value already has the
     // layout of the destination.
-    let Some(plan) = resolve_cast_plan(expr.data_type(), &wrapped_dest_type, fn_registry) else {
+    let Some(plan) = resolve_cast_plan(src_type, &wrapped_dest_type, fn_registry) else {
         return Err(ErrorCode::BadArguments(format!(
-            "unable to cast type `{}` to type `{}`",
-            expr.data_type(),
-            dest_type,
+            "unable to cast type `{src_type}` to type `{dest_type}`",
         ))
         .set_span(span));
     };
     if matches!(plan.step, CastStep::Identity) {
-        return Ok(expr);
+        return Ok(None);
     }
-    Ok(Expr::Cast(Cast {
-        span,
-        is_try,
-        expr: Box::new(expr),
-        dest_type: wrapped_dest_type,
-    }))
+    Ok(Some(wrapped_dest_type))
+}
+
+fn cast_to<Index: ColumnIndex>(
+    span: Span,
+    is_try: bool,
+    expr: Expr<Index>,
+    dest_type: Option<DataType>,
+) -> Expr<Index> {
+    match dest_type {
+        None => expr,
+        Some(dest_type) => Expr::Cast(Cast {
+            span,
+            is_try,
+            expr: Box::new(expr),
+            dest_type,
+        }),
+    }
 }
 
 /// The destination type of `TRY_CAST` to `ty`: nullable, with nullable array elements and tuple
@@ -316,14 +332,14 @@ pub fn check_function<Index: ColumnIndex>(
     span: Span,
     name: &str,
     params: &[Scalar],
-    args: &[Expr<Index>],
+    args: Vec<Expr<Index>>,
     fn_registry: &FunctionRegistry,
 ) -> Result<Expr<Index>> {
     if let Some(original_fn_name) = fn_registry.aliases.get(name) {
         return check_function(span, original_fn_name, params, args, fn_registry);
     }
 
-    let candidates = fn_registry.search_candidates(name, params, args);
+    let candidates = fn_registry.search_candidates(name, params, &args);
 
     if candidates.is_empty() && !fn_registry.contains(name) {
         return Err(
@@ -341,7 +357,7 @@ pub fn check_function<Index: ColumnIndex>(
             id: Box::new(id),
             function,
             generics: vec![],
-            args: args.to_vec(),
+            args,
             return_type,
         }));
     }
@@ -350,60 +366,64 @@ pub fn check_function<Index: ColumnIndex>(
     let dynamic_cast_rules = fn_registry.get_dynamic_cast_rules(name);
 
     let mut fail_reasons = SmallVec::<[_; 1]>::with_capacity(candidates.len());
-    let mut checked_candidates = vec![];
-    let need_sort = candidates.len() > 1 && args.iter().any(|arg| !arg.contains_column_ref());
-    let args_with_column = need_sort.then(|| {
-        args.iter()
-            .map(Expr::contains_column_ref)
-            .collect::<Vec<_>>()
-    });
-    for (seq, (id, func)) in candidates.iter().enumerate() {
-        match try_check_function(
-            args,
+    // The first matching candidate is taken, unless some argument is free of columns:
+    // then the candidate that leaves the fewest columns under a cast wins, the first
+    // of them on a tie, so that a constant is cast rather than a column.
+    let args_with_column =
+        (candidates.len() > 1 && args.iter().any(|arg| !arg.contains_column_ref())).then(|| {
+            args.iter()
+                .map(Expr::contains_column_ref)
+                .collect::<Vec<_>>()
+        });
+    let mut chosen: Option<(usize, usize, CheckedSignature)> = None;
+    for (seq, (_, func)) in candidates.iter().enumerate() {
+        let checked = match try_check_function(
+            &args,
             &func.signature,
             auto_cast_rules,
             &dynamic_cast_rules,
             fn_registry,
         ) {
-            Ok((args, return_type, generics)) => {
-                let score = if need_sort {
-                    args.iter()
-                        .zip(args_with_column.as_deref().unwrap().iter().copied())
-                        .map(|(expr, contains_column)| {
-                            // smaller score win
-                            if contains_column && expr.is_cast() {
-                                1
-                            } else {
-                                0
-                            }
-                        })
-                        .sum::<usize>()
-                } else {
-                    0
-                };
-                let expr = Expr::FunctionCall(FunctionCall {
-                    span,
-                    id: Box::new(id.clone()),
-                    function: func.clone(),
-                    generics,
-                    args,
-                    return_type,
-                });
-                if !need_sort {
-                    return Ok(expr);
-                }
-                checked_candidates.push((expr, score, seq));
+            Ok(checked) => checked,
+            Err(err) => {
+                fail_reasons.push(err);
+                continue;
             }
-            Err(err) => fail_reasons.push(err),
+        };
+        let Some(args_with_column) = &args_with_column else {
+            chosen = Some((0, seq, checked));
+            break;
+        };
+        let cast_columns = args
+            .iter()
+            .zip(&checked.arg_casts)
+            .zip(args_with_column)
+            .filter(|((arg, cast), contains_column)| {
+                **contains_column && (cast.dest_type.is_some() || arg.is_cast())
+            })
+            .count();
+        if chosen
+            .as_ref()
+            .is_none_or(|(fewest, ..)| cast_columns < *fewest)
+        {
+            chosen = Some((cast_columns, seq, checked));
         }
     }
 
-    if !checked_candidates.is_empty() {
-        checked_candidates.sort_by_key(|(_, score, seq)| std::cmp::Reverse((*score, *seq)));
-        return Ok(checked_candidates.pop().unwrap().0);
+    if let Some((_, seq, checked)) = chosen {
+        let (id, func) = &candidates[seq];
+        return Ok(Expr::FunctionCall(FunctionCall {
+            span,
+            id: Box::new(id.clone()),
+            function: func.clone(),
+            generics: checked.generics,
+            args: cast_args(args, checked.arg_casts).collect(),
+            return_type: checked.return_type,
+        }));
     }
 
-    let mut msg = format_no_matching_function_signature(name, params, args);
+    let mut msg =
+        format_no_matching_function_signature(name, params, args.iter().map(Expr::data_type));
 
     if !candidates.is_empty() {
         let candidates_sig: Vec<_> = candidates
@@ -508,14 +528,14 @@ pub fn check_nullable_arguments<Index: ColumnIndex>(
             &dynamic_cast_rules,
             fn_registry,
         ) {
-            Ok((args, return_type, generics)) => {
+            Ok(checked) => {
                 return Ok(FunctionCall {
                     span: call.span,
                     id: Box::new(id),
                     function,
-                    generics,
-                    args,
-                    return_type,
+                    generics: checked.generics,
+                    args: cast_args(args, checked.arg_casts).collect(),
+                    return_type: checked.return_type,
                 }
                 .into());
             }
@@ -527,14 +547,7 @@ pub fn check_nullable_arguments<Index: ColumnIndex>(
     Err(ErrorCode::SemanticError(format!(
         "{} does not take {}{}",
         call.function.signature,
-        format_function_signature_from_arg_types(
-            &name,
-            params,
-            &args_type
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        ),
+        format_function_signature(&name, params, args_type.iter()),
         reason.map_or(String::new(), |err| format!(": {}", err.message())),
     ))
     .set_span(call.span))
@@ -561,27 +574,15 @@ where
             })
         })
         .collect::<Vec<_>>();
-    Ok(check_function(span, name, params, &arguments, fn_registry)?.into_data_type())
+    Ok(check_function(span, name, params, arguments, fn_registry)?.into_data_type())
 }
 
-fn format_function_signature<Index: ColumnIndex>(
+fn format_function_signature(
     name: &str,
     params: &[Scalar],
-    args: &[Expr<Index>],
+    mut arg_types: impl Iterator<Item = impl Display>,
 ) -> String {
-    let args = args
-        .iter()
-        .map(|arg| arg.data_type().to_string())
-        .collect::<Vec<_>>();
-    format_function_signature_from_arg_types(name, params, &args)
-}
-
-fn format_function_signature_from_arg_types(
-    name: &str,
-    params: &[Scalar],
-    args: &[String],
-) -> String {
-    let args = args.iter().join(", ");
+    let args = arg_types.join(", ");
     if params.is_empty() {
         format!("{name}({args})")
     } else {
@@ -589,14 +590,14 @@ fn format_function_signature_from_arg_types(
     }
 }
 
-fn format_no_matching_function_signature<Index: ColumnIndex>(
+fn format_no_matching_function_signature(
     name: &str,
     params: &[Scalar],
-    args: &[Expr<Index>],
+    arg_types: impl Iterator<Item = impl Display>,
 ) -> String {
     format!(
         "no function matches signature `{}`, you might need to add explicit type casts.",
-        format_function_signature(name, params, args)
+        format_function_signature(name, params, arg_types)
     )
 }
 
@@ -621,7 +622,7 @@ pub fn format_function_argument_mismatch_hint<Index: ColumnIndex>(
     let dynamic_cast_rules = fn_registry.get_dynamic_cast_rules(name);
     let mut concrete_candidates_sig = Vec::new();
     for (_, func) in &candidates {
-        let Ok((checked_args, return_type, _)) = try_check_function(
+        let Ok(checked) = try_check_function(
             args,
             &func.signature,
             auto_cast_rules,
@@ -630,19 +631,27 @@ pub fn format_function_argument_mismatch_hint<Index: ColumnIndex>(
         ) else {
             continue;
         };
-
-        if checked_args == args {
+        if checked
+            .arg_casts
+            .iter()
+            .all(|cast| cast.dest_type.is_none())
+        {
             return None;
         }
 
+        let checked_arg_types = args
+            .iter()
+            .zip(&checked.arg_casts)
+            .map(|(arg, cast)| cast.dest_type.as_ref().unwrap_or(arg.data_type()));
         concrete_candidates_sig.push(format!(
             "{} :: {}",
-            format_function_signature(name, params, &checked_args),
-            return_type
+            format_function_signature(name, params, checked_arg_types),
+            checked.return_type
         ));
     }
 
-    let mut msg = format_no_matching_function_signature(name, params, args);
+    let mut msg =
+        format_no_matching_function_signature(name, params, args.iter().map(Expr::data_type));
 
     let candidates_sig = if concrete_candidates_sig.is_empty() {
         candidates
@@ -731,14 +740,24 @@ impl Substitution {
     }
 }
 
-#[allow(clippy::type_complexity)]
+pub struct ArgCast {
+    pub is_try: bool,
+    pub dest_type: Option<DataType>,
+}
+
+pub struct CheckedSignature {
+    pub arg_casts: Vec<ArgCast>,
+    pub return_type: DataType,
+    pub generics: Vec<DataType>,
+}
+
 pub fn try_check_function<Index: ColumnIndex>(
     args: &[Expr<Index>],
     sig: &FunctionSignature,
     auto_cast_rules: AutoCastRules,
     dynamic_cast_rules: &DynamicCastRules,
     fn_registry: &FunctionRegistry,
-) -> Result<(Vec<Expr<Index>>, DataType, Vec<DataType>)> {
+) -> Result<CheckedSignature> {
     let subst = try_unify_signature(
         args.iter().map(Expr::data_type),
         sig.args_type.iter(),
@@ -746,13 +765,14 @@ pub fn try_check_function<Index: ColumnIndex>(
         dynamic_cast_rules,
     )?;
 
-    let checked_args = args
+    let arg_casts = args
         .iter()
         .zip(&sig.args_type)
         .map(|(arg, sig_type)| {
             let sig_type = subst.apply(sig_type)?;
             let is_try = is_auto_try_cast(arg.data_type(), &sig_type);
-            check_cast(arg.span(), is_try, arg.clone(), &sig_type, fn_registry)
+            let dest_type = cast_type(arg.span(), is_try, arg.data_type(), &sig_type, fn_registry)?;
+            Ok(ArgCast { is_try, dest_type })
         })
         .collect::<Result<Vec<_>>>()?;
     let return_type = subst.apply(&sig.return_type)?;
@@ -776,7 +796,20 @@ pub fn try_check_function<Index: ColumnIndex>(
         })
         .unwrap_or_else(|| Ok(vec![]))?;
 
-    Ok((checked_args, return_type, generics))
+    Ok(CheckedSignature {
+        arg_casts,
+        return_type,
+        generics,
+    })
+}
+
+fn cast_args<Index: ColumnIndex>(
+    args: impl IntoIterator<Item = Expr<Index>>,
+    arg_casts: impl IntoIterator<Item = ArgCast>,
+) -> impl Iterator<Item = Expr<Index>> {
+    args.into_iter()
+        .zip(arg_casts)
+        .map(|(arg, ArgCast { is_try, dest_type })| cast_to(arg.span(), is_try, arg, dest_type))
 }
 
 pub fn try_unify_signature(
@@ -812,18 +845,15 @@ pub fn unify(
     dynamic_cast_rules: &DynamicCastRules,
 ) -> Result<Substitution> {
     match (src_ty, dest_ty) {
-        (ty, _) if ty.has_generic() => Err(ErrorCode::from_string_no_backtrace(
-            "source type {src_ty} must not contain generic type".to_string(),
-        )),
+        (ty, _) if ty.has_generic() => Err(ErrorCode::from_string_no_backtrace(format!(
+            "source type {src_ty} must not contain generic type"
+        ))),
         (ty, DataType::Generic(idx)) => Ok(Substitution::equation(*idx, ty.clone())),
         (src_ty, dest_ty)
             if can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules) =>
         {
             Ok(Substitution::empty())
         }
-        (DataType::Null, DataType::Nullable(_)) => Ok(Substitution::empty()),
-        (DataType::EmptyArray, DataType::Array(_)) => Ok(Substitution::empty()),
-        (DataType::EmptyMap, DataType::Map(_)) => Ok(Substitution::empty()),
         (DataType::Nullable(src_ty), DataType::Nullable(dest_ty)) => {
             unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
@@ -833,29 +863,18 @@ pub fn unify(
         (DataType::Array(src_ty), DataType::Array(dest_ty)) => {
             unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
-        (DataType::Map(deref!(src_ty)), DataType::Map(deref!(dest_ty))) => {
-            match (src_ty, dest_ty) {
-                (DataType::Tuple(_), DataType::Tuple(_)) => {
-                    unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
-                }
-                (_, _) => unreachable!(),
-            }
+        (DataType::Map(src_ty), DataType::Map(dest_ty)) => {
+            unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
         (DataType::Tuple(src_tys), DataType::Tuple(dest_tys))
             if src_tys.len() == dest_tys.len() =>
         {
-            let substs = src_tys
-                .iter()
-                .zip(dest_tys)
-                .map(|(src_ty, dest_ty)| {
-                    unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let subst = substs
-                .into_iter()
-                .try_reduce(|subst1, subst2| subst1.merge(subst2, auto_cast_rules))?
-                .unwrap_or_else(Substitution::empty);
-            Ok(subst)
+            try_unify_signature(
+                src_tys.iter(),
+                dest_tys.iter(),
+                auto_cast_rules,
+                dynamic_cast_rules,
+            )
         }
         (DataType::AggregateState(state), dest_ty) => unify(
             state.physical_type(),
@@ -898,13 +917,8 @@ pub fn can_auto_cast_to(
         (DataType::Array(src_ty), DataType::Array(dest_ty)) => {
             can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
-        (DataType::Map(deref!(src_ty)), DataType::Map(deref!(dest_ty))) => {
-            match (src_ty, dest_ty) {
-                (DataType::Tuple(_), DataType::Tuple(_)) => {
-                    can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
-                }
-                (_, _) => unreachable!(),
-            }
+        (DataType::Map(src_ty), DataType::Map(dest_ty)) => {
+            can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
         (DataType::Tuple(src_tys), DataType::Tuple(dest_tys)) => {
             src_tys.len() == dest_tys.len()
@@ -998,22 +1012,16 @@ pub fn common_super_type(
         {
             Some(DataType::Number(num_ty))
         }
-        (ty1, ty2) => {
-            let ty1_can_cast_to = auto_cast_rules
-                .iter()
-                .filter(|(src, _)| *src == ty1)
-                .map(|(_, dest)| dest)
-                .collect::<Vec<_>>();
-            let ty2_can_cast_to = auto_cast_rules
-                .iter()
-                .filter(|(src, _)| *src == ty2)
-                .map(|(_, dest)| dest)
-                .collect::<Vec<_>>();
-            ty1_can_cast_to
-                .into_iter()
-                .find(|ty| ty2_can_cast_to.contains(ty))
-                .cloned()
-        }
+        (ty1, ty2) => auto_cast_rules
+            .iter()
+            .filter(|(src, _)| *src == ty1)
+            .map(|(_, dest)| dest)
+            .find(|dest| {
+                auto_cast_rules
+                    .iter()
+                    .any(|(src, other)| *src == ty2 && other == *dest)
+            })
+            .cloned(),
     }
 }
 

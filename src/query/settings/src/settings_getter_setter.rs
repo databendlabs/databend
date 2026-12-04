@@ -180,7 +180,7 @@ impl Settings {
     }
 
     unsafe fn unchecked_set_setting(&self, k: String, v: String) -> Result<()> {
-        let (key, value) = DefaultSettings::convert_value(k.clone(), v)?;
+        let (key, value) = DefaultSettings::convert_value(k, v)?;
 
         if key == "sandbox_tenant" {
             log::info!("switch sandbox tenant to {}", value);
@@ -766,6 +766,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_materialized_view_rewrite")? != 0)
     }
 
+    pub fn get_enable_partial_update_dual_write(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partial_update_dual_write")? != 0)
+    }
+
     pub fn get_enable_compact_after_write(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_compact_after_write")? != 0)
     }
@@ -1102,6 +1106,10 @@ impl Settings {
 
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_pruning")? == 1)
+    }
+
+    pub fn get_enable_partition_cache_affinity(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partition_cache_affinity")? == 1)
     }
 
     pub fn get_enable_segment_zone_map(&self) -> Result<bool> {

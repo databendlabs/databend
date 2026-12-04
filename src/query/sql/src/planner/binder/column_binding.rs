@@ -68,10 +68,6 @@ impl ColumnBinding {
             column_name_lower: None,
         }
     }
-
-    pub fn is_dummy(&self) -> bool {
-        self.index.is_dummy_column()
-    }
 }
 
 impl ColumnIndex for ColumnBinding {

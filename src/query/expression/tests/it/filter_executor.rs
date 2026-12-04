@@ -85,7 +85,7 @@ fn test_select_like_over_dictionary() {
             num_rows,
         );
         let column_ref = type_check::check(
-            &parse_raw_expr("url", &columns, &BUILTIN_FUNCTIONS),
+            parse_raw_expr("url", &columns, &BUILTIN_FUNCTIONS),
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -118,7 +118,7 @@ fn test_select_like_over_dictionary() {
             "(f AND url LIKE 'xxx%') OR (k > 3 AND NOT (url LIKE '%/a'))",
         ] {
             let expr = type_check::check(
-                &parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS),
+                parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS),
                 &BUILTIN_FUNCTIONS,
             )
             .unwrap();
@@ -126,7 +126,7 @@ fn test_select_like_over_dictionary() {
                 .0
                 .into_owned();
             let truth = type_check::check(
-                &parse_raw_expr(&format!("is_true({text})"), &columns, &BUILTIN_FUNCTIONS),
+                parse_raw_expr(&format!("is_true({text})"), &columns, &BUILTIN_FUNCTIONS),
                 &BUILTIN_FUNCTIONS,
             )
             .unwrap();
@@ -221,7 +221,7 @@ fn test_select_like_over_constant_null() {
     ] {
         let func_ctx = FunctionContext::default();
         let raw_expr = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         // Fold the casts of the literals as the planner does, so that LIKE compiles to the
         // selector's LIKE fast path rather than a generic function call.
         let expr = ConstantFolder::fold(Cow::Borrowed(&expr), &func_ctx, &BUILTIN_FUNCTIONS)
@@ -230,7 +230,7 @@ fn test_select_like_over_constant_null() {
 
         // A NULL predicate drops the row, as in a WHERE clause.
         let raw_truth = parse_raw_expr(&format!("is_true({text})"), &columns, &BUILTIN_FUNCTIONS);
-        let truth = type_check::check(&raw_truth, &BUILTIN_FUNCTIONS).unwrap();
+        let truth = type_check::check(raw_truth, &BUILTIN_FUNCTIONS).unwrap();
         let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
         let expected = evaluator
             .run(&truth)
@@ -316,7 +316,7 @@ fn test_selector_take_runs() {
         ("k >= 3000 OR k % 512 < 450", true),
     ] {
         let expr = type_check::check(
-            &parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS),
+            parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS),
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -522,7 +522,7 @@ fn test_select_string_comparisons() {
     // Constants are folded as the planner folds them, e.g. a cast of a constant to nullable.
     let fold = |text: &str| {
         let expr = type_check::check(
-            &parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS),
+            parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS),
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -585,4 +585,33 @@ fn test_select_string_comparisons() {
             "{text}"
         );
     }
+}
+
+/// An error of a whole call, e.g. of a call on scalars, belongs to every row that the selector
+/// evaluates the call for, and not to row 0 alone.
+#[test]
+fn test_select_scalar_call_error() {
+    let block = DataBlock::new(vec![Int32Type::from_data(vec![0, 1, 2, 3]).into()], 4);
+    let columns = [("x", DataType::Number(NumberDataType::Int32))];
+    let select = |text: &str| {
+        let raw_expr = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let func_ctx = FunctionContext::default();
+        FilterExecutor::new(expr, func_ctx, 4, None, &BUILTIN_FUNCTIONS, true).select(&block)
+    };
+
+    // The rows that reach the failing call do not include row 0. The call fails as a whole, for
+    // scalars or for a constant argument.
+    for (text, function) in [
+        ("x > 1 AND regexp_like('a', '(')", "regexp_like"),
+        ("x < 2 OR regexp_like('a', '(')", "regexp_like"),
+        ("x > 1 AND x % 0 = 1", "modulo"),
+    ] {
+        let err = select(text).expect_err(text);
+        assert!(err.message().contains(function), "{text}: {err}");
+    }
+
+    // No row reaches the call, so it fails for none.
+    assert_eq!(select("x > 5 AND regexp_like('a', '(')").unwrap(), 0);
+    assert_eq!(select("x < 5 OR regexp_like('a', '(')").unwrap(), 4);
 }

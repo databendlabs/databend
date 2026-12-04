@@ -91,7 +91,7 @@ impl AsyncSystemTable for UsersTable {
             .collect();
         let mut roles: Vec<String> = users
             .iter()
-            .map(|user| user.grants.roles().iter().sorted().join(", ").to_string())
+            .map(|user| user.grants.roles().iter().sorted().join(", "))
             .collect();
         let mut network_policies: Vec<Option<String>> = users
             .iter()
@@ -132,7 +132,7 @@ impl AsyncSystemTable for UsersTable {
             if !view_all && (name != current_user.name || current_user.hostname != "%") {
                 continue;
             }
-            names.push(name.clone());
+            names.push(name);
             hostnames.push("%".to_string());
             auth_types.push(auth_info.get_type().to_str().to_string());
             default_roles.push(BUILTIN_ROLE_ACCOUNT_ADMIN.to_string());

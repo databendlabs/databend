@@ -171,12 +171,7 @@ impl SessionManager {
         };
 
         let session_ctx = SessionContext::try_create(settings, typ.clone(), user)?;
-        let session = Session::try_create(
-            id.clone(),
-            typ.clone(),
-            Box::new(session_ctx),
-            mysql_conn_id,
-        )?;
+        let session = Session::try_create(id, typ, Box::new(session_ctx), mysql_conn_id)?;
 
         Ok(session)
     }
@@ -569,7 +564,7 @@ impl SessionManager {
                     all_temp_tables.push((
                         format!(
                             "{}/{}",
-                            session.get_current_user()?.name.clone(),
+                            session.get_current_user()?.name,
                             session.id.clone()
                         ),
                         session.typ.read().clone(),

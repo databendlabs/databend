@@ -78,7 +78,8 @@ struct BlockGcContext<'a> {
     ctx: &'a Arc<dyn TableContext>,
     /// Table description used only in status/error messages.
     table_desc: &'a str,
-    /// Prefix of the table block object directory, i.e. `_b/`.
+    /// Prefix of the table block object directory, i.e. `_b/`, or of its column group
+    /// object directory, `_cg/`.
     block_location_prefix: &'a str,
     /// Timestamp-derived vacuum2 object-key cutoff. Objects at or after this
     /// prefix must not be vacuumed.
@@ -228,6 +229,9 @@ pub async fn do_vacuum2(
         .len()
         .div_ceil(VACUUM2_SEGMENT_READ_CHUNK_SIZE);
     let target_block_prefix = fuse_table.meta_location_generator().block_location_prefix();
+    let target_column_group_prefix = fuse_table
+        .meta_location_generator()
+        .column_group_location_prefix();
     let target_inverted_index_prefix = fuse_table
         .meta_location_generator()
         .inverted_index_v2_location_prefix();
@@ -260,8 +264,13 @@ pub async fn do_vacuum2(
         for segment in segments {
             let blocks = segment?.block_metas()?;
             for block in &blocks {
-                if block.location.0.starts_with(target_block_prefix) {
-                    gc_root_blocks.insert(block_path_hash(&block.location.0));
+                // Every group file of a split block holds columns of the block.
+                for file in block.data_files() {
+                    if file.location.starts_with(target_block_prefix)
+                        || file.location.starts_with(target_column_group_prefix)
+                    {
+                        gc_root_blocks.insert(block_path_hash(file.location));
+                    }
                 }
                 protected_vector_locations.extend(
                     block
@@ -389,20 +398,30 @@ pub async fn do_vacuum2(
 
     // Bloom indexes are still derived from data-block paths. Current `_i_i_v2` objects are deleted
     // by the reference-aware scan above. Historical `_i_i` objects stay on the old block-addressed
-    // path: they are not vacuumed here.
-    let block_location_prefix = fuse_table.meta_location_generator().block_location_prefix();
-    let block_gc_ctx = BlockGcContext {
-        dal: fuse_table.get_operator_ref(),
-        ctx: &ctx,
-        table_desc: table_info.desc.as_str(),
-        block_location_prefix,
-        until: FuseTable::vacuum2_until_prefix(block_location_prefix, gc_root_timestamp),
-        gc_root_timestamp,
-        gc_root_meta_ts,
-        gc_root_blocks: &gc_root_blocks,
-        start,
+    // path: they are not vacuumed here. Column group files are data files too, and their Bloom
+    // indexes are derived from their paths the same way.
+    let mut block_gc_stats = BlockGcStats {
+        scanned_blocks: 0,
+        removed_blocks: 0,
+        removed_files: 0,
     };
-    let block_gc_stats = purge_blocks_before_gc_root(&block_gc_ctx).await?;
+    for block_location_prefix in [target_block_prefix, target_column_group_prefix] {
+        let block_gc_ctx = BlockGcContext {
+            dal: fuse_table.get_operator_ref(),
+            ctx: &ctx,
+            table_desc: table_info.desc.as_str(),
+            block_location_prefix,
+            until: FuseTable::vacuum2_until_prefix(block_location_prefix, gc_root_timestamp),
+            gc_root_timestamp,
+            gc_root_meta_ts,
+            gc_root_blocks: &gc_root_blocks,
+            start,
+        };
+        let stats = purge_blocks_before_gc_root(&block_gc_ctx).await?;
+        block_gc_stats.scanned_blocks += stats.scanned_blocks;
+        block_gc_stats.removed_blocks += stats.removed_blocks;
+        block_gc_stats.removed_files += stats.removed_files;
+    }
     ctx.set_status_info(&format!(
         "Filtered and removed blocks for table {}, elapsed: {:?}, blocks scanned: {}, blocks removed: {}, files removed: {}",
         table_info.desc,

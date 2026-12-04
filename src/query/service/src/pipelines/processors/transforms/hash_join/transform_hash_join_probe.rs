@@ -190,7 +190,7 @@ impl TransformHashJoinProbe {
                 Event::Finished
             }
         };
-        self.step = step.clone();
+        self.step = step;
         Ok(event)
     }
 

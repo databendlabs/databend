@@ -1,245 +1,57 @@
 name: "PR Assistant"
 
 on:
-  pull_request_target:
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - edited
-      - ready_for_review
-      - converted_to_draft
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
 
+# Report failures through checks. Fork PRs do not need a write token.
 permissions:
-  pull-requests: write
   contents: read
 
 jobs:
-  hold_dependabot_ci:
-    if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      contains(fromJSON('["opened", "reopened", "synchronize"]'), github.event.action)
-    runs-on: ubuntu-latest
-    concurrency:
-      group: hold-dependabot-ci-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
-    steps:
-      # pull_request_target checks out the base, never the PR's code.
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Apply the default hold-ci label
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const { applyDefaultPRCIHold } = require('./.github/scripts/pr_ci_lifecycle.js');
-            await applyDefaultPRCIHold(github, context);
-
   title:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Check PR title if not sematic
-        uses: actions/github-script@v9
-        id: check
+      - uses: actions/github-script@v9
         with:
           script: |
-            const script = require('./.github/scripts/check_pr_title.js')
-            await script({ github, context, core })
-      - name: Delete Comment
-        if: always() && steps.check.outputs.title == 'semantic'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-title"
-          delete: true
-      - name: Comment on PR
-        if: always() && steps.check.outputs.title == 'not-semantic'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-title"
-          body: |
-            This pull request's title is not fulfill the requirements. @${{ github.event.pull_request.user.login }} please update it 🙏.
-
-            Valid format:
-
-            ```
-            fix(query): fix group by string bug
-              ^         ^---------------------^
-              |         |
-              |         +-> Summary in present tense.
-              |
-              +-------> Type: rfc, feat, fix, refactor, ci, docs, chore
-            ```
-
-            Valid types:
-
-            - `rfc`: this PR proposes a new RFC
-            - `feat`: this PR introduces a new feature to the codebase
-            - `fix`: this PR patches a bug in codebase
-            - `refactor`: this PR changes the code base without new features or bugfix
-            - `ci`: this PR changes build/testing/ci steps
-            - `docs`: this PR changes the documents or websites
-            - `chore`: this PR only has small changes that no need to record
+            const { titleLabels } = require('./.github/scripts/check_pr_title.js');
+            if (!titleLabels(context.payload.pull_request).length) {
+              core.setFailed('Use a semantic PR title, for example fix(query): handle empty input');
+            }
 
   cla:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - name: Check CLA if not signed
-        uses: actions/github-script@v9
-        id: check
+      - uses: actions/github-script@v9
         with:
           script: |
-            const body = context.payload.pull_request.body;
-            const regex = /I hereby agree to the terms of the CLA available at: https:\/\/docs.databend.com\/dev\/policies\/cla\//;
-            if (!regex.test(body)) {
-              core.setFailed('CLA is not signed');
-              core.setOutput('cla', 'not-signed');
-            } else {
-              core.setOutput('cla', 'signed');
+            const body = context.payload.pull_request.body || '';
+            if (!body.includes('I hereby agree to the terms of the CLA available at: https://docs.databend.com/dev/policies/cla/')) {
+              core.setFailed('Include the CLA statement from the PR template');
             }
-      - name: Delete Comment
-        if: always() && steps.check.outputs.cla == 'signed'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-cla"
-          delete: true
-      - name: Comment on PR
-        if: always() && steps.check.outputs.cla == 'not-signed'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-cla"
-          body: |
-            Pull request description must contain [CLA](https://docs.databend.com/dev/policies/cla/) like the following:
-
-            ```
-            I hereby agree to the terms of the CLA available at: https://docs.databend.com/dev/policies/cla/
-
-            ## Summary
-
-            Summary about this PR
-
-            - Close #issue
-            ```
 
   description:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Check PR description checkbox
-        uses: actions/github-script@v9
-        id: check
+      - uses: actions/github-script@v9
         with:
           script: |
-            const script = require('./.github/scripts/check_pr_description.js')
-            await script({ context, core })
-      - name: Delete Comment for Tests
-        if: always() && steps.check.outputs.tests == 'checked'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-description-tests"
-          delete: true
-      - name: Delete Comment for Changes
-        if: always() && steps.check.outputs.changes == 'checked'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-description-changes"
-          delete: true
-      - name: Comment on PR for Tests
-        if: always() && steps.check.outputs.tests != 'checked'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-description-tests"
-          body: |
-            At least one test kind must be checked in the PR description.
-            @${{ github.event.pull_request.user.login }} please update it 🙏.
-      - name: Comment on PR for Changes
-        if: always() && steps.check.outputs.changes != 'checked'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-description-changes"
-          body: |
-            At least one type of change must be checked in the PR description.
-            @${{ github.event.pull_request.user.login }} please update it 🙏.
+            const check = require('./.github/scripts/check_pr_description.js');
+            await check({ context, core });
 
   quality:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Check PR description quality
-        id: check
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/check_pr_quality.py
-      - name: Delete Comment
-        if: always() && steps.check.outputs.quality == 'valid'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-quality"
-          delete: true
-      - name: Comment on PR
-        if: always() && steps.check.outputs.quality == 'invalid'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-quality"
-          body: |
-            The PR description does not meet the repository's writing bar (see [AI_POLICY.md](https://github.com/databendlabs/databend/blob/main/AI_POLICY.md)).
-            @${{ github.event.pull_request.user.login }} please update it 🙏.
-
-            ${{ steps.check.outputs.problems }}
-
-            Describe the change the way you would explain it to a reviewer: the concrete
-            problem, why it matters, and how you validated it - in your own words. Do not
-            paste model transcripts, long logs, or stack traces; link a gist or use a
-            <details> block instead.
+      - run: python3 .github/scripts/check_pr_quality.py
 
   ai_assistance:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Check AI assistance section
-        id: check
+      - run: python3 .github/scripts/check_pr_ai_assistance.py
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/check_pr_ai_assistance.py
-      - name: Delete Comment
-        if: always() && steps.check.outputs.ai == 'valid'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-ai-assistance"
-          delete: true
-      - name: Comment on PR
-        if: always() && steps.check.outputs.ai == 'invalid'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: "pr-assistant-ai-assistance"
-          body: |
-            The `## AI assistance` section is incomplete. Review is blocked until it is filled in.
-            @${{ github.event.pull_request.user.login }} please update it 🙏.
-
-            ${{ steps.check.outputs.problems }}
-
-            Required format (see [AI_POLICY.md](https://github.com/databendlabs/databend/blob/main/AI_POLICY.md)):
-
-            ```
-            ## AI assistance
-
-            - AI usage: An AI coding agent drafted the patch; I reviewed and added logic tests (or "None")
-            - Responsible human: @actual-github-id
-            - [x] The responsible human has read every line of this diff and can explain each change
-            ```
-
-            The responsible human is the author-side owner — the person who has read the diff,
-            can explain each change, and will answer questions during review.

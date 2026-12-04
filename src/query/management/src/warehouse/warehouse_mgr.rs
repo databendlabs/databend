@@ -518,14 +518,13 @@ impl WarehouseMgr {
                 let key = (wh.id.clone(), cluster_id.clone());
                 if let Some(online_nodes) = cluster_online_nodes.remove(&key) {
                     for online_node in online_nodes {
-                        lost_nodes.remove_first(&SelectedNode::Random(
-                            online_node.runtime_node_group.clone(),
-                        ));
+                        lost_nodes
+                            .remove_first(&SelectedNode::Random(online_node.runtime_node_group));
                     }
                 }
 
                 if !lost_nodes.is_empty() {
-                    unhealthy_warehouses.insert((wh.id.clone(), cluster_id.clone()), lost_nodes);
+                    unhealthy_warehouses.insert((wh.id.clone(), cluster_id), lost_nodes);
                 }
             }
         }
@@ -600,7 +599,7 @@ impl WarehouseMgr {
                     }
 
                     lost_nodes.remove_first(&SelectedNode::Random(
-                        node_snapshot.node_info.runtime_node_group.clone(),
+                        node_snapshot.node_info.runtime_node_group,
                     ));
                 }
 
@@ -1669,7 +1668,7 @@ impl WarehouseApi for WarehouseMgr {
                 let node = node_snapshot.node_info.unload_warehouse_info();
                 rename_txn.if_then.push(TxnOp::delete(old_cluster_node_key));
                 rename_txn.if_then.push(TxnOp::put_with_ttl(
-                    new_cluster_node_key.clone(),
+                    new_cluster_node_key,
                     serde_json::to_vec(&node)?,
                     Some(self.lift_time * 4),
                 ));

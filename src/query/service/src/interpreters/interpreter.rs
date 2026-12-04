@@ -242,6 +242,8 @@ async fn build_pipeline_before_execute(
     if build_res.main_pipeline.is_empty() {
         if hooks.log_finished {
             log_query_finished(&ctx, None);
+        }
+        if hooks.log_lineage {
             log_query_lineage(&ctx);
         }
         return Ok(BuiltPipeline::Finished(Box::pin(DataBlockStream::create(
@@ -364,16 +366,10 @@ async fn plan_sql(
         ))),
     );
 
-    let mut extras = if params.is_some() {
-        planner.parse_sql_with_params(sql)?
-    } else {
-        planner.parse_sql(sql)?
+    let extras = match params {
+        Some(params) => planner.parse_sql_with_params(sql, params)?,
+        None => planner.parse_sql(sql)?,
     };
-
-    if let Some(params) = params {
-        databend_common_ast::ast::substitute_params(&mut extras.statement, params)
-            .map_err(|e| ErrorCode::BadArguments(format!("parameter substitution failed: {e}")))?;
-    }
 
     auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
     if !acquire_queue {
@@ -401,7 +397,7 @@ async fn plan_sql(
 }
 
 /// Without a statement, the query is hashed by its text `sql`, shortened.
-fn attach_query_hash(
+pub(crate) fn attach_query_hash(
     ctx: &Arc<QueryContext>,
     stmt: &mut Option<Statement>,
     sql: &str,

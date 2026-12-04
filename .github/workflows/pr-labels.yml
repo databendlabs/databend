@@ -1,0 +1,45 @@
+name: PR Labels
+
+# This workflow needs an applicable Actions event policy. PR Assistant checks
+# run independently. Never check out the PR head or consume PR artifacts here.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  labels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const { titleLabels } = require('./.github/scripts/check_pr_title.js');
+            const labels = titleLabels(context.payload.pull_request);
+            if (labels.length) {
+              await github.rest.issues.addLabels({ ...context.repo, issue_number: context.issue.number, labels });
+            }
+
+  hold_dependabot_ci:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      contains(fromJSON('["opened", "reopened", "synchronize"]'), github.event.action)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: hold-dependabot-ci-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const { applyDefaultPRCIHold } = require('./.github/scripts/pr_ci_lifecycle.js');
+            await applyDefaultPRCIHold(github, context);

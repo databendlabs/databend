@@ -305,9 +305,8 @@ impl FuseTable {
 
         let sort_desc: Arc<[_]> = cluster_stats_gen.sort_descs().into();
         if !sort_desc.is_empty() {
-            pipeline.add_transformer({
-                let sort_desc = sort_desc.clone();
-                move || TransformSortPartial::new(LimitType::None, sort_desc.clone())
+            pipeline.add_transformer(move || {
+                TransformSortPartial::new(LimitType::None, sort_desc.clone())
             });
         }
         if rewrite_replaced_block && !partition_key_indices.is_empty() {
@@ -380,7 +379,11 @@ impl FuseTable {
         }
 
         let mut vector_cluster_info = None;
-        for (key_index, cluster_key_expr) in cluster_key_exprs.iter().enumerate() {
+        for (key_index, cluster_key_expr) in cluster_key_exprs.into_iter().enumerate() {
+            let source_column_id = match &cluster_key_expr {
+                Expr::ColumnRef(ColumnRef { id, .. }) => Some(table_schema.field(*id).column_id()),
+                _ => None,
+            };
             let expr = cluster_key_expr.project_column_ref(input_offset)?;
             let is_vector_key = Some(key_index) == vector_key_index;
             if is_vector_key {
@@ -428,12 +431,7 @@ impl FuseTable {
             if !is_vector_key {
                 stats_keys.push(ClusterStatsKey {
                     offset: index,
-                    source_column_id: match cluster_key_expr {
-                        Expr::ColumnRef(ColumnRef { id, .. }) => {
-                            Some(table_schema.field(*id).column_id())
-                        }
-                        _ => None,
-                    },
+                    source_column_id,
                 });
             }
         }

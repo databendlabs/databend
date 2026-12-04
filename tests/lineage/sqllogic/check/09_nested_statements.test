@@ -1,0 +1,116 @@
+# Nested statement coverage corresponds to setup/09_nested_statements.test.
+
+query ITTTT
+SELECT distance, source_object_database, source_object_name, target_object_database, target_object_name
+FROM get_lineage('lineage_history_nested.immediate_stmt_dst', 'TABLE', 'UPSTREAM', 1)
+----
+1 lineage_history_nested src lineage_history_nested immediate_stmt_dst
+
+query ITTTT
+SELECT distance, source_object_database, source_object_name, target_object_database, target_object_name
+FROM get_lineage('lineage_history_nested.script_dst', 'TABLE', 'UPSTREAM', 1)
+----
+1 lineage_history_nested src lineage_history_nested script_dst
+
+query ISS
+SELECT distance, source_column_name, target_column_name
+FROM get_lineage('lineage_history_nested.script_dst.x', 'COLUMN', 'UPSTREAM', 1)
+----
+1 a x
+
+query ISS
+SELECT distance, source_column_name, target_column_name
+FROM get_lineage('lineage_history_nested.script_dst.y', 'COLUMN', 'UPSTREAM', 1)
+----
+1 b y
+
+# Statements after the first one in a script are recorded too, and chain across the script.
+query ITSTS rowsort
+SELECT distance, source_object_name, source_column_name, target_object_name, target_column_name
+FROM get_lineage('lineage_history_nested.script_ctas_dst.z', 'COLUMN', 'UPSTREAM', 2)
+----
+1 script_dst x script_ctas_dst z
+1 script_dst y script_ctas_dst z
+2 src a script_dst x
+2 src b script_dst y
+
+query ISS
+SELECT distance, source_column_name, target_column_name
+FROM get_lineage('lineage_history_nested.procedure_dst.x', 'COLUMN', 'UPSTREAM', 1)
+----
+1 b x
+
+# The process of a nested edge is the statement itself rather than the outer EXECUTE IMMEDIATE or
+# CALL, so each edge names the statement that wrote its target.
+query TTB
+SELECT target_name, lineage_kind, query_info['query_text']::STRING LIKE 'INSERT INTO%'
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name IN ('script_dst', 'procedure_dst')
+ORDER BY target_name
+----
+procedure_dst DML 1
+script_dst DML 1
+
+# Each nested statement reports its own parameterized hash, as a top-level query does, so
+# different statements are distinguishable.
+query B
+SELECT count(*) = 3
+   AND count(DISTINCT query_parameterized_hash) = 3
+   AND min(length(query_parameterized_hash)) = 32
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name IN ('script_dst', 'script_ctas_dst', 'procedure_dst')
+----
+1
+
+# A nested statement runs as a query of its own that query_history does not record, so its edge
+# names the top-level query as parent_query_id. Statements of one script share it, and a
+# single statement bound in place of EXECUTE IMMEDIATE is that top-level query and has none.
+# The runner checks that parent_query_id is the id of the outer EXECUTE IMMEDIATE.
+query TBB rowsort
+SELECT target_name,
+       query_info['parent_query_id'] IS NOT NULL,
+       query_info['parent_query_id']::STRING <> query_info['query_id']::STRING
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name IN ('script_dst', 'script_ctas_dst', 'procedure_dst')
+----
+procedure_dst 1 1
+script_ctas_dst 1 1
+script_dst 1 1
+
+query B
+SELECT count(DISTINCT query_info['parent_query_id']::STRING) = 1
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name IN ('script_dst', 'script_ctas_dst')
+----
+1
+
+query B
+SELECT query_info['parent_query_id'] IS NULL
+FROM system_history.lineage_history
+WHERE target_database = 'lineage_history_nested'
+  AND target_name = 'immediate_stmt_dst'
+----
+1
+
+# Both EXPLAIN PERF runs wrote perf_dst without emitting lineage.
+query II
+SELECT
+  (SELECT count(*) FROM lineage_history_nested.perf_dst),
+  (SELECT count(*) FROM system_history.lineage_history
+   WHERE target_database = 'lineage_history_nested' AND target_name = 'perf_dst')
+----
+2 0
+
+# GET_LINEAGE reports the origin in its process.
+query B
+SELECT parse_json(process)['parent_query_id'] IS NOT NULL
+FROM get_lineage('lineage_history_nested.procedure_dst', 'TABLE', 'UPSTREAM', 1)
+----
+1
+
+statement ok
+DROP DATABASE lineage_history_nested

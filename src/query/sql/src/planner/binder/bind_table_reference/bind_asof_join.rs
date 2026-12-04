@@ -17,7 +17,6 @@ use std::sync::Arc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
-use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 
 use crate::BindContext;
@@ -110,7 +109,7 @@ impl Binder {
                 right_column,
                 lead_column,
                 func_name,
-            ));
+            )?);
 
         let window_plan = bind_window_function_info(&self.ctx, window_info, right)?;
         Ok(SExpr::create_binary(
@@ -202,37 +201,32 @@ fn make_asof_interval_end_condition(
     probe_key: ScalarExpr,
     lead_key: ScalarExpr,
     func_name: &str,
-) -> ScalarExpr {
-    let compare_return_type =
-        ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&probe_key, &lead_key]);
-    let compare = ScalarExpr::FunctionCall(FunctionCall {
+) -> Result<ScalarExpr> {
+    let compare = ScalarExpr::FunctionCall(FunctionCall::new(
         span,
-        func_name: func_name.to_string(),
-        params: vec![],
-        arguments: vec![probe_key, lead_key.clone()],
-        return_type: Box::new(compare_return_type.clone()),
-    });
+        func_name.to_string(),
+        vec![],
+        vec![probe_key, lead_key.clone()],
+    )?);
 
-    ScalarExpr::FunctionCall(FunctionCall {
+    Ok(ScalarExpr::FunctionCall(FunctionCall::new(
         span,
-        func_name: "if".to_string(),
-        params: vec![],
-        arguments: vec![
-            ScalarExpr::FunctionCall(FunctionCall {
+        "if".to_string(),
+        vec![],
+        vec![
+            ScalarExpr::FunctionCall(FunctionCall::new(
                 span,
-                func_name: "is_not_null".to_string(),
-                params: vec![],
-                arguments: vec![lead_key],
-                return_type: Box::new(DataType::Boolean),
-            }),
+                "is_not_null".to_string(),
+                vec![],
+                vec![lead_key],
+            )?),
             compare,
             ScalarExpr::ConstantExpr(ConstantExpr {
                 span,
                 value: Scalar::Boolean(true),
             }),
         ],
-        return_type: Box::new(compare_return_type),
-    })
+    )?))
 }
 
 pub fn is_range_join_condition<'a>(
@@ -302,7 +296,7 @@ mod tests {
             DataType::Number(NumberDataType::UInt8).wrap_nullable(),
         );
 
-        let expr = make_asof_interval_end_condition(None, probe.clone(), lead.clone(), LT);
+        let expr = make_asof_interval_end_condition(None, probe.clone(), lead.clone(), LT).unwrap();
         let ScalarExpr::FunctionCall(func) = expr else {
             panic!("expected function call");
         };

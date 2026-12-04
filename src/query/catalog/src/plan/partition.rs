@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
+use databend_common_metrics::cluster::metrics_inc_partition_placement;
 use databend_meta_client::types::NodeInfo;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -117,7 +118,8 @@ pub type PartInfoPtr = Arc<Box<dyn PartInfo>>;
 pub enum PartitionsShuffleKind {
     // Bind the Partition to executor one by one with order.
     Seq,
-    // Bind the Partition to executor by partition.hash()%executor_nums order.
+    // Bind the Partition to executor by partition.hash()%executor_nums order; with cache
+    // affinity, to its home executor if the home has room, see `affinity_positions`.
     Mod,
     // Bind the Partition to executor by ConsistentHash(partition.hash()) order.
     ConsistentHash,
@@ -149,8 +151,26 @@ impl Partitions {
     }
 
     pub fn reshuffle(&self, executors: Vec<Arc<NodeInfo>>) -> Result<HashMap<String, Partitions>> {
+        self.reshuffle_with(executors, None)
+    }
+
+    /// With `cache_affinity` (setting `enable_partition_cache_affinity`), `Mod` parts go to
+    /// their home executors, see `affinity_positions`, a single part too. Without it, `Mod`
+    /// parts are sorted by home and cut into even slices, and a single part is read on the
+    /// local node.
+    pub fn reshuffle_with(
+        &self,
+        executors: Vec<Arc<NodeInfo>>,
+        cache_affinity: Option<CacheAffinity>,
+    ) -> Result<HashMap<String, Partitions>> {
         let mut executors_sorted = executors;
-        executors_sorted.sort_by(|left, right| left.cache_id.cmp(&right.cache_id));
+        // The order `FusePartFlightScatter` routes blocks by, so that a part has one home
+        // executor whichever way it is sent.
+        executors_sorted.sort_by(|left, right| {
+            left.cache_id
+                .cmp(&right.cache_id)
+                .then_with(|| left.id.cmp(&right.id))
+        });
 
         let num_executors = executors_sorted.len();
         // Some partition lists include synthetic header parts that carry
@@ -177,16 +197,21 @@ impl Partitions {
             .cloned()
             .collect::<Vec<_>>();
 
-        let partitions = match self.kind {
-            PartitionsShuffleKind::Seq => regular_partitions,
+        // `homes`: the home of each part, for `Mod` parts sorted by home, counted by
+        // `cluster_partition_placement_count`. Other kinds are not hashed for it.
+        let (partitions, homes) = match self.kind {
+            PartitionsShuffleKind::Seq => (regular_partitions, None),
+            // Placed by `affinity_positions` below.
+            PartitionsShuffleKind::Mod if cache_affinity.is_some() => (regular_partitions, None),
             PartitionsShuffleKind::Mod => {
                 // Sort by hash%executor_nums.
                 let mut parts = regular_partitions
                     .into_iter()
-                    .map(|p| (p.hash() % num_executors as u64, p.clone()))
+                    .map(|p| (home_position(p.hash(), num_executors), p))
                     .collect::<Vec<_>>();
                 parts.sort_by_key(|a| a.0);
-                parts.into_iter().map(|x| x.1).collect()
+                let (homes, parts): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+                (parts, Some(homes))
             }
             PartitionsShuffleKind::ConsistentHash => {
                 let mut scale = 0;
@@ -249,7 +274,7 @@ impl Partitions {
                 let mut rng = thread_rng();
                 let mut parts = regular_partitions;
                 parts.shuffle(&mut rng);
-                parts
+                (parts, None)
             }
             // the executors will be all nodes in the warehouse if a query is BroadcastWarehouse.
             PartitionsShuffleKind::BroadcastCluster | PartitionsShuffleKind::BroadcastWarehouse => {
@@ -285,11 +310,49 @@ impl Partitions {
             return Ok(executor_part);
         }
 
+        // Before the single part case: a single part also goes to its home, as
+        // `FusePartFlightScatter` sends it.
+        if let Some(affinity) = cache_affinity
+            && self.kind == PartitionsShuffleKind::Mod
+            && !partitions.is_empty()
+        {
+            let hashes = partitions.iter().map(|p| p.hash()).collect::<Vec<_>>();
+            let positions = affinity_positions(&hashes, num_executors, affinity.parts_per_round);
+            let mut assigned = vec![Vec::new(); num_executors];
+            let mut placement = PlacementCounts::default();
+            for ((part, hash), position) in partitions.into_iter().zip(hashes).zip(positions) {
+                placement.add(&part, home_position(hash, num_executors) == position);
+                assigned[position].push(part);
+            }
+            placement.record("affinity");
+
+            return Ok(executors_sorted
+                .iter()
+                .zip(assigned)
+                .map(|(executor, parts)| {
+                    let parts = match parts.is_empty() {
+                        true => parts,
+                        false => headers.iter().cloned().chain(parts).collect(),
+                    };
+                    (
+                        executor.id.clone(),
+                        Partitions::create(PartitionsShuffleKind::Seq, parts),
+                    )
+                })
+                .collect());
+        }
+
         if partitions.len() == 1 {
             let mut executor_part = HashMap::default();
 
             let local_id = &GlobalConfig::instance().query.node_id;
-            for executor in executors_sorted.into_iter() {
+            let mut placement = PlacementCounts::default();
+            for (position, executor) in executors_sorted.iter().enumerate() {
+                if let Some(homes) = &homes
+                    && &executor.id == local_id
+                {
+                    placement.add(&partitions[0], homes[0] == position);
+                }
                 let parts = match &executor.id == local_id {
                     true => headers
                         .iter()
@@ -305,6 +368,7 @@ impl Partitions {
                 );
             }
 
+            placement.record("local");
             return Ok(executor_part);
         }
 
@@ -317,9 +381,15 @@ impl Partitions {
         //     remain             |   parts_per_executor + 1
         let num_parts = partitions.len();
         let mut executor_part = HashMap::default();
-        for (idx, executor) in executors_sorted.into_iter().enumerate() {
+        let mut placement = PlacementCounts::default();
+        for (idx, executor) in executors_sorted.iter().enumerate() {
             let begin = num_parts * idx / num_executors;
             let end = num_parts * (idx + 1) / num_executors;
+            if let Some(homes) = &homes {
+                for (part, home) in partitions[begin..end].iter().zip(&homes[begin..end]) {
+                    placement.add(part, *home == idx);
+                }
+            }
             let parts = if begin == end {
                 // reach here only when num_executors > num_parts
                 vec![]
@@ -337,6 +407,9 @@ impl Partitions {
             );
         }
 
+        if homes.is_some() {
+            placement.record("mod");
+        }
         Ok(executor_part)
     }
 
@@ -384,6 +457,107 @@ impl Default for Partitions {
         Self {
             kind: PartitionsShuffleKind::Seq,
             partitions: vec![],
+        }
+    }
+}
+
+/// The position, among `num_executors` executors in cache id order, of the home executor of a
+/// part with `hash`: where the part is read when it can be, so that its reads find what the
+/// earlier ones cached.
+pub fn home_position(hash: u64, num_executors: usize) -> usize {
+    (hash % num_executors as u64) as usize
+}
+
+/// How `Partitions::reshuffle_with` places `Mod` parts with cache affinity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheAffinity {
+    /// Parts an executor reads in one round, at least: up to this many parts are kept on their
+    /// home, see `affinity_positions`. 0 for parts too heavy to pile up, such as segments.
+    pub parts_per_round: usize,
+}
+
+/// The executor position of each part, by the parts' `hashes`. Parts first go to their homes
+/// while the homes have room, in hash order, not the query's, so which parts of a full home
+/// stay does not depend on where they are in the input. Each part left over then goes to the
+/// executor with room it ranks first by rendezvous hash, so a part moved off its home is moved
+/// to the same executor each time the same executors have room. Parts of one hash, such as
+/// the splits of one file, rank the executors each by its position among them, so those left
+/// over spread instead of filling one executor after another.
+///
+/// Room is `ceil(parts / executors)`, the largest share of an even split, and at least `floor`:
+/// an executor given no more parts than it reads at once reads them in one round, so piling
+/// them on their homes does not delay the query. A query left with a few parts after pruning
+/// then reads them all on their homes.
+fn affinity_positions(hashes: &[u64], num_executors: usize, floor: usize) -> Vec<usize> {
+    let room = hashes.len().div_ceil(num_executors).max(floor);
+    let mut order = (0..hashes.len()).collect::<Vec<_>>();
+    order.sort_by_key(|i| (hashes[*i], *i));
+    // The position of each part among the parts of its hash.
+    let mut ordinals = vec![0; hashes.len()];
+    for pair in order.windows(2) {
+        if hashes[pair[0]] == hashes[pair[1]] {
+            ordinals[pair[1]] = ordinals[pair[0]] + 1;
+        }
+    }
+    let mut loads = vec![0; num_executors];
+    let mut positions = vec![None; hashes.len()];
+    for i in &order {
+        let home = home_position(hashes[*i], num_executors);
+        if loads[home] < room {
+            loads[home] += 1;
+            positions[*i] = Some(home);
+        }
+    }
+    for i in order {
+        if positions[i].is_some() {
+            continue;
+        }
+        // `room * executors >= parts`: some executor has room.
+        let position = (0..num_executors)
+            .filter(|p| loads[*p] < room)
+            .max_by_key(|p| rendezvous(hashes[i], ordinals[i], *p))
+            .unwrap_or_default();
+        loads[position] += 1;
+        positions[i] = Some(position);
+    }
+    positions
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
+/// The rank of the executor at `position` for the part with `hash` at `ordinal` among the parts
+/// of that hash, see `affinity_positions`.
+fn rendezvous(hash: u64, ordinal: usize, position: usize) -> u64 {
+    let mut s = DefaultHasher::new();
+    (hash, ordinal, position).hash(&mut s);
+    s.finish()
+}
+
+/// Counts of parts placed on their home executor and away from it, by part level.
+#[derive(Default)]
+struct PlacementCounts {
+    home: [u64; 2],
+    away: [u64; 2],
+}
+
+impl PlacementCounts {
+    const LEVELS: [&'static str; 2] = ["block", "lazy"];
+
+    fn add(&mut self, part: &PartInfoPtr, at_home: bool) {
+        let level = match part.part_type() {
+            PartInfoType::BlockLevel => 0,
+            PartInfoType::LazyLevel => 1,
+        };
+        match at_home {
+            true => self.home[level] += 1,
+            false => self.away[level] += 1,
+        }
+    }
+
+    fn record(&self, shuffle: &'static str) {
+        for (level, name) in Self::LEVELS.into_iter().enumerate() {
+            metrics_inc_partition_placement(shuffle, name, self.home[level], self.away[level]);
         }
     }
 }

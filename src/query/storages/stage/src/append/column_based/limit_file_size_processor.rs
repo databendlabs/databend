@@ -198,7 +198,7 @@ impl Processor for LimitFileSizeProcessor {
         let partition = partition_from_block(&block);
         let bucket = self
             .partitions
-            .entry(partition.clone())
+            .entry(partition)
             .or_insert_with(PartitionBucket::new);
         bucket.size += block.memory_size();
         bucket.blocks.push(block);

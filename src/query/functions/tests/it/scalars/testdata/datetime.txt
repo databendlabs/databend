@@ -5661,3 +5661,59 @@ output domain  : {1365159600000000..=1365159600000000}
 output         : '2013-04-05 11:00:00.000000'
 
 
+ast            : to_yyyymmdd(to_timestamp(0), 'UTC')
+raw expr       : to_yyyymmdd(to_timestamp(0), 'UTC')
+checked expr   : to_yyyymmdd<Timestamp, String>(CAST<Int64>(CAST<UInt8>(0_u8 AS Int64) AS Timestamp), "UTC")
+optimized expr : 19700101_u32
+output type    : UInt32
+output domain  : {19700101..=19700101}
+output         : 19700101
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | to_yyyymmdd(to_timestamp(0), 'Mars/Base')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot parse time zone `Mars/Base`: failed to parse timezone while evaluating function `to_yyyymmdd('1970-01-01 00:00:00.000000', 'Mars/Base')` in expr `to_yyyymmdd(CAST(CAST(0 AS Int64) AS Timestamp), 'Mars/Base')`
+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | to_yyyymmdd(a, 'Mars/Base')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot parse time zone `Mars/Base`: failed to parse timezone while evaluating function `to_yyyymmdd('1970-01-01 00:00:00.000000', 'Mars/Base')` in expr `to_yyyymmdd(a, 'Mars/Base')`
+
+
+
+ast            : to_yyyymmdd(a, tz)
+raw expr       : to_yyyymmdd(a::Timestamp NULL, tz::String)
+checked expr   : to_yyyymmdd<Timestamp NULL, String NULL>(a, CAST<String>(tz AS String NULL))
+evaluation:
++--------+------------------------------+---------------------------+-------------+
+|        | a                            | tz                        | Output      |
++--------+------------------------------+---------------------------+-------------+
+| Type   | Timestamp NULL               | String                    | UInt32 NULL |
+| Domain | {0..=86400000000} ∪ {NULL}   | {"Asia/Shanghai"..="UTC"} | Unknown     |
+| Row 0  | '1970-01-01 00:00:00.000000' | 'UTC'                     | 19700101    |
+| Row 1  | NULL                         | 'Mars/Base'               | NULL        |
+| Row 2  | '1970-01-02 00:00:00.000000' | 'Asia/Shanghai'           | 19700102    |
++--------+------------------------------+---------------------------+-------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------------+
+| Column | Data                                                                                      |
++--------+-------------------------------------------------------------------------------------------+
+| a      | Column(NullableColumn { column: Timestamp([0, 0, 86400000000]), validity: [0b_____101] }) |
+| tz     | Column(StringColumn[UTC, Mars/Base, Asia/Shanghai])                                       |
+| Output | NullableColumn { column: UInt32([19700101, 0, 19700102]), validity: [0b_____101] }        |
++--------+-------------------------------------------------------------------------------------------+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | to_yyyymmdd(a, tz)
+  | ^^^^^^^^^^^^^^^^^^ cannot parse time zone `Mars/Base`: failed to parse timezone while evaluating function `to_yyyymmdd('1970-01-02 00:00:00.000000', 'Mars/Base')` in expr `to_yyyymmdd(a, tz)`
+
+
+

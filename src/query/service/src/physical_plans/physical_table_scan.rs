@@ -62,7 +62,6 @@ use databend_common_sql::Metadata;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
 use databend_common_sql::TableInternalColumn;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::VirtualColumn;
 use databend_common_sql::binder::INTERNAL_COLUMN_FACTORY;
 use databend_common_sql::evaluator::BlockOperator;
@@ -420,10 +419,10 @@ impl PhysicalPlanBuilder {
                 // if there is a prewhere optimization,
                 // we can prune `PhysicalScan`'s output schema.
                 if prewhere.output_columns.contains(index) {
-                    name_mapping.insert(column.name().to_string(), index.to_string());
+                    name_mapping.insert(column.name(), index.to_string());
                 }
             } else {
-                name_mapping.insert(column.name().to_string(), index.to_string());
+                name_mapping.insert(column.name(), index.to_string());
             }
         }
 
@@ -479,10 +478,8 @@ impl PhysicalPlanBuilder {
             let secure_preds = scan.secure_predicates.as_deref().unwrap_or_default();
             let mut serialized: Vec<String> = Vec::with_capacity(secure_preds.len());
             for pred in secure_preds {
-                let expr = pred
-                    .as_raw_expr()
-                    .type_check(&metadata)?
-                    .project_column_ref(|col| Ok(col.column_name.clone()))?;
+                let expr =
+                    pred.type_check_with_metadata(&metadata, &|col| Ok(col.column_name.clone()))?;
                 let (folded, _) =
                     ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 let remote = folded.as_remote_expr();
@@ -596,12 +593,9 @@ impl PhysicalPlanBuilder {
                 let predicates = secure_preds
                     .iter()
                     .map(|scalar| {
-                        let expr = scalar
-                            .as_raw_expr()
-                            .type_check(&metadata)?
-                            .project_column_ref(|col| {
-                                input_schema.index_of(&col.index.to_string())
-                            })?;
+                        let expr = scalar.type_check_with_metadata(&metadata, &|col| {
+                            input_schema.index_of(&col.index.to_string())
+                        })?;
                         let expr = cast_expr_to_non_null_boolean(expr)?;
                         let (expr, _) = ConstantFolder::fold(
                             Cow::Owned(expr),
@@ -799,26 +793,17 @@ impl PhysicalPlanBuilder {
                     true,
                 );
 
-                let predicate = prewhere
-                    .predicates
-                    .iter()
-                    .cloned()
-                    .reduce(|lhs, rhs| {
-                        ScalarExpr::FunctionCall(FunctionCall {
-                            span: None,
-                            func_name: "and_filters".to_string(),
-                            params: vec![],
-                            arguments: vec![lhs, rhs],
-                            return_type: Box::new(DataType::Boolean),
-                        })
-                    })
+                let mut predicates = prewhere.predicates.iter().cloned();
+                let first = predicates
+                    .next()
                     .expect("there should be at least one predicate in prewhere");
+                let predicate = predicates.try_fold(first, |lhs, rhs| -> Result<ScalarExpr> {
+                    Ok(FunctionCall::new(None, "and_filters", vec![], vec![lhs, rhs])?.into())
+                })?;
 
                 let filter = cast_expr_to_non_null_boolean(
                     predicate
-                        .as_raw_expr()
-                        .type_check(&metadata)?
-                        .project_column_ref(|col| Ok(col.column_name.clone()))?,
+                        .type_check_with_metadata(&metadata, &|col| Ok(col.column_name.clone()))?,
                 )?;
                 let (filter, _) =
                     ConstantFolder::fold(Cow::Owned(filter), &self.func_ctx, &BUILTIN_FUNCTIONS);
@@ -925,17 +910,13 @@ impl PhysicalPlanBuilder {
 
         let predicates = predicates
             .iter()
-            .map(|p| {
-                p.as_raw_expr()
-                    .type_check(metadata)?
-                    .project_column_ref(|col| Ok(col.column_name.clone()))
-            })
+            .map(|p| p.type_check_with_metadata(metadata, &|col| Ok(col.column_name.clone())))
             .collect::<Result<Vec<_>>>()?;
 
         let expr = predicates
             .into_iter()
             .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], &[lhs, rhs], &BUILTIN_FUNCTIONS)
+                check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
             })?
             .unwrap();
 
@@ -945,7 +926,7 @@ impl PhysicalPlanBuilder {
 
         let is_deterministic = expr.is_deterministic(&BUILTIN_FUNCTIONS);
         let inverted_filter =
-            check_function(None, "not", &[], &[expr.clone()], &BUILTIN_FUNCTIONS)?;
+            check_function(None, "not", &[], vec![expr.clone()], &BUILTIN_FUNCTIONS)?;
 
         Ok((
             Some(Filters {

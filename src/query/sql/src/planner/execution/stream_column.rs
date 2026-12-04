@@ -25,7 +25,6 @@ use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
 use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::TableSchema;
-use databend_common_expression::types::DataType;
 
 use crate::ColumnBindingBuilder;
 use crate::ScalarExpr;
@@ -54,7 +53,24 @@ impl StreamContext {
         is_delete: bool,
         update_mutation_with_filter: bool,
     ) -> Result<Self> {
-        let input_schema = schema.remove_virtual_computed_fields();
+        Self::try_create_with_input_schema(
+            func_ctx,
+            &schema.remove_virtual_computed_fields(),
+            table_version,
+            is_delete,
+            update_mutation_with_filter,
+        )
+    }
+
+    /// Like [`Self::try_create`], for an input block whose columns are the fields of
+    /// `input_schema`, which holds the stream columns.
+    pub fn try_create_with_input_schema(
+        func_ctx: FunctionContext,
+        input_schema: &TableSchema,
+        table_version: u64,
+        is_delete: bool,
+        update_mutation_with_filter: bool,
+    ) -> Result<Self> {
         let num_fields = input_schema.fields().len() + update_mutation_with_filter as usize;
 
         let stream_columns = [
@@ -118,25 +134,21 @@ impl StreamContext {
                 }
             };
 
-            let new_stream_column_scalar_expr = ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "if".to_string(),
-                params: vec![],
-                arguments: vec![
-                    ScalarExpr::FunctionCall(FunctionCall {
-                        span: None,
-                        func_name: "is_not_null".to_string(),
-                        params: vec![],
-                        arguments: vec![origin_stream_column_scalar_expr.clone()],
-                        return_type: Box::new(DataType::Boolean),
-                    }),
+            let new_stream_column_scalar_expr =
+                ScalarExpr::FunctionCall(FunctionCall::new(None, "if".to_string(), vec![], vec![
+                    ScalarExpr::FunctionCall(FunctionCall::new(
+                        None,
+                        "is_not_null".to_string(),
+                        vec![],
+                        vec![origin_stream_column_scalar_expr.clone()],
+                    )?),
                     origin_stream_column_scalar_expr,
                     current_stream_column_scalar_expr,
-                ],
-                return_type: Box::new(stream_column.data_type()),
-            });
+                ])?);
 
-            exprs.push(new_stream_column_scalar_expr.as_field_index_expr()?);
+            exprs.push(
+                new_stream_column_scalar_expr.as_expr_with(&|col| col.index.as_field_index())?,
+            );
         }
 
         // Add projection to keep input schema.

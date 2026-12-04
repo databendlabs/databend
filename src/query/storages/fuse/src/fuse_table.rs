@@ -85,6 +85,7 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::ApproxDistinctColumns;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::bind_normalized_key_exprs;
+use databend_common_sql::bind_partition_keys_for_pruning;
 use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
 use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::plans::TruncateMode;
@@ -144,6 +145,7 @@ use crate::FUSE_OPT_KEY_DATA_PAGE_ROWS;
 use crate::FUSE_OPT_KEY_DATA_RETENTION_NUM_SNAPSHOTS_TO_KEEP;
 use crate::FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS;
 use crate::FUSE_OPT_KEY_ENABLE_PARQUET_DICTIONARY;
+use crate::FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE;
 use crate::FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN;
 use crate::FUSE_OPT_KEY_FILE_SIZE;
 use crate::FUSE_OPT_KEY_ROW_PER_BLOCK;
@@ -491,6 +493,10 @@ impl FuseTable {
         self.get_option(FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN, false)
     }
 
+    pub fn enable_partial_update(&self) -> bool {
+        self.get_option(FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE, false)
+    }
+
     pub fn virtual_column_layout_policy(&self) -> VirtualColumnLayoutPolicy {
         VirtualColumnLayoutPolicy {
             max_direct_columns: self.get_option(
@@ -746,9 +752,13 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
     ) -> Option<PartitionPruningInfo> {
-        let partition_keys = self.linear_partition_keys(ctx);
-        (!partition_keys.is_empty()).then_some(PartitionPruningInfo {
-            partition_keys,
+        let key_exprs = self.resolve_partition_keys()?;
+        let keys = bind_partition_keys_for_pruning(ctx, Arc::new(self.clone()), key_exprs).ok()?;
+        Some(PartitionPruningInfo {
+            partition_keys: keys
+                .into_iter()
+                .map(|key| key.map(|key| self.key_to_remote_expr(key)))
+                .collect(),
             partition_key_id: self.partition_key_id(),
         })
     }
@@ -775,12 +785,14 @@ impl FuseTable {
 
     fn keys_to_remote_exprs(&self, keys: Vec<Expr<usize>>) -> Vec<RemoteExpr<String>> {
         keys.into_iter()
-            .map(|key| {
-                key.project_column_ref(|index| Ok(self.schema().field(*index).name().to_string()))
-                    .unwrap()
-                    .as_remote_expr()
-            })
+            .map(|key| self.key_to_remote_expr(key))
             .collect()
+    }
+
+    fn key_to_remote_expr(&self, key: Expr<usize>) -> RemoteExpr<String> {
+        key.project_column_ref(|index| Ok(self.schema().field(*index).name().to_string()))
+            .unwrap()
+            .as_remote_expr()
     }
 
     pub fn bloom_index_cols(&self) -> BloomIndexColumns {
@@ -1074,7 +1086,7 @@ impl FuseTable {
                 // update table meta options
                 table_info
                     .options_mut()
-                    .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), location.clone());
+                    .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), location);
 
                 // tweak schema
                 if let Some(ids_string) = table_info
@@ -1512,6 +1524,7 @@ impl Table for FuseTable {
             ctx.set_status_info(&format!("processed {} segments", (idx + 1) * chunk_size));
         }
 
+        let row_count = snapshot.summary.row_count;
         let col_stats_truncate_lens = &self.table_info.meta.field_stats_truncate_len;
         // ATTACH does not preserve the source column's STATS_TRUNCATE_LEN option.
         // Its string bounds may have been truncated at any number of characters.
@@ -1531,16 +1544,24 @@ impl Table for FuseTable {
                 // A stored min/max shorter than truncate_len cannot have been truncated.
                 // Otherwise, metadata cannot distinguish an unchanged original value
                 // from a result of truncation, so mark it as possibly truncated.
+                //
+                // A null bound is the exact answer only for a column whose rows
+                // are all NULL. Otherwise it is an unknown bound: the max of a
+                // string that has no truncated upper bound, or the bounds of
+                // statistics that do not cover every row.
+                let all_null = v.is_all_null(row_count);
                 let min_may_be_truncated = match &v.min {
                     Scalar::String(s) => {
                         unknown_string_truncation || s.chars().count() >= truncate_len
                     }
+                    Scalar::Null => !all_null,
                     _ => false,
                 };
                 let max_may_be_truncated = match &v.max {
                     Scalar::String(s) => {
                         unknown_string_truncation || s.chars().count() >= truncate_len
                     }
+                    Scalar::Null => !all_null,
                     _ => false,
                 };
                 (k, ColumnRange {

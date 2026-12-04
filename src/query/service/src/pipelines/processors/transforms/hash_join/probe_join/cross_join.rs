@@ -393,8 +393,13 @@ mod tests {
                 display_name: format!("c{id}"),
             })
         };
-        let predicate =
-            check_function(None, "lt", &[], &[column(0), column(1)], &BUILTIN_FUNCTIONS)?;
+        let predicate = check_function(
+            None,
+            "lt",
+            &[],
+            vec![column(0), column(1)],
+            &BUILTIN_FUNCTIONS,
+        )?;
         Ok(FilterExecutor::new(
             predicate,
             FunctionContext::default(),

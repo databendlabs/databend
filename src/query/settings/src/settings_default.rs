@@ -1003,6 +1003,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_partial_update_dual_write", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Makes an UPDATE of a table with enable_partial_update also rewrite each changed block whole, so that binaries before v1.2.964, which do not know column groups, can still read the table after a rollback. Turn off once rolling back is no longer needed.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",
@@ -1581,6 +1588,13 @@ impl DefaultSettings {
                 ("enable_distributed_pruning", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enable distributed index pruning, as it is very necessary and should remain enabled in the vast majority of cases.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_partition_cache_affinity", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Send each partition shuffled by hash to the node whose disk cache holds it from earlier queries, unless that node already has its share of the query's partitions. Off: partitions sorted by hash are cut into even slices, so a partition's node depends on the other partitions the query reads.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),

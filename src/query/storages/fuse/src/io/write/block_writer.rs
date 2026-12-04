@@ -164,6 +164,8 @@ pub struct BlockBuilder {
     /// - true: Output as BlockHLLState::Serialized(RawBlockHLL)
     /// - false: Output as BlockHLLState::Deserialized(BlockHLL)
     pub serialize_hll: bool,
+    /// Writes column group files, under the column group prefix, instead of block files.
+    pub column_group_file: bool,
 }
 
 impl BlockBuilder {
@@ -177,9 +179,13 @@ impl BlockBuilder {
             data_block,
             column_min_max,
         } = f(data_block, &self.cluster_stats_gen)?;
-        let (block_location, block_id) = self
-            .meta_locations
-            .gen_block_location(self.table_meta_timestamps);
+        let (block_location, block_id) = if self.column_group_file {
+            self.meta_locations
+                .gen_column_group_location(self.table_meta_timestamps)
+        } else {
+            self.meta_locations
+                .gen_block_location(self.table_meta_timestamps)
+        };
 
         let index_context = BlockIndexWriteContext {
             func_ctx: self.ctx.get_function_context()?,

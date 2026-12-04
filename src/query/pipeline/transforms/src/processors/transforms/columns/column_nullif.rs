@@ -155,7 +155,7 @@ where Self: Transform
         if !Self::column_need_transform(src_type, dest_type) {
             return Ok(expr);
         }
-        let args = [
+        let args = vec![
             Constant {
                 span,
                 scalar: Scalar::Array(column),
@@ -168,8 +168,8 @@ where Self: Transform
             span,
             "if",
             &[],
-            &[
-                check_function(span, "contains", &[], &args, fn_registry)?,
+            vec![
+                check_function(span, "contains", &[], args, fn_registry)?,
                 Constant {
                     span,
                     scalar: Scalar::Null,

@@ -130,3 +130,11 @@ DROP USER if exists 'test_c';
 DROP role if exists 'role_c';
 drop ROLE if exists \`role_test\`;
 "
+
+echo '-- test 12: HTTP session state may list a role the user was never granted: it is kept, but grants nothing'
+run_root_sql "DROP ROLE IF EXISTS role_escalated_0009"
+curl -s -u "testuser1:${TEST_USER_PASSWORD}" -XPOST "http://${QUERY_MYSQL_HANDLER_HOST}:${QUERY_HTTP_HANDLER_PORT}/v1/query" \
+	-H 'Content-Type: application/json' \
+	-d '{"sql": "CREATE ROLE role_escalated_0009", "session": {"secondary_roles": ["account_admin"]}}' |
+	jq -c '[.error.code, .session.secondary_roles]'
+echo "SELECT count(*) FROM system.roles WHERE name = 'role_escalated_0009'" | bendsql_connect_root

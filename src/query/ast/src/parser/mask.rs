@@ -329,10 +329,7 @@ fn mask_tokens(mut masked: Masked<'_>, nested: NestedMasker) -> (String, SqlSecr
                 if let Some(value) = replacement {
                     let quoted = QuotedString(&value, text.as_bytes()[0] as char).to_string();
                     if let Some(key) = pending_key {
-                        masked.replace(
-                            key.start..span.end,
-                            &format!("{} = {quoted}", &sql[key.clone()]),
-                        );
+                        masked.replace(key.start..span.end, &format!("{} = {quoted}", &sql[key]));
                     } else if value != unquote(text) {
                         masked.replace(span.clone(), &quoted);
                     }
@@ -388,10 +385,7 @@ fn mask_tokens(mut masked: Masked<'_>, nested: NestedMasker) -> (String, SqlSecr
                 {
                     secrets.push(text);
                     if let Some(key) = pending_key {
-                        masked.replace(
-                            key.start..span.end,
-                            &format!("{} = '***'", &sql[key.clone()]),
-                        );
+                        masked.replace(key.start..span.end, &format!("{} = '***'", &sql[key]));
                     } else {
                         masked.replace(span.clone(), "'***'");
                     }

@@ -634,7 +634,7 @@ fn test_decimal_hidden_payloads() {
                 .map(|(name, column)| (*name, column.data_type()))
                 .collect::<Vec<_>>();
             let raw = super::parser::parse_raw_expr(&text, &types, &BUILTIN_FUNCTIONS);
-            let expr = type_check::check(&raw, &BUILTIN_FUNCTIONS).unwrap();
+            let expr = type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
             let block = DataBlock::new_from_columns(columns.into_iter().map(|(_, c)| c).collect());
             let context = FunctionContext::default();
             let result = Evaluator::new(&block, &context, &BUILTIN_FUNCTIONS)

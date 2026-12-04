@@ -616,24 +616,9 @@ evaluation (internal):
 ast            : is_not_error((1 / denom) + cast('x' as int64))
 raw expr       : is_not_error(plus(divide(1, denom::Int64), CAST('x' AS Int64)))
 checked expr   : is_not_error<T0=Float64><T0>(plus<Float64, Int64>(divide<UInt8, Int64>(1_u8, denom), CAST<String>("x" AS Int64)))
-evaluation:
-+--------+----------+---------+
-|        | denom    | Output  |
-+--------+----------+---------+
-| Type   | Int64    | Boolean |
-| Domain | {-1..=4} | Unknown |
-| Row 0  | 2        | false   |
-| Row 1  | 0        | false   |
-| Row 2  | -1       | false   |
-| Row 3  | 4        | false   |
-+--------+----------+---------+
-evaluation (internal):
-+--------+------------------------------+
-| Column | Data                         |
-+--------+------------------------------+
-| denom  | Column(Int64([2, 0, -1, 4])) |
-| Output | Boolean([0b____0000])        |
-+--------+------------------------------+
+output type    : Boolean
+output domain  : Unknown
+output         : false
 
 
 ast            : is_not_error(if(denom = 4, cast('x' as int64), 1))
@@ -719,24 +704,9 @@ evaluation (internal):
 ast            : is_not_error((1 / denom) + (1 % 0))
 raw expr       : is_not_error(plus(divide(1, denom::Int64), modulo(1, 0)))
 checked expr   : is_not_error<T0=Float64><T0>(plus<Float64, UInt8>(divide<UInt8, Int64>(1_u8, denom), modulo<UInt8, UInt8>(1_u8, 0_u8)))
-evaluation:
-+--------+----------+---------+
-|        | denom    | Output  |
-+--------+----------+---------+
-| Type   | Int64    | Boolean |
-| Domain | {-1..=4} | Unknown |
-| Row 0  | 2        | false   |
-| Row 1  | 0        | false   |
-| Row 2  | -1       | false   |
-| Row 3  | 4        | false   |
-+--------+----------+---------+
-evaluation (internal):
-+--------+------------------------------+
-| Column | Data                         |
-+--------+------------------------------+
-| denom  | Column(Int64([2, 0, -1, 4])) |
-| Output | Boolean([0b____0000])        |
-+--------+------------------------------+
+output type    : Boolean
+output domain  : Unknown
+output         : false
 
 
 error: 

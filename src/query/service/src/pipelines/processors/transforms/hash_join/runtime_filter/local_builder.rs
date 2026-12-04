@@ -265,9 +265,8 @@ fn dedup_column(
         args: vec![array_expr],
     };
 
-    let expr = databend_common_expression::type_check::check(&distinct_expr, &BUILTIN_FUNCTIONS)?;
-    let block = DataBlock::empty_with_rows(1);
-    let evaluator = Evaluator::new(&block, func_ctx, &BUILTIN_FUNCTIONS);
+    let expr = databend_common_expression::type_check::check(distinct_expr, &BUILTIN_FUNCTIONS)?;
+    let evaluator = Evaluator::new_constant(func_ctx, &BUILTIN_FUNCTIONS);
     let value = evaluator.run(&expr)?;
 
     Ok(value.into_scalar().unwrap().into_array().unwrap())

@@ -46,7 +46,7 @@ fn checked_function_to_cast(
         None,
         name,
         params,
-        std::slice::from_ref(&argument),
+        vec![argument.clone()],
         &BUILTIN_FUNCTIONS,
     )
     .unwrap();
@@ -58,6 +58,48 @@ fn checked_function_to_cast(
             &BUILTIN_FUNCTIONS,
         )
     })
+}
+
+#[test]
+fn test_cast_plan_context_independence() {
+    for (source, dest, independent) in [
+        // Timestamp -> Int64 -> UInt64 uses no session settings in either step.
+        (
+            DataType::Timestamp,
+            DataType::Number(NumberDataType::UInt64),
+            true,
+        ),
+        (DataType::Variant.wrap_nullable(), DataType::String, true),
+        (
+            DataType::Variant.wrap_nullable(),
+            DataType::Timestamp,
+            false,
+        ),
+        (DataType::String, DataType::Variant, false),
+        // A NULL cast, such as the implicit one of `if(c, id, NULL)`, reads no settings.
+        (
+            DataType::Null,
+            DataType::Number(NumberDataType::Int32).wrap_nullable(),
+            true,
+        ),
+        (DataType::Null, DataType::Timestamp.wrap_nullable(), true),
+    ] {
+        let arg = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: source.clone(),
+            display_name: "arg".to_string(),
+        });
+        for is_try in [false, true] {
+            let cast = type_check::check_cast(None, is_try, arg.clone(), &dest, &BUILTIN_FUNCTIONS)
+                .unwrap();
+            assert_eq!(
+                cast.is_context_independent(&BUILTIN_FUNCTIONS),
+                independent,
+                "{source} -> {dest}, is_try={is_try}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -93,7 +135,7 @@ fn test_function_call_to_cast_uses_resolved_cast_function() {
         None,
         "to_decimal",
         &mismatched_decimal_params,
-        &[Expr::ColumnRef(ColumnRef {
+        vec![Expr::ColumnRef(ColumnRef {
             span: None,
             id: 0,
             data_type: DataType::Number(NumberDataType::Int64),
@@ -509,7 +551,7 @@ fn test_find_leveled_eq_filters() {
     for (text, expected_catalog, expected_database, expected_table) in cases {
         let raw_expr = parse_raw_expr(text, &cols, &BUILTIN_FUNCTIONS);
 
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let expr = type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS);
         let expr = expr
             .project_column_ref(|i| Ok(cols[*i].0.to_string()))
@@ -560,7 +602,7 @@ fn test_comparison_and_conversion_common_types_differ() {
     assert_eq!(conversion.right, ConversionClass::LosslessInjective);
 
     let raw_expr = parse_raw_expr("a = b", &[("a", uint64), ("b", int64)], &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
     let block = DataBlock::new_from_columns(vec![
         UInt64Type::from_data(vec![u64::MAX]),
         Int64Type::from_data(vec![-1]),

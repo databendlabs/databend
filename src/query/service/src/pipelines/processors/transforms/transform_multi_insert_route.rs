@@ -60,7 +60,7 @@ impl TransformMultiInsertRoute {
         let conditions = conditions
             .iter()
             .map(|condition| {
-                condition.project_column_ref(|id| {
+                condition.clone().project_column_ref(|id| {
                     condition_columns.binary_search(id).map_err(|_| {
                         ErrorCode::Internal(format!(
                             "multi-table insert WHEN reads input column {id}, which is not projected"

@@ -156,7 +156,7 @@ mod tests {
     fn test_compact_map_preserves_dependent_offsets() {
         let t = plus(plus(column(0), 1), 2);
         let p = plus(t.clone(), 3);
-        let expr = |raw: RawExpr| -> Expr { check(&raw, &BUILTIN_FUNCTIONS).unwrap() };
+        let expr = |raw: RawExpr| -> Expr { check(raw, &BUILTIN_FUNCTIONS).unwrap() };
         let operators = vec![
             BlockOperator::Map {
                 exprs: vec![expr(plus(column(0), 100)), expr(t)],

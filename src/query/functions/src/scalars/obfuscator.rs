@@ -23,7 +23,8 @@ use databend_common_column::buffer::Buffer;
 use databend_common_expression::Column;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
-use databend_common_expression::Value;
+use databend_common_expression::PartialEvalPolicy;
+use databend_common_expression::try_vectorize_with_row_builder_4_arg;
 use databend_common_expression::types::map::KvPair;
 use databend_common_expression::types::*;
 use databend_common_expression::vectorize_with_builder_2_arg;
@@ -122,18 +123,19 @@ struct MarkovModelParameters {
 pub fn register(registry: &mut FunctionRegistry) {
     register_feistel(registry);
 
-    registry.register_passthrough_nullable_4_arg::<ArrayType<GenericType<0>>,StringType,UInt64Type,StringType,StringType,_,_>(
+    registry.register_passthrough_nullable_4_arg::<
+        ArrayType<GenericType<0>>,
+        StringType,
+        UInt64Type,
+        StringType,
+        StringType,
+        _,
+        _,
+    >(
         "markov_generate",
-         |_,_,_,_,_|FunctionDomain::MayThrow,
-         move |model_arg, params_arg, seed, determinator, ctx| {
-            let generics = ctx.generics.to_vec();
-
-            let input_all_scalars =
-                model_arg.is_scalar() && params_arg.is_scalar() && determinator.is_scalar();
-            let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
-
-            let mut output = StringType::create_builder(process_rows, &generics);
-
+        |_, _, _, _, _| FunctionDomain::MayThrow,
+        |model_arg, params_arg, seed_arg, determinator, ctx| {
+            // A constant model or constant parameters are read once for all the rows.
             let table = model_arg
                 .as_scalar()
                 .and_then(|model| ColumnTable::try_new(model.clone()));
@@ -141,95 +143,73 @@ pub fn register(registry: &mut FunctionRegistry) {
                 .as_scalar()
                 .and_then(|params| serde_json::from_str::<MarkovModelParameters>(params).ok());
 
-            let mut code_points = Vec::new();
-            for index in 0..process_rows {
-                if let Some(validity) = &ctx.validity
-                    && !validity.get_bit(index) {
-                        output.commit_row();
-                        continue;
-                    }
+            try_vectorize_with_row_builder_4_arg::<
+                ArrayType<GenericType<0>>,
+                StringType,
+                UInt64Type,
+                StringType,
+                StringType,
+                String,
+            >(
+                PartialEvalPolicy::SkipInactiveRows,
+                |model, params_str, seed, determinator, output, _| {
+                    let table = match &table {
+                        Some(table) => table.clone(),
+                        None => ColumnTable::try_new(model.clone())
+                            .ok_or_else(|| invalid_model_error(&model))?,
+                    };
+                    let MarkovModelParameters {
+                        order,
+                        sliding_window_size,
+                    } = match params {
+                        Some(params) => params,
+                        None => parse_params(params_str)?,
+                    };
 
-                let table = match &table {
-                    Some(table) => table.clone(),
-                    None => {
-                        let model = unsafe { model_arg.index_unchecked(index) };
-                        let Some(table) = ColumnTable::try_new(model.clone()) else {
-                            let expect = DataType::Array(Box::new(DataType::Tuple(vec![
-                                UInt32Type::data_type(),                        // hash
-                                UInt32Type::data_type(),                        // total
-                                UInt32Type::data_type(),                        // count_end
-                                MapType::<UInt32Type, UInt32Type>::data_type(), // buckets
-                            ])));
-                            let got = DataType::Array(Box::new(model.data_type()));
-                            ctx.set_error(
-                                output.len(),
-                                format!("invalid model expect {expect:?}, but got {got:?}"),
-                            );
-                            output.commit_row();
-                            continue;
-                        };
-                        table
-                    }
-                };
-
-                let MarkovModelParameters {
-                    order,
-                    sliding_window_size,
-                } = match params {
-                    Some(params) => params,
-                    None => {
-                        let params = unsafe { params_arg.index_unchecked(index) };
-                        let Ok(params) = serde_json::from_str::<MarkovModelParameters>(params) else {
-                            ctx.set_error(output.len(), "invalid params");
-                            output.commit_row();
-                            continue;
-                        };
-                        if params.order == 0 {
-                            ctx.set_error(output.len(), "invalid order");
-                            output.commit_row();
-                            continue;
-                        }
-                        if params.sliding_window_size == 0 {
-                            ctx.set_error(output.len(), "invalid sliding_window_size");
-                            output.commit_row();
-                            continue;
-                        }
-                        params
-                    }
-                };
-
-                let seed = unsafe { seed.index_unchecked(index) };
-                let determinator = unsafe { determinator.index_unchecked(index) };
-                let desired_size = determinator.chars().count();
-                let mut writer = vec![0; determinator.len() * 2];
-
-                match generate(
-                    &table,
-                    order,
-                    seed,
-                    &mut writer,
-                    desired_size,
-                    sliding_window_size,
-                    determinator.as_bytes(),
-                    &mut code_points,
-                ) {
-                    Some(n) => {
-                        writer.truncate(n);
-                        output.put_and_commit(std::str::from_utf8(&writer).unwrap());
-                    }
-                    None => {
-                        ctx.set_error(output.len(), "logical error in markov model");
-                        output.commit_row();
-                    }
-                }
-            }
-            if input_all_scalars {
-                Value::Scalar(StringType::build_scalar(output))
-            } else {
-                Value::Column(StringType::build_column(output))
-            }
-        }
+                    let desired_size = determinator.chars().count();
+                    let mut writer = vec![0; determinator.len() * 2];
+                    let mut code_points = Vec::new();
+                    let n = generate(
+                        &table,
+                        order,
+                        seed,
+                        &mut writer,
+                        desired_size,
+                        sliding_window_size,
+                        determinator.as_bytes(),
+                        &mut code_points,
+                    )
+                    .ok_or("logical error in markov model")?;
+                    writer.truncate(n);
+                    output.put_str(std::str::from_utf8(&writer).unwrap());
+                    Ok(())
+                },
+            )(model_arg, params_arg, seed_arg, determinator, ctx)
+        },
     );
+}
+
+fn invalid_model_error(model: &Column) -> String {
+    let expect = DataType::Array(Box::new(DataType::Tuple(vec![
+        UInt32Type::data_type(),                        // hash
+        UInt32Type::data_type(),                        // total
+        UInt32Type::data_type(),                        // count_end
+        MapType::<UInt32Type, UInt32Type>::data_type(), // buckets
+    ])));
+    let got = DataType::Array(Box::new(model.data_type()));
+    format!("invalid model expect {expect:?}, but got {got:?}")
+}
+
+fn parse_params(params: &str) -> Result<MarkovModelParameters, String> {
+    let params = serde_json::from_str::<MarkovModelParameters>(params)
+        .map_err(|_| "invalid params".to_string())?;
+    if params.order == 0 {
+        return Err("invalid order".to_string());
+    }
+    if params.sliding_window_size == 0 {
+        return Err("invalid sliding_window_size".to_string());
+    }
+    Ok(params)
 }
 
 fn mask(num_bits: u32) -> u64 {

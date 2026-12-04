@@ -224,7 +224,7 @@ impl CopyIntoTablePlan {
             let filter_start = Instant::now();
             if self.dedup_full_path {
                 let prefix = get_path_prefix(&operator);
-                self.path_prefix = Some(prefix.clone());
+                self.path_prefix = Some(prefix);
             };
             let FilteredCopyFiles {
                 files_to_copy,

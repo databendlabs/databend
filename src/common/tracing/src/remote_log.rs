@@ -114,8 +114,8 @@ impl RemoteLog {
         let (tx, rx) = bounded(1);
         let remote_log = RemoteLog {
             cluster_id: labels.get("cluster_id").cloned().unwrap_or_default(),
-            node_id: node_id.clone(),
-            buffer: Arc::new(LogBuffer::new(tx.clone(), interval as u64)),
+            node_id,
+            buffer: Arc::new(LogBuffer::new(tx, interval as u64)),
         };
         rt.spawn(async move { RemoteLog::work(rx, &stage_name).await });
         let guard = RemoteLogGuard {
@@ -142,7 +142,7 @@ impl RemoteLog {
 
     pub async fn flush_without_wait(flush_buffer: Vec<RemoteLogElement>, stage_name: &str) {
         if let Some((op, path)) = Self::flush_operation(&flush_buffer, stage_name).await {
-            let path_clone = path.clone();
+            let path_clone = path;
             spawn(async move {
                 if let Err(e) = Self::do_flush(op, flush_buffer, &path_clone).await {
                     eprintln!("Failed to flush logs: {:?}", e);

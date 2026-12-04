@@ -17,7 +17,6 @@ use databend_common_expression::Expr;
 use databend_common_expression::RemoteExpr;
 use databend_common_sql::ColumnEntry;
 use databend_common_sql::MetadataRef;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::plans::ScalarExpr;
 
 /// Type a probe key that reached a scan and name its column as the scan reads it.
@@ -41,23 +40,20 @@ pub(crate) fn resolve_runtime_filter_probe_expr(
     }
 
     let metadata = metadata.read();
-    let probe_key = scalar
-        .as_raw_expr()
-        .type_check(&*metadata)?
-        .project_column_ref(|column| {
-            let entry = metadata.column(column.index);
-            if let ColumnEntry::BaseTableColumn(base_column) = entry {
-                if base_column.path_indices.is_none() {
-                    let table = metadata.table(base_column.table_index);
-                    let schema = table.table().schema_with_stream();
-                    if let Ok(field) = schema.field_of_column_id(base_column.column_id) {
-                        return Ok(field.name().clone());
-                    }
+    let probe_key = scalar.type_check_with_metadata(&metadata, &|column| {
+        let entry = metadata.column(column.index);
+        if let ColumnEntry::BaseTableColumn(base_column) = entry {
+            if base_column.path_indices.is_none() {
+                let table = metadata.table(base_column.table_index);
+                let schema = table.table().schema_with_stream();
+                if let Ok(field) = schema.field_of_column_id(base_column.column_id) {
+                    return Ok(field.name().clone());
                 }
-                return Ok(base_column.column_name.clone());
             }
-            Ok(column.column_name.clone())
-        })?;
+            return Ok(base_column.column_name.clone());
+        }
+        Ok(column.column_name.clone())
+    })?;
 
     Ok(Some(probe_key))
 }

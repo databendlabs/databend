@@ -347,6 +347,75 @@ impl PartialOrd for VirtualColumnName {
     }
 }
 
+/// The part of a recursive CTE definition being bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecursiveCteTerm {
+    Anchor,
+    Member,
+}
+
+/// How a reference to a recursive CTE binds at the current position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecursiveCteReference {
+    /// The CTE is not being defined here, so bind its whole definition.
+    Expand,
+    /// The reference is in the innermost recursive member of this CTE,
+    /// so it scans the current generation.
+    Scan,
+    /// The reference is in the anchor of this CTE. Expanding it again never ends.
+    InAnchor,
+    /// The reference is in the member of this CTE, but inside a nested recursive CTE.
+    /// The nested recursive CTE runs as a whole and cannot follow the outer generation.
+    InNestedRecursiveCte,
+}
+
+/// The recursive CTE terms enclosing the current binding position.
+#[derive(Clone, Debug, Default)]
+pub struct RecursiveCteScope {
+    /// Recursive CTE terms being bound, innermost last.
+    terms: Vec<(u32, RecursiveCteTerm)>,
+}
+
+impl RecursiveCteScope {
+    pub fn enter_anchor(&mut self, recursive_cte_id: u32) {
+        self.terms
+            .push((recursive_cte_id, RecursiveCteTerm::Anchor));
+    }
+
+    pub fn enter_member(&mut self, recursive_cte_id: u32) {
+        self.terms
+            .push((recursive_cte_id, RecursiveCteTerm::Member));
+    }
+
+    /// The recursive CTE whose member is the innermost term being bound.
+    pub fn active_member(&self) -> Option<u32> {
+        match self.terms.last() {
+            Some((id, RecursiveCteTerm::Member)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub fn resolve(&self, recursive_cte_id: u32) -> RecursiveCteReference {
+        let innermost = self.terms.len().saturating_sub(1);
+        // The innermost term defining this CTE decides. A member nested in the anchor's
+        // set operation (`a UNION ALL b UNION ALL c`) still scans the current generation.
+        match self
+            .terms
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (id, _))| *id == recursive_cte_id)
+        {
+            None => RecursiveCteReference::Expand,
+            Some((_, (_, RecursiveCteTerm::Anchor))) => RecursiveCteReference::InAnchor,
+            Some((pos, (_, RecursiveCteTerm::Member))) if pos == innermost => {
+                RecursiveCteReference::Scan
+            }
+            Some((_, (_, RecursiveCteTerm::Member))) => RecursiveCteReference::InNestedRecursiveCte,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ViewIdent {
     pub catalog: String,
@@ -396,6 +465,10 @@ pub struct BindContext {
     pub srf_info: SetReturningInfo,
 
     pub cte_context: CteContext,
+
+    /// The recursive CTE terms being bound.
+    /// Keep this in the context so scalar subqueries inherit it when creating a new binder.
+    pub recursive_cte_scope: RecursiveCteScope,
 
     /// A copy of the binder's definition scope, for binders that the type checker
     /// creates from this context (scalar subqueries) without access to the binder.
@@ -566,6 +639,7 @@ impl BindContext {
             windows: WindowInfo::default(),
             srf_info: SetReturningInfo::default(),
             cte_context: CteContext::default(),
+            recursive_cte_scope: RecursiveCteScope::default(),
             definition_scope: DefinitionScope::session(),
             grouping_key_scope: None,
             binding_views: HashSet::new(),
@@ -617,6 +691,7 @@ impl BindContext {
             windows: Default::default(),
             srf_info: Default::default(),
             cte_context: parent.cte_context.clone(),
+            recursive_cte_scope: parent.recursive_cte_scope.clone(),
             definition_scope: parent.definition_scope.clone(),
             grouping_key_scope: None,
             binding_views: parent.binding_views.clone(),
@@ -639,6 +714,7 @@ impl BindContext {
         bind_context.parent = self.parent.clone();
         bind_context.binding_depth = self.depth();
         bind_context.cte_context = self.cte_context.clone();
+        bind_context.recursive_cte_scope = self.recursive_cte_scope.clone();
         bind_context.definition_scope = self.definition_scope.clone();
         bind_context.udf_cache = self.udf_cache.clone();
         bind_context.binding_views = self.binding_views.clone();
@@ -706,15 +782,6 @@ impl BindContext {
 
     pub fn add_column_binding(&mut self, column_binding: ColumnBinding) {
         self.columns.push(column_binding);
-    }
-
-    pub fn named_window_spec(&self, window_name: &str) -> Result<WindowSpec> {
-        self.window_definitions
-            .get(window_name)
-            .ok_or_else(|| {
-                ErrorCode::SyntaxException(format!("Window definition {window_name} not found"))
-            })
-            .map(|entry| entry.value().clone())
     }
 
     /// Assigns 1-based column positions for the current result columns.

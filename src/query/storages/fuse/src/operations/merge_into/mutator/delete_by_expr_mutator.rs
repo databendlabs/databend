@@ -136,9 +136,8 @@ impl DeleteByExprMutator {
                     get_not(predicates, &self.func_ctx, data_block.num_rows())?;
 
                 // we need to add filter at the end of result block
-                let mut res_block = data_block
-                    .clone()
-                    .filter_boolean_value(&predicates_not.try_downcast().unwrap())?;
+                let mut res_block =
+                    data_block.filter_boolean_value(&predicates_not.try_downcast().unwrap())?;
 
                 res_block.add_value(Value::Scalar(Scalar::Boolean(false)), DataType::Boolean);
 

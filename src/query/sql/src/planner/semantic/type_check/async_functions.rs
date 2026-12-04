@@ -386,9 +386,8 @@ where A: TypeCheckAdapter
             }
         } else if let ScalarExpr::ConstantExpr(constant) = &resolved_args[0] {
             if let Some(stage) = constant.value.as_string() {
-                let stage_name = parse_stage_name(stage).map_err(|err| {
-                    ErrorCode::SemanticError(err.message().to_string()).set_span(span)
-                })?;
+                let stage_name = parse_stage_name(stage)
+                    .map_err(|err| ErrorCode::SemanticError(err.message()).set_span(span))?;
                 let stage_info = self
                     .adapter
                     .resolve_read_file_stage_info(span, &stage_name)?;

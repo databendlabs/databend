@@ -166,18 +166,17 @@ impl TempFilesTable {
         };
 
         let stream = {
-            let prefix = location_prefix.clone();
             let mut counter = 0;
             let ctx = ctx.clone();
 
             stream_source_from_entry_lister_with_chunk_size(
-                operator.clone(),
+                operator,
                 lister,
                 limit,
                 MAX_BATCH_SIZE,
                 move |entries| {
                     counter += entries.len();
-                    let block = Self::block_from_entries(&prefix, entries)?;
+                    let block = Self::block_from_entries(&location_prefix, entries)?;
                     ctx.set_status_info(format!("{} entries processed", counter).as_str());
                     Ok(block)
                 },

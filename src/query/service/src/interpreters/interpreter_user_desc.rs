@@ -68,7 +68,7 @@ impl Interpreter for DescUserInterpreter {
             let default_roles = vec![user.option.default_role().cloned().unwrap_or_default()];
             let default_warehouses =
                 vec![user.option.default_warehouse().cloned().unwrap_or_default()];
-            let roles = vec![user.grants.roles().iter().sorted().join(", ").to_string()];
+            let roles = vec![user.grants.roles().iter().sorted().join(", ")];
             let disableds = vec![user.option.disabled().cloned().unwrap_or_default()];
             let network_policies = vec![user.option.network_policy().cloned()];
             let password_policies = vec![user.option.password_policy().cloned()];

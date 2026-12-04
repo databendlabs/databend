@@ -441,13 +441,12 @@ impl Binder {
                             "Invalid table function result: field {field} has no tuple type"
                         ))
                     })?;
-                    let field_expr = ScalarExpr::FunctionCall(FunctionCall {
-                        span: *span,
-                        func_name: "get".to_string(),
-                        params: vec![Scalar::Number(NumberScalar::Int64((i + 1) as i64))],
-                        arguments: vec![scalar.clone()],
-                        return_type: Box::new(data_type.clone()),
-                    });
+                    let field_expr = ScalarExpr::FunctionCall(FunctionCall::new(
+                        *span,
+                        "get".to_string(),
+                        vec![Scalar::Number(NumberScalar::Int64((i + 1) as i64))],
+                        vec![scalar.clone()],
+                    )?);
                     let index = self
                         .metadata
                         .write()

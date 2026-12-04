@@ -348,7 +348,7 @@ where A: TypeCheckAdapter
             expr: Box::new(Self::placeholder(0, child, &facts)),
             dest_type: target_type.clone(),
         };
-        let Ok(checked) = type_check::check(&raw, &BUILTIN_FUNCTIONS) else {
+        let Ok(checked) = type_check::check(raw, &BUILTIN_FUNCTIONS) else {
             return ScalarFacts {
                 domain: None,
                 removable: false,
@@ -394,7 +394,7 @@ where A: TypeCheckAdapter
                 .map(|(index, (scalar, facts))| Self::placeholder(index, scalar, facts))
                 .collect(),
         };
-        let Ok(checked) = type_check::check(&raw, &BUILTIN_FUNCTIONS) else {
+        let Ok(checked) = type_check::check(raw, &BUILTIN_FUNCTIONS) else {
             return unknown;
         };
         match &checked {
@@ -592,13 +592,9 @@ where A: TypeCheckAdapter
                 scalar: constant.value.clone(),
                 data_type: Some(data_type.clone()),
             },
-            _ if facts.column_free => {
-                child
-                    .as_raw_expr()
-                    .project_column_ref(|_: &ColumnBinding| -> usize {
-                        unreachable!("a column-free expression has no column reference")
-                    })
-            }
+            _ if facts.column_free => child.as_raw_expr_with(&|_: &ColumnBinding| -> usize {
+                unreachable!("a column-free expression has no column reference")
+            }),
             ScalarExpr::CastExpr(cast) => RawExpr::Cast {
                 span: cast.span,
                 is_try: cast.is_try,
@@ -709,8 +705,7 @@ where A: TypeCheckAdapter
             params: func.params.clone(),
             args: vec![raw_arg(&func.arguments[0])?, raw_arg(&func.arguments[1])?],
         };
-        let EExpr::FunctionCall(mut call) = type_check::check(&raw, &BUILTIN_FUNCTIONS).ok()?
-        else {
+        let EExpr::FunctionCall(mut call) = type_check::check(raw, &BUILTIN_FUNCTIONS).ok()? else {
             return None;
         };
         for arg in &mut call.args {
@@ -844,7 +839,7 @@ where A: TypeCheckAdapter
                                 })
                                 .collect(),
                         };
-                        if type_check::check(&raw, &BUILTIN_FUNCTIONS).is_ok() {
+                        if type_check::check(raw, &BUILTIN_FUNCTIONS).is_ok() {
                             let mut args = args.into_iter().map(Some).collect::<Vec<_>>();
                             let kept = indices
                                 .iter()

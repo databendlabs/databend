@@ -16,11 +16,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::Engine;
-use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_base::runtime::Runtime;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PushDownInfo;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
@@ -88,40 +85,19 @@ async fn apply_snapshot_pruning(
     )?);
 
     let mut prune_pipeline = Pipeline::create();
-    let (segment_tx, segment_rx) = async_channel::bounded(8);
     let (res_tx, res_rx) = async_channel::unbounded();
     fuse_table.prune_column_oriented_segments_with_pipeline(
         fuse_pruner.clone(),
         &mut prune_pipeline,
         ctx.clone(),
         0,
-        segment_rx,
+        segment_locs,
         res_tx,
         cache_key,
         schema.clone(),
         HashSet::new(),
-        segment_locs.len(),
     )?;
     prune_pipeline.set_max_threads(1);
-    prune_pipeline.set_on_init(move || {
-        // We cannot use the runtime associated with the query to avoid increasing its lifetime.
-        GlobalIORuntime::instance().spawn(async move {
-            // avoid block global io runtime
-            let runtime = Runtime::with_worker_threads(2, None)?;
-            let join_handler = runtime.spawn(async move {
-                for segment in segment_locs {
-                    let _ = segment_tx.send(segment).await;
-                }
-                Ok::<_, ErrorCode>(())
-            });
-            join_handler
-                .await
-                .unwrap()
-                .expect("Join error while in prune pipeline");
-            Ok::<_, ErrorCode>(())
-        });
-        Ok(())
-    });
 
     let settings = ExecutorSettings {
         query_id: Arc::new("".to_string()),

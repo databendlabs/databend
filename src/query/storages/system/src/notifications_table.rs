@@ -112,7 +112,7 @@ impl AsyncSystemTable for NotificationsTable {
         let query_id = ctx.get_id();
         let user = ctx.get_current_user()?.identity().display().to_string();
         let req = ListNotificationRequest {
-            tenant_id: tenant.tenant_name().to_string().clone(),
+            tenant_id: tenant.tenant_name().to_string(),
         };
 
         let cloud_api = CloudControlApiProvider::instance();

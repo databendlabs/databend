@@ -108,6 +108,9 @@ pub struct TxnBuffer {
     table_hooks: BTreeMap<(String, u64), TxnTableHook>,
     // Only successfully buffered writes contribute.
     table_deltas: HashMap<u64, TxnTableDelta>,
+    // Serialized lineage of statements that wrote in this transaction. It is published only
+    // after the commit succeeds, and discarded with the buffer on rollback or failure.
+    lineage_logs: Vec<String>,
 
     // TODO doc this
     table_tnx_begin_timestamps: HashMap<u64, DateTime<Utc>>,
@@ -168,7 +171,7 @@ impl TxnBuffer {
 
             self.mutated_tables.insert(table_id, TableInfo {
                 meta: req.new_table_meta.clone(),
-                ..table_info.clone()
+                ..table_info
             });
 
             self.base_snapshot_location
@@ -200,7 +203,7 @@ impl TxnBuffer {
                 db_name,
                 table_name,
                 meta: req.new_table_meta.clone(),
-                copied_files: req.copied_files.clone(),
+                copied_files: req.copied_files,
             });
         }
 
@@ -556,6 +559,14 @@ impl TxnManager {
         std::mem::take(&mut self.txn_buffer.need_purge_files)
     }
 
+    pub fn defer_lineage_logs(&mut self, logs: impl IntoIterator<Item = String>) {
+        self.txn_buffer.lineage_logs.extend(logs);
+    }
+
+    pub fn take_lineage_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.txn_buffer.lineage_logs)
+    }
+
     pub fn defer_table_purge(&mut self, table_info: TableInfo) {
         self.txn_buffer
             .tables_need_purge
@@ -655,6 +666,29 @@ mod tests {
         let (db, table) = TxnBuffer::parse_db_tbl_name("'db'.'tbl'");
         assert_eq!(db, "db");
         assert_eq!(table, "tbl");
+    }
+
+    #[test]
+    fn test_deferred_lineage_logs_follow_the_transaction() {
+        let txn_mgr = TxnManager::init();
+        let mut txn_mgr = txn_mgr.lock();
+
+        txn_mgr.begin();
+        txn_mgr.defer_lineage_logs(["rolled-back".to_string()]);
+        txn_mgr.clear();
+        assert!(txn_mgr.take_lineage_logs().is_empty());
+
+        txn_mgr.begin();
+        txn_mgr.defer_lineage_logs(["failed".to_string()]);
+        txn_mgr.set_fail();
+        assert!(txn_mgr.take_lineage_logs().is_empty());
+        txn_mgr.clear();
+
+        txn_mgr.begin();
+        txn_mgr.defer_lineage_logs(["first".to_string()]);
+        txn_mgr.defer_lineage_logs(["second".to_string()]);
+        assert_eq!(txn_mgr.take_lineage_logs(), vec!["first", "second"]);
+        assert!(txn_mgr.take_lineage_logs().is_empty());
     }
 
     #[test]

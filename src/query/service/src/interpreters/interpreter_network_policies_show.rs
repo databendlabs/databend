@@ -59,9 +59,9 @@ impl Interpreter for ShowNetworkPoliciesInterpreter {
             let mut comments = Vec::with_capacity(network_policies.len());
             for network_policy in network_policies {
                 names.push(network_policy.name.clone());
-                allowed_ip_lists.push(network_policy.allowed_ip_list.join(",").clone());
-                blocked_ip_lists.push(network_policy.blocked_ip_list.join(",").clone());
-                comments.push(network_policy.comment.clone());
+                allowed_ip_lists.push(network_policy.allowed_ip_list.join(","));
+                blocked_ip_lists.push(network_policy.blocked_ip_list.join(","));
+                comments.push(network_policy.comment);
             }
 
             PipelineBuildResult::from_blocks(vec![DataBlock::new_from_columns(vec![

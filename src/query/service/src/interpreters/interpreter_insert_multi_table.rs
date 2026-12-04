@@ -218,7 +218,7 @@ impl InsertMultiTableInterpreter {
                 serializable_tables.clone(),
             );
             let remote_commit_input = PhysicalPlan::new(ChunkMerge {
-                group_ids: group_ids.clone(),
+                group_ids,
                 input: remote_write_plan,
                 meta: PhysicalPlanMeta::new("ChunkMerge"),
             });
@@ -420,8 +420,7 @@ impl InsertMultiTableInterpreter {
         for (idx, when) in self.plan.whens.iter().enumerate() {
             let expr = when
                 .condition
-                .as_expr()?
-                .project_column_ref(|col| schema.index_of(&col.index.to_string()))?;
+                .try_as_expr_with(&|col| schema.index_of(&col.index.to_string()))?;
             conditions.push(cast_expr_to_non_null_boolean(expr)?.as_remote_expr());
             let name = format!("_insert_multi_matched_{idx}");
             let symbol = metadata
@@ -558,15 +557,19 @@ impl RouteColumns {
                     let matched = route_column_ref(column, schema)?;
                     matched_any = Some(match matched_any {
                         None => matched,
-                        Some(prev) => {
-                            check_function(None, "or", &[], &[prev, matched], &BUILTIN_FUNCTIONS)?
-                        }
+                        Some(prev) => check_function(
+                            None,
+                            "or",
+                            &[],
+                            vec![prev, matched],
+                            &BUILTIN_FUNCTIONS,
+                        )?,
                     });
                 }
                 let matched_any = matched_any.ok_or_else(|| {
                     ErrorCode::Internal("multi-table insert ELSE requires a WHEN clause")
                 })?;
-                check_function(None, "not", &[], &[matched_any], &BUILTIN_FUNCTIONS)?
+                check_function(None, "not", &[], vec![matched_any], &BUILTIN_FUNCTIONS)?
             }
             (RouteColumns::Unconditional, BranchRoute::When(_) | BranchRoute::Else) => {
                 return Err(ErrorCode::Internal(
@@ -592,9 +595,7 @@ pub(crate) fn scalar_expr_to_remote_expr(
     expr: &ScalarExpr,
     block_schema: &DataSchema,
 ) -> Result<RemoteExpr> {
-    let expr = expr
-        .as_expr()?
-        .project_column_ref(|col| block_schema.index_of(&col.index.to_string()))?;
+    let expr = expr.try_as_expr_with(&|col| block_schema.index_of(&col.index.to_string()))?;
     Ok(expr.as_remote_expr())
 }
 

@@ -26,7 +26,6 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::Sinker;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::binder::JoinPredicate;
 use databend_common_sql::binder::wrap_cast;
 use databend_common_sql::optimizer::ir::PExpr;
@@ -311,17 +310,13 @@ fn resolve_range_condition(
                 let join_predicate = JoinPredicate::new(arg, left_prop, right_prop);
                 match join_predicate {
                     JoinPredicate::Left(_) => {
-                        left = Some(arg.type_check(left_schema.as_ref())?.project_column_ref(
-                            |index| left_schema.index_of(&index.to_string()),
-                        )?);
+                        left = Some(arg.type_check_in(left_schema.as_ref())?);
                     }
                     JoinPredicate::Right(_) => {
                         if idx == 0 {
                             opposite = true;
                         }
-                        right = Some(arg.type_check(right_schema.as_ref())?.project_column_ref(
-                            |index| right_schema.index_of(&index.to_string()),
-                        )?);
+                        right = Some(arg.type_check_in(right_schema.as_ref())?);
                     }
                     JoinPredicate::ALL(_)
                     | JoinPredicate::Both { .. }
@@ -350,8 +345,6 @@ fn resolve_range_condition(
 }
 
 pub fn resolve_scalar(scalar: &ScalarExpr, schema: &DataSchema) -> Result<RemoteExpr> {
-    let expr = scalar
-        .type_check(schema)?
-        .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+    let expr = scalar.type_check_in(schema)?;
     Ok(expr.as_remote_expr())
 }

@@ -113,7 +113,7 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
     } else {
         "and_filters"
     };
-    check_function(None, name, &[], &conjuncts, &BUILTIN_FUNCTIONS)
+    check_function(None, name, &[], conjuncts, &BUILTIN_FUNCTIONS)
 }
 
 /// The first stage of a prewhere: the leading conjuncts are evaluated on their columns first,
@@ -2665,7 +2665,7 @@ mod tests {
     }
 
     fn call(name: &str, args: &[Expr<String>]) -> Expr<String> {
-        check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
+        check_function(None, name, &[], args.to_vec(), &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn int(value: i32) -> Expr<String> {

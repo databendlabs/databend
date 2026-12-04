@@ -22,7 +22,6 @@ use databend_common_expression::RemoteExpr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::ColumnSet;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::optimizer::ir::PExpr;
 
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -127,11 +126,7 @@ impl PhysicalPlanBuilder {
             .map(|row| {
                 row.iter()
                     .map(|scalar| {
-                        let expr = scalar
-                            .type_check(input_schema.as_ref())?
-                            .project_column_ref(|index| {
-                                input_schema.index_of(&index.to_string())
-                            })?;
+                        let expr = scalar.type_check_in(input_schema.as_ref())?;
                         let (expr, _) = ConstantFolder::fold(
                             Cow::Owned(expr),
                             &self.func_ctx,

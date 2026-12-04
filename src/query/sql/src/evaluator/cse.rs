@@ -68,7 +68,7 @@ pub fn apply_cse(
                             span: None,
                             id: temp_var_counter,
                             data_type: cse_candidate.data_type().clone(),
-                            display_name: temp_var.clone(),
+                            display_name: temp_var,
                         }
                         .into();
 
@@ -290,7 +290,7 @@ mod tests {
             &BUILTIN_FUNCTIONS,
         );
         ConstantFolder::fold(
-            Cow::Owned(check(&raw, &BUILTIN_FUNCTIONS).unwrap()),
+            Cow::Owned(check(raw, &BUILTIN_FUNCTIONS).unwrap()),
             &FunctionContext::default(),
             &BUILTIN_FUNCTIONS,
         )
@@ -425,11 +425,12 @@ mod tests {
             &BUILTIN_FUNCTIONS,
         );
         ConstantFolder::fold(
-            Cow::Owned(check(&raw, &BUILTIN_FUNCTIONS).unwrap()),
+            Cow::Owned(check(raw, &BUILTIN_FUNCTIONS).unwrap()),
             &FunctionContext::default(),
             &BUILTIN_FUNCTIONS,
         )
         .0
+        .into_owned()
         .project_column_ref(|_| Ok(id))
         .unwrap()
     }
@@ -520,7 +521,7 @@ mod tests {
 
     #[test]
     fn test_cse_remaps_lambda_args_not_local_columns() {
-        let body = dependent_expr("a + 1", 1).as_remote_expr();
+        let body = dependent_expr("a + 1", 1);
         let mut lambda = Expr::LambdaFunctionCall(expr::LambdaFunctionCall {
             span: None,
             name: "array_transform".to_string(),
@@ -596,7 +597,7 @@ mod tests {
 
         // The expressions render identically, but refer to different input columns.
         let exprs = [plus(0), plus(0), plus(1), plus(1)]
-            .iter()
+            .into_iter()
             .map(|expr| check(expr, &BUILTIN_FUNCTIONS).unwrap())
             .collect();
         let operators = apply_cse(

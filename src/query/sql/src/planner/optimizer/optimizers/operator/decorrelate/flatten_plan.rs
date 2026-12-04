@@ -1082,11 +1082,11 @@ impl SubqueryDecorrelatorOptimizer {
 
         let mut predicates = Vec::new();
         if let Some(row_limit) = limit.limit {
-            predicates.push(ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "lte".to_string(),
-                params: vec![],
-                arguments: vec![
+            predicates.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                None,
+                "lte".to_string(),
+                vec![],
+                vec![
                     row_number_column.clone(),
                     ScalarExpr::ConstantExpr(ConstantExpr {
                         span: None,
@@ -1095,24 +1095,22 @@ impl SubqueryDecorrelatorOptimizer {
                         )),
                     }),
                 ],
-                return_type: Box::new(DataType::Boolean),
-            }));
+            )?));
         }
 
         if limit.offset > 0 {
-            predicates.push(ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "gt".to_string(),
-                params: vec![],
-                arguments: vec![
+            predicates.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                None,
+                "gt".to_string(),
+                vec![],
+                vec![
                     row_number_column,
                     ScalarExpr::ConstantExpr(ConstantExpr {
                         span: None,
                         value: Scalar::Number(NumberScalar::UInt64(limit.offset as u64)),
                     }),
                 ],
-                return_type: Box::new(DataType::Boolean),
-            }));
+            )?));
         }
 
         Ok((
@@ -1238,11 +1236,7 @@ impl SubqueryDecorrelatorOptimizer {
         let mut input = subquery.unary_child();
         let mut skipped_count_sort = false;
         if let RelOperator::Sort(sort) = input.plan()
-            && sort.limit.is_none()
-            && sort
-                .window_partition
-                .as_ref()
-                .is_none_or(|partition| partition.top.is_none())
+            && sort.preserves_rows()
             && (!window.partition_by.is_empty() || !window.order_by.is_empty())
         {
             skipped_count_sort = self.sort_contains_count(sort);
@@ -1720,7 +1714,7 @@ impl SubqueryDecorrelatorOptimizer {
             .copied()
             .map(|old| {
                 let column_entry = metadata.column(old);
-                let name = column_entry.name().to_string();
+                let name = column_entry.name();
                 let data_type = column_entry.data_type();
                 let new = metadata.add_derived_column(name, data_type);
                 derived_columns.record(old, new);

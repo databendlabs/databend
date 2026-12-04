@@ -262,7 +262,7 @@ fn build_subquery(
         .collect::<Vec<_>>();
 
     let from = if train_list.is_empty() {
-        vec![table.clone()]
+        vec![table]
     } else {
         vec![table.clone(), TableReference::Subquery {
             span: None,

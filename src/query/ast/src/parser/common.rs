@@ -553,7 +553,7 @@ where
                         )));
                     }
 
-                    match f.parse(i1.clone()) {
+                    match f.parse(i1) {
                         Err(e) => return Err(e),
                         Ok((i2, o)) => {
                             res.push(o);
@@ -604,7 +604,7 @@ where
                         )));
                     }
 
-                    match f.parse(i1.clone()) {
+                    match f.parse(i1) {
                         Err(e) => return Err(e),
                         Ok((i2, o)) => {
                             res.push(o);

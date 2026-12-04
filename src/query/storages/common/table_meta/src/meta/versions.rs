@@ -54,6 +54,9 @@ pub enum SegmentInfoVersion {
     V2(PhantomData<v2::SegmentInfo>),
     V3(PhantomData<v3::SegmentInfo>),
     V4(PhantomData<v4::SegmentInfo>),
+    /// [`v4::SegmentInfo::SPLIT_BLOCKS_VERSION`]: the layout of version 4, with a block that a
+    /// binary which does not know `column_groups` would misread.
+    V5(PhantomData<v4::SegmentInfo>),
 }
 
 impl SegmentInfoVersion {
@@ -64,6 +67,7 @@ impl SegmentInfoVersion {
             SegmentInfoVersion::V2(a) => Self::ver(a),
             SegmentInfoVersion::V3(a) => Self::ver(a),
             SegmentInfoVersion::V4(a) => Self::ver(a),
+            SegmentInfoVersion::V5(_) => v4::SegmentInfo::SPLIT_BLOCKS_VERSION,
         }
     }
 
@@ -173,8 +177,9 @@ mod converters {
                 2 => Ok(SegmentInfoVersion::V2(testify_version::<_, 2>(PhantomData))),
                 3 => Ok(SegmentInfoVersion::V3(testify_version::<_, 3>(PhantomData))),
                 4 => Ok(SegmentInfoVersion::V4(testify_version::<_, 4>(PhantomData))),
+                v4::SegmentInfo::SPLIT_BLOCKS_VERSION => Ok(SegmentInfoVersion::V5(PhantomData)),
                 _ => Err(ErrorCode::Internal(format!(
-                    "unknown segment version {value}, versions supported: 0, 1, 2, 3, 4"
+                    "unknown segment version {value}, versions supported: 0, 1, 2, 3, 4, 5"
                 ))),
             }
         }

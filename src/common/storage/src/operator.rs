@@ -118,19 +118,19 @@ fn init_operator_uncached_with(
             init_azblob_operator(cfg, endpoint_policy_scope)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::Fs(cfg) => build_operator(
             init_fs_operator(cfg)?,
             None,
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::Gcs(cfg) => build_operator(
             init_gcs_operator(cfg, endpoint_policy_scope)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         #[cfg(feature = "storage-hdfs")]
         StorageParams::Hdfs(cfg) => build_operator(
@@ -145,7 +145,7 @@ fn init_operator_uncached_with(
                 builder,
                 cfg.network_config.as_ref(),
                 endpoint_policy_scope,
-                retry_stats.clone(),
+                retry_stats,
             )?
             .layer(layer)
         }
@@ -153,49 +153,49 @@ fn init_operator_uncached_with(
             init_ipfs_operator(cfg)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::Memory => build_operator(
             init_memory_operator()?,
             None,
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::Obs(cfg) => build_operator(
             init_obs_operator(cfg)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::S3(cfg) => build_operator(
             init_s3_operator(cfg, endpoint_policy_scope)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::Oss(cfg) => build_operator(
             init_oss_operator(cfg)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::Webhdfs(cfg) => build_operator(
             init_webhdfs_operator(cfg)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::Cos(cfg) => build_operator(
             init_cos_operator(cfg)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         StorageParams::Huggingface(cfg) => build_operator(
             init_huggingface_operator(cfg)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
-            retry_stats.clone(),
+            retry_stats,
         )?,
         v => {
             return Err(Error::new(

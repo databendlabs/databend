@@ -143,7 +143,7 @@ fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr
                 probe_key.span(),
                 "eq",
                 &[],
-                &[probe_key.clone(), value],
+                vec![probe_key.clone(), value],
                 &BUILTIN_FUNCTIONS,
             )
         })
@@ -152,7 +152,7 @@ fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr
     let expr = if eq_exprs.len() == 1 {
         eq_exprs[0].clone()
     } else {
-        check_function(None, "or_filters", &[], &eq_exprs, &BUILTIN_FUNCTIONS)?
+        check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)?
     };
 
     Ok((expr, inlist_value_count))
@@ -250,7 +250,7 @@ async fn build_bloom_filter(
 
     if total_items < 3_000_000 {
         let mut filter = Sbbf::new_with_ndv_fpp(total_items as u64, RUNTIME_BLOOM_FILTER_FPP)
-            .map_err(|e| ErrorCode::Internal(e.to_string()))?;
+            .map_err(ErrorCode::Internal)?;
         filter.insert_hash_batch(&bloom);
         filter.fold_to_target_fpp(RUNTIME_BLOOM_FILTER_FPP);
         return Ok(RuntimeFilterBloom {
@@ -260,7 +260,7 @@ async fn build_bloom_filter(
 
     let start = std::time::Instant::now();
     let builder = SbbfAtomic::new_with_ndv_fpp(total_items as u64, RUNTIME_BLOOM_FILTER_FPP)
-        .map_err(|e| ErrorCode::Internal(e.to_string()))?
+        .map_err(ErrorCode::Internal)?
         .insert_hash_batch_parallel(bloom, max_threads);
     let mut filter = builder.finish();
     let unfolded_size = filter.estimated_memory_size();
@@ -641,8 +641,14 @@ mod tests {
             scalar: Scalar::Number(NumberScalar::Int32(10)),
             data_type: int32_type.clone(),
         });
-        let probe_expr =
-            check_function(None, "plus", &[], &[probe_column, ten], &BUILTIN_FUNCTIONS).unwrap();
+        let probe_expr = check_function(
+            None,
+            "plus",
+            &[],
+            vec![probe_column, ten],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
 
         let mut inlist_builder = ColumnBuilder::with_capacity(probe_expr.data_type(), 1);
         inlist_builder.push(Scalar::Number(11i64.into()).as_ref());

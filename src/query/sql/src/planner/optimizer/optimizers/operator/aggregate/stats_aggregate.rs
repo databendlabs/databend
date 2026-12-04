@@ -169,7 +169,7 @@ impl RuleStatsAggregateOptimizer {
                             ColumnBindingBuilder::new(
                                 agg_func.display_name.clone(),
                                 agg.index,
-                                agg_func.return_type.clone(),
+                                agg_func.return_type,
                                 Visibility::Visible,
                             )
                             .build()

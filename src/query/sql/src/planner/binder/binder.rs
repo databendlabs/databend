@@ -39,7 +39,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::principal::StageFileFormatType;
-use databend_common_meta_app::schema::MVSourceBindingSnapshot;
+use databend_common_meta_app::schema::MVInfo;
 use databend_storages_common_table_meta::table::is_stream_name;
 
 use super::Any;
@@ -79,8 +79,8 @@ use crate::plans::UseCatalogPlan;
 use crate::plans::UseDatabasePlan;
 use crate::plans::Visitor;
 
-/// The materialized-view bindings of source tables, by catalog name and source table id.
-pub(crate) type MVSourceBindings = HashMap<(String, u64), Arc<MVSourceBindingSnapshot>>;
+/// The valid materialized views of source tables, by catalog name and source table id.
+pub(crate) type MVSourceBindings = HashMap<(String, u64), Arc<Vec<MVInfo>>>;
 
 /// Binder is responsible to transform AST of a query into a canonical logical SExpr.
 ///
@@ -99,9 +99,6 @@ pub struct Binder {
     /// The `ExpressionScanContext` is used to store the information of
     /// expression scan and hash join build cache.
     pub expression_scan_context: ExpressionScanContext,
-    /// Name of the recursive CTE whose recursive branch is currently being bound.
-    /// Only that CTE should treat self references as `RecursiveCteScan`.
-    pub bind_recursive_cte: Option<String>,
     pub m_cte_table_name: HashMap<String, String>,
     /// Binder-local table instances that take precedence over catalog resolution.
     pub pre_resolved_tables: HashMap<(String, String, String), Arc<dyn Table>>,
@@ -143,7 +140,6 @@ impl Binder {
             name_resolution_ctx,
             metadata,
             expression_scan_context: ExpressionScanContext::new(),
-            bind_recursive_cte: None,
             m_cte_table_name: HashMap::new(),
             pre_resolved_tables: HashMap::new(),
             pre_resolved_mv_bindings: MVSourceBindings::new(),
@@ -968,10 +964,6 @@ impl Binder {
         )?;
         let (scalar, _) = *type_checker.resolve(expr)?;
         Ok(scalar)
-    }
-
-    pub fn set_bind_recursive_cte(&mut self, val: Option<String>) {
-        self.bind_recursive_cte = val;
     }
 
     pub fn recursive_cte_column_type(data_type: &DataType) -> DataType {

@@ -83,7 +83,7 @@ fn benchmark_input(key_count: usize) -> BenchmarkInput {
             None,
             "lower",
             &[],
-            std::slice::from_ref(&text_key),
+            vec![text_key.clone()],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap(),
@@ -91,7 +91,7 @@ fn benchmark_input(key_count: usize) -> BenchmarkInput {
             None,
             "concat",
             &[],
-            &[text_key, tag_key],
+            vec![text_key, tag_key],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap(),
@@ -103,14 +103,7 @@ fn benchmark_input(key_count: usize) -> BenchmarkInput {
     let legacy_hash_keys = keys
         .iter()
         .map(|key| {
-            check_function(
-                None,
-                "siphash",
-                &[],
-                std::slice::from_ref(key),
-                &BUILTIN_FUNCTIONS,
-            )
-            .unwrap()
+            check_function(None, "siphash", &[], vec![key.clone()], &BUILTIN_FUNCTIONS).unwrap()
         })
         .collect();
     BenchmarkInput {

@@ -183,10 +183,10 @@ pub fn bind_table_args(
     let named_args: HashMap<String, Scalar> = named_args
         .into_iter()
         .map(|(name, scalar, ast_expr)| match scalar {
-            ScalarExpr::ConstantExpr(ConstantExpr { value, .. }) => Ok((name.name.clone(), value)),
+            ScalarExpr::ConstantExpr(ConstantExpr { value, .. }) => Ok((name.name, value)),
             _ => {
                 let value = try_fold_to_scalar(scalar, ast_expr, scalar_binder, subquery_executor)?;
-                Ok((name.name.clone(), value))
+                Ok((name.name, value))
             }
         })
         .collect::<Result<HashMap<_, _>>>()?;

@@ -59,9 +59,9 @@ impl Interpreter for DescNetworkPolicyInterpreter {
                 .await?;
 
             let names = vec![network_policy.name.clone()];
-            let allowed_ip_lists = vec![network_policy.allowed_ip_list.join(",").clone()];
-            let blocked_ip_lists = vec![network_policy.blocked_ip_list.join(",").clone()];
-            let comments = vec![network_policy.comment.clone()];
+            let allowed_ip_lists = vec![network_policy.allowed_ip_list.join(",")];
+            let blocked_ip_lists = vec![network_policy.blocked_ip_list.join(",")];
+            let comments = vec![network_policy.comment];
 
             PipelineBuildResult::from_blocks(vec![DataBlock::new_from_columns(vec![
                 StringType::from_data(names),

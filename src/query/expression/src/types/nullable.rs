@@ -325,6 +325,9 @@ impl<T: ReturnType> ReturnType for NullableType<T> {
     }
 }
 
+/// A column of values with a validity bitmap. The value of a row that the validity unsets is
+/// undefined: a default value, or what an evaluation left in a failed row (see `EvalErrors`).
+/// Reading it is undefined behavior.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NullableColumn<T: AccessType> {
     column: T::Column,

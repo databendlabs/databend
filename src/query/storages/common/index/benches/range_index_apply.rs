@@ -98,12 +98,13 @@ mod range_index_apply {
             data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
         });
 
-        let eq = check_function(None, "eq", &[], &[site_code, target], &BUILTIN_FUNCTIONS).unwrap();
+        let eq =
+            check_function(None, "eq", &[], vec![site_code, target], &BUILTIN_FUNCTIONS).unwrap();
         let contains = check_function(
             None,
             "contains",
             &[],
-            &[in_list, account],
+            vec![in_list, account],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();
@@ -111,7 +112,7 @@ mod range_index_apply {
             None,
             "and_filters",
             &[],
-            &[eq, contains],
+            vec![eq, contains],
             &BUILTIN_FUNCTIONS,
         )
         .unwrap()
@@ -163,7 +164,7 @@ mod range_index_apply {
         let blocks = block_stats(&schema);
         let kept = blocks
             .iter()
-            .filter(|stats| index.apply(stats, None, None, |_| false).unwrap())
+            .filter(|stats| index.apply(stats, None, None, None, |_| false).unwrap())
             .count();
         assert_eq!(kept, MATCHING_BLOCKS);
         (index, blocks)
@@ -178,7 +179,7 @@ mod range_index_apply {
             let mut kept = 0usize;
             for stats in &blocks {
                 if index
-                    .apply(divan::black_box(stats), None, None, |_| false)
+                    .apply(divan::black_box(stats), None, None, None, |_| false)
                     .unwrap()
                 {
                     kept += 1;
@@ -195,10 +196,10 @@ mod range_index_apply {
     fn single_block_short_circuit(bencher: divan::Bencher, in_len: usize) {
         let (index, blocks) = build_index(in_len);
         let stats = blocks.last().unwrap();
-        assert!(!index.apply(stats, None, None, |_| false).unwrap());
+        assert!(!index.apply(stats, None, None, None, |_| false).unwrap());
         bencher.bench(|| {
             index
-                .apply(divan::black_box(stats), None, None, |_| false)
+                .apply(divan::black_box(stats), None, None, None, |_| false)
                 .unwrap()
         });
     }
@@ -209,10 +210,10 @@ mod range_index_apply {
     fn single_block_kept(bencher: divan::Bencher, in_len: usize) {
         let (index, blocks) = build_index(in_len);
         let stats = blocks.first().unwrap();
-        assert!(index.apply(stats, None, None, |_| false).unwrap());
+        assert!(index.apply(stats, None, None, None, |_| false).unwrap());
         bencher.bench(|| {
             index
-                .apply(divan::black_box(stats), None, None, |_| false)
+                .apply(divan::black_box(stats), None, None, None, |_| false)
                 .unwrap()
         });
     }

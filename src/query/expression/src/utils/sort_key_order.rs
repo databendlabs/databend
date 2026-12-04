@@ -75,7 +75,7 @@ impl SortKeyEvaluator {
                 let column = Expr::ColumnRef(ColumnRef {
                     span: None,
                     id: offset,
-                    data_type: source_type.clone(),
+                    data_type: source_type,
                     display_name: name.clone(),
                 });
                 // The same cast as the one that brings the source to the table schema later.

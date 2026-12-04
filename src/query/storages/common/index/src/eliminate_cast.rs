@@ -152,7 +152,7 @@ impl ExprVisitor<String> for RewriteVisitor<'_> {
                     func.span,
                     name.as_ref(),
                     func.id.params(),
-                    &func.args,
+                    func.args,
                     self.fn_registry,
                 ) {
                     Ok(expr) => Ok(Some(expr)),
@@ -201,7 +201,7 @@ impl RewriteVisitor<'_> {
                     span,
                     "eq",
                     &[],
-                    &[(**expr).clone(), constant.into()],
+                    vec![(**expr).clone(), constant.into()],
                     self.fn_registry,
                 ) else {
                     return Ok(None);
@@ -233,7 +233,7 @@ impl RewriteVisitor<'_> {
             None,
             "eq",
             &[],
-            &[cast.into(), constant.clone().into()],
+            vec![cast.into(), constant.clone().into()],
             self.fn_registry,
         ) else {
             return false;
@@ -271,7 +271,7 @@ impl RewriteVisitor<'_> {
             span,
             "eq",
             &[],
-            &[column.clone().into(), constant.into()],
+            vec![column.clone().into(), constant.into()],
             self.fn_registry,
         ) else {
             return Ok(None);

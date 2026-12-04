@@ -892,7 +892,7 @@ fn evaluate(text: &str, columns: &[(&str, Column)]) -> Result<Value<AnyType>> {
             .collect::<Vec<_>>(),
         &BUILTIN_FUNCTIONS,
     );
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
     let num_rows = columns.first().map_or(1, |(_, column)| column.len());
     let block = DataBlock::new(
         columns
