@@ -167,11 +167,20 @@ pub async fn optimize(opt_ctx: Arc<OptimizerContext>, plan: Plan) -> Result<Plan
             Ok(Plan::CopyIntoLocation(plan))
         }
         Plan::CopyIntoTable(mut plan) if !plan.no_file_to_copy => {
+            let table_ctx = opt_ctx.get_table_ctx();
             plan.enable_distributed = opt_ctx.get_enable_distributed_optimization()
-                && opt_ctx
-                    .get_table_ctx()
-                    .get_settings()
-                    .get_enable_distributed_copy()?;
+                && table_ctx.get_settings().get_enable_distributed_copy()?
+                // Distributed COPY appends on every node and commits on the coordinator, like a
+                // distributed INSERT. Engines without distributed insert (e.g. Iceberg) load on
+                // one node.
+                && table_ctx
+                    .get_table(
+                        plan.catalog_info.catalog_name(),
+                        &plan.database_name,
+                        &plan.table_name,
+                    )
+                    .await?
+                    .support_distributed_insert();
             info!(
                 "after optimization enable_distributed_copy? : {}",
                 plan.enable_distributed
