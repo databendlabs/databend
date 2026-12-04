@@ -182,6 +182,7 @@ impl ColumnFilter {
         }
         let reader = BlockReader::create(
             pruning_ctx.ctx.clone(),
+            pruning_ctx.table_info.clone(),
             pruning_ctx.dal.clone(),
             schema.clone(),
             Projection::Columns(indices),

@@ -698,6 +698,7 @@ impl ReclusterMergeFactory {
         }
         let block_reader = BlockReader::create(
             ctx.clone(),
+            Arc::new(table.get_table_info().clone()),
             table.get_operator(),
             schema.clone(),
             Projection::Columns((0..schema.num_fields()).collect()),

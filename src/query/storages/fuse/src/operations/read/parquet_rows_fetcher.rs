@@ -45,7 +45,6 @@ use tokio::task::JoinHandle;
 
 use super::fuse_rows_fetcher::RowsFetchMetadata;
 use super::fuse_rows_fetcher::RowsFetcher;
-use super::read_block_context::missing_table_file_error;
 use crate::BlockReadResult;
 use crate::FuseBlockPartInfo;
 use crate::FuseTable;
@@ -55,6 +54,7 @@ use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
 use crate::io::cache::BlockMetas;
+use crate::io::missing_table_file_error;
 
 struct AbortOnDropTasks<T> {
     inner: FuturesUnordered<JoinHandle<T>>,
@@ -169,7 +169,10 @@ impl RowsFetcher for ParquetRowsFetcher {
                 let compact_segment_info = self
                     .segment_cache
                     .get(&self.segment_reader, (location.clone(), ver))
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        missing_table_file_error(self.table.get_table_info(), "Segment file", err)
+                    })?;
                 self.segment_cache
                     .block_metas(&location, || compact_segment_info.block_metas())
             })
@@ -316,7 +319,6 @@ impl ParquetRowsFetcher {
         {
             let settings = self.settings;
             let reader = self.reader.clone();
-            let table = self.table.clone();
             let io_semaphore = self.io_semaphore.clone();
             async move {
                 // Hold a permit for the whole decode: the query-wide number of
@@ -328,10 +330,7 @@ impl ParquetRowsFetcher {
                     .expect("row-fetch io semaphore never closed");
                 let chunk = reader
                     .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
-                    .await
-                    .map_err(|err| {
-                        missing_table_file_error(table.get_table_info(), "Block file", err)
-                    })?;
+                    .await?;
 
                 Ok((
                     final_index,

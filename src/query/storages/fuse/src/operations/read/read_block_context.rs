@@ -16,9 +16,7 @@ use std::sync::Arc;
 
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_meta_app::schema::TableInfo;
 use databend_storages_common_io::ReadSettings;
 
 use super::block_format::FuseParquetBlockFormat;
@@ -35,7 +33,6 @@ pub struct ReadBlockContext {
     block_read_ctx: BlockReadContext,
     block_format: FuseParquetBlockFormat,
     virtual_reader: Arc<Option<VirtualColumnReader>>,
-    table_info: Arc<TableInfo>,
 }
 
 impl ReadBlockContext {
@@ -45,7 +42,6 @@ impl ReadBlockContext {
         block_read_ctx: BlockReadContext,
         block_format: FuseParquetBlockFormat,
         virtual_reader: Arc<Option<VirtualColumnReader>>,
-        table_info: Arc<TableInfo>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             read_settings: ReadSettings::from_ctx(&ctx)?,
@@ -53,7 +49,6 @@ impl ReadBlockContext {
             block_read_ctx,
             block_format,
             virtual_reader,
-            table_info,
         }))
     }
 
@@ -79,8 +74,7 @@ impl ReadBlockContext {
                 &fuse_part.data_files(),
                 &ignore_column_ids,
             )
-            .await
-            .map_err(|err| missing_table_file_error(&self.table_info, "Block file", err))?;
+            .await?;
 
         Ok(ParquetDataSource {
             data,
@@ -112,41 +106,4 @@ impl ReadBlockContext {
             )
             .await
     }
-}
-
-/// Names the table in the error of a table file that a read did not find. `file_kind`
-/// names the file in the message, such as "Block file".
-///
-/// A commit to a TRANSIENT table purges the files that its new snapshot no longer
-/// references. An append-only `INSERT` still references the old block files, so it removes
-/// none of them. A commit that replaces or deletes data (`DELETE`, `UPDATE`, `MERGE`,
-/// `INSERT OVERWRITE`, `COMPACT`) removes the old block files, and a read that started on
-/// the old snapshot then does not find them. The error of the object store gives only the
-/// path of the file.
-pub(super) fn missing_table_file_error(
-    table_info: &TableInfo,
-    file_kind: &str,
-    err: ErrorCode,
-) -> ErrorCode {
-    if err.code() != ErrorCode::STORAGE_NOT_FOUND {
-        return err;
-    }
-    let table = &table_info.desc;
-    let hint = if table_info.meta.options.contains_key("TRANSIENT") {
-        format!(
-            "{file_kind} of TRANSIENT table {table} is missing. TRANSIENT tables keep no \
-             history: a concurrent commit (such as DELETE, UPDATE, MERGE, INSERT OVERWRITE, \
-             or COMPACT) may have purged the file during this read. Avoid concurrent reads \
-             and data-replacing writes, or recreate the table without TRANSIENT (for example \
-             with a short `data_retention_period_in_hours`)."
-        )
-    } else {
-        format!(
-            "{file_kind} of table {table} is missing. A concurrent VACUUM or `DROP TABLE ... \
-             ALL` may have purged the file during this read. Check table options \
-             `data_retention_period_in_hours` and `data_retention_num_snapshots_to_keep`, or \
-             setting `data_retention_time_in_days`."
-        )
-    };
-    err.add_message(hint)
 }

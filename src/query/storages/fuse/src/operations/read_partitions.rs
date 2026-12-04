@@ -1142,6 +1142,7 @@ impl FuseTable {
         table_schema: TableSchemaRef,
         dal: Operator,
     ) -> Result<FusePruner> {
+        let table_info = Arc::new(self.table_info.clone());
         let ngram_args =
             Self::create_ngram_index_args(&self.table_info.meta.indexes, &self.schema(), false)?;
         let bloom_index_builder = if ctx
@@ -1156,6 +1157,7 @@ impl FuseTable {
 
             Some(BloomIndexRebuilder {
                 table_ctx: ctx.clone(),
+                table_info: table_info.clone(),
                 table_schema: table_schema.clone(),
                 table_dal: dal.clone(),
                 storage_format,
@@ -1172,6 +1174,7 @@ impl FuseTable {
 
         let pruner = FusePruner::create(
             &ctx,
+            table_info,
             dal,
             table_schema,
             &push_downs,

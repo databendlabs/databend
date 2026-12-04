@@ -33,6 +33,7 @@ use crate::BlockReadResult;
 use crate::io::BlockReadContext;
 use crate::io::BlockReader;
 use crate::io::FuseCaches;
+use crate::io::missing_table_file_error;
 use crate::io::read::block::parquet::ColumnEncoding;
 
 impl BlockReader {
@@ -165,7 +166,8 @@ impl BlockReadContext {
                 self.policy().disk,
                 settings,
             )
-            .await?;
+            .await
+            .map_err(|err| missing_table_file_error(&self.table_info, "Block file", err))?;
         let remote: Vec<_> = ranges
             .iter()
             .filter(|(id, _)| !units.cached.contains_key(id))

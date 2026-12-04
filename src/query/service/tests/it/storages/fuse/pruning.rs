@@ -20,6 +20,7 @@ use databend_common_base::runtime::GlobalPruningRuntime;
 use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
+use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -34,6 +35,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::number::Int64Type;
 use databend_common_expression::types::number::UInt64Type;
 use databend_common_meta_app::schema::CreateOption;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::parse_to_filters;
 use databend_common_sql::plans::CreateTablePlan;
@@ -71,6 +73,7 @@ async fn apply_block_pruning(
     let segment_locs = create_segment_location_vector(segment_locs, None);
     FusePruner::create(
         &ctx,
+        Arc::new(TableInfo::default()),
         op,
         schema,
         push_down,
@@ -301,6 +304,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
             let segment_locs = create_segment_location_vector(snapshot.segments.clone(), None);
             let mut blocks = FusePruner::create(
                 &ctx,
+                Arc::new(fuse_table.get_table_info().clone()),
                 fuse_table.get_operator(),
                 table.get_table_info().schema(),
                 &push_down,
@@ -357,6 +361,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
         let pruner = FusePruner::create(
             &ctx,
+            Arc::new(fuse_table.get_table_info().clone()),
             fuse_table.get_operator(),
             table.get_table_info().schema(),
             &bloom_filter,

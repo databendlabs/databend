@@ -283,8 +283,10 @@ impl ReplaceIntoMutatorParams {
             }
         }
 
+        let table_info = Arc::new(table.get_table_info().clone());
         let key_column_reader = BlockReader::create(
             ctx.clone(),
+            table_info.clone(),
             data_accessor.clone(),
             table_schema.clone(),
             Projection::Columns(key_column_field_indexes),
@@ -295,6 +297,7 @@ impl ReplaceIntoMutatorParams {
         } else {
             Some(BlockReader::create(
                 ctx.clone(),
+                table_info,
                 data_accessor.clone(),
                 table_schema.clone(),
                 Projection::Columns(remain_column_field_ids.clone()),

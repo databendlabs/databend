@@ -36,6 +36,7 @@ use databend_common_expression::types::number::UInt64Type;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::plans::CreateTablePlan;
 use databend_common_sql::plans::RefreshTableIndexPlan;
@@ -73,6 +74,7 @@ async fn apply_block_pruning(
 
     FusePruner::create(
         &ctx,
+        Arc::new(TableInfo::default()),
         dal,
         schema,
         push_down,

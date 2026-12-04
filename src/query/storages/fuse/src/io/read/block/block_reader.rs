@@ -30,6 +30,7 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::DefaultExprBinder;
 use databend_common_storage::ColumnNode;
 use databend_common_storage::ColumnNodes;
@@ -77,6 +78,8 @@ pub struct BlockReader {
     pub(crate) length_only_columns: Arc<HashSet<ColumnId>>,
 
     pub original_schema: TableSchemaRef,
+    /// The table whose blocks this reader reads, named in the error of a missing block file.
+    table_info: Arc<TableInfo>,
 }
 
 #[derive(Clone)]
@@ -91,6 +94,7 @@ pub struct BlockReadContext {
     projection: BlockReadProjection,
     policy: CachePolicy,
     column_encodings: Arc<HashMap<ColumnId, ColumnEncoding>>,
+    pub(crate) table_info: Arc<TableInfo>,
 }
 
 fn inner_project_field_default_values(default_vals: &[Scalar], paths: &[usize]) -> Result<Scalar> {
@@ -151,6 +155,7 @@ impl BlockReader {
     #[allow(clippy::too_many_arguments)]
     fn build_reader(
         ctx: Arc<dyn TableContext>,
+        table_info: Arc<TableInfo>,
         operator: Operator,
         original_schema: TableSchemaRef,
         all_field_default_vals: Vec<Scalar>,
@@ -238,6 +243,7 @@ impl BlockReader {
             parquet_name_paths,
             length_only_columns,
             original_schema,
+            table_info,
         }))
     }
 
@@ -259,6 +265,7 @@ impl BlockReader {
 
     pub fn create(
         ctx: Arc<dyn TableContext>,
+        table_info: Arc<TableInfo>,
         operator: Operator,
         schema: TableSchemaRef,
         projection: Projection,
@@ -272,6 +279,7 @@ impl BlockReader {
 
         Self::build_reader(
             ctx,
+            table_info,
             operator,
             schema,
             all_field_default_vals,
@@ -285,6 +293,7 @@ impl BlockReader {
     pub fn change_projection(&self, projection: Projection) -> Result<Arc<BlockReader>> {
         Self::build_reader(
             self.ctx.clone(),
+            self.table_info.clone(),
             self.operator.clone(),
             self.original_schema.clone(),
             self.all_field_default_vals.clone(),
@@ -344,6 +353,7 @@ impl BlockReader {
             },
             policy: self.policy,
             column_encodings: self.column_encodings.clone(),
+            table_info: self.table_info.clone(),
         }
     }
 }

@@ -299,6 +299,7 @@ impl MatchedAggregatorConfig {
         let projection = Projection::Columns((0..target_table_schema.num_fields()).collect_vec());
         let block_reader = BlockReader::create(
             ctx.clone(),
+            Arc::new(table.get_table_info().clone()),
             data_accessor,
             target_table_schema.clone(),
             projection,

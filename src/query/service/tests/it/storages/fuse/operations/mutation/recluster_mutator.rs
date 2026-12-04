@@ -38,6 +38,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::VectorDataType;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::parse_to_filters;
 use databend_common_storages_fuse::FUSE_OPT_KEY_BLOCK_PER_SEGMENT;
 use databend_common_storages_fuse::FUSE_OPT_KEY_ROW_PER_BLOCK;
@@ -131,7 +132,13 @@ async fn segment_pruning(
     segment_locations: Vec<SegmentLocation>,
 ) -> anyhow::Result<Vec<(SegmentLocation, Arc<CompactSegmentInfo>)>> {
     let (pruning_ctx, segment_pruner, max_concurrency) =
-        FuseTable::create_recluster_segment_pruner(ctx, schema, data_accessor, &None)?;
+        FuseTable::create_recluster_segment_pruner(
+            ctx,
+            Arc::new(TableInfo::default()),
+            schema,
+            data_accessor,
+            &None,
+        )?;
     Ok(FuseTable::segment_pruning(
         pruning_ctx,
         segment_pruner,

@@ -45,6 +45,7 @@ use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::io::DataItem;
@@ -430,6 +431,7 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
 
     let block_reader = BlockReader::create(
         ctx.clone(),
+        Arc::new(TableInfo::default()),
         operator.clone(),
         schema.clone(),
         prewhere_info.output_columns.clone(),

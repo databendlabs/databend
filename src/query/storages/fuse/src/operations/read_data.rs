@@ -48,7 +48,14 @@ impl FuseTable {
         policy: CachePolicy,
     ) -> Result<Arc<BlockReader>> {
         let table_schema = self.schema_with_stream();
-        BlockReader::create(ctx, self.operator.clone(), table_schema, projection, policy)
+        BlockReader::create(
+            ctx,
+            Arc::new(self.table_info.clone()),
+            self.operator.clone(),
+            table_schema,
+            projection,
+            policy,
+        )
     }
 
     // Build the block reader.
@@ -158,7 +165,6 @@ impl FuseTable {
 
         build_fuse_read_transform_pipeline(
             ctx,
-            &self.table_info,
             self.storage_format,
             self.schema_with_stream(),
             pipeline,
@@ -274,7 +280,6 @@ impl FuseTable {
         let table_schema = self.schema_with_stream();
         build_fuse_source_pipeline(
             ctx.clone(),
-            &self.table_info,
             self.storage_format,
             table_schema,
             pipeline,

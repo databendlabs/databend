@@ -27,6 +27,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_recluster_build_task_milliseconds;
 use databend_common_metrics::storage::metrics_inc_recluster_segment_nums_scheduled;
 use databend_common_sql::BloomIndexColumns;
@@ -465,6 +466,7 @@ impl FuseTable {
                 if recluster_segment_pruner.is_none() {
                     recluster_segment_pruner = Some(Self::create_recluster_segment_pruner(
                         &ctx,
+                        Arc::new(self.table_info.clone()),
                         self.schema_with_stream(),
                         self.get_operator(),
                         &push_downs,
@@ -726,6 +728,7 @@ impl FuseTable {
 
     pub fn create_recluster_segment_pruner(
         ctx: &Arc<dyn TableContext>,
+        table_info: Arc<TableInfo>,
         schema: TableSchemaRef,
         dal: Operator,
         push_down: &Option<PushDownInfo>,
@@ -742,6 +745,7 @@ impl FuseTable {
         // During re-cluster, we do not rebuild missing bloom index.
         let pruning_ctx = PruningContext::try_create(
             ctx,
+            table_info,
             dal,
             schema.clone(),
             push_down,

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use databend_common_ast::ast::Engine;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PushDownInfo;
+use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
@@ -74,6 +75,7 @@ async fn apply_snapshot_pruning(
     let segment_locs = create_segment_location_vector(segment_locs, None);
     let fuse_pruner = Arc::new(FusePruner::create(
         &ctx,
+        Arc::new(fuse_table.get_table_info().clone()),
         op,
         schema.clone(),
         push_down,

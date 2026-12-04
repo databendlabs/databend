@@ -306,6 +306,7 @@ impl FuseTable {
 
         let mut pruner = FusePruner::create(
             &ctx,
+            Arc::new(self.table_info.clone()),
             self.operator.clone(),
             self.schema_with_stream(),
             &push_down,

@@ -32,6 +32,7 @@ use databend_common_storage::FaultInjection;
 use databend_common_storage::FaultKind;
 use databend_common_storage::FaultOp;
 use databend_common_storage::FaultRule;
+use databend_common_storages_fuse::io::FuseCaches;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::storages::fuse::FuseTable;
 use databend_query::test_kits::*;
@@ -157,45 +158,73 @@ async fn test_missing_block_is_reported_as_an_error() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_missing_block_of_transient_table_names_the_cause() -> Result<()> {
-    let _serial = SERIAL.lock().await;
+/// Fixture with a TRANSIENT table `t_transient` written by `inserts`; the returned strings
+/// are its database and storage prefix.
+async fn setup_transient(inserts: usize) -> Result<(TestFixture, String, String)> {
     let fixture = TestFixture::setup().await?;
     fixture.create_default_database().await?;
     let db = fixture.default_db_name();
     fixture
         .execute_command(&format!("CREATE TRANSIENT TABLE {db}.t_transient (id INT)"))
         .await?;
-    fixture
-        .execute_command(&format!("INSERT INTO {db}.t_transient VALUES (1), (2)"))
-        .await?;
+    for i in 0..inserts {
+        fixture
+            .execute_command(&format!(
+                "INSERT INTO {db}.t_transient VALUES ({}), ({})",
+                2 * i + 1,
+                2 * i + 2
+            ))
+            .await?;
+    }
+    let prefix = transient_table(&fixture, &db)
+        .await?
+        .meta_location_generator()
+        .prefix()
+        .to_string();
+    Ok((fixture, db, prefix))
+}
+
+async fn transient_table(fixture: &TestFixture, db: &str) -> Result<FuseTable> {
     let ctx = fixture.new_query_ctx().await?;
     let table = ctx
         .get_catalog("default")
         .await?
-        .get_table(&ctx.get_tenant(), &db, "t_transient")
+        .get_table(&ctx.get_tenant(), db, "t_transient")
         .await?;
-    let prefix = FuseTable::try_from_table(table.as_ref())?
-        .meta_location_generator()
-        .prefix()
-        .to_string();
+    Ok(FuseTable::try_from_table(table.as_ref())?.clone())
+}
 
-    // A block file missing from the snapshot a read uses: what a read of a TRANSIENT table
-    // finds when a concurrent write commits and removes the files of the older snapshot.
+/// Runs `sql` while every read of a file under `dir` of the table finds no file: what a read
+/// of a TRANSIENT table finds when a concurrent commit purges the files of the older snapshot.
+async fn run_with_missing_files(
+    fixture: &TestFixture,
+    prefix: &str,
+    dir: &str,
+    sql: &str,
+) -> ErrorCode {
     let fault = FaultInjection::install(
-        FaultRule::new(FaultOp::Read, format!("{prefix}/_b/"), FaultKind::NotFound)
-            .in_root(fixture.storage_root()),
+        FaultRule::new(
+            FaultOp::Read,
+            format!("{prefix}/{dir}/"),
+            FaultKind::NotFound,
+        )
+        .in_root(fixture.storage_root()),
     );
-    let sql = format!("SELECT sum(id) FROM {db}.t_transient WHERE id > 0");
-    let err = match fixture.execute_query(&sql).await {
-        Ok(stream) => stream.try_collect::<Vec<DataBlock>>().await.unwrap_err(),
+    let err = match fixture.execute_query(sql).await {
+        Ok(stream) => stream
+            .try_collect::<Vec<DataBlock>>()
+            .await
+            .expect_err("the statement must fail"),
         Err(err) => err,
     };
-    assert!(fault.hits() >= 1, "the fault was never exercised");
+    assert!(fault.hits() >= 1, "the fault was never exercised: {err}");
     fault.remove();
+    err
+}
 
+fn assert_names_transient_table(err: &ErrorCode, file_kind: &str, db: &str, prefix: &str) {
     assert_eq!(err.code(), ErrorCode::STORAGE_NOT_FOUND, "{err}");
-    let table = format!("Block file of TRANSIENT table '{db}'.'t_transient' is missing");
+    let table = format!("{file_kind} of TRANSIENT table '{db}'.'t_transient' is missing");
     assert!(err.message().contains(&table), "{err}");
     assert!(
         err.message()
@@ -208,7 +237,51 @@ async fn test_missing_block_of_transient_table_names_the_cause() -> Result<()> {
         "{err}"
     );
     // The error of the object store is kept, with the path of the file.
-    assert!(err.message().contains(&format!("{prefix}/_b/")), "{err}");
+    assert!(err.message().contains(prefix), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_block_of_transient_table_names_the_cause() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let (fixture, db, prefix) = setup_transient(1).await?;
+    let sql = format!("SELECT sum(id) FROM {db}.t_transient WHERE id > 0");
+    let err = run_with_missing_files(&fixture, &prefix, "_b", &sql).await;
+    assert_names_transient_table(&err, "Block file", &db, &prefix);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_block_in_writes_of_transient_table_names_the_cause() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let (fixture, db, prefix) = setup_transient(2).await?;
+    // DELETE and UPDATE read the blocks they rewrite; COMPACT reads the blocks it merges.
+    for sql in [
+        format!("DELETE FROM {db}.t_transient WHERE id = 1"),
+        format!("UPDATE {db}.t_transient SET id = 0 WHERE id = 1"),
+        format!("OPTIMIZE TABLE {db}.t_transient COMPACT"),
+    ] {
+        let err = run_with_missing_files(&fixture, &prefix, "_b", &sql).await;
+        assert_names_transient_table(&err, "Block file", &db, &prefix);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_segment_of_transient_table_names_the_cause() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let (fixture, db, prefix) = setup_transient(1).await?;
+    // The write cached the segment: drop it, so that pruning reads the file.
+    let snapshot = transient_table(&fixture, &db)
+        .await?
+        .read_table_snapshot()
+        .await?
+        .expect("the insert wrote a snapshot");
+    for (location, _) in &snapshot.segments {
+        FuseCaches::instance().segments.evict(location);
+    }
+    let sql = format!("SELECT sum(id) FROM {db}.t_transient WHERE id > 0");
+    let err = run_with_missing_files(&fixture, &prefix, "_sg", &sql).await;
+    assert_names_transient_table(&err, "Segment file", &db, &prefix);
     Ok(())
 }
 
