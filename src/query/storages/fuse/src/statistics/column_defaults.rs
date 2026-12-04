@@ -49,8 +49,11 @@ use crate::statistics::scalar_min_max;
 /// and ADD COLUMN completes the snapshot summary once, when it creates the column.
 ///
 /// Holds the leaf columns of a stored field whose type has statistics and whose default
-/// is deterministic: changing the default rewrites the data, so the default stays what
-/// the rows that do not store the column read.
+/// is deterministic: changing the default rewrites the data (`do_set_data_type` in
+/// `interpreter_table_modify_column.rs`), so the default stays what the rows that do not
+/// store the column read. A default expression of a timestamp is left out unless it is
+/// NULL: a reader evaluates it in the time zone of its session, so statistics written
+/// by one session do not hold in another.
 #[derive(Default)]
 pub struct ColumnDefaults {
     /// The leaf columns of the stored fields whose type has statistics: the columns a
@@ -125,7 +128,11 @@ impl ColumnDefaults {
                         .parse_and_bind(&DataField::from(field))
                         .is_ok_and(|expr| expr.is_deterministic())
                         .then(|| binder.get_scalar(field).ok())
-                        .flatten(),
+                        .flatten()
+                        .filter(|value| {
+                            value.is_null()
+                                || !reads_session_time_zone(&DataType::from(field.data_type()))
+                        }),
                     Err(_) => None,
                 }
             };
@@ -183,10 +190,14 @@ impl ColumnDefaults {
         }
     }
 
-    /// Whether `summary` lacks none of the columns that can have default statistics.
-    /// Binds no default.
+    /// Whether `summary` lacks no column that a default can complete, such as an array
+    /// with no default for its leaves. Binds the defaults only if the summary lacks one
+    /// of `columns`.
     pub fn is_complete(&self, summary: &Statistics) -> bool {
-        summary.row_count == 0 || (self.columns.iter()).all(|id| summary.col_stats.contains_key(id))
+        summary.row_count == 0
+            || (self.columns.iter())
+                .filter(|id| !summary.col_stats.contains_key(id))
+                .all(|id| !self.values().contains_key(id))
     }
 
     /// The summary of a segment of `blocks`, with the statistics of a column it lacks
@@ -231,5 +242,18 @@ impl ColumnDefaults {
                 summary.col_stats.insert(*id, stats);
             }
         }
+    }
+}
+
+/// Whether a value of `data_type` parsed from the text of a default expression depends on
+/// the time zone of the session: a timestamp default is stored without a zone.
+fn reads_session_time_zone(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Timestamp | DataType::TimestampTz => true,
+        DataType::Nullable(inner) | DataType::Array(inner) | DataType::Map(inner) => {
+            reads_session_time_zone(inner)
+        }
+        DataType::Tuple(fields) => fields.iter().any(reads_session_time_zone),
+        _ => false,
     }
 }

@@ -102,6 +102,61 @@ SELECT count(*) FROM fuse_snapshot('db_09_0068', 't_full')
 ----
 3
 
+# A changed default rewrites the data, so the completed statistics still hold.
+statement ok
+CREATE TABLE t_redefault (id INT) ROW_PER_BLOCK = 1
+
+statement ok
+INSERT INTO t_redefault VALUES (1)
+
+statement ok
+ALTER TABLE t_redefault ADD COLUMN c INT DEFAULT 5
+
+statement ok
+INSERT INTO t_redefault VALUES (2, 10)
+
+statement ok
+OPTIMIZE TABLE t_redefault COMPACT SEGMENT
+
+statement ok
+ALTER TABLE t_redefault MODIFY COLUMN c INT DEFAULT 6
+
+query II
+SELECT min(c), max(c) FROM t_redefault
+----
+5 10
+
+query I
+SELECT id FROM t_redefault WHERE c = 5
+----
+1
+
+# A timestamp default is read in the time zone of the session: COMPACT SEGMENT in
+# one zone does not give it statistics that prune the rows in another.
+statement ok
+CREATE TABLE t_tz (id INT) ROW_PER_BLOCK = 1
+
+statement ok
+INSERT INTO t_tz VALUES (1), (2)
+
+statement ok
+ALTER TABLE t_tz ADD COLUMN ts TIMESTAMP DEFAULT '2024-01-01 00:00:00'
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+OPTIMIZE TABLE t_tz COMPACT SEGMENT
+
+statement ok
+UNSET timezone
+
+query I
+SELECT id FROM t_tz WHERE ts = '2024-01-01 00:00:00' ORDER BY id
+----
+1
+2
+
 # Without a filter, min/max come from the metadata only if every segment has them.
 statement ok
 CREATE TABLE t_minmax (id INT)

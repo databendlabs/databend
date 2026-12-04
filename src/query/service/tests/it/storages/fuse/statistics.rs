@@ -1000,6 +1000,13 @@ async fn test_column_statistics_complete_with_defaults() -> anyhow::Result<()> {
         TableField::new_from_column_id("id", int_type.clone(), 0),
         TableField::new_from_column_id("c", int_type.wrap_nullable(), 1)
             .with_default_expr(Some("5".to_string())),
+        TableField::new_from_column_id("ts", TableDataType::Timestamp, 2)
+            .with_default_expr(Some("'2024-01-01 00:00:00'".to_string())),
+        TableField::new_from_column_id(
+            "a",
+            TableDataType::Array(Box::new(int_type.clone())).wrap_nullable(),
+            3,
+        ),
     ]);
     let defaults = ColumnDefaults::new(ctx, Arc::new(schema));
 
@@ -1048,6 +1055,10 @@ async fn test_column_statistics_complete_with_defaults() -> anyhow::Result<()> {
     };
     assert_eq!(stats.col_stats[&1].min(), &int(5));
     assert_eq!(stats.col_stats[&1].max(), &int(10));
+    // A timestamp default, read in the time zone of each session, and an array leaf
+    // without a default are not completed, and do not keep the summary incomplete.
+    assert!(!stats.col_stats.contains_key(&2) && !stats.col_stats.contains_key(&3));
+    assert!(defaults.is_complete(&stats));
 
     // `no_stats` stores the column without statistics: it stays unknown.
     let blocks = [no_stats.clone(), new];

@@ -129,7 +129,7 @@ impl SegmentCompactMutator {
         // prepare compactor
         let schema = Arc::new(self.compact_params.base_snapshot.schema.clone());
         let settings = self.ctx.get_settings();
-        let column_defaults = ColumnDefaults::new(self.ctx.clone(), schema.clone());
+        let column_defaults = Arc::new(ColumnDefaults::new(self.ctx.clone(), schema.clone()));
         let mut compactor = SegmentCompactor::new(
             self.compact_params.block_per_seg as u64,
             self.cluster_key_info.clone(),
@@ -140,10 +140,10 @@ impl SegmentCompactMutator {
             &self.location_generator,
             self.table_meta_timestamps,
             self.ctx.cache_policy(),
+            column_defaults,
         );
         compactor.partition_key_count = self.partition_key_count;
         compactor.partition_key_id = self.partition_key_id;
-        compactor.set_column_defaults(Arc::new(column_defaults));
 
         self.compaction = compactor
             .compact(
@@ -203,6 +203,10 @@ impl<'a> SegmentCompactor<'a> {
         location_generator: &'a TableMetaLocationGenerator,
         table_meta_timestamps: TableMetaTimestamps,
         cache_policy: CachePolicy,
+        // Completes the summaries of the source segments from their blocks, such as
+        // segments written before ADD COLUMN: before they are merged, and by rewriting a
+        // segment that compaction would leave as it is.
+        column_defaults: Arc<ColumnDefaults>,
     ) -> Self {
         let merge_tasks = MergeTasks {
             operator: operator.clone(),
@@ -210,7 +214,7 @@ impl<'a> SegmentCompactor<'a> {
             io_permits: Arc::new(Semaphore::new(max_io_requests)),
             decode_permits: Arc::new(Semaphore::new(max_threads)),
             cluster_key_info: cluster_key_info.clone(),
-            column_defaults: Default::default(),
+            column_defaults,
             capacity: max_threads,
             stats_read_window: max_io_requests,
             in_flight: VecDeque::new(),
@@ -232,13 +236,6 @@ impl<'a> SegmentCompactor<'a> {
             compacted_state: Default::default(),
             table_meta_timestamps,
         }
-    }
-
-    /// Completes the summaries of the source segments from their blocks, such as segments
-    /// written before ADD COLUMN: before they are merged, and by rewriting a segment that
-    /// compaction would leave as it is.
-    pub fn set_column_defaults(&mut self, column_defaults: Arc<ColumnDefaults>) {
-        self.merge_tasks.column_defaults = column_defaults;
     }
 
     /// `segments` are in snapshot order (newest first). LIMIT selects the newest

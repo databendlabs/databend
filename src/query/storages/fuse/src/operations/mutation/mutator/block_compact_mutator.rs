@@ -308,8 +308,8 @@ impl BlockCompactMutator {
                         partition_key_id,
                         thresholds,
                         virtual_column_layout_policy,
+                        column_defaults.clone(),
                     );
-                    builder.column_defaults = column_defaults.clone();
                     let parts = builder
                         .build_tasks(
                             lazy_part.segment_indices,
@@ -531,6 +531,7 @@ enum TailMergeSource {
 }
 
 impl CompactTaskBuilder {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         dal: Operator,
         cache_policy: CachePolicy,
@@ -539,6 +540,7 @@ impl CompactTaskBuilder {
         partition_key_id: Option<u32>,
         thresholds: BlockThresholds,
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+        column_defaults: Arc<ColumnDefaults>,
     ) -> Self {
         Self {
             dal,
@@ -553,7 +555,7 @@ impl CompactTaskBuilder {
             total_size: 0,
             total_compressed: 0,
             virtual_schemas: Vec::new(),
-            column_defaults: Default::default(),
+            column_defaults,
         }
     }
 

@@ -543,6 +543,8 @@ impl ModifyTableColumnInterpreter {
                 // 1. alter column from string to binary in parquet or data type not changed.
                 // 2. default expr and computed expr not changed. Otherwise, we need fill value for
                 //    new added column.
+                // A changed default must rewrite the data: segment statistics count the rows
+                // that do not store a column as its current default (`ColumnDefaults`).
                 if ((format_as_parquet && is_alter_column_string_to_binary)
                     || is_metadata_only_decimal_widening
                     || old_field.data_type == field.data_type)

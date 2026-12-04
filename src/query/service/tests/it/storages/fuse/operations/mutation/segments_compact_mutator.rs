@@ -419,7 +419,7 @@ async fn test_compact_segment_keeps_uncompletable_summary() -> anyhow::Result<()
 
     let schema = TestFixture::default_table_schema();
     let location_gen = TableMetaLocationGenerator::new("test/".to_owned());
-    let mut compactor = SegmentCompactor::new(
+    let compactor = SegmentCompactor::new(
         thresholds.block_per_segment as u64,
         None,
         4,
@@ -429,8 +429,8 @@ async fn test_compact_segment_keeps_uncompletable_summary() -> anyhow::Result<()
         &location_gen,
         TestFixture::default_table_meta_timestamps(),
         CachePolicy::DEFAULT,
+        Arc::new(ColumnDefaults::new(ctx.clone(), schema)),
     );
-    compactor.set_column_defaults(Arc::new(ColumnDefaults::new(ctx.clone(), schema)));
     let state = compactor.compact(&locations, None, |_| {}).await?;
     assert!(state.new_segment_paths.is_empty());
     Ok(())
@@ -467,6 +467,7 @@ async fn compact_segments(
         &location_gen,
         TestFixture::default_table_meta_timestamps(),
         CachePolicy::DEFAULT,
+        Default::default(),
     )
     .compact(segments, limit, |_| {})
     .await
@@ -1174,6 +1175,7 @@ impl CompactSegmentTestFixture {
             location_gen,
             TestFixture::default_table_meta_timestamps(),
             CachePolicy::DEFAULT,
+            Default::default(),
         );
 
         let rows_per_block = vec![1; num_block_of_segments.len()];
@@ -1545,6 +1547,7 @@ async fn test_compact_segment_with_cluster() -> anyhow::Result<()> {
             &location_gen,
             TestFixture::default_table_meta_timestamps(),
             CachePolicy::DEFAULT,
+            Default::default(),
         );
         let snapshot_segments = locations.into_iter().rev().collect::<Vec<_>>();
         let state = seg_acc
