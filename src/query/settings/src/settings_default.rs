@@ -1739,16 +1739,16 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("debug_memory_pressure", DefaultSettingValue {
-                    value: UserSettingValue::String(String::new()),
-                    desc: "Debug/testing only. Injects external memory pressure while a query runs, e.g. 'p30=0,p30.01=0.7': level (fraction of max_memory_usage) by progress percent (p) or elapsed ms (t), linear between points.",
+                ("debug_process_memory_limit", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Debug/testing only. Fails this query's memory allocations with a memory limit error while the whole process uses more than this many bytes, as a process memory limit of that size would; 0 disables it.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: None,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("query_memory_series_interval_ms", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
-                    desc: "Interval in milliseconds at which a query's memory and spill bytes are sampled and logged as a time series when the query ends; 0 disables it.",
+                    desc: "Interval in milliseconds at which a query's memory, its spill bytes and the process memory are sampled and logged as a time series when the query ends; 0 disables it.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),

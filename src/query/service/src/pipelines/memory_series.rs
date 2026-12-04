@@ -15,7 +15,8 @@
 //! The memory and spill of a query over time, for debugging.
 //!
 //! Every `query_memory_series_interval_ms` (default 1000, 0 turns it off) a timer task samples
-//! the query's memory and the bytes of its spill files, of all operators. When
+//! the query's memory, the bytes of its spill files, of all operators, and the memory of the whole
+//! process, which concurrent queries share. When
 //! the query's pipeline finishes, the series are logged in the format of the time series
 //! profiles, with their target `databend::log::time_series`, as the plan `QUERY_PLAN_ID` and
 //! with time in units of `interval_ms` since the epoch. A query that ends within one interval
@@ -31,6 +32,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::MemStat;
 use databend_common_base::runtime::compress_time_point;
@@ -48,9 +50,9 @@ use crate::sessions::TableContextSettings;
 
 /// The plan id of the query-level series, which no plan of a query has.
 const QUERY_PLAN_ID: u32 = u32::MAX;
-const SERIES: [&str; 2] = ["QueryMemory", "SpillBytes"];
+const SERIES: [&str; 3] = ["QueryMemory", "SpillBytes", "ProcessMemory"];
 
-/// Starts sampling the query's memory and spill, unless the interval is 0.
+/// Starts sampling the query's memory and spill and the process memory, unless the interval is 0.
 pub fn start_memory_series(ctx: &Arc<QueryContext>) -> Result<Option<MemorySeries>> {
     let interval_ms = ctx.get_settings().get_query_memory_series_interval_ms()?;
     if interval_ms == 0 {
@@ -126,6 +128,7 @@ impl Series {
                 .ctx
                 .upgrade()
                 .map_or(0, |ctx| ctx.get_spill_file_stats(None).bytes),
+            GLOBAL_MEM_STAT.get_memory_usage(),
         ];
         for (points, value) in self.points.iter_mut().zip(values) {
             points.push((now, value));

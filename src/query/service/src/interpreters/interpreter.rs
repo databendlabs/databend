@@ -54,7 +54,6 @@ use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::pipelines::executor::PipelinePullingExecutor;
-use crate::pipelines::memory_pressure::start_memory_pressure;
 use crate::pipelines::memory_series::start_memory_series;
 use crate::schedulers::ServiceQueryExecutor;
 use crate::sessions::AcquireQueueGuard;
@@ -239,11 +238,19 @@ async fn build_pipeline_before_execute(
 
     CacheManager::instance().set_disk_allowed(allow_disk_cache);
 
-    // Only the top-level execution injects memory pressure and samples memory, from before the
-    // build, which already runs this node's non-root fragments of a distributed query.
-    let (memory_pressure, memory_series) = match hooks.log_finished {
-        true => (start_memory_pressure(&ctx)?, start_memory_series(&ctx)?),
-        false => (None, None),
+    // Only the top-level execution samples memory and takes the debug process memory limit, from
+    // before the build, which already runs this node's non-root fragments of a distributed query.
+    let memory_series = match hooks.log_finished {
+        true => {
+            let process_limit = ctx.get_settings().get_debug_process_memory_limit()?;
+            if process_limit != 0
+                && let Some(mem_stat) = ctx.get_query_memory_tracking()
+            {
+                mem_stat.set_process_limit(process_limit as i64);
+            }
+            start_memory_series(&ctx)?
+        }
+        false => None,
     };
 
     let mut build_res = interpreter.execute2().await?;
@@ -259,9 +266,6 @@ async fn build_pipeline_before_execute(
         ))));
     }
 
-    if let Some(memory_pressure) = memory_pressure {
-        memory_pressure.attach(&ctx, &mut build_res.main_pipeline);
-    }
     if let Some(memory_series) = memory_series {
         memory_series.attach(&mut build_res.main_pipeline);
     }

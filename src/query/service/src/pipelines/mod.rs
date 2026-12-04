@@ -16,7 +16,6 @@ pub mod builders;
 pub mod executor;
 pub mod processors;
 
-pub mod memory_pressure;
 pub mod memory_series;
 pub mod memory_settings;
 mod pipeline_build_res;
