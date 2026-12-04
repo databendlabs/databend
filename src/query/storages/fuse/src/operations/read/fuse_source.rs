@@ -52,6 +52,7 @@ use crate::operations::read::partition_stream::StealPartitionStream;
 #[allow(clippy::too_many_arguments)]
 pub fn build_fuse_source_pipeline(
     ctx: Arc<dyn TableContext>,
+    table_info: &TableInfo,
     storage_format: FuseStorageFormat,
     table_schema: Arc<TableSchema>,
     pipeline: &mut Pipeline,
@@ -78,6 +79,7 @@ pub fn build_fuse_source_pipeline(
 
     build_fuse_read_transform_pipeline(
         ctx,
+        table_info,
         storage_format,
         table_schema,
         pipeline,
@@ -133,6 +135,7 @@ pub(crate) fn build_fuse_partitions_source_pipeline(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_fuse_read_transform_pipeline(
     ctx: Arc<dyn TableContext>,
+    table_info: &TableInfo,
     storage_format: FuseStorageFormat,
     table_schema: Arc<TableSchema>,
     pipeline: &mut Pipeline,
@@ -153,12 +156,14 @@ pub(crate) fn build_fuse_read_transform_pipeline(
         }
     };
 
+    let table_info = Arc::new(table_info.clone());
     let read_block_context = ReadBlockContext::create(
         ctx.clone(),
         storage_format,
         block_reader.read_context(),
         block_format,
         virtual_reader.clone(),
+        table_info.clone(),
     )?;
     let prewhere_info = plan
         .push_downs
@@ -175,6 +180,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
                 .read_context(),
             FuseParquetBlockFormat::create(),
             virtual_reader.clone(),
+            table_info,
         )?),
         _ => None,
     };

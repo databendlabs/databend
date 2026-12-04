@@ -137,10 +137,78 @@ async fn test_missing_block_is_reported_as_an_error() -> Result<()> {
         ErrorCode::UNWIND_ERROR,
         "storage failure must not panic: {err}"
     );
+    assert_eq!(err.code(), ErrorCode::STORAGE_NOT_FOUND, "{err}");
+    let table = format!(
+        "Block file of table '{}'.'{}' is missing",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    assert!(err.message().contains(&table), "{err}");
+    assert!(
+        err.message()
+            .contains("A concurrent VACUUM or `DROP TABLE ... ALL` may have purged the file"),
+        "{err}"
+    );
+    assert!(!err.message().contains("TRANSIENT"), "{err}");
     assert!(fault.hits() >= 1, "the fault was never exercised");
     fault.remove();
 
     assert_eq!(count(&fixture).await?, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_block_of_transient_table_names_the_cause() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    fixture
+        .execute_command(&format!("CREATE TRANSIENT TABLE {db}.t_transient (id INT)"))
+        .await?;
+    fixture
+        .execute_command(&format!("INSERT INTO {db}.t_transient VALUES (1), (2)"))
+        .await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let table = ctx
+        .get_catalog("default")
+        .await?
+        .get_table(&ctx.get_tenant(), &db, "t_transient")
+        .await?;
+    let prefix = FuseTable::try_from_table(table.as_ref())?
+        .meta_location_generator()
+        .prefix()
+        .to_string();
+
+    // A block file missing from the snapshot a read uses: what a read of a TRANSIENT table
+    // finds when a concurrent write commits and removes the files of the older snapshot.
+    let fault = FaultInjection::install(
+        FaultRule::new(FaultOp::Read, format!("{prefix}/_b/"), FaultKind::NotFound)
+            .in_root(fixture.storage_root()),
+    );
+    let sql = format!("SELECT sum(id) FROM {db}.t_transient WHERE id > 0");
+    let err = match fixture.execute_query(&sql).await {
+        Ok(stream) => stream.try_collect::<Vec<DataBlock>>().await.unwrap_err(),
+        Err(err) => err,
+    };
+    assert!(fault.hits() >= 1, "the fault was never exercised");
+    fault.remove();
+
+    assert_eq!(err.code(), ErrorCode::STORAGE_NOT_FOUND, "{err}");
+    let table = format!("Block file of TRANSIENT table '{db}'.'t_transient' is missing");
+    assert!(err.message().contains(&table), "{err}");
+    assert!(
+        err.message()
+            .contains("a concurrent commit (such as DELETE, UPDATE, MERGE, INSERT OVERWRITE"),
+        "{err}"
+    );
+    assert!(
+        err.message()
+            .contains("recreate the table without TRANSIENT"),
+        "{err}"
+    );
+    // The error of the object store is kept, with the path of the file.
+    assert!(err.message().contains(&format!("{prefix}/_b/")), "{err}");
     Ok(())
 }
 

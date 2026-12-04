@@ -158,6 +158,7 @@ impl FuseTable {
 
         build_fuse_read_transform_pipeline(
             ctx,
+            &self.table_info,
             self.storage_format,
             self.schema_with_stream(),
             pipeline,
@@ -273,6 +274,7 @@ impl FuseTable {
         let table_schema = self.schema_with_stream();
         build_fuse_source_pipeline(
             ctx.clone(),
+            &self.table_info,
             self.storage_format,
             table_schema,
             pipeline,

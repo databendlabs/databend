@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 
 use super::fuse_rows_fetcher::RowsFetchMetadata;
 use super::fuse_rows_fetcher::RowsFetcher;
+use super::read_block_context::missing_table_file_error;
 use crate::BlockReadResult;
 use crate::FuseBlockPartInfo;
 use crate::FuseTable;
@@ -315,6 +316,7 @@ impl ParquetRowsFetcher {
         {
             let settings = self.settings;
             let reader = self.reader.clone();
+            let table = self.table.clone();
             let io_semaphore = self.io_semaphore.clone();
             async move {
                 // Hold a permit for the whole decode: the query-wide number of
@@ -326,7 +328,10 @@ impl ParquetRowsFetcher {
                     .expect("row-fetch io semaphore never closed");
                 let chunk = reader
                     .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        missing_table_file_error(table.get_table_info(), "Block file", err)
+                    })?;
 
                 Ok((
                     final_index,
