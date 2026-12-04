@@ -11,25 +11,13 @@ edition = { workspace = true }
 databend-common-ast = { workspace = true }
 
 anyhow = { workspace = true }
-arrow-flight = { workspace = true }
-arrow-schema = { workspace = true }
 backtrace = { workspace = true }
-bincode = { workspace = true }
-cidr = { workspace = true }
-geozero = { workspace = true }
-http = { workspace = true }
 hyper = { workspace = true }
 jiff = { workspace = true }
 opendal = { workspace = true }
-parquet = { workspace = true }
 paste = { workspace = true }
-prost = { workspace = true }
-redis = { workspace = true }
-reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sqlx = { workspace = true }
-tantivy = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }

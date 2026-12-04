@@ -20,6 +20,7 @@ use arrow_schema::Schema;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
@@ -40,15 +41,19 @@ enum ArrowIpcWriter {
 impl ArrowIpcWriter {
     fn create(mode: ArrowIpcMode, arrow_schema: &Schema) -> Result<Self> {
         match mode {
-            ArrowIpcMode::File => Ok(Self::File(FileWriter::try_new(vec![], arrow_schema)?)),
-            ArrowIpcMode::Stream => Ok(Self::Stream(StreamWriter::try_new(vec![], arrow_schema)?)),
+            ArrowIpcMode::File => Ok(Self::File(
+                FileWriter::try_new(vec![], arrow_schema).map_arrow_err()?,
+            )),
+            ArrowIpcMode::Stream => Ok(Self::Stream(
+                StreamWriter::try_new(vec![], arrow_schema).map_arrow_err()?,
+            )),
         }
     }
 
     fn write(&mut self, batch: &arrow_array::RecordBatch) -> Result<()> {
         match self {
-            Self::File(writer) => writer.write(batch)?,
-            Self::Stream(writer) => writer.write(batch)?,
+            Self::File(writer) => writer.write(batch).map_arrow_err()?,
+            Self::Stream(writer) => writer.write(batch).map_arrow_err()?,
         }
         Ok(())
     }
@@ -62,8 +67,8 @@ impl ArrowIpcWriter {
 
     fn finish(self) -> Result<Vec<u8>> {
         match self {
-            Self::File(writer) => Ok(writer.into_inner()?),
-            Self::Stream(writer) => Ok(writer.into_inner()?),
+            Self::File(writer) => writer.into_inner().map_arrow_err(),
+            Self::Stream(writer) => writer.into_inner().map_arrow_err(),
         }
     }
 }

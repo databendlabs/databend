@@ -24,6 +24,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
 use paimon::table::TableWrite;
 
@@ -159,11 +160,12 @@ pub fn data_block_to_paimon_batch(
 ) -> Result<RecordBatch> {
     let num_rows = block.num_rows();
     if arrow_schema.fields().is_empty() {
-        return Ok(RecordBatch::try_new_with_options(
+        return RecordBatch::try_new_with_options(
             arrow_schema.clone(),
             vec![],
             &arrow_array::RecordBatchOptions::default().with_row_count(Some(num_rows)),
-        )?);
+        )
+        .map_arrow_err();
     }
 
     if block.columns().len() != arrow_schema.fields().len() {
@@ -191,5 +193,5 @@ pub fn data_block_to_paimon_batch(
         arrays.push(array);
     }
 
-    Ok(RecordBatch::try_new(arrow_schema.clone(), arrays)?)
+    RecordBatch::try_new(arrow_schema.clone(), arrays).map_arrow_err()
 }

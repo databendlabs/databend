@@ -282,7 +282,9 @@ fn build_block_virtual_columns(
         .as_ref()
         .map(|columns| columns.virtual_column_size)
         .unwrap_or_default();
-    let parquet_meta = ParquetMetaDataReader::new().parse_and_finish(&state.data.to_bytes())?;
+    let parquet_meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&state.data.to_bytes())
+        .map_err(ErrorCode::from_std_error)?;
     let virtual_meta = VirtualColumnFileMeta::try_from(parquet_meta)?;
     let source_names = build_source_column_name_map(table.schema().as_ref());
     let func_ctx = ctx.get_function_context()?;

@@ -33,6 +33,7 @@ use arrow_schema::SchemaRef;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::arrow::ArrowResultExt;
 
 use crate::parquet_reader::utils::parquet_field_name_matches_path_name;
 use crate::read_schema::parquet_field_id;
@@ -122,11 +123,8 @@ impl RecordBatchTransformer {
         let options = RecordBatchOptions::default()
             .with_match_field_names(false)
             .with_row_count(Some(batch.num_rows()));
-        Ok(RecordBatch::try_new_with_options(
-            self.target_schema.clone(),
-            columns,
-            &options,
-        )?)
+        RecordBatch::try_new_with_options(self.target_schema.clone(), columns, &options)
+            .map_arrow_err()
     }
 
     fn find_field_by_path(source: &Schema, path: &str) -> Option<(FieldRef, usize, Vec<usize>)> {
@@ -203,7 +201,14 @@ impl RecordBatchTransformer {
                 })?;
             let child = parent.column(index);
             let nulls = arrow_buffer::NullBuffer::union(parent.nulls(), child.nulls());
-            array = arrow_array::make_array(child.to_data().into_builder().nulls(nulls).build()?);
+            array = arrow_array::make_array(
+                child
+                    .to_data()
+                    .into_builder()
+                    .nulls(nulls)
+                    .build()
+                    .map_arrow_err()?,
+            );
         }
         Ok(array)
     }
@@ -277,11 +282,10 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(StructArray::try_new(
-                fields.clone(),
-                columns,
-                source.nulls().cloned(),
-            )?))
+            Ok(Arc::new(
+                StructArray::try_new(fields.clone(), columns, source.nulls().cloned())
+                    .map_arrow_err()?,
+            ))
         }
         DataType::LargeList(element) => {
             let source_type = match array.data_type() {
@@ -290,15 +294,18 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                 | DataType::FixedSizeList(field, _) => DataType::LargeList(field.clone()),
                 _ => return Err(ErrorCode::TableSchemaMismatch("Expected list array")),
             };
-            let array = cast(array.as_ref(), &source_type)?;
+            let array = cast(array.as_ref(), &source_type).map_arrow_err()?;
             let source = array.as_any().downcast_ref::<LargeListArray>().unwrap();
             let values = align_array(source.values().clone(), element.data_type(), matching)?;
-            Ok(Arc::new(LargeListArray::try_new(
-                element.clone(),
-                source.offsets().clone(),
-                values,
-                source.nulls().cloned(),
-            )?))
+            Ok(Arc::new(
+                LargeListArray::try_new(
+                    element.clone(),
+                    source.offsets().clone(),
+                    values,
+                    source.nulls().cloned(),
+                )
+                .map_arrow_err()?,
+            ))
         }
         DataType::Map(entries, ordered) => {
             let source = array
@@ -330,11 +337,8 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                             )
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    StructArray::try_new(
-                        fields.clone(),
-                        columns,
-                        source.entries().nulls().cloned(),
-                    )?
+                    StructArray::try_new(fields.clone(), columns, source.entries().nulls().cloned())
+                        .map_arrow_err()?
                 }
                 FieldMatching::FieldId => {
                     let values = align_array(
@@ -349,15 +353,18 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                         .clone()
                 }
             };
-            Ok(Arc::new(MapArray::try_new(
-                entries.clone(),
-                source.offsets().clone(),
-                values,
-                source.nulls().cloned(),
-                *ordered,
-            )?))
+            Ok(Arc::new(
+                MapArray::try_new(
+                    entries.clone(),
+                    source.offsets().clone(),
+                    values,
+                    source.nulls().cloned(),
+                    *ordered,
+                )
+                .map_arrow_err()?,
+            ))
         }
-        _ => Ok(cast(array.as_ref(), target)?),
+        _ => cast(array.as_ref(), target).map_arrow_err(),
     }
 }
 

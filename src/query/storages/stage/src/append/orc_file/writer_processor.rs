@@ -33,6 +33,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::types::NumberDataType;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
@@ -154,11 +155,12 @@ fn orc_compatible_arrow_schema(schema: &Schema) -> Schema {
 
 fn orc_compatible_record_batch(batch: RecordBatch, arrow_schema: SchemaRef) -> Result<RecordBatch> {
     if arrow_schema.fields().is_empty() {
-        return Ok(RecordBatch::try_new_with_options(
+        return RecordBatch::try_new_with_options(
             arrow_schema,
             vec![],
             &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
-        )?);
+        )
+        .map_arrow_err();
     }
 
     let arrays = batch
@@ -180,7 +182,7 @@ fn orc_compatible_record_batch(batch: RecordBatch, arrow_schema: SchemaRef) -> R
         )
         .collect::<Vec<_>>();
 
-    Ok(RecordBatch::try_new(arrow_schema, arrays)?)
+    RecordBatch::try_new(arrow_schema, arrays).map_arrow_err()
 }
 
 fn create_writer(

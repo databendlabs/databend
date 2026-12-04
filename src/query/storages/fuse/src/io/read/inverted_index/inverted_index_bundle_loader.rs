@@ -1138,6 +1138,7 @@ mod tests {
     use databend_storages_common_cache::legacy::LegacyCapacity;
     use databend_storages_common_cache::legacy::LegacyStore;
     use databend_storages_common_index::BundleOpenSlice;
+    use databend_storages_common_index::TantivyResultExt;
     use opendal::Operator;
     use opendal::raw::Access;
     use opendal::raw::Layer;
@@ -1549,8 +1550,11 @@ mod tests {
         let title = schema.add_text_field("title", TEXT);
         let num = schema.add_u64_field("num", FAST);
         let raw = RamDirectory::default();
-        let index = Index::create(raw.clone(), schema.build(), IndexSettings::default())?;
-        let mut writer = index.writer_with_num_threads(1, 50_000_000)?;
+        let index = Index::create(raw.clone(), schema.build(), IndexSettings::default())
+            .map_tantivy_err()?;
+        let mut writer = index
+            .writer_with_num_threads(1, 50_000_000)
+            .map_tantivy_err()?;
         for row in 0..4000 {
             let body_text = if row % 2 == 0 {
                 "alpha beta"
@@ -1558,14 +1562,16 @@ mod tests {
                 "omega gamma"
             };
             let title_text = if row % 3 == 0 { "needle" } else { "other" };
-            writer.add_document(
-                tantivy::doc!(body => body_text, title => title_text, num => row as u64),
-            )?;
+            writer
+                .add_document(
+                    tantivy::doc!(body => body_text, title => title_text, num => row as u64),
+                )
+                .map_tantivy_err()?;
         }
-        writer.commit()?;
+        writer.commit().map_tantivy_err()?;
         drop(writer);
 
-        let open_slices = collect_index_open_slices(raw.clone())?;
+        let open_slices = collect_index_open_slices(raw.clone()).map_tantivy_err()?;
         let mut paths = index
             .directory()
             .list_managed_files()
@@ -1580,13 +1586,15 @@ mod tests {
                     && raw.exists(path).unwrap()
             })
             .map(|path| raw.atomic_read(&path).map(|bytes| (path, bytes)))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_tantivy_err()?;
         let data = InvertedIndexBundleFooter::build(
             files,
             BTreeMap::new(),
             open_slices,
-            raw.atomic_read(Path::new(".managed.json"))?,
-            raw.atomic_read(Path::new("meta.json"))?,
+            raw.atomic_read(Path::new(".managed.json"))
+                .map_tantivy_err()?,
+            raw.atomic_read(Path::new("meta.json")).map_tantivy_err()?,
         )?;
         let footer = InvertedIndexBundleFooter::open(&data)?;
         let layer = RecordingLayer::default();
@@ -1629,12 +1637,12 @@ mod tests {
         let searcher = InvertedIndexSearcher::open(directory)?;
         let index = searcher.searcher().index();
         let schema = index.schema();
-        let body = schema.get_field("body")?;
+        let body = schema.get_field("body").map_tantivy_err()?;
         let mut parser = QueryParser::new(schema.clone(), vec![body], index.tokenizers().clone());
         if let Some(distance) = fuzziness {
             parser.set_field_fuzzy(body, false, distance, true);
         }
-        let query = parser.parse_query(text)?;
+        let query = parser.parse_query(text).map_tantivy_err()?;
         let ast = parse_query(text).unwrap();
         let warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
             query.as_ref(),
@@ -1655,7 +1663,8 @@ mod tests {
                     .search(
                         query.as_ref(),
                         &TopDocs::with_limit(searcher.num_docs() as usize).order_by_score(),
-                    )?
+                    )
+                    .map_tantivy_err()?
                     .into_iter()
                     .map(|(score, address)| {
                         assert!(score.is_finite());
@@ -1664,7 +1673,8 @@ mod tests {
                     .collect::<Vec<_>>()
             } else {
                 searcher
-                    .search(query.as_ref(), &DocSetCollector)?
+                    .search(query.as_ref(), &DocSetCollector)
+                    .map_tantivy_err()?
                     .into_iter()
                     .map(|address| address.doc_id)
                     .collect::<Vec<_>>()
@@ -1801,11 +1811,11 @@ mod tests {
         let searcher = InvertedIndexSearcher::open(directory)?;
         let index = searcher.searcher().index();
         let schema = index.schema();
-        let body = schema.get_field("body")?;
-        let title = schema.get_field("title")?;
+        let body = schema.get_field("body").map_tantivy_err()?;
+        let title = schema.get_field("title").map_tantivy_err()?;
         let parser = QueryParser::new(schema.clone(), vec![body], index.tokenizers().clone());
         let text = "body:alpha OR title:needle OR body:absent";
-        let query = parser.parse_query(text)?;
+        let query = parser.parse_query(text).map_tantivy_err()?;
         let ast = parse_query(text).unwrap();
         let warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
             query.as_ref(),
@@ -1819,12 +1829,14 @@ mod tests {
         let search = || {
             with_bundle_search_scope(storage.clone(), async {
                 let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
-                let warmed = searcher.searcher().search_with_statistics_provider(
-                    query.as_ref(),
-                    &collector,
-                    &statistics,
-                )?;
-                let own = searcher.searcher().search(query.as_ref(), &collector)?;
+                let warmed = searcher
+                    .searcher()
+                    .search_with_statistics_provider(query.as_ref(), &collector, &statistics)
+                    .map_tantivy_err()?;
+                let own = searcher
+                    .searcher()
+                    .search(query.as_ref(), &collector)
+                    .map_tantivy_err()?;
                 Ok::<_, ErrorCode>((warmed, own))
             })
         };
@@ -1876,8 +1888,10 @@ mod tests {
         for searcher in [open()?, open()?] {
             let index = searcher.searcher().index();
             let schema = index.schema();
-            let body = schema.get_field("body")?;
-            let query = QueryParser::for_index(index, vec![body]).parse_query("alpha")?;
+            let body = schema.get_field("body").map_tantivy_err()?;
+            let query = QueryParser::for_index(index, vec![body])
+                .parse_query("alpha")
+                .map_tantivy_err()?;
             let warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
                 query.as_ref(),
                 &parse_query("alpha").unwrap(),
@@ -1888,11 +1902,9 @@ mod tests {
             let count = with_bundle_search_scope(storage.clone(), async {
                 let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
                 let searcher = searcher.searcher();
-                Ok::<_, ErrorCode>(searcher.search_with_statistics_provider(
-                    query.as_ref(),
-                    &Count,
-                    &statistics,
-                )?)
+                searcher
+                    .search_with_statistics_provider(query.as_ref(), &Count, &statistics)
+                    .map_tantivy_err()
             })
             .await?;
             assert_eq!(count, 2000);
@@ -1938,8 +1950,10 @@ mod tests {
                 assert_eq!(searcher.is_charged(), cached);
                 let index = searcher.searcher().index();
                 let schema = index.schema();
-                let body = schema.get_field("body")?;
-                let query = QueryParser::for_index(index, vec![body]).parse_query("alpha")?;
+                let body = schema.get_field("body").map_tantivy_err()?;
+                let query = QueryParser::for_index(index, vec![body])
+                    .parse_query("alpha")
+                    .map_tantivy_err()?;
                 let warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
                     query.as_ref(),
                     &parse_query("alpha").unwrap(),
@@ -1949,11 +1963,10 @@ mod tests {
                 )?;
                 let count = with_bundle_search_scope(storage.clone(), async {
                     let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
-                    Ok::<_, ErrorCode>(searcher.searcher().search_with_statistics_provider(
-                        query.as_ref(),
-                        &Count,
-                        &statistics,
-                    )?)
+                    searcher
+                        .searcher()
+                        .search_with_statistics_provider(query.as_ref(), &Count, &statistics)
+                        .map_tantivy_err()
                 })
                 .await?;
                 counts.push(count);
@@ -1979,8 +1992,10 @@ mod tests {
         let searcher = InvertedIndexSearcher::open(FooterDirectory::new(pin, footer))?;
         let index = searcher.searcher().index();
         let schema = index.schema();
-        let body = schema.get_field("body")?;
-        let query = QueryParser::for_index(index, vec![body]).parse_query("alpha")?;
+        let body = schema.get_field("body").map_tantivy_err()?;
+        let query = QueryParser::for_index(index, vec![body])
+            .parse_query("alpha")
+            .map_tantivy_err()?;
         let warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
             query.as_ref(),
             &parse_query("alpha").unwrap(),
@@ -1995,7 +2010,7 @@ mod tests {
             let (warmup, searcher, alpha) = (&warmup, &searcher, &alpha);
             with_bundle_search_scope(storage.clone(), async move {
                 let statistics = warmup.warm_searcher(searcher, &term_infos, true).await?;
-                Ok::<_, ErrorCode>(statistics.doc_freq(alpha)?)
+                statistics.doc_freq(alpha).map_tantivy_err()
             })
         };
 
@@ -2074,8 +2089,10 @@ mod tests {
 
         let index = hit.searcher().index();
         let schema = index.schema();
-        let fields = [schema.get_field("body")?];
-        let query = QueryParser::for_index(index, fields.to_vec()).parse_query("alpha")?;
+        let fields = [schema.get_field("body").map_tantivy_err()?];
+        let query = QueryParser::for_index(index, fields.to_vec())
+            .parse_query("alpha")
+            .map_tantivy_err()?;
         let warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
             query.as_ref(),
             &parse_query("alpha").unwrap(),
@@ -2085,7 +2102,9 @@ mod tests {
         )?;
         let count = with_bundle_search_scope(current, async {
             warmup.warm_searcher(&hit, &caches.term_info, false).await?;
-            Ok::<_, ErrorCode>(hit.searcher().search(query.as_ref(), &Count)?)
+            hit.searcher()
+                .search(query.as_ref(), &Count)
+                .map_tantivy_err()
         })
         .await?;
         assert_eq!(count, 2000);
@@ -2559,9 +2578,11 @@ mod tests {
             full_payload_cache: full_payload_cache(postings.len() * 2),
         };
 
-        assert!(remote.exists(Path::new("segment.idx"))?);
-        assert!(remote.exists(Path::new("segment.term"))?);
-        let idx = remote.get_file_handle(Path::new("segment.idx"))?;
+        assert!(remote.exists(Path::new("segment.idx")).map_tantivy_err()?);
+        assert!(remote.exists(Path::new("segment.term")).map_tantivy_err()?);
+        let idx = remote
+            .get_file_handle(Path::new("segment.idx"))
+            .map_tantivy_err()?;
         assert_eq!(idx.len(), postings.len());
         let middle = CACHE_PAGE_SIZE + 10..2 * CACHE_PAGE_SIZE - 10;
         assert_eq!(
@@ -2574,7 +2595,9 @@ mod tests {
         assert_eq!(*ranges.lock().unwrap(), vec![
             CACHE_PAGE_SIZE as u64..(2 * CACHE_PAGE_SIZE) as u64
         ]);
-        let term = remote.get_file_handle(Path::new("segment.term"))?;
+        let term = remote
+            .get_file_handle(Path::new("segment.term"))
+            .map_tantivy_err()?;
         let bytes = with_bundle_search_scope(storage, term.read_bytes_async(0..5)).await?;
         assert_eq!(bytes.as_ref(), b"terms");
         Ok(())

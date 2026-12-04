@@ -29,6 +29,7 @@ use databend_common_expression::FilterVisitor;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::Value;
+use databend_common_expression::arrow::arrow_error_to_code;
 use databend_common_expression::types::DataType;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_storages_common_cache::CachedColumnArray;
@@ -490,7 +491,7 @@ impl ParquetBatches {
     pub(crate) fn next_block(&mut self) -> Option<databend_common_exception::Result<DataBlock>> {
         let batch = match self.reader.next()? {
             Ok(batch) => batch,
-            Err(err) => return Some(Err(err.into())),
+            Err(err) => return Some(Err(arrow_error_to_code(err))),
         };
         let rows = self.start..self.start + batch.num_rows();
         self.start = rows.end;

@@ -22,9 +22,11 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
+use databend_common_exception::ErrorCode;
 use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
 use parquet::arrow::ArrowSchemaConverter;
@@ -70,7 +72,11 @@ impl ParquetReadSchema {
         dictionary_ndv_ratio: Option<u64>,
     ) -> databend_common_exception::Result<Self> {
         let arrow_schema = Schema::from(original_schema);
-        let parquet_schema = Arc::new(ArrowSchemaConverter::new().convert(&arrow_schema)?);
+        let parquet_schema = Arc::new(
+            ArrowSchemaConverter::new()
+                .convert(&arrow_schema)
+                .map_err(ErrorCode::from_std_error)?,
+        );
         let column_id_to_dfs_id = original_schema
             .to_leaf_column_ids()
             .iter()
@@ -98,11 +104,12 @@ impl ParquetReadSchema {
             }
             Fields::from(fields)
         });
-        Ok(parquet_to_arrow_field_levels(
+        parquet_to_arrow_field_levels(
             &self.parquet_schema,
             ProjectionMask::leaves(&self.parquet_schema, key.0.iter().copied()),
             Some(adjusted_fields.as_ref().unwrap_or(base_fields)),
-        )?)
+        )
+        .map_err(ErrorCode::from_std_error)
     }
 }
 
@@ -220,7 +227,7 @@ pub fn column_chunks_to_record_batch_with_codecs(
         batch_size,
     )?;
     let record = match record_reader.next() {
-        Some(record) => record?,
+        Some(record) => record.map_arrow_err()?,
         // The reader yields nothing when `selection` keeps no rows, e.g. a prewhere
         // predicate filtered out every row of the block while the block itself
         // survived min/max pruning. Return an empty batch with the projected schema
@@ -311,12 +318,13 @@ pub(super) fn column_chunks_record_reader<'a>(
             }
         },
     };
-    Ok(ParquetRecordBatchReader::try_new_with_row_groups(
+    ParquetRecordBatchReader::try_new_with_row_groups(
         field_levels,
         row_group.as_ref(),
         batch_size,
         selection,
-    )?)
+    )
+    .map_err(ErrorCode::from_std_error)
 }
 
 #[cfg(test)]
@@ -342,16 +350,18 @@ mod tests {
         let arrow_schema = Arc::new(Schema::from(&schema));
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
             Int64Array::from_iter_values(0..num_rows as i64),
-        )])?;
+        )])
+        .map_arrow_err()?;
         let properties = WriterProperties::builder()
             .set_dictionary_enabled(false)
             .set_data_page_row_count_limit(128)
             .set_write_batch_size(128)
             .build();
         let mut bytes = Vec::new();
-        let mut writer = ArrowWriter::try_new(&mut bytes, arrow_schema, Some(properties))?;
-        writer.write(&batch)?;
-        let metadata = writer.close()?;
+        let mut writer = ArrowWriter::try_new(&mut bytes, arrow_schema, Some(properties))
+            .map_err(ErrorCode::from_std_error)?;
+        writer.write(&batch).map_err(ErrorCode::from_std_error)?;
+        let metadata = writer.close().map_err(ErrorCode::from_std_error)?;
         let (offset, length) = metadata.row_group(0).column(0).byte_range();
         let bytes = Bytes::from(bytes);
         let column_chunks = HashMap::from([(
@@ -412,15 +422,17 @@ mod tests {
         let arrow_schema = Arc::new(Schema::from(&schema));
         let values =
             arrow_array::StringViewArray::from(vec![Some("a"), Some("b"), Some("a"), None]);
-        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(values)])?;
+        let batch =
+            RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(values)]).map_arrow_err()?;
         let num_rows = batch.num_rows();
         let mut bytes = Vec::new();
         let properties = WriterProperties::builder()
             .set_dictionary_enabled(true)
             .build();
-        let mut writer = ArrowWriter::try_new(&mut bytes, arrow_schema, Some(properties))?;
-        writer.write(&batch)?;
-        let metadata = writer.close()?;
+        let mut writer = ArrowWriter::try_new(&mut bytes, arrow_schema, Some(properties))
+            .map_err(ErrorCode::from_std_error)?;
+        writer.write(&batch).map_err(ErrorCode::from_std_error)?;
+        let metadata = writer.close().map_err(ErrorCode::from_std_error)?;
         let (offset, len) = metadata.row_group(0).column(0).byte_range();
         let chunk = Bytes::from(bytes).slice(offset as usize..(offset + len) as usize);
         let column_id = schema.field(0).column_id();
@@ -484,7 +496,8 @@ mod tests {
                 .collect::<Vec<_>>();
             let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
                 arrow_array::StringViewArray::from(values.clone()),
-            )])?;
+            )])
+            .map_arrow_err()?;
             let mut properties = WriterProperties::builder()
                 .set_dictionary_enabled(dictionary_enabled)
                 .set_data_page_row_count_limit(100)
@@ -494,9 +507,10 @@ mod tests {
             }
             let mut bytes = Vec::new();
             let mut writer =
-                ArrowWriter::try_new(&mut bytes, arrow_schema.clone(), Some(properties.build()))?;
-            writer.write(&batch)?;
-            let metadata = writer.close()?;
+                ArrowWriter::try_new(&mut bytes, arrow_schema.clone(), Some(properties.build()))
+                    .map_err(ErrorCode::from_std_error)?;
+            writer.write(&batch).map_err(ErrorCode::from_std_error)?;
+            let metadata = writer.close().map_err(ErrorCode::from_std_error)?;
             let column = metadata.row_group(0).column(0);
             assert_eq!(
                 column.dictionary_page_offset().is_some(),
@@ -576,7 +590,7 @@ mod tests {
             )?;
             let mut rows = vec![];
             for batch in reader {
-                let batch = batch?;
+                let batch = batch.map_arrow_err()?;
                 assert_eq!(batch.num_columns(), 0);
                 rows.push(batch.num_rows());
             }

@@ -26,6 +26,7 @@ use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::NumberScalar;
@@ -358,11 +359,12 @@ fn block_to_record_batch(
 
     let num_rows = block.num_rows();
     if arrow_schema.fields().is_empty() {
-        return Ok(RecordBatch::try_new_with_options(
+        return RecordBatch::try_new_with_options(
             arrow_schema,
             vec![],
             &arrow_array::RecordBatchOptions::default().with_row_count(Some(num_rows)),
-        )?);
+        )
+        .map_arrow_err();
     }
 
     let mut arrays = Vec::with_capacity(block.columns().len());
@@ -400,7 +402,7 @@ fn block_to_record_batch(
         arrays.push(array);
     }
 
-    Ok(RecordBatch::try_new(arrow_schema, arrays)?)
+    RecordBatch::try_new(arrow_schema, arrays).map_arrow_err()
 }
 
 /// One partition field of the table's partition spec, bound to the block column it reads.

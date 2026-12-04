@@ -88,10 +88,12 @@ impl BlockParquetWriter {
         if self.state.is_none() {
             let parquet_schema = ArrowSchemaConverter::new()
                 .with_coerce_types(self.props.coerce_types())
-                .convert(&self.arrow_schema)?;
+                .convert(&self.arrow_schema)
+                .map_err(ErrorCode::from_std_error)?;
             #[allow(deprecated)]
             let column_writers =
-                get_column_writers(&parquet_schema, &self.props, &self.arrow_schema)?;
+                get_column_writers(&parquet_schema, &self.props, &self.arrow_schema)
+                    .map_err(ErrorCode::from_std_error)?;
             self.state = Some(ColumnWriterState {
                 column_writers,
                 parquet_schema: Arc::new(parquet_schema),
@@ -165,11 +167,13 @@ impl BlockParquetWriter {
         let state = self.ensure_state()?;
         let mut writers = state.column_writers.iter_mut();
         for (field, column) in arrow_schema.fields().iter().zip(batch.columns()) {
-            for leaf_column in compute_leaves(field, column)? {
+            for leaf_column in compute_leaves(field, column).map_err(ErrorCode::from_std_error)? {
                 let writer = writers.next().ok_or_else(|| {
                     ErrorCode::Internal("more leaf columns than the schema declares")
                 })?;
-                writer.write(&leaf_column)?;
+                writer
+                    .write(&leaf_column)
+                    .map_err(ErrorCode::from_std_error)?;
             }
         }
         Ok(())
@@ -242,7 +246,10 @@ fn assemble_parquet(
     let mut column_chunks = Vec::with_capacity(column_writers.len());
     let mut total_uncompressed: i64 = 0;
     for writer in column_writers {
-        let (data, close) = writer.close()?.into_parts();
+        let (data, close) = writer
+            .close()
+            .map_err(ErrorCode::from_std_error)?
+            .into_parts();
         let metadata = close.metadata;
 
         // A freshly closed chunk's offsets are relative to its own start (offset 0), so the
@@ -286,7 +293,7 @@ fn assemble_parquet(
             builder = builder.set_page_encoding_stats(page_encoding_stats.clone());
         }
 
-        column_chunks.push(builder.build()?);
+        column_chunks.push(builder.build().map_err(ErrorCode::from_std_error)?);
     }
 
     let row_group = RowGroupMetaData::builder(schema_descr.clone())
@@ -294,7 +301,8 @@ fn assemble_parquet(
         .set_total_byte_size(total_uncompressed)
         .set_num_rows(num_rows as i64)
         .set_ordinal(0)
-        .build()?;
+        .build()
+        .map_err(ErrorCode::from_std_error)?;
 
     // Replicate `ArrowWriter`: embed the IPC-encoded Arrow schema under `ARROW:schema` so
     // readers can reconstruct Databend extension-backed types (Variant, Bitmap, Geometry,
@@ -330,7 +338,9 @@ fn assemble_parquet(
     // Footer (thrift FileMetaData + 4-byte length + trailing PAR1) is a few KB; serialize it
     // into a small buffer and push as the final chunk. The column data above was zero-copy.
     let mut footer = Vec::new();
-    ParquetMetaDataWriter::new(&mut footer, &metadata).finish()?;
+    ParquetMetaDataWriter::new(&mut footer, &metadata)
+        .finish()
+        .map_err(ErrorCode::from_std_error)?;
     payload.push(Bytes::from(footer));
 
     Ok(SerializedParquet { payload, metadata })

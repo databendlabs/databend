@@ -53,6 +53,7 @@ use crate::types::string::StringColumn;
 use crate::types::string::StringColumnBuilder;
 use crate::types::timestamp_tz::TimestampTzType;
 use crate::types::vector::VectorColumnBuilder;
+use crate::utils::arrow::ArrowResultExt;
 use crate::with_decimal_mapped_type;
 use crate::with_number_mapped_type;
 use crate::with_opaque_size;
@@ -345,7 +346,7 @@ impl Column {
     ) -> Result<Column> {
         let arrays: Vec<Arc<dyn Array>> = cols.map(|c| c.into_arrow_rs()).collect();
         let arrays = arrays.iter().map(|c| c.as_ref()).collect::<Vec<_>>();
-        let result = arrow_select::concat::concat(&arrays)?;
+        let result = arrow_select::concat::concat(&arrays).map_arrow_err()?;
         Column::from_arrow_rs(result, &data_type)
     }
 

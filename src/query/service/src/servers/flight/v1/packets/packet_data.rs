@@ -28,6 +28,7 @@ use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::statistics::data_cache_statistics::DataCacheMetricValues;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_exception::SerializedError;
 use databend_common_pipeline::core::PlanProfile;
 use databend_common_storage::CopyStatus;
 use databend_common_storage::MutationStatus;
@@ -108,7 +109,15 @@ impl TryFrom<DataPacket> for FlightData {
         Ok(match packet {
             DataPacket::ErrorCode(error) => {
                 error!("Got error code data packet: {:?}", error);
-                FlightData::from(error)
+                let serialized_error =
+                    serde_json::to_vec::<SerializedError>(&SerializedError::from(&error)).unwrap();
+
+                FlightData {
+                    data_body: serialized_error.into(),
+                    app_metadata: vec![0x02].into(),
+                    data_header: error.code().to_be_bytes().to_vec().into(),
+                    flight_descriptor: None,
+                }
             }
             DataPacket::FragmentData(fragment_data) => FlightData::from(fragment_data),
             DataPacket::QueryProfiles(profiles) => FlightData {
@@ -210,7 +219,14 @@ impl TryFrom<FlightData> for DataPacket {
             0x01 => Ok(DataPacket::FragmentData(FragmentData::try_from(
                 flight_data,
             )?)),
-            0x02 => Ok(DataPacket::ErrorCode(ErrorCode::try_from(flight_data)?)),
+            0x02 => {
+                let error = match serde_json::from_slice::<SerializedError>(&flight_data.data_body)
+                {
+                    Err(error) => ErrorCode::from(error),
+                    Ok(serialized_error) => ErrorCode::from(&serialized_error),
+                };
+                Ok(DataPacket::ErrorCode(error))
+            }
             0x03 => {
                 let status =
                     serde_json::from_slice::<HashMap<u32, PlanProfile>>(&flight_data.data_body)?;

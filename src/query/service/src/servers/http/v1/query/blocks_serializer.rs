@@ -41,6 +41,7 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::converts::arrow::ARROW_EXT_TYPE_VARIANT;
 use databend_common_expression::converts::arrow::EXTENSION_KEY;
 use databend_common_expression::types::binary::BinaryColumn;
@@ -141,16 +142,19 @@ impl BlocksSerializer {
         let schema = Arc::new(schema);
 
         let mut buf = Vec::new();
-        let opts = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)?
-            .try_with_compression(Some(CompressionType::LZ4_FRAME))?;
-        let mut writer = StreamWriter::try_new_with_options(&mut buf, schema.as_ref(), opts)?;
+        let opts = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)
+            .map_arrow_err()?
+            .try_with_compression(Some(CompressionType::LZ4_FRAME))
+            .map_arrow_err()?;
+        let mut writer =
+            StreamWriter::try_new_with_options(&mut buf, schema.as_ref(), opts).map_arrow_err()?;
 
         for (columns, num_rows) in &self.columns {
             let batch =
                 format_arrow_ipc_batch(columns, *num_rows, schema.clone(), self.format.as_ref())?;
-            writer.write(&batch)?;
+            writer.write(&batch).map_arrow_err()?;
         }
-        writer.finish()?;
+        writer.finish().map_arrow_err()?;
         Ok(buf)
     }
 }
@@ -244,11 +248,12 @@ fn format_arrow_ipc_batch(
     }
 
     if target_schema.fields.is_empty() {
-        return Ok(RecordBatch::try_new_with_options(
+        return RecordBatch::try_new_with_options(
             Arc::new(ArrowSchema::empty()),
             vec![],
             &arrow_array::RecordBatchOptions::default().with_row_count(Some(num_rows)),
-        )?);
+        )
+        .map_arrow_err();
     }
 
     let arrays = columns
@@ -256,7 +261,7 @@ fn format_arrow_ipc_batch(
         .zip(target_schema.fields())
         .map(|(column, field)| format_arrow_ipc_array(column, field.as_ref(), format))
         .collect::<Result<Vec<_>>>()?;
-    Ok(RecordBatch::try_new(target_schema, arrays)?)
+    RecordBatch::try_new(target_schema, arrays).map_arrow_err()
 }
 
 fn format_arrow_ipc_array(
@@ -366,7 +371,7 @@ fn format_arrow_ipc_leaf_array(
             ArrowDataType::Decimal64(actual_precision, actual_scale),
             ArrowDataType::Decimal128(target_precision, target_scale),
         ) if actual_precision == target_precision && actual_scale == target_scale => {
-            cast(array.as_ref(), target_field.data_type()).map_err(ErrorCode::from)
+            cast(array.as_ref(), target_field.data_type()).map_arrow_err()
         }
         _ => Err(ErrorCode::Internal(format!(
             "unexpected HTTP Arrow IPC type rewrite mismatch: actual={:?}, target={:?}",

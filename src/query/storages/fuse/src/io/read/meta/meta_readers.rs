@@ -323,11 +323,9 @@ mod thrift_file_meta_read {
         read_footer(&op, path, len_hint, |range| {
             let op = op.clone();
             async move {
-                let buffer = op
-                    .read_with(path)
-                    .range(range)
-                    .await
-                    .map_err(|err| ParquetError::General(err.to_string()))?;
+                let buffer = op.read_with(path).range(range).await.map_err(|err| {
+                    ErrorCode::from_std_error(ParquetError::General(err.to_string()))
+                })?;
                 Ok(buffer.to_bytes())
             }
         })
@@ -366,7 +364,7 @@ mod thrift_file_meta_read {
             let meta = op
                 .stat(path)
                 .await
-                .map_err(|err| ParquetError::General(err.to_string()))?;
+                .map_err(|err| ErrorCode::from_std_error(ParquetError::General(err.to_string())))?;
             meta.content_length()
         };
 

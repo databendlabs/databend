@@ -108,7 +108,8 @@ impl ParquetSchemaResolver for IcebergParquetSchemaResolver {
             .collect::<Result<Vec<_>>>()?;
         let root = Type::group_type_builder(file.root_schema().name())
             .with_fields(fields)
-            .build()?;
+            .build()
+            .map_err(ErrorCode::from_std_error)?;
         Ok(SchemaDescriptor::new(Arc::new(root)))
     }
 }
@@ -259,7 +260,8 @@ fn resolve_field(
             .with_scale(*scale)
             .with_precision(*precision)
             .with_id(id)
-            .build()?,
+            .build()
+            .map_err(ErrorCode::from_std_error)?,
         Type::GroupType { fields, .. } => {
             let fields = if info.converted_type() == parquet::basic::ConvertedType::LIST {
                 fields
@@ -290,7 +292,8 @@ fn resolve_field(
                                         element.get_basic_info().logical_type_ref().cloned(),
                                     )
                                     .with_fields(vec![child])
-                                    .build()?,
+                                    .build()
+                                    .map_err(ErrorCode::from_std_error)?,
                             ))
                         } else {
                             // A legacy repeated group is itself the element.
@@ -329,7 +332,8 @@ fn resolve_field(
                                 .with_converted_type(wrapper_info.converted_type())
                                 .with_logical_type(wrapper_info.logical_type_ref().cloned())
                                 .with_fields(fields)
-                                .build()?,
+                                .build()
+                                .map_err(ErrorCode::from_std_error)?,
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?
@@ -345,7 +349,8 @@ fn resolve_field(
                 .with_logical_type(info.logical_type_ref().cloned())
                 .with_fields(fields)
                 .with_id(id)
-                .build()?
+                .build()
+                .map_err(ErrorCode::from_std_error)?
         }
     };
     Ok(Arc::new(resolved))

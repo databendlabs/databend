@@ -21,6 +21,7 @@ use databend_common_metrics::storage::metrics_inc_block_inverted_index_search_mi
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
+use databend_storages_common_index::TantivyResultExt;
 use opendal::Operator;
 use tantivy::Searcher;
 use tantivy::collector::DocSetCollector;
@@ -125,11 +126,9 @@ impl InvertedIndexReader {
         let start = Instant::now();
         let (matched_rows, matched_scores) = if self.has_score {
             let collector = TopDocs::with_limit(score_limit);
-            let docs = searcher.search_with_statistics_provider(
-                &query,
-                &collector.order_by_score(),
-                statistics,
-            )?;
+            let docs = searcher
+                .search_with_statistics_provider(&query, &collector.order_by_score(), statistics)
+                .map_tantivy_err()?;
 
             let mut matched_rows = Vec::with_capacity(docs.len());
             let mut matched_scores = Vec::with_capacity(docs.len());
@@ -139,7 +138,9 @@ impl InvertedIndexReader {
             }
             (matched_rows, Some(matched_scores))
         } else {
-            let docs = searcher.search(&query, &DocSetCollector)?;
+            let docs = searcher
+                .search(&query, &DocSetCollector)
+                .map_tantivy_err()?;
             let matched_rows = docs
                 .into_iter()
                 .map(|doc_addr| doc_addr.doc_id)

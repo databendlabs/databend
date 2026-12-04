@@ -45,6 +45,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
@@ -228,7 +229,7 @@ impl FuseLowLevelBlockReader {
         let parquet_schema = Arc::new(
             ArrowSchemaConverter::new()
                 .convert(arrow_schema.as_ref())
-                .map_err(ErrorCode::from)?,
+                .map_err(ErrorCode::from_std_error)?,
         );
         let leaf_ids = options.schema.to_leaf_column_ids();
         if leaf_ids.len() != parquet_schema.num_columns() {
@@ -268,13 +269,15 @@ impl FuseLowLevelBlockReader {
                 .set_compression(compression)
                 .set_data_page_offset(0)
                 .set_total_compressed_size(0)
-                .build()?;
+                .build()
+                .map_err(ErrorCode::from_std_error)?;
             columns.push(metadata);
         }
         let row_group = RowGroupMetaData::builder(parquet_schema.clone())
             .set_num_rows(row_count_i64)
             .set_column_metadata(columns)
-            .build()?;
+            .build()
+            .map_err(ErrorCode::from_std_error)?;
         let parquet_metadata = Arc::new(ParquetMetaData::new(
             FileMetaData::new(0, row_count_i64, None, None, parquet_schema.clone(), None),
             vec![row_group],
@@ -571,11 +574,13 @@ impl FuseLowLevelLeafReader {
             context.parquet_schema.as_ref(),
             mask,
             Some(context.arrow_schema.fields()),
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
         let metrics = ArrowReaderMetrics::disabled();
         let reader = ArrayReaderBuilder::new(&row_group, &metrics)
             .with_parquet_metadata(context.parquet_metadata.as_ref())
-            .build_array_reader_from_levels(&levels)?;
+            .build_array_reader_from_levels(&levels)
+            .map_err(ErrorCode::from_std_error)?;
 
         Ok(Self {
             column_id,
@@ -591,8 +596,14 @@ impl FuseLowLevelLeafReader {
             return Ok(None);
         }
 
-        let rows = self.reader.read_page_records()?;
-        let array = self.reader.consume_batch()?;
+        let rows = self
+            .reader
+            .read_page_records()
+            .map_err(ErrorCode::from_std_error)?;
+        let array = self
+            .reader
+            .consume_batch()
+            .map_err(ErrorCode::from_std_error)?;
         let Some(struct_array) = array.as_any().downcast_ref::<StructArray>() else {
             return Err(ErrorCode::ParquetFileInvalid(format!(
                 "physical leaf {} did not produce a struct array",
@@ -1171,8 +1182,8 @@ fn merge_projected_arrays(field: &Field, arrays: &[ArrayRef]) -> Result<ArrayRef
                 children.push(merged);
             }
 
-            let array =
-                StructArray::try_new(fields.clone(), children, structs[0].nulls().cloned())?;
+            let array = StructArray::try_new(fields.clone(), children, structs[0].nulls().cloned())
+                .map_arrow_err()?;
             Ok(Arc::new(array))
         }
         ArrowDataType::List(child) => {
@@ -1196,7 +1207,8 @@ fn merge_projected_arrays(field: &Field, arrays: &[ArrayRef]) -> Result<ArrayRef
             ensure_matching_nulls(field.name(), &nulls)?;
             let values = merge_projected_arrays(child.as_ref(), &values)?;
             let array =
-                ListArray::try_new(child.clone(), offsets[0].clone(), values, nulls[0].cloned())?;
+                ListArray::try_new(child.clone(), offsets[0].clone(), values, nulls[0].cloned())
+                    .map_arrow_err()?;
             Ok(Arc::new(array))
         }
         ArrowDataType::LargeList(child) => {
@@ -1224,7 +1236,8 @@ fn merge_projected_arrays(field: &Field, arrays: &[ArrayRef]) -> Result<ArrayRef
                 offsets[0].clone(),
                 values,
                 nulls[0].cloned(),
-            )?;
+            )
+            .map_arrow_err()?;
             Ok(Arc::new(array))
         }
         ArrowDataType::FixedSizeList(child, size) => {
@@ -1249,7 +1262,8 @@ fn merge_projected_arrays(field: &Field, arrays: &[ArrayRef]) -> Result<ArrayRef
                 *size,
                 values,
                 lists[0].nulls().cloned(),
-            )?;
+            )
+            .map_arrow_err()?;
             Ok(Arc::new(array))
         }
         ArrowDataType::Map(entries, ordered) => {
@@ -1281,7 +1295,8 @@ fn merge_projected_arrays(field: &Field, arrays: &[ArrayRef]) -> Result<ArrayRef
                 entries_array.clone(),
                 nulls[0].cloned(),
                 *ordered,
-            )?;
+            )
+            .map_arrow_err()?;
             Ok(Arc::new(array))
         }
         _ => {
@@ -1518,7 +1533,8 @@ impl ParquetLeafRowGroupAdapter {
             .set_num_values(num_values)
             .set_data_page_offset(0)
             .set_total_compressed_size(compressed_size)
-            .build()?;
+            .build()
+            .map_err(ErrorCode::from_std_error)?;
 
         Ok(Self {
             num_rows: reader.row_count,

@@ -23,7 +23,6 @@ mod elf;
 pub mod exception;
 mod exception_backtrace;
 mod exception_code;
-mod exception_flight;
 mod exception_into;
 mod redact;
 

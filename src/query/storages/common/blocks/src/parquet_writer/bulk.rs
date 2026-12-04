@@ -227,7 +227,8 @@ impl<W: io::Write + Send + Default + 'static> BulkBlockParquetWriter<W> {
     pub fn create(sink: W, arrow_schema: Arc<Schema>, props: WriterPropertiesPtr) -> Result<Self> {
         let parquet_schema = ArrowSchemaConverter::new()
             .with_coerce_types(props.coerce_types())
-            .convert(&arrow_schema)?;
+            .convert(&arrow_schema)
+            .map_err(ErrorCode::from_std_error)?;
         let root = parquet_schema.root_schema_ptr();
 
         // Embed the IPC-encoded Arrow schema under `ARROW:schema`, mirroring `ArrowWriter::try_new`.
@@ -237,7 +238,10 @@ impl<W: io::Write + Send + Default + 'static> BulkBlockParquetWriter<W> {
         let mut props = (*props).clone();
         add_encoded_arrow_schema_to_metadata(&arrow_schema, &mut props);
 
-        let mut file_writer = Box::new(SerializedFileWriter::new(sink, root, Arc::new(props))?);
+        let mut file_writer = Box::new(
+            SerializedFileWriter::new(sink, root, Arc::new(props))
+                .map_err(ErrorCode::from_std_error)?,
+        );
         let leaf_kinds = classify_schema(&arrow_schema);
         debug_assert_eq!(leaf_kinds.len(), parquet_schema.num_columns());
 
@@ -247,7 +251,7 @@ impl<W: io::Write + Send + Default + 'static> BulkBlockParquetWriter<W> {
         // borrow is really bounded by `*file_writer`, which is heap-stable and outlives
         // `row_group` (drop order); `row_group` is the sole accessor until `finish` closes it.
         let fw_ptr: *mut SerializedFileWriter<W> = &mut *file_writer;
-        let row_group = unsafe { (*fw_ptr).next_row_group() }?;
+        let row_group = unsafe { (*fw_ptr).next_row_group() }.map_err(ErrorCode::from_std_error)?;
 
         Ok(Self {
             leaf_kinds,
@@ -299,7 +303,8 @@ impl<W: io::Write + Send + Default + 'static> BulkBlockParquetWriter<W> {
                         on_close,
                     },
                 })
-            })?
+            })
+            .map_err(ErrorCode::from_std_error)?
             .ok_or_else(|| {
                 ErrorCode::Internal(
                     "parquet row group exhausted its leaf columns ahead of the schema",
@@ -317,10 +322,13 @@ impl<W: io::Write + Send + Default + 'static> BulkBlockParquetWriter<W> {
         // Close the row group first: this ends its borrow of `*file_writer` (and flushes the
         // row group metadata into it), making the file writer safe to access again.
         if let Some(row_group) = self.row_group.take() {
-            row_group.close()?;
+            row_group.close().map_err(ErrorCode::from_std_error)?;
         }
 
-        let metadata = self.file_writer.finish()?;
+        let metadata = self
+            .file_writer
+            .finish()
+            .map_err(ErrorCode::from_std_error)?;
         let sink = std::mem::take(self.file_writer.inner_mut());
         Ok((metadata, sink))
     }
@@ -347,10 +355,10 @@ impl LeafColumnWriter<'_> {
     pub fn write(&mut self, leaf: &ArrowLeafColumn) -> Result<()> {
         match self {
             LeafColumnWriter::ByteArray { writer, .. } => {
-                write_byte_array_column(writer, leaf)?;
+                write_byte_array_column(writer, leaf).map_err(ErrorCode::from_std_error)?;
             }
             LeafColumnWriter::Column { writer, .. } => {
-                write_leaf_column(writer, leaf)?;
+                write_leaf_column(writer, leaf).map_err(ErrorCode::from_std_error)?;
             }
         }
         Ok(())
@@ -359,8 +367,14 @@ impl LeafColumnWriter<'_> {
     /// Close this leaf, flushing its column chunk into the row group.
     pub fn close(self) -> Result<()> {
         match self {
-            LeafColumnWriter::ByteArray { writer, on_close } => on_close(writer.close()?)?,
-            LeafColumnWriter::Column { writer, on_close } => on_close(writer.close()?)?,
+            LeafColumnWriter::ByteArray { writer, on_close } => {
+                let res = writer.close().map_err(ErrorCode::from_std_error)?;
+                on_close(res).map_err(ErrorCode::from_std_error)?;
+            }
+            LeafColumnWriter::Column { writer, on_close } => {
+                let res = writer.close().map_err(ErrorCode::from_std_error)?;
+                on_close(res).map_err(ErrorCode::from_std_error)?;
+            }
         }
         Ok(())
     }

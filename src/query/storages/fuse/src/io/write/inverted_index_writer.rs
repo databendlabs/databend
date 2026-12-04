@@ -35,6 +35,7 @@ use databend_storages_common_index::BundleSizes;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::InvertedIndexBundleBuilder;
 use databend_storages_common_index::InvertedIndexOutputDirectory;
+use databend_storages_common_index::TantivyResultExt;
 use databend_storages_common_io::BLOCKING_WRITE_MAX_CHUNKS;
 use databend_storages_common_io::BlockingWrite;
 use databend_storages_common_io::create_blocking_write;
@@ -318,8 +319,11 @@ impl InvertedIndexWriter {
             .schema(index_schema)
             .tokenizers(tokenizer_manager);
 
-        let index = index_builder.open_or_create(directory.clone())?;
-        let index_writer = SingleSegmentIndexWriter::new(index, INDEX_WRITER_TABLE_SIZING_HINT)?;
+        let index = index_builder
+            .open_or_create(directory.clone())
+            .map_tantivy_err()?;
+        let index_writer = SingleSegmentIndexWriter::new(index, INDEX_WRITER_TABLE_SIZING_HINT)
+            .map_tantivy_err()?;
 
         Ok(Self {
             schema,
@@ -373,20 +377,20 @@ impl InvertedIndexWriter {
                     }
                 }
             }
-            self.index_writer.add_document(doc)?;
+            self.index_writer.add_document(doc).map_tantivy_err()?;
         }
         Ok(())
     }
 
     #[async_backtrace::framed]
     pub fn finalize(self) -> Result<BundleSizes> {
-        let index = self.index_writer.finalize()?;
+        let index = self.index_writer.finalize().map_tantivy_err()?;
         let external_files = self.directory.external_files();
-        let builder =
-            InvertedIndexBundleBuilder::try_create(self.directory, index, external_files)?;
+        let builder = InvertedIndexBundleBuilder::try_create(self.directory, index, external_files)
+            .map_tantivy_err()?;
         let mut sink =
             create_blocking_write(self.operator, self.location, BLOCKING_WRITE_MAX_CHUNKS);
-        let sizes = builder.write_to(&mut sink)?;
+        let sizes = builder.write_to(&mut sink).map_tantivy_err()?;
         sink.close()?;
         Ok(sizes)
     }

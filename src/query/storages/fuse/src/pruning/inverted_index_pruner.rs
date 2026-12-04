@@ -20,6 +20,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
+use databend_storages_common_index::TantivyResultExt;
 use databend_storages_common_pruner::IndexMatches;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use lindera::dictionary::UserDictionary;
@@ -216,7 +217,9 @@ pub fn create_inverted_index_query(
             .parse_query_lenient(&inverted_index_info.query_text)
             .0
     } else {
-        query_parser.parse_query(&inverted_index_info.query_text)?
+        query_parser
+            .parse_query(&inverted_index_info.query_text)
+            .map_tantivy_err()?
     };
     // The AST only supplements query_terms() with expansion warmups; it does not change the
     // executable query or its lenient/strict parsing behavior.

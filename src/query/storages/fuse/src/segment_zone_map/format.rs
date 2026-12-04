@@ -303,7 +303,8 @@ impl SegmentZoneMapWriter {
             .set_key_value_metadata(Some(metadata))
             .build();
         let arrow_schema = Arc::new(Schema::from(&file_schema(&columns)));
-        let parquet = ArrowWriter::try_new(Vec::new(), arrow_schema.clone(), Some(props))?;
+        let parquet = ArrowWriter::try_new(Vec::new(), arrow_schema.clone(), Some(props))
+            .map_err(ErrorCode::from_std_error)?;
         let output = operator.writer(&location.0).await?;
         let stats = columns.iter().map(StatColumnBuilder::new).collect();
         Ok(Self {
@@ -402,8 +403,10 @@ impl SegmentZoneMapWriter {
         }
         let block = DataBlock::new_from_columns(columns);
         let batch = block.to_record_batch_with_arrow_schema(&self.arrow_schema)?;
-        self.parquet.write(&batch)?;
-        self.parquet.flush()?;
+        self.parquet
+            .write(&batch)
+            .map_err(ErrorCode::from_std_error)?;
+        self.parquet.flush().map_err(ErrorCode::from_std_error)?;
         self.buffered = 0;
         self.send().await
     }
@@ -434,7 +437,7 @@ impl SegmentZoneMapWriter {
             return Err(ErrorCode::Internal("segment zone map has no rows"));
         }
         self.flush_row_group().await?;
-        self.parquet.finish()?;
+        self.parquet.finish().map_err(ErrorCode::from_std_error)?;
         // The buffer now holds the footer and its 8-byte tail.
         let tail = self.parquet.inner();
         let footer_len = tail.len().saturating_sub(PARQUET_FOOTER_TAIL);

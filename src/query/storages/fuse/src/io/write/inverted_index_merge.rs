@@ -26,6 +26,7 @@ use databend_storages_common_index::InvertedIndexMerger;
 use databend_storages_common_index::MergeOutput;
 use databend_storages_common_index::MergeSource;
 use databend_storages_common_index::SourceRows;
+use databend_storages_common_index::TantivyResultExt;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use tantivy::schema::Schema;
 
@@ -116,8 +117,9 @@ impl BlockIndexMerge for InvertedIndexMerge {
             outputs,
             &self.schema,
             context.check_interrupt,
-        )?;
-        let sizes = merger.finish()?;
+        )
+        .map_tantivy_err()?;
+        let sizes = merger.finish().map_tantivy_err()?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
         metrics_inc_block_inverted_index_generate_milliseconds(elapsed_ms);
         metrics_inc_block_inverted_index_write_milliseconds(elapsed_ms);

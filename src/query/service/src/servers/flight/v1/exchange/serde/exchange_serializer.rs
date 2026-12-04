@@ -35,6 +35,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::DataBlock;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_io::prelude::BinaryWrite;
 use databend_common_io::prelude::bincode_serialize_into_buf;
@@ -102,7 +103,9 @@ impl TransformExchangeSerializer {
             input,
             output,
             TransformExchangeSerializer {
-                options: IpcWriteOptions::default().try_with_compression(compression)?,
+                options: IpcWriteOptions::default()
+                    .try_with_compression(compression)
+                    .map_arrow_err()?,
             },
         )))
     }
@@ -142,7 +145,9 @@ impl TransformScatterExchangeSerializer {
             input,
             output,
             TransformScatterExchangeSerializer {
-                options: IpcWriteOptions::default().try_with_compression(compression)?,
+                options: IpcWriteOptions::default()
+                    .try_with_compression(compression)
+                    .map_arrow_err()?,
                 local_pos: params
                     .destination_ids
                     .iter()
@@ -201,12 +206,14 @@ pub fn serialize_block(
                 .unwrap(),
             ],
             options,
-        )?,
+        )
+        .map_arrow_err()?,
         false => {
             let schema = data_block.infer_schema();
             let arrow_schema = ArrowSchema::from(&schema);
             let batch = data_block.to_record_batch_with_dataschema(&schema)?;
-            batches_to_flight_data_with_options(&arrow_schema, vec![batch], options)?
+            batches_to_flight_data_with_options(&arrow_schema, vec![batch], options)
+                .map_arrow_err()?
         }
     };
 

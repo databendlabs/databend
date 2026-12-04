@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TopKSorter;
+use databend_common_expression::arrow::ArrowResultExt;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use parquet::arrow::arrow_reader::RowSelection;
@@ -35,8 +37,9 @@ pub fn read_all(
     num_rows: usize,
 ) -> Result<DataBlock> {
     let mut reader =
-        ParquetRecordBatchReader::try_new_with_row_groups(field_levels, rg, num_rows, selection)?;
-    let batch = reader.next().transpose()?.unwrap();
+        ParquetRecordBatchReader::try_new_with_row_groups(field_levels, rg, num_rows, selection)
+            .map_err(ErrorCode::from_std_error)?;
+    let batch = reader.next().transpose().map_arrow_err()?.unwrap();
     debug_assert!(reader.next().is_none());
     transform_record_batch(data_schema, &batch, read_plan)
 }

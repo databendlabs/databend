@@ -39,6 +39,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::infer_table_schema;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_storages_parquet::ReadSettings;
@@ -466,9 +467,12 @@ impl SpillsDataWriter {
 
                 let arrow_schema = Arc::new(Schema::from(table_schema.as_ref()));
                 let buffer_writer = writer.take().unwrap();
-                let mut writer = ArrowWriter::try_new(buffer_writer, arrow_schema, Some(props))?;
+                let mut writer = ArrowWriter::try_new(buffer_writer, arrow_schema, Some(props))
+                    .map_err(ErrorCode::from_std_error)?;
                 let record_batch = block.to_record_batch(&table_schema)?;
-                writer.write(&record_batch)?;
+                writer
+                    .write(&record_batch)
+                    .map_err(ErrorCode::from_std_error)?;
                 let write_duration = *write_duration + start.elapsed();
                 *self = SpillsDataWriter::Initialized {
                     writer: InitializedBlocksStreamWriter {
@@ -488,7 +492,10 @@ impl SpillsDataWriter {
             } => {
                 let start = Instant::now();
                 let record_batch = block.to_record_batch(&writer.table_schema)?;
-                writer.writer.write(&record_batch)?;
+                writer
+                    .writer
+                    .write(&record_batch)
+                    .map_err(ErrorCode::from_std_error)?;
                 *write_duration += start.elapsed();
                 Ok(())
             }
@@ -506,7 +513,7 @@ impl SpillsDataWriter {
                 ..
             } => {
                 let start = Instant::now();
-                writer.writer.flush()?;
+                writer.writer.flush().map_err(ErrorCode::from_std_error)?;
                 writer.writer.inner_mut().flush()?;
                 *write_duration += start.elapsed();
                 Ok(())
@@ -526,7 +533,7 @@ impl SpillsDataWriter {
                 ..
             } => {
                 let start = Instant::now();
-                writer.writer.flush()?;
+                writer.writer.flush().map_err(ErrorCode::from_std_error)?;
                 writer.writer.inner_mut().flush()?;
                 *write_duration += start.elapsed();
                 Ok(writer.writer.flushed_row_groups().len())
@@ -549,10 +556,14 @@ impl SpillsDataWriter {
                 mut write_duration,
             } => {
                 let start = Instant::now();
-                writer.writer.flush()?;
+                writer.writer.flush().map_err(ErrorCode::from_std_error)?;
                 let row_groups = writer.writer.flushed_row_groups().to_vec();
                 let bytes_written = writer.writer.bytes_written();
-                writer.writer.into_inner()?.close()?;
+                writer
+                    .writer
+                    .into_inner()
+                    .map_err(ErrorCode::from_std_error)?
+                    .close()?;
                 write_duration += start.elapsed();
                 record_write_profile(target, write_duration, bytes_written);
                 Ok((bytes_written, row_groups))
@@ -602,7 +613,8 @@ impl SpillsDataReader {
             schema_descr,
             ProjectionMask::all(),
             Some(&Fields::from(hint)),
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
 
         let (tx, rx) = async_channel::bounded(1);
         spills_buffer_pool.operator(BufferOperator::ReaderTask(ReaderTaskOperator {
@@ -657,8 +669,9 @@ impl SpillsDataReader {
             &rg_core,
             num_rows,
             None,
-        )?;
-        let Some(batch) = reader.next().transpose()? else {
+        )
+        .map_err(ErrorCode::from_std_error)?;
+        let Some(batch) = reader.next().transpose().map_arrow_err()? else {
             return Err(ErrorCode::Internal(format!(
                 "Spilled row group with {} rows returned no record batch",
                 num_rows

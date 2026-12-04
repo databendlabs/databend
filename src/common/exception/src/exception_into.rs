@@ -17,8 +17,6 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 
-use geozero::error::GeozeroError;
-
 use crate::ErrorCode;
 use crate::ErrorFrame;
 use crate::ParseError;
@@ -50,12 +48,6 @@ impl Debug for OtherErrors {
 impl From<std::net::AddrParseError> for ErrorCode {
     fn from(error: std::net::AddrParseError) -> Self {
         ErrorCode::BadAddressFormat(format!("Bad address format, cause: {}", error))
-    }
-}
-
-impl From<cidr::errors::NetworkParseError> for ErrorCode {
-    fn from(error: cidr::errors::NetworkParseError) -> Self {
-        ErrorCode::BadAddressFormat(format!("Bad network format, cause: {}", error))
     }
 }
 
@@ -114,61 +106,6 @@ impl From<std::num::TryFromIntError> for ErrorCode {
     }
 }
 
-impl From<arrow_schema::ArrowError> for ErrorCode {
-    fn from(error: arrow_schema::ArrowError) -> Self {
-        match error {
-            arrow_schema::ArrowError::NotYetImplemented(v) => {
-                ErrorCode::Unimplemented(format!("arrow: {v}"))
-            }
-            v => ErrorCode::from_std_error(v),
-        }
-    }
-}
-
-impl From<parquet::errors::ParquetError> for ErrorCode {
-    fn from(error: parquet::errors::ParquetError) -> Self {
-        ErrorCode::from_std_error(error)
-    }
-}
-
-impl From<bincode::error::EncodeError> for ErrorCode {
-    fn from(error: bincode::error::EncodeError) -> Self {
-        ErrorCode::from_std_error(error)
-    }
-}
-
-impl From<bincode::error::DecodeError> for ErrorCode {
-    fn from(error: bincode::error::DecodeError) -> Self {
-        ErrorCode::from_std_error(error)
-    }
-}
-
-impl From<bincode::serde::EncodeError> for ErrorCode {
-    fn from(error: bincode::serde::EncodeError) -> Self {
-        ErrorCode::create(
-            1002,
-            "EncodeError",
-            format!("{error:?}"),
-            String::new(),
-            None,
-            capture(),
-        )
-    }
-}
-
-impl From<bincode::serde::DecodeError> for ErrorCode {
-    fn from(error: bincode::serde::DecodeError) -> Self {
-        ErrorCode::create(
-            1002,
-            "DecodeError",
-            format!("{error:?}"),
-            String::new(),
-            None,
-            capture(),
-        )
-    }
-}
-
 impl From<serde_json::Error> for ErrorCode {
     fn from(error: serde_json::Error) -> Self {
         ErrorCode::from_std_error(error)
@@ -190,12 +127,6 @@ impl From<opendal::Error> for ErrorCode {
             }
             _ => ErrorCode::StorageOther(format!("{error:?}")),
         }
-    }
-}
-
-impl From<http::Error> for ErrorCode {
-    fn from(error: http::Error) -> Self {
-        ErrorCode::from_std_error(error)
     }
 }
 
@@ -231,40 +162,6 @@ impl From<ParseError> for ErrorCode {
 impl From<jiff::Error> for ErrorCode {
     fn from(error: jiff::Error) -> Self {
         ErrorCode::JiffError(error.to_string())
-    }
-}
-
-impl From<GeozeroError> for ErrorCode {
-    fn from(value: GeozeroError) -> Self {
-        ErrorCode::GeometryError(value.to_string())
-    }
-}
-
-impl From<tantivy::TantivyError> for ErrorCode {
-    fn from(error: tantivy::TantivyError) -> Self {
-        ErrorCode::TantivyError(error.to_string())
-    }
-}
-
-impl From<tantivy::directory::error::OpenReadError> for ErrorCode {
-    fn from(error: tantivy::directory::error::OpenReadError) -> Self {
-        ErrorCode::TantivyOpenReadError(error.to_string())
-    }
-}
-
-impl From<tantivy::query::QueryParserError> for ErrorCode {
-    fn from(error: tantivy::query::QueryParserError) -> Self {
-        ErrorCode::TantivyQueryParserError(error.to_string())
-    }
-}
-
-// ===  prost error ===
-impl From<prost::EncodeError> for ErrorCode {
-    fn from(error: prost::EncodeError) -> Self {
-        ErrorCode::BadBytes(format!(
-            "Bad bytes, cannot parse bytes with prost, cause: {}",
-            error
-        ))
     }
 }
 
@@ -354,12 +251,6 @@ impl From<&SerializedErrorFrame> for ErrorFrame {
     }
 }
 
-impl From<reqwest::Error> for ErrorCode {
-    fn from(error: reqwest::Error) -> Self {
-        ErrorCode::ReqwestError(format!("Reqwest Error, cause: {}", error))
-    }
-}
-
 impl From<tonic::Status> for ErrorCode {
     fn from(status: tonic::Status) -> Self {
         match status.code() {
@@ -426,18 +317,6 @@ impl From<ErrorCode> for tonic::Status {
             }
             Err(error) => tonic::Status::unknown(error.to_string()),
         }
-    }
-}
-
-impl From<sqlx::Error> for ErrorCode {
-    fn from(error: sqlx::Error) -> Self {
-        ErrorCode::DictionarySourceError(format!("Dictionary Sqlx Error, cause: {}", error))
-    }
-}
-
-impl From<redis::RedisError> for ErrorCode {
-    fn from(error: redis::RedisError) -> Self {
-        ErrorCode::DictionarySourceError(format!("Dictionary Redis Error, cause: {}", error))
     }
 }
 

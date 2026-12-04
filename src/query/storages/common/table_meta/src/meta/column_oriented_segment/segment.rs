@@ -28,6 +28,7 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::types::Buffer;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::ProjectionMask;
@@ -308,14 +309,17 @@ impl AbstractSegment for ColumnOrientedSegment {
                     .build(),
             );
             let arrow_schema = Arc::new(Schema::from(&self.segment_schema));
-            let mut writer = ArrowWriter::try_new(&mut write_buffer, arrow_schema, props)?;
-            writer.write(
-                &self
-                    .block_metas
-                    .clone()
-                    .to_record_batch(&self.segment_schema)?,
-            )?;
-            let _ = writer.close()?;
+            let mut writer = ArrowWriter::try_new(&mut write_buffer, arrow_schema, props)
+                .map_err(ErrorCode::from_std_error)?;
+            writer
+                .write(
+                    &self
+                        .block_metas
+                        .clone()
+                        .to_record_batch(&self.segment_schema)?,
+                )
+                .map_err(ErrorCode::from_std_error)?;
+            let _ = writer.close().map_err(ErrorCode::from_std_error)?;
         }
         let blocks_size = write_buffer.len() as u64;
         {
@@ -371,7 +375,9 @@ pub fn deserialize_column_oriented_segment(
 
     // 2. deserialize block_metas
     let block_metas = data.slice(0..blocks_size);
-    let metadata = ParquetMetaDataReader::new().parse_and_finish(&block_metas)?;
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&block_metas)
+        .map_err(ErrorCode::from_std_error)?;
     let schema = metadata.file_metadata().schema_descr_ptr();
     let mut mask = Vec::new();
     for (index, field) in schema.root_schema().get_fields().iter().enumerate() {
@@ -380,11 +386,13 @@ pub fn deserialize_column_oriented_segment(
         }
     }
     let projection_mask = ProjectionMask::roots(&schema, mask);
-    let mut record_reader = ParquetRecordBatchReaderBuilder::try_new(block_metas)?
+    let mut record_reader = ParquetRecordBatchReaderBuilder::try_new(block_metas)
+        .map_err(ErrorCode::from_std_error)?
         .with_batch_size(usize::MAX)
         .with_projection(projection_mask)
-        .build()?;
-    let batch = record_reader.next().unwrap()?;
+        .build()
+        .map_err(ErrorCode::from_std_error)?;
+    let batch = record_reader.next().unwrap().map_arrow_err()?;
     let data_schema = DataSchema::try_from(&(*batch.schema()))?;
     let block_metas = DataBlock::from_record_batch(&data_schema, &batch)?;
     assert!(record_reader.next().is_none());

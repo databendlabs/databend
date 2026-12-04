@@ -24,6 +24,8 @@ use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::TableSchema;
+use databend_common_expression::arrow::ArrowResultExt;
+use databend_common_expression::arrow::arrow_error_to_code;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt64Type;
@@ -75,11 +77,8 @@ impl InferSchemaSeparator {
         max_records: Option<usize>,
         json_max_depth: usize,
     ) -> Result<json::InferredJsonSchema> {
-        Ok(json::infer_ndjson_schema_state(
-            file_bytes,
-            max_records,
-            Some(json_max_depth),
-        )?)
+        json::infer_ndjson_schema_state(file_bytes, max_records, Some(json_max_depth))
+            .map_arrow_err()
     }
 
     fn infer_tsv_schema(
@@ -263,7 +262,7 @@ impl AccumulatingTransform for InferSchemaSeparator {
                 {
                     return Ok(vec![DataBlock::empty()]);
                 }
-                return Err(err.into());
+                return Err(arrow_error_to_code(err));
             }
             Err(InferError::Error(err)) => return Err(err),
         };

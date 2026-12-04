@@ -32,6 +32,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::OutputPort;
@@ -186,8 +187,12 @@ impl Processor for ParquetVariantSource {
             } => {
                 if let Some((reader, start_row, typ, data_schema)) = vs.front_mut() {
                     if let Some(batch) = reader.next() {
-                        let mut block =
-                            record_batch_to_variant_block(batch?, &self.tz, typ, data_schema)?;
+                        let mut block = record_batch_to_variant_block(
+                            batch.map_arrow_err()?,
+                            &self.tz,
+                            typ,
+                            data_schema,
+                        )?;
                         add_internal_columns_with_meta(
                             &self.internal_columns,
                             location.clone(),
@@ -312,11 +317,13 @@ impl ParquetVariantSource {
             meta.file_metadata().schema_descr(),
             ProjectionMask::all(),
             None,
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
         let arrow_schema = parquet_to_arrow_schema(
             meta.file_metadata().schema_descr(),
             meta.file_metadata().key_value_metadata(),
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
         let schema = arrow_to_table_schema(&arrow_schema, true, self.use_logic_type)?;
         let typ = schema_to_tuple_type(&schema);
         let data_schema = DataSchema::from(&schema);
@@ -345,7 +352,8 @@ impl ParquetVariantSource {
                 &row_group,
                 self.batch_size,
                 None,
-            )?;
+            )
+            .map_err(ErrorCode::from_std_error)?;
             readers.push_back((reader, row_group_start, typ.clone(), data_schema.clone()));
             start_row += rg.num_rows() as u64;
         }
@@ -368,17 +376,18 @@ pub fn read_small_file(
 ) -> databend_common_exception::Result<DataBlock> {
     let len = bytes.len();
     let builder =
-        ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, ArrowReaderOptions::new())?
+        ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, ArrowReaderOptions::new())
+            .map_err(ErrorCode::from_std_error)?
             .with_batch_size(batch_size);
 
     // Prune row groups.
     let schema = arrow_to_table_schema(builder.schema(), true, use_logic_type)?;
     let typ = schema_to_tuple_type(&schema);
     let data_schema = DataSchema::from(&schema);
-    let reader = builder.build()?;
+    let reader = builder.build().map_err(ErrorCode::from_std_error)?;
     let mut builder = BinaryColumnBuilder::with_capacity(batch_size, len);
     for batch in reader {
-        let batch = batch?;
+        let batch = batch.map_arrow_err()?;
         read_record_batch_to_variant_column(batch, &mut builder, tz, &typ, &data_schema)?;
     }
     let column = builder.build();

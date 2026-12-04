@@ -44,6 +44,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_io::prelude::BinaryRead;
 use databend_common_io::prelude::BinaryWrite;
 use databend_common_io::prelude::bincode_deserialize_from_stream;
@@ -109,7 +110,9 @@ fn flight_compression(compression: Option<FlightCompression>) -> Option<Compress
 }
 
 pub(crate) fn make_ipc_options(compression: Option<FlightCompression>) -> Result<IpcWriteOptions> {
-    Ok(IpcWriteOptions::default().try_with_compression(flight_compression(compression))?)
+    IpcWriteOptions::default()
+        .try_with_compression(flight_compression(compression))
+        .map_arrow_err()
 }
 
 fn encode_batch(
@@ -119,12 +122,14 @@ fn encode_batch(
     let data_gen = IpcDataGenerator::default();
     let mut dictionary_tracker = DictionaryTracker::new(false);
     let mut compression_context = CompressionContext::default();
-    let (encoded_dictionaries, encoded_batch) = data_gen.encode(
-        batch,
-        &mut dictionary_tracker,
-        ipc_options,
-        &mut compression_context,
-    )?;
+    let (encoded_dictionaries, encoded_batch) = data_gen
+        .encode(
+            batch,
+            &mut dictionary_tracker,
+            ipc_options,
+            &mut compression_context,
+        )
+        .map_arrow_err()?;
     let dictionaries: Vec<FlightData> = encoded_dictionaries.into_iter().map(Into::into).collect();
     let batch_data: FlightData = encoded_batch.into();
     Ok((dictionaries, batch_data))
@@ -139,7 +144,8 @@ fn serialize_to_batches(
             Arc::new(ArrowSchema::empty()),
             vec![],
             &RecordBatchOptions::new().with_row_count(Some(0)),
-        )?;
+        )
+        .map_arrow_err()?;
         let (dicts, batch) = encode_batch(&empty_batch, ipc_options)?;
         Ok((dicts, vec![batch]))
     } else {

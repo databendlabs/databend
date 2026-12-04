@@ -18,6 +18,7 @@ use arrow_array::BooleanArray;
 use arrow_array::RecordBatch;
 use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
@@ -129,7 +130,8 @@ pub fn build_predicate(
         schema_desc,
         projection.clone(),
         arrow_schema.map(|s| &s.fields),
-    )?;
+    )
+    .map_err(ErrorCode::from_std_error)?;
 
     Ok((
         Arc::new(ParquetPredicate {

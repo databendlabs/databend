@@ -79,12 +79,14 @@ pub fn read_string_dictionary_chunk(
         .set_compression(compression)
         .set_data_page_offset(0)
         .set_total_compressed_size(chunk.len() as i64)
-        .build()?;
+        .build()
+        .map_err(ErrorCode::from_std_error)?;
     let reader = Arc::new(BufferReader(chunk));
-    let mut pages = SerializedPageReader::new(reader, &meta, num_rows, None)?;
+    let mut pages = SerializedPageReader::new(reader, &meta, num_rows, None)
+        .map_err(ErrorCode::from_std_error)?;
 
     let mut dictionary: Option<(StringViewArray, Keys)> = None;
-    while let Some(page) = pages.get_next_page()? {
+    while let Some(page) = pages.get_next_page().map_err(ErrorCode::from_std_error)? {
         let (data, num_values) = match page {
             Page::DictionaryPage {
                 buf, num_values, ..

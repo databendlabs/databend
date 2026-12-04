@@ -15,8 +15,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_metrics::storage::metrics_inc_block_index_read_bytes;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::CachePolicy;
@@ -149,14 +151,16 @@ impl BloomFilterLoader {
                 self.column_ordinal.as_parquet_leaf_index(),
             ]),
             None,
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
         let mut record_reader = ParquetRecordBatchReader::try_new_with_row_groups(
             &field_levels,
             row_group.as_ref(),
             self.num_values as usize,
             None,
-        )?;
-        let record = record_reader.next().unwrap()?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
+        let record = record_reader.next().unwrap().map_arrow_err()?;
         assert!(record_reader.next().is_none());
         let bloom_filter_binary = record.column(0).clone();
         let col = Column::from_arrow_rs(

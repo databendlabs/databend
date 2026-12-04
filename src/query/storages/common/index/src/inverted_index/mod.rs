@@ -113,3 +113,35 @@ macro_rules! read_only_directory {
 }
 
 pub(crate) use read_only_directory;
+
+pub trait TantivyErrorExt {
+    fn into_error_code(self) -> databend_common_exception::ErrorCode;
+}
+
+impl TantivyErrorExt for tantivy::TantivyError {
+    fn into_error_code(self) -> databend_common_exception::ErrorCode {
+        databend_common_exception::ErrorCode::TantivyError(self.to_string())
+    }
+}
+
+impl TantivyErrorExt for tantivy::directory::error::OpenReadError {
+    fn into_error_code(self) -> databend_common_exception::ErrorCode {
+        databend_common_exception::ErrorCode::TantivyOpenReadError(self.to_string())
+    }
+}
+
+impl TantivyErrorExt for tantivy::query::QueryParserError {
+    fn into_error_code(self) -> databend_common_exception::ErrorCode {
+        databend_common_exception::ErrorCode::TantivyQueryParserError(self.to_string())
+    }
+}
+
+pub trait TantivyResultExt<T> {
+    fn map_tantivy_err(self) -> databend_common_exception::Result<T>;
+}
+
+impl<T, E: TantivyErrorExt> TantivyResultExt<T> for std::result::Result<T, E> {
+    fn map_tantivy_err(self) -> databend_common_exception::Result<T> {
+        self.map_err(TantivyErrorExt::into_error_code)
+    }
+}

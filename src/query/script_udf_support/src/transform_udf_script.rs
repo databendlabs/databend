@@ -34,6 +34,8 @@ use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Value;
+use databend_common_expression::arrow::ArrowResultExt;
+use databend_common_expression::arrow::arrow_error_to_code;
 use databend_common_expression::converts::arrow::ARROW_EXT_TYPE_INTERVAL;
 use databend_common_expression::converts::arrow::ARROW_EXT_TYPE_TIMESTAMP_TIMEZONE;
 use databend_common_expression::converts::arrow::ARROW_EXT_TYPE_VARIANT;
@@ -457,7 +459,7 @@ fn wasm_compatible_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
                     ..Default::default()
                 },
             )
-            .map_err(ErrorCode::from)
+            .map_err(arrow_error_to_code)
         })
         .collect::<Result<Vec<_>>>()?;
     let schema = arrow_schema::Schema::new(fields).with_metadata(schema.metadata().clone());
@@ -467,7 +469,7 @@ fn wasm_compatible_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
         columns,
         &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
     )
-    .map_err(Into::into)
+    .map_arrow_err()
 }
 
 fn restore_wasm_result_batch(
@@ -506,7 +508,7 @@ fn restore_wasm_result_batch(
     })?;
 
     let schema = arrow_schema::Schema::new(fields).with_metadata(schema.metadata().clone());
-    RecordBatch::try_new(Arc::new(schema), columns).map_err(Into::into)
+    RecordBatch::try_new(Arc::new(schema), columns).map_arrow_err()
 }
 
 pub struct JsRuntimeBuilder {

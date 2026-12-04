@@ -16,12 +16,14 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TopKSorter;
+use databend_common_expression::arrow::ArrowResultExt;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -127,7 +129,8 @@ impl PredicateAndTopkPolicyBuilder {
             schema_desc,
             remain_projection.clone(),
             arrow_schema.map(|s| &s.fields),
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
         let remain_schema = TableSchema::new(remain_fields);
         let remain_read_plan = Arc::new(compute_output_read_plan(
             schema_desc,
@@ -269,7 +272,8 @@ impl ReadPolicyBuilder for PredicateAndTopkPolicyBuilder {
             &row_group,
             batch_size,
             selection,
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
 
         Ok(Some(Box::new(PredicateAndTopkPolicy {
             prefetched: prefetched_blocks,
@@ -300,7 +304,7 @@ pub struct PredicateAndTopkPolicy {
 
 impl ReadPolicy for PredicateAndTopkPolicy {
     fn read_block(&mut self) -> Result<Option<DataBlock>> {
-        let batch = self.reader.next().transpose()?;
+        let batch = self.reader.next().transpose().map_arrow_err()?;
         if let Some(batch) = batch {
             debug_assert!(!self.prefetched.is_empty());
             let prefetched = self.prefetched.pop_front().unwrap();

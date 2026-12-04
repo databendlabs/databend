@@ -14,10 +14,12 @@
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TopKSorter;
+use databend_common_expression::arrow::ArrowResultExt;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -93,7 +95,8 @@ impl ReadPolicyBuilder for NoPretchPolicyBuilder {
             &row_group,
             batch_size,
             row_selection,
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
         Ok(Some(Box::new(NoPrefetchPolicy {
             read_plan: self.read_plan.clone(),
             data_schema: self.data_schema.clone(),
@@ -114,7 +117,8 @@ impl NoPretchPolicyBuilder {
             schema,
             projection.clone(),
             arrow_schema.map(|s| &s.fields),
-        )?;
+        )
+        .map_err(ErrorCode::from_std_error)?;
         Ok(Box::new(NoPretchPolicyBuilder {
             field_levels,
             data_schema,
@@ -136,7 +140,7 @@ pub struct NoPrefetchPolicy {
 
 impl ReadPolicy for NoPrefetchPolicy {
     fn read_block(&mut self) -> Result<Option<DataBlock>> {
-        let batch = self.reader.next().transpose()?;
+        let batch = self.reader.next().transpose().map_arrow_err()?;
         if let Some(batch) = batch {
             let block = transform_record_batch(&self.data_schema, &batch, &self.read_plan)?;
             Ok(Some(block))

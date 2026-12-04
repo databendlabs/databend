@@ -97,7 +97,9 @@ impl<'a> ParquetReaderBuilder<'a> {
         table_schema: TableSchemaRef,
         arrow_schema: arrow_schema::Schema,
     ) -> Result<ParquetReaderBuilder<'a>> {
-        let parquet_schema_desc = ArrowSchemaConverter::new().convert(&arrow_schema)?;
+        let parquet_schema_desc = ArrowSchemaConverter::new()
+            .convert(&arrow_schema)
+            .map_err(ErrorCode::from_std_error)?;
         let schema_desc = Arc::new(parquet_schema_desc);
 
         Ok(Self::create_with_parquet_schema(

@@ -64,7 +64,9 @@ impl InmMemoryFile {
         data_schema: DataSchemaRef,
         use_logic_type: bool,
     ) -> Result<DataBlockIterator> {
-        let parquet_meta_data = ParquetMetaDataReader::new().parse_and_finish(&self.file_data)?;
+        let parquet_meta_data = ParquetMetaDataReader::new()
+            .parse_and_finish(&self.file_data)
+            .map_err(ErrorCode::from_std_error)?;
         parquet_meta_data.file_metadata();
         let arrow_schema = infer_schema_with_extension(parquet_meta_data.file_metadata())?;
         let schema_descr = parquet_meta_data.file_metadata().schema_descr_ptr();

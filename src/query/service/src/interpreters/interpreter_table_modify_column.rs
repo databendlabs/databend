@@ -1326,7 +1326,9 @@ async fn rewrite_decimal_stats_and_commit(
 fn decimal_parquet_physical_type(data_type: &TableDataType) -> Result<(parquet::basic::Type, i32)> {
     let schema = TableSchema::new(vec![TableField::new("decimal", data_type.clone())]);
     let arrow_schema = ArrowSchema::from(&schema);
-    let parquet_schema = ArrowSchemaConverter::new().convert(&arrow_schema)?;
+    let parquet_schema = ArrowSchemaConverter::new()
+        .convert(&arrow_schema)
+        .map_err(ErrorCode::from_std_error)?;
     let column = parquet_schema.column(0);
     Ok((column.physical_type(), column.type_length()))
 }

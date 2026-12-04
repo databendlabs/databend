@@ -28,6 +28,7 @@ use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_io::prelude::BinaryRead;
 use databend_common_io::prelude::bincode_deserialize_from_slice;
@@ -119,7 +120,8 @@ pub fn deserialize_block(
         }
     }
 
-    let batch = flight_data_to_arrow_batch(&fragment_data.data, arrow_schema, &dictionaries_by_id)?;
+    let batch = flight_data_to_arrow_batch(&fragment_data.data, arrow_schema, &dictionaries_by_id)
+        .map_arrow_err()?;
     let data_block = DataBlock::from_record_batch_keep_null_const(schema, &batch)?;
     Ok(data_block)
 }

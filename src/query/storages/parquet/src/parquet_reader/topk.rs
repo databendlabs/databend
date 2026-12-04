@@ -112,7 +112,8 @@ pub fn build_topk(
         schema_desc,
         projection.clone(),
         arrow_schema.map(|s| &s.fields),
-    )?;
+    )
+    .map_err(ErrorCode::from_std_error)?;
     let read_plan = compute_output_read_plan(
         schema_desc,
         &projection,

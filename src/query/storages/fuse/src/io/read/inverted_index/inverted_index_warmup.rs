@@ -20,6 +20,7 @@ use databend_common_exception::Result;
 use databend_storages_common_cache::MemCache;
 use databend_storages_common_index::InvertedIndexSearcher;
 use databend_storages_common_index::InvertedIndexTermInfo;
+use databend_storages_common_index::TantivyResultExt;
 use futures_util::future;
 use tantivy::Directory;
 use tantivy::Searcher;
@@ -209,7 +210,8 @@ impl InvertedIndexWarmupInfo {
             let warmups = fields.into_iter().map(|field| async move {
                 // Footer open-slices already cover synchronous inverted-index setup.
                 reader
-                    .inverted_index(field)?
+                    .inverted_index(field)
+                    .map_tantivy_err()?
                     .terms()
                     .warm_up_dictionary()
                     .await?;
@@ -250,7 +252,8 @@ impl InvertedIndexWarmupInfo {
                 // Pin the complete managed .fast component, irrespective of the JSON path.
                 searcher
                     .segment()
-                    .open_read(SegmentComponent::FastFields)?
+                    .open_read(SegmentComponent::FastFields)
+                    .map_tantivy_err()?
                     .read_bytes_async()
                     .await?;
             }
@@ -280,7 +283,8 @@ impl InvertedIndexWarmupInfo {
             let full_reads = components[..count].iter().map(|&component| async move {
                 searcher
                     .directory()
-                    .open_read(&searcher.segment().relative_path(component))?
+                    .open_read(&searcher.segment().relative_path(component))
+                    .map_tantivy_err()?
                     .read_bytes_async()
                     .await?;
                 Ok::<(), ErrorCode>(())
@@ -320,7 +324,8 @@ async fn warm_term(
         None => {
             let info = searcher
                 .segment_reader()
-                .inverted_index(term.field())?
+                .inverted_index(term.field())
+                .map_tantivy_err()?
                 .terms()
                 .get_async(term.serialized_value_bytes())
                 .await?;
@@ -350,7 +355,8 @@ async fn warm_term(
         (true, None) => {
             searcher
                 .segment_reader()
-                .inverted_index(term.field())?
+                .inverted_index(term.field())
+                .map_tantivy_err()?
                 .warm_postings(term, true)
                 .await?;
         }

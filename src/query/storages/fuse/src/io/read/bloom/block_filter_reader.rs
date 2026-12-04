@@ -160,8 +160,11 @@ pub async fn load_bloom_filter_by_columns<'a>(
         .map(|col| Field::new(col.0.clone(), arrow::datatypes::DataType::Binary, false))
         .collect();
     let bloom_index_schema = Schema::new(Fields::from(bloom_index_fields));
-    let bloom_index_schema_desc =
-        Arc::new(ArrowSchemaConverter::new().convert(&bloom_index_schema)?);
+    let bloom_index_schema_desc = Arc::new(
+        ArrowSchemaConverter::new()
+            .convert(&bloom_index_schema)
+            .map_err(ErrorCode::from_std_error)?,
+    );
 
     let futs = col_metas
         .iter()

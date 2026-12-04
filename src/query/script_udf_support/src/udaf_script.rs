@@ -44,6 +44,7 @@ use databend_common_expression::StateSerdeItem;
 use databend_common_expression::aggregate::aggregate_function::*;
 use databend_common_expression::aggregate_function::AggregateCallInstance;
 use databend_common_expression::aggregate_function::AggregateFeatures;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::converts::arrow::ARROW_EXT_TYPE_VARIANT;
 use databend_common_expression::converts::arrow::EXTENSION_KEY;
 use databend_common_expression::types::BinaryType;
@@ -228,7 +229,8 @@ impl AggregateUdfScript {
     fn merge_one(&self, state: AggrState<'_>, data: &mut &[u8]) -> Result<()> {
         let current = state.get::<UdfAggState>();
         let rhs = deserialize_state(data).map_err(|e| ErrorCode::Internal(e.to_string()))?;
-        let states = arrow_select::concat::concat(&[&self.state_array(current)?, &rhs])?;
+        let states =
+            arrow_select::concat::concat(&[&self.state_array(current)?, &rhs]).map_arrow_err()?;
         let merged_state = self
             .runtime
             .merge(&states)
@@ -288,7 +290,7 @@ impl AggregateUdfScript {
             return Ok(());
         }
         let others = others.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-        let others = arrow_select::concat::concat(&others)?;
+        let others = arrow_select::concat::concat(&others).map_arrow_err()?;
         let states = places.state_arrays(self)?;
         let updated = python
             .merge(states, std::mem::take(&mut places.groups), others)
@@ -403,7 +405,7 @@ impl PlaceGroups {
 #[cfg(feature = "python-udf")]
 fn compact_row(array: &Arc<dyn Array>, row: usize) -> Result<Arc<dyn Array>> {
     let index = arrow_array::UInt32Array::from(vec![row as u32]);
-    Ok(arrow_select::take::take(array.as_ref(), &index, None)?)
+    arrow_select::take::take(array.as_ref(), &index, None).map_arrow_err()
 }
 
 fn serialize_state(
@@ -630,7 +632,7 @@ impl PythonUdaf {
 
     fn states(states: Vec<Arc<dyn Array>>) -> Result<RecordBatch> {
         let states = states.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-        array_batch(arrow_select::concat::concat(&states)?)
+        array_batch(arrow_select::concat::concat(&states).map_arrow_err()?)
     }
 
     fn groups(groups: Vec<u32>) -> Result<RecordBatch> {

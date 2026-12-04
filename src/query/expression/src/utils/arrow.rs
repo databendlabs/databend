@@ -33,6 +33,25 @@ use databend_common_exception::Result;
 use crate::Column;
 use crate::DataField;
 
+pub fn arrow_error_to_code(error: arrow_schema::ArrowError) -> ErrorCode {
+    match error {
+        arrow_schema::ArrowError::NotYetImplemented(v) => {
+            ErrorCode::Unimplemented(format!("arrow: {v}"))
+        }
+        v => ErrorCode::from_std_error(v),
+    }
+}
+
+pub trait ArrowResultExt<T> {
+    fn map_arrow_err(self) -> Result<T>;
+}
+
+impl<T> ArrowResultExt<T> for std::result::Result<T, arrow_schema::ArrowError> {
+    fn map_arrow_err(self) -> Result<T> {
+        self.map_err(arrow_error_to_code)
+    }
+}
+
 pub fn bitmap_into_mut(bitmap: Bitmap) -> MutableBitmap {
     bitmap
         .into_mut()
@@ -95,13 +114,14 @@ pub fn deserialize_column(bytes: &[u8]) -> Result<Column> {
 }
 
 fn read_column<R: Read + Seek>(r: &mut R) -> Result<Column> {
-    let mut reader = FileReaderBuilder::new().build(r)?;
+    let mut reader = FileReaderBuilder::new().build(r).map_arrow_err()?;
     let schema = reader.schema();
     let f = DataField::try_from(schema.field(0))?;
 
     let col = reader
         .next()
-        .ok_or_else(|| ErrorCode::Internal("expected one arrow array"))??
+        .ok_or_else(|| ErrorCode::Internal("expected one arrow array"))?
+        .map_arrow_err()?
         .remove_column(0);
 
     Column::from_arrow_rs(col, f.data_type())

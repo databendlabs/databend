@@ -36,6 +36,7 @@ use concurrent_queue::ConcurrentQueue;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::spawn;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use jiff::Timestamp;
 use log::Record;
@@ -187,16 +188,19 @@ impl RemoteLog {
         path: &str,
     ) -> Result<()> {
         let props = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::try_new(1)?))
+            .set_compression(Compression::ZSTD(
+                ZstdLevel::try_new(1).map_err(ErrorCode::from_std_error)?,
+            ))
             .set_dictionary_enabled(false)
             .set_statistics_enabled(EnabledStatistics::None)
             .set_bloom_filter_enabled(false)
             .build();
         let batch = convert_to_batch(flush_buffer)?;
         let mut buf = vec![];
-        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))?;
-        writer.write(&batch)?;
-        writer.close()?;
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
+            .map_err(ErrorCode::from_std_error)?;
+        writer.write(&batch).map_err(ErrorCode::from_std_error)?;
+        writer.close().map_err(ErrorCode::from_std_error)?;
         op.write(path, buf).await?;
         Ok(())
     }

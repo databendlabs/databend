@@ -26,6 +26,7 @@ use databend_common_base::runtime::Runtime;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::types::DataType;
 use databend_storages_common_cache::CacheFill;
 use databend_storages_common_cache::CacheKind;
@@ -133,7 +134,11 @@ where
         .collect();
     let index_schema = Schema::new(Fields::from(index_fields));
 
-    let index_schema_desc = Arc::new(ArrowSchemaConverter::new().convert(&index_schema)?);
+    let index_schema_desc = Arc::new(
+        ArrowSchemaConverter::new()
+            .convert(&index_schema)
+            .map_err(ErrorCode::from_std_error)?,
+    );
 
     // 3. collect column metas that needed to build index
     let column_chunk_metas = S::meta_columns(&index_meta);
@@ -141,7 +146,7 @@ where
     let mut column_indices = Vec::with_capacity(column_names.len());
     let mut projected_column_metas = Vec::with_capacity(column_names.len());
     for column_name in column_names {
-        let column_index = index_schema.index_of(column_name)?;
+        let column_index = index_schema.index_of(column_name).map_arrow_err()?;
         let meta = column_chunk_metas
             .get(column_index)
             .ok_or_else(|| ErrorCode::Internal("Invalid index column"))?;
@@ -221,14 +226,16 @@ where
         index_schema_desc.as_ref(),
         ProjectionMask::leaves(&index_schema_desc, sorted_indices.clone()),
         None,
-    )?;
+    )
+    .map_err(ErrorCode::from_std_error)?;
     let mut record_reader = ParquetRecordBatchReader::try_new_with_row_groups(
         &field_levels,
         row_group.as_ref(),
         1,
         None,
-    )?;
-    let record = record_reader.next().unwrap()?;
+    )
+    .map_err(ErrorCode::from_std_error)?;
+    let record = record_reader.next().unwrap().map_arrow_err()?;
     assert!(record_reader.next().is_none());
 
     let mut index_bytes_len = 0;

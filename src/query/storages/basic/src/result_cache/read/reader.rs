@@ -15,9 +15,11 @@
 use std::sync::Arc;
 
 use databend_common_catalog::table_context::TableContext;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_meta_store::MetaStore;
 use databend_common_storage::DataOperator;
 use log::info;
@@ -123,11 +125,12 @@ impl ResultCacheReader {
         let data = self.operator.read(location).await?;
         // TODO: improve this part by implement ChunkReader for opendal::Buffer.
         let chunk_reader = data.to_bytes();
-        let reader = ParquetRecordBatchReader::try_new(chunk_reader, usize::MAX)?;
+        let reader = ParquetRecordBatchReader::try_new(chunk_reader, usize::MAX)
+            .map_err(ErrorCode::from_std_error)?;
         let mut blocks = Vec::with_capacity(1);
 
         for record_batch in reader {
-            let record_batch = record_batch?;
+            let record_batch = record_batch.map_arrow_err()?;
             let schema = DataSchema::try_from(record_batch.schema().as_ref())?;
             let block = DataBlock::from_record_batch(&schema, &record_batch)?;
             blocks.push(block);

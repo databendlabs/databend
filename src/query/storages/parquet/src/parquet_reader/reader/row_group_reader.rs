@@ -347,9 +347,11 @@ impl RowGroupReader {
         let reader = ParquetFileReader::new(reader, meta.content_length());
         let mut stream =
             ParquetRecordBatchStreamBuilder::new_with_options(reader, ArrowReaderOptions::new())
-                .await?
+                .await
+                .map_err(ErrorCode::from_std_error)?
                 .with_batch_size(batch_size)
-                .build()?;
+                .build()
+                .map_err(ErrorCode::from_std_error)?;
 
         let mut predicates = Vec::new();
         let fn_field_id = |field: &FieldRef| {
@@ -361,7 +363,7 @@ impl RowGroupReader {
 
         let mut related_columns = Vec::new();
         while let Some(record_batch) = stream.next().await {
-            let record_batch = record_batch?;
+            let record_batch = record_batch.map_err(ErrorCode::from_std_error)?;
 
             if record_batch.num_columns() == 0 {
                 return Ok((

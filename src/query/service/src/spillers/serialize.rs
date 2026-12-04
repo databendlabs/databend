@@ -30,6 +30,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::Value;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::arrow::write_column;
 use databend_common_expression::infer_table_schema;
 use databend_common_expression::types::DataType;
@@ -101,7 +102,7 @@ pub(super) fn serialize_blocks(
         let mut columns_layout = Vec::with_capacity(block.num_columns());
         for entry in block.take_columns() {
             let start = writer.bytes;
-            write_column(&entry.to_column(), &mut writer)?;
+            write_column(&entry.to_column(), &mut writer).map_arrow_err()?;
             columns_layout.push(writer.bytes - start);
         }
         Layout::ArrowIpc(columns_layout.into_boxed_slice())
@@ -140,13 +141,16 @@ fn bare_blocks_from_arrow_ipc(layout: &[usize], mut data: Buffer) -> Result<Data
     let mut read_array = |layout: usize| -> Result<(ArrayRef, DataType)> {
         let ls = BufList::from_iter(data.slice(0..layout));
         data.advance(layout);
-        let mut reader = FileReaderBuilder::new().build(Cursor::new(ls))?;
+        let mut reader = FileReaderBuilder::new()
+            .build(Cursor::new(ls))
+            .map_arrow_err()?;
         let schema = reader.schema();
         let f = DataField::try_from(schema.field(0))?;
         let data_type = f.data_type().clone();
         let col = reader
             .next()
-            .ok_or_else(|| ErrorCode::Internal("expected one arrow array"))??
+            .ok_or_else(|| ErrorCode::Internal("expected one arrow array"))?
+            .map_arrow_err()?
             .remove_column(0);
         Ok((col, data_type))
     };
@@ -164,10 +168,11 @@ fn bare_blocks_from_arrow_ipc(layout: &[usize], mut data: Buffer) -> Result<Data
 
 /// Deserialize bare data block from parquet format.
 fn bare_blocks_from_parquet<R: ChunkReader + 'static>(data: R) -> Result<DataBlock> {
-    let reader = ParquetRecordBatchReader::try_new(data, usize::MAX)?;
+    let reader =
+        ParquetRecordBatchReader::try_new(data, usize::MAX).map_err(ErrorCode::from_std_error)?;
     let mut blocks = Vec::new();
     for record_batch in reader {
-        let record_batch = record_batch?;
+        let record_batch = record_batch.map_arrow_err()?;
         let schema = DataSchema::try_from(record_batch.schema().as_ref())?;
         let num_rows = record_batch.num_rows();
         let mut columns = Vec::with_capacity(record_batch.num_columns());
@@ -211,11 +216,12 @@ fn bare_blocks_to_parquet<W: Write + Send>(
         .map(|block| block.to_record_batch(&table_schema))
         .collect::<Result<Vec<_>>>()?;
     let arrow_schema = Arc::new(Schema::from(table_schema.as_ref()));
-    let mut writer = ArrowWriter::try_new(write_buffer, arrow_schema, Some(props))?;
+    let mut writer = ArrowWriter::try_new(write_buffer, arrow_schema, Some(props))
+        .map_err(ErrorCode::from_std_error)?;
     for batch in batches {
-        writer.write(&batch)?;
+        writer.write(&batch).map_err(ErrorCode::from_std_error)?;
     }
-    let file_meta = writer.close()?;
+    let file_meta = writer.close().map_err(ErrorCode::from_std_error)?;
     Ok(file_meta)
 }
 

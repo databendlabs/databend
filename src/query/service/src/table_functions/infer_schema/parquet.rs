@@ -19,6 +19,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::TableSchema;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt64Type;
@@ -74,7 +75,8 @@ impl AsyncSource for ParquetInferSchemaSource {
             read_parquet_schema_async_rs(&operator, &file.path, Some(file.size)).await
         });
         // todo: unify_schemas(arrow-rs unsupported now)
-        let arrow_schema = Schema::try_merge(try_join_all(infer_schema_futures).await?)?;
+        let arrow_schema =
+            Schema::try_merge(try_join_all(infer_schema_futures).await?).map_arrow_err()?;
         let table_schema = TableSchema::try_from(&arrow_schema)?;
 
         let mut names: Vec<String> = vec![];

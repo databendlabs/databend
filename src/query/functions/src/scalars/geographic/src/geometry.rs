@@ -987,8 +987,12 @@ fn st_transform_impl(
     let old = Ewkb(original.to_vec());
     let res = old
         .to_ewkb(old.dims(), Some(from_srid))
-        .map_err(Box::new(ErrorCode::from))
-        .and_then(|ewkb| Ewkb(ewkb).to_geo().map_err(Box::new(ErrorCode::from)))
+        .map_err(|e| ErrorCode::GeometryError(e.to_string()))
+        .and_then(|ewkb| {
+            Ewkb(ewkb)
+                .to_geo()
+                .map_err(|e| ErrorCode::GeometryError(e.to_string()))
+        })
         .and_then(|mut geom| {
             // EPSG:4326 WGS84 in proj4rs is in radians, not degrees.
             if from_srid == GEOGRAPHY_SRID {
@@ -1006,7 +1010,7 @@ fn st_transform_impl(
             let round_geom = round_geometry_coordinates(geom);
             round_geom
                 .to_ewkb(round_geom.dims(), Some(to_srid))
-                .map_err(Box::new(ErrorCode::from))
+                .map_err(|e| ErrorCode::GeometryError(e.to_string()))
         });
     match res {
         Ok(r) => Ok(r),

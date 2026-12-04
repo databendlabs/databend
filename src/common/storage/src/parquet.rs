@@ -44,7 +44,8 @@ pub async fn read_parquet_schema_async_rs(
 }
 
 pub fn infer_schema_with_extension(meta: &FileMetaData) -> Result<ArrowSchema> {
-    let mut arrow_schema = parquet_to_arrow_schema(meta.schema_descr(), meta.key_value_metadata())?;
+    let mut arrow_schema = parquet_to_arrow_schema(meta.schema_descr(), meta.key_value_metadata())
+        .map_err(ErrorCode::from_std_error)?;
     // Convert data types to extension types using meta information.
     // Mainly used for types such as Variant and Bitmap,
     // as they have the same physical type as String.

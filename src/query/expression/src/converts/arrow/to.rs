@@ -58,6 +58,7 @@ use crate::types::GeographyColumn;
 use crate::types::NumberDataType;
 use crate::types::VectorColumn;
 use crate::types::VectorDataType;
+use crate::utils::arrow::ArrowResultExt;
 use crate::with_number_type;
 
 impl From<&DataSchema> for Schema {
@@ -343,11 +344,12 @@ impl DataBlock {
         }
 
         if num_fields == 0 {
-            return Ok(RecordBatch::try_new_with_options(
+            return RecordBatch::try_new_with_options(
                 Arc::new(Schema::empty()),
                 vec![],
                 &RecordBatchOptions::default().with_row_count(Some(self.num_rows())),
-            )?);
+            )
+            .map_arrow_err();
         }
 
         self.build_record_batch(arrow_schema.clone())
@@ -363,11 +365,12 @@ impl DataBlock {
         }
 
         if table_schema.num_fields() == 0 {
-            return Ok(RecordBatch::try_new_with_options(
+            return RecordBatch::try_new_with_options(
                 Arc::new(Schema::empty()),
                 vec![],
                 &RecordBatchOptions::default().with_row_count(Some(self.num_rows())),
-            )?);
+            )
+            .map_arrow_err();
         }
 
         let arrow_schema = Schema::from(table_schema);
@@ -382,7 +385,7 @@ impl DataBlock {
             // Adjust struct array names
             arrays.push(Self::adjust_nested_array(array, arrow_field.as_ref()));
         }
-        Ok(RecordBatch::try_new(arrow_schema, arrays)?)
+        RecordBatch::try_new(arrow_schema, arrays).map_arrow_err()
     }
 
     fn adjust_nested_array(array: Arc<dyn Array>, arrow_field: &Field) -> Arc<dyn Array> {

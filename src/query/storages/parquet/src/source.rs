@@ -511,7 +511,8 @@ impl ParquetSource {
                 .with_prune_row_groups(true)
                 .with_prune_pages(false);
 
-            let arrow_schema = parquet_to_arrow_schema(&schema_desc, None)?;
+            let arrow_schema =
+                parquet_to_arrow_schema(&schema_desc, None).map_err(ErrorCode::from_std_error)?;
             let need_row_number = self
                 .internal_columns
                 .contains(&InternalColumnType::FileRowNumber);

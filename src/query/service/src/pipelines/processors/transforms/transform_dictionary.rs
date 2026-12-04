@@ -56,10 +56,20 @@ use crate::sql::plans::DictGetFunctionArgument;
 use crate::sql::plans::DictionarySource;
 use crate::sql::plans::SqlSource;
 
+fn sqlx_err(error: sqlx::Error) -> ErrorCode {
+    ErrorCode::DictionarySourceError(format!("Dictionary Sqlx Error, cause: {}", error))
+}
+
+fn redis_err(error: redis::RedisError) -> ErrorCode {
+    ErrorCode::DictionarySourceError(format!("Dictionary Redis Error, cause: {}", error))
+}
+
 macro_rules! sqlx_fetch_optional {
     ($pool:expr, $sql:expr, $key_type:ty, $val_type:ty, $format_val_fn:expr) => {{
-        let res: Option<($key_type, Option<$val_type>)> =
-            sqlx::query_as(&$sql).fetch_optional($pool).await?;
+        let res: Option<($key_type, Option<$val_type>)> = sqlx::query_as(&$sql)
+            .fetch_optional($pool)
+            .await
+            .map_err(sqlx_err)?;
         Ok(res.and_then(|(_, v)| v.map($format_val_fn)))
     }};
 }
@@ -96,8 +106,10 @@ macro_rules! fetch_all_rows_by_sqlx {
     ($pool:expr, $sql:expr, $key_scalar:expr, $val_type:ty, $format_key_fn:expr) => {
         match $key_scalar {
             DataType::Boolean => {
-                let res: Vec<(bool, Option<$val_type>)> =
-                    sqlx::query_as($sql).fetch_all($pool).await?;
+                let res: Vec<(bool, Option<$val_type>)> = sqlx::query_as($sql)
+                    .fetch_all($pool)
+                    .await
+                    .map_err(sqlx_err)?;
                 res.into_iter()
                     .filter_map(|(key, val)| match (key, val) {
                         (k, Some(v)) => Some(($format_key_fn(ScalarRef::Boolean(k)), v)),
@@ -106,8 +118,10 @@ macro_rules! fetch_all_rows_by_sqlx {
                     .collect()
             }
             DataType::String => {
-                let res: Vec<(String, Option<$val_type>)> =
-                    sqlx::query_as($sql).fetch_all($pool).await?;
+                let res: Vec<(String, Option<$val_type>)> = sqlx::query_as($sql)
+                    .fetch_all($pool)
+                    .await
+                    .map_err(sqlx_err)?;
                 res.into_iter()
                     .filter_map(|(key, val)| match (key, val) {
                         (k, Some(v)) => Some(($format_key_fn(ScalarRef::String(&k)), v)),
@@ -118,8 +132,10 @@ macro_rules! fetch_all_rows_by_sqlx {
             DataType::Number(num_ty) => {
                 with_integer_mapped_type!(|NUM_TYPE| match num_ty {
                     NumberDataType::NUM_TYPE => {
-                        let res: Vec<(NUM_TYPE, Option<$val_type>)> =
-                            sqlx::query_as($sql).fetch_all($pool).await?;
+                        let res: Vec<(NUM_TYPE, Option<$val_type>)> = sqlx::query_as($sql)
+                            .fetch_all($pool)
+                            .await
+                            .map_err(sqlx_err)?;
                         res.into_iter()
                             .filter_map(|(key, val)| match (key, val) {
                                 (k, Some(v)) => Some((format!("{}", k), v)),
@@ -128,8 +144,10 @@ macro_rules! fetch_all_rows_by_sqlx {
                             .collect()
                     }
                     NumberDataType::Float32 => {
-                        let res: Vec<(f32, Option<$val_type>)> =
-                            sqlx::query_as($sql).fetch_all($pool).await?;
+                        let res: Vec<(f32, Option<$val_type>)> = sqlx::query_as($sql)
+                            .fetch_all($pool)
+                            .await
+                            .map_err(sqlx_err)?;
                         res.into_iter()
                             .filter_map(|(key, val)| match (key, val) {
                                 (k, Some(v)) => Some((format!("{}", k), v)),
@@ -138,8 +156,10 @@ macro_rules! fetch_all_rows_by_sqlx {
                             .collect()
                     }
                     NumberDataType::Float64 => {
-                        let res: Vec<(f64, Option<$val_type>)> =
-                            sqlx::query_as($sql).fetch_all($pool).await?;
+                        let res: Vec<(f64, Option<$val_type>)> = sqlx::query_as($sql)
+                            .fetch_all($pool)
+                            .await
+                            .map_err(sqlx_err)?;
                         res.into_iter()
                             .filter_map(|(key, val)| match (key, val) {
                                 (k, Some(v)) => Some((format!("{}", k), v)),
@@ -564,10 +584,10 @@ impl TransformAsyncFunction {
                                 protocol: ProtocolVersion::RESP2,
                             },
                         };
-                        let client = Client::open(connection_info)?;
-                        let conn = databend_common_base::runtime::block_on(
-                            ConnectionManager::new(client),
-                        )?;
+                        let client = Client::open(connection_info).map_err(redis_err)?;
+                        let conn =
+                            databend_common_base::runtime::block_on(ConnectionManager::new(client))
+                                .map_err(redis_err)?;
                         let operator = Arc::new(DictionaryOperator::Redis(conn));
                         operator_map.insert(conn_url, operator.clone());
                         operators.insert(i, operator);
@@ -579,7 +599,8 @@ impl TransformAsyncFunction {
                         }
                         let mysql_pool = databend_common_base::runtime::block_on(
                             sqlx::MySqlPool::connect(&sql_source.connection_url),
-                        )?;
+                        )
+                        .map_err(sqlx_err)?;
                         let operator = Arc::new(DictionaryOperator::Mysql(mysql_pool));
                         operator_map.insert(sql_source.connection_url.clone(), operator.clone());
                         operators.insert(i, operator);

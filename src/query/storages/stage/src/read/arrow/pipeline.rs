@@ -42,6 +42,7 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::arrow::arrow_error_to_code;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberColumnBuilder;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -168,12 +169,16 @@ pub async fn infer_arrow_schema_from_file(
     let schema = match mode {
         ArrowIpcMode::File => FileReaderBuilder::new()
             .build(Cursor::new(data))
-            .map_err(|e| ErrorCode::from(e).add_detail_back(format!("file path: {}", file.path)))?
+            .map_err(|e| {
+                arrow_error_to_code(e).add_detail_back(format!("file path: {}", file.path))
+            })?
             .schema()
             .as_ref()
             .try_into()?,
         ArrowIpcMode::Stream => StreamReader::try_new(Cursor::new(data), None)
-            .map_err(|e| ErrorCode::from(e).add_detail_back(format!("file path: {}", file.path)))?
+            .map_err(|e| {
+                arrow_error_to_code(e).add_detail_back(format!("file path: {}", file.path))
+            })?
             .schema()
             .as_ref()
             .try_into()?,
@@ -246,19 +251,23 @@ impl ArrowBlockBuilder {
                 let reader = FileReaderBuilder::new()
                     .build(Cursor::new(data))
                     .map_err(|e| {
-                        ErrorCode::from(e).add_detail_back(format!("file path: {path}"))
+                        arrow_error_to_code(e).add_detail_back(format!("file path: {path}"))
                     })?;
                 reader
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| ErrorCode::from(e).add_detail_back(format!("file path: {path}")))
+                    .map_err(|e| {
+                        arrow_error_to_code(e).add_detail_back(format!("file path: {path}"))
+                    })
             }
             ArrowIpcMode::Stream => {
                 let reader = StreamReader::try_new(Cursor::new(data), None).map_err(|e| {
-                    ErrorCode::from(e).add_detail_back(format!("file path: {path}"))
+                    arrow_error_to_code(e).add_detail_back(format!("file path: {path}"))
                 })?;
                 reader
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| ErrorCode::from(e).add_detail_back(format!("file path: {path}")))
+                    .map_err(|e| {
+                        arrow_error_to_code(e).add_detail_back(format!("file path: {path}"))
+                    })
             }
         }
     }

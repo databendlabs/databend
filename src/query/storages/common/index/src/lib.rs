@@ -91,6 +91,8 @@ pub use inverted_index::SearchPinDirectory;
 pub use inverted_index::SequentialFileHandle;
 pub use inverted_index::SequentialReadStats;
 pub use inverted_index::SourceRows;
+pub use inverted_index::TantivyErrorExt;
+pub use inverted_index::TantivyResultExt;
 pub use inverted_index::collect_index_open_slices;
 pub use inverted_index::inverted_index_meta_cache_key;
 pub use inverted_index::json_term_record_option;

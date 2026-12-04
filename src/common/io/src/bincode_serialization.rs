@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
 pub enum BincodeConfig {
@@ -51,10 +52,12 @@ pub fn bincode_serialize_into_buf_with_config<W: std::io::Write, T: serde::Seria
 ) -> Result<()> {
     match config {
         BincodeConfig::Legacy => {
-            bincode::serde::encode_into_std_write(value, writer, bincode::config::legacy())?
+            bincode::serde::encode_into_std_write(value, writer, bincode::config::legacy())
+                .map_err(ErrorCode::from_std_error)?
         }
         BincodeConfig::Standard => {
-            bincode::serde::encode_into_std_write(value, writer, bincode::config::standard())?
+            bincode::serde::encode_into_std_write(value, writer, bincode::config::standard())
+                .map_err(ErrorCode::from_std_error)?
         }
     };
 
@@ -68,10 +71,12 @@ pub fn bincode_deserialize_from_slice_with_config<T: serde::de::DeserializeOwned
 ) -> Result<T> {
     let (value, _bytes_read) = match config {
         BincodeConfig::Legacy => {
-            bincode::serde::decode_from_slice(slice, bincode::config::legacy())?
+            bincode::serde::decode_from_slice(slice, bincode::config::legacy())
+                .map_err(ErrorCode::from_std_error)?
         }
         BincodeConfig::Standard => {
-            bincode::serde::decode_from_slice(slice, bincode::config::standard())?
+            bincode::serde::decode_from_slice(slice, bincode::config::standard())
+                .map_err(ErrorCode::from_std_error)?
         }
     };
 
@@ -85,10 +90,12 @@ pub fn bincode_deserialize_from_stream_with_config<T: serde::de::DeserializeOwne
 ) -> Result<T> {
     let (value, bytes_read) = match config {
         BincodeConfig::Legacy => {
-            bincode::serde::decode_from_slice(stream, bincode::config::legacy())?
+            bincode::serde::decode_from_slice(stream, bincode::config::legacy())
+                .map_err(ErrorCode::from_std_error)?
         }
         BincodeConfig::Standard => {
-            bincode::serde::decode_from_slice(stream, bincode::config::standard())?
+            bincode::serde::decode_from_slice(stream, bincode::config::standard())
+                .map_err(ErrorCode::from_std_error)?
         }
     };
 

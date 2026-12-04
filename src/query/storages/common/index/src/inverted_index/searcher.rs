@@ -35,6 +35,7 @@ use tantivy::index::SegmentComponent;
 use tantivy::postings::TermInfo;
 use tantivy::schema::Field;
 
+use super::TantivyResultExt;
 use super::directory::FooterDirectory;
 
 /// Numbers the searchers the process opens, each once.
@@ -85,11 +86,12 @@ impl InvertedIndexSearcher {
 
     /// Opens the single segment of a bundle, through a directory over a shared pin.
     pub fn open(directory: FooterDirectory) -> Result<Self> {
-        let index = Index::open(directory.clone())?;
+        let index = Index::open(directory.clone()).map_tantivy_err()?;
         let reader: IndexReader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
-            .try_into()?;
+            .try_into()
+            .map_tantivy_err()?;
         let searcher = reader.searcher();
         let [reader] = searcher.segment_readers() else {
             return Err(ErrorCode::StorageOther(format!(
@@ -101,11 +103,12 @@ impl InvertedIndexSearcher {
         // footer's index-open slices before publishing the searcher, not during a later query.
         for (field, entry) in index.schema().fields() {
             if entry.is_indexed() {
-                reader.inverted_index(field)?;
+                reader.inverted_index(field).map_tantivy_err()?;
             }
         }
         let segment = index
-            .searchable_segments()?
+            .searchable_segments()
+            .map_tantivy_err()?
             .into_iter()
             .find(|segment| segment.id() == reader.segment_id())
             .ok_or_else(|| {

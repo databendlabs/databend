@@ -22,6 +22,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::arrow::arrow_error_to_code;
 use databend_common_metrics::storage::metrics_inc_omit_filter_rowgroups;
 use databend_common_metrics::storage::metrics_inc_omit_filter_rows;
 use databend_common_storage::OperatorRegistry;
@@ -80,7 +81,8 @@ impl ParquetWholeFileReader {
             reader,
             ArrowReaderOptions::new().with_page_index(self.need_page_index),
         )
-        .await?
+        .await
+        .map_err(ErrorCode::from_std_error)?
         .with_projection(self.projection.clone())
         .with_batch_size(self.batch_size);
 
@@ -121,7 +123,7 @@ impl ParquetWholeFileReader {
             }
         }
 
-        Ok(builder.build()?)
+        builder.build().map_err(ErrorCode::from_std_error)
     }
 
     /// Read a [`DataBlock`] from parquet file using native apache arrow-rs stream API.
@@ -129,7 +131,11 @@ impl ParquetWholeFileReader {
         &self,
         stream: &mut ParquetRecordBatchStream<ParquetFileReader>,
     ) -> Result<Option<DataBlock>> {
-        let record_batch = stream.next().await.transpose()?;
+        let record_batch = stream
+            .next()
+            .await
+            .transpose()
+            .map_err(ErrorCode::from_std_error)?;
 
         if let Some(batch) = record_batch {
             let blocks = transform_record_batch(
@@ -198,8 +204,8 @@ impl ParquetWholeFileReader {
                 )]));
             }
         }
-        let reader = builder.build()?;
-        let iter = reader.into_iter().map(|r| r.map_err(ErrorCode::from));
+        let reader = builder.build().map_err(ErrorCode::from_std_error)?;
+        let iter = reader.into_iter().map(|r| r.map_err(arrow_error_to_code));
         let output_data_schema = DataSchema::from(&self.output_schema);
         let output_data_schema = Arc::new(output_data_schema);
         let read_plan = self.read_plan.clone();

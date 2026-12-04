@@ -63,6 +63,7 @@ use crate::types::NumberDataType;
 use crate::types::VectorColumn;
 use crate::types::VectorDataType;
 use crate::types::opaque::OpaqueColumn;
+use crate::utils::arrow::ArrowResultExt;
 
 impl TryFrom<&Field> for DataField {
     type Error = ErrorCode;
@@ -322,7 +323,7 @@ impl Column {
 
     pub fn from_arrow_rs(mut array: ArrayRef, data_type: &DataType) -> Result<Self> {
         if let ArrowDataType::Dictionary(_, v) = array.data_type() {
-            array = arrow_cast::cast(array.as_ref(), v.as_ref())?;
+            array = arrow_cast::cast(array.as_ref(), v.as_ref()).map_arrow_err()?;
         }
 
         let column = match data_type {
@@ -343,12 +344,14 @@ impl Column {
                 let array = arrow_cast::cast(
                     array.as_ref(),
                     &ArrowDataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
-                )?;
+                )
+                .map_arrow_err()?;
                 let buffer: Buffer<i64> = array.to_data().buffers()[0].clone().into();
                 Column::Timestamp(buffer)
             }
             DataType::TimestampTz => {
-                let array = arrow_cast::cast(array.as_ref(), &ArrowDataType::Decimal128(38, 0))?;
+                let array = arrow_cast::cast(array.as_ref(), &ArrowDataType::Decimal128(38, 0))
+                    .map_arrow_err()?;
                 let buffer: Buffer<timestamp_tz> = array.to_data().buffers()[0].clone().into();
                 Column::TimestampTz(buffer)
             }
@@ -356,17 +359,20 @@ impl Column {
                 let array = arrow_cast::cast(
                     array.as_ref(),
                     &ArrowDataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
-                )?;
+                )
+                .map_arrow_err()?;
                 let buffer: Buffer<i64> = array.to_data().buffers()[0].clone().into();
                 Column::TimestampNtz(buffer)
             }
             DataType::Date => {
-                let array = arrow_cast::cast(array.as_ref(), &ArrowDataType::Date32)?;
+                let array =
+                    arrow_cast::cast(array.as_ref(), &ArrowDataType::Date32).map_arrow_err()?;
                 let buffer: Buffer<i32> = array.to_data().buffers()[0].clone().into();
                 Column::Date(buffer)
             }
             DataType::Interval => {
-                let array = arrow_cast::cast(array.as_ref(), &ArrowDataType::Decimal128(38, 0))?;
+                let array = arrow_cast::cast(array.as_ref(), &ArrowDataType::Decimal128(38, 0))
+                    .map_arrow_err()?;
                 let buffer: Buffer<months_days_micros> =
                     array.to_data().buffers()[0].clone().into();
                 Column::Interval(buffer)
@@ -388,7 +394,8 @@ impl Column {
                 let f = DataField::new("DUMMY", *inner.clone());
                 let inner_f = Field::from(&f);
                 let array =
-                    arrow_cast::cast(array.as_ref(), &ArrowDataType::LargeList(inner_f.into()))?;
+                    arrow_cast::cast(array.as_ref(), &ArrowDataType::LargeList(inner_f.into()))
+                        .map_arrow_err()?;
 
                 let array = array
                     .as_any()
@@ -463,7 +470,7 @@ impl Column {
                 };
                 let inner_field = Arc::new(Field::new_list_field(inner_ty, false));
                 let list_type = ArrowDataType::FixedSizeList(inner_field, dimension);
-                let array = arrow_cast::cast(array.as_ref(), &list_type)?;
+                let array = arrow_cast::cast(array.as_ref(), &list_type).map_arrow_err()?;
 
                 let array = array
                     .as_any()
@@ -498,7 +505,7 @@ impl Column {
 // Convert from `ArrayData` into BinaryColumn ignores the validity
 fn try_to_binary_column(array: ArrayRef) -> Result<BinaryColumn> {
     let array = if !matches!(array.data_type(), ArrowDataType::LargeBinary) {
-        arrow_cast::cast(array.as_ref(), &ArrowDataType::LargeBinary)?
+        arrow_cast::cast(array.as_ref(), &ArrowDataType::LargeBinary).map_arrow_err()?
     } else {
         array
     };
@@ -513,7 +520,7 @@ fn try_to_binary_column(array: ArrayRef) -> Result<BinaryColumn> {
 // Convert from `ArrayData` into BinaryColumn ignores the validity
 fn try_to_string_column(array: ArrayRef) -> Result<StringColumn> {
     let array = if !matches!(array.data_type(), ArrowDataType::Utf8View) {
-        arrow_cast::cast(array.as_ref(), &ArrowDataType::Utf8View)?
+        arrow_cast::cast(array.as_ref(), &ArrowDataType::Utf8View).map_arrow_err()?
     } else {
         array
     };
@@ -528,7 +535,7 @@ fn try_to_opaque_column(array: ArrayRef, size: usize) -> Result<OpaqueColumn> {
         size as _,
     );
     let array = if array.data_type() != &expected_type {
-        arrow_cast::cast(array.as_ref(), &expected_type)?
+        arrow_cast::cast(array.as_ref(), &expected_type).map_arrow_err()?
     } else {
         array
     };

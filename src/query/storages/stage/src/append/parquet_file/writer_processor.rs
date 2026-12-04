@@ -24,6 +24,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::arrow::ArrowResultExt;
 use databend_common_meta_app::principal::StageFileCompression;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
@@ -218,11 +219,8 @@ fn create_writer(
         // `ARROW:schema` above intentionally describes storage-equivalent legacy types.
         // Do not let ArrowWriter replace it with the original modern schema.
         .with_skip_arrow_metadata(true);
-    Ok(ArrowWriter::try_new_with_options(
-        Vec::with_capacity(buf_size),
-        arrow_schema,
-        options,
-    )?)
+    ArrowWriter::try_new_with_options(Vec::with_capacity(buf_size), arrow_schema, options)
+        .map_err(ErrorCode::from_std_error)
 }
 
 impl ParquetEncoder {
@@ -281,8 +279,11 @@ impl ColumnarFileEncoder for ParquetEncoder {
             self.arrow_schema.clone(),
             batch.columns().to_vec(),
             &options,
-        )?;
-        self.writer.write(&batch)?;
+        )
+        .map_arrow_err()?;
+        self.writer
+            .write(&batch)
+            .map_err(ErrorCode::from_std_error)?;
         Ok(())
     }
 

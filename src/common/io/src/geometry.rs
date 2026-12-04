@@ -237,7 +237,8 @@ pub fn rect_to_polygon(rect: Rect<f64>) -> Polygon<f64> {
 /// Process EWKB input and return Geometry object and SRID.
 pub fn ewkb_to_geo<B: AsRef<[u8]>>(ewkb: &mut Ewkb<B>) -> Result<(Geometry<f64>, Option<i32>)> {
     let mut ewkb_processor = EwkbProcessor::new();
-    ewkb.process_geom(&mut ewkb_processor)?;
+    ewkb.process_geom(&mut ewkb_processor)
+        .map_err(|e| ErrorCode::GeometryError(e.to_string()))?;
 
     let geo = ewkb_processor
         .geo_writer

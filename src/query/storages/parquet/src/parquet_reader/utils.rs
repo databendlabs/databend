@@ -20,6 +20,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::Field;
 use arrow_schema::Schema;
 use databend_common_ast::ast::quote::QuotedIdent;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
@@ -92,11 +93,10 @@ pub fn compute_output_read_plan(
             Some(encode_arrow_schema(schema)),
         )]
     });
-    let source = Arc::new(parquet_to_arrow_schema_by_columns(
-        schema_desc,
-        projection.clone(),
-        metadata.as_ref(),
-    )?);
+    let source = Arc::new(
+        parquet_to_arrow_schema_by_columns(schema_desc, projection.clone(), metadata.as_ref())
+            .map_err(ErrorCode::from_std_error)?,
+    );
     // Use TableSchema, not DataSchema: named tuple children must survive.
     let fields = expected_schema
         .fields()
