@@ -71,7 +71,7 @@ runs:
     - name: Run java client compat tests
       if: ${{ inputs.nox_session == 'java_client' }}
       shell: bash
-      run: nox -f tests/nox/noxfile.py -s "java_client(driver_version='0.4.1')"
+      run: nox -f tests/nox/noxfile.py -s java_client
 
     - name: Collect JDBC debug logs
       if: ${{ failure() && inputs.nox_session == 'java_client' }}
