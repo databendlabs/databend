@@ -27,9 +27,9 @@ use databend_common_expression::Scalar;
 use databend_common_expression::expr::Cast;
 use databend_common_expression::expr::ColumnRef;
 use databend_common_expression::expr::FunctionCall;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::visit_expr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_sql::plans::ComparisonOp;
 use databend_common_statistics::StatRangeBounds;
 use databend_storages_common_table_meta::meta::PartitionStatistics;
@@ -191,13 +191,7 @@ impl PartitionPredicateRewriter<'_> {
             scalar: partition_value.clone(),
             data_type: partition_expr.data_type().clone(),
         });
-        let Ok(equality) = check_function(
-            None,
-            "eq",
-            &[],
-            vec![partition_expr.clone(), expected],
-            &BUILTIN_FUNCTIONS,
-        ) else {
+        let Ok(equality) = local_fn!("eq").call(vec![partition_expr.clone(), expected]) else {
             return true;
         };
         let (equality, _) = ConstantFolder::fold_with_domain(
@@ -305,6 +299,7 @@ impl ExprVisitor<String> for PartitionPredicateRewriter<'_> {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::DecimalScalar::Decimal64;
     use databend_common_expression::types::DecimalScalar::Decimal128;

@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_ast::Span;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::ColumnIndex;
@@ -28,12 +27,11 @@ use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FromData;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Scalar;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::StringType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
@@ -67,13 +65,7 @@ where Self: Transform
                     data_type: from.data_type().clone(),
                     display_name: from.name().clone(),
                 };
-                Self::try_null_if(
-                    None,
-                    expr.into(),
-                    to.data_type(),
-                    &BUILTIN_FUNCTIONS,
-                    null_str_list,
-                )
+                Self::try_null_if(expr.into(), to.data_type(), null_str_list)
             })
             .collect::<Result<Vec<_>>>()?;
         let schema = Self::new_schema(&select_schema);
@@ -102,13 +94,7 @@ where Self: Transform
                     data_type: from.data_type().clone(),
                     display_name: from.name().clone(),
                 };
-                Self::try_null_if(
-                    None,
-                    expr.into(),
-                    to.data_type(),
-                    &BUILTIN_FUNCTIONS,
-                    null_str_list,
-                )
+                Self::try_null_if(expr.into(), to.data_type(), null_str_list)
             })
             .collect::<Result<Vec<_>>>()?;
         let schema = Self::new_schema(&select_schema);
@@ -144,10 +130,8 @@ where Self: Transform
     }
 
     fn try_null_if<Index: ColumnIndex>(
-        span: Span,
         expr: Expr<Index>,
         dest_type: &DataType,
-        fn_registry: &FunctionRegistry,
         null_str_list: &[String],
     ) -> Result<Expr<Index>> {
         let src_type = expr.data_type();
@@ -157,29 +141,23 @@ where Self: Transform
         }
         let args = vec![
             Constant {
-                span,
+                span: None,
                 scalar: Scalar::Array(column),
                 data_type: DataType::Array(Box::new(DataType::String)),
             }
             .into(),
             expr.clone(),
         ];
-        check_function(
-            span,
-            "if",
-            &[],
-            vec![
-                check_function(span, "contains", &[], args, fn_registry)?,
-                Constant {
-                    span,
-                    scalar: Scalar::Null,
-                    data_type: DataType::String.wrap_nullable(),
-                }
-                .into(),
-                expr,
-            ],
-            fn_registry,
-        )
+        local_fn!("if").call(vec![
+            local_fn!("contains").call(args)?,
+            Constant {
+                span: None,
+                scalar: Scalar::Null,
+                data_type: DataType::String.wrap_nullable(),
+            }
+            .into(),
+            expr,
+        ])
     }
 }
 

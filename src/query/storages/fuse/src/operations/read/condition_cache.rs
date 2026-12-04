@@ -33,11 +33,11 @@ use databend_common_expression::Expr;
 use databend_common_expression::FunctionCall;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_storages_common_cache::BlockCondition;
 use databend_storages_common_cache::CacheRef;
 use sha2::Digest;
@@ -172,12 +172,12 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
     if conjuncts.len() == 1 && conjuncts[0].data_type() == &DataType::Boolean {
         return Ok(conjuncts.pop().unwrap());
     }
-    let name = if conjuncts.len() == 1 {
-        "is_true"
+    let function = if conjuncts.len() == 1 {
+        local_fn!("is_true")
     } else {
-        "and_filters"
+        local_fn!("and_filters")
     };
-    check_function(None, name, &[], conjuncts, &BUILTIN_FUNCTIONS)
+    function.call(conjuncts)
 }
 
 /// The cache entry of a block for the filter of a scan.
@@ -315,6 +315,8 @@ pub fn rows_of(condition: &BlockCondition, num_rows: usize) -> Option<Bitmap> {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::type_check::check_function;
+
     use super::*;
 
     fn bitmap(num_rows: usize, set: &[usize]) -> Bitmap {

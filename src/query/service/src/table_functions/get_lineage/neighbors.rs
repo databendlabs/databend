@@ -45,10 +45,10 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRefExt;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::VariantType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
@@ -452,26 +452,14 @@ impl PartInfo for LineageNeighborsPart {
 }
 
 fn or_filters(left: Filters, right: Filters) -> Result<Filters> {
-    let filter = check_function(
-        None,
-        "or_filters",
-        &[],
-        vec![
-            left.filter.as_expr(&BUILTIN_FUNCTIONS),
-            right.filter.as_expr(&BUILTIN_FUNCTIONS),
-        ],
-        &BUILTIN_FUNCTIONS,
-    )?;
-    let inverted_filter = check_function(
-        None,
-        "and_filters",
-        &[],
-        vec![
-            left.inverted_filter.as_expr(&BUILTIN_FUNCTIONS),
-            right.inverted_filter.as_expr(&BUILTIN_FUNCTIONS),
-        ],
-        &BUILTIN_FUNCTIONS,
-    )?;
+    let filter = local_fn!("or_filters").call(vec![
+        left.filter.as_expr(&BUILTIN_FUNCTIONS),
+        right.filter.as_expr(&BUILTIN_FUNCTIONS),
+    ])?;
+    let inverted_filter = local_fn!("and_filters").call(vec![
+        left.inverted_filter.as_expr(&BUILTIN_FUNCTIONS),
+        right.inverted_filter.as_expr(&BUILTIN_FUNCTIONS),
+    ])?;
     Ok(Filters {
         filter: filter.as_remote_expr(),
         inverted_filter: inverted_filter.as_remote_expr(),
