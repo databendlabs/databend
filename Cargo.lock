@@ -3540,7 +3540,6 @@ version = "0.1.0"
 dependencies = [
  "ahash 0.8.12",
  "bumpalo",
- "cfg-if",
  "databend-common-base",
  "ethnum",
  "rand 0.8.5",
@@ -5703,7 +5702,6 @@ dependencies = [
  "byteorder",
  "bytes",
  "bytesize",
- "cfg-if",
  "chrono",
  "chrono-tz 0.10.4",
  "concurrent-queue",

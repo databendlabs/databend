@@ -75,8 +75,9 @@ pub fn early_filtering(header: u64, hash: u64) -> bool {
 /// For SSE4.2, we use CRC32 to calculate the hash, and the hash type is u32.
 #[inline(always)]
 pub fn hash_bits() -> u32 {
-    cfg_if::cfg_if! {
-        if #[cfg(target_feature = "sse4.2")] { 32 } else { 64 }
+    cfg_select! {
+        target_feature = "sse4.2" => 32,
+        _ => 64,
     }
 }
 
