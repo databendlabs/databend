@@ -34,6 +34,45 @@ select a from multi_insert_perm_fuse order by a;
 1
 2
 
+# A mixed request also stays together when buffered in an explicit transaction.
+statement ok
+begin;
+
+statement ok
+insert all into multi_insert_temp_fuse into multi_insert_perm_fuse select 10;
+
+statement ok
+rollback;
+
+query I
+select count(*) from multi_insert_temp_fuse where a = 10;
+----
+0
+
+query I
+select count(*) from multi_insert_perm_fuse where a = 10;
+----
+0
+
+statement ok
+begin;
+
+statement ok
+insert all into multi_insert_temp_fuse into multi_insert_perm_fuse select 20;
+
+statement ok
+commit;
+
+query I
+select count(*) from multi_insert_temp_fuse where a = 20;
+----
+1
+
+query I
+select count(*) from multi_insert_perm_fuse where a = 20;
+----
+1
+
 statement ok
 drop table multi_insert_temp_fuse;
 

@@ -491,6 +491,12 @@ impl QueryContext {
         self.shared.queue_entry_key
     }
 
+    // Use after an inline metadata publication, which has no pipeline executor
+    // to report an interruption received while awaiting Meta's reply.
+    pub(crate) fn check_commit_interrupted(&self) -> Result<()> {
+        self.shared.commit_tracker.interruption().unwrap_or(Ok(()))
+    }
+
     // Get the current session.
     pub fn get_current_session(&self) -> Arc<Session> {
         self.shared.session.clone()

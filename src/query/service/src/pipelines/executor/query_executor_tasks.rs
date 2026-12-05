@@ -162,6 +162,9 @@ impl QueryExecutorTasksQueue {
 
     pub fn completed_async_task(&self, condvar: Arc<WorkersCondvar>, task: CompletedAsyncTask) {
         let mut workers_tasks = self.workers_tasks.lock();
+        if self.is_finished() {
+            return;
+        }
 
         let mut worker_id = task.worker_id % workers_tasks.workers_completed_async_tasks.len();
         workers_tasks.tasks_size += 1;

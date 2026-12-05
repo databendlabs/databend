@@ -728,11 +728,13 @@ build_exceptions! {
 // legacy codes 4004 (InvalidSessionState), 4011
 // (NoNeedToRecluster), 4013 (UnsupportedClusterType), and 4021 (RefreshTableInfoFailure).
 
-// Metadata publication errors [4022-4023]; 4023 is unassigned.
+// Metadata publication errors [4022-4023]
 build_exceptions! {
     /// Meta rejected publication of a new table because its table ID history did not match.
     /// Previously 2322.
     CommitTableMetaError(4022),
+    /// The metadata transaction may have committed. Do not retry blindly.
+    CommitOutcomeUnknown(4023),
 }
 
 // Write conflicts and exhausted conflict retries [4024-4028]

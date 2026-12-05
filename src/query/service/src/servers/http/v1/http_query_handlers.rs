@@ -481,22 +481,6 @@ impl StateResponse {
         .with_header(HEADER_QUERY_STATE, state.state.to_string())
         .with_header(HEADER_QUERY_PAGE_ROWS, rows)
     }
-
-    pub(crate) fn closed(query_id: &str, close_reason: CloseReason) -> impl IntoResponse {
-        let id = query_id.to_string();
-        let state = match close_reason {
-            CloseReason::Finalized => ExecuteStateKind::Succeeded,
-            _ => ExecuteStateKind::Failed,
-        };
-        Json(StateResponse {
-            state,
-            error: None,
-            warnings: vec![],
-            stats: Default::default(),
-        })
-        .with_header(HEADER_QUERY_ID, id)
-        .with_header(HEADER_QUERY_STATE, state.to_string())
-    }
 }
 
 /// final is not ACKed by client, so client should not depend on the final response,
@@ -593,12 +577,10 @@ async fn query_state_handler(
         match ctx.get_query(&query_id)? {
             Some(query) => {
                 query.check_owner(ctx)?;
-                if let Some(reason) = query.check_closed() {
-                    Ok(StateResponse::closed(&query_id, reason.reason).into_response())
-                } else {
-                    let response = query.get_response_state_only();
-                    Ok(StateResponse::from_internal(query_id, response).into_response())
-                }
+                // Closing can race a commit. Report execution state rather than
+                // guessing success or failure from the close reason.
+                let response = query.get_response_state_only();
+                Ok(StateResponse::from_internal(query_id, response).into_response())
             }
             None => Err(query_id_not_found(&query_id, &ctx.node_id)),
         }

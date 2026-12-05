@@ -20,6 +20,7 @@ use ExecuteState::*;
 use databend_common_ast::parser::mask_raw_sql_secrets;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::base::SpillProgress;
+use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
@@ -59,6 +60,7 @@ use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextQueryInfo;
 use crate::sessions::TableContextQueryState;
+use crate::sessions::TableContextSession;
 use crate::sessions::TableContextSettings;
 use crate::spillers::LiteSpiller;
 use crate::spillers::SpillerConfig;
@@ -141,9 +143,6 @@ pub struct ExecuteStarting {
 }
 
 pub struct ExecuteRunning {
-    // used to kill query
-    session: Arc<Session>,
-    // mainly used to get progress for now
     pub(crate) ctx: Arc<QueryContext>,
     schema: DataSchemaRef,
     response_settings: Option<QueryResponseSettings>,
@@ -169,6 +168,7 @@ pub struct Executor {
     pub state: ExecuteState,
     pub(super) last_session_conf: Option<HttpSessionConf>,
     pub(super) txn_saved: bool,
+    pub finished: Arc<WatchNotify>,
 }
 
 // ExecutorSessionState is used to record the session state when the query is stopped.
@@ -352,6 +352,37 @@ impl Executor {
             // Publish the failed transaction state before any page can return it.
             stopped.session_state.txn_manager.lock().set_fail();
             guard.state = Stopped(Box::new(stopped));
+            guard.finished.notify_waiters();
+        }
+    }
+
+    /// Returns a notification to await after closing the result receiver, if a
+    /// final commit won the race and execution still owns the terminal state.
+    pub async fn cancel(
+        this: &Arc<Mutex<Executor>>,
+        reason: ErrorCode,
+    ) -> Option<Arc<WatchNotify>> {
+        let ctx = match &this.lock().state {
+            Starting(s) => s.ctx.clone(),
+            Running(r) => r.ctx.clone(),
+            Stopped(_) => return None,
+        };
+        ctx.kill(reason.clone());
+        let reason = ctx
+            .get_error()
+            .map_or(reason, |e| e.with_context("query interrupted"));
+        let result = match ctx.commit_tracker() {
+            Some(tracker) => tracker.resolve_after_stop_async(reason).await,
+            None => Err(reason),
+        };
+        // A confirmed final commit wins over cancellation. Let normal execution
+        // publish the result and session state, including any real completion error.
+        match result {
+            Ok(()) => Some(this.lock().finished.clone()),
+            Err(reason) => {
+                Self::stop(this, Err(reason));
+                None
+            }
         }
     }
 
@@ -401,9 +432,8 @@ impl Executor {
                 );
                 if let Err(e) = &reason {
                     if e.code() != ErrorCode::CLOSED_QUERY {
-                        r.session.txn_mgr().lock().set_fail();
+                        r.ctx.txn_mgr().lock().set_fail();
                     }
-                    r.session.force_kill_query(e.clone());
                 }
                 ExecuteStopped {
                     stats: Progresses::from_context(&r.ctx),
@@ -431,6 +461,7 @@ impl Executor {
         );
         guard.state = Stopped(Box::new(state));
         guard.save_active_txn();
+        guard.finished.notify_waiters();
     }
 }
 
@@ -441,7 +472,6 @@ impl ExecuteState {
         executor: Arc<Mutex<Executor>>,
         sql: String,
         params: Option<serde_json::Value>,
-        session: Arc<Session>,
         ctx: Arc<QueryContext>,
         arrow_result_version: Option<u64>,
         arrow_features: Option<ArrowFeatures>,
@@ -504,7 +534,6 @@ impl ExecuteState {
         });
 
         let running_state = ExecuteRunning {
-            session,
             ctx: ctx.clone(),
             queue_guard,
             schema,

@@ -602,6 +602,8 @@ impl ScheduleQueue {
                 query_id,
                 wakeup_worker_id,
                 proc.processor.clone(),
+                executor.commit_tracker.clone(),
+                executor.is_final_commit_pipeline(),
                 global_queue,
                 workers_condvar,
                 graph,

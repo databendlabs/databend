@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use std::future::Future;
+use std::future::poll_fn;
 use std::intrinsics::assume;
 use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -24,6 +26,8 @@ use std::time::Instant;
 use databend_common_base::runtime::catch_unwind;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
+use databend_common_catalog::table_context::commit::CommitTask;
+use databend_common_catalog::table_context::commit::CommitTracker;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_pipeline::core::ProcessorPtr;
@@ -54,10 +58,13 @@ pub struct ProcessorAsyncTask {
 }
 
 impl ProcessorAsyncTask {
+    #[allow(clippy::too_many_arguments)]
     pub fn create<Inner: Future<Output = Result<()>> + Send + 'static>(
         query_id: Arc<String>,
         worker_id: usize,
         processor: ProcessorPtr,
+        commit_tracker: Arc<CommitTracker>,
+        final_commit_pipeline: bool,
         queue: Arc<QueryExecutorTasksQueue>,
         workers_condvar: Arc<WorkersCondvar>,
         graph: Arc<RunningGraph>,
@@ -65,15 +72,25 @@ impl ProcessorAsyncTask {
     ) -> ProcessorAsyncTask {
         let finished_notify = queue.get_finished_notify();
 
+        let task = CommitTask::new(commit_tracker, final_commit_pipeline);
         let inner = async move {
-            let left = Box::pin(inner);
-            let right = Box::pin(finished_notify.notified());
-            match futures::future::select(left, right).await {
-                Either::Left((res, _)) => res,
-                Either::Right((_, _)) => Err(ErrorCode::AbortedQuery(
-                    "Query aborted due to server shutdown or query termination",
-                )),
-            }
+            let mut inner = pin!(task.clone().scope(inner));
+            let mut finished = pin!(finished_notify.notified());
+            poll_fn(|cx| {
+                if !task.is_committing()
+                    && (finished_notify.has_notified() || finished.as_mut().poll(cx).is_ready())
+                {
+                    return Poll::Ready(Err(ErrorCode::aborting()));
+                }
+                let result = inner.as_mut().poll(cx);
+                // The commit may have finished in this poll and left the processor
+                // pending on unrelated work. The stop wake-up may already be consumed.
+                if result.is_pending() && !task.is_committing() && finished_notify.has_notified() {
+                    return Poll::Ready(Err(ErrorCode::aborting()));
+                }
+                result
+            })
+            .await
         };
 
         let processor_id = unsafe { processor.id() };
@@ -136,10 +153,6 @@ impl Future for ProcessorAsyncTask {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.queue.is_finished() {
-            return Poll::Ready(());
-        }
-
         let last_nanos = self.last_nanos;
         let last_instant = self.instant;
         let inner = self.inner.as_mut();

@@ -78,12 +78,11 @@
 //!
 //! # HTTP query lifecycle
 //!
-//! SQL KILL does not call or change the HTTP query-kill endpoint. After stopping,
-//! `/page` and `/final` return normal HTTP 200 envelopes with `Failed` and
-//! `QueryKilled` (1150) for KILL QUERY, which uses `Query canceled by KILL`
-//! for running queries and explicit queue removal. KILL CONNECTION closes the
+//! SQL KILL does not call the HTTP query-kill endpoint. `/page` and `/final`
+//! return normal HTTP 200 envelopes with the execution outcome. An interrupted
+//! query reports `QueryKilled` (1150) and `Query canceled by KILL` unless a Fuse
+//! publication determines a different outcome. KILL CONNECTION closes the
 //! session with `AbortedSession` (1042), including queries still queued.
-//! Buffered rows do not make failure succeed. Stops are logged as `Aborted`.
 //! Clients still finalize results: finalization
 //! decrements the active count, and HttpQueryManager removes retained records
 //! after its existing timeout. The HTTP `/kill` closed-query response is unchanged.

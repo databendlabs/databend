@@ -19,8 +19,11 @@ use std::sync::Arc;
 use chrono::DateTime;
 use chrono::Utc;
 use databend_common_catalog::catalog::Catalog;
+use databend_common_catalog::catalog::require_table_meta_update;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_catalog::table_context::commit::Publication;
+use databend_common_catalog::table_context::commit::publish_table_meta;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
@@ -205,6 +208,7 @@ impl FuseTable {
                 &[],
                 operator,
                 lvt_check,
+                Publication::Intermediate,
             )
             .await;
 
@@ -257,6 +261,7 @@ impl FuseTable {
         update_stream_meta: &[UpdateStreamMetaReq],
         operator: &Operator,
         lvt_check: Option<TableLvtCheck>,
+        publication: Publication,
     ) -> Result<()> {
         // 1. prepare table meta
         let new_table_meta =
@@ -291,14 +296,21 @@ impl FuseTable {
             copied_files_req = copied_files.iter().map(|c| (table_id, c.clone())).collect();
         }
 
-        catalog
-            .update_multi_table_meta(&ctx.get_tenant(), UpdateMultiTableMetaReq {
-                update_table_metas,
-                update_stream_metas: update_stream_meta.to_vec(),
-                copied_files: copied_files_req,
-                update_temp_tables,
-            })
-            .await?;
+        require_table_meta_update(
+            publish_table_meta(
+                ctx,
+                catalog.as_ref(),
+                &ctx.get_tenant(),
+                UpdateMultiTableMetaReq {
+                    update_table_metas,
+                    update_stream_metas: update_stream_meta.to_vec(),
+                    copied_files: copied_files_req,
+                    update_temp_tables,
+                },
+                publication,
+            )
+            .await?,
+        )?;
 
         // update_table_meta succeed, populate the snapshot cache item and try keeping a hit file of last snapshot
         FuseCaches::instance()

@@ -22,6 +22,7 @@ use databend_common_exception::ResultExt;
 use crate::table_context::AbortChecker;
 use crate::table_context::CheckAbort;
 use crate::table_context::ContextError;
+use crate::table_context::commit::CommitTracker;
 
 pub trait TableContextQueryState: Send + Sync {
     fn get_abort_checker(self: Arc<Self>) -> AbortChecker
@@ -40,6 +41,10 @@ pub trait TableContextQueryState: Send + Sync {
     }
 
     fn check_aborting(&self) -> Result<(), ContextError>;
+
+    fn commit_tracker(&self) -> Option<Arc<CommitTracker>> {
+        None
+    }
 
     fn get_abort_notify(&self) -> Arc<WatchNotify>;
 

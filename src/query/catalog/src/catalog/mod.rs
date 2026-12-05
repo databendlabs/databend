@@ -20,5 +20,6 @@ mod manager;
 pub use interface::Catalog;
 pub use interface::CatalogCreator;
 pub use interface::StorageDescription;
+pub use interface::require_table_meta_update;
 pub use manager::CATALOG_DEFAULT;
 pub use manager::CatalogManager;
