@@ -48,6 +48,20 @@ impl<C> ErrorCode<C> {
         self.code
     }
 
+    /// Whether the query was stopped by an external decision or is propagating a stop.
+    pub fn is_abort(&self) -> bool {
+        const ABORT_CODE_RANGE: std::ops::RangeInclusive<u16> = 1150..=1169;
+        matches!(
+            self.code(),
+            ErrorCode::ABORTED_SESSION | ErrorCode::ABORTED_QUERY
+        ) || ABORT_CODE_RANGE.contains(&self.code())
+    }
+
+    /// Only the propagation marker is lower priority than a concrete failure.
+    pub fn is_abort_propagation(&self) -> bool {
+        self.code() == ErrorCode::ABORTED_QUERY
+    }
+
     pub fn name(&self) -> String {
         self.name.clone()
     }
@@ -264,9 +278,7 @@ impl<C> ErrorCode<C> {
 
 impl ErrorCode {
     pub fn aborting() -> Self {
-        ErrorCode::AbortedQuery(
-            "Aborted query, because the server is shutting down or the query was killed.",
-        )
+        ErrorCode::AbortedQuery("Query execution was interrupted")
     }
 }
 

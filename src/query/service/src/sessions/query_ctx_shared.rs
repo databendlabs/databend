@@ -359,7 +359,12 @@ impl QueryContextShared {
         let err = err.with_context("query context error");
 
         let mut guard = self.error.lock();
-        *guard = Some(err);
+        if guard
+            .as_ref()
+            .is_none_or(|previous| previous.is_abort_propagation() && !err.is_abort_propagation())
+        {
+            *guard = Some(err);
+        }
     }
 
     pub fn get_error(&self) -> Option<ErrorCode<ContextError>> {
