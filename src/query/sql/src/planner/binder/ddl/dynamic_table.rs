@@ -26,6 +26,7 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::infer_schema_type;
 use databend_common_meta_app::storage::StorageParams;
+use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::table::OPT_KEY_AS_QUERY;
 use databend_storages_common_table_meta::table::OPT_KEY_CLUSTER_TYPE;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
@@ -37,6 +38,7 @@ use databend_storages_common_table_meta::table::OPT_KEY_TABLE_COMPRESSION;
 use databend_storages_common_table_meta::table::is_fuse_engine;
 
 use crate::Binder;
+use crate::binder::StageResolver;
 use crate::binder::ddl::table::AnalyzeCreateTableResult;
 use crate::planner::semantic::ViewRewriter;
 use crate::plans::CreateDynamicTablePlan;
@@ -65,7 +67,7 @@ impl Binder {
             self.normalize_object_identifier_triple(catalog, database, table);
 
         let mut options: BTreeMap<String, String> = BTreeMap::new();
-        {
+        let storage_params = {
             // If table is TRANSIENT, set a flag in table option
             if *transient {
                 options.insert("TRANSIENT".to_owned(), "T".to_owned());
@@ -87,7 +89,36 @@ impl Binder {
             }
 
             let config = GlobalConfig::instance();
-            let is_blocking_fs = matches!(&config.storage.params, StorageParams::Fs(_));
+
+            // Like a base table, the dynamic table is stored at its own database's default
+            // location and inherits that database's storage class, not its sources'.
+            let stage_resolver = StageResolver::from_table_context(
+                self.ctx.clone(),
+                UserApiProvider::instance(),
+                config.storage.allow_insecure,
+            )?;
+            let storage_params =
+                match Self::database_default_storage_location(&stage_resolver, db.options()).await?
+                {
+                    Some(uri) => {
+                        Self::inherit_database_storage_class(&mut options, db.options());
+                        Some(
+                            self.resolve_external_storage_params(
+                                &stage_resolver,
+                                &uri,
+                                &options,
+                                false,
+                            )
+                            .await?,
+                        )
+                    }
+                    None => None,
+                };
+
+            let is_blocking_fs = matches!(
+                storage_params.as_ref().unwrap_or(&config.storage.params),
+                StorageParams::Fs(_)
+            );
             // we should persist the storage format and compression type instead of using the default value
             if !options.contains_key(OPT_KEY_STORAGE_FORMAT) {
                 let default_storage_format =
@@ -116,7 +147,8 @@ impl Binder {
                     default_compression.to_owned(),
                 );
             }
-        }
+            storage_params
+        };
 
         if let Some(CreateTableSource::Columns {
             opt_table_indexes,
@@ -256,7 +288,7 @@ impl Binder {
             schema: schema.clone(),
             engine: Engine::DynamicTable,
             engine_options: BTreeMap::new(),
-            storage_params: None,
+            storage_params,
             options,
             table_properties: None,
             table_partition: None,

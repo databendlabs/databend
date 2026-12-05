@@ -50,7 +50,7 @@ impl FailSafeHandler for RealFailSafeHandler {
             table_info,
             ctx.get_settings().get_s3_storage_class()?,
         )?;
-        fuse_table.check_mutable()?;
+        fuse_table.check_mutable_for_maintenance()?;
         let op = fuse_table.get_operator();
 
         let amender = Amender::new(op);

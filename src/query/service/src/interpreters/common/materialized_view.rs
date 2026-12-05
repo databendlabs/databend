@@ -29,12 +29,14 @@ use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
+use databend_common_meta_app::schema::is_dynamic_table_engine;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_users::UserApiProvider;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::table::MATERIALIZED_VIEW_SOURCE_SCHEMA_CHANGED_REASON;
 use databend_storages_common_table_meta::table::MATERIALIZED_VIEW_SOURCE_SWAPPED_REASON;
+use databend_storages_common_table_meta::table::OPT_KEY_S3_STORAGE_CLASS;
 use log::info;
 use log::warn;
 
@@ -194,6 +196,27 @@ pub async fn update_materialized_view_validity(
             );
         }
     }
+}
+
+/// Check the target of `ALTER TABLE SET/UNSET OPTIONS` on `option_keys`.
+///
+/// Dynamic tables reject user changes, but a statement touching only the storage class
+/// changes how later refreshes write objects, not the stored result. Treat it as physical
+/// maintenance, like compaction.
+pub fn check_table_options_target<'a>(
+    table: &dyn Table,
+    target: &MaintenanceTarget,
+    option_keys: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    let mut option_keys = option_keys.into_iter().peekable();
+    if matches!(target, MaintenanceTarget::Table)
+        && is_dynamic_table_engine(table.engine())
+        && option_keys.peek().is_some()
+        && option_keys.all(|key| key.eq_ignore_ascii_case(OPT_KEY_S3_STORAGE_CLASS))
+    {
+        return table.check_mutable_for_maintenance();
+    }
+    check_maintenance_target(table, target)
 }
 
 pub fn check_maintenance_target(table: &dyn Table, target: &MaintenanceTarget) -> Result<()> {

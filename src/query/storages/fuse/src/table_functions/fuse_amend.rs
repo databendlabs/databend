@@ -88,7 +88,7 @@ impl SimpleTableFunc for FuseAmendTable {
         let tbl = FuseTable::try_from_table(tbl.as_ref()).map_err(|_| {
             ErrorCode::StorageOther("Invalid table engine, only fuse table is supported")
         })?;
-        tbl.check_mutable()?;
+        tbl.check_mutable_for_maintenance()?;
 
         self.fail_safe_handler
             .recover(ctx, tbl.table_info.clone())
