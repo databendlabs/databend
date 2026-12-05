@@ -50,6 +50,19 @@ impl<T> ThreadJoinHandle<T> {
 }
 
 impl Thread {
+    /// Gives the calling thread the lowest CPU scheduling priority (Linux nice 19): it keeps
+    /// idle cores busy and yields them to normal-priority threads. The change ends with the thread.
+    pub fn set_current_lowest_priority() {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `gettid` and `setpriority` only read and change the calling thread's priority.
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 19) } != 0 {
+            log::warn!(
+                "failed to lower thread priority: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
     pub fn named_spawn<F, T>(mut name: Option<String>, f: F) -> ThreadJoinHandle<T>
     where
         F: FnOnce() -> T,

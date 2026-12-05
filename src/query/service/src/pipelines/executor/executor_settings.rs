@@ -24,6 +24,8 @@ use crate::sessions::TableContext;
 pub struct ExecutorSettings {
     pub query_id: Arc<String>,
     pub max_threads: u64,
+    /// Run worker threads at the lowest CPU priority, so foreground queries take precedence.
+    pub lowest_cpu_priority: bool,
     pub max_execute_time_in_seconds: Duration,
     pub executor_node_id: String,
     pub perf_event_groups: Vec<Vec<PerfEvent>>,
@@ -37,6 +39,7 @@ impl ExecutorSettings {
         let max_execute_time_in_seconds = settings.get_max_execute_time_in_seconds()?;
 
         Ok(ExecutorSettings {
+            lowest_cpu_priority: ctx.is_automatic_maintenance(),
             query_id: Arc::new(query_id),
             max_execute_time_in_seconds: Duration::from_secs(max_execute_time_in_seconds),
             max_threads,

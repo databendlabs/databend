@@ -192,6 +192,15 @@ impl FuseTable {
         let table_statistics_location = snapshot.table_statistics_location();
         let lvt_check = Self::build_table_lvt_check(table_info, snapshot.timestamp)?;
         let catalog = ctx.get_catalog(table_info.catalog()).await?;
+        if ctx.is_automatic_maintenance() && table_info.meta.drop_on.is_some() {
+            return Err(ErrorCode::InvalidOperation(format!(
+                "table {} was dropped before maintenance publication",
+                table_info.ident.table_id
+            )));
+        }
+        // Direct snapshot publishers rely on the exact-sequence commit, not a
+        // table lock. Still protect the commit from cooperative cancellation.
+        let _publication_guard = ctx.begin_maintenance_publication()?;
         // 2. update table meta
         let res = self
             .update_table_meta(

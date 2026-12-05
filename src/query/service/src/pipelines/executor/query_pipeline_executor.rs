@@ -50,6 +50,7 @@ use petgraph::matrix_graph::Zero;
 
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::ExecutorWorkerContext;
+use crate::pipelines::executor::MaintenanceWorkerPool;
 use crate::pipelines::executor::PlanNodeMemoryUsage;
 use crate::pipelines::executor::QueryExecutorTasksQueue;
 use crate::pipelines::executor::QueryWorkerPool;
@@ -409,7 +410,11 @@ impl QueryPipelineExecutor {
     }
 
     fn execute_threads(self: &Arc<Self>, threads: usize) -> Vec<Receiver<Result<()>>> {
-        let pool = GlobalInstance::get::<Arc<QueryWorkerPool>>();
+        let pool = if self.settings.lowest_cpu_priority {
+            GlobalInstance::get::<Arc<MaintenanceWorkerPool>>().pool()
+        } else {
+            GlobalInstance::get::<Arc<QueryWorkerPool>>()
+        };
         let mut workers = Vec::with_capacity(threads);
 
         for thread_num in 0..threads {
@@ -680,6 +685,7 @@ mod tests {
         let settings = ExecutorSettings {
             query_id: Arc::new(query_id.to_string()),
             max_threads: 1,
+            lowest_cpu_priority: false,
             max_execute_time_in_seconds: Default::default(),
             executor_node_id: String::new(),
             perf_event_groups: vec![],

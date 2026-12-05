@@ -39,4 +39,5 @@ pub use pipeline_pulling_executor::PipelinePullingExecutor;
 pub use processor_async_task::ProcessorAsyncTask;
 pub use query_executor_tasks::QueryExecutorTasksQueue;
 pub use query_pipeline_executor::QueryPipelineExecutor;
+pub(crate) use query_worker_pool::MaintenanceWorkerPool;
 pub(crate) use query_worker_pool::QueryWorkerPool;

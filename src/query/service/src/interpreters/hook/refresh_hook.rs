@@ -16,16 +16,21 @@
 databend_common_tracing::register_module_tag!("[REFRESH-HOOK]");
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use databend_common_catalog::cache_policy::CachePolicy;
+use databend_common_catalog::lock::LockTableOption;
 use databend_common_exception::Result;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::always_callback;
 use databend_common_storages_fuse::FuseTable;
+use databend_storages_common_table_meta::meta::Location;
 use log::info;
 
+use crate::interpreters::hook::table_hook_task::TableHookTarget;
 use crate::interpreters::hook::table_hook_task::TableHookTask;
+use crate::interpreters::hook::table_hook_task::TableHookTaskSettings;
 use crate::interpreters::hook::table_id_matches_target;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
 use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
@@ -36,6 +41,8 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextTableAccess;
+use crate::table_maintenance::scheduler::TaskKind;
+use crate::table_maintenance::task::MaintenanceOutcome;
 
 impl TableHookTask {
     pub(super) async fn execute_refresh(&self) {
@@ -108,4 +115,33 @@ impl TableHookTask {
         ctx.set_executor(executor.get_inner())?;
         executor.execute().await
     }
+}
+
+/// A coalesced notification indexes its queued segments that are still in the snapshot.
+pub(crate) async fn run(
+    ctx: Arc<QueryContext>,
+    target: &TableHookTarget,
+    segments: &[Location],
+) -> Result<MaintenanceOutcome> {
+    ctx.set_cache_policy(ctx.cache_policy().at_most(CachePolicy::MAINTENANCE));
+    let Some((target, _)) = target.resolve_background(&ctx, TaskKind::Refresh).await? else {
+        return Ok(MaintenanceOutcome::Completed);
+    };
+    // The queued segments are the write hints of the inline Refresh. Publication
+    // conflicts go through the scheduler's bounded retry backoff.
+    ctx.written_segment_locations()
+        .extend(segments.iter().cloned());
+    let task = TableHookTask {
+        ctx: ctx.clone(),
+        target,
+        hook_settings: TableHookTaskSettings {
+            compact_after_write: false,
+        },
+        lock_opt: LockTableOption::NoLock,
+        lock_guard: None,
+        operation_name: "refresh".to_string(),
+        main_operation_start: Instant::now(),
+    };
+    task.do_refresh(ctx).await?;
+    Ok(MaintenanceOutcome::Completed)
 }

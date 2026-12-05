@@ -34,6 +34,11 @@ pub struct CommitMeta {
     pub logical_deleted_rows: u64,
     pub hll: BlockHLL,
     pub top_n: BlockTopN,
+    /// Locally measured uncompressed bytes of new logical row versions, excluding
+    /// rewritten survivors. `None` means unknown, including after Flight transport.
+    /// Keep this out of the wire format until distributed accounting is supported.
+    #[serde(skip)]
+    pub logical_written_bytes: Option<u64>,
 }
 
 impl CommitMeta {
@@ -48,6 +53,7 @@ impl CommitMeta {
             logical_deleted_rows: 0,
             hll: HashMap::new(),
             top_n: HashMap::new(),
+            logical_written_bytes: None,
         }
     }
 
@@ -57,6 +63,7 @@ impl CommitMeta {
         table_id: u64,
         logical_updated_rows: u64,
         logical_deleted_rows: u64,
+        logical_written_bytes: Option<u64>,
         hll: BlockHLL,
         top_n: BlockTopN,
     ) -> Self {
@@ -68,6 +75,7 @@ impl CommitMeta {
             logical_deleted_rows,
             hll,
             top_n,
+            logical_written_bytes,
         }
     }
 }
