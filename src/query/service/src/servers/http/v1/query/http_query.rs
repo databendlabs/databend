@@ -773,7 +773,7 @@ impl HttpQuery {
                 arrow_result_version,
                 arrow_features,
             }),
-            last_session_conf: None,
+            sent_session: Default::default(),
             txn_saved: false,
         }));
 
@@ -808,9 +808,7 @@ impl HttpQuery {
     pub async fn get_response_page(&self, page_no: usize) -> Result<HttpQueryResponseInternal> {
         let data = Some(self.get_page(page_no).await?);
         let state = self.get_state();
-        // A stopped reply may be the one the client finishes with, even when it
-        // retries after losing an earlier reply, so it always carries the session.
-        let session = self.get_response_session(state.state.is_stopped()).await?;
+        let session = self.get_response_session(page_no).await?;
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -843,7 +841,7 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_response_session(&self, always: bool) -> Result<Option<HttpSessionConf>> {
+    async fn get_response_session(&self, page_no: usize) -> Result<Option<HttpSessionConf>> {
         // reply the updated session state, includes:
         // - current_database: updated by USE XXX;
         // - role: updated by SET ROLE;
@@ -895,12 +893,7 @@ impl HttpQuery {
 
             internal: Some(internal),
         };
-        let session = if !always && executor.last_session_conf.as_ref() == Some(&session) {
-            None
-        } else {
-            executor.last_session_conf = Some(session.clone());
-            Some(session)
-        };
+        let session = executor.sent_session.reply(page_no, session);
         executor.save_active_txn();
         Ok(session)
     }

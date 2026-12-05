@@ -1,31 +1,81 @@
 {
   "module": "HttpQueryLifecycle",
-  "constants": {"Rows": 1, "InitTxn": "AutoCommit", "MaxReq": 4, "MaxLoss": 1,
-                "AllowAbandon": true, "AllowTimeout": true,
-                "ForceSessionWhenStopped": true, "BailIfStopped": true, "PageSavesTxn": true},
-  "invariants": ["TypeOK", "SessionHandoff", "TxnHandoff", "NoExecAfterStartingKill", "NoStateUri"],
-  "matrix": {"Rows": [0, 1], "InitTxn": ["AutoCommit", "Active"]},
+  "constants": {
+    "Rows": 1,
+    "InitTxn": "AutoCommit",
+    "MaxReq": 4,
+    "MaxLoss": 1,
+    "AllowAbandon": true,
+    "AllowTimeout": true,
+    "SessionPolicy": "replay",
+    "BailIfStopped": true,
+    "PageSavesTxn": true
+  },
+  "invariants": [
+    "TypeOK",
+    "SessionHandoff",
+    "TxnHandoff",
+    "NoExecAfterStartingKill",
+    "NoStateUri",
+    "NoUnchangedResend"
+  ],
+  "matrix": {
+    "Rows": [
+      0,
+      1
+    ],
+    "InitTxn": [
+      "AutoCommit",
+      "Active"
+    ]
+  },
   "cases": {
     "regression_session_dedupe": {
-      "constants": {"ForceSessionWhenStopped": false},
+      "constants": {
+        "SessionPolicy": "dedupe"
+      },
+      "violation": "SessionHandoff"
+    },
+    "regression_resend_on_every_stopped_reply": {
+      "constants": {
+        "SessionPolicy": "stopped"
+      },
+      "violation": "NoUnchangedResend"
+    },
+    "mutation_no_resend_after_second_reply": {
+      "constants": {
+        "SessionPolicy": "replayOnly"
+      },
       "violation": "SessionHandoff"
     },
     "regression_execute_after_starting_close": {
-      "constants": {"BailIfStopped": false},
+      "constants": {
+        "BailIfStopped": false
+      },
       "violation": "NoExecAfterStartingKill"
     },
     "mutation_no_page_save": {
-      "constants": {"PageSavesTxn": false},
+      "constants": {
+        "PageSavesTxn": false
+      },
       "violation": "TxnHandoff"
     },
-    "witness_done_after_retry": {"witness": "NeverDoneAfterRetry"},
-    "witness_saved_by_page": {"witness": "NeverPageSave"},
-    "witness_saved_by_stop": {"witness": "NeverStopSave"},
-    "witness_close_while_starting": {"witness": "NeverStartingKill"}
+    "witness_done_after_retry": {
+      "witness": "NeverDoneAfterRetry"
+    },
+    "witness_saved_by_page": {
+      "witness": "NeverPageSave"
+    },
+    "witness_saved_by_stop": {
+      "witness": "NeverStopSave"
+    },
+    "witness_close_while_starting": {
+      "witness": "NeverStartingKill"
+    }
   },
   "scope": [
-    "One query on one node. Statement effect: BEGIN from AutoCommit, or a DML inside an Active transaction (InitTxn). Rows is 0 or 1 result page.",
-    "Session conf is abstracted to its txn_state. Other fields (database, role, settings, variables) go through the same last_session_conf deduplication, so the session-handoff result applies to them; their lock1 snapshot timing is not modeled.",
+    "One query on one node. Statement effect: BEGIN from AutoCommit, or a DML inside an Active transaction (InitTxn). Rows is 0 or 1 result page. A second query on the same client session is not modeled; NoUnchangedResend states the condition it relies on (an earlier query's new pages carry no unchanged session, #18162).",
+    "Session conf is abstracted to its txn_state. Other fields (database, role, settings, variables) go through the same SentSession::reply deduplication, so the session-handoff result applies to them; their lock1 snapshot timing is not modeled.",
     "Worker: planning (interpreter_plan_sql, InterpreterFactory::get) is one action; the queue may observe the abort notify (PlanAborted) or may already be passed. Execute collapses ctx.check_aborting and the statement taking effect, so a kill landing after check_aborting is not modeled; only a close while Starting is checked.",
     "PageManager::get_a_page plus SizedChannelReceiver::next_page is one atomic action under the page_manager mutex; a long-poll wait is equivalent to firing later. Page contents and ordering are covered by ../result_spill, not here.",
     "get_response_page: get_page, get_state and get_response_session are separate actions. The lock1 session snapshot and the record_result_cache_key await are merged into the lock2 action because the txn state is read live at lock2.",
@@ -46,11 +96,14 @@
     "HandlerStart": "src/query/service/src/servers/http/v1/http_query_handlers.rs::query_page_handler (check_closed), query_handler (is_query_id_from_client retry)",
     "GetPage": "src/query/service/src/servers/http/v1/query/page_manager.rs::PageManager::get_a_page; sized_spsc.rs::SizedChannelReceiver::next_page",
     "HandlerState": "src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::get_state",
-    "HandlerSession": "src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::get_response_session; execute_state.rs::Executor::save_active_txn",
+    "HandlerSession": "src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::get_response_session; execute_state.rs::SentSession::reply, Executor::save_active_txn",
     "Deliver,Retry": "bendsql core/src/client.rs::APIClient::handle_page, handle_session, query_request_helper_with_replay; http_query_handlers.rs::QueryResponse::from_internal (next_uri)"
   },
   "audit": [
     "run-01 (current code): NoExecAfterStartingKill violated in all four normal cases. Trace: close while Starting, then start_to_running is a no-op and the statement executes. Confirmed natively by http_query.rs::tests::query_closed_while_starting_does_not_execute.",
-    "run-02 (current code, BailIfStopped=true to expose the next property): SessionHandoff violated in all four normal cases; a TxnHandoff-only run gave the BEGIN trace: first POST reply (Active, saved) lost, retried POST gets session=None, client keeps AutoCommit while the server holds the transaction. Confirmed natively by tests/it http_query_handlers.rs::test_retried_final_reply_carries_session."
+    "run-02 (current code, BailIfStopped=true to expose the next property): SessionHandoff violated in all four normal cases; a TxnHandoff-only run gave the BEGIN trace: first POST reply (Active, saved) lost, retried POST gets session=None, client keeps AutoCommit while the server holds the transaction. Confirmed natively by tests/it http_query_handlers.rs::test_retried_final_reply_carries_session.",
+    "run-03 (first version of the fix, SessionPolicy=stopped): SessionHandoff holds, but every stopped reply resends an unchanged session (NoUnchangedResend). With a second query on the session, a later page of the earlier query overwrites the newer session; review of #21317 and tests/nox http_handler/test_concurrent_query.py, test_query_lifecycle.py[7,8] in CI.",
+    "run-04 (SessionPolicy=replayOnly, resend only to pages up to the last session-carrying page): SessionHandoff violated. A retried request and its stale original both answer page 0; the retry's reply (Active) is read, then the query fails and the stale reply carries Fail, which the client never reads; the next page sees Fail as already sent. Fixed by SentSession::superseded; covered natively by execute_state.rs::tests::test_sent_session_after_a_second_reply_with_a_new_session.",
+    "run-05 (fix): all invariants hold in the four normal cases; also with MaxReq=5, MaxLoss=2 for Rows=1, InitTxn=AutoCommit (43,310,710 distinct states)."
   ]
 }
