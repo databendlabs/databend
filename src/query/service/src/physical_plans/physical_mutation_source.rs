@@ -168,6 +168,7 @@ impl IPhysicalPlan for MutationSource {
                         logical_deleted_rows: 0,
                         hll: HashMap::new(),
                         top_n: HashMap::new(),
+                        logical_written_bytes: None,
                     };
                     let block = DataBlock::empty_with_meta(Box::new(meta));
                     OneBlockSource::create(output, block)

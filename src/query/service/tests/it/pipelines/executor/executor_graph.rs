@@ -711,6 +711,7 @@ async fn create_executor_with_simple_pipeline(
     let settings = ExecutorSettings {
         query_id: Arc::new("".to_string()),
         max_execute_time_in_seconds: Default::default(),
+        lowest_cpu_priority: false,
         max_threads: 8,
         executor_node_id: "".to_string(),
         perf_event_groups: vec![],

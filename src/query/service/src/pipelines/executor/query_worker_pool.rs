@@ -19,6 +19,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use databend_common_base::runtime::Thread;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::catch_unwind;
 use databend_common_base::runtime::take_alloc_error_panic;
@@ -39,6 +40,22 @@ struct IdleWorkers {
 pub(crate) struct QueryWorkerPool {
     shared: Arc<WorkerState>,
     next_thread_id: AtomicUsize,
+    lowest_priority: bool,
+}
+
+/// Pipeline workers of automatic maintenance. Each thread lowers its CPU priority once, when it
+/// starts. An unprivileged thread cannot raise it again, so these workers never run foreground
+/// queries.
+pub(crate) struct MaintenanceWorkerPool(Arc<QueryWorkerPool>);
+
+impl MaintenanceWorkerPool {
+    pub(crate) fn new(max_idle: usize, idle_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self(QueryWorkerPool::create(max_idle, idle_timeout, true)))
+    }
+
+    pub(crate) fn pool(&self) -> Arc<QueryWorkerPool> {
+        self.0.clone()
+    }
 }
 
 // Workers own this state, not the pool handle registered with GlobalInstance.
@@ -50,8 +67,13 @@ struct WorkerState {
 
 impl QueryWorkerPool {
     pub(crate) fn new(max_idle: usize, idle_timeout: Duration) -> Arc<Self> {
+        Self::create(max_idle, idle_timeout, false)
+    }
+
+    fn create(max_idle: usize, idle_timeout: Duration, lowest_priority: bool) -> Arc<Self> {
         Arc::new(Self {
             next_thread_id: AtomicUsize::new(0),
+            lowest_priority,
             shared: Arc::new(WorkerState {
                 idle: Mutex::new(IdleWorkers {
                     closed: false,
@@ -90,6 +112,7 @@ impl QueryWorkerPool {
         }
 
         let shared = self.shared.clone();
+        let lowest_priority = self.lowest_priority;
         let mut builder = thread::Builder::new().name(self.thread_name());
         if cfg!(debug_assertions) {
             builder = builder.stack_size(5 * 1024 * 1024);
@@ -99,6 +122,9 @@ impl QueryWorkerPool {
         builder
             .spawn(move || {
                 ThreadTracker::init();
+                if lowest_priority {
+                    Thread::set_current_lowest_priority();
+                }
                 let (sender, inbox) = mpsc::sync_channel(1);
                 job();
                 while let Some(job) = shared.next_job(&sender, &inbox) {
@@ -118,7 +144,12 @@ impl QueryWorkerPool {
             return name.to_owned();
         }
         let id = self.next_thread_id.fetch_add(1, Ordering::Relaxed);
-        format!("PipeWkr-{id}")
+        let prefix = if self.lowest_priority {
+            "MaintWkr"
+        } else {
+            "PipeWkr"
+        };
+        format!("{prefix}-{id}")
     }
 }
 
@@ -436,6 +467,29 @@ mod tests {
             }
             thread::sleep(Duration::from_micros(100));
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn maintenance_workers_keep_lowest_priority_apart_from_query_workers() -> Result<()> {
+        fn current_nice() -> Result<i64> {
+            let stat = std::fs::read_to_string("/proc/thread-self/stat")?;
+            // Field 19 of proc_pid_stat(5); the command name before it may contain spaces.
+            let nice = stat[stat.rfind(')').unwrap() + 2..].split(' ').nth(16);
+            Ok(nice.unwrap().parse().unwrap())
+        }
+        let sample = || Ok((thread::current().id(), current_nice()?));
+
+        let maintenance = MaintenanceWorkerPool::new(1, Duration::from_secs(30)).pool();
+        let (first, nice) = maintenance.spawn(sample)?.recv().unwrap()?;
+        assert_eq!(nice, 19);
+        wait_for_idle(&maintenance, 1);
+        // A reused maintenance thread keeps its priority without lowering it again.
+        assert_eq!(maintenance.spawn(sample)?.recv().unwrap()?, (first, 19));
+
+        let query = QueryWorkerPool::new(1, Duration::from_secs(30));
+        assert_eq!(query.spawn(sample)?.recv().unwrap()?.1, 0);
         Ok(())
     }
 }

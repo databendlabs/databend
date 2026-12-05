@@ -55,8 +55,8 @@ use crate::catalogs::IcebergCreator;
 use crate::catalogs::PaimonCreator;
 use crate::clusters::ClusterDiscovery;
 use crate::history_tables::GlobalHistoryLog;
-use crate::interpreters::TableHookScheduler;
 use crate::locks::CoordinationManager;
+use crate::pipelines::executor::MaintenanceWorkerPool;
 use crate::pipelines::executor::QueryWorkerPool;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::http::v1::ClientSessionManager;
@@ -64,6 +64,7 @@ use crate::servers::http::v1::HttpQueryManager;
 use crate::sessions::QueriesQueueManager;
 use crate::sessions::SessionManager;
 use crate::spillers::SpillsBufferPool;
+use crate::table_maintenance::TableMaintenanceService;
 #[cfg(feature = "task-support")]
 use crate::task::service::TaskService;
 
@@ -175,7 +176,7 @@ impl GlobalServices {
         DataExchangeManager::init()?;
         SessionManager::init(config)?;
         CoordinationManager::init()?;
-        TableHookScheduler::init(config.query.common.table_hook_async_max_concurrency)?;
+        TableMaintenanceService::init(&config.query)?;
         AuthMgr::init(config, version)?;
 
         // Init user manager.
@@ -235,6 +236,11 @@ impl GlobalServices {
         // Bound only the idle reserve, not the width or number of concurrent queries.
         GlobalInstance::set(QueryWorkerPool::new(
             num_cpus::get() * 4,
+            std::time::Duration::from_secs(10),
+        ));
+        // Maintenance admission caps its threads at the cores, so it never needs a larger reserve.
+        GlobalInstance::set(MaintenanceWorkerPool::new(
+            num_cpus::get(),
             std::time::Duration::from_secs(10),
         ));
         // Queries prune on a global runtime, so they do not spawn and join pruning threads.
