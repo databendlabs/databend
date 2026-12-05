@@ -951,6 +951,7 @@ mod tests {
             def: old_def.clone(),
             column_mapping: HashMap::new(),
             stat_info: None,
+            runtime_filters: vec![],
         }));
         let query = SExpr::create_unary(
             Filter {
@@ -1000,6 +1001,7 @@ mod tests {
             def: old_def.clone(),
             column_mapping: HashMap::new(),
             stat_info: None,
+            runtime_filters: vec![],
         }));
         let root = SExpr::create_binary(Sequence, Arc::new(producer), Arc::new(consumer));
 
@@ -1032,6 +1034,7 @@ mod tests {
             def: old_def.clone(),
             column_mapping: HashMap::new(),
             stat_info: None,
+            runtime_filters: vec![],
         }));
 
         let mut cte_stats = HashMap::new();

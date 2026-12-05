@@ -1201,6 +1201,10 @@ impl QueryCoordinator {
         let query_info = self.info.as_ref().expect("expect query info");
         let query_context = query_info.query_ctx.clone();
 
+        for filter in &fragments.cte_runtime_filters {
+            query_context.register_cte_runtime_filter(filter)?;
+        }
+
         for fragment in &fragments.fragments {
             self.fragments_coordinator.insert(
                 fragment.fragment_id.to_owned(),

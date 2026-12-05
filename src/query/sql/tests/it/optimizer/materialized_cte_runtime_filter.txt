@@ -1,0 +1,424 @@
+=== union_of_consumer_filters ===
+description: Each consumer receives the filter of a different join. The producer scan receives a filter on the union of both.
+sql: WITH c AS (SELECT k, sum(v) AS s FROM cte_rf_fact GROUP BY k)
+SELECT sum(s) FROM c JOIN cte_rf_dim d ON c.k = d.k
+UNION ALL
+SELECT sum(s) FROM c JOIN cte_rf_mid m ON c.k = m.k
+optimized_plan:
+Sequence(Sequence)
+├── MaterializedCTE
+│   ├── cte_name: __materialized_cte_0_c
+│   ├── ref_count: 2
+│   ├── channel_size: None
+│   ├── runtime filters: [#2: union of [#0, #1] -> cte_rf_fact.k (#0)]
+│   └── Aggregate(Final)
+│       ├── group items: [cte_rf_fact.k (#0) AS (#0)]
+│       ├── aggregate functions: [sum(cte_rf_fact.v (#1)) AS (#2)]
+│       └── Aggregate(Partial)
+│           ├── group items: [cte_rf_fact.k (#0) AS (#0)]
+│           ├── aggregate functions: [sum(cte_rf_fact.v (#1)) AS (#2)]
+│           └── Scan
+│               ├── table: default.cte_rf_fact (#0)
+│               ├── filters: []
+│               ├── order by: []
+│               ├── limit: NONE
+│               └── runtime filters: [#2: cte_rf_fact.k (#0)]
+└── UnionAll
+    ├── output: [sum(s) (#13)]
+    ├── left: [sum(s) (#7)]
+    ├── right: [sum(s) (#12)]
+    ├── cte_scan_names: []
+    ├── logical_recursive_cte_id: None
+    ├── Aggregate(Final)
+    │   ├── group items: []
+    │   ├── aggregate functions: [sum(sum(v) (#5)) AS (#7)]
+    │   └── Aggregate(Partial)
+    │       ├── group items: []
+    │       ├── aggregate functions: [sum(sum(v) (#5)) AS (#7)]
+    │       └── EvalScalar
+    │           ├── scalars: [sum(v) (#5) AS (#5), cte_rf_fact.k (#3) AS (#14), cte_rf_dim.k (#6) AS (#15)]
+    │           └── Join(Inner)
+    │               ├── build keys: [cte_rf_dim.k (#6)]
+    │               ├── probe keys: [cte_rf_fact.k (#3)]
+    │               ├── other filters: []
+    │               ├── runtime filters: [#0: cte_rf_dim.k (#6) -> cte_rf_fact.k (#3)]
+    │               ├── Scan
+    │               │   ├── table: default.cte_rf_dim (#2)
+    │               │   ├── filters: []
+    │               │   ├── order by: []
+    │               │   └── limit: NONE
+    │               └── MaterializedCTERef
+    │                   ├── cte_name: __materialized_cte_0_c
+    │                   ├── output columns: [cte_rf_fact.k (#3), sum(v) (#5)]
+    │                   ├── column mapping: [cte_rf_fact.k (#3) -> cte_rf_fact.k (#0), sum(v) (#5) -> sum(v) (#2)]
+    │                   └── runtime filters: [#0: cte_rf_fact.k (#3)]
+    └── Aggregate(Final)
+        ├── group items: []
+        ├── aggregate functions: [sum(sum(v) (#10)) AS (#12)]
+        └── Aggregate(Partial)
+            ├── group items: []
+            ├── aggregate functions: [sum(sum(v) (#10)) AS (#12)]
+            └── EvalScalar
+                ├── scalars: [sum(v) (#10) AS (#10), cte_rf_fact.k (#8) AS (#16), cte_rf_mid.k (#11) AS (#17)]
+                └── Join(Inner)
+                    ├── build keys: [cte_rf_mid.k (#11)]
+                    ├── probe keys: [cte_rf_fact.k (#8)]
+                    ├── other filters: []
+                    ├── runtime filters: [#1: cte_rf_mid.k (#11) -> cte_rf_fact.k (#8)]
+                    ├── Scan
+                    │   ├── table: default.cte_rf_mid (#4)
+                    │   ├── filters: []
+                    │   ├── order by: []
+                    │   └── limit: NONE
+                    └── MaterializedCTERef
+                        ├── cte_name: __materialized_cte_0_c
+                        ├── output columns: [cte_rf_fact.k (#8), sum(v) (#10)]
+                        ├── column mapping: [cte_rf_fact.k (#8) -> cte_rf_fact.k (#0), sum(v) (#10) -> sum(v) (#2)]
+                        └── runtime filters: [#1: cte_rf_fact.k (#8)]
+
+
+=== superset_source_for_dependent_build ===
+description: The second IN joins its consumer with a build side that reads the first consumer. The first IN's filter holds every key of that build side, so it replaces it as a source.
+sql: WITH c AS (SELECT f1.k FROM cte_rf_fact f1 JOIN cte_rf_fact2 f2 ON f1.k = f2.k AND f1.v <> f2.v)
+SELECT count(*) FROM cte_rf_dim d
+WHERE d.k IN (SELECT k FROM c)
+  AND d.k IN (SELECT m.k FROM cte_rf_mid m, c WHERE m.k = c.k)
+optimized_plan:
+Sequence(Sequence)
+├── MaterializedCTE
+│   ├── cte_name: __materialized_cte_0_c
+│   ├── ref_count: 2
+│   ├── channel_size: None
+│   ├── runtime filters: [#3: union of [#2] -> cte_rf_fact.k (#0)]
+│   └── EvalScalar
+│       ├── scalars: [cte_rf_fact.k (#0) AS (#0), cte_rf_fact2.k (#2) AS (#17), cte_rf_fact.v (#1) AS (#18), cte_rf_fact2.v (#3) AS (#19)]
+│       └── Join(Inner)
+│           ├── build keys: [cte_rf_fact2.k (#2)]
+│           ├── probe keys: [cte_rf_fact.k (#0)]
+│           ├── other filters: [noteq(cte_rf_fact.v (#1), cte_rf_fact2.v (#3))]
+│           ├── runtime filters: [#4: cte_rf_fact2.k (#2) -> cte_rf_fact.k (#0)]
+│           ├── Scan
+│           │   ├── table: default.cte_rf_fact2 (#1)
+│           │   ├── filters: []
+│           │   ├── order by: []
+│           │   ├── limit: NONE
+│           │   └── runtime filters: [#3: cte_rf_fact2.k (#2)]
+│           └── Scan
+│               ├── table: default.cte_rf_fact (#0)
+│               ├── filters: []
+│               ├── order by: []
+│               ├── limit: NONE
+│               └── runtime filters: [#3: cte_rf_fact.k (#0), #4: cte_rf_fact.k (#0)]
+└── Aggregate(Final)
+    ├── group items: []
+    ├── aggregate functions: [count() AS (#14)]
+    └── Aggregate(Partial)
+        ├── group items: []
+        ├── aggregate functions: [count() AS (#14)]
+        └── Join(RightSemi)
+            ├── build keys: [cte_rf_dim.k (#4)]
+            ├── probe keys: [cte_rf_mid.k (#9)]
+            ├── other filters: []
+            ├── runtime filters: [#0: cte_rf_dim.k (#4) -> cte_rf_mid.k (#9)]
+            ├── Join(RightSemi)
+            │   ├── build keys: [cte_rf_dim.k (#4)]
+            │   ├── probe keys: [cte_rf_fact.k (#5)]
+            │   ├── other filters: []
+            │   ├── runtime filters: [#2: cte_rf_dim.k (#4) -> cte_rf_fact.k (#5)]
+            │   ├── Scan
+            │   │   ├── table: default.cte_rf_dim (#2)
+            │   │   ├── filters: []
+            │   │   ├── order by: []
+            │   │   └── limit: NONE
+            │   └── MaterializedCTERef
+            │       ├── cte_name: __materialized_cte_0_c
+            │       ├── output columns: [cte_rf_fact.k (#5)]
+            │       ├── column mapping: [cte_rf_fact.k (#5) -> cte_rf_fact.k (#0)]
+            │       └── runtime filters: [#2: cte_rf_fact.k (#5)]
+            └── EvalScalar
+                ├── scalars: [cte_rf_mid.k (#9) AS (#9), cte_rf_fact.k (#10) AS (#20)]
+                └── Join(Inner)
+                    ├── build keys: [cte_rf_mid.k (#9)]
+                    ├── probe keys: [cte_rf_fact.k (#10)]
+                    ├── other filters: []
+                    ├── runtime filters: [#1: cte_rf_mid.k (#9) -> cte_rf_fact.k (#10)]
+                    ├── Scan
+                    │   ├── table: default.cte_rf_mid (#5)
+                    │   ├── filters: []
+                    │   ├── order by: []
+                    │   ├── limit: NONE
+                    │   └── runtime filters: [#0: cte_rf_mid.k (#9)]
+                    └── MaterializedCTERef
+                        ├── cte_name: __materialized_cte_0_c
+                        ├── output columns: [cte_rf_fact.k (#10)]
+                        ├── column mapping: [cte_rf_fact.k (#10) -> cte_rf_fact.k (#0)]
+                        └── runtime filters: [#0: cte_rf_fact.k (#10), #1: cte_rf_fact.k (#10)]
+
+
+=== producer_union_all ===
+description: The producer filter is pushed through UNION ALL inside the producer to both scans.
+sql: WITH c AS (SELECT k, v FROM cte_rf_fact UNION ALL SELECT k, v FROM cte_rf_fact2)
+SELECT sum(c.v) FROM c JOIN cte_rf_dim d ON c.k = d.k
+UNION ALL
+SELECT sum(c.v) FROM c JOIN cte_rf_mid m ON c.k = m.k
+optimized_plan:
+Sequence(Sequence)
+├── MaterializedCTE
+│   ├── cte_name: __materialized_cte_0_c
+│   ├── ref_count: 2
+│   ├── channel_size: None
+│   ├── runtime filters: [#2: union of [#0, #1] -> k (#4)]
+│   └── UnionAll
+│       ├── output: [k (#4), v (#5)]
+│       ├── left: [cte_rf_fact.k (#0), cte_rf_fact.v (#1)]
+│       ├── right: [cte_rf_fact2.k (#2), cte_rf_fact2.v (#3)]
+│       ├── cte_scan_names: []
+│       ├── logical_recursive_cte_id: None
+│       ├── Scan
+│       │   ├── table: default.cte_rf_fact (#0)
+│       │   ├── filters: []
+│       │   ├── order by: []
+│       │   ├── limit: NONE
+│       │   └── runtime filters: [#2: cte_rf_fact.k (#0)]
+│       └── Scan
+│           ├── table: default.cte_rf_fact2 (#1)
+│           ├── filters: []
+│           ├── order by: []
+│           ├── limit: NONE
+│           └── runtime filters: [#2: cte_rf_fact2.k (#2)]
+└── UnionAll
+    ├── output: [sum(c.v) (#22)]
+    ├── left: [sum(c.v) (#13)]
+    ├── right: [sum(c.v) (#21)]
+    ├── cte_scan_names: []
+    ├── logical_recursive_cte_id: None
+    ├── Aggregate(Final)
+    │   ├── group items: []
+    │   ├── aggregate functions: [sum(v (#11)) AS (#13)]
+    │   └── Aggregate(Partial)
+    │       ├── group items: []
+    │       ├── aggregate functions: [sum(v (#11)) AS (#13)]
+    │       └── EvalScalar
+    │           ├── scalars: [v (#11) AS (#11), k (#10) AS (#23), cte_rf_dim.k (#12) AS (#24)]
+    │           └── Join(Inner)
+    │               ├── build keys: [cte_rf_dim.k (#12)]
+    │               ├── probe keys: [k (#10)]
+    │               ├── other filters: []
+    │               ├── runtime filters: [#0: cte_rf_dim.k (#12) -> k (#10)]
+    │               ├── Scan
+    │               │   ├── table: default.cte_rf_dim (#4)
+    │               │   ├── filters: []
+    │               │   ├── order by: []
+    │               │   └── limit: NONE
+    │               └── MaterializedCTERef
+    │                   ├── cte_name: __materialized_cte_0_c
+    │                   ├── output columns: [k (#10), v (#11)]
+    │                   ├── column mapping: [k (#10) -> k (#4), v (#11) -> v (#5)]
+    │                   └── runtime filters: [#0: k (#10)]
+    └── Aggregate(Final)
+        ├── group items: []
+        ├── aggregate functions: [sum(v (#19)) AS (#21)]
+        └── Aggregate(Partial)
+            ├── group items: []
+            ├── aggregate functions: [sum(v (#19)) AS (#21)]
+            └── EvalScalar
+                ├── scalars: [v (#19) AS (#19), k (#18) AS (#25), cte_rf_mid.k (#20) AS (#26)]
+                └── Join(Inner)
+                    ├── build keys: [cte_rf_mid.k (#20)]
+                    ├── probe keys: [k (#18)]
+                    ├── other filters: []
+                    ├── runtime filters: [#1: cte_rf_mid.k (#20) -> k (#18)]
+                    ├── Scan
+                    │   ├── table: default.cte_rf_mid (#7)
+                    │   ├── filters: []
+                    │   ├── order by: []
+                    │   └── limit: NONE
+                    └── MaterializedCTERef
+                        ├── cte_name: __materialized_cte_0_c
+                        ├── output columns: [k (#18), v (#19)]
+                        ├── column mapping: [k (#18) -> k (#4), v (#19) -> v (#5)]
+                        └── runtime filters: [#1: k (#18)]
+
+
+=== uncovered_consumer ===
+description: One consumer is not below a join on the key, so the producer keeps every row.
+sql: WITH c AS (SELECT k, sum(v) AS s FROM cte_rf_fact GROUP BY k)
+SELECT count(*) FROM c
+UNION ALL
+SELECT sum(s) FROM c JOIN cte_rf_dim d ON c.k = d.k
+optimized_plan:
+Sequence(Sequence)
+├── MaterializedCTE
+│   ├── cte_name: __materialized_cte_0_c
+│   ├── ref_count: 2
+│   ├── channel_size: None
+│   └── Aggregate(Final)
+│       ├── group items: [cte_rf_fact.k (#0) AS (#0)]
+│       ├── aggregate functions: [sum(cte_rf_fact.v (#1)) AS (#2)]
+│       └── Aggregate(Partial)
+│           ├── group items: [cte_rf_fact.k (#0) AS (#0)]
+│           ├── aggregate functions: [sum(cte_rf_fact.v (#1)) AS (#2)]
+│           └── Scan
+│               ├── table: default.cte_rf_fact (#0)
+│               ├── filters: []
+│               ├── order by: []
+│               └── limit: NONE
+└── UnionAll
+    ├── output: [COUNT(*) (#12)]
+    ├── left: [CAST(COUNT(*) (#6) AS Int64 NULL)]
+    ├── right: [sum(s) (#11)]
+    ├── cte_scan_names: []
+    ├── logical_recursive_cte_id: None
+    ├── Aggregate(Final)
+    │   ├── group items: []
+    │   ├── aggregate functions: [count() AS (#6)]
+    │   └── Aggregate(Partial)
+    │       ├── group items: []
+    │       ├── aggregate functions: [count() AS (#6)]
+    │       └── MaterializedCTERef
+    │           ├── cte_name: __materialized_cte_0_c
+    │           ├── output columns: [cte_rf_fact.k (#3), sum(v) (#5)]
+    │           └── column mapping: [cte_rf_fact.k (#3) -> cte_rf_fact.k (#0), sum(v) (#5) -> sum(v) (#2)]
+    └── Aggregate(Final)
+        ├── group items: []
+        ├── aggregate functions: [sum(sum(v) (#9)) AS (#11)]
+        └── Aggregate(Partial)
+            ├── group items: []
+            ├── aggregate functions: [sum(sum(v) (#9)) AS (#11)]
+            └── EvalScalar
+                ├── scalars: [sum(v) (#9) AS (#9), cte_rf_fact.k (#7) AS (#13), cte_rf_dim.k (#10) AS (#14)]
+                └── Join(Inner)
+                    ├── build keys: [cte_rf_dim.k (#10)]
+                    ├── probe keys: [cte_rf_fact.k (#7)]
+                    ├── other filters: []
+                    ├── runtime filters: [#0: cte_rf_dim.k (#10) -> cte_rf_fact.k (#7)]
+                    ├── Scan
+                    │   ├── table: default.cte_rf_dim (#3)
+                    │   ├── filters: []
+                    │   ├── order by: []
+                    │   └── limit: NONE
+                    └── MaterializedCTERef
+                        ├── cte_name: __materialized_cte_0_c
+                        ├── output columns: [cte_rf_fact.k (#7), sum(v) (#9)]
+                        ├── column mapping: [cte_rf_fact.k (#7) -> cte_rf_fact.k (#0), sum(v) (#9) -> sum(v) (#2)]
+                        └── runtime filters: [#0: cte_rf_fact.k (#7)]
+
+
+=== source_reads_the_producer ===
+description: The only join covering a consumer builds from the other consumer, so the producer would wait for itself. No producer filter is planned.
+sql: WITH c AS (SELECT k, sum(v) AS s FROM cte_rf_fact GROUP BY k)
+SELECT count(*) FROM c c1 JOIN c c2 ON c1.k = c2.k
+optimized_plan:
+Sequence(Sequence)
+├── MaterializedCTE
+│   ├── cte_name: __materialized_cte_0_c
+│   ├── ref_count: 2
+│   ├── channel_size: None
+│   └── Aggregate(Final)
+│       ├── group items: [cte_rf_fact.k (#0) AS (#0)]
+│       ├── aggregate functions: [sum(cte_rf_fact.v (#1)) AS (#2)]
+│       └── Aggregate(Partial)
+│           ├── group items: [cte_rf_fact.k (#0) AS (#0)]
+│           ├── aggregate functions: [sum(cte_rf_fact.v (#1)) AS (#2)]
+│           └── Scan
+│               ├── table: default.cte_rf_fact (#0)
+│               ├── filters: []
+│               ├── order by: []
+│               └── limit: NONE
+└── Aggregate(Final)
+    ├── group items: []
+    ├── aggregate functions: [count() AS (#9)]
+    └── Aggregate(Partial)
+        ├── group items: []
+        ├── aggregate functions: [count() AS (#9)]
+        └── Join(Inner)
+            ├── build keys: [cte_rf_fact.k (#6)]
+            ├── probe keys: [cte_rf_fact.k (#3)]
+            ├── other filters: []
+            ├── runtime filters: [#0: cte_rf_fact.k (#6) -> cte_rf_fact.k (#3)]
+            ├── MaterializedCTERef
+            │   ├── cte_name: __materialized_cte_0_c
+            │   ├── output columns: [cte_rf_fact.k (#6), sum(v) (#8)]
+            │   └── column mapping: [cte_rf_fact.k (#6) -> cte_rf_fact.k (#0), sum(v) (#8) -> sum(v) (#2)]
+            └── MaterializedCTERef
+                ├── cte_name: __materialized_cte_0_c
+                ├── output columns: [cte_rf_fact.k (#3), sum(v) (#5)]
+                ├── column mapping: [cte_rf_fact.k (#3) -> cte_rf_fact.k (#0), sum(v) (#5) -> sum(v) (#2)]
+                └── runtime filters: [#0: cte_rf_fact.k (#3)]
+
+
+=== setting_disabled ===
+description: enable_materialized_cte_runtime_filter = 0 keeps the consumer filters out of the plan.
+sql: WITH c AS (SELECT k, sum(v) AS s FROM cte_rf_fact GROUP BY k)
+SELECT sum(s) FROM c JOIN cte_rf_dim d ON c.k = d.k
+UNION ALL
+SELECT sum(s) FROM c JOIN cte_rf_mid m ON c.k = m.k
+optimized_plan:
+Sequence(Sequence)
+├── MaterializedCTE
+│   ├── cte_name: __materialized_cte_0_c
+│   ├── ref_count: 2
+│   ├── channel_size: None
+│   └── Aggregate(Final)
+│       ├── group items: [cte_rf_fact.k (#0) AS (#0)]
+│       ├── aggregate functions: [sum(cte_rf_fact.v (#1)) AS (#2)]
+│       └── Aggregate(Partial)
+│           ├── group items: [cte_rf_fact.k (#0) AS (#0)]
+│           ├── aggregate functions: [sum(cte_rf_fact.v (#1)) AS (#2)]
+│           └── Scan
+│               ├── table: default.cte_rf_fact (#0)
+│               ├── filters: []
+│               ├── order by: []
+│               └── limit: NONE
+└── UnionAll
+    ├── output: [sum(s) (#13)]
+    ├── left: [sum(s) (#7)]
+    ├── right: [sum(s) (#12)]
+    ├── cte_scan_names: []
+    ├── logical_recursive_cte_id: None
+    ├── Aggregate(Final)
+    │   ├── group items: []
+    │   ├── aggregate functions: [sum(sum(v) (#5)) AS (#7)]
+    │   └── Aggregate(Partial)
+    │       ├── group items: []
+    │       ├── aggregate functions: [sum(sum(v) (#5)) AS (#7)]
+    │       └── EvalScalar
+    │           ├── scalars: [sum(v) (#5) AS (#5), cte_rf_fact.k (#3) AS (#14), cte_rf_dim.k (#6) AS (#15)]
+    │           └── Join(Inner)
+    │               ├── build keys: [cte_rf_dim.k (#6)]
+    │               ├── probe keys: [cte_rf_fact.k (#3)]
+    │               ├── other filters: []
+    │               ├── runtime filters: [#0: cte_rf_dim.k (#6) -> cte_rf_fact.k (#3)]
+    │               ├── Scan
+    │               │   ├── table: default.cte_rf_dim (#2)
+    │               │   ├── filters: []
+    │               │   ├── order by: []
+    │               │   └── limit: NONE
+    │               └── MaterializedCTERef
+    │                   ├── cte_name: __materialized_cte_0_c
+    │                   ├── output columns: [cte_rf_fact.k (#3), sum(v) (#5)]
+    │                   └── column mapping: [cte_rf_fact.k (#3) -> cte_rf_fact.k (#0), sum(v) (#5) -> sum(v) (#2)]
+    └── Aggregate(Final)
+        ├── group items: []
+        ├── aggregate functions: [sum(sum(v) (#10)) AS (#12)]
+        └── Aggregate(Partial)
+            ├── group items: []
+            ├── aggregate functions: [sum(sum(v) (#10)) AS (#12)]
+            └── EvalScalar
+                ├── scalars: [sum(v) (#10) AS (#10), cte_rf_fact.k (#8) AS (#16), cte_rf_mid.k (#11) AS (#17)]
+                └── Join(Inner)
+                    ├── build keys: [cte_rf_mid.k (#11)]
+                    ├── probe keys: [cte_rf_fact.k (#8)]
+                    ├── other filters: []
+                    ├── runtime filters: [#1: cte_rf_mid.k (#11) -> cte_rf_fact.k (#8)]
+                    ├── Scan
+                    │   ├── table: default.cte_rf_mid (#4)
+                    │   ├── filters: []
+                    │   ├── order by: []
+                    │   └── limit: NONE
+                    └── MaterializedCTERef
+                        ├── cte_name: __materialized_cte_0_c
+                        ├── output columns: [cte_rf_fact.k (#8), sum(v) (#10)]
+                        └── column mapping: [cte_rf_fact.k (#8) -> cte_rf_fact.k (#0), sum(v) (#10) -> sum(v) (#2)]
+
+

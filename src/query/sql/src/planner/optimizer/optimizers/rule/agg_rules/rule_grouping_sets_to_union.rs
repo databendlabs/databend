@@ -161,6 +161,7 @@ impl Rule for RuleGroupingSetsToUnion {
                     def: agg_input.clone(),
                     column_mapping,
                     stat_info: None,
+                    runtime_filters: vec![],
                 });
 
                 for set in &grouping_sets.sets {

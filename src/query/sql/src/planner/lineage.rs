@@ -1999,6 +1999,7 @@ mod tests {
             def,
             column_mapping: HashMap::from([(consumer_x, producer_x)]),
             stat_info: None,
+            runtime_filters: vec![],
         }));
         let query = query_plan(metadata.clone(), s_expr, vec![binding(
             consumer_x, "x", None,

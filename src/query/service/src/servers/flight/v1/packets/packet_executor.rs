@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::physical_plans::PhysicalCteRuntimeFilter;
 use crate::servers::flight::v1::packets::QueryFragment;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QueryFragments {
     pub query_id: String,
     pub fragments: Vec<QueryFragment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cte_runtime_filters: Vec<PhysicalCteRuntimeFilter>,
 }

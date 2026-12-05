@@ -16,4 +16,6 @@ mod builder;
 mod types;
 
 pub use builder::build_runtime_filter;
+pub use builder::collect_scan_runtime_filters;
+pub use builder::resolve_scan_targets;
 pub use types::*;

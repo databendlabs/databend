@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
@@ -88,16 +89,22 @@ pub fn supported_join_type_for_runtime_filter(join_type: &JoinType) -> bool {
 /// * `join` - Join plan
 /// * `s_expr` - PExpr for the join
 /// * `build_keys` - Build side keys, cast to the common type of each equi condition
+/// * `cte_sources` - Planned filters that a materialized CTE producer filter
+///   needs, built even if no scan of the probe side receives them
+/// * `distributed` - Whether the query runs on several nodes
 ///
 /// # Returns
-/// Collection of runtime filters to be applied
+/// The runtime filters to be applied, and the planned id and filter of each
+/// one in `cte_sources` whose keys are complete on every node that runs it.
 pub async fn build_runtime_filter(
     ctx: Arc<dyn TableContext>,
     metadata: &MetadataRef,
     join: &Join,
     s_expr: &PExpr,
     build_keys: &[RemoteExpr],
-) -> Result<PhysicalRuntimeFilters> {
+    cte_sources: &HashSet<usize>,
+    distributed: bool,
+) -> Result<(PhysicalRuntimeFilters, Vec<(usize, PhysicalRuntimeFilter)>)> {
     if join.runtime_filters.is_empty() || !ctx.get_settings().get_enable_join_runtime_filter()? {
         return Ok(Default::default());
     }
@@ -119,6 +126,9 @@ pub async fn build_runtime_filter(
     }) {
         return Ok(Default::default());
     }
+    // A producer filter applies on every node that runs the join. A local
+    // build in a distributed plan holds only this node's share of the keys.
+    let complete_keys = !distributed || build_side_data_distribution.is_some();
 
     let func_ctx = ctx.get_function_context()?;
     // Only scans below the probe side may wait for the filters of this join.
@@ -126,6 +136,7 @@ pub async fn build_runtime_filter(
     collect_scan_runtime_filters(s_expr.probe_side_child(), &mut scan_targets);
 
     let mut filters = Vec::new();
+    let mut cte_source_filters = Vec::new();
     for runtime_filter in join.runtime_filters.iter() {
         let Some(index) = join.equi_conditions.iter().position(|condition| {
             !condition.is_null_equal
@@ -134,32 +145,17 @@ pub async fn build_runtime_filter(
         }) else {
             continue;
         };
-        let Some(targets) = scan_targets.get(&runtime_filter.id) else {
-            continue;
-        };
+        let is_cte_source = complete_keys && cte_sources.contains(&runtime_filter.id);
+        let targets = scan_targets
+            .get(&runtime_filter.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
 
         let build_key = &build_keys[index];
         let target_type = build_key.as_expr(&BUILTIN_FUNCTIONS).data_type().clone();
-        let mut probe_targets = Vec::new();
-        // The scan-side key of each kept target, in the order of `probe_targets`.
-        let mut probe_target_keys = Vec::new();
-        for (scan_probe_key, scan_id) in targets {
-            let Some(probe_key) = resolve_runtime_filter_probe_expr(metadata, scan_probe_key)?
-            else {
-                continue;
-            };
-            let Some(probe_key) =
-                normalize_probe_target(&probe_key.as_remote_expr(), &target_type, &func_ctx)?
-            else {
-                continue;
-            };
-            if supported_probe_key_for_runtime_filter(&probe_key, &func_ctx)
-                && push_unique_target(&mut probe_targets, probe_key, *scan_id)
-            {
-                probe_target_keys.push((scan_probe_key, *scan_id));
-            }
-        }
-        if probe_targets.is_empty() {
+        let (probe_targets, probe_target_keys) =
+            resolve_scan_targets(metadata, targets, &target_type, &func_ctx)?;
+        if probe_targets.is_empty() && !is_cte_source {
             continue;
         }
 
@@ -178,7 +174,7 @@ pub async fn build_runtime_filter(
         let probe_table_rows = get_table_rows(ctx.clone(), metadata, probe_table_index).await?;
         let data_type = target_type.remove_nullable();
         let id = metadata.write().next_runtime_filter_id();
-        filters.push(PhysicalRuntimeFilter {
+        let filter = PhysicalRuntimeFilter {
             id,
             build_key: build_key.clone(),
             probe_targets,
@@ -187,15 +183,51 @@ pub async fn build_runtime_filter(
             enable_bloom_runtime_filter: is_type_supported_for_bloom_filter(&data_type),
             enable_inlist_runtime_filter: true,
             enable_min_max_runtime_filter: is_type_supported_for_min_max_filter(&data_type),
-        });
+        };
+        if is_cte_source {
+            cte_source_filters.push((runtime_filter.id, filter.clone()));
+        }
+        filters.push(filter);
     }
 
-    Ok(PhysicalRuntimeFilters { filters })
+    Ok((PhysicalRuntimeFilters { filters }, cte_source_filters))
+}
+
+/// Probe expressions of a runtime filter, with the id of the scan that applies each.
+pub type ProbeTargets = Vec<(RemoteExpr<String>, usize)>;
+
+/// Resolves the scan targets of one filter to the probe expressions the
+/// scans evaluate, cast to `target_type`. Returns the kept targets, and the
+/// scan-side key of each in the same order.
+pub fn resolve_scan_targets<'a>(
+    metadata: &MetadataRef,
+    targets: &'a [(ScalarExpr, usize)],
+    target_type: &DataType,
+    func_ctx: &FunctionContext,
+) -> Result<(ProbeTargets, Vec<(&'a ScalarExpr, usize)>)> {
+    let mut probe_targets = Vec::new();
+    let mut probe_target_keys = Vec::new();
+    for (scan_probe_key, scan_id) in targets {
+        let Some(probe_key) = resolve_runtime_filter_probe_expr(metadata, scan_probe_key)? else {
+            continue;
+        };
+        let Some(probe_key) =
+            normalize_probe_target(&probe_key.as_remote_expr(), target_type, func_ctx)?
+        else {
+            continue;
+        };
+        if supported_probe_key_for_runtime_filter(&probe_key, func_ctx)
+            && push_unique_target(&mut probe_targets, probe_key, *scan_id)
+        {
+            probe_target_keys.push((scan_probe_key, *scan_id));
+        }
+    }
+    Ok((probe_targets, probe_target_keys))
 }
 
 /// Collect the runtime filters that reached scans, as (probe key, scan id) per filter.
 #[recursive::recursive]
-fn collect_scan_runtime_filters(
+pub fn collect_scan_runtime_filters(
     s_expr: &PExpr,
     targets: &mut HashMap<usize, Vec<(ScalarExpr, usize)>>,
 ) {
