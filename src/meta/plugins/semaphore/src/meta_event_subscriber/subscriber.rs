@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use databend_meta_client::ClientHandle;
+use databend_meta_client::runtime_api::SpawnApi;
 use databend_meta_client::types::protobuf::WatchRequest;
 use databend_meta_client::types::protobuf::WatchResponse;
 use databend_meta_runtime::DatabendRuntime;
@@ -28,6 +29,8 @@ use futures::TryStreamExt;
 use log::error;
 use log::info;
 use log::warn;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tonic::Status;
 
 use crate::errors::ConnectionClosed;
@@ -47,9 +50,38 @@ pub(crate) struct MetaEventSubscriber {
 
     /// Contains descriptive information about the context of this watcher.
     pub(crate) watcher_name: String,
+
+    /// Notified once meta-service has registered the watch, which from then on receives every
+    /// change. Meta-service registers a watch before it returns the watch stream.
+    pub(crate) watch_registered_tx: Option<oneshot::Sender<()>>,
 }
 
 impl MetaEventSubscriber {
+    /// Spawns a task that watches the key range `[left, right)` of a semaphore queue and feeds
+    /// every change to `processor`, until `cancel` is ready or the watch fails.
+    pub(crate) fn spawn(
+        meta_client: Arc<ClientHandle<DatabendRuntime>>,
+        (left, right): (String, String),
+        permit_ttl: Duration,
+        processor: Processor,
+        watch_registered_tx: Option<oneshot::Sender<()>>,
+        cancel: oneshot::Receiver<()>,
+        task_name: impl ToString,
+    ) -> JoinHandle<()> {
+        let subscriber = MetaEventSubscriber {
+            left,
+            right,
+            meta_client,
+            permit_ttl,
+            watcher_name: processor.watcher_name.clone(),
+            processor,
+            watch_registered_tx,
+        };
+
+        let fu = subscriber.subscribe_kv_changes(cancel.map(|_| ()));
+        DatabendRuntime::spawn(fu, Some(task_name.to_string()))
+    }
+
     /// Subscribe to the key-value changes in the interested range, feed them into local queue and generate [`SemaphoreEvent`]
     pub(crate) async fn subscribe_kv_changes(
         self,
@@ -69,6 +101,10 @@ impl MetaEventSubscriber {
         let mut c = std::pin::pin!(cancel);
 
         let strm = self.new_watch_stream("subscriber").await?;
+
+        if let Some(tx) = self.watch_registered_tx.take() {
+            tx.send(()).ok();
+        }
 
         let res = self.process_meta_event_loop(strm, c.as_mut()).await;
         match res {

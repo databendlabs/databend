@@ -148,7 +148,8 @@ impl MetaStore {
         let name = format!("Semaphore-{prefix}-{id}");
 
         // A failed attempt is retried after this delay, doubled after each failure in a row: an
-        // attempt can fail as soon as it starts, such as while no meta node serves its watch.
+        // attempt can fail as soon as it starts, such as when meta-service cannot insert its
+        // permit entry, or removes the entry before it is acquired.
         let mut retry_delay = Duration::from_millis(100);
 
         let mut ith = 0;
