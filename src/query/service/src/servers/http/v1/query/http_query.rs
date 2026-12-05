@@ -773,7 +773,7 @@ impl HttpQuery {
                 arrow_result_version,
                 arrow_features,
             }),
-            last_session_conf: None,
+            sent_session: Default::default(),
             txn_saved: false,
         }));
 
@@ -808,7 +808,7 @@ impl HttpQuery {
     pub async fn get_response_page(&self, page_no: usize) -> Result<HttpQueryResponseInternal> {
         let data = Some(self.get_page(page_no).await?);
         let state = self.get_state();
-        let session = self.get_response_session().await?;
+        let session = self.get_response_session(page_no).await?;
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -841,7 +841,7 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_response_session(&self) -> Result<Option<HttpSessionConf>> {
+    async fn get_response_session(&self, page_no: usize) -> Result<Option<HttpSessionConf>> {
         // reply the updated session state, includes:
         // - current_database: updated by USE XXX;
         // - role: updated by SET ROLE;
@@ -893,12 +893,7 @@ impl HttpQuery {
 
             internal: Some(internal),
         };
-        let session = if executor.last_session_conf.as_ref() == Some(&session) {
-            None
-        } else {
-            executor.last_session_conf = Some(session.clone());
-            Some(session)
-        };
+        let session = executor.sent_session.reply(page_no, session);
         executor.save_active_txn();
         Ok(session)
     }
@@ -1156,7 +1151,10 @@ mod tests {
 
     use super::CloseReason;
     use super::Duration;
+    use super::ErrorCode;
+    use super::ExecuteState;
     use super::ExecuteStateKind;
+    use super::Executor;
     use super::HttpQuery;
     use super::HttpQueryContext;
     use super::HttpQueryManager;
@@ -1166,6 +1164,7 @@ mod tests {
     use crate::servers::http::error::HttpErrorCode;
     use crate::servers::http::middleware::EndpointKind;
     use crate::servers::http::middleware::HTTPSessionMiddleware;
+    use crate::sessions::TableContextTableAccess;
     use crate::test_kits::TestFixture;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1211,6 +1210,81 @@ mod tests {
             assert_eq!(finalized.state.state, ExecuteStateKind::Succeeded);
             assert!(finalized.session.is_none());
             assert!(HttpQueryManager::instance().get_txn(&query.id).is_none());
+            Ok(())
+        }
+
+        let _fixture = TestFixture::setup().await?;
+        let endpoint = run
+            .with(HTTPSessionMiddleware::create(
+                HttpHandlerKind::Query,
+                EndpointKind::StartQuery,
+            ))
+            .with(CookieJarManager::new());
+        let response = endpoint
+            .call(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/v1/query".parse()?)
+                    .typed_header(Authorization::basic("root", ""))
+                    .finish(),
+            )
+            .await?;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_closed_while_starting_does_not_execute() -> anyhow::Result<()> {
+        #[poem::handler]
+        async fn run(ctx: &HttpQueryContext) -> poem::Result<()> {
+            let sql = "CREATE TABLE t_closed_while_starting(a INT)";
+            let req: HttpQueryRequest =
+                serde_json::from_value(serde_json::json!({ "sql": sql })).unwrap();
+            let query = HttpQuery::try_create(ctx, &req, None, None)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+
+            // Take what start_query hands to its worker.
+            let (sender, query_ctx) = {
+                let state = &mut query.execute_state.lock().state;
+                let ExecuteState::Starting(starting) = state else {
+                    unreachable!("a new query is Starting");
+                };
+                (starting.sender.take().unwrap(), starting.ctx.clone())
+            };
+            // Cancel, final or timeout closes the query while the worker plans it.
+            Executor::stop(
+                &query.execute_state,
+                Err::<(), _>(ErrorCode::AbortedQuery("canceled by client")),
+            );
+            ExecuteState::try_start_query(
+                query.execute_state.clone(),
+                sql.to_string(),
+                None,
+                query_ctx.get_current_session(),
+                query_ctx.clone(),
+                None,
+                None,
+                sender,
+            )
+            .await
+            .ok();
+
+            let state = query.get_response_state_only().state;
+            assert_eq!(state.state, ExecuteStateKind::Failed);
+            let catalog = query_ctx
+                .get_catalog("default")
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+            let created = catalog
+                .get_table(
+                    &query_ctx.get_tenant(),
+                    "default",
+                    "t_closed_while_starting",
+                )
+                .await
+                .is_ok();
+            assert!(!created, "a query closed while Starting must not execute");
             Ok(())
         }
 
