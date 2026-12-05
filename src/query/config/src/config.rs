@@ -208,7 +208,8 @@ pub enum Commands {
 
 impl Default for Config {
     fn default() -> Self {
-        InnerConfig::default().into_config()
+        // Use the merge defaults, not the effective values reported by `into_config()`.
+        InnerConfig::default().into()
     }
 }
 
@@ -3168,7 +3169,8 @@ pub struct CacheConfig {
 
     /// The meta-service data that this node watches, to read it from a local copy: names of
     /// [`MetaServiceCache`], such as `["user", "setting"]` in a config file or
-    /// `--cache-meta-service-caches user,setting`. Empty by default.
+    /// `--cache-meta-service-caches user,setting`. Defaults to `cluster_node` and `setting`.
+    /// Set `meta_service_caches = []` in the config file to disable the default watches.
     ///
     /// A watched copy may lag a change by the watch delay, a change made through this node
     /// included. Only the meta-service leader serves the watches: a copy can miss changes for up
@@ -3182,7 +3184,7 @@ pub struct CacheConfig {
         value_enum,
         value_delimiter = ','
     )]
-    pub meta_service_caches: Vec<MetaServiceCache>,
+    pub meta_service_caches: Option<Vec<MetaServiceCache>>,
 
     /// Enable table meta cache. Default is enabled. Set it to false to disable all the table meta caches
     #[clap(long = "cache-enable-table-meta-cache", default_value = "true")]
@@ -3615,7 +3617,9 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             meta_service_ownership_cache: false,
-            meta_service_caches: vec![],
+            // serfig skips default-valued fields when merging sources. Keep omission distinct
+            // from both an explicit default list and an explicit empty list.
+            meta_service_caches: None,
             enable_table_meta_cache: true,
             table_meta_snapshot_count: 256,
             table_meta_segment_bytes: 1073741824,
@@ -3671,10 +3675,17 @@ impl Default for CacheConfig {
 }
 
 impl CacheConfig {
+    /// The effective watches after applying the default to an omitted list.
+    pub fn meta_service_caches(&self) -> &[MetaServiceCache] {
+        self.meta_service_caches
+            .as_deref()
+            .unwrap_or(&DEFAULT_META_SERVICE_CACHES)
+    }
+
     /// Whether `cache` is listed in `meta_service_caches`, or, for
     /// [`MetaServiceCache::Ownership`], enabled by the deprecated `meta_service_ownership_cache`.
     pub fn is_meta_service_cache_enabled(&self, cache: MetaServiceCache) -> bool {
-        self.meta_service_caches.contains(&cache)
+        self.meta_service_caches().contains(&cache)
             || (cache == MetaServiceCache::Ownership && self.meta_service_ownership_cache)
     }
 
@@ -3687,6 +3698,9 @@ impl CacheConfig {
         )
     }
 }
+
+pub(crate) const DEFAULT_META_SERVICE_CACHES: [MetaServiceCache; 2] =
+    [MetaServiceCache::ClusterNode, MetaServiceCache::Setting];
 
 /// A watched copy of meta-service data, enabled by its snake_case name, such as
 /// `cluster_node`, in `cache.meta_service_caches`.

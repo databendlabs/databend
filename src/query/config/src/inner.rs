@@ -170,7 +170,11 @@ impl InnerConfig {
     /// - system config table
     /// - HTTP Handler
     /// - tests
-    pub fn into_config(self) -> Config {
+    pub fn into_config(mut self) -> Config {
+        // Report the effective list in system.configs and the admin API.
+        self.cache
+            .meta_service_caches
+            .get_or_insert_with(|| super::config::DEFAULT_META_SERVICE_CACHES.to_vec());
         Config::from(self)
     }
 }

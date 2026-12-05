@@ -14,6 +14,7 @@
 
 use clap::Parser;
 use databend_common_config::Config;
+use databend_common_config::InnerConfig;
 use databend_common_config::MetaServiceCache;
 
 #[derive(Parser)]
@@ -32,7 +33,7 @@ fn test_meta_service_caches_from_flag() {
         "user,cluster_node",
     ];
     let cache = Args::try_parse_from(args).unwrap().config.cache;
-    assert_eq!(cache.meta_service_caches, vec![
+    assert_eq!(cache.meta_service_caches(), &[
         MetaServiceCache::User,
         MetaServiceCache::ClusterNode
     ]);
@@ -41,22 +42,91 @@ fn test_meta_service_caches_from_flag() {
 
     let unknown = ["databend-query", "--cache-meta-service-caches", "users"];
     assert!(Args::try_parse_from(unknown).is_err());
+}
 
-    let default = Args::try_parse_from(["databend-query"]).unwrap().config;
-    assert!(default.cache.meta_service_caches.is_empty());
+#[test]
+fn test_meta_service_cache_defaults() {
+    let expected = [MetaServiceCache::ClusterNode, MetaServiceCache::Setting];
+    let reported = InnerConfig::default().into_config();
+    assert_eq!(
+        reported.cache.meta_service_caches.as_deref(),
+        Some(expected.as_slice())
+    );
+    let cli = Args::try_parse_from(["databend-query"]).unwrap().config;
+    let file: Config = toml::from_str("[cache]").unwrap();
+    for config in [Config::default(), cli, file] {
+        assert_eq!(config.cache.meta_service_caches(), expected);
+        assert!(
+            !config
+                .cache
+                .is_meta_service_cache_enabled(MetaServiceCache::Ownership)
+        );
+    }
 }
 
 /// A config file lists the names in a TOML array, and fails to load with any other name.
 #[test]
 fn test_meta_service_caches_from_file() {
     let config: Config = toml::from_str("[cache]\nmeta_service_caches = [\"setting\"]\n").unwrap();
-    assert_eq!(config.cache.meta_service_caches, vec![
+    assert_eq!(config.cache.meta_service_caches(), &[
         MetaServiceCache::Setting
     ]);
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "[cache]\nmeta_service_caches = []\n").unwrap();
+    let config = temp_env::with_var_unset("CACHE_META_SERVICE_CACHES", || {
+        let config = Args::try_parse_from(["databend-query"]).unwrap().config;
+        config.merge(file.path().to_str().unwrap())
+    })
+    .unwrap();
+    assert!(config.cache.meta_service_caches().is_empty());
 
     let unknown = toml::from_str::<Config>("[cache]\nmeta_service_caches = [\"users\"]\n");
     let err = unknown.unwrap_err().to_string();
     assert!(err.contains("unknown variant `users`"), "{err}");
+}
+
+/// A higher-priority source can explicitly select the default watches over a different list.
+#[test]
+fn test_meta_service_caches_override_toml() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    std::fs::write(path, "[cache]\nmeta_service_caches = [\"user\"]\n").unwrap();
+    let expected = [MetaServiceCache::ClusterNode, MetaServiceCache::Setting];
+
+    temp_env::with_var_unset("CACHE_META_SERVICE_CACHES", || {
+        let config = Args::parse_from(["databend-query"])
+            .config
+            .merge(path)
+            .unwrap();
+        assert_eq!(config.cache.meta_service_caches(), &[
+            MetaServiceCache::User
+        ]);
+    });
+    temp_env::with_var(
+        "CACHE_META_SERVICE_CACHES",
+        Some("cluster_node,setting"),
+        || {
+            let config = Config::load_with_config_file(path).unwrap();
+            assert_eq!(config.cache.meta_service_caches(), expected);
+            let args = Args::parse_from(["databend-query"]);
+            assert_eq!(
+                args.config.merge(path).unwrap().cache.meta_service_caches(),
+                expected
+            );
+        },
+    );
+    temp_env::with_var("CACHE_META_SERVICE_CACHES", Some("ownership"), || {
+        let args = Args::parse_from([
+            "databend-query",
+            "--cache-meta-service-caches",
+            "cluster_node,setting",
+        ]);
+        assert_eq!(
+            args.config.merge(path).unwrap().cache.meta_service_caches(),
+            expected
+        );
+    });
 }
 
 /// The environment variable lists the names separated by commas.
@@ -66,7 +136,7 @@ fn test_meta_service_caches_from_env() {
         Config::load_with_config_file("")
     })
     .unwrap();
-    assert_eq!(config.cache.meta_service_caches, vec![
+    assert_eq!(config.cache.meta_service_caches(), &[
         MetaServiceCache::User,
         MetaServiceCache::Setting
     ]);
@@ -84,9 +154,11 @@ fn test_meta_service_caches_ownership() {
     let deprecated: Config =
         toml::from_str("[cache]\nmeta_service_ownership_cache = true\n").unwrap();
     let cache = deprecated.cache;
-    assert!(cache.meta_service_caches.is_empty());
+    assert_eq!(
+        cache.meta_service_caches(),
+        Config::default().cache.meta_service_caches()
+    );
     assert!(cache.is_meta_service_cache_enabled(MetaServiceCache::Ownership));
-    assert!(!cache.is_meta_service_cache_enabled(MetaServiceCache::User));
 
     let cache = Args::try_parse_from(["databend-query"])
         .unwrap()
