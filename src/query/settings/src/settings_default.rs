@@ -1760,6 +1760,20 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("debug_process_memory_limit", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Debug/testing only. Fails this query's memory allocations with a memory limit error while the whole process uses more than this many bytes, as a process memory limit of that size would; 0 disables it.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
+                ("query_memory_series_interval_ms", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1000),
+                    desc: "Interval in milliseconds at which a query's memory, its spill bytes and the process memory are sampled and logged as a time series when the query ends; 0 disables it.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
                 ("error_on_nondeterministic_update", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Whether to return an error when updating a multi-joined row.",
