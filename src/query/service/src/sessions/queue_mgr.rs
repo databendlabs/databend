@@ -199,7 +199,13 @@ impl<Data: QueueData> QueueManager<Data> {
 
         let acquire = Box::pin(self.acquire_inner(data.clone()));
         match futures::future::select(acquire, watch_abort_notify).await {
-            Either::Left((left, _)) => left,
+            Either::Left((left, _)) => left.map_err(|error| {
+                if error.is_abort() {
+                    data.get_abort_error().unwrap_or(error)
+                } else {
+                    error
+                }
+            }),
             // KILL can arrive before a blocked acquire registers its queue entry.
             // Read the stored cause after notification, not before waiting.
             Either::Right((_, _)) => Err(data
@@ -335,7 +341,7 @@ impl<Data: QueueData> QueueManager<Data> {
             Ok(v) => Ok(v),
             Err(e) => {
                 match e.code() {
-                    ErrorCode::ABORTED_QUERY => {
+                    _ if e.is_abort() => {
                         incr_session_queue_abort_count();
                     }
                     ErrorCode::TIMEOUT => {
@@ -401,7 +407,7 @@ impl<Data: QueueData> QueueManager<Data> {
             }
             Err(e) => {
                 match e.code() {
-                    ErrorCode::ABORTED_QUERY => {
+                    _ if e.is_abort() => {
                         incr_session_queue_abort_count();
                     }
                     ErrorCode::TIMEOUT => {
@@ -739,7 +745,7 @@ impl QueueData for QueryEntry {
     fn remove_error_message(_key: Option<Self::Key>) -> ErrorCode {
         // Explicit removal of a queued QueryEntry is the SQL KILL path. Keep its
         // cancellation message consistent with running queries, not shutdown errors.
-        ErrorCode::AbortedQuery("Query canceled by KILL")
+        ErrorCode::QueryKilled("Query canceled by KILL")
     }
 
     fn lock_ttl(&self) -> Duration {

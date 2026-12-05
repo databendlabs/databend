@@ -22,11 +22,12 @@ use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_catalog::table_context::commit::Publication;
+use databend_common_catalog::table_context::commit::publish_table_meta_with;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
-use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableLvtCheck;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
@@ -150,44 +151,33 @@ impl AsyncSink for CommitMultiTableInsert {
         let mut retries = 0;
 
         loop {
-            let update_multi_table_meta_req = build_non_temp_update_multi_table_meta_req(
-                update_table_metas.clone(),
-                self.update_stream_meta.clone(),
-            );
-
-            let update_meta_result = if update_multi_table_meta_req.is_empty() {
-                Ok(Default::default())
-            } else {
-                match self
-                    .catalog
-                    .retryable_update_multi_table_meta(&tenant, update_multi_table_meta_req)
-                    .await
-                {
-                    Ok(ret) => ret,
-                    Err(e) => {
-                        // other errors may occur, especially the version mismatch of streams,
-                        // let's log it here for the convenience of diagnostics
-                        error!(
-                            "Non-recoverable fault occurred during updating tables. {}",
-                            e
-                        );
-                        return Err(e);
-                    }
-                }
+            // SessionCatalog applies the temporary-table updates only after the persistent
+            // update succeeds. Keep both in one admitted publication, including across KILL.
+            let req = UpdateMultiTableMetaReq {
+                update_table_metas: update_table_metas.clone(),
+                update_stream_metas: self.update_stream_meta.clone(),
+                update_temp_tables: update_temp_tables.clone(),
+                ..Default::default()
             };
+            let update_meta_result = publish_table_meta_with(
+                self.ctx.as_ref(),
+                self.catalog.as_ref(),
+                &tenant,
+                req,
+                Publication::PipelineCommit,
+                || {
+                    // The executor may return success as soon as the permit drains.
+                    self.ctx
+                        .mutation_state()
+                        .set_multi_table_insert_rows(insert_rows.clone());
+                },
+            )
+            .await
+            .inspect_err(|e| {
+                error!("Non-recoverable fault occurred during updating tables. {e}")
+            })?;
 
             let Err(update_failed_tbls) = update_meta_result else {
-                if !update_temp_tables.is_empty() {
-                    self.catalog
-                        .update_multi_table_meta(
-                            &tenant,
-                            build_temp_update_multi_table_meta_req(std::mem::take(
-                                &mut update_temp_tables,
-                            )),
-                        )
-                        .await?;
-                }
-
                 let table_descriptions = self
                     .tables
                     .values()
@@ -214,9 +204,6 @@ impl AsyncSink for CommitMultiTableInsert {
                         );
                     }
                 }
-                self.ctx
-                    .mutation_state()
-                    .set_multi_table_insert_rows(insert_rows.clone());
                 {
                     let txn_mgr = self.ctx.txn_mgr();
                     let mut txn_mgr = txn_mgr.lock();
@@ -329,26 +316,6 @@ impl AsyncSink for CommitMultiTableInsert {
             }
         }
         Ok(false)
-    }
-}
-
-fn build_non_temp_update_multi_table_meta_req(
-    update_table_metas: Vec<(UpdateTableMetaReq, TableInfo)>,
-    update_stream_metas: Vec<UpdateStreamMetaReq>,
-) -> UpdateMultiTableMetaReq {
-    UpdateMultiTableMetaReq {
-        update_table_metas,
-        update_stream_metas,
-        ..Default::default()
-    }
-}
-
-fn build_temp_update_multi_table_meta_req(
-    update_temp_tables: Vec<UpdateTempTableReq>,
-) -> UpdateMultiTableMetaReq {
-    UpdateMultiTableMetaReq {
-        update_temp_tables,
-        ..Default::default()
     }
 }
 
@@ -495,35 +462,4 @@ async fn write_new_snapshot_and_build_table_meta(
         },
         lvt_check,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn non_temp_update_req_does_not_carry_temp_table_updates() {
-        let req = build_non_temp_update_multi_table_meta_req(vec![], vec![]);
-
-        assert!(req.update_table_metas.is_empty());
-        assert!(req.copied_files.is_empty());
-        assert!(req.update_stream_metas.is_empty());
-        assert!(req.update_temp_tables.is_empty());
-    }
-
-    #[test]
-    fn temp_update_req_only_carries_temp_table_updates() {
-        let temp_req = UpdateTempTableReq {
-            table_id: 1,
-            desc: "default.tmp".to_string(),
-            new_table_meta: TableMeta::default(),
-            copied_files: Default::default(),
-        };
-        let req = build_temp_update_multi_table_meta_req(vec![temp_req]);
-
-        assert!(req.update_table_metas.is_empty());
-        assert!(req.copied_files.is_empty());
-        assert!(req.update_stream_metas.is_empty());
-        assert_eq!(req.update_temp_tables.len(), 1);
-    }
 }

@@ -28,6 +28,7 @@ use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::query_kind::QueryKind;
+use databend_common_catalog::table_context::commit::Publication;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_exception::ResultExt;
@@ -83,6 +84,11 @@ pub trait Interpreter: Sync + Send {
     }
 
     fn is_ddl(&self) -> bool;
+
+    /// The complete pipeline's Fuse commit sink publishes all required statement writes.
+    fn has_final_commit_pipeline(&self) -> bool {
+        false
+    }
 
     /// Maintenance statements (ANALYZE, compaction, recluster, vacuum, refreshes) run under
     /// `CachePolicy::MAINTENANCE`: they bypass the disk cache, neither reading nor filling it,
@@ -252,6 +258,7 @@ async fn build_pipeline_before_execute(
         ))));
     }
 
+    let final_commit_pipeline = hooks.log_finished && interpreter.has_final_commit_pipeline();
     let query_ctx = ctx.clone();
     build_res
         .main_pipeline
@@ -270,7 +277,11 @@ async fn build_pipeline_before_execute(
 
         let complete_executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
 
-        ctx.set_executor(complete_executor.get_inner())?;
+        let executor = complete_executor.get_inner();
+        if final_commit_pipeline {
+            executor.mark_final_commit_pipeline();
+        }
+        ctx.set_executor(executor)?;
         Ok(BuiltPipeline::Complete(complete_executor))
     } else {
         // Record result progress as blocks are produced into the pulling
@@ -341,7 +352,7 @@ pub async fn auto_commit_if_not_allowed_in_transaction(
     stmt: &Statement,
 ) -> Result<()> {
     if !stmt.allowed_in_multi_statement() {
-        execute_commit_statement(ctx.clone()).await?;
+        execute_commit_statement(ctx.clone(), Publication::Intermediate).await?;
     }
     if !stmt.is_transaction_command() && ctx.txn_mgr().lock().is_fail() {
         let err = ErrorCode::CurrentTransactionIsAborted(

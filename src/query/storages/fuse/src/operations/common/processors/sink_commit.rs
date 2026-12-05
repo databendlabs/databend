@@ -24,10 +24,13 @@ use std::time::Instant;
 use backoff::ExponentialBackoff;
 use backoff::backoff::Backoff;
 use databend_common_base::base::GlobalInstance;
+use databend_common_catalog::catalog::require_table_meta_update;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_catalog::table_context::commit::Publication;
+use databend_common_catalog::table_context::commit::publish_table_meta;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
@@ -445,12 +448,19 @@ where F: SnapshotGenerator + Send + Sync + 'static
 
         let table_info = self.table.get_table_info();
         let catalog = self.ctx.get_catalog(table_info.catalog()).await?;
-        catalog
-            .update_multi_table_meta(&self.ctx.get_tenant(), UpdateMultiTableMetaReq {
-                update_stream_metas: self.update_stream_meta.clone(),
-                ..Default::default()
-            })
-            .await?;
+        require_table_meta_update(
+            publish_table_meta(
+                self.ctx.as_ref(),
+                catalog.as_ref(),
+                &self.ctx.get_tenant(),
+                UpdateMultiTableMetaReq {
+                    update_stream_metas: self.update_stream_meta.clone(),
+                    ..Default::default()
+                },
+                Publication::PipelineCommit,
+            )
+            .await?,
+        )?;
 
         let stream_descriptions = self
             .update_stream_meta
@@ -766,6 +776,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             &self.update_stream_meta,
                             &self.dal,
                             lvt_check,
+                            Publication::PipelineCommit,
                         )
                         .await
                 }

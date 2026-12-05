@@ -18,6 +18,8 @@ use std::time::Instant;
 
 use backoff::backoff::Backoff;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_catalog::table_context::commit::Publication;
+use databend_common_catalog::table_context::commit::publish_table_meta;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableMeta;
@@ -48,6 +50,7 @@ pub async fn commit_with_backoff(
     ctx: Arc<dyn TableContext>,
     tenant: &Tenant,
     mut req: UpdateMultiTableMetaReq,
+    publication: Publication,
 ) -> Result<()> {
     let catalog = ctx.get_default_catalog()?;
     let mut backoff = set_backoff(None, None, None);
@@ -64,9 +67,14 @@ pub async fn commit_with_backoff(
     let table_deltas = ctx.txn_mgr().lock().take_table_deltas();
 
     loop {
-        let ret = catalog
-            .retryable_update_multi_table_meta(tenant, req.clone())
-            .await?;
+        let ret = publish_table_meta(
+            ctx.as_ref(),
+            catalog.as_ref(),
+            tenant,
+            req.clone(),
+            publication,
+        )
+        .await?;
         let Err(update_failed_tbls) = ret else {
             // Retries can replace the buffered snapshots with merged snapshots.
             // Publish only the locations in the request that actually committed.

@@ -1,8 +1,13 @@
 statement ok
 SET max_execute_time_in_seconds = 1
 
-statement error 1043
+statement error 1152
 select avg(number%1000) from numbers(1000000000000)
 
 statement ok
 SET max_execute_time_in_seconds = 0
+
+query I
+SELECT 1
+----
+1

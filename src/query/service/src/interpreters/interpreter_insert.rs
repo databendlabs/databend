@@ -405,6 +405,10 @@ impl Interpreter for InsertInterpreter {
         "InsertIntoInterpreter"
     }
 
+    fn has_final_commit_pipeline(&self) -> bool {
+        true
+    }
+
     fn is_ddl(&self) -> bool {
         false
     }

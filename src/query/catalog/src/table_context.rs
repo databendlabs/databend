@@ -36,6 +36,7 @@ use databend_common_users::Object;
 
 mod authorization;
 mod cache_policy;
+pub mod commit;
 mod execution;
 mod materialization;
 mod partitions;

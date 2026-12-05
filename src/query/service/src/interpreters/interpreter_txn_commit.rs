@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_base::base::GlobalInstance;
+use databend_common_catalog::table_context::commit::Publication;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
@@ -70,7 +71,7 @@ impl Interpreter for CommitInterpreter {
     #[async_backtrace::framed]
     fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
         Box::pin(async move {
-            execute_commit_statement(self.ctx.clone()).await?;
+            execute_commit_statement(self.ctx.clone(), Publication::Final).await?;
             Ok(PipelineBuildResult::create())
         })
     }
@@ -106,16 +107,26 @@ impl PostCommitHooks {
     }
 }
 
-pub async fn execute_commit_statement(ctx: Arc<QueryContext>) -> Result<()> {
-    if let Some(hooks) = commit_transaction(ctx).await? {
+pub async fn execute_commit_statement(
+    ctx: Arc<QueryContext>,
+    publication: Publication,
+) -> Result<()> {
+    if let Some(hooks) = commit_transaction_with(ctx.clone(), publication).await? {
         hooks.execute().await;
     }
-    Ok(())
+    ctx.check_commit_interrupted()
 }
 
 /// Commit and clear the transaction, returning automatic maintenance separately so callers
 /// with an enclosing lifecycle lock can release it before dispatching the hooks.
 pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCommitHooks>> {
+    commit_transaction_with(ctx, Publication::Intermediate).await
+}
+
+async fn commit_transaction_with(
+    ctx: Arc<QueryContext>,
+    publication: Publication,
+) -> Result<Option<PostCommitHooks>> {
     // After commit statement, current session should be in auto commit mode, no matter update meta success or not.
     // Use this guard to clear txn manager before return.
     let guard = ClearTxnManagerGuard(ctx.txn_mgr());
@@ -130,7 +141,7 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
                 txn_mgr.req(),
             )
         };
-        commit_with_backoff(ctx.clone(), &tenant, req).await?;
+        commit_with_backoff(ctx.clone(), &tenant, req, publication).await?;
         let (need_purge_files, tables_need_purge, table_hooks, txn_id, lineage_logs) = {
             let txn_mgr = ctx.txn_mgr();
             let mut txn_mgr = txn_mgr.lock();

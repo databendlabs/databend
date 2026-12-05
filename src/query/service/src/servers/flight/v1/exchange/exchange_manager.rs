@@ -94,6 +94,7 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextPerf;
 use crate::sessions::TableContextQueryIdentity;
+use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
 
 enum QueryExchange {
@@ -973,7 +974,18 @@ impl DataExchangeManager {
                         statistics_receiver.shutdown(info.res.is_err());
                         ctx.get_exchange_manager()
                             .on_finished_query(&query_id, info.res.clone().err());
-                        statistics_receiver.wait_shutdown()
+                        statistics_receiver.wait_shutdown().or_else(|error| {
+                            // A worker may report the same stop while the coordinator's
+                            // final write is settling. Do not expose it as a failed write
+                            // after the coordinator has confirmed success. Real exchange
+                            // errors and unknown commit outcomes still propagate.
+                            if info.res.is_ok()
+                                && let Some(tracker) = ctx.commit_tracker()
+                            {
+                                return tracker.resolve(error);
+                            }
+                            Err(error)
+                        })
                     },
                 ));
 

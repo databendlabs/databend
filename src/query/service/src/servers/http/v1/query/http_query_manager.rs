@@ -217,8 +217,17 @@ impl HttpQueryManager {
         let (query, closed_state) = self.queries.write().close(query_id, reason, now, ctx)?;
         if let Some(q) = &query {
             if let Some(st) = closed_state {
-                q.kill(st.error_code(q.result_timeout_secs)).await;
+                // A timeout or client disconnect must not drop the close operation
+                // while it is waiting for an admitted commit to settle.
+                let query = q.clone();
+                GlobalControlRuntime::instance()
+                    .runtime()
+                    .spawn(async move {
+                        query.kill(st.error_code(query.result_timeout_secs)).await;
+                        query.close_finished.notify_waiters();
+                    });
             }
+            q.close_finished.notified().await;
         }
         Ok(query)
     }

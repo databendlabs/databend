@@ -18,6 +18,8 @@ databend_common_tracing::register_module_tag!("[PIPELINE-EXECUTOR]");
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -31,6 +33,7 @@ use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::catch_unwind;
 use databend_common_base::runtime::defer;
 use databend_common_base::runtime::error_info::NodeErrorType;
+use databend_common_catalog::table_context::commit::CommitTracker;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_pipeline::core::ExecutionInfo;
@@ -69,6 +72,8 @@ pub struct QueryPipelineExecutor {
     workers_condvar: Arc<WorkersCondvar>,
     pub async_runtime: Arc<Runtime>,
     pub global_tasks_queue: Arc<QueryExecutorTasksQueue>,
+    pub(crate) commit_tracker: Arc<CommitTracker>,
+    final_commit_pipeline: AtomicBool,
     on_init_callback: Mutex<Option<InitCallback>>,
     on_finished_chain: Mutex<FinishedCallbackChain>,
     settings: ExecutorSettings,
@@ -202,6 +207,8 @@ impl QueryPipelineExecutor {
             perf_event_groups: settings.perf_event_groups.clone(),
             settings,
             finished_error: Mutex::new(None),
+            commit_tracker: Arc::new(CommitTracker::default()),
+            final_commit_pipeline: AtomicBool::new(false),
             finished_notify: Arc::new(WatchNotify::new()),
             lock_guards,
         });
@@ -263,10 +270,11 @@ impl QueryPipelineExecutor {
         {
             let mut finished_error = self.finished_error.lock();
             if let Some(cause) = cause {
-                // We only save the cause of the first error. It must be saved before
-                // interrupting the graph, otherwise a sibling worker may observe the
-                // interruption and save ABORTED_QUERY first.
-                if finished_error.is_none() {
+                // Save the first concrete cause before interrupting sibling processors.
+                // A generic interruption can race a concrete cause from another node.
+                if finished_error.as_ref().is_none_or(|previous| {
+                    previous.is_abort_propagation() && !cause.is_abort_propagation()
+                }) {
                     if !self.graph.is_should_finish()
                         && cause.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT
                     {
@@ -275,6 +283,10 @@ impl QueryPipelineExecutor {
                     *finished_error = Some(cause);
                 }
             }
+            // Close admission before a worker can observe finished_error and wait for
+            // the admitted requests to drain.
+            self.commit_tracker
+                .stop(finished_error.clone().unwrap_or_else(ErrorCode::aborting));
         }
 
         self.global_tasks_queue.finish(self.workers_condvar.clone());
@@ -289,6 +301,15 @@ impl QueryPipelineExecutor {
             let _guard = LimitMemGuard::enter_unlimited();
             log_memory_limit_diagnostics(&cause, "memory limit exceeded");
         }
+    }
+
+    // Set once by the owning interpreter, before installing and running the executor.
+    pub(crate) fn mark_final_commit_pipeline(&self) {
+        self.final_commit_pipeline.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_final_commit_pipeline(&self) -> bool {
+        self.final_commit_pipeline.load(Ordering::Relaxed)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -317,22 +338,20 @@ impl QueryPipelineExecutor {
             }
         }
 
+        if self.is_finished() || self.finished_error.lock().is_some() {
+            self.commit_tracker.wait_for_commits();
+        }
         let error = self.finished_error.lock().clone();
-        if let Some(error) = error {
-            let profiling = self.fetch_profiling(true);
-            self.on_finished(ExecutionInfo::create(Err(error.clone()), profiling))?;
-            return Err(error);
-        }
-
-        if let Err(error) = self.graph.assert_finished_graph() {
-            let profiling = self.fetch_profiling(true);
-            self.on_finished(ExecutionInfo::create(Err(error.clone()), profiling))?;
-            return Err(error);
-        }
-
+        let result = match error {
+            Some(error) => self.commit_tracker.resolve(error),
+            None => self.graph.assert_finished_graph().or_else(|error| {
+                // A dropped consumer can stop the graph without a concrete cause.
+                self.commit_tracker.interruption().unwrap_or(Err(error))
+            }),
+        };
         let profiling = self.fetch_profiling(true);
-        self.on_finished(ExecutionInfo::create(Ok(()), profiling))?;
-        Ok(())
+        self.on_finished(ExecutionInfo::create(result.clone(), profiling))?;
+        result
     }
 
     #[fastrace::trace(name = "QueryPipelineExecutor::init")]
@@ -397,7 +416,7 @@ impl QueryPipelineExecutor {
                 let max_execute_future = Box::pin(tokio::time::sleep(max_execute_time_in_seconds));
                 if let Either::Left(_) = select(max_execute_future, finished_future).await {
                     if let Some(executor) = this.upgrade() {
-                        executor.finish(Some(ErrorCode::AbortedQuery(
+                        executor.finish(Some(ErrorCode::QueryTimeout(
                             "Query aborted due to execution time exceeding maximum limit",
                         )));
                     }
