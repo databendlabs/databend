@@ -32,8 +32,7 @@ use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tonic::Status;
 
-pub const REMOTE_FLIGHT_CHANNEL_CLOSED_MESSAGE: &str =
-    "Aborted query, because the remote flight channel is closed.";
+use crate::servers::flight::SendOutcome;
 
 /// Frames a do_exchange connection may have awaiting their responses.
 ///
@@ -107,19 +106,6 @@ impl PingPongTransportInner {
             .map(|t| t.elapsed())
             .unwrap_or_default()
     }
-    /// Try to send data through the exchange.
-    ///
-    /// Returns:
-    /// - `Ok(None)`: Data was sent successfully
-    /// - `Ok(Some(data))`: All slots are in flight, data is returned to caller
-    /// - `Err(status)`: The exchange is closed
-    pub fn try_send_frame(&self, data: FlightData) -> Result<Option<FlightData>, Status> {
-        if !self.try_acquire_send_slot() {
-            return Ok(Some(data));
-        }
-
-        self.send_frame(data).map(|()| None)
-    }
 
     /// Claim an in-flight slot without sending. On success the caller must follow
     /// up with `send_frame` or `release_send_slot`.
@@ -134,18 +120,18 @@ impl PingPongTransportInner {
     /// Send a frame after acquiring an in-flight slot, or fail the exchange.
     /// Each queued request holds a slot and the queue holds one request per slot,
     /// so a full request queue while holding a slot is a protocol invariant violation.
-    pub(crate) fn send_frame(&self, data: FlightData) -> Result<(), Status> {
+    pub(crate) fn send_frame(&self, data: FlightData) -> Result<SendOutcome, Status> {
         // The lock orders the send time with the request, as responses follow requests.
         let mut send_times = self.send_times.lock();
         match self.send_tx.try_send(data) {
             Ok(_) => {
                 send_times.push_back(Instant::now());
-                Ok(())
+                Ok(SendOutcome::Accepted)
             }
             Err(TrySendError::Closed(_)) => {
                 drop(send_times);
                 self.release_send_slot();
-                Err(Status::aborted(REMOTE_FLIGHT_CHANNEL_CLOSED_MESSAGE))
+                Ok(SendOutcome::ReceiverClosed)
             }
             Err(TrySendError::Full(_)) => {
                 drop(send_times);
@@ -270,6 +256,18 @@ mod tests {
     use tonic::Status;
 
     use super::*;
+
+    impl PingPongTransportInner {
+        // Return the frame to the test caller if all slots are in flight.
+        fn try_send_frame(&self, data: FlightData) -> Result<Option<FlightData>, Status> {
+            if !self.try_acquire_send_slot() {
+                return Ok(Some(data));
+            }
+
+            assert_eq!(self.send_frame(data)?, SendOutcome::Accepted);
+            Ok(None)
+        }
+    }
 
     struct NoPendingCallback;
 
@@ -401,16 +399,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_ping_pong_closed_returns_error() {
+    async fn test_ping_pong_reports_closed_request_channel() {
         let (exchange, send_rx, _pong_tx) = create_mock_exchange(1);
-
-        // Drop the receiver to close the channel
         drop(send_rx);
 
-        let result = exchange.try_send_frame(make_flight_data(1));
-        let status = result.expect_err("closed request channel should abort the exchange");
-        assert_eq!(status.code(), tonic::Code::Aborted);
-        assert_eq!(status.message(), REMOTE_FLIGHT_CHANNEL_CLOSED_MESSAGE);
+        assert!(exchange.try_acquire_send_slot());
+        assert_eq!(
+            exchange.send_frame(make_flight_data(1)).unwrap(),
+            SendOutcome::ReceiverClosed
+        );
+        assert!(exchange.try_acquire_send_slot());
     }
 
     // Regression test for https://github.com/databendlabs/databend/issues/20228.

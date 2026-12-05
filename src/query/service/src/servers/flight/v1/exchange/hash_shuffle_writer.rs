@@ -45,6 +45,7 @@ use databend_common_pipeline::core::ExecutorWaker;
 use databend_common_pipeline::core::InputPort;
 use petgraph::graph::NodeIndex;
 
+use crate::servers::flight::SendOutcome;
 use crate::servers::flight::v1::network::SyncTaskHandle;
 use crate::servers::flight::v1::network::SyncTaskSet;
 use crate::servers::flight::v1::network::outbound::HashShuffleDispatcher;
@@ -65,7 +66,7 @@ pub struct ShuffleNode {
     pub dispatcher: HashShuffleDispatcher,
 }
 
-type ShuffleSendResults = Vec<(ShuffleSendAddress, Result<()>)>;
+type ShuffleSendResults = Vec<(ShuffleSendAddress, Result<SendOutcome>)>;
 
 pub struct HashShuffleWriter {
     id: NodeIndex,
@@ -280,8 +281,8 @@ impl HashShuffleWriter {
     fn handle_results(&mut self, results: ShuffleSendResults) -> Result<()> {
         for (address, result) in results {
             match result {
-                Ok(()) => {}
-                Err(cause) if cause.code() == ErrorCode::ABORTED_QUERY => {
+                Ok(SendOutcome::Accepted) => {}
+                Ok(SendOutcome::ReceiverClosed) => {
                     self.nodes[address.node]
                         .dispatcher
                         .stop_sending(address.thread);

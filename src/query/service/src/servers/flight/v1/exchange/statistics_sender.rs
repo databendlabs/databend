@@ -34,6 +34,7 @@ use tokio::time::sleep;
 use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::servers::flight::FlightExchange;
 use crate::servers::flight::FlightSender;
+use crate::servers::flight::SendOutcome;
 use crate::servers::flight::v1::packets::DataPacket;
 use crate::servers::flight::v1::packets::ProgressInfo;
 use crate::sessions::QueryContext;
@@ -103,8 +104,18 @@ impl StatisticsSender {
                                 notified = right;
                                 sleep_future = Box::pin(sleep(Duration::from_millis(100)));
 
-                                if let Err(cause) = Self::send_progress(&ctx, &mem_stat, &tx).await
-                                {
+                                let cause = match Self::send_progress(&ctx, &mem_stat, &tx).await {
+                                    Ok(SendOutcome::Accepted) => None,
+                                    // The coordinator is no longer listening. Stop the local
+                                    // fragment even though EOF is not an exchange error.
+                                    Ok(SendOutcome::ReceiverClosed) => {
+                                        Some(ErrorCode::AbortedQuery(
+                                            "Coordinator closed the Flight statistics stream",
+                                        ))
+                                    }
+                                    Err(cause) => Some(cause),
+                                };
+                                if let Some(cause) = cause {
                                     ctx.get_exchange_manager()
                                         .shutdown_query(&query_id, Some(cause));
                                     return;
@@ -195,7 +206,7 @@ impl StatisticsSender {
         ctx: &Arc<QueryContext>,
         mem_stat: &Option<Arc<MemStat>>,
         tx: &FlightSender,
-    ) -> Result<()> {
+    ) -> Result<SendOutcome> {
         let mut progress = Self::fetch_progress(ctx);
 
         if let Some(mem_stat) = mem_stat {
@@ -293,7 +304,7 @@ impl StatisticsSender {
     ) -> Result<()> {
         let data_cache_metrics = ctx.get_data_cache_metrics();
         let data_packet = DataPacket::DataCacheMetrics(data_cache_metrics.as_values());
-        flight_sender.send(data_packet).await
+        flight_sender.send(data_packet).await.map(|_| ())
     }
 
     async fn send_perf(
@@ -340,8 +351,9 @@ impl StatisticsSender {
             return Ok(());
         }
 
-        flight_sender.send(DataPacket::IoStats(delta)).await?;
-        *sent = current;
+        if flight_sender.send(DataPacket::IoStats(delta)).await? == SendOutcome::Accepted {
+            *sent = current;
+        }
         Ok(())
     }
 

@@ -28,6 +28,7 @@ use super::super::wire_format::make_ipc_options;
 use super::block_sender::BlockSender;
 use super::block_sender::LocalBlockSender;
 use super::exchange_send_buffer::ExchangeSendBuffer;
+use crate::servers::flight::SendOutcome;
 
 /// Organizes delivery of already-partitioned blocks to one node's threads.
 #[derive(Clone)]
@@ -115,7 +116,7 @@ impl HashShuffleDispatcher {
                 let Some(buffer) = buffer else {
                     return Ok(());
                 };
-                if buffer.is_closed(*dest_idx) {
+                if buffer.receiver_closed(*dest_idx) {
                     return Ok(());
                 }
 
@@ -179,7 +180,7 @@ impl HashShuffleDispatcher {
                 dest_idx, buffer, ..
             } => buffer
                 .as_ref()
-                .is_none_or(|buffer| buffer.is_closed(*dest_idx)),
+                .is_none_or(|buffer| buffer.receiver_closed(*dest_idx)),
         }
     }
 
@@ -194,7 +195,7 @@ impl HashShuffleDispatcher {
             } => {
                 if buffer
                     .as_ref()
-                    .is_none_or(|buffer| buffer.is_closed(*dest_idx))
+                    .is_none_or(|buffer| buffer.receiver_closed(*dest_idx))
                 {
                     num_partitions
                 } else {
@@ -212,4 +213,4 @@ pub struct ShuffleSendAddress {
     pub thread: Option<usize>,
 }
 
-pub type ShuffleSendFuture = BoxFuture<'static, (ShuffleSendAddress, Result<()>)>;
+pub type ShuffleSendFuture = BoxFuture<'static, (ShuffleSendAddress, Result<SendOutcome>)>;

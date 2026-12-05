@@ -185,6 +185,7 @@ mod tests {
     use futures::FutureExt;
 
     use super::*;
+    use crate::servers::flight::SendOutcome;
     use crate::servers::flight::v1::network::inbound::ExchangeFrameRouter;
     use crate::servers::flight::v1::network::outbound::BlockSender;
     use crate::servers::flight::v1::network::outbound::LOCAL_CHANNEL_MAX_BYTES;
@@ -255,7 +256,7 @@ mod tests {
             drop(receiver);
             assert!(matches!(
                 futures::poll!(pending.as_mut()),
-                Poll::Ready(Ok(()))
+                Poll::Ready(Ok(SendOutcome::ReceiverClosed))
             ));
             assert!(senders[0].is_closed());
         });
