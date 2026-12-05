@@ -654,8 +654,8 @@ impl ClientStateClosed {
     pub(crate) fn error_code(&self, timeout: u64) -> ErrorCode {
         match self.reason {
             CloseReason::Finalized => ErrorCode::ClosedQuery("closed by client"),
-            CloseReason::Canceled => ErrorCode::AbortedQuery("canceled by client"),
-            CloseReason::TimedOut => ErrorCode::AbortedQuery(format!(
+            CloseReason::Canceled => ErrorCode::QueryCanceledByClient("canceled by client"),
+            CloseReason::TimedOut => ErrorCode::QueryResultTimeout(format!(
                 "timed out after {timeout} secs, drained = {}",
                 self.is_drained
             )),

@@ -117,7 +117,7 @@ async fn vacuum_database(
         }
         .await;
         if let Err(error) = result {
-            if error.code() == ErrorCode::ABORTED_QUERY {
+            if error.is_abort() {
                 return Err(error);
             }
             warn!(

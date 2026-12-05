@@ -137,8 +137,8 @@ impl Session {
         self.quit();
     }
 
-    pub fn force_kill_session(&self) {
-        self.force_kill_query(ErrorCode::aborting());
+    pub fn force_kill_session(&self, cause: ErrorCode) {
+        self.force_kill_query(cause);
         self.kill(/* shutdown io stream */);
     }
 
