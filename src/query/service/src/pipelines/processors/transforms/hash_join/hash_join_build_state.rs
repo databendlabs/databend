@@ -766,7 +766,6 @@ impl HashJoinBuildState {
               &mut table.hash_table, &table.hash_method, chunk, build_keys, valids, chunk_index as u32, entry_size, &mut local_raw_entry_spaces, U256,
             },
             HashJoinHashTable::Null => {
-                check_interrupt()?;
                 return Err(ErrorCode::Internal("Hash join table is uninitialized"));
             }
             HashJoinHashTable::UniqueSerializer(table) => insert_binary_key! {

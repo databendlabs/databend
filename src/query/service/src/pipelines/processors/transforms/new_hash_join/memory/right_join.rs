@@ -118,10 +118,7 @@ impl Join for OuterRightHashJoin {
                 let probe_data = ProbeData::new(probe_keys, valids, probe_hash_statistics);
                 table.probe_matched(probe_data)
             }
-            HashJoinHashTable::Null => {
-                check_interrupt()?;
-                Err(ErrorCode::Internal("Hash join table is uninitialized"))
-            }
+            HashJoinHashTable::Null => Err(ErrorCode::Internal("Hash join table is uninitialized")),
         })?;
 
         match self.performance_context.filter_executor.as_mut() {
