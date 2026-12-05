@@ -12,16 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_base::base::GlobalInstance;
+use databend_common_base::runtime::LimitMemGuard;
+use databend_common_base::runtime::take_alloc_error_panic;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_metrics::storage::metrics_inc_copy_purge_files_cost_milliseconds;
 use databend_common_metrics::storage::metrics_inc_copy_purge_files_counter;
+use databend_common_metrics::table_maintenance::record_rejected;
 use databend_common_storage::init_stage_operator;
 use databend_common_storages_fuse::commit_with_backoff;
 use databend_common_storages_fuse::operations::vacuum_tables_from_info;
@@ -29,6 +34,7 @@ use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
 use databend_storages_common_io::Files;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_session::TxnTableHook;
+use futures::FutureExt;
 use log::error;
 use log::info;
 use log::warn;
@@ -97,12 +103,40 @@ impl PostCommitHooks {
     pub async fn execute(self) {
         // Maintenance builds and executes SQL pipelines. Keep its large future off the
         // caller's stack, including internal transactions nested in materialized-view refresh.
-        Box::pin(execute_deferred_table_hooks(
-            self.ctx,
-            self.table_hooks,
-            &self.txn_id,
-        ))
+        let txn_id = &self.txn_id;
+        // This outer boundary must not allocate: CatchUnwindFuture::create boxes
+        // its input before polling it. Protect the large future's Box allocation too.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the outer boundary must also protect CatchUnwindFuture's allocation"
+        )]
+        let result = AssertUnwindSafe(async {
+            Box::pin(execute_deferred_table_hooks(
+                self.ctx,
+                self.table_hooks,
+                txn_id,
+            ))
+            .await;
+        })
+        .catch_unwind()
         .await;
+        if let Err(error) = result {
+            Self::report_panic(error, txn_id);
+        }
+    }
+
+    fn report_panic(error: Box<dyn Any + Send>, txn_id: &str) {
+        let _guard = LimitMemGuard::enter_unlimited();
+        // These allocation-free boundaries return the original panic payload instead
+        // of converting it to an allocating ErrorCode while still over the limit.
+        take_alloc_error_panic();
+        let message = error
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| error.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        record_rejected("post_commit_panic");
+        warn!(txn_id, error = message; "Discard best-effort post-commit maintenance after panic");
     }
 }
 
@@ -131,7 +165,8 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
             )
         };
         commit_with_backoff(ctx.clone(), &tenant, req).await?;
-        let (need_purge_files, tables_need_purge, table_hooks, txn_id, lineage_logs) = {
+        let committed_at = Instant::now();
+        let (need_purge_files, tables_need_purge, mut table_hooks, txn_id, lineage_logs) = {
             let txn_mgr = ctx.txn_mgr();
             let mut txn_mgr = txn_mgr.lock();
             (
@@ -147,6 +182,11 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
         // set_auto_commit only changed the state. Clear the actual buffer before any
         // post-commit work, and finish the guard before handing tasks to another context.
         drop(guard);
+        for hook in &mut table_hooks {
+            if let Some(write) = &mut hook.recluster_write {
+                write.committed_at = committed_at;
+            }
+        }
         for (stage_info, files) in need_purge_files {
             try_purge_files(ctx.clone(), &stage_info, &files).await;
         }
@@ -207,5 +247,56 @@ async fn try_purge_files(ctx: Arc<dyn TableContext>, stage_info: &StageInfo, fil
     {
         metrics_inc_copy_purge_files_counter(files.len() as u32);
         metrics_inc_copy_purge_files_cost_milliseconds(elapsed.as_millis() as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_recluster_handoff_honors_write_setting_without_compact_hint() -> Result<()> {
+        let fixture = TestFixture::setup_with_stopped_maintenance().await?;
+        let settings = fixture.default_session().get_settings();
+        fixture
+            .execute_command(
+                "CREATE TABLE hook_txn(id BIGINT NOT NULL) CLUSTER BY (id) \
+                 AUTO_COMPACTION_IMPERFECT_BLOCKS_THRESHOLD = 0",
+            )
+            .await?;
+
+        for (write_setting, commit_setting) in [("1", "0"), ("0", "1")] {
+            settings.set_setting("enable_compact_after_write".into(), write_setting.into())?;
+            fixture.execute_command("BEGIN").await?;
+            fixture
+                .execute_command("INSERT INTO hook_txn VALUES (3), (4)")
+                .await?;
+            fixture
+                .execute_command("INSERT INTO hook_txn VALUES (5), (6)")
+                .await?;
+
+            // COMMIT must not override the settings of the writes in the transaction.
+            settings.set_setting("enable_compact_after_write".into(), commit_setting.into())?;
+            let before_commit = Instant::now();
+            let ctx = fixture.new_query_ctx().await?;
+            let hooks = commit_transaction(ctx.clone()).await?.unwrap();
+            assert!(!ctx.txn_mgr().lock().is_active());
+            assert_eq!(hooks.table_hooks.len(), 1);
+            let hook = &hooks.table_hooks[0];
+            assert_eq!(hook.compaction_num_block_hint, 0);
+            assert!(
+                hook.written_segments.is_empty(),
+                "a version without ASYNC indexes leaves no Refresh work"
+            );
+            if write_setting == "1" {
+                let write = hook.recluster_write.expect("a committed Recluster hint");
+                assert_eq!(write.known_bytes, 4 * size_of::<i64>() as u64);
+                assert!(write.committed_at >= before_commit);
+            } else {
+                assert!(hook.recluster_write.is_none());
+            }
+        }
+        Ok(())
     }
 }

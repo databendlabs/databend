@@ -106,8 +106,10 @@ impl AsyncSink for CommitMultiTableInsert {
         let mut imperfect_counts = HashMap::with_capacity(self.commit_metas.len());
         let mut logical_deltas = HashMap::with_capacity(self.commit_metas.len());
         let insert_rows = std::mem::take(&mut self.insert_rows);
+        let mut written_bytes = HashMap::with_capacity(self.commit_metas.len());
         for (table_id, commit_meta) in std::mem::take(&mut self.commit_metas).into_iter() {
             let table = self.tables.get(&table_id).unwrap();
+            written_bytes.insert(table_id, commit_meta.logical_written_bytes);
 
             // generate snapshot
             let mut snapshot_generator = AppendGenerator::new(self.ctx.clone(), self.overwrite);
@@ -207,11 +209,21 @@ impl AsyncSink for CommitMultiTableInsert {
                 );
                 for (table_id, imperfect_count) in imperfect_counts.iter() {
                     if let Some(table) = self.tables.get(table_id) {
+                        let table_info = table.get_table_info();
                         set_compaction_num_block_hint(
                             self.ctx.as_ref(),
-                            table.get_table_info(),
+                            table_info,
                             *imperfect_count,
                         );
+                        if insert_rows.get(table_id).is_some_and(|rows| *rows > 0)
+                            && let Some(cluster_key_id) = table_info.meta.cluster_key_id()
+                        {
+                            self.ctx.record_recluster_write(
+                                *table_id,
+                                cluster_key_id,
+                                written_bytes[table_id],
+                            );
+                        }
                     }
                 }
                 self.ctx

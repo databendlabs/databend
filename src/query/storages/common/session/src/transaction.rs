@@ -79,6 +79,26 @@ pub struct TxnTableDelta {
     pub statistics_row_count: u64,
 }
 
+/// A successful write of at least one logical row version. Unknown byte counts
+/// contribute zero to this lower bound, but still request an idle check.
+#[derive(Debug, Clone, Copy)]
+pub struct ReclusterWriteHint {
+    pub known_bytes: u64,
+    pub cluster_key_id: u32,
+    /// Provisional while buffered in a transaction; replaced after successful COMMIT.
+    pub committed_at: std::time::Instant,
+}
+
+impl ReclusterWriteHint {
+    pub fn merge(&mut self, next: Self) {
+        if self.cluster_key_id != next.cluster_key_id {
+            *self = next;
+        } else {
+            self.known_bytes = self.known_bytes.saturating_add(next.known_bytes);
+        }
+    }
+}
+
 /// Inputs for an automatic table hook, never an execution context or a held lock.
 /// Repeated writes to the same table are merged until a successful COMMIT takes them.
 #[derive(Debug, Clone)]
@@ -90,6 +110,7 @@ pub struct TxnTableHook {
     pub compaction_num_block_hint: u64,
     pub written_segments: HashSet<Location>,
     pub enable_auto_analyze: bool,
+    pub recluster_write: Option<ReclusterWriteHint>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -606,6 +627,12 @@ impl TxnManager {
                 .max(previous.compaction_num_block_hint);
             hook.written_segments.extend(previous.written_segments);
             hook.enable_auto_analyze |= previous.enable_auto_analyze;
+            if let Some(mut write) = previous.recluster_write {
+                if let Some(next) = hook.recluster_write {
+                    write.merge(next);
+                }
+                hook.recluster_write = Some(write);
+            }
         }
         self.txn_buffer.table_hooks.insert(key, hook);
     }

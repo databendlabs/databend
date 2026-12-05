@@ -28,6 +28,15 @@ use crate::table::Table;
 pub trait TableContextTableManagement: Send + Sync {
     fn evict_table_from_cache(&self, catalog: &str, database: &str, table: &str) -> Result<()>;
 
+    /// Only called for a successful logical data write, not a commit attempt.
+    fn record_recluster_write(
+        &self,
+        _table_id: u64,
+        _cluster_key_id: u32,
+        _logical_written_bytes: Option<u64>,
+    ) {
+    }
+
     fn get_table_meta_timestamps(
         &self,
         table: &dyn Table,
