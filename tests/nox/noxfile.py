@@ -37,7 +37,7 @@ PYTHON_BINDINGS_TEST_DIR = Path("bindings") / "python"
 PYTHON_CLIENT_ARCHIVE_ROOT = f"{GITHUB_ARCHIVE_ROOT}/{PYTHON_SOURCE_REPO}/archive/refs"
 PYTHON_CLIENT_PYPI_URL = "https://pypi.org/pypi/databend-driver/json"
 
-JDBC_DRIVER_PINNED = ["0.4.1"]
+JDBC_DRIVER_PINNED = ["0.4.4"]
 JDBC_DRIVER = ["main", "latest", *JDBC_DRIVER_PINNED]
 JDBC_SOURCE_REPO = "databend-jdbc"
 JDBC_RELEASE_LATEST_URL = (
