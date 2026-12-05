@@ -637,11 +637,7 @@ impl AsyncSink for IcebergCommitSink {
             });
 
         // Invalidate cache after successful commit so that subsequent reads see the new data
-        let cache_key = cache::table_cache_key(
-            self.catalog_info.catalog_name(),
-            &self.db_name,
-            &self.table_name,
-        );
+        let cache_key = cache::table_cache_key(&self.catalog_info, &self.db_name, &self.table_name);
         let reader =
             cache::iceberg_table_cache_reader(self.catalog.clone(), self.catalog_info.clone());
         reader.remove(&cache_key);
