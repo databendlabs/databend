@@ -14,6 +14,7 @@
 
 databend_common_tracing::register_module_tag!("[FUSE-MUTATION]");
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -79,6 +80,7 @@ use crate::operations::common::SnapshotChanges;
 use crate::operations::common::SnapshotMerged;
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
+use crate::statistics::ColumnDefaults;
 use crate::statistics::cluster_stats_from_col_stats;
 use crate::statistics::prepare_cluster_key_exprs;
 use crate::statistics::reducers::merge_statistics_mut;
@@ -320,6 +322,7 @@ impl TableMutationAggregator {
             table_meta_timestamps,
             // The rewritten segments are not read again soon: look them up, do not cache them.
             cache_policy: CachePolicy::READ_ONLY.at_most(ctx.cache_policy()),
+            column_defaults: Arc::new(ColumnDefaults::new(ctx.clone(), table.schema())),
         };
         TableMutationAggregator {
             ctx,
@@ -426,6 +429,8 @@ impl TableMutationAggregator {
             }
             MutationLogEntry::DeletedSegment { deleted_segment } => {
                 self.removed_segment_indexes.push(deleted_segment.index);
+                // Not completed with defaults: that would read the segment again. A column
+                // the summary lacks becomes unknown in the snapshot, until ANALYZE.
                 merge_statistics_mut(
                     &mut self.removed_statistics,
                     &deleted_segment.summary,
@@ -695,6 +700,13 @@ impl TableMutationAggregator {
                             .missing_file_error("Segment file", err)
                     })?;
                     let mut segment_info = SegmentInfo::try_from(compact_segment_info)?;
+                    // The removed rows, those that do not store a column included.
+                    if let Cow::Owned(summary) = write_segment_ctx
+                        .column_defaults
+                        .segment_summary(&segment_info.summary, &segment_info.blocks)
+                    {
+                        segment_info.summary = summary;
+                    }
                     let old_virtual_schema = segment_info
                         .summary
                         .virtual_segment_schema
@@ -1005,6 +1017,9 @@ struct WriteSegmentCtx {
     kind: MutationKind,
     table_meta_timestamps: TableMetaTimestamps,
     cache_policy: CachePolicy,
+    /// Gives the statistics of the rows that do not store a column, in the summaries
+    /// written and removed.
+    column_defaults: Arc<ColumnDefaults>,
 }
 
 impl WriteSegmentCtx {
@@ -1021,6 +1036,11 @@ impl WriteSegmentCtx {
         let virtual_schema = build_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
         let mut new_summary =
             reduce_block_metas(&blocks, self.thresholds, self.cluster_key_info.as_ref())?;
+        // A mutation carries blocks over unchanged, such as blocks written before ADD
+        // COLUMN that do not store the column.
+        if let Cow::Owned(summary) = self.column_defaults.segment_summary(&new_summary, &blocks) {
+            new_summary = summary;
+        }
         new_summary.virtual_segment_schema = virtual_schema;
         if force_all_blocks_perfect {
             // To fix issue #13217.

@@ -54,6 +54,7 @@ use crate::operations::mutation::CompactExtraInfo;
 use crate::operations::mutation::CompactLazyPartInfo;
 use crate::operations::mutation::CompactTaskInfo;
 use crate::operations::mutation::SegmentIndex;
+use crate::statistics::ColumnDefaults;
 use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
 use crate::statistics::same_partition;
@@ -127,11 +128,9 @@ impl BlockCompactMutator {
         self.ctx
             .set_status_info("[BLOCK-COMPACT] Building compact tasks");
 
-        let segments_io = SegmentsIO::create(
-            self.ctx.clone(),
-            self.operator.clone(),
-            Arc::new(self.compact_params.base_snapshot.schema.clone()),
-        );
+        let schema = Arc::new(self.compact_params.base_snapshot.schema.clone());
+        let segments_io =
+            SegmentsIO::create(self.ctx.clone(), self.operator.clone(), schema.clone());
         let mut checker = SegmentCompactChecker::new(self.thresholds);
         checker.cluster_key_id = self
             .cluster_key_info
@@ -245,6 +244,7 @@ impl BlockCompactMutator {
                         self.thresholds,
                         self.virtual_column_layout_policy,
                         lazy_parts,
+                        Arc::new(ColumnDefaults::new(self.ctx.clone(), schema)),
                     )
                     .await?,
                 )
@@ -273,6 +273,7 @@ impl BlockCompactMutator {
         thresholds: BlockThresholds,
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
         lazy_parts: Vec<CompactLazyPartInfo>,
+        column_defaults: Arc<ColumnDefaults>,
     ) -> Result<Vec<PartInfoPtr>> {
         let start = Instant::now();
 
@@ -297,6 +298,7 @@ impl BlockCompactMutator {
             let dal = dal.clone();
 
             let cluster_key_info = cluster_key_info.clone();
+            let column_defaults = column_defaults.clone();
             let batch = lazy_parts
                 .by_ref()
                 .take(current_batch_size)
@@ -312,6 +314,7 @@ impl BlockCompactMutator {
                         partition_key_id,
                         thresholds,
                         virtual_column_layout_policy,
+                        column_defaults.clone(),
                     );
                     let parts = builder
                         .build_tasks(
@@ -524,6 +527,7 @@ struct CompactTaskBuilder {
     total_size: usize,
     total_compressed: usize,
     virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
+    column_defaults: Arc<ColumnDefaults>,
 }
 
 enum TailMergeSource {
@@ -533,6 +537,7 @@ enum TailMergeSource {
 }
 
 impl CompactTaskBuilder {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         dal: Operator,
         cache_policy: CachePolicy,
@@ -541,6 +546,7 @@ impl CompactTaskBuilder {
         partition_key_id: Option<u32>,
         thresholds: BlockThresholds,
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+        column_defaults: Arc<ColumnDefaults>,
     ) -> Self {
         Self {
             dal,
@@ -555,6 +561,7 @@ impl CompactTaskBuilder {
             total_size: 0,
             total_compressed: 0,
             virtual_schemas: Vec::new(),
+            column_defaults,
         }
     }
 
@@ -727,7 +734,7 @@ impl CompactTaskBuilder {
             .flat_map(|(blocks, summary, hlls, virtual_schema)| {
                 merge_statistics_mut(
                     &mut removed_segment_summary,
-                    &summary,
+                    &self.column_defaults.segment_summary(&summary, &blocks),
                     self.cluster_key_info.as_ref(),
                 );
 

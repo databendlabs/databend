@@ -74,6 +74,7 @@ use crate::operations::recluster::ReclusterTaskCandidate;
 use crate::operations::recluster::SelectedReclusterSegment;
 use crate::operations::recluster::VECTOR_LEVEL_MIXED;
 use crate::operations::recluster::task_candidate;
+use crate::statistics::ColumnDefaults;
 use crate::statistics::VectorClusterInfo;
 use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
@@ -321,6 +322,8 @@ pub struct ReclusterMutator {
     pub(crate) properties: ReclusterProperties,
     strategy: Arc<dyn ReclusterStrategy>,
     virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    /// Completes the summaries of the removed segments from their blocks.
+    column_defaults: Arc<ColumnDefaults>,
 }
 
 /// Caps the selected block bytes of one recluster task.
@@ -435,6 +438,7 @@ impl ReclusterMutator {
             None
         };
 
+        let column_defaults = Arc::new(ColumnDefaults::new(ctx.clone(), table.schema()));
         Ok(Self {
             ctx,
             operator: table.get_operator(),
@@ -444,6 +448,7 @@ impl ReclusterMutator {
             properties,
             strategy,
             virtual_column_layout_policy: table.virtual_column_layout_policy(),
+            column_defaults,
         })
     }
 
@@ -494,6 +499,7 @@ impl ReclusterMutator {
             properties,
             strategy,
             virtual_column_layout_policy: Default::default(),
+            column_defaults: Default::default(),
         }
     }
 
@@ -1252,7 +1258,9 @@ impl ReclusterMutator {
             // Summary still comes from SegmentInfo, not normalized cached blocks.
             merge_statistics_mut(
                 &mut removed_segment_summary,
-                &segment_info.summary,
+                &self
+                    .column_defaults
+                    .segment_summary(&segment_info.summary, &segment_info.blocks),
                 cluster_key_info,
             );
         }

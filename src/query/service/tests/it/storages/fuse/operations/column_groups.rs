@@ -413,6 +413,20 @@ async fn test_range_pruning_split_block_without_column_stats() -> anyhow::Result
     Ok(())
 }
 
+/// Blocks that store a column without statistics are not taken for blocks that do not
+/// store it when COMPACT SEGMENT and ANALYZE reduce the summaries.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stats_of_blocks_storing_column_without_stats() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup(&fixture, &["s"]).await?;
+    for sql in ["optimize table {t} compact segment", "analyze table {t}"] {
+        execute_on_both(&fixture, sql).await?;
+        assert_same(&fixture, "select min(s), max(s) from {t}").await?;
+        assert_same(&fixture, "select id from {t} where s = 'v7'").await?;
+    }
+    Ok(())
+}
+
 /// Every mutation reads the split blocks it rewrites and writes legacy blocks.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_mutate_split_blocks() -> anyhow::Result<()> {
