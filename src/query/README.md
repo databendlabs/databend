@@ -23,5 +23,3 @@ Databend Query is a Distributed Query Engine at scale.
 - [`users`](./users/) implements user, role, and access-control support.
 - [`ee`](./ee/) contains enterprise query functionality.
 - [`ee_features`](./ee_features/) contains enterprise feature modules used by the query layer.
-
-See [Query interruption and table write errors](./query-interruption.md) for error codes and client compatibility.

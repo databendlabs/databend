@@ -133,9 +133,11 @@ build_exceptions! {
 build_exceptions! {
     /// Too many connections for user
     TooManyUserConnections(1041),
-    /// Session was aborted
+    /// The session was terminated, for example by SQL `KILL CONNECTION`.
+    /// MySQL reports `1152/08S01`.
     AbortedSession(1042),
-    /// Secondary interruption after another operation stopped the query
+    /// Legacy fallback when propagating an interruption without its original cause.
+    /// Prefer the specific cause when it is available.
     AbortedQuery(1043),
     /// Query was closed
     ClosedQuery(1044),
@@ -145,15 +147,27 @@ build_exceptions! {
     UnknownQuery(1127),
 }
 
-// Query termination errors [1042-1043, 1150-1169].
-// 1150-1169 is reserved for queries stopped by an external decision. is_abort()
-// relies on this range. Do not put execution failures or commit outcomes here.
+// External Query Stops [1150-1169]
+// is_abort() uses this range and also recognizes the legacy 1042 and 1043.
+// Stop codes identify who stopped the query or which deadline expired. Do not
+// allocate execution, transport, or commit-outcome errors here.
 build_exceptions! {
+    /// Stopped by SQL `KILL QUERY`, including while queued. The session stays open.
+    /// MySQL reports `1317/70100`.
     QueryKilled(1150),
+    /// Canceled by a client through the HTTP `/v1/query/{id}/kill` API.
+    /// The endpoint acknowledges cancellation; this code is the query error.
     QueryCanceledByClient(1151),
+    /// The execution pipeline exceeded `max_execute_time_in_seconds`.
+    /// MySQL uses `1105/HY000` because opensrv-mysql does not expose errno `3024`.
     QueryTimeout(1152),
+    /// The HTTP query's result expired under `http_handler_result_timeout_secs`.
+    /// This deadline is based on result access, not pipeline execution time.
     QueryResultTimeout(1153),
+    /// The server chose this query to stop under memory contention.
+    /// A query exceeding its own memory limit reports `MemoryExceedsLimit` instead.
     QueryKilledForMemory(1154),
+    /// The server stopped the query during shutdown. MySQL reports `1053/08S01`.
     ServerShutdown(1155),
 }
 
@@ -709,27 +723,29 @@ build_exceptions! {
 }
 
 // Table Write and Commit Errors [4022-4049]
-// Do not reuse the retired codes 2009, 2011, 2322, 2734, and 4001 for
-// different errors, or the legacy codes 4004 (InvalidSessionState), 4011
+// Numeric codes are version-dependent: 4022 used to mean SnapshotTimestampConflict.
+// Do not reuse the retired codes 2009, 2011, 2322, 2734, and 4001, or the
+// legacy codes 4004 (InvalidSessionState), 4011
 // (NoNeedToRecluster), 4013 (UnsupportedClusterType), and 4021 (RefreshTableInfoFailure).
 
 // Metadata publication errors [4022-4023]; 4023 is unassigned.
 build_exceptions! {
-    /// Meta rejected publication of a new table because the table ID history did not match
+    /// Meta rejected publication of a new table because its table ID history did not match.
+    /// Previously 2322.
     CommitTableMetaError(4022),
 }
 
 // Write conflicts and exhausted conflict retries [4024-4028]
 build_exceptions! {
-    /// Optimistic concurrency retries were exhausted
+    /// Optimistic concurrency retries were exhausted. Previously 2011.
     OCCRetryFailure(4024),
-    /// The table metadata version no longer matches
+    /// The table metadata version no longer matches. Previously 2009.
     TableVersionMismatched(4025),
-    /// The stream metadata version no longer matches
+    /// The stream metadata version no longer matches. Previously 2734.
     StreamVersionMismatched(4026),
-    /// Unresolvable conflict
+    /// The concurrent writes cannot be reconciled. Previously 4001.
     UnresolvableConflict(4027),
-    /// A write cannot be published safely past the snapshot timestamp boundary
+    /// The snapshot timestamp guard rejected publication. Previously 4022.
     SnapshotTimestampConflict(4028),
 }
 
