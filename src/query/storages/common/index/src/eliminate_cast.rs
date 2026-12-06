@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use databend_common_ast::Span;
 use databend_common_expression::ConstantFolder;
 use databend_common_expression::Domain;
 use databend_common_expression::ExprVisitor;
@@ -134,10 +135,10 @@ impl ExprVisitor<String> for RewriteVisitor<'_> {
                 | [Expr::Constant(constant), Expr::Cast(cast)]
                     if self.check_no_throw(cast) =>
                 {
-                    self.try_rewrite(cast, constant.clone())?
+                    self.try_rewrite(call.span, cast, constant.clone())?
                 }
                 [Expr::ColumnRef(column), expr] | [expr, Expr::ColumnRef(column)] => {
-                    self.try_rewrite_integer_column_string_constant(column, expr)?
+                    self.try_rewrite_integer_column_string_constant(call.span, column, expr)?
                 }
                 _ => None,
             };
@@ -165,7 +166,7 @@ impl ExprVisitor<String> for RewriteVisitor<'_> {
 }
 
 impl RewriteVisitor<'_> {
-    fn try_rewrite(&self, cast: &Cast<String>, constant: Constant) -> RewriteResult {
+    fn try_rewrite(&self, span: Span, cast: &Cast<String>, constant: Constant) -> RewriteResult {
         if cast.is_try {
             return Ok(None);
         }
@@ -195,9 +196,10 @@ impl RewriteVisitor<'_> {
         }
 
         match expr.as_cast() {
-            Some(cast) => self.try_rewrite(cast, constant),
+            Some(cast) => self.try_rewrite(span, cast, constant),
             None => {
-                let Ok(func_expr) = local_fn!("eq").call(vec![(**expr).clone(), constant.into()])
+                let Ok(func_expr) =
+                    local_fn!("eq").call_with_span(span, vec![(**expr).clone(), constant.into()])
                 else {
                     return Ok(None);
                 };
@@ -241,6 +243,7 @@ impl RewriteVisitor<'_> {
 
     fn try_rewrite_integer_column_string_constant(
         &self,
+        span: Span,
         column: &ColumnRef<String>,
         expr: &Expr<String>,
     ) -> RewriteResult {
@@ -261,7 +264,8 @@ impl RewriteVisitor<'_> {
             data_type: column.data_type.clone(),
         };
 
-        let Ok(func_expr) = local_fn!("eq").call(vec![column.clone().into(), constant.into()])
+        let Ok(func_expr) =
+            local_fn!("eq").call_with_span(span, vec![column.clone().into(), constant.into()])
         else {
             return Ok(None);
         };

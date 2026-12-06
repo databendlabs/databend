@@ -466,7 +466,7 @@ impl ExprVisitor<String> for TupleFieldRewriter<'_> {
         });
         for position in &field.path {
             let position = Scalar::Number(NumberScalar::Int64(*position as i64 + 1));
-            expr = local_fn!("get").check(&[position], vec![expr])?;
+            expr = local_fn!("get").check_with_span(column.span, &[position], vec![expr])?;
         }
         if expr.data_type() != &column.data_type {
             expr = check_cast(

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_ast::Range;
+use databend_common_ast::Span;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
 use databend_common_expression::Expr;
@@ -33,6 +35,8 @@ use databend_common_functions::local_fn;
 
 const INT32: DataType = DataType::Number(NumberDataType::Int32);
 const INT64: DataType = DataType::Number(NumberDataType::Int64);
+const UINT64: DataType = DataType::Number(NumberDataType::UInt64);
+const SPAN: Span = Some(Range { start: 3, end: 7 });
 
 /// Value types, without and with NULL.
 fn data_types() -> Vec<DataType> {
@@ -76,18 +80,40 @@ fn constant(data_type: &DataType) -> Expr {
     })
 }
 
+fn int64(value: i64) -> Scalar {
+    Scalar::Number(value.into())
+}
+
+fn number_constant(scalar: Scalar, ty: NumberDataType) -> Expr {
+    Expr::Constant(Constant {
+        span: None,
+        scalar,
+        data_type: DataType::Number(ty),
+    })
+}
+
 /// `function` checks the call as `check_function` does: the overload, the casts and the
 /// errors alike.
 fn assert_as_check_function(function: &LocalFunction, args: Vec<Expr>) {
-    let local = function.call(args.clone());
-    let checked = check_function(None, function.name(), &[], args.clone(), &BUILTIN_FUNCTIONS);
+    assert_checks_as_check_function(function, &[], args);
+}
+
+/// [`assert_as_check_function`] with `params`, without and with a span.
+fn assert_checks_as_check_function(function: &LocalFunction, params: &[Scalar], args: Vec<Expr>) {
     let types = args.iter().map(Expr::data_type).collect::<Vec<_>>();
-    assert_eq!(
-        format!("{local:?}"),
-        format!("{checked:?}"),
-        "{}{types:?}",
-        function.name()
-    );
+    let name = function.name();
+    for span in [None, SPAN] {
+        let local = match span {
+            None => function.check(params, args.clone()),
+            span => function.check_with_span(span, params, args.clone()),
+        };
+        let checked = check_function(span, name, params, args.clone(), &BUILTIN_FUNCTIONS);
+        assert_eq!(
+            format!("{local:?}"),
+            format!("{checked:?}"),
+            "{name}({params:?}){types:?} at {span:?}"
+        );
+    }
 }
 
 #[test]
@@ -131,6 +157,88 @@ fn test_check_as_check_function() {
         column(1, &DataType::Boolean.wrap_nullable()),
         column(2, &DataType::Boolean),
     ]);
+}
+
+/// The other names that the code calls, with the arguments of their call sites.
+#[test]
+fn test_call_sites_as_check_function() {
+    let strings = DataType::Array(Box::new(DataType::String));
+    for ty in &data_types() {
+        // `column_nullif.rs`: `contains(<string array constant>, expr)`.
+        assert_as_check_function(local_fn!("contains"), vec![
+            constant(&strings),
+            column(0, ty),
+        ]);
+        // `expression_parser.rs`: `substr(expr, 1::Int64, <len>::UInt64)`.
+        assert_as_check_function(local_fn!("substr"), vec![
+            column(0, ty),
+            number_constant(int64(1), NumberDataType::Int64),
+            number_constant(Scalar::Number(8u64.into()), NumberDataType::UInt64),
+        ]);
+        // `hash_join/util.rs`: the min max filter of a probe key.
+        for function in [local_fn!("gte"), local_fn!("lte")] {
+            assert_as_check_function(function, vec![
+                column(0, ty),
+                constant(&ty.remove_nullable()),
+            ]);
+        }
+        // `local_builder.rs`: `array_distinct(<array constant>)`.
+        assert_as_check_function(local_fn!("array_distinct"), vec![constant(
+            &DataType::Array(Box::new(ty.clone())),
+        )]);
+        // `projection.rs`: `tuple(<fields>)`.
+        assert_as_check_function(local_fn!("tuple"), vec![column(0, ty)]);
+        assert_as_check_function(local_fn!("tuple"), vec![
+            column(0, ty),
+            column(1, &DataType::String.wrap_nullable()),
+            constant(ty),
+        ]);
+    }
+    // `physical_mutation.rs`: `bit_and(bit_shift_right(row_id, <bits>), <mask>)`.
+    for ty in [UINT64, UINT64.wrap_nullable(), INT64] {
+        let shift = number_constant(Scalar::Number(31u64.into()), NumberDataType::UInt64);
+        let mask = number_constant(Scalar::Number(0xffffu64.into()), NumberDataType::UInt64);
+        assert_as_check_function(local_fn!("bit_shift_right"), vec![column(0, &ty), shift]);
+        assert_as_check_function(local_fn!("bit_and"), vec![column(0, &ty), mask]);
+    }
+    // `ttl.rs`: `minus(<timestamp>, <interval>)`.
+    assert_as_check_function(local_fn!("minus"), vec![
+        constant(&DataType::Timestamp),
+        constant(&DataType::Interval),
+    ]);
+    // `runtime_filter/convert.rs` and the lineage tables: `or_filters` of two or more predicates.
+    for args in [
+        vec![DataType::Boolean, DataType::Boolean],
+        vec![DataType::Boolean.wrap_nullable(), DataType::Boolean],
+        vec![
+            DataType::Boolean,
+            DataType::Boolean.wrap_nullable(),
+            DataType::Boolean,
+        ],
+    ] {
+        let args = args.iter().enumerate().map(|(id, ty)| column(id, ty));
+        assert_as_check_function(local_fn!("or_filters"), args.collect());
+    }
+}
+
+/// `projection.rs` and `physical_mutation_source.rs`: `get(<position>)(tuple)`, whose factory
+/// takes the position as a parameter.
+#[test]
+fn test_check_with_params_as_check_function() {
+    let tuple = DataType::Tuple(vec![INT32, DataType::String.wrap_nullable()]);
+    let nested = DataType::Tuple(vec![tuple.clone(), DataType::Variant]);
+    for ty in [tuple, nested] {
+        for ty in [ty.clone(), ty.wrap_nullable()] {
+            // Positions start at 1, and 0 and 3 are out of range, which are errors.
+            for position in 0..=3 {
+                assert_checks_as_check_function(local_fn!("get"), &[int64(position)], vec![
+                    column(0, &ty),
+                ]);
+            }
+        }
+    }
+    // A position that is not of the tuple type.
+    assert_checks_as_check_function(local_fn!("get"), &[int64(1)], vec![column(0, &INT32)]);
 }
 
 #[test]

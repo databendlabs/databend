@@ -138,7 +138,7 @@ fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr
                 scalar: scalar_ref.to_owned(),
                 data_type: probe_data_type.clone(),
             });
-            local_fn!("eq").call(vec![probe_key.clone(), value])
+            local_fn!("eq").call_with_span(probe_key.span(), vec![probe_key.clone(), value])
         })
         .collect::<Result<Vec<_>>>()?;
 

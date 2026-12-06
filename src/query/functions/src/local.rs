@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 
+use databend_common_ast::Span;
 use databend_common_exception::Result;
 use databend_common_expression::AutoCastRules;
 use databend_common_expression::ColumnIndex;
@@ -108,7 +109,21 @@ impl LocalFunction {
         self.check(&[], args)
     }
 
-    /// The call of the function on `args`, as [`check_function`] checks it.
+    /// [`Self::check_with_span`] without parameters.
+    pub fn call_with_span<I: ColumnIndex>(
+        &self,
+        span: Span,
+        args: Vec<Expr<I>>,
+    ) -> Result<Expr<I>> {
+        self.check_with_span(span, &[], args)
+    }
+
+    /// [`Self::check_with_span`] without a span.
+    pub fn check<I: ColumnIndex>(&self, params: &[Scalar], args: Vec<Expr<I>>) -> Result<Expr<I>> {
+        self.check_with_span(None, params, args)
+    }
+
+    /// The call of the function on `args` at `span`, as [`check_function`] checks it.
     ///
     /// An overload that takes the arguments as they are is the one that `check_function`
     /// chooses, unless a generic builtin or a factory comes before it, see
@@ -116,7 +131,12 @@ impl LocalFunction {
     /// `check_function` does, casting the arguments.
     ///
     /// [`check_function`]: databend_common_expression::type_check::check_function
-    pub fn check<I: ColumnIndex>(&self, params: &[Scalar], args: Vec<Expr<I>>) -> Result<Expr<I>> {
+    pub fn check_with_span<I: ColumnIndex>(
+        &self,
+        span: Span,
+        params: &[Scalar],
+        args: Vec<Expr<I>>,
+    ) -> Result<Expr<I>> {
         let overloads = self.overloads();
         // The types of the arguments, which only the factories take.
         let mut args_type = None;
@@ -126,7 +146,7 @@ impl LocalFunction {
                 overloads.take_as_is(params, &args, &mut args_type)
         {
             return Ok(Expr::FunctionCall(FunctionCall {
-                span: None,
+                span,
                 id: Box::new(id),
                 function,
                 generics,
@@ -136,7 +156,7 @@ impl LocalFunction {
         }
         let builtins = overloads.builtins(args.len());
         if overloads.factories.is_empty() {
-            return overloads.check_among(builtins, params, args);
+            return overloads.check_among(span, builtins, params, args);
         }
         // The builtins are borrowed, and the functions that the factories create are owned.
         let args_type = args_type.get_or_insert_with(|| arg_types(&args));
@@ -147,7 +167,7 @@ impl LocalFunction {
                 Candidate::Factory(id) => overloads.create(id, params, args_type).map(Cow::Owned),
             })
             .collect::<Vec<_>>();
-        overloads.check_among(&candidates, params, args)
+        overloads.check_among(span, &candidates, params, args)
     }
 
     /// Evaluates the function on `args` of `num_rows` rows, as
@@ -265,12 +285,13 @@ impl Overloads {
     /// `check_function` among `candidates`, the overloads of the arguments.
     fn check_among<I: ColumnIndex>(
         &self,
+        span: Span,
         candidates: &[impl Borrow<(FunctionID, Arc<Function>)>],
         params: &[Scalar],
         args: Vec<Expr<I>>,
     ) -> Result<Expr<I>> {
         check_function_with_candidates(
-            None,
+            span,
             self.canonical_name,
             params,
             args,

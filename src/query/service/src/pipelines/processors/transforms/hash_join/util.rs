@@ -61,7 +61,8 @@ pub(crate) fn min_max_filter(
         scalar: max,
         data_type: bound_type,
     });
-    let gte = local_fn!("gte").call(vec![probe_key.clone(), min])?;
-    let lte = local_fn!("lte").call(vec![probe_key.clone(), max])?;
+    let span = probe_key.span();
+    let gte = local_fn!("gte").call_with_span(span, vec![probe_key.clone(), min])?;
+    let lte = local_fn!("lte").call_with_span(span, vec![probe_key.clone(), max])?;
     local_fn!("and_filters").call(vec![gte, lte])
 }
