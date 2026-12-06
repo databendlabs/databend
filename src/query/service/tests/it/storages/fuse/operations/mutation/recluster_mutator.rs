@@ -937,6 +937,72 @@ async fn test_removed_segments_match_selected_blocks() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_compact_window_segments_repacks_untouched_segments() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings().set_recluster_block_size(1000)?;
+    ctx.get_settings().set_setting(
+        "enable_recluster_compact_window_segments".into(),
+        "1".into(),
+    )?;
+
+    let data_accessor = ctx.get_application_level_data_operator()?.operator();
+    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
+    let cluster_key_id = 0;
+    let ranges = [
+        vec![(1, 10), (2, 9), (12, 13)],
+        vec![(20, 21), (22, 23)],
+        vec![(30, 31), (32, 33)],
+    ];
+
+    // (block_per_segment, removed segments, retained blocks). The task rewrites the
+    // two overlapping blocks of segment 0. 7 blocks fit in 1 segment of 10 blocks,
+    // so the untouched segments 1 and 2 are repacked too; with 3 blocks per segment
+    // they need 3 segments, so only the touched segment is removed.
+    for (block_per_segment, removed, retained) in [(10, vec![2, 1, 0], 5), (3, vec![0], 1)] {
+        let thresholds = BlockThresholds::new(1000, 100, 100, block_per_segment);
+        let segment_locations = gen_recluster_segments_by_ranges(
+            &data_accessor,
+            &location_generator,
+            &ranges,
+            1000,
+            100,
+            100,
+            thresholds,
+            cluster_key_id,
+        )
+        .await?;
+
+        let ctx: Arc<dyn TableContext> = ctx.clone();
+        let (_, block_num, parts) = materialize_segment_locations_with_mode(
+            ctx,
+            data_accessor.clone(),
+            segment_locations,
+            thresholds,
+            cluster_key_id,
+            1,
+            1000,
+            ReclusterMode::Aggressive,
+        )
+        .await?;
+
+        assert_eq!(block_num, 2, "block_per_segment={block_per_segment}");
+        assert_eq!(task_part_counts(&parts), vec![2]);
+        assert_eq!(
+            parts.removed_segment_indexes, removed,
+            "block_per_segment={block_per_segment}"
+        );
+        assert_eq!(
+            parts.remained_blocks.len(),
+            retained,
+            "block_per_segment={block_per_segment}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_compacts_small_overlaps() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;

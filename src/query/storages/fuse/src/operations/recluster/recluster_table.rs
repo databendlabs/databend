@@ -196,6 +196,43 @@ fn select_batched_task_candidates(
     selected
 }
 
+/// Choose the selected windows that also repack their untouched segments, in rank
+/// order, within the claim room left by the selected tasks. Tasks are chosen first,
+/// so compaction never displaces a rewrite; a window without room keeps removing
+/// only the segments its tasks touch.
+fn select_window_compactions(
+    windows: &[ReclusterCandidateWindow],
+    ranked: &[RankedTaskCandidate],
+    selected: &[Vec<usize>],
+) -> Vec<bool> {
+    let mut segments = selected
+        .iter()
+        .enumerate()
+        .flat_map(|(window_idx, indices)| {
+            indices
+                .iter()
+                .flat_map(move |&task_idx| windows[window_idx].task_segment_locations(task_idx))
+        })
+        .collect::<HashSet<_>>();
+    let mut compactions = vec![false; windows.len()];
+    for &(window_idx, _, _, _) in ranked {
+        let window = &windows[window_idx];
+        if compactions[window_idx] || !window.compact_segments || selected[window_idx].is_empty() {
+            continue;
+        }
+        let additional = window
+            .segment_locations()
+            .filter(|location| !segments.contains(location))
+            .count();
+        if segments.len() + additional > MAX_SEGMENT_LOCATIONS_PER_CLAIM {
+            continue;
+        }
+        segments.extend(window.segment_locations());
+        compactions[window_idx] = true;
+    }
+    compactions
+}
+
 /// Rows not mixed yet (below `VECTOR_LEVEL_MIXED`), in percent of all rows, from
 /// which a vector RECLUSTER FINAL rewrites the whole table once to mix them in.
 const VECTOR_FULL_PASS_NEW_DATA_PERCENT: u64 = 10;
@@ -645,15 +682,22 @@ impl FuseTable {
                             pending_windows[window_idx].tasks[task_idx].selected_block_count();
                     }
                 }
+                let compactions = select_window_compactions(
+                    &pending_windows,
+                    &sorted_tasks,
+                    &selected_task_indices,
+                );
+                let compacted_windows = compactions.iter().filter(|&&compact| compact).count();
 
                 info!(
-                    "recluster: candidate selection summary scanned_blocks={} eligible_blocks={} depth_candidates={} repack_candidates={} selected_tasks={} selected_blocks={} max_tasks={} skipped_negative_level_blocks={} skipped_terminal_level_blocks={} skipped_terminal_level_bytes={}",
+                    "recluster: candidate selection summary scanned_blocks={} eligible_blocks={} depth_candidates={} repack_candidates={} selected_tasks={} selected_blocks={} compacted_windows={} max_tasks={} skipped_negative_level_blocks={} skipped_terminal_level_blocks={} skipped_terminal_level_bytes={}",
                     selection_stats.scanned_blocks,
                     selection_stats.eligible_blocks,
                     depth_candidates,
                     repack_candidates,
                     selected_count,
                     selected_blocks,
+                    compacted_windows,
                     mutator.max_tasks,
                     selection_stats.skipped_negative_level_blocks,
                     selection_stats.skipped_terminal_level_blocks,
@@ -670,11 +714,13 @@ impl FuseTable {
 
                 let mut selected = Vec::new();
                 let mut remaining_windows = Vec::with_capacity(pending_windows.len());
-                for (window_idx, window) in pending_windows.into_iter().enumerate() {
+                for (window_idx, mut window) in pending_windows.into_iter().enumerate() {
                     let task_indices = std::mem::take(&mut selected_task_indices[window_idx]);
                     if task_indices.is_empty() {
                         remaining_windows.push(window);
                     } else {
+                        // Without claim room, remove only the segments the tasks touch.
+                        window.compact_segments = compactions[window_idx];
                         for &task_idx in &task_indices {
                             let task = &window.tasks[task_idx];
                             repack_count += usize::from(task.is_repack_only());
@@ -931,6 +977,7 @@ mod tests {
             tasks: vec![candidate(0..segment_count)],
             selection_stats: ReclusterSelectionStats::default(),
             atomic_tasks: false,
+            compact_segments: false,
         }
     }
 
@@ -1028,6 +1075,42 @@ mod tests {
         let selected = select_task_candidates(&windows, &ranked, 2);
 
         assert_eq!(selected, vec![vec![0, 1]]);
+    }
+
+    #[test]
+    fn test_window_compaction_uses_claim_room_left_by_tasks() {
+        // Each task touches one segment of a 64-segment window. All tasks fit the
+        // claim, but only one whole window fits next to the other tasks.
+        let compact_window = |prefix: &str| {
+            let mut window = window(prefix, 64);
+            window.tasks = vec![candidate([0])];
+            window.compact_segments = true;
+            window
+        };
+        let mut plain = compact_window("plain");
+        plain.compact_segments = false;
+        let windows = vec![compact_window("low"), compact_window("high"), plain];
+        let ranked = vec![
+            (1, 0, score(3), false),
+            (0, 0, score(2), false),
+            (2, 0, score(1), false),
+        ];
+
+        let selected = select_task_candidates(&windows, &ranked, 3);
+        assert_eq!(selected, vec![vec![0], vec![0], vec![0]]);
+        // The higher-ranked window takes the room; the window without
+        // `compact_segments` never compacts.
+        assert_eq!(
+            select_window_compactions(&windows, &ranked, &selected),
+            vec![false, true, false]
+        );
+
+        // An unselected window never compacts.
+        let selected = vec![vec![0], vec![], vec![]];
+        assert_eq!(
+            select_window_compactions(&windows, &ranked, &selected),
+            vec![true, false, false]
+        );
     }
 
     #[test]

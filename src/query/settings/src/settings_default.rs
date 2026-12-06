@@ -1103,6 +1103,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
+                ("enable_recluster_compact_window_segments", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "When a recluster task rewrites blocks of a candidate window whose blocks fit in fewer segments, also repack the window's untouched segments in the same commit, as far as the segment claim limit allows.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),
                     desc: "Sets the seconds that recluster final will be timeout.",

@@ -257,6 +257,9 @@ pub struct ReclusterCandidateWindow {
     pub(crate) selection_stats: ReclusterSelectionStats,
     // The tasks are one joint-gain winner and must be selected as a batch.
     pub(crate) atomic_tasks: bool,
+    // The window's blocks fit in fewer segments: a selected rewrite task may also
+    // repack the untouched segments, whose `SegmentInfo` is then cached as well.
+    pub(crate) compact_segments: bool,
 }
 
 impl ReclusterCandidateWindow {
@@ -290,6 +293,13 @@ impl ReclusterCandidateWindow {
                 .map(|(window_pos, _)| self.segments[*window_pos].0.0.as_str())
                 .collect()
         }
+    }
+
+    /// Every segment path of the window.
+    pub(crate) fn segment_locations(&self) -> impl Iterator<Item = &str> {
+        self.segments
+            .iter()
+            .map(|(location, _)| location.0.as_str())
     }
 }
 
@@ -353,6 +363,8 @@ pub struct ReclusterMutator {
     pub(crate) properties: ReclusterProperties,
     strategy: Arc<dyn ReclusterStrategy>,
     virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    // `enable_recluster_compact_window_segments`.
+    compact_window_segments: bool,
 }
 
 /// Caps the selected block bytes of one recluster task.
@@ -466,6 +478,9 @@ impl ReclusterMutator {
         } else {
             None
         };
+        let compact_window_segments = ctx
+            .get_settings()
+            .get_enable_recluster_compact_window_segments()?;
 
         Ok(Self {
             ctx,
@@ -476,6 +491,7 @@ impl ReclusterMutator {
             properties,
             strategy,
             virtual_column_layout_policy: table.virtual_column_layout_policy(),
+            compact_window_segments,
         })
     }
 
@@ -517,6 +533,10 @@ impl ReclusterMutator {
             memory_threshold,
             vector_cluster_info,
         );
+        let compact_window_segments = ctx
+            .get_settings()
+            .get_enable_recluster_compact_window_segments()
+            .expect("get enable_recluster_compact_window_segments setting for recluster mutator");
         Self {
             ctx,
             operator,
@@ -526,6 +546,7 @@ impl ReclusterMutator {
             properties,
             strategy,
             virtual_column_layout_policy: Default::default(),
+            compact_window_segments,
         }
     }
 
@@ -568,6 +589,7 @@ impl ReclusterMutator {
             tasks: Vec::new(),
             selection_stats: self.selection_stats(&blocks),
             atomic_tasks: false,
+            compact_segments: false,
         };
         let mut selected_window_positions = vec![false; window_segment_infos.len()];
 
@@ -598,6 +620,12 @@ impl ReclusterMutator {
         }
         candidate_window.tasks = tasks;
 
+        let selected_segment_count = window_segment_infos.len();
+        let target_segment_count =
+            total_block_count.div_ceil(self.properties.block_thresholds.block_per_segment);
+        let compactable = total_block_count > 0
+            && selected_segment_count > 1
+            && target_segment_count < selected_segment_count;
         if candidate_window.tasks.is_empty() {
             let all_original_stats = blocks
                 .iter()
@@ -611,16 +639,10 @@ impl ReclusterMutator {
                     ) == cmp::Ordering::Greater
                 })
             };
-            let selected_segment_count = window_segment_infos.len();
-            let target_segment_count =
-                total_block_count.div_ceil(self.properties.block_thresholds.block_per_segment);
-            let compactable_repack = total_block_count > 0
-                && selected_segment_count > 1
-                && target_segment_count < selected_segment_count;
             let unordered_repack = self.properties.mode == ReclusterMode::Conservative
                 && all_original_stats
                 && unordered();
-            if compactable_repack || unordered_repack {
+            if compactable || unordered_repack {
                 // Repack-only candidate removes segments without rewrite tasks.
                 selected_window_positions.fill(true);
                 candidate_window.tasks.push(ReclusterTaskCandidate {
@@ -638,6 +660,11 @@ impl ReclusterMutator {
             } else {
                 return Ok(candidate_window);
             }
+        } else if compactable && self.compact_window_segments {
+            // The rewrite tasks touch part of the window only. Cache every segment so that
+            // a selected task can repack the untouched ones in the same commit.
+            selected_window_positions.fill(true);
+            candidate_window.compact_segments = true;
         }
 
         for (window_pos, selected) in selected_window_positions.into_iter().enumerate() {
@@ -1294,6 +1321,17 @@ impl ReclusterMutator {
                     },
                 });
                 selected_block_count += block_metas.len() as u64;
+            }
+            if window.compact_segments {
+                // Repack the untouched segments together with the touched ones: all of
+                // their blocks are retained.
+                for (location, segment_info) in &window.segments {
+                    if let Some(segment_info) = segment_info {
+                        removed_segment_infos
+                            .entry(live_segments[location])
+                            .or_insert_with(|| segment_info.clone());
+                    }
+                }
             }
         }
 
