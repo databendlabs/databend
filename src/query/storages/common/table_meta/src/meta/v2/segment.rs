@@ -450,10 +450,14 @@ pub struct BlockMeta {
     /// file at `location`.
     ///
     /// Each leaf column id appears in exactly one group. The order does not affect which group
-    /// serves a column; `location` only mirrors the last group. Mutate only through
-    /// `append_column_group` and `compact_column_groups`. A segment holding a split block must
-    /// be written with a format version older binaries reject, because they would read
-    /// `location` and `col_metas` as a legacy block.
+    /// serves a column. Mutate only through `append_column_group` and `into_dual_write`.
+    ///
+    /// The legacy fields (`location`, `col_metas`, the Bloom index) of a split block either
+    /// mirror the last group with `col_metas` empty, or, for a dual-write block, describe a
+    /// whole copy of the block that is also the first group. Binaries before v1.2.964 do not
+    /// know this field and read the legacy fields, so they read a dual-write block correctly.
+    /// A segment holding any other split block must be written with a format version older
+    /// binaries reject.
     #[serde(default)]
     pub column_groups: Vec<ColumnGroupFileMeta>,
     pub compression: Compression,

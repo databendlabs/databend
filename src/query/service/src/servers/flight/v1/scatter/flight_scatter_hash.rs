@@ -302,7 +302,7 @@ mod tests {
             None,
             "lower",
             &[],
-            &[column_expr(0, DataType::String)],
+            vec![column_expr(0, DataType::String)],
             &BUILTIN_FUNCTIONS,
         )?;
         let evaluated_keys = vec![
@@ -484,12 +484,12 @@ mod tests {
             None,
             "bit_and",
             &[],
-            &[
+            vec![
                 check_function(
                     None,
                     "bit_shift_right",
                     &[],
-                    &[row_id, u64_constant((64 - NUM_ROW_ID_PREFIX_BITS) as u64)],
+                    vec![row_id, u64_constant((64 - NUM_ROW_ID_PREFIX_BITS) as u64)],
                     &BUILTIN_FUNCTIONS,
                 )?,
                 u64_constant(((1 << NUM_BLOCK_ID_BITS) - 1) as u64),

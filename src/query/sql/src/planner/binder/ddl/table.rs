@@ -907,7 +907,7 @@ impl Binder {
         return Ok(Plan::CreateTable(Box::new(CreateTablePlan {
             create_option: create_option.clone().into(),
             tenant: self.ctx.get_tenant(),
-            catalog: catalog.name().clone(),
+            catalog: catalog.name(),
             database,
             table,
             // CLONE metadata is built from CloneTableSource::table_info. These fields only satisfy
@@ -1415,7 +1415,7 @@ impl Binder {
         let plan = CreateTablePlan {
             create_option: create_option.clone().into(),
             tenant: self.ctx.get_tenant(),
-            catalog: catalog.name().clone(),
+            catalog: catalog.name(),
             database: database.clone(),
             table,
             schema: schema.clone(),
@@ -2624,7 +2624,7 @@ impl Binder {
                 }
             }
             fields_stats_truncate_len.push(column.stats_truncate_len);
-            let mut field = TableField::new(&name, schema_data_type.clone());
+            let mut field = TableField::new(&name, schema_data_type);
             if let Some(expr) = &column.expr {
                 match expr {
                     ColumnExpr::Default(default_expr) => {

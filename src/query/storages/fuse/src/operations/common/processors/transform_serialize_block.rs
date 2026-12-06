@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_base::base::ProgressValues;
@@ -24,6 +26,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataBlock;
+use databend_common_expression::FieldIndex;
 use databend_common_expression::TableSchema;
 use databend_common_metrics::storage::metrics_inc_recluster_write_block_nums;
 use databend_common_pipeline::core::Event;
@@ -36,6 +39,8 @@ use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storage::MutationStatus;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::RangeIndex;
+use databend_storages_common_table_meta::meta::ColumnGroupBloomMeta;
+use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Operator;
@@ -48,13 +53,14 @@ use crate::io::BlockBuilder;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
 use crate::io::JsonPathStatisticsBuilder;
-use crate::io::PendingBlockSerialization;
 use crate::io::VirtualColumnBuilder;
 use crate::io::block_index::create_block_index_specs;
+use crate::io::block_index::create_column_group_index_specs;
 use crate::io::granule_index::build_granule_index_specs;
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
+use crate::operations::common::RewrittenColumnGroup;
 use crate::operations::mutation::ClusterStatsGenType;
 use crate::operations::mutation::SerializeDataMeta;
 use crate::statistics::ClusterStatsGenerator;
@@ -69,8 +75,23 @@ enum State {
         virtual_column_layout: Option<VirtualColumnLayout>,
     },
     Serialized {
-        pending: PendingBlockSerialization,
+        serialized: BlockSerialization,
+        /// The column group file of a dual-write partial UPDATE.
+        group: Option<BlockSerialization>,
         index: Option<BlockMetaIndex>,
+    },
+}
+
+/// How a serializer writes the blocks a partial UPDATE changes.
+enum PartialUpdateOutput {
+    /// `block_builder` writes the new values of the written columns as a column group file.
+    ColumnGroup,
+    /// `block_builder` writes the whole block, which older binaries read, and
+    /// `group_builder` writes its columns at `fields` as a column group file, which this
+    /// binary reads.
+    DualWrite {
+        fields: BTreeSet<FieldIndex>,
+        group_builder: Box<BlockBuilder>,
     },
 }
 
@@ -87,6 +108,8 @@ pub struct TransformSerializeBlock {
     dal: Operator,
     table_id: Option<u64>, // Only used in multi table insert
     kind: MutationKind,
+    /// Set for a partial UPDATE.
+    partial_update: Option<PartialUpdateOutput>,
     pending_merge_hll: bool,
     pending_logical_change: (u64, u64),
 }
@@ -157,6 +180,69 @@ impl TransformSerializeBlock {
             Some(virtual_column_layout),
             table_meta_timestamps,
         )
+    }
+
+    /// Writes each input block, which holds new values of `fields` of
+    /// `table.schema_with_stream()`, as a column group file of the block it replaces.
+    pub fn try_create_for_column_group(
+        ctx: Arc<dyn TableContext>,
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+        table: &FuseTable,
+        fields: &[FieldIndex],
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Result<Self> {
+        let mut serializer = Self::do_create(
+            ctx,
+            input,
+            output,
+            table,
+            ClusterStatsGenerator::default(),
+            MutationKind::Update,
+            false,
+            None,
+            table_meta_timestamps,
+        )?;
+        serializer.block_builder =
+            column_group_builder(serializer.block_builder.clone(), table, fields)?;
+        serializer.partial_update = Some(PartialUpdateOutput::ColumnGroup);
+        Ok(serializer)
+    }
+
+    /// Writes each input block, which holds every field of `table.schema_with_stream()`, as a
+    /// whole block that replaces the block it came from, and its `fields`, the fields a
+    /// partial UPDATE writes, as a column group file of that whole block.
+    ///
+    /// The result is a dual-write block: an older binary reads the whole block, and this
+    /// binary reads `fields` from the column group file.
+    pub fn try_create_for_dual_write(
+        ctx: Arc<dyn TableContext>,
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+        table: &FuseTable,
+        cluster_stats_gen: ClusterStatsGenerator,
+        fields: &[FieldIndex],
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Result<Self> {
+        let mut serializer = Self::do_create(
+            ctx,
+            input,
+            output,
+            table,
+            cluster_stats_gen,
+            MutationKind::Update,
+            false,
+            None,
+            table_meta_timestamps,
+        )?;
+        let mut group_builder = serializer.block_builder.clone();
+        group_builder.cluster_stats_gen = ClusterStatsGenerator::default();
+        let group_builder = column_group_builder(group_builder, table, fields)?;
+        serializer.partial_update = Some(PartialUpdateOutput::DualWrite {
+            fields: fields.iter().copied().collect(),
+            group_builder: Box::new(group_builder),
+        });
+        Ok(serializer)
     }
 
     fn do_create(
@@ -265,6 +351,7 @@ impl TransformSerializeBlock {
             json_path_statistics_builder,
             table_meta_timestamps,
             serialize_hll,
+            column_group_file: false,
         };
         Ok(TransformSerializeBlock {
             state: State::Consume,
@@ -278,6 +365,7 @@ impl TransformSerializeBlock {
             dal: table.get_operator(),
             table_id: if with_tid { Some(table.get_id()) } else { None },
             kind,
+            partial_update: None,
             pending_merge_hll: false,
             pending_logical_change: (0, 0),
         })
@@ -302,7 +390,7 @@ impl TransformSerializeBlock {
         &mut self,
         extended_block_meta: ExtendedBlockMeta,
         index: Option<BlockMetaIndex>,
-    ) {
+    ) -> Result<()> {
         let merge_hll = std::mem::take(&mut self.pending_merge_hll);
         let (logical_updated_rows, logical_deleted_rows) =
             std::mem::take(&mut self.pending_logical_change);
@@ -332,44 +420,59 @@ impl TransformSerializeBlock {
                 output_row: self.recluster_output_row,
             })));
             self.recluster_merged_names.clear();
-            return;
+            return Ok(());
         }
-        self.output_data = Some(if let Some(index) = index {
-            Self::mutation_logs(
-                MutationLogEntry::ReplacedBlock {
-                    index,
-                    block_meta: Arc::new(extended_block_meta),
-                },
-                logical_updated_rows,
-                logical_deleted_rows,
-            )
-        } else {
-            if matches!(self.kind, MutationKind::Insert) && self.table_id.is_none() {
-                self.block_builder
-                    .ctx
-                    .mutation_state()
-                    .add_mutation_status(MutationStatus {
-                        insert_rows: extended_block_meta.block_meta.row_count,
-                        update_rows: 0,
-                        deleted_rows: 0,
-                    });
-            }
-            if matches!(self.kind, MutationKind::Insert) {
-                DataBlock::empty_with_meta(Box::new(extended_block_meta))
-            } else {
-                if matches!(self.kind, MutationKind::Recluster) {
-                    metrics_inc_recluster_write_block_nums();
-                }
+        self.output_data = Some(
+            if matches!(self.partial_update, Some(PartialUpdateOutput::ColumnGroup)) {
+                let index = index.ok_or_else(|| {
+                    ErrorCode::Internal("a column group file must replace a block")
+                })?;
                 Self::mutation_logs(
-                    MutationLogEntry::AppendBlock {
-                        block_meta: Arc::new(extended_block_meta),
-                        merge_hll,
+                    MutationLogEntry::AppendColumnGroup {
+                        index,
+                        column_group: Box::new(rewritten_column_group(extended_block_meta)),
                     },
                     logical_updated_rows,
                     logical_deleted_rows,
                 )
-            }
-        });
+            } else if let Some(index) = index {
+                Self::mutation_logs(
+                    MutationLogEntry::ReplacedBlock {
+                        index,
+                        block_meta: Arc::new(extended_block_meta),
+                    },
+                    logical_updated_rows,
+                    logical_deleted_rows,
+                )
+            } else {
+                if matches!(self.kind, MutationKind::Insert) && self.table_id.is_none() {
+                    self.block_builder
+                        .ctx
+                        .mutation_state()
+                        .add_mutation_status(MutationStatus {
+                            insert_rows: extended_block_meta.block_meta.row_count,
+                            update_rows: 0,
+                            deleted_rows: 0,
+                        });
+                }
+                if matches!(self.kind, MutationKind::Insert) {
+                    DataBlock::empty_with_meta(Box::new(extended_block_meta))
+                } else {
+                    if matches!(self.kind, MutationKind::Recluster) {
+                        metrics_inc_recluster_write_block_nums();
+                    }
+                    Self::mutation_logs(
+                        MutationLogEntry::AppendBlock {
+                            block_meta: Arc::new(extended_block_meta),
+                            merge_hll,
+                        },
+                        logical_updated_rows,
+                        logical_deleted_rows,
+                    )
+                }
+            },
+        );
+        Ok(())
     }
 
     fn mutation_logs(
@@ -556,18 +659,31 @@ impl Processor for TransformSerializeBlock {
                     block_builder.virtual_column_builder =
                         Some(builder.with_adaptive_layout(Arc::new(layout)));
                 }
-                let serialized =
-                    block_builder.build(block, |block, generator| match &stats_type {
-                        ClusterStatsGenType::Generally => generator.gen_stats_for_append(block),
-                        ClusterStatsGenType::WithOrigin(origin_stats) => {
-                            generator.gen_with_origin_stats(block, origin_stats.clone())
-                        }
-                    })?;
+                let gen_stats = |block, generator: &ClusterStatsGenerator| match &stats_type {
+                    ClusterStatsGenType::Generally => generator.gen_stats_for_append(block),
+                    ClusterStatsGenType::WithOrigin(origin_stats) => {
+                        generator.gen_with_origin_stats(block, origin_stats.clone())
+                    }
+                };
+                let group = match &self.partial_update {
+                    Some(PartialUpdateOutput::DualWrite {
+                        fields,
+                        group_builder,
+                    }) => Some(group_builder.build(block.clone().project(fields), gen_stats)?),
+                    _ => None,
+                };
+                let serialized = block_builder.build(block, gen_stats)?;
 
-                match serialized {
-                    BlockSerialization::Written(meta) => self.finish_serialized(meta, index),
-                    BlockSerialization::Pending(pending) => {
-                        self.state = State::Serialized { pending, index };
+                match (serialized, group) {
+                    (BlockSerialization::Written(meta), None) => {
+                        self.finish_serialized(meta, index)?
+                    }
+                    (serialized, group) => {
+                        self.state = State::Serialized {
+                            serialized,
+                            group,
+                            index,
+                        };
                     }
                 }
             }
@@ -579,12 +695,92 @@ impl Processor for TransformSerializeBlock {
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Consume) {
-            State::Serialized { pending, index } => {
-                let extended_block_meta = BlockWriter::write_down(&self.dal, pending).await?;
-                self.finish_serialized(extended_block_meta, index);
+            State::Serialized {
+                serialized,
+                group,
+                index,
+            } => {
+                let extended_block_meta = match group {
+                    Some(group) => {
+                        let (mut whole_block, group) = futures::try_join!(
+                            write_down(&self.dal, serialized),
+                            write_down(&self.dal, group),
+                        )?;
+                        whole_block.block_meta = whole_block
+                            .block_meta
+                            .into_dual_write(rewritten_column_group(group).group)?;
+                        whole_block
+                    }
+                    None => write_down(&self.dal, serialized).await?,
+                };
+                self.finish_serialized(extended_block_meta, index)?;
             }
             _ => return Err(ErrorCode::Internal("It's a bug.")),
         }
         Ok(())
+    }
+}
+
+/// `builder` changed to write `fields` of `table.schema_with_stream()` as a column group file,
+/// with the Bloom index of those fields and no other index.
+fn column_group_builder(
+    mut builder: BlockBuilder,
+    table: &FuseTable,
+    fields: &[FieldIndex],
+) -> Result<BlockBuilder> {
+    let schema_with_stream = table.schema_with_stream();
+    let column_ids = fields
+        .iter()
+        .map(|index| schema_with_stream.field(*index).column_id())
+        .collect::<HashSet<_>>();
+    let mut source_schema = builder.source_schema.as_ref().clone();
+    source_schema
+        .fields
+        .retain(|field| column_ids.contains(&field.column_id()));
+    let source_schema = Arc::new(source_schema);
+    builder.bloom_columns_map = table
+        .bloom_index_cols
+        .bloom_index_fields(source_schema.clone(), BloomIndex::supported_type)?;
+    builder.ndv_columns_map = table
+        .approx_distinct_cols
+        .distinct_column_fields(source_schema.clone(), RangeIndex::supported_table_type)?;
+    builder.block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
+    builder.top_n = None;
+    builder.virtual_column_builder = None;
+    builder.json_path_statistics_builder = None;
+    // The column group meta keeps no granule layout, so do not write one.
+    builder.granule_index_specs = Vec::new();
+    builder.write_settings.index_granularity = None;
+    builder.source_schema = source_schema;
+    builder.column_group_file = true;
+    Ok(builder)
+}
+
+/// Uploads `serialized` unless the builder already wrote it.
+async fn write_down(dal: &Operator, serialized: BlockSerialization) -> Result<ExtendedBlockMeta> {
+    match serialized {
+        BlockSerialization::Written(meta) => Ok(meta),
+        BlockSerialization::Pending(pending) => BlockWriter::write_down(dal, pending).await,
+    }
+}
+
+/// The column group file that `written` describes, as a block of only the written columns.
+fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
+    let block = written.block_meta;
+    RewrittenColumnGroup {
+        group: ColumnGroupFileMeta {
+            location: block.location,
+            file_size: block.file_size,
+            leaf_column_metas: block.col_metas,
+            bloom: block
+                .bloom_filter_index_location
+                .map(|location| ColumnGroupBloomMeta {
+                    location,
+                    file_size: block.bloom_filter_index_size,
+                }),
+            compression: block.compression,
+        },
+        col_stats: block.col_stats,
+        column_hlls: written.column_hlls,
     }
 }

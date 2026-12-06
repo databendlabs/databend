@@ -49,7 +49,7 @@ impl<const GC: bool> TransformFilter<GC> {
             expr,
             func_ctx,
             max_block_size,
-            Some(projections.clone()),
+            Some(projections),
             &BUILTIN_FUNCTIONS,
             false,
         );

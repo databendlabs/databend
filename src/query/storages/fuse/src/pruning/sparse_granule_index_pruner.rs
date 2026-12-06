@@ -407,7 +407,7 @@ impl GranulePredicateEvaluator {
                 Domain::full(data_type)
             } else {
                 let stat = ColumnStatistics::new((*min).clone(), (*max).clone(), 0, 0, None);
-                statistics_to_domain(vec![&stat], data_type)
+                statistics_to_domain(vec![&stat], data_type, None)
             };
             page_domains.push((*index, domain));
         }
@@ -917,7 +917,7 @@ fn constraints_to_domain(constraints: &[RangeConstraint<String>]) -> ConstraintD
     }
 
     let stat = ColumnStatistics::new(lower, upper, 0, 0, None);
-    ConstraintDomain::Domain(statistics_to_domain(vec![&stat], data_type))
+    ConstraintDomain::Domain(statistics_to_domain(vec![&stat], data_type, None))
 }
 
 fn discrete_successor(value: &Scalar) -> Option<Scalar> {
@@ -1038,7 +1038,7 @@ mod tests {
     }
 
     fn call(name: &str, args: Vec<Expr<String>>) -> Expr<String> {
-        check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS).unwrap()
+        check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn tuple(values: Vec<Scalar>) -> Scalar {

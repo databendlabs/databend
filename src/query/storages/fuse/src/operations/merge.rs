@@ -127,6 +127,7 @@ impl FuseTable {
             json_path_statistics_builder,
             table_meta_timestamps,
             serialize_hll: true,
+            column_group_file: false,
         };
         let config = MatchedAggregatorConfig::try_create(self, block_builder)?;
         let aggregator =

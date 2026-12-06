@@ -34,8 +34,8 @@ use chrono::FixedOffset;
 use chrono::Utc;
 use databend_common_base::base::OrderedFloat;
 use log::error;
-use serde_derive::Deserialize;
-use serde_derive::Serialize;
+use serde::Deserialize;
+use serde::Serialize;
 
 use super::PrimitiveType;
 

@@ -155,7 +155,7 @@ impl GranuleIndex {
             let f = &self.cluster_key_fields[idx];
             if self.column_refs.contains_key(f.name()) {
                 let stat = ColumnStatistics::new(min.clone(), max.clone(), 0, 0, None);
-                let domain = statistics_to_domain(vec![&stat], f.data_type());
+                let domain = statistics_to_domain(vec![&stat], f.data_type(), None);
                 input_domains.insert(f.name().clone(), domain);
             }
 

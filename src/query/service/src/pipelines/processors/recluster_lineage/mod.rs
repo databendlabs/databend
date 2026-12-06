@@ -119,6 +119,7 @@ pub fn build_recluster_lineage_pipeline(
     let num_fields = schema.fields().len();
     let reader = BlockReader::create(
         ctx.clone(),
+        table.file_owner(),
         table.get_operator(),
         schema.clone(),
         Projection::Columns((0..num_fields).collect()),

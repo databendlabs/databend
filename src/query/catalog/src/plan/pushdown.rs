@@ -460,12 +460,12 @@ impl PushDownInfo {
             (Some(f), Some(sf)) => {
                 let a = f.filter.as_expr(fn_registry);
                 let b = sf.filter.as_expr(fn_registry);
-                let combined = check_function(None, "and_filters", &[], &[a, b], fn_registry)
+                let combined = check_function(None, "and_filters", &[], vec![a, b], fn_registry)
                     .expect("and_filters must be valid");
 
                 let inv_a = f.inverted_filter.as_expr(fn_registry);
                 let inv_b = sf.inverted_filter.as_expr(fn_registry);
-                let combined_inv = check_function(None, "or", &[], &[inv_a, inv_b], fn_registry)
+                let combined_inv = check_function(None, "or", &[], vec![inv_a, inv_b], fn_registry)
                     .expect("or must be valid");
 
                 Some(Filters {

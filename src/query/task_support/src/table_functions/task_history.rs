@@ -218,13 +218,9 @@ impl AsyncSource for TaskHistorySource {
             .get_task_client()
             .show_task_runs_full(cfg, req)
             .await?;
-        let task_runs = resp
-            .into_iter()
-            .flat_map(|r| r.task_runs)
-            .collect::<Vec<_>>();
         parse_task_runs_to_datablock(
-            task_runs
-                .into_iter()
+            resp.into_iter()
+                .flat_map(|r| r.task_runs)
                 .map(TaskRun::try_from)
                 .collect::<Result<Vec<_>>>()?,
         )

@@ -390,11 +390,8 @@ async fn show_account_grants(
         }
         "role" => {
             let current_user_roles = ctx.get_all_effective_roles().await?;
-            let effective_roles_names: Vec<String> = current_user_roles
-                .iter()
-                .map(|role| role.name.to_string())
-                .collect();
-            if !effective_roles_names.contains(&name.to_string()) && !has_grant_priv {
+            let is_effective_role = current_user_roles.iter().any(|role| role.name == name);
+            if !is_effective_role && !has_grant_priv {
                 let mut roles: Vec<String> = current_user.grants.roles_vec();
                 roles.sort();
                 return Err(ErrorCode::PermissionDenied(format!(
@@ -1002,7 +999,7 @@ async fn show_object_grant(
             for w in warehouses {
                 if let WarehouseInfo::SystemManaged(rw) = w {
                     if rw.id == name {
-                        id = rw.role_id.to_string();
+                        id = rw.role_id;
                         break;
                     }
                 }
@@ -1071,7 +1068,7 @@ async fn show_object_grant(
                     GrantObject::Procedure(procedure_id),
                     OwnershipObject::Procedure { procedure_id },
                     Some(procedure_id.to_string()),
-                    p.to_string(),
+                    p,
                 )
             } else {
                 return Err(ErrorCode::UnknownProcedure(format!(

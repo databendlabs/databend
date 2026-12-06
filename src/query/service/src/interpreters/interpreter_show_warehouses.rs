@@ -84,7 +84,7 @@ impl Interpreter for ShowWarehousesInterpreter {
                             warehouses_name.push(Scalar::String(v.id.clone()).as_ref());
                             warehouses_type
                                 .push(Scalar::String(String::from("System-Managed")).as_ref());
-                            warehouses_status.push(Scalar::String(v.status.clone()).as_ref());
+                            warehouses_status.push(Scalar::String(v.status).as_ref());
                         }
                     }
                 }

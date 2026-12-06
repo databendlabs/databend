@@ -186,7 +186,7 @@ where
             .into_iter()
             .map(|meta| {
                 assert!(!meta.bounds.is_empty());
-                meta.bounds.clone()
+                meta.bounds
             })
             .collect();
 

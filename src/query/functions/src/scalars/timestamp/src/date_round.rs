@@ -24,6 +24,8 @@ use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionProperty;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::date::DATE_MAX;
@@ -37,8 +39,6 @@ use databend_common_expression::types::timestamp::MICROS_PER_SEC;
 use databend_common_expression::types::timestamp::TIMESTAMP_MAX;
 use databend_common_expression::types::timestamp::TIMESTAMP_MIN;
 use databend_common_expression::types::timestamp::check_timestamp;
-use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_timezone::components_from_timestamp;
 use databend_common_timezone::fast_utc_from_local;
 
@@ -389,39 +389,31 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<DateType, Int64Type, DateType, _, _>(
         "to_start_of_week",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<DateType, Int64Type, DateType>(|val, mode, output, ctx| {
-            let result = if mode == 0 {
-                DateRounder::eval_date::<ToLastSunday>(val)
-            } else {
-                DateRounder::eval_date::<ToLastMonday>(val)
-            };
-            match result {
-                Ok(value) => output.push(value),
-                Err(error) => {
-                    ctx.set_error(output.len(), error);
-                    output.push(0);
-                }
-            }
-        }),
+        try_vectorize_with_builder_2_arg::<DateType, Int64Type, DateType, _>(
+            |val, mode, output, _| {
+                let result = if mode == 0 {
+                    DateRounder::eval_date::<ToLastSunday>(val)
+                } else {
+                    DateRounder::eval_date::<ToLastMonday>(val)
+                };
+                output.push(*result.as_ref().unwrap_or(&0));
+                result.map(|_| ())
+            },
+        ),
     );
     registry.register_context_dependent(|registry| {
         registry.register_passthrough_nullable_2_arg::<TimestampType, Int64Type, DateType, _, _>(
             "to_start_of_week",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<TimestampType, Int64Type, DateType>(
+            try_vectorize_with_builder_2_arg::<TimestampType, Int64Type, DateType, _>(
                 |val, mode, output, ctx| {
                     let result = if mode == 0 {
                         DateRounder::eval_timestamp::<ToLastSunday>(val, &ctx.func_ctx.tz)
                     } else {
                         DateRounder::eval_timestamp::<ToLastMonday>(val, &ctx.func_ctx.tz)
                     };
-                    match result {
-                        Ok(value) => output.push(value),
-                        Err(error) => {
-                            ctx.set_error(output.len(), error);
-                            output.push(0);
-                        }
-                    }
+                    output.push(*result.as_ref().unwrap_or(&0));
+                    result.map(|_| ())
                 },
             ),
         );
@@ -458,14 +450,11 @@ fn register_timestamp_round(registry: &mut FunctionRegistry, name: &'static str,
                 {
                     return Value::Column(rounded);
                 }
-                vectorize_with_builder_1_arg::<TimestampType, TimestampType>(
-                    move |value, output, ctx| match round_timestamp(value, &ctx.func_ctx.tz, round)
-                    {
-                        Ok(value) => output.push(value),
-                        Err(error) => {
-                            ctx.set_error(output.len(), error);
-                            output.push(0);
-                        }
+                try_vectorize_with_builder_1_arg::<TimestampType, TimestampType, _>(
+                    move |value, output, ctx| {
+                        let result = round_timestamp(value, &ctx.func_ctx.tz, round);
+                        output.push(*result.as_ref().unwrap_or(&0));
+                        result.map(|_| ())
                     },
                 )(val, ctx)
             },
@@ -490,14 +479,10 @@ where T: RoundDate {
     registry.register_passthrough_nullable_1_arg::<DateType, DateType, _>(
         name,
         |_, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_1_arg::<DateType, DateType>(|value, output, ctx| {
-            match DateRounder::eval_date::<T>(value) {
-                Ok(value) => output.push(value),
-                Err(error) => {
-                    ctx.set_error(output.len(), error);
-                    output.push(0);
-                }
-            }
+        try_vectorize_with_builder_1_arg::<DateType, DateType, _>(|value, output, _| {
+            let result = DateRounder::eval_date::<T>(value);
+            output.push(*result.as_ref().unwrap_or(&0));
+            result.map(|_| ())
         }),
     );
     // A timestamp is rounded in the session time zone.
@@ -505,14 +490,10 @@ where T: RoundDate {
         registry.register_passthrough_nullable_1_arg::<TimestampType, DateType, _>(
             name,
             |_, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_1_arg::<TimestampType, DateType>(|value, output, ctx| {
-                match DateRounder::eval_timestamp::<T>(value, &ctx.func_ctx.tz) {
-                    Ok(value) => output.push(value),
-                    Err(error) => {
-                        ctx.set_error(output.len(), error);
-                        output.push(0);
-                    }
-                }
+            try_vectorize_with_builder_1_arg::<TimestampType, DateType, _>(|value, output, ctx| {
+                let result = DateRounder::eval_timestamp::<T>(value, &ctx.func_ctx.tz);
+                output.push(*result.as_ref().unwrap_or(&0));
+                result.map(|_| ())
             }),
         );
     });

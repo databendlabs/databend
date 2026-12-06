@@ -316,10 +316,15 @@ fn write_variant(
             return Ok(());
         }
         ScalarRef::Map(col) => {
-            let typ = if let Some(TableDataType::Map(typ)) = table_data_type {
-                Some(typ.remove_nullable())
-            } else {
-                None
+            // The entries of a MAP are (key, value) tuples; the values are written as values.
+            let typ = match table_data_type {
+                Some(TableDataType::Map(entry)) => match entry.remove_nullable() {
+                    TableDataType::Tuple { fields_type, .. } if fields_type.len() == 2 => {
+                        Some(fields_type[1].remove_nullable())
+                    }
+                    _ => None,
+                },
+                _ => None,
             };
 
             let kv_col = KvPair::<AnyType, AnyType>::try_downcast_column(&col).unwrap();
@@ -331,8 +336,9 @@ fn write_variant(
                     ScalarRef::Decimal(v) => v.to_string(),
                     ScalarRef::Boolean(v) => v.to_string(),
                     ScalarRef::Timestamp(v) => timestamp_to_string(v, tz).to_string(),
-                    ScalarRef::Date(v) => date_to_string(v).to_string(),
-                    _ => unreachable!(),
+                    ScalarRef::Date(v) => date_to_string(v),
+                    // A file can hold a MAP with another key type, BINARY for one.
+                    _ => return Err(jsonb::Error::InvalidCast),
                 };
                 let mut val = vec![];
                 write_variant(v, tz, &mut val, typ.as_ref())?;
@@ -486,4 +492,293 @@ pub fn cast_scalars_to_variants(
     table_data_type: Option<&TableDataType>,
 ) -> BinaryColumn {
     write_variants(scalars, tz, table_data_type).expect("failed to encode scalars as jsonb")
+}
+
+// JSONB layout constants, as written by the `jsonb` crate's encoder.
+const JSONB_ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
+const JSONB_OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+const JSONB_SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
+const JSONB_CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
+const JSONB_CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
+const JSONB_NULL_JENTRY: u32 = 0x0000_0000;
+const JSONB_STRING_TAG: u32 = 0x1000_0000;
+const JSONB_CONTAINER_TAG: u32 = 0x5000_0000;
+const JSONB_JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
+
+/// How each level of a nested type is encoded, resolved once per column.
+enum NestedVariantLayout {
+    /// A STRUCT as a JSONB object: `fields[i]` named `names[i]`, written in `order`, which
+    /// sorts the members by name as JSONB requires.
+    Object {
+        names: Vec<String>,
+        order: Vec<usize>,
+        fields: Vec<NestedVariantLayout>,
+    },
+    Array(Box<NestedVariantLayout>),
+    /// Any other type, encoded value by value with `write_variant`.
+    Value(TableDataType),
+}
+
+impl NestedVariantLayout {
+    fn new(table_data_type: &TableDataType) -> Self {
+        match table_data_type.remove_nullable() {
+            TableDataType::Tuple {
+                fields_name,
+                fields_type,
+            } => {
+                let mut order = (0..fields_name.len()).collect::<Vec<_>>();
+                order.sort_by(|a, b| fields_name[*a].cmp(&fields_name[*b]));
+                if order
+                    .windows(2)
+                    .any(|pair| fields_name[pair[0]] == fields_name[pair[1]])
+                {
+                    // `write_variant` rejects duplicate keys; let it report the error.
+                    return Self::Value(table_data_type.remove_nullable());
+                }
+                let fields = fields_type.iter().map(Self::new).collect();
+                Self::Object {
+                    names: fields_name,
+                    order,
+                    fields,
+                }
+            }
+            TableDataType::Array(item) => Self::Array(Box::new(Self::new(&item))),
+            other => Self::Value(other),
+        }
+    }
+}
+
+/// Writes JSONB values of a nested column straight into one buffer.
+struct NestedVariantWriter<'a> {
+    tz: &'a Tz,
+    buf: Vec<u8>,
+    // Reused encoding of the current leaf value.
+    scratch: Vec<u8>,
+}
+
+impl NestedVariantWriter<'_> {
+    /// Writes row `row` of `column` as a JSONB value of its own.
+    fn write_row(
+        &mut self,
+        layout: &NestedVariantLayout,
+        column: &Column,
+        row: usize,
+    ) -> std::result::Result<(), jsonb::Error> {
+        match (layout, column) {
+            (_, Column::Nullable(nullable)) => {
+                if nullable.validity().get_bit(row) {
+                    self.write_row(layout, nullable.column(), row)
+                } else {
+                    self.buf.extend_from_slice(JSONB_NULL);
+                    Ok(())
+                }
+            }
+            (NestedVariantLayout::Object { .. }, Column::Tuple(_))
+            | (NestedVariantLayout::Array(_), Column::Array(_)) => {
+                self.write_container(layout, column, row)
+            }
+            _ => self.write_value_row(layout, column, row),
+        }
+    }
+
+    /// Writes a member of a container, returning its `JEntry`.
+    fn write_member(
+        &mut self,
+        layout: &NestedVariantLayout,
+        column: &Column,
+        row: usize,
+    ) -> std::result::Result<u32, jsonb::Error> {
+        match (layout, column) {
+            (_, Column::Nullable(nullable)) => {
+                if nullable.validity().get_bit(row) {
+                    self.write_member(layout, nullable.column(), row)
+                } else {
+                    Ok(JSONB_NULL_JENTRY)
+                }
+            }
+            (NestedVariantLayout::Object { .. }, Column::Tuple(_))
+            | (NestedVariantLayout::Array(_), Column::Array(_)) => {
+                let start = self.buf.len();
+                self.write_container(layout, column, row)?;
+                jentry(JSONB_CONTAINER_TAG, self.buf.len() - start)
+            }
+            _ => {
+                self.scratch.clear();
+                let mut scratch = std::mem::take(&mut self.scratch);
+                let result = self.encode_value(layout, column, row, &mut scratch);
+                let entry = result.and_then(|_| match column {
+                    Column::Variant(_) => self.append_variant_member(&scratch),
+                    _ => self.append_member(&scratch),
+                });
+                self.scratch = scratch;
+                entry
+            }
+        }
+    }
+
+    /// Writes an object or array: its header, then the reserved `JEntry`s, then the members.
+    /// Each `JEntry` is filled in once its member is written, so nested containers are written
+    /// in place instead of being built separately and copied into their parent.
+    fn write_container(
+        &mut self,
+        layout: &NestedVariantLayout,
+        column: &Column,
+        row: usize,
+    ) -> std::result::Result<(), jsonb::Error> {
+        match (layout, column) {
+            (
+                NestedVariantLayout::Object {
+                    names,
+                    order,
+                    fields,
+                },
+                Column::Tuple(columns),
+            ) => {
+                let mut index = self.begin_container(JSONB_OBJECT_CONTAINER_TAG, order.len(), 2)?;
+                for &i in order {
+                    let key = names[i].as_bytes();
+                    self.set_jentry(&mut index, jentry(JSONB_STRING_TAG, key.len())?);
+                    self.buf.extend_from_slice(key);
+                }
+                for &i in order {
+                    let entry = self.write_member(&fields[i], &columns[i], row)?;
+                    self.set_jentry(&mut index, entry);
+                }
+                Ok(())
+            }
+            (NestedVariantLayout::Array(item), Column::Array(array)) => {
+                let offsets = array.offsets();
+                let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+                let mut index = self.begin_container(JSONB_ARRAY_CONTAINER_TAG, end - start, 1)?;
+                for i in start..end {
+                    let entry = self.write_member(item, array.values(), i)?;
+                    self.set_jentry(&mut index, entry);
+                }
+                Ok(())
+            }
+            _ => unreachable!("write_container is called with a matching layout"),
+        }
+    }
+
+    fn begin_container(
+        &mut self,
+        tag: u32,
+        len: usize,
+        jentries_per_member: usize,
+    ) -> std::result::Result<usize, jsonb::Error> {
+        let len_field = u32::try_from(len)
+            .ok()
+            .filter(|len| *len <= JSONB_CONTAINER_HEADER_LEN_MASK)
+            .ok_or(jsonb::Error::ValueTooLarge)?;
+        self.buf.extend_from_slice(&(tag | len_field).to_be_bytes());
+        let index = self.buf.len();
+        self.buf.resize(index + 4 * jentries_per_member * len, 0);
+        Ok(index)
+    }
+
+    fn set_jentry(&mut self, index: &mut usize, entry: u32) {
+        self.buf[*index..*index + 4].copy_from_slice(&entry.to_be_bytes());
+        *index += 4;
+    }
+
+    /// Writes a leaf value (or a level `NestedVariantLayout` does not cover) as a row.
+    fn write_value_row(
+        &mut self,
+        layout: &NestedVariantLayout,
+        column: &Column,
+        row: usize,
+    ) -> std::result::Result<(), jsonb::Error> {
+        let mut buf = std::mem::take(&mut self.buf);
+        let result = self.encode_value(layout, column, row, &mut buf);
+        self.buf = buf;
+        result
+    }
+
+    fn encode_value(
+        &self,
+        layout: &NestedVariantLayout,
+        column: &Column,
+        row: usize,
+        buf: &mut Vec<u8>,
+    ) -> std::result::Result<(), jsonb::Error> {
+        let table_data_type = match layout {
+            NestedVariantLayout::Value(table_data_type) => Some(table_data_type),
+            _ => None,
+        };
+        let scalar = column.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
+        write_variant(scalar, self.tz, buf, table_data_type)
+    }
+
+    /// Appends the JSONB value `raw`, which `write_variant` just encoded, as a container
+    /// member: a container whole, a scalar as its `JEntry` and payload.
+    fn append_member(&mut self, raw: &[u8]) -> std::result::Result<u32, jsonb::Error> {
+        let word = |at: usize| {
+            raw.get(at..at + 4)
+                .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                .ok_or(jsonb::Error::InvalidJsonb)
+        };
+        if word(0)? & JSONB_CONTAINER_HEADER_TYPE_MASK != JSONB_SCALAR_CONTAINER_TAG {
+            self.buf.extend_from_slice(raw);
+            return jentry(JSONB_CONTAINER_TAG, raw.len());
+        }
+        let entry = word(4)?;
+        self.buf.extend_from_slice(&raw[8..]);
+        Ok(entry)
+    }
+
+    /// Appends the bytes of a VARIANT value as a container member. They come from storage or a
+    /// file, so `jsonb` checks them, exactly as it does for the row-by-row encoder: the value
+    /// is built into an array of one member, whose `JEntry` and payload are then taken.
+    fn append_variant_member(&mut self, raw: &[u8]) -> std::result::Result<u32, jsonb::Error> {
+        let array = OwnedJsonb::build_array([RawJsonb::new(raw)])?;
+        // The array header, the `JEntry` of its member, then the payload of the member.
+        let array = array.as_ref();
+        let entry = u32::from_be_bytes(array[4..8].try_into().unwrap());
+        self.buf.extend_from_slice(&array[8..]);
+        Ok(entry)
+    }
+}
+
+fn jentry(tag: u32, len: usize) -> std::result::Result<u32, jsonb::Error> {
+    u32::try_from(len)
+        .ok()
+        .filter(|len| *len <= JSONB_JENTRY_LEN_MASK)
+        .map(|len| tag | len)
+        .ok_or(jsonb::Error::ValueTooLarge)
+}
+
+/// Encodes each row of a nested column (STRUCT, ARRAY, their nullable forms and anything they
+/// contain) as JSONB, naming STRUCT members after `table_data_type`.
+///
+/// The bytes equal [`try_cast_scalar_to_variant`] with `Some(table_data_type)` row by row,
+/// and a NULL row is the JSONB `null`. That path builds every nested container in its own
+/// buffer, copies it into the parent, and allocates a `String` per STRUCT member per row;
+/// this one writes each row in place into a single buffer.
+///
+/// A row that cannot be encoded (a value beyond the JSONB limits) holds JSON null and is passed
+/// to `on_error`, as with the row-by-row cast.
+pub fn try_cast_nested_column_to_variants(
+    column: &Column,
+    table_data_type: &TableDataType,
+    tz: &Tz,
+    mut on_error: impl FnMut(usize, ErrorCode),
+) -> BinaryColumn {
+    let layout = NestedVariantLayout::new(table_data_type);
+    let mut writer = NestedVariantWriter {
+        tz,
+        buf: Vec::new(),
+        scratch: Vec::new(),
+    };
+    let mut offsets = Vec::with_capacity(column.len() + 1);
+    offsets.push(0u64);
+    for row in 0..column.len() {
+        let start = writer.buf.len();
+        if let Err(err) = writer.write_row(&layout, column, row) {
+            writer.buf.truncate(start);
+            writer.buf.extend_from_slice(JSONB_NULL);
+            on_error(row, jsonb_encode_error(err));
+        }
+        offsets.push(writer.buf.len() as u64);
+    }
+    BinaryColumn::new(writer.buf.into(), offsets.into())
 }

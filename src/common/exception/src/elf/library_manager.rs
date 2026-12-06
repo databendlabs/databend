@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use object::Object;
-use once_cell::sync::OnceCell;
 
 use crate::elf::ElfFile;
 use crate::elf::dwarf::Dwarf;
@@ -68,7 +68,7 @@ impl Library {
     }
 }
 
-static INSTANCE: OnceCell<Arc<LibraryManager>> = OnceCell::new();
+static INSTANCE: OnceLock<Arc<LibraryManager>> = OnceLock::new();
 
 impl Debug for Library {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {

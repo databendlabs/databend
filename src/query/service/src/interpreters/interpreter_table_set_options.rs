@@ -83,6 +83,7 @@ use crate::interpreters::common::table_option_validation::is_valid_data_page_byt
 use crate::interpreters::common::table_option_validation::is_valid_data_page_rows;
 use crate::interpreters::common::table_option_validation::is_valid_data_retention_period;
 use crate::interpreters::common::table_option_validation::is_valid_fuse_parquet_dictionary_opt;
+use crate::interpreters::common::table_option_validation::is_valid_fuse_partial_update_opt;
 use crate::interpreters::common::table_option_validation::is_valid_fuse_virtual_column_opt;
 use crate::interpreters::common::table_option_validation::is_valid_index_granularity;
 use crate::interpreters::common::table_option_validation::is_valid_option_of_type;
@@ -132,6 +133,7 @@ impl Interpreter for SetOptionsInterpreter {
             is_valid_data_retention_period(&self.plan.set_options)?;
             // check enable_parquet_encoding
             is_valid_fuse_parquet_dictionary_opt(&self.plan.set_options)?;
+            is_valid_fuse_partial_update_opt(&self.plan.set_options)?;
             is_valid_data_page_rows(&self.plan.set_options)?;
             is_valid_data_page_bytes(&self.plan.set_options)?;
             is_valid_string_dictionary_page_size(&self.plan.set_options)?;
@@ -383,7 +385,7 @@ async fn set_segment_format(
             FuseSegmentFormat::Row => unimplemented!(),
             FuseSegmentFormat::Column => {
                 let mut segment_builder =
-                    ColumnOrientedSegmentBuilder::new(table.schema().clone(), block_per_segment);
+                    ColumnOrientedSegmentBuilder::new(table.schema(), block_per_segment);
                 let segment_schema = segment_builder.segment_schema();
                 let mut projection = HashSet::new();
                 for field in segment_schema.fields().iter() {

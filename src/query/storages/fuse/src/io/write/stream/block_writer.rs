@@ -128,9 +128,15 @@ impl FuseBlockWriter {
             return Err(crate::unsupported_storage_format_error());
         }
 
-        let (block_location, block_id) = properties
-            .meta_locations
-            .gen_block_location(properties.table_meta_timestamps);
+        let (block_location, block_id) = if properties.column_group_file {
+            properties
+                .meta_locations
+                .gen_column_group_location(properties.table_meta_timestamps)
+        } else {
+            properties
+                .meta_locations
+                .gen_block_location(properties.table_meta_timestamps)
+        };
 
         let func_ctx = properties.ctx.get_function_context()?;
         let index_context = BlockIndexWriteContext {
@@ -581,6 +587,8 @@ pub struct FuseBlockWriteOptions {
     /// whole column (`ColumnStatisticsState::with_exact_distinct`): the batch path, which
     /// holds the block in memory. The streaming path estimates them.
     exact_distinct: bool,
+    /// Writes a column group file, under the column group prefix, instead of a block file.
+    column_group_file: bool,
     cluster_stats_override: Option<ClusterStatistics>,
     // Exact PARTITION BY values for the block being written; extracted by the caller
     // before serialization since all rows of one block share one partition.
@@ -702,6 +710,7 @@ impl FuseBlockWriteOptions {
             granule_cluster_keys: None,
             serialize_hll: false,
             exact_distinct: false,
+            column_group_file: false,
             cluster_stats_override: None,
             partition_stats_override: None,
         }))
@@ -725,6 +734,7 @@ impl FuseBlockWriteOptions {
         granule_cluster_columns: Option<Vec<databend_common_expression::Column>>,
         table_meta_timestamps: TableMetaTimestamps,
         serialize_hll: bool,
+        column_group_file: bool,
         cluster_stats_override: Option<ClusterStatistics>,
         partition_stats_override: Option<PartitionStatistics>,
     ) -> Result<Arc<Self>> {
@@ -772,6 +782,7 @@ impl FuseBlockWriteOptions {
             },
             serialize_hll,
             exact_distinct: true,
+            column_group_file,
             cluster_stats_override,
             partition_stats_override,
         }))

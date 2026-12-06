@@ -317,7 +317,7 @@ fn restore_payload(
     let buffer_pool = SpillsBufferPool::instance();
 
     let mut reader = buffer_pool.reader(
-        operator.clone(),
+        operator,
         location.clone(),
         data_schema.clone(),
         vec![row_group.clone()],

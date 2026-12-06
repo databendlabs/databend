@@ -99,9 +99,9 @@ pub fn load_can_auto_cast_to(from_type: &DataType, to_type: &DataType) -> bool {
 
         // [ambiguity] binary to encode to HEX string, may not what user expected, and diff from Binary -> String
         (Binary, Variant) => false,
-        // [useless] cast_scalar_to_variant() accept all types (JSON map now accept only a few types as key),
-        // but let`s not allow nested types at beginning (and need exam all inner types recursively if need it).
-        // (Tuple(_) | Array | Map(_), Variant) => false,
+        // Nested types (Tuple, Array, Map) to Variant are not handled here: `project_columnar`
+        // casts them before asking, because it needs the STRUCT member names of the file and
+        // has to check the MAP key types recursively.
         (_, Variant) => true,
 
         // [useless] be strict because it lost info without error

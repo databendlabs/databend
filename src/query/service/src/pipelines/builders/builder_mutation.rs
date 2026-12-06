@@ -85,7 +85,7 @@ impl PipelineBuilder {
                         to_schema: new_default_schema.clone(),
                         from_schema: new_default_schema_no_cast.clone(),
                         exprs: build_cast_exprs(
-                            new_default_schema_no_cast.clone(),
+                            new_default_schema_no_cast,
                             new_default_schema.clone(),
                         )?,
                     });

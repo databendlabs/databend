@@ -266,8 +266,14 @@ mod tests {
             data_type: DataType::Number(NumberDataType::Int64),
             display_name: "a".to_string(),
         });
-        let key =
-            check_function(None, "modulo", &[], &[column, int64(3)], &BUILTIN_FUNCTIONS).unwrap();
+        let key = check_function(
+            None,
+            "modulo",
+            &[],
+            vec![column, int64(3)],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
         let generator = ClusterStatsGenerator::new(
             0,
             vec![ClusterStatsKey {

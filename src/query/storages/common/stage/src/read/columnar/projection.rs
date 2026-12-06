@@ -27,6 +27,7 @@ use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::scalars::nested_to_variant_function;
 use databend_common_meta_app::principal::NullAs;
 
 use crate::read::cast::load_can_auto_cast_to;
@@ -75,6 +76,10 @@ pub fn project_columnar(
                 });
 
                 if from_field.data_type == to_field.data_type {
+                    expr
+                } else if let Some(expr) =
+                    cast_nested_to_variant(&expr, from_field.data_type(), to_field.data_type())?
+                {
                     expr
                 } else if load_can_auto_cast_to(
                     &from_field.data_type().into(),
@@ -348,7 +353,7 @@ fn project_tuple(
                     None,
                     "get",
                     &[tuple_idx],
-                    &[expr.clone()],
+                    vec![expr.clone()],
                     &BUILTIN_FUNCTIONS,
                 )?;
                 if from_field_type != to_field_type {
@@ -376,7 +381,7 @@ fn project_tuple(
         };
         inner_columns.push(inner_column);
     }
-    let tuple_column = check_function(None, "tuple", &[], &inner_columns, &BUILTIN_FUNCTIONS)?;
+    let tuple_column = check_function(None, "tuple", &[], inner_columns, &BUILTIN_FUNCTIONS)?;
     let tuple_column = if from_data_type != to_data_type {
         let dest_ty: DataType = to_data_type.into();
         check_cast(None, false, tuple_column, &dest_ty, &BUILTIN_FUNCTIONS)?
@@ -386,13 +391,7 @@ fn project_tuple(
 
     if from_data_type.is_nullable() && to_data_type.is_nullable() {
         // add if function to cast null value
-        let is_not_null = check_function(
-            None,
-            "is_not_null",
-            &[],
-            &[expr.clone()],
-            &BUILTIN_FUNCTIONS,
-        )?;
+        let is_not_null = check_function(None, "is_not_null", &[], vec![expr], &BUILTIN_FUNCTIONS)?;
         let null_scalar = Expr::Constant(Constant {
             span: None,
             scalar: Scalar::Null,
@@ -402,11 +401,71 @@ fn project_tuple(
             None,
             "if",
             &[],
-            &[is_not_null, tuple_column, null_scalar],
+            vec![is_not_null, tuple_column, null_scalar],
             &BUILTIN_FUNCTIONS,
         )
     } else {
         Ok(tuple_column)
+    }
+}
+
+/// A nested column (STRUCT, ARRAY, MAP) loaded into a VARIANT column is cast as
+/// `CAST(column AS VARIANT)` casts it in the query that loads it by default: with the STRUCT
+/// member names of the file when it holds a STRUCT.
+fn cast_nested_to_variant(
+    expr: &Expr,
+    from: &TableDataType,
+    to: &TableDataType,
+) -> databend_common_exception::Result<Option<Expr>> {
+    let is_nested = matches!(
+        from.remove_nullable(),
+        TableDataType::Tuple { .. } | TableDataType::Array(_) | TableDataType::Map(_)
+    );
+    if !is_nested
+        || to.remove_nullable() != TableDataType::Variant
+        || !nested_casts_to_variant(from)
+    {
+        return Ok(None);
+    }
+    let to_type = DataType::from(to);
+    let Some((name, names)) = nested_to_variant_function(from, false) else {
+        let cast = check_cast(None, false, expr.clone(), &to_type, &BUILTIN_FUNCTIONS)?;
+        return Ok(Some(cast));
+    };
+    let variant = check_function(None, name, &names, vec![expr.clone()], &BUILTIN_FUNCTIONS)?;
+    if variant.data_type() == &to_type {
+        return Ok(Some(variant));
+    }
+    let cast = check_cast(None, false, variant, &to_type, &BUILTIN_FUNCTIONS)?;
+    Ok(Some(cast))
+}
+
+/// Whether a nested type of a file can be cast to VARIANT. It cannot when it holds
+/// - a MAP whose key cannot be the key of a VARIANT object (BINARY for one), or
+/// - a BINARY member: as for a BINARY column, it may be a VARIANT whose type this reader did
+///   not get from the file, and would be loaded as binary data.
+fn nested_casts_to_variant(table_data_type: &TableDataType) -> bool {
+    match table_data_type {
+        TableDataType::Binary => false,
+        TableDataType::Nullable(inner) | TableDataType::Array(inner) => {
+            nested_casts_to_variant(inner)
+        }
+        TableDataType::Tuple { fields_type, .. } => fields_type.iter().all(nested_casts_to_variant),
+        TableDataType::Map(entry) => match entry.remove_nullable() {
+            TableDataType::Tuple { fields_type, .. } if fields_type.len() == 2 => {
+                matches!(
+                    fields_type[0].remove_nullable(),
+                    TableDataType::String
+                        | TableDataType::Number(_)
+                        | TableDataType::Decimal(_)
+                        | TableDataType::Boolean
+                        | TableDataType::Timestamp
+                        | TableDataType::Date
+                ) && nested_casts_to_variant(&fields_type[1])
+            }
+            _ => false,
+        },
+        _ => true,
     }
 }
 
@@ -483,5 +542,54 @@ mod tests {
         };
         assert_eq!(arg.id, 0);
         assert_eq!(lambda.return_type, cast.dest_type.remove_nullable());
+    }
+
+    #[test]
+    fn test_project_nested_to_variant() {
+        let string = || TableDataType::Nullable(Box::new(TableDataType::String));
+        let item = TableDataType::Tuple {
+            fields_name: vec!["Y".to_string()],
+            fields_type: vec![string()],
+        };
+        let map = |key: TableDataType| {
+            TableDataType::Map(Box::new(TableDataType::Tuple {
+                fields_name: vec!["key".to_string(), "value".to_string()],
+                fields_type: vec![key, item.clone()],
+            }))
+        };
+        let project = |from: TableDataType| {
+            let input = Arc::new(TableSchema::new(vec![TableField::new("a", from)]));
+            let output = Arc::new(TableSchema::new(vec![TableField::new(
+                "a",
+                TableDataType::Nullable(Box::new(TableDataType::Variant)),
+            )]));
+            project_columnar(&input, &output, &NullAs::Error, &None, "f.parquet", false)
+        };
+
+        // STRUCT members keep their names, nested types without a STRUCT are cast as they are.
+        for from in [
+            TableDataType::Array(Box::new(item.clone())),
+            map(TableDataType::String),
+            TableDataType::Array(Box::new(string())),
+        ] {
+            let (exprs, columns) = project(from.clone()).unwrap();
+            assert_eq!(columns, vec![0]);
+            assert_eq!(
+                exprs[0].data_type(),
+                &DataType::Nullable(Box::new(DataType::Variant)),
+                "{from:?}"
+            );
+        }
+
+        // A MAP key that cannot be the key of a VARIANT object is still rejected, and so is a
+        // BINARY member, which may be a VARIANT of a file read without its logical types.
+        let binary_member = TableDataType::Tuple {
+            fields_name: vec!["v".to_string()],
+            fields_type: vec![TableDataType::Binary],
+        };
+        for from in [map(TableDataType::Binary), binary_member] {
+            let err = project(from).unwrap_err();
+            assert!(err.message().contains("Cannot cast column a"), "{err}");
+        }
     }
 }

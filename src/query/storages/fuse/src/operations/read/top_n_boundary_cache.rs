@@ -159,7 +159,7 @@ mod tests {
             None,
             name,
             &[],
-            &[
+            vec![
                 column,
                 Expr::Constant(Constant {
                     span: None,

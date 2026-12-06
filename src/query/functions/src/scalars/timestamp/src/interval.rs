@@ -20,9 +20,12 @@ use databend_common_column::types::timestamp_tz;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
+use databend_common_expression::FunctionProperty;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Value;
 use databend_common_expression::error_to_null;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::Float64Type;
@@ -36,7 +39,6 @@ use databend_common_expression::types::interval::string_to_interval;
 use databend_common_expression::types::timestamp::check_timestamp;
 use databend_common_expression::types::timestamp::clamp_timestamp;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
-use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_timezone::DateTimeComponents;
 use databend_common_timezone::LocalTimeResolution;
@@ -47,9 +49,16 @@ use databend_common_timezone::resolve_local_datetime;
 
 use crate::date_arithmetic::timestamp_tz_components_via_lut;
 use crate::date_conversion::calc_date_to_timestamp;
-use crate::date_conversion::today_date;
 
 pub fn register(registry: &mut FunctionRegistry) {
+    // `age(ts)` is the age of `ts` at midnight of the current date. A function property holds for
+    // all the overloads of a name, so `age(t1, t2)` is non-deterministic too: no cache reuses the
+    // value of an `age` call.
+    registry.properties.insert(
+        "age".to_string(),
+        FunctionProperty::default().non_deterministic(),
+    );
+
     // cast(xx AS interval)
     // to_interval(xx)
     register_string_to_interval(registry);
@@ -78,7 +87,7 @@ fn register_string_to_interval(registry: &mut FunctionRegistry) {
         val: Value<StringType>,
         ctx: &mut EvalContext,
     ) -> Value<IntervalType> {
-        vectorize_with_builder_1_arg::<StringType, IntervalType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<StringType, IntervalType, _>(|val, output, _| {
             match string_to_interval(val) {
                 Ok(interval) => output.push(months_days_micros::new(
                     interval.months,
@@ -86,13 +95,11 @@ fn register_string_to_interval(registry: &mut FunctionRegistry) {
                     interval.micros,
                 )),
                 Err(e) => {
-                    ctx.set_error(
-                        output.len(),
-                        format_args!("cannot parse to type `INTERVAL`. {}", e),
-                    );
                     output.push(months_days_micros::new(0, 0, 0));
+                    return Err(format!("cannot parse to type `INTERVAL`. {}", e));
                 }
             }
+            Ok(())
         })(val, ctx)
     }
 }
@@ -119,23 +126,19 @@ fn checked_interval(months: i128, days: i128, micros: i128) -> Option<months_day
 fn push_interval(
     value: Option<months_days_micros>,
     output: &mut Vec<months_days_micros>,
-    ctx: &mut EvalContext,
-) {
-    match value {
-        Some(value) => output.push(value),
-        None => {
-            ctx.set_error(output.len(), "Invalid date: interval arithmetic overflow");
-            output.push(months_days_micros::default());
-        }
-    }
+) -> std::result::Result<(), &'static str> {
+    output.push(value.unwrap_or_default());
+    value
+        .map(|_| ())
+        .ok_or("Invalid date: interval arithmetic overflow")
 }
 
 fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<IntervalType, IntervalType, IntervalType, _, _>(
         "plus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<IntervalType, IntervalType, IntervalType>(
-            |a, b, output, ctx| {
+        try_vectorize_with_builder_2_arg::<IntervalType, IntervalType, IntervalType, _>(
+            |a, b, output, _| {
                 push_interval(
                     checked_interval(
                         i128::from(a.months()) + i128::from(b.months()),
@@ -143,8 +146,7 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                         i128::from(a.microseconds()) + i128::from(b.microseconds()),
                     ),
                     output,
-                    ctx,
-                );
+                )
             },
         ),
     );
@@ -152,20 +154,16 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<DateType, IntervalType, TimestampType, _, _>(
         "plus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<DateType, IntervalType, TimestampType>(
-            |date, interval, output, ctx| {
-                eval_date_interval(date, interval, output, ctx, true);
-            },
+        try_vectorize_with_builder_2_arg::<DateType, IntervalType, TimestampType, _>(
+            |date, interval, output, ctx| eval_date_interval(date, interval, output, ctx, true),
         ),
     );
 
     registry.register_passthrough_nullable_2_arg::<IntervalType, DateType, TimestampType, _, _>(
         "plus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<IntervalType, DateType, TimestampType>(
-            |interval, date, output, ctx| {
-                eval_date_interval(date, interval, output, ctx, true);
-            },
+        try_vectorize_with_builder_2_arg::<IntervalType, DateType, TimestampType, _>(
+            |interval, date, output, ctx| eval_date_interval(date, interval, output, ctx, true),
         ),
     );
 
@@ -173,44 +171,40 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<TimestampType, IntervalType, TimestampType, _, _>(
             "plus",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<TimestampType, IntervalType, TimestampType>(
+            try_vectorize_with_builder_2_arg::<TimestampType, IntervalType, TimestampType, _>(
                 |a, b, output, ctx| {
                     eval_timestamp_plus(
                         a,
                         b,
                         output,
-                        ctx,
                         |input| input,
                         check_timestamp,
                         ctx.func_ctx.tz,
-                    );
+                    )
                 },
             ),
         );
     registry.register_passthrough_nullable_2_arg::<TimestampTzType, IntervalType, TimestampTzType, _, _>(
         "plus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<TimestampTzType, IntervalType, TimestampTzType>(
-            |a, b, output, ctx| {
+        try_vectorize_with_builder_2_arg::<TimestampTzType, IntervalType, TimestampTzType, _>(
+            |a, b, output, _| {
                 let offset = a.seconds_offset();
                 let offset_micros = match timestamp_tz::micros_offset_inner(offset as i64) {
                     Some(v) => v,
                     None => {
-                        ctx.set_error(output.len(), "invalid timestamp timezone offset");
                         output.push(timestamp_tz::default());
-                        return;
+                        return Err("invalid timestamp timezone offset".to_string());
                     }
                 };
                 let Some(local) = a.timestamp().checked_add(offset_micros) else {
-                    ctx.set_error(output.len(), "invalid timestamp timezone value");
                     output.push(timestamp_tz::default());
-                    return;
+                    return Err("invalid timestamp timezone value".to_string());
                 };
                 eval_timestamp_plus(
                     a,
                     b,
                     output,
-                    ctx,
                     move |_| local,
                     move |result| {
                         let utc = result.checked_sub(offset_micros).ok_or_else(|| {
@@ -220,7 +214,7 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                         Ok(timestamp_tz::new(utc, offset))
                     },
                     Tz::UTC,
-                );
+                )
             },
         ),
     );
@@ -229,17 +223,16 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<IntervalType, TimestampType, TimestampType, _, _>(
             "plus",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<IntervalType, TimestampType, TimestampType>(
+            try_vectorize_with_builder_2_arg::<IntervalType, TimestampType, TimestampType, _>(
                 |b, a, output, ctx| {
                     eval_timestamp_plus(
                         a,
                         b,
                         output,
-                        ctx,
                         |input| input,
                         check_timestamp,
                         ctx.func_ctx.tz,
-                    );
+                    )
                 },
             ),
         );
@@ -247,27 +240,24 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<IntervalType, TimestampTzType, TimestampTzType, _, _>(
         "plus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<IntervalType, TimestampTzType, TimestampTzType>(
-            |b, a, output, ctx| {
+        try_vectorize_with_builder_2_arg::<IntervalType, TimestampTzType, TimestampTzType, _>(
+            |b, a, output, _| {
                 let offset = a.seconds_offset();
                 let offset_micros = match timestamp_tz::micros_offset_inner(offset as i64) {
                     Some(v) => v,
                     None => {
-                        ctx.set_error(output.len(), "invalid timestamp timezone offset");
                         output.push(timestamp_tz::default());
-                        return;
+                        return Err("invalid timestamp timezone offset".to_string());
                     }
                 };
                 let Some(local) = a.timestamp().checked_add(offset_micros) else {
-                    ctx.set_error(output.len(), "invalid timestamp timezone value");
                     output.push(timestamp_tz::default());
-                    return;
+                    return Err("invalid timestamp timezone value".to_string());
                 };
                 eval_timestamp_plus(
                     a,
                     b,
                     output,
-                    ctx,
                     move |_| local,
                     move |result| {
                         let utc = result.checked_sub(offset_micros).ok_or_else(|| {
@@ -277,7 +267,7 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                         Ok(timestamp_tz::new(utc, offset))
                     },
                     Tz::UTC,
-                );
+                )
             },
         ),
     );
@@ -285,8 +275,8 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<IntervalType, IntervalType, IntervalType, _, _>(
         "minus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<IntervalType, IntervalType, IntervalType>(
-            |a, b, output, ctx| {
+        try_vectorize_with_builder_2_arg::<IntervalType, IntervalType, IntervalType, _>(
+            |a, b, output, _| {
                 push_interval(
                     checked_interval(
                         i128::from(a.months()) - i128::from(b.months()),
@@ -294,8 +284,7 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                         i128::from(a.microseconds()) - i128::from(b.microseconds()),
                     ),
                     output,
-                    ctx,
-                );
+                )
             },
         ),
     );
@@ -303,10 +292,8 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<DateType, IntervalType, TimestampType, _, _>(
         "minus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<DateType, IntervalType, TimestampType>(
-            |date, interval, output, ctx| {
-                eval_date_interval(date, interval, output, ctx, false);
-            },
+        try_vectorize_with_builder_2_arg::<DateType, IntervalType, TimestampType, _>(
+            |date, interval, output, ctx| eval_date_interval(date, interval, output, ctx, false),
         ),
     );
 
@@ -314,17 +301,16 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<TimestampType, IntervalType, TimestampType, _, _>(
             "minus",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<TimestampType, IntervalType, TimestampType>(
+            try_vectorize_with_builder_2_arg::<TimestampType, IntervalType, TimestampType, _>(
                 |a, b, output, ctx| {
                     eval_timestamp_minus(
                         a,
                         b,
                         output,
-                        ctx,
                         |input| input,
                         check_timestamp,
                         ctx.func_ctx.tz,
-                    );
+                    )
                 },
             ),
         );
@@ -332,27 +318,24 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<TimestampTzType, IntervalType, TimestampTzType, _, _>(
         "minus",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<TimestampTzType, IntervalType, TimestampTzType>(
-            |a, b, output, ctx| {
+        try_vectorize_with_builder_2_arg::<TimestampTzType, IntervalType, TimestampTzType, _>(
+            |a, b, output, _| {
                 let offset = a.seconds_offset();
                 let offset_micros = match timestamp_tz::micros_offset_inner(offset as i64) {
                     Some(v) => v,
                     None => {
-                        ctx.set_error(output.len(), "invalid timestamp timezone offset");
                         output.push(timestamp_tz::default());
-                        return;
+                        return Err("invalid timestamp timezone offset".to_string());
                     }
                 };
                 let Some(local) = a.timestamp().checked_add(offset_micros) else {
-                    ctx.set_error(output.len(), "invalid timestamp timezone value");
                     output.push(timestamp_tz::default());
-                    return;
+                    return Err("invalid timestamp timezone value".to_string());
                 };
                 eval_timestamp_minus(
                     a,
                     b,
                     output,
-                    ctx,
                     move |_| local,
                     move |result| {
                         let utc = result.checked_sub(offset_micros).ok_or_else(|| {
@@ -362,7 +345,7 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                         Ok(timestamp_tz::new(utc, offset))
                     },
                     Tz::UTC,
-                );
+                )
             },
         ),
     );
@@ -392,8 +375,8 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_2_arg::<TimestampTzType, TimestampTzType, IntervalType, _, _>(
             "age",
             |_, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_2_arg::<TimestampTzType, TimestampTzType, IntervalType>(
-                |t1, t2, output, ctx| {
+            try_vectorize_with_builder_2_arg::<TimestampTzType, TimestampTzType, IntervalType, _>(
+                |t1, t2, output, _| {
                     let mut is_negative = false;
                     let mut t1 = t1;
                     let mut t2 = t2;
@@ -410,13 +393,11 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                             output.push(calc_age_from_components(&c1, &c2, is_negative));
                         }
                         _ => {
-                            ctx.set_error(
-                                output.len(),
-                                "Invalid date: timestamp timezone value is out of range",
-                            );
                             output.push(months_days_micros::default());
+                            return Err("Invalid date: timestamp timezone value is out of range");
                         }
                     }
+                    Ok(())
                 },
             ),
         );
@@ -428,32 +409,35 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
         .typed_1_arg::<TimestampType, IntervalType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(vectorize_with_builder_1_arg::<TimestampType, IntervalType>(
-            |t2, output, ctx| {
-                let mut is_negative = false;
-                let tz = &ctx.func_ctx.tz;
+        .vectorized(try_vectorize_with_builder_1_arg::<
+            TimestampType,
+            IntervalType,
+            _,
+        >(|t2, output, ctx| {
+            let mut is_negative = false;
+            let tz = &ctx.func_ctx.tz;
 
-                let today_date = today_date(&ctx.func_ctx.now, &ctx.func_ctx.tz);
-                match calc_date_to_timestamp(today_date, tz) {
-                    Ok(t) => {
-                        let mut t1 = t;
-                        let mut t2_val = t2;
+            let today_date = ctx.func_ctx.today();
+            match calc_date_to_timestamp(today_date, tz) {
+                Ok(t) => {
+                    let mut t1 = t;
+                    let mut t2_val = t2;
 
-                        if t1 < t2_val {
-                            std::mem::swap(&mut t1, &mut t2_val);
-                            is_negative = true;
-                        }
-                        let c1 = components_from_timestamp(t1, tz);
-                        let c2 = components_from_timestamp(t2_val, tz);
-                        output.push(calc_age_from_components(&c1, &c2, is_negative));
+                    if t1 < t2_val {
+                        std::mem::swap(&mut t1, &mut t2_val);
+                        is_negative = true;
                     }
-                    Err(e) => {
-                        ctx.set_error(output.len(), e);
-                        output.push(months_days_micros::new(0, 0, 0));
-                    }
+                    let c1 = components_from_timestamp(t1, tz);
+                    let c2 = components_from_timestamp(t2_val, tz);
+                    output.push(calc_age_from_components(&c1, &c2, is_negative));
                 }
-            },
-        ))
+                Err(e) => {
+                    output.push(months_days_micros::new(0, 0, 0));
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }))
         .register();
 
     // age(ts) == age(now() at midnight, ts);
@@ -463,59 +447,62 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
         .typed_1_arg::<TimestampTzType, IntervalType>()
         .passthrough_nullable()
         .calc_domain(|_, _| FunctionDomain::MayThrow)
-        .vectorized(
-            vectorize_with_builder_1_arg::<TimestampTzType, IntervalType>(|t2, output, ctx| {
-                let fn_eval_age = |t2: timestamp_tz, ctx: &mut EvalContext| {
-                    let mut is_negative = false;
+        .vectorized(try_vectorize_with_builder_1_arg::<
+            TimestampTzType,
+            IntervalType,
+            _,
+        >(|t2, output, ctx| {
+            let fn_eval_age = |t2: timestamp_tz, ctx: &mut EvalContext| {
+                let mut is_negative = false;
 
-                    // A TIMESTAMP_TZ carries a fixed offset, so "today" is plain
-                    // civil arithmetic on that offset: no DST, no timezone lookup.
-                    let offset_seconds = t2.seconds_offset();
-                    let t1_raw = fixed_offset_midnight_today(&ctx.func_ctx.now, offset_seconds)
-                        .ok_or_else(|| {
-                            ErrorCode::BadArguments(
-                                "Invalid date: timestamp timezone value is out of range",
-                            )
-                        })?;
-                    let today_ts = timestamp_tz::new(t1_raw, offset_seconds);
-                    let (later_ts, earlier_ts) = if t1_raw >= t2.timestamp() {
-                        (today_ts, t2)
-                    } else {
-                        is_negative = true;
-                        (t2, today_ts)
-                    };
-
-                    match (
-                        timestamp_tz_components_via_lut(later_ts),
-                        timestamp_tz_components_via_lut(earlier_ts),
-                    ) {
-                        (Some(c1), Some(c2)) => {
-                            Result::Ok(calc_age_from_components(&c1, &c2, is_negative))
-                        }
-                        _ => Err(ErrorCode::BadArguments(
+                // A TIMESTAMP_TZ carries a fixed offset, so "today" is plain
+                // civil arithmetic on that offset: no DST, no timezone lookup.
+                let offset_seconds = t2.seconds_offset();
+                let t1_raw = fixed_offset_midnight_today(&ctx.func_ctx.now, offset_seconds)
+                    .ok_or_else(|| {
+                        ErrorCode::BadArguments(
                             "Invalid date: timestamp timezone value is out of range",
-                        )),
-                    }
+                        )
+                    })?;
+                let today_ts = timestamp_tz::new(t1_raw, offset_seconds);
+                let (later_ts, earlier_ts) = if t1_raw >= t2.timestamp() {
+                    (today_ts, t2)
+                } else {
+                    is_negative = true;
+                    (t2, today_ts)
                 };
 
-                match fn_eval_age(t2, ctx) {
-                    Ok(result) => {
-                        output.push(result);
+                match (
+                    timestamp_tz_components_via_lut(later_ts),
+                    timestamp_tz_components_via_lut(earlier_ts),
+                ) {
+                    (Some(c1), Some(c2)) => {
+                        Result::Ok(calc_age_from_components(&c1, &c2, is_negative))
                     }
-                    Err(e) => {
-                        ctx.set_error(output.len(), e.to_string());
-                        output.push(months_days_micros::new(0, 0, 0));
-                    }
+                    _ => Err(ErrorCode::BadArguments(
+                        "Invalid date: timestamp timezone value is out of range",
+                    )),
                 }
-            }),
-        )
+            };
+
+            match fn_eval_age(t2, ctx) {
+                Ok(result) => {
+                    output.push(result);
+                }
+                Err(e) => {
+                    output.push(months_days_micros::new(0, 0, 0));
+                    return Err(e.to_string());
+                }
+            }
+            Ok(())
+        }))
         .register();
 
     registry.register_passthrough_nullable_2_arg::<Int64Type, IntervalType, IntervalType, _, _>(
         "multiply",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<Int64Type, IntervalType, IntervalType>(
-            |a, b, output, ctx| {
+        try_vectorize_with_builder_2_arg::<Int64Type, IntervalType, IntervalType, _>(
+            |a, b, output, _| {
                 push_interval(
                     checked_interval(
                         i128::from(b.months()) * i128::from(a),
@@ -523,8 +510,7 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                         i128::from(b.microseconds()) * i128::from(a),
                     ),
                     output,
-                    ctx,
-                );
+                )
             },
         ),
     );
@@ -532,8 +518,8 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<IntervalType, Int64Type, IntervalType, _, _>(
         "multiply",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<IntervalType, Int64Type, IntervalType>(
-            |b, a, output, ctx| {
+        try_vectorize_with_builder_2_arg::<IntervalType, Int64Type, IntervalType, _>(
+            |b, a, output, _| {
                 push_interval(
                     checked_interval(
                         i128::from(b.months()) * i128::from(a),
@@ -541,8 +527,7 @@ fn register_interval_add_sub_mul(registry: &mut FunctionRegistry) {
                         i128::from(b.microseconds()) * i128::from(a),
                     ),
                     output,
-                    ctx,
-                );
+                )
             },
         ),
     );
@@ -552,20 +537,23 @@ fn eval_timestamp_plus<F1, F2, T>(
     a: T,
     b: months_days_micros,
     output: &mut Vec<T>,
-    ctx: &mut EvalContext,
     fn_input: F1,
     fn_result: F2,
     timezone: Tz,
-) where
+) -> std::result::Result<(), String>
+where
     F1: FnOnce(T) -> i64,
     F2: FnOnce(i64) -> std::result::Result<T, String>,
     T: Default,
 {
     match apply_interval_to_timestamp(fn_input(a), b, &timezone, true, false).and_then(fn_result) {
-        Ok(t) => output.push(t),
+        Ok(t) => {
+            output.push(t);
+            Ok(())
+        }
         Err(e) => {
-            ctx.set_error(output.len(), e);
             output.push(T::default());
+            Err(e)
         }
     }
 }
@@ -574,20 +562,23 @@ fn eval_timestamp_minus<F1, F2, T>(
     a: T,
     b: months_days_micros,
     output: &mut Vec<T>,
-    ctx: &mut EvalContext,
     fn_input: F1,
     fn_result: F2,
     timezone: Tz,
-) where
+) -> std::result::Result<(), String>
+where
     F1: FnOnce(T) -> i64,
     F2: FnOnce(i64) -> std::result::Result<T, String>,
     T: Default,
 {
     match apply_interval_to_timestamp(fn_input(a), b, &timezone, false, false).and_then(fn_result) {
-        Ok(t) => output.push(t),
+        Ok(t) => {
+            output.push(t);
+            Ok(())
+        }
         Err(e) => {
-            ctx.set_error(output.len(), e);
             output.push(T::default());
+            Err(e)
         }
     }
 }
@@ -873,9 +864,9 @@ fn eval_date_interval(
     date: i32,
     interval: months_days_micros,
     output: &mut Vec<i64>,
-    ctx: &mut EvalContext,
+    ctx: &EvalContext,
     is_addition: bool,
-) {
+) -> std::result::Result<(), String> {
     let date = date_from_days(date);
     // DATE is midnight in the session zone. Reuse TIMESTAMP arithmetic so
     // elapsed hours do not become wall-clock hours across a DST transition.
@@ -896,13 +887,8 @@ fn eval_date_interval(
             apply_interval_to_timestamp(timestamp, interval, &ctx.func_ctx.tz, is_addition, false)
         })
         .and_then(check_timestamp);
-    match result {
-        Ok(result) => output.push(result),
-        Err(err) => {
-            ctx.set_error(output.len(), err);
-            output.push(0);
-        }
-    }
+    output.push(*result.as_ref().unwrap_or(&0));
+    result.map(|_| ())
 }
 
 fn register_number_to_interval(registry: &mut FunctionRegistry) {
@@ -911,9 +897,9 @@ fn register_number_to_interval(registry: &mut FunctionRegistry) {
         registry.register_passthrough_nullable_1_arg::<Int64Type, IntervalType, _>(
             name,
             |_, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_1_arg::<Int64Type, IntervalType>(move |value, output, ctx| {
-                push_interval(func(i128::from(value)), output, ctx);
-            }),
+            try_vectorize_with_builder_1_arg::<Int64Type, IntervalType, _>(
+                move |value, output, _| push_interval(func(i128::from(value)), output),
+            ),
         );
     }
 

@@ -163,6 +163,7 @@ impl ReadDataTransform {
             .and_then(|index| index.virtual_block_meta.as_ref())
             .map(|meta| &meta.virtual_column_stats);
         RuntimeScanStatistics::new(part_info.columns_stat.as_ref(), virtual_stats)
+            .with_row_count(Some(part_info.nums_rows as u64))
     }
 
     fn classify_parts(&mut self, parts: Vec<PartInfoPtr>) -> Result<()> {

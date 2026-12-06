@@ -246,7 +246,7 @@ impl FragmentDeriveHandle {
                 }))
             }
             FragmentKind::GlobalShuffle => {
-                let destination_ids = get_executors(cluster.clone());
+                let destination_ids = get_executors(cluster);
 
                 let mut destination_channels = Vec::with_capacity(destination_ids.len());
 

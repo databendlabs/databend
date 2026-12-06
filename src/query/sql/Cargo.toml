@@ -46,6 +46,7 @@ anyhow = { workspace = true }
 async-backtrace = { workspace = true }
 async-recursion = { workspace = true }
 async-trait = { workspace = true }
+borsh = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 cidr = { workspace = true }

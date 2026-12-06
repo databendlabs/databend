@@ -97,18 +97,18 @@ impl Interpreter for DescPasswordPolicyInterpreter {
 
             let values = vec![
                 password_policy.name.clone(),
-                password_policy.comment.clone(),
-                min_length.clone(),
-                max_length.clone(),
-                min_upper_case_chars.clone(),
-                min_lower_case_chars.clone(),
-                min_numeric_chars.clone(),
-                min_special_chars.clone(),
-                min_age_days.clone(),
-                max_age_days.clone(),
-                max_retries.clone(),
-                lockout_time_mins.clone(),
-                history.clone(),
+                password_policy.comment,
+                min_length,
+                max_length,
+                min_upper_case_chars,
+                min_lower_case_chars,
+                min_numeric_chars,
+                min_special_chars,
+                min_age_days,
+                max_age_days,
+                max_retries,
+                lockout_time_mins,
+                history,
             ];
 
             let defaults = vec![

@@ -186,7 +186,7 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for InteractiveWorke
         login_history.auth_type = CredentialType::Password;
         login_history.client_ip = client_addr.clone();
         login_history.node_id = GlobalConfig::instance().query.node_id.clone();
-        login_history.session_id = self.base.session.get_id().to_string();
+        login_history.session_id = self.base.session.get_id();
 
         let info = CertifiedInfo::create(&username, auth_data, &client_addr);
 
@@ -367,7 +367,11 @@ impl InteractiveWorkerBase {
         let ctx = self.session.create_query_context(self.version).await?;
         let tenant = ctx.get_tenant();
         let identity = UserIdentity::new(&info.user_name, "%");
-        let client_ip = info.user_client_address.split(':').collect::<Vec<_>>()[0];
+        let client_ip = info
+            .user_client_address
+            .split(':')
+            .next()
+            .unwrap_or_default();
         let mut user = user_api
             .get_login_user_with_client_ip(&tenant, identity.clone(), Some(client_ip))
             .await?;

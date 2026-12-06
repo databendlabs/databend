@@ -135,8 +135,7 @@ impl BindContext {
             )));
         }
         let mut scalar_binder =
-            ScalarBinder::new(self, ctx.clone(), name_resolution_ctx, metadata.clone(), &[
-            ]);
+            ScalarBinder::new(self, ctx.clone(), name_resolution_ctx, metadata, &[]);
 
         let mut map_exprs = Vec::with_capacity(exprs.len());
 
@@ -169,9 +168,7 @@ impl BindContext {
             if data_type != *target_type {
                 scalar = wrap_cast(&scalar, target_type);
             }
-            let expr = scalar
-                .as_expr()?
-                .project_column_ref(|col| schema.index_of(&col.index.to_string()))?;
+            let expr = scalar.try_as_expr_with(&|col| schema.index_of(&col.index.to_string()))?;
             map_exprs.push(expr);
         }
 

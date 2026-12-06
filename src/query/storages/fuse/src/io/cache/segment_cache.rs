@@ -24,6 +24,9 @@ use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
 use databend_storages_common_table_meta::meta::column_oriented_segment::ColumnOrientedSegment;
 
+use crate::io::SegmentInfoReader;
+use crate::io::TableFileOwner;
+
 pub type BlockMetas = Arc<Vec<Arc<BlockMeta>>>;
 
 /// Segments in both layouts, their decoded block metas, and segment statistics.
@@ -44,6 +47,17 @@ impl SegmentCache {
     ) -> Result<Arc<CompactSegmentInfo>> {
         let value = self.segments.get(reader, location).await?;
         Ok(Arc::clone(&value))
+    }
+
+    pub(crate) async fn get_for_table(
+        &self,
+        owner: &TableFileOwner,
+        reader: &SegmentInfoReader,
+        location: &Location,
+    ) -> Result<Arc<CompactSegmentInfo>> {
+        self.get(reader, location.clone())
+            .await
+            .map_err(|err| owner.missing_file_error("Segment file", err))
     }
 
     /// Caches a segment just written, so later reads skip storage.
@@ -134,7 +148,6 @@ mod tests {
 
     use super::*;
     use crate::io::FuseCaches;
-    use crate::io::SegmentInfoReader;
     use crate::io::SegmentStatsReader;
 
     fn caches() -> Arc<FuseCaches> {

@@ -113,15 +113,13 @@ pub fn create_table_bound_column_ref(
     ScalarExpr::BoundColumnRef(BoundColumnRef { column, span: None })
 }
 
-/// Creates a column reference with the given name
-pub fn create_column_function_call(name: &str) -> ScalarExpr {
-    ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "column".to_string(),
-        params: vec![],
-        arguments: vec![create_constant_string(name)],
-        return_type: Box::new(DataType::Boolean),
-    })
+/// Creates a Boolean column reference named `name`, whose index is derived from
+/// the name, so that the same name gives the same column.
+pub fn create_named_boolean_column(name: &str) -> ScalarExpr {
+    let index = name
+        .bytes()
+        .fold(1000usize, |index, byte| index * 31 + byte as usize);
+    create_table_bound_column_ref(Symbol::new(index), name, DataType::Boolean, None, None)
 }
 
 /// Creates an integer constant expression
@@ -383,9 +381,9 @@ impl ExprBuilder {
             .clone()
     }
 
-    /// Create a column by name using function call
+    /// Create a Boolean column by name
     pub fn column_by_name(&self, name: &str) -> ScalarExpr {
-        create_column_function_call(name)
+        create_named_boolean_column(name)
     }
 
     /// Create an integer constant
@@ -449,39 +447,24 @@ impl ExprBuilder {
 
     /// Create an AND expression
     pub fn and(&self, left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
-        let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&left, &right]);
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "and".to_string(),
-            params: vec![],
-            arguments: vec![left, right],
-            return_type: Box::new(return_type),
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "and".to_string(), vec![], vec![left, right]).unwrap(),
+        )
     }
 
     /// Create an OR expression
     pub fn or(&self, left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
-        let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&left, &right]);
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "or".to_string(),
-            params: vec![],
-            arguments: vec![left, right],
-            return_type: Box::new(return_type),
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "or".to_string(), vec![], vec![left, right]).unwrap(),
+        )
     }
 
     /// Create a comparison expression with the given operator
     pub fn comparison(&self, left: ScalarExpr, right: ScalarExpr, op: ComparisonOp) -> ScalarExpr {
         let func_name = op.to_func_name().to_string();
-        let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&left, &right]);
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name,
-            arguments: vec![left, right],
-            params: vec![],
-            return_type: Box::new(return_type),
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, func_name, vec![], vec![left, right]).unwrap(),
+        )
     }
 
     /// Create an IF expression
@@ -491,14 +474,12 @@ impl ExprBuilder {
         then_expr: ScalarExpr,
         else_expr: ScalarExpr,
     ) -> ScalarExpr {
-        let return_type = then_expr.data_type().into_owned();
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "if".to_string(),
-            arguments: vec![condition, then_expr, else_expr],
-            params: vec![],
-            return_type: Box::new(return_type),
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "if".to_string(), vec![], vec![
+                condition, then_expr, else_expr,
+            ])
+            .unwrap(),
+        )
     }
 
     /// Create a join

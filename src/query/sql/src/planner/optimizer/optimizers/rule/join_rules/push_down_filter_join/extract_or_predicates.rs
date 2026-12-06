@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use databend_common_exception::Result;
-use databend_common_expression::types::DataType;
 use itertools::Itertools;
 
 use crate::ColumnSet;
@@ -94,11 +93,11 @@ fn extract_or_predicate(
             return Ok(None);
         }
 
-        extracted_scalars.push(make_and_expr(sub_scalars));
+        extracted_scalars.push(make_and_expr(sub_scalars)?);
     }
 
     if !extracted_scalars.is_empty() {
-        return Ok(Some(make_or_expr(extracted_scalars)));
+        return Ok(Some(make_or_expr(extracted_scalars)?));
     }
 
     Ok(None)
@@ -139,31 +138,17 @@ fn flatten(
 }
 
 // Merge predicates to AND scalar
-fn make_and_expr(mut scalars: Vec<ScalarExpr>) -> ScalarExpr {
+fn make_and_expr(mut scalars: Vec<ScalarExpr>) -> Result<ScalarExpr> {
     if scalars.len() == 1 {
-        return scalars.pop().unwrap();
+        return Ok(scalars.pop().unwrap());
     }
-    FunctionCall {
-        span: None,
-        func_name: "and_filters".to_string(),
-        params: vec![],
-        arguments: scalars,
-        return_type: Box::new(DataType::Boolean),
-    }
-    .into()
+    Ok(FunctionCall::new(None, "and_filters", vec![], scalars)?.into())
 }
 
 // Merge predicates to OR scalar
-fn make_or_expr(mut scalars: Vec<ScalarExpr>) -> ScalarExpr {
+fn make_or_expr(mut scalars: Vec<ScalarExpr>) -> Result<ScalarExpr> {
     if scalars.len() == 1 {
-        return scalars.pop().unwrap();
+        return Ok(scalars.pop().unwrap());
     }
-    FunctionCall {
-        span: None,
-        func_name: "or_filters".to_string(),
-        params: vec![],
-        arguments: scalars,
-        return_type: Box::new(DataType::Boolean),
-    }
-    .into()
+    Ok(FunctionCall::new(None, "or_filters", vec![], scalars)?.into())
 }

@@ -5976,7 +5976,7 @@ pub fn warehouse_cluster_option(i: Input) -> IResult<BTreeMap<String, String>> {
     );
     map(comma_separated_list1(option), |opts| {
         opts.into_iter()
-            .map(|(k, v)| (k.name.to_lowercase(), v.clone()))
+            .map(|(k, v)| (k.name.to_lowercase(), v))
             .collect()
     })
     .parse(i)
@@ -6181,7 +6181,7 @@ pub fn set_table_option(i: Input) -> IResult<BTreeMap<String, String>> {
 
     map(comma_separated_list1(option), |opts| {
         opts.into_iter()
-            .map(|(k, v)| (k.name.to_lowercase(), v.clone()))
+            .map(|(k, v)| (k.name.to_lowercase(), v))
             .collect()
     })
     .parse(i)
@@ -7140,19 +7140,19 @@ pub fn notification_webhook_options(i: Input) -> IResult<NotificationWebhookOpti
         rule! {
             URL ~ "=" ~ #literal_string
         },
-        |(_, _, v)| ("url".to_string(), v.to_string()),
+        |(_, _, v)| ("url".to_string(), v),
     );
     let method_option = map(
         rule! {
             METHOD ~ "=" ~ #literal_string
         },
-        |(_, _, v)| ("method".to_string(), v.to_string()),
+        |(_, _, v)| ("method".to_string(), v),
     );
     let auth_option = map(
         rule! {
             AUTHORIZATION_HEADER ~ "=" ~ #literal_string
         },
-        |(_, _, v)| ("authorization_header".to_string(), v.to_string()),
+        |(_, _, v)| ("authorization_header".to_string(), v),
     );
 
     map(

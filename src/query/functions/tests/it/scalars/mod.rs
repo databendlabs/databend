@@ -212,7 +212,7 @@ fn assert_nullable_arguments(expr: &Expr) {
                     None,
                     &name,
                     params,
-                    &columns(&nullable),
+                    columns(&nullable),
                     &BUILTIN_FUNCTIONS,
                 );
                 let checked = type_check::check_nullable_arguments(
@@ -257,7 +257,7 @@ pub fn run_ast_with_context(file: &mut impl Write, text: impl AsRef<str>, mut ct
             &BUILTIN_FUNCTIONS,
         );
 
-        let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+        let expr = type_check::check(raw_expr.clone(), &BUILTIN_FUNCTIONS)?;
         assert_nullable_arguments(&expr);
         let expr = type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS);
 
@@ -499,7 +499,7 @@ fn test_if_function() -> anyhow::Result<()> {
         ],
         &BUILTIN_FUNCTIONS,
     );
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
     let block = DataBlock::new(
         vec![
             UInt8Type::from_data(vec![2_u8, 1]).into(),

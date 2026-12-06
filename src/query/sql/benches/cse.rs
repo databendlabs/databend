@@ -83,7 +83,7 @@ impl Case {
                     ),
                 };
                 let raw = parse_raw_expr(&sql, &[("a", DataType::String)], &BUILTIN_FUNCTIONS);
-                let expr = type_check::check(&raw, &BUILTIN_FUNCTIONS).unwrap();
+                let expr = type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
                 // Match the pipeline's folded input and avoid materializing
                 // constant casts inserted by type checking.
                 ConstantFolder::fold(

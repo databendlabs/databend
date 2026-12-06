@@ -351,7 +351,7 @@ impl Binder {
             },
             values_consts: vec![],
             required_source_schema: required_values_schema.clone(),
-            required_values_schema: required_values_schema.clone(),
+            required_values_schema,
             write_mode: CopyIntoTableMode::Copy,
             query: None,
             enable_distributed: false,
@@ -390,14 +390,12 @@ impl Binder {
                                 Some('"'),
                             )
                         } else {
-                            Identifier::from_name(
-                                None,
-                                dest_field.name().to_lowercase().to_string(),
-                            )
+                            Identifier::from_name(None, dest_field.name().to_lowercase())
                         }),
                     },
                 };
-                // cast types to variant, tuple will be rewrite as `json_object_keep_null`
+                // cast types to variant, a nested column keeps its STRUCT member names
+                // (see `TypeChecker::resolve_cast_to_variant`)
                 let expr = if dest_field.data_type().remove_nullable() == DataType::Variant {
                     Expr::Cast {
                         span: None,

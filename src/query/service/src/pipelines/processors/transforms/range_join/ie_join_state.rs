@@ -73,7 +73,7 @@ impl IEJoinState {
             .data_type()
             .clone();
         fields.push(DataField::new("_ie_join_key_1", l1_data_type.clone()));
-        fields.push(DataField::new("_ie_join_key_2", l2_data_type.clone()));
+        fields.push(DataField::new("_ie_join_key_2", l2_data_type));
         fields.push(DataField::new(
             "_tuple_id",
             DataType::Number(NumberDataType::Int64),

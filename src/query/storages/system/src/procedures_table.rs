@@ -299,7 +299,7 @@ impl ProceduresTable {
                     signature,
                     returns,
                     language: reply.procedure_meta.procedure_language.clone(),
-                    body: reply.procedure_meta.script.clone(),
+                    body: reply.procedure_meta.script,
                 }))
             }
             None => Ok(None),
@@ -347,7 +347,7 @@ impl ProceduresTable {
                     signature,
                     returns,
                     language: procedure_meta.procedure_language.clone(),
-                    body: procedure_meta.script.clone(),
+                    body: procedure_meta.script,
                 }))
             }
             None => Ok(None),

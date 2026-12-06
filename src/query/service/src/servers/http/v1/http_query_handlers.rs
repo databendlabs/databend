@@ -477,7 +477,7 @@ impl StateResponse {
             warnings: r.state.warnings,
             error: r.state.error.map(QueryError::from_error_code),
         })
-        .with_header(HEADER_QUERY_ID, id.clone())
+        .with_header(HEADER_QUERY_ID, id)
         .with_header(HEADER_QUERY_STATE, state.state.to_string())
         .with_header(HEADER_QUERY_PAGE_ROWS, rows)
     }
@@ -494,7 +494,7 @@ impl StateResponse {
             warnings: vec![],
             stats: Default::default(),
         })
-        .with_header(HEADER_QUERY_ID, id.clone())
+        .with_header(HEADER_QUERY_ID, id)
         .with_header(HEADER_QUERY_STATE, state.to_string())
     }
 }
@@ -530,9 +530,7 @@ async fn query_final_handler(
             .await?
         {
             Some(query) => {
-                let mut response = query
-                    .get_response_state_only()
-                    .map_err(HttpErrorCode::server_error)?;
+                let mut response = query.get_response_state_only();
                 let encoding = ResponseEncoding {
                     format: query_result_format,
                     arrow_result_version: require_negotiated_arrow_result_version(
@@ -543,8 +541,6 @@ async fn query_final_handler(
                     .map_err(HttpErrorCode::bad_request)?,
                     arrow_features: response.state.arrow_features.clone(),
                 };
-                // it is safe to set these 2 fields to None, because client now check for null/None first.
-                response.session = None;
                 response.state.affect = None;
                 Ok(QueryResponse::from_internal(
                     query_id, response, true, encoding,
@@ -600,9 +596,7 @@ async fn query_state_handler(
                 if let Some(reason) = query.check_closed() {
                     Ok(StateResponse::closed(&query_id, reason.reason).into_response())
                 } else {
-                    let response = query
-                        .get_response_state_only()
-                        .map_err(HttpErrorCode::server_error)?;
+                    let response = query.get_response_state_only();
                     Ok(StateResponse::from_internal(query_id, response).into_response())
                 }
             }
@@ -895,7 +889,7 @@ pub(crate) async fn query_handler(
         tracking_payload.io_stats = Some(std::sync::Arc::new(
             databend_common_base::runtime::IoStats::default(),
         ));
-        tracking_payload.mem_stat = Some(query_mem_stat.clone());
+        tracking_payload.mem_stat = Some(query_mem_stat);
         tracking_payload.workload_group_resource = tracking_workload_group;
 
         tracking_payload.tracking(query_handle)

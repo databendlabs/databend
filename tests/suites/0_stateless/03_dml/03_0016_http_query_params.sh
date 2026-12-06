@@ -9,6 +9,18 @@ curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
   -d '{"sql": "SELECT ?, ?, ?", "params": [42, "hello", true], "pagination": {"wait_time_secs": 6}}' \
   | jq -r '.data, .error'
 
+echo "=== positional params in CASE follow SQL order ==="
+curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
+  --header 'Content-Type: application/json' \
+  -d '{"sql": "SELECT CASE WHEN ? = 1 THEN ? WHEN ? = 2 THEN ? ELSE 0 END", "params": [1, 10, 2, 20], "pagination": {"wait_time_secs": 6}}' \
+  | jq -r '.data, .error'
+
+echo "=== binding precedes AVG rewrite ==="
+curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
+  --header 'Content-Type: application/json' \
+  -d '{"sql": "SELECT CAST(AVG(?) AS INT) FROM numbers(3)", "params": [10], "pagination": {"wait_time_secs": 6}}' \
+  | jq -r '.data, .error'
+
 echo "=== named :name params ==="
 curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
   --header 'Content-Type: application/json' \

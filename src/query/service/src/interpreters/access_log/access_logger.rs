@@ -43,7 +43,7 @@ pub struct AccessLogger {
 
 impl AccessLogger {
     pub fn create(ctx: &QueryContext) -> Self {
-        let query_id = ctx.get_id().to_string();
+        let query_id = ctx.get_id();
         let query_start = convert_query_log_timestamp(ctx.get_query_created_time());
         let user_name = ctx.get_current_user().map(|u| u.name).unwrap_or_default();
 
@@ -628,7 +628,7 @@ fn extract_metadata_ref(metadata: &MetadataRef) -> Vec<AccessObject> {
                 let access_object = AccessObject {
                     object_domain: ObjectDomain::Stage,
                     object_name: stage_info.stage_info.stage_name.clone(),
-                    stage_type: Some(stage_info.stage_info.stage_type.clone()),
+                    stage_type: Some(stage_info.stage_info.stage_type),
                     ..Default::default()
                 };
                 table_to_columns.insert(table.index(), access_object);
@@ -637,7 +637,7 @@ fn extract_metadata_ref(metadata: &MetadataRef) -> Vec<AccessObject> {
                 let access_object = AccessObject {
                     object_domain: ObjectDomain::Stage,
                     object_name: stage_info.stage_info.stage_name.clone(),
-                    stage_type: Some(stage_info.stage_info.stage_type.clone()),
+                    stage_type: Some(stage_info.stage_info.stage_type),
                     ..Default::default()
                 };
                 table_to_columns.insert(table.index(), access_object);
@@ -646,7 +646,7 @@ fn extract_metadata_ref(metadata: &MetadataRef) -> Vec<AccessObject> {
                 let access_object = AccessObject {
                     object_domain: ObjectDomain::Stage,
                     object_name: stage_info.stage_table_info.stage_info.stage_name.clone(),
-                    stage_type: Some(stage_info.stage_table_info.stage_info.stage_type.clone()),
+                    stage_type: Some(stage_info.stage_table_info.stage_info.stage_type),
                     columns: None,
                 };
                 table_to_columns.insert(table.index(), access_object);
@@ -671,7 +671,7 @@ fn extract_metadata_ref(metadata: &MetadataRef) -> Vec<AccessObject> {
         let table_index = column.table_index();
         if let Some(index) = table_index {
             if let Some(access_object) = table_to_columns.get_mut(&index) {
-                let column_name = column.name().to_string();
+                let column_name = column.name();
                 let access_column = AccessObjectColumn { column_name };
                 if let Some(columns) = &mut access_object.columns {
                     columns.push(access_column);

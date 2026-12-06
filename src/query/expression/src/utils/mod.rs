@@ -110,7 +110,7 @@ pub fn eval_function(
         params: vec![],
         args,
     };
-    let expr = crate::type_check::check(&raw_expr, fn_registry)?;
+    let expr = crate::type_check::check(raw_expr, fn_registry)?;
     let block = DataBlock::new(cols, num_rows);
     let evaluator = Evaluator::new(&block, func_ctx, fn_registry);
     Ok((evaluator.run(&expr)?, expr.data_type().clone()))
@@ -136,10 +136,9 @@ pub fn cast_scalar(
         }),
         dest_type: dest_type.clone(),
     };
-    let expr = crate::type_check::check(&raw_expr, fn_registry)?;
-    let block = DataBlock::empty_with_rows(1);
+    let expr = crate::type_check::check(raw_expr, fn_registry)?;
     let func_ctx = &FunctionContext::default();
-    let evaluator = Evaluator::new(&block, func_ctx, fn_registry);
+    let evaluator = Evaluator::new_constant(func_ctx, fn_registry);
     Ok(evaluator.run(&expr)?.into_scalar().unwrap())
 }
 

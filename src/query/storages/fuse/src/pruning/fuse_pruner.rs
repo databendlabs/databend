@@ -72,6 +72,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 
 use crate::io::BloomIndexRebuilder;
+use crate::io::TableFileOwner;
 use crate::io::granule_index::GranuleIndexPruner;
 use crate::io::granule_index::build_granule_index_specs;
 use crate::operations::DeletedSegmentInfo;
@@ -152,6 +153,8 @@ impl PruningRuntime {
 
 pub struct PruningContext {
     pub ctx: Arc<dyn TableContext>,
+    /// The table being pruned, named in the error of a missing segment or block file.
+    pub file_owner: Arc<TableFileOwner>,
     pub dal: Operator,
     pruning_runtime: PruningRuntime,
     pub pruning_semaphore: Arc<Semaphore>,
@@ -212,6 +215,7 @@ impl PruningContext {
     #[allow(clippy::too_many_arguments)]
     pub fn try_create(
         ctx: &Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
         dal: Operator,
         table_schema: TableSchemaRef,
         push_down: &Option<PushDownInfo>,
@@ -409,6 +413,7 @@ impl PruningContext {
         let pruning_semaphore = Arc::new(Semaphore::new(max_concurrency));
         let pruning_ctx = Arc::new(PruningContext {
             ctx: ctx.clone(),
+            file_owner,
             dal,
             pruning_runtime: PruningRuntime::create(ctx)?,
             pruning_semaphore,
@@ -510,8 +515,10 @@ pub struct FusePruner {
 
 impl FusePruner {
     // Create normal fuse pruner.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         ctx: &Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
         dal: Operator,
         table_schema: TableSchemaRef,
         push_down: &Option<PushDownInfo>,
@@ -523,6 +530,7 @@ impl FusePruner {
     ) -> Result<Self> {
         Self::create_with_pages_and_options(
             ctx,
+            file_owner,
             dal,
             table_schema,
             push_down,
@@ -541,6 +549,7 @@ impl FusePruner {
     #[allow(clippy::too_many_arguments)]
     pub fn create_with_pages(
         ctx: &Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
         dal: Operator,
         table_schema: TableSchemaRef,
         push_down: &Option<PushDownInfo>,
@@ -555,6 +564,7 @@ impl FusePruner {
     ) -> Result<Self> {
         Self::create_with_pages_and_options(
             ctx,
+            file_owner,
             dal,
             table_schema,
             push_down,
@@ -572,6 +582,7 @@ impl FusePruner {
     #[allow(clippy::too_many_arguments)]
     fn create_with_pages_and_options(
         ctx: &Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
         dal: Operator,
         table_schema: TableSchemaRef,
         push_down: &Option<PushDownInfo>,
@@ -604,6 +615,7 @@ impl FusePruner {
 
         let pruning_ctx = PruningContext::try_create(
             ctx,
+            file_owner,
             dal,
             table_schema.clone(),
             push_down,
@@ -701,6 +713,7 @@ impl FusePruner {
                             if let Some(range_index) = &inverse_range_index {
                                 let range_input = RangeIndexInput::new(
                                     &compact_segment_info.summary.col_stats,
+                                    compact_segment_info.summary.row_count,
                                     compact_segment_info.summary.spatial_stats.as_ref(),
                                 );
                                 if !range_index.should_keep(&range_input, None) {

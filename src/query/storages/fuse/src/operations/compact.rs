@@ -76,6 +76,7 @@ impl FuseTable {
             self.operator.clone(),
             self.cluster_key_info(),
             table_meta_timestamps,
+            self.file_owner(),
         )?;
         segment_compactor.partition_key_count = self.partition_key_count();
         segment_compactor.partition_key_id = self.partition_key_id();
@@ -166,6 +167,7 @@ impl FuseTable {
             compact_options,
             self.operator.clone(),
             self.cluster_key_info(),
+            self.file_owner(),
         );
         mutator.partition_key_count = self.partition_key_count();
         mutator.partition_key_id = self.partition_key_id();

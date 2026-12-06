@@ -420,6 +420,7 @@ async fn compact_segments(
         &location_gen,
         TestFixture::default_table_meta_timestamps(),
         CachePolicy::DEFAULT,
+        Default::default(),
     )
     .compact(segments, limit, |_| {})
     .await
@@ -727,6 +728,7 @@ async fn build_mutator(
         tbl.get_operator(),
         tbl.cluster_key_info(),
         table_meta_timestamps,
+        tbl.file_owner(),
     )?;
 
     if segment_mutator.target_select().await? {
@@ -1127,6 +1129,7 @@ impl CompactSegmentTestFixture {
             location_gen,
             TestFixture::default_table_meta_timestamps(),
             CachePolicy::DEFAULT,
+            Default::default(),
         );
 
         let rows_per_block = vec![1; num_block_of_segments.len()];
@@ -1498,6 +1501,7 @@ async fn test_compact_segment_with_cluster() -> anyhow::Result<()> {
             &location_gen,
             TestFixture::default_table_meta_timestamps(),
             CachePolicy::DEFAULT,
+            Default::default(),
         );
         let snapshot_segments = locations.into_iter().rev().collect::<Vec<_>>();
         let state = seg_acc

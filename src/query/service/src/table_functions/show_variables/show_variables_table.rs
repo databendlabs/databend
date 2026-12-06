@@ -161,7 +161,7 @@ async fn show_variables(ctx: Arc<dyn TableContext>) -> Result<Option<DataBlock>>
     let mut vars = vec![];
     let mut types = vec![];
     for (name, var) in var {
-        names.push(name.to_string());
+        names.push(name);
         vars.push(var.to_string());
         types.push(var.as_ref().infer_data_type().to_string());
     }

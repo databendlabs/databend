@@ -386,21 +386,21 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
         None,
         "gt",
         &[],
-        &[col_x_expr, const_2_expr],
+        vec![col_x_expr, const_2_expr],
         &BUILTIN_FUNCTIONS,
     )?;
     let filter_y = check_function(
         None,
         "lt",
         &[],
-        &[col_y_expr, const_40_expr],
+        vec![col_y_expr, const_40_expr],
         &BUILTIN_FUNCTIONS,
     )?;
     let filter_z = check_function(
         None,
         "eq",
         &[],
-        &[col_z_expr, const_300_expr],
+        vec![col_z_expr, const_300_expr],
         &BUILTIN_FUNCTIONS,
     )?;
 
@@ -408,14 +408,14 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
         None,
         "and_filters",
         &[],
-        &[filter_z, filter_y],
+        vec![filter_z, filter_y],
         &BUILTIN_FUNCTIONS,
     )?;
     let filter_expr = check_function(
         None,
         "and_filters",
         &[],
-        &[filter_zy, filter_x],
+        vec![filter_zy, filter_x],
         &BUILTIN_FUNCTIONS,
     )?;
 
@@ -430,6 +430,7 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
 
     let block_reader = BlockReader::create(
         ctx.clone(),
+        Default::default(),
         operator.clone(),
         schema.clone(),
         prewhere_info.output_columns.clone(),
@@ -468,7 +469,8 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
         scalar: Scalar::Number(NumberScalar::Int32(10)),
         data_type: DataType::Number(NumberDataType::Int32),
     });
-    let probe_y_plus_ten = check_function(None, "plus", &[], &[probe_y, ten], &BUILTIN_FUNCTIONS)?;
+    let probe_y_plus_ten =
+        check_function(None, "plus", &[], vec![probe_y, ten], &BUILTIN_FUNCTIONS)?;
     let probe_d = Expr::ColumnRef(ColumnRef {
         span: None,
         id: "d".to_string(),

@@ -218,7 +218,7 @@ impl PhysicalPlanBuilder {
                 self.build_mutation(s_expr, mutation, required).await
             }
             PhysicalRelOperator::MutationSource(mutation_source) => {
-                self.build_mutation_source(mutation_source).await
+                self.build_mutation_source(mutation_source, required).await
             }
             PhysicalRelOperator::CompactBlock(compact) => self.build_compact_block(compact).await,
             PhysicalRelOperator::MaterializedCTE(materialized_cte) => {
@@ -469,7 +469,7 @@ impl PhysicalPlanBuilder {
             }
             PhysicalRelOperator::Sequence(_) => {
                 // The right child contains all consumers for the left CTE definition.
-                self.collect_cte_required_columns(s_expr.child(1)?, required.clone())?;
+                self.collect_cte_required_columns(s_expr.child(1)?, required)?;
 
                 let left_child = s_expr.child(0)?;
                 let PhysicalRelOperator::MaterializedCTE(cte) = left_child.plan() else {
@@ -509,6 +509,10 @@ pub struct MutationBuildInfo {
     pub partitions: Partitions,
     pub statistics: PartStatistics,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// Set when a Direct UPDATE writes only the columns it changes, and so reads only the
+    /// columns it reads or writes. A dual-write partial UPDATE also writes whole blocks and
+    /// reads every column.
+    pub partial_update: bool,
 }
 
 #[cfg(test)]

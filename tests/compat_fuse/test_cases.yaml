@@ -112,3 +112,21 @@
 # Requires an enterprise license; reader must support masking policy bindings.
 - - { writer: current, reader: "1.2.954", meta: [1.2.833], suite: masking_where_forward }
   - { writer: "1.2.954", reader: current, meta: [1.2.833], suite: masking_where_rewrite }
+
+# --- Forward compat: partial UPDATE dual-write (BlockMeta field column_groups) ---
+# Shared-data group: the current query writes dual-write blocks, a whole block
+# plus a column group file under _cg/; an older query that predates column
+# groups reads the whole blocks, rewrites one table and vacuums both; the
+# current query then reads the column group files the older vacuum left alone.
+# Requires an enterprise license for VACUUM.
+- - { writer: current, reader: "1.2.954", meta: [1.2.833], suite: partial_update_dual_write_forward }
+  - { writer: "1.2.954", reader: current, meta: [1.2.833], suite: partial_update_dual_write_rewrite }
+
+# --- Forward compat: partial UPDATE without dual-write (segment version 5) ---
+# Shared-data group: the current query writes split blocks without dual-write,
+# so their segment is version 5; an older query fails to read, update, delete
+# or vacuum the table instead of reading it wrong or deleting its files; the
+# current query then reads the table intact.
+# Requires an enterprise license for VACUUM.
+- - { writer: current, reader: "1.2.954", meta: [1.2.833], suite: partial_update_split_blocks_forward }
+  - { writer: "1.2.954", reader: current, meta: [1.2.833], suite: partial_update_split_blocks_rewrite }

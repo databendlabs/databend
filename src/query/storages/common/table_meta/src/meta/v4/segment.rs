@@ -26,6 +26,7 @@ use serde::Serialize;
 use super::super::v2;
 use super::super::v3;
 use crate::meta::FormatVersion;
+use crate::meta::Location;
 use crate::meta::MetaEncoding;
 use crate::meta::Statistics;
 use crate::meta::Versioned;
@@ -65,6 +66,12 @@ pub struct SegmentInfo {
 }
 
 impl SegmentInfo {
+    /// The version of a segment with a block that is not legacy readable, a split block whose
+    /// legacy fields do not describe its data. Its layout is that of version 4. Binaries before
+    /// v1.2.964 do not know `column_groups`, and binaries up to v1.2.971 do not know this
+    /// version, so they fail to read the segment instead of reading wrong data.
+    pub const SPLIT_BLOCKS_VERSION: FormatVersion = 5;
+
     pub fn new(blocks: Vec<Arc<BlockMeta>>, summary: Statistics) -> Self {
         assert!(
             blocks.len() <= MAX_SEGMENT_BLOCK_NUMBER,
@@ -74,10 +81,23 @@ impl SegmentInfo {
         );
 
         Self {
-            format_version: SegmentInfo::VERSION,
+            format_version: Self::version_of(&blocks),
             blocks,
             summary,
         }
+    }
+
+    /// The version a segment of `blocks` is written as.
+    pub fn version_of(blocks: &[Arc<BlockMeta>]) -> FormatVersion {
+        match blocks.iter().all(|block| block.is_legacy_readable()) {
+            true => SegmentInfo::VERSION,
+            false => Self::SPLIT_BLOCKS_VERSION,
+        }
+    }
+
+    /// The location of this segment written at `path`, with the version it is written as.
+    pub fn location(&self, path: String) -> Location {
+        (path, Self::version_of(&self.blocks))
     }
 
     // Total block bytes of this segment.
@@ -159,7 +179,8 @@ impl SegmentInfo {
         let summary = encode(&encoding, &self.summary)?;
         let summary_compress = compress(&compression, summary)?;
 
-        let data_size = self.format_version.to_le_bytes().len()
+        let format_version = Self::version_of(&self.blocks);
+        let data_size = format_version.to_le_bytes().len()
             + 2
             + blocks_compress.len().to_le_bytes().len()
             + blocks_compress.len()
@@ -167,7 +188,7 @@ impl SegmentInfo {
             + summary_compress.len();
         let mut buf = Vec::with_capacity(data_size);
 
-        buf.extend_from_slice(&self.format_version.to_le_bytes());
+        buf.extend_from_slice(&format_version.to_le_bytes());
         buf.push(encoding as u8);
         buf.push(compression as u8);
         buf.extend_from_slice(&blocks_compress.len().to_le_bytes());

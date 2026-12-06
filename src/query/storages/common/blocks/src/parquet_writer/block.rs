@@ -436,7 +436,7 @@ fn assemble_parquet(
         num_rows as i64,
         Some(props.created_by().to_string()),
         Some(key_value_metadata),
-        schema_descr.clone(),
+        schema_descr,
         None,
     );
 

@@ -45,6 +45,7 @@ use crate::FUSE_TBL_VECTOR_INDEX_PREFIX;
 use crate::FUSE_TBL_VECTOR_INDEX_PREFIX_V2;
 use crate::FUSE_TBL_XOR_BLOOM_INDEX_PREFIX;
 use crate::constants::FUSE_TBL_BLOCK_PREFIX;
+use crate::constants::FUSE_TBL_COLUMN_GROUP_PREFIX;
 use crate::constants::FUSE_TBL_SEGMENT_PREFIX;
 use crate::constants::FUSE_TBL_SNAPSHOT_PREFIX;
 use crate::constants::FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX;
@@ -73,6 +74,7 @@ pub struct TableMetaLocationGenerator {
     prefix: String,
 
     block_location_prefix: String,
+    column_group_location_prefix: String,
     segment_info_location_prefix: String,
     bloom_index_location_prefix: String,
     snapshot_location_prefix: String,
@@ -91,6 +93,7 @@ pub struct TableMetaLocationGenerator {
 impl TableMetaLocationGenerator {
     pub fn new(prefix: String) -> Self {
         let block_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_BLOCK_PREFIX,);
+        let column_group_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_COLUMN_GROUP_PREFIX);
         let bloom_index_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_XOR_BLOOM_INDEX_PREFIX);
         let segment_info_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_PREFIX);
@@ -116,6 +119,7 @@ impl TableMetaLocationGenerator {
         Self {
             prefix,
             block_location_prefix,
+            column_group_location_prefix,
             segment_info_location_prefix,
             bloom_index_location_prefix,
             snapshot_location_prefix,
@@ -138,6 +142,10 @@ impl TableMetaLocationGenerator {
 
     pub fn block_location_prefix(&self) -> &str {
         &self.block_location_prefix
+    }
+
+    pub fn column_group_location_prefix(&self) -> &str {
+        &self.column_group_location_prefix
     }
 
     pub fn block_bloom_index_prefix(&self) -> &str {
@@ -206,6 +214,24 @@ impl TableMetaLocationGenerator {
         let location_path = format!(
             "{}{}{}_v{}.parquet",
             self.block_location_prefix(),
+            VACUUM2_OBJECT_KEY_PREFIX,
+            part_uuid.as_simple(),
+            DataBlock::VERSION,
+        );
+
+        ((location_path, DataBlock::VERSION), part_uuid)
+    }
+
+    /// Like `gen_block_location`, for a column group file, which stores some columns of a
+    /// block. Its Bloom index is named after the returned id, as a block's is.
+    pub fn gen_column_group_location(
+        &self,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> (Location, Uuid) {
+        let part_uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
+        let location_path = format!(
+            "{}{}{}_v{}.parquet",
+            self.column_group_location_prefix(),
             VACUUM2_OBJECT_KEY_PREFIX,
             part_uuid.as_simple(),
             DataBlock::VERSION,

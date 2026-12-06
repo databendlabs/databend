@@ -10,7 +10,7 @@ Scope note: the `## AI assistance` section is validated by the separate
 `ai_assistance` job (check_pr_ai_assistance.py); this script intentionally
 does not duplicate it.
 
-Reads the pull_request_target payload from GITHUB_EVENT_PATH and reports
+Reads the pull_request payload from GITHUB_EVENT_PATH and reports
 through GITHUB_OUTPUT (`quality` = valid/invalid, `problems` = bullet list).
 Exits non-zero when the description is below the bar. Stdlib only.
 """

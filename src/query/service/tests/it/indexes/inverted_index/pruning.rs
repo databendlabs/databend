@@ -80,6 +80,7 @@ async fn apply_block_pruning(
 
     FusePruner::create(
         &ctx,
+        Default::default(),
         dal,
         schema,
         push_down,
@@ -809,13 +810,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         data_type: DataType::Boolean,
         display_name: SEARCH_MATCHED_COL_NAME.to_string(),
     });
-    let not_matched = check_function(
-        None,
-        "not",
-        &[],
-        std::slice::from_ref(&matched),
-        &BUILTIN_FUNCTIONS,
-    )?;
+    let not_matched = check_function(None, "not", &[], vec![matched.clone()], &BUILTIN_FUNCTIONS)?;
     // `WHERE match(..)`: a row without a match fails the filter.
     let match_filter = Filters {
         filter: matched.as_remote_expr(),

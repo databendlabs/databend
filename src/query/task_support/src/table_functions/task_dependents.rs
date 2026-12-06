@@ -207,7 +207,7 @@ impl TaskDependentsSource {
             predecessors.push(task.after.clone());
             state.push(task.status.to_string());
             definition.push(task.query_text.clone());
-            condition_text.push(task.condition_text.clone());
+            condition_text.push(task.condition_text);
         }
 
         Ok(DataBlock::new_from_columns(vec![

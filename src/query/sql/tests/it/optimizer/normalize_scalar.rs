@@ -85,7 +85,7 @@ fn raw_expr_to_typed_scalar(
                 span: None,
                 value: scalar.clone(),
             }),
-            type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap(),
+            type_check::check(raw_expr.clone(), &BUILTIN_FUNCTIONS).unwrap(),
         ),
         RawExpr::ColumnRef { span, id, .. } => {
             let index = *id;
@@ -133,6 +133,7 @@ fn raw_expr_to_typed_scalar(
             name,
             args,
             params,
+            ..
         } => {
             let (arguments, typed_arguments): (Vec<_>, Vec<_>) = args
                 .iter()
@@ -142,19 +143,14 @@ fn raw_expr_to_typed_scalar(
                 *span,
                 name,
                 params,
-                &typed_arguments,
+                typed_arguments,
                 &BUILTIN_FUNCTIONS,
             )
             .unwrap();
-            let return_type = typed_expr.data_type().clone();
             (
-                ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: name.clone(),
-                    params: params.clone(),
-                    arguments,
-                    return_type: Box::new(return_type),
-                }),
+                ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, name.clone(), params.clone(), arguments).unwrap(),
+                ),
                 typed_expr,
             )
         }

@@ -80,9 +80,7 @@ impl IPhysicalPlan for MaterializeCTERef {
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         let receiver = builder.ctx.get_materialized_cte_receiver(&self.cte_name);
         builder.main_pipeline.add_source(
-            |output_port| {
-                CTESource::create(builder.ctx.clone(), output_port.clone(), receiver.clone())
-            },
+            |output_port| CTESource::create(builder.ctx.clone(), output_port, receiver.clone()),
             builder.settings.get_max_threads()? as usize,
         )
     }

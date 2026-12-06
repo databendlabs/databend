@@ -710,8 +710,7 @@ impl From<Utf8ViewColumn> for ArrayData {
                 column
                     .buffers
                     .iter()
-                    .map(|buffer| arrow_buffer::Buffer::from(buffer.clone()))
-                    .collect::<Vec<_>>(),
+                    .map(|buffer| arrow_buffer::Buffer::from(buffer.clone())),
             );
         unsafe { builder.build_unchecked() }
     }
@@ -726,8 +725,7 @@ impl From<BinaryViewColumn> for ArrayData {
                 column
                     .buffers
                     .iter()
-                    .map(|buffer| arrow_buffer::Buffer::from(buffer.clone()))
-                    .collect::<Vec<_>>(),
+                    .map(|buffer| arrow_buffer::Buffer::from(buffer.clone())),
             );
         unsafe { builder.build_unchecked() }
     }

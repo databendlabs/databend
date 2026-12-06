@@ -20,6 +20,7 @@ use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::Weekday as ASTWeekday;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDep;
 use smallvec::smallvec;
 
 use super::CoreExprArena;
@@ -185,6 +186,7 @@ impl<'a> CoreExprArena<'a> {
             ASTIntervalKind::Month => "to_start_of_month",
             ASTIntervalKind::Week => {
                 self.reads_session_context = true;
+                self.context_deps |= ContextDep::WeekStart;
                 let date = self.lower_ast_expr(date)?;
                 let week_start = self.literal(None, Literal::UInt64(week_start));
                 return Ok(self.call(span, "to_start_of_week", smallvec![date, week_start]));

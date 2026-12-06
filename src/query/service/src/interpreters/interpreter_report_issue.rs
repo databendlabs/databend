@@ -442,7 +442,7 @@ impl ReportContext {
                             ]);
                     }
 
-                    statistics_tables.push((table_info.clone(), table.table().clone()));
+                    statistics_tables.push((table_info, table.table().clone()));
                 }
 
                 self.replication_queries

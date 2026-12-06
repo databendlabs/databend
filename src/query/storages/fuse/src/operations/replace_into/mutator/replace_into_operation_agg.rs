@@ -37,6 +37,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
+use databend_common_expression::TableDataType;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::UInt64Type;
@@ -54,6 +55,7 @@ use databend_storages_common_table_meta::meta::BlockSlotDescription;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
+use databend_storages_common_table_meta::meta::Statistics;
 use log::info;
 use log::warn;
 use opendal::Operator;
@@ -66,6 +68,7 @@ use crate::io::BlockWriter;
 use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
+use crate::io::TableFileOwner;
 use crate::io::WriteSettings;
 use crate::io::read::bloom::block_filter_reader::BloomBlockFilterReader;
 use crate::operations::common::BlockMetaIndex;
@@ -76,9 +79,11 @@ use crate::operations::replace_into::meta::DeletionByColumn;
 use crate::operations::replace_into::meta::ReplaceIntoOperation;
 use crate::operations::replace_into::meta::UniqueKeyDigest;
 use crate::operations::replace_into::mutator::DeletionAccumulator;
+use crate::operations::replace_into::mutator::key_range::may_hold_keys;
 use crate::operations::replace_into::mutator::row_hash_of_columns;
 
 pub(crate) struct AggregationContext {
+    file_owner: Arc<TableFileOwner>,
     segment_locations: AHashMap<SegmentIndex, Location>,
     block_slots_in_charge: Option<BlockSlotDescription>,
     // the fields specified in ON CONFLICT clause
@@ -285,8 +290,10 @@ impl ReplaceIntoMutatorParams {
             }
         }
 
+        let file_owner = table.file_owner();
         let key_column_reader = BlockReader::create(
             ctx.clone(),
+            file_owner.clone(),
             data_accessor.clone(),
             table_schema.clone(),
             Projection::Columns(key_column_field_indexes),
@@ -297,6 +304,7 @@ impl ReplaceIntoMutatorParams {
         } else {
             Some(BlockReader::create(
                 ctx.clone(),
+                file_owner.clone(),
                 data_accessor.clone(),
                 table_schema.clone(),
                 Projection::Columns(remain_column_field_ids.clone()),
@@ -316,6 +324,7 @@ impl ReplaceIntoMutatorParams {
         };
 
         Ok(Arc::new(AggregationContext {
+            file_owner,
             segment_locations: AHashMap::from_iter(segment_locations),
             block_slots_in_charge: self.block_slots,
             on_conflict_fields: self.on_conflict_fields,
@@ -366,11 +375,15 @@ impl ReplaceIntoOperationAggregator {
         let start = Instant::now();
         match replace_into_operation {
             ReplaceIntoOperation::Delete(partitions) => {
-                for (segment_index, (path, ver)) in &aggregation_ctx.segment_locations {
+                for (segment_index, location) in &aggregation_ctx.segment_locations {
                     // segment level
                     let compact_segment_info = aggregation_ctx
                         .segment_cache
-                        .get(&aggregation_ctx.segment_reader, (path.clone(), *ver))
+                        .get_for_table(
+                            &aggregation_ctx.file_owner,
+                            &aggregation_ctx.segment_reader,
+                            location,
+                        )
                         .await?;
                     let mut segment_info: Option<SegmentInfo> = None;
 
@@ -381,7 +394,7 @@ impl ReplaceIntoOperationAggregator {
                     } in &partitions
                     {
                         if aggregation_ctx
-                            .overlapped(&compact_segment_info.summary.col_stats, columns_min_max)
+                            .overlapped(&compact_segment_info.summary, columns_min_max)
                         {
                             let seg = match &segment_info {
                                 None => {
@@ -402,9 +415,11 @@ impl ReplaceIntoOperationAggregator {
                                         continue;
                                     }
                                 }
-                                if aggregation_ctx
-                                    .overlapped(&block_meta.col_stats, columns_min_max)
-                                {
+                                if aggregation_ctx.overlapped_by(
+                                    &block_meta.col_stats,
+                                    block_meta.row_count,
+                                    columns_min_max,
+                                ) {
                                     self.deletion_accumulator.add_block_deletion(
                                         *segment_index,
                                         block_index,
@@ -453,8 +468,7 @@ impl ReplaceIntoOperationAggregator {
         let mut tasks = Vec::new();
         let mut num_rows_mutated = 0;
         for (segment_idx, block_deletion) in self.deletion_accumulator.deletions.drain() {
-            let (segment_path, ver) = self
-                .aggregation_ctx
+            let location = aggregation_ctx
                 .segment_locations
                 .get(&segment_idx)
                 .ok_or_else(|| {
@@ -468,20 +482,21 @@ impl ReplaceIntoOperationAggregator {
             // the segment block metas cache.
             let block_metas = match aggregation_ctx
                 .segment_cache
-                .lookup_block_metas(segment_path)
+                .lookup_block_metas(&location.0)
             {
                 Some(block_metas) => block_metas,
                 None => {
                     let segment = aggregation_ctx
                         .segment_cache
-                        .get(
+                        .get_for_table(
+                            &aggregation_ctx.file_owner,
                             &aggregation_ctx.segment_reader,
-                            (segment_path.clone(), *ver),
+                            location,
                         )
                         .await?;
                     aggregation_ctx
                         .segment_cache
-                        .block_metas(segment_path, || segment.block_metas())?
+                        .block_metas(&location.0, || segment.block_metas())?
                 }
             };
 
@@ -679,12 +694,24 @@ impl AggregationContext {
         }))
     }
 
-    fn overlapped(
+    /// Whether a segment may hold the keys, by its summary.
+    fn overlapped(&self, summary: &Statistics, columns_min_max: &[(Scalar, Scalar)]) -> bool {
+        self.overlapped_by(&summary.col_stats, summary.row_count, columns_min_max)
+    }
+
+    /// Whether the `row_count` rows that `column_stats` cover may hold the keys.
+    fn overlapped_by(
         &self,
         column_stats: &HashMap<ColumnId, ColumnStatistics>,
+        row_count: u64,
         columns_min_max: &[(Scalar, Scalar)],
     ) -> bool {
-        Self::check_overlap(&self.on_conflict_fields, column_stats, columns_min_max)
+        Self::check_overlap(
+            &self.on_conflict_fields,
+            column_stats,
+            row_count,
+            columns_min_max,
+        )
     }
 
     // if any item of `column_min_max` does NOT overlap with the corresponding item of `column_stats`
@@ -692,12 +719,21 @@ impl AggregationContext {
     fn check_overlap(
         on_conflict_fields: &[OnConflictField],
         column_stats: &HashMap<ColumnId, ColumnStatistics>,
+        row_count: u64,
         columns_min_max: &[(Scalar, Scalar)],
     ) -> bool {
         for (idx, field) in on_conflict_fields.iter().enumerate() {
             let column_id = field.table_field.column_id();
             let (min, max) = &columns_min_max[idx];
-            if !Self::check_overlapped_by_stats(column_stats.get(&column_id), min, max) {
+            // The statistics of a nested column are those of a leaf: their
+            // null count does not count rows of the column.
+            let nested = matches!(
+                field.table_field.data_type().remove_nullable(),
+                TableDataType::Tuple { .. } | TableDataType::Array(_) | TableDataType::Map(_)
+            );
+            let row_count = (!nested).then_some(row_count);
+            let stats = column_stats.get(&column_id);
+            if !Self::check_overlapped_by_stats(stats, row_count, min, max) {
                 return false;
             }
         }
@@ -706,18 +742,14 @@ impl AggregationContext {
 
     fn check_overlapped_by_stats(
         column_stats: Option<&ColumnStatistics>,
+        row_count: Option<u64>,
         key_min: &Scalar,
         key_max: &Scalar,
     ) -> bool {
-        if let Some(stats) = column_stats {
-            let max = stats.max();
-            let min = stats.min();
-            std::cmp::min(key_max, max) >= std::cmp::max(key_min, min)
-                || // coincide overlap
-                (max == key_max && min == key_min)
-        } else {
+        match column_stats {
+            Some(stats) => may_hold_keys(stats, row_count, &key_min.as_ref(), &key_max.as_ref()),
             // if column range index does not exist, assume overlapped
-            true
+            None => true,
         }
     }
 
@@ -872,7 +904,6 @@ impl AggregationContext {
 
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
     use databend_common_expression::Value;
@@ -928,16 +959,21 @@ mod tests {
 
         assert!(AggregationContext::check_overlapped_by_stats(
             Some(&statistics),
+            Some(5),
             &boundary,
             &boundary,
         ));
         assert!(!AggregationContext::check_overlapped_by_stats(
             Some(&statistics),
+            Some(5),
             &outside,
             &outside,
         ));
         assert!(AggregationContext::check_overlapped_by_stats(
-            None, &outside, &outside,
+            None,
+            Some(5),
+            &outside,
+            &outside,
         ));
     }
 
@@ -1054,6 +1090,7 @@ mod tests {
         let overlap = super::AggregationContext::check_overlap(
             &on_conflict_fields,
             &column_range_indexes,
+            100,
             &input_column_min_max,
         );
 
@@ -1099,6 +1136,7 @@ mod tests {
         let overlap = super::AggregationContext::check_overlap(
             &on_conflict_fields,
             &column_range_indexes,
+            100,
             &input_column_min_max,
         );
 
@@ -1149,6 +1187,7 @@ mod tests {
         let overlap = super::AggregationContext::check_overlap(
             &on_conflict_fields,
             &column_range_indexes,
+            100,
             &input_column_min_max,
         );
 

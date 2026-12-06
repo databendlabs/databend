@@ -294,13 +294,12 @@ mod tests {
         };
         let up = EvalScalar {
             items: vec![ScalarItem {
-                scalar: ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "is_not_null".to_string(),
-                    params: vec![],
-                    arguments: vec![column(lower_index)],
-                    return_type: Box::new(DataType::Boolean),
-                }),
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![column(
+                        lower_index,
+                    )])
+                    .unwrap(),
+                ),
                 index: output_index,
             }],
         };
@@ -331,13 +330,13 @@ mod tests {
         };
         let up = EvalScalar {
             items: vec![ScalarItem {
-                scalar: ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "gte".to_string(),
-                    params: vec![],
-                    arguments: vec![column(lower_index), typed_column(input_index, int_type())],
-                    return_type: Box::new(DataType::Boolean.wrap_nullable()),
-                }),
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "gte".to_string(), vec![], vec![
+                        column(lower_index),
+                        typed_column(input_index, int_type()),
+                    ])
+                    .unwrap(),
+                ),
                 index: output_index,
             }],
         };
@@ -360,13 +359,12 @@ mod tests {
         };
         let up = EvalScalar {
             items: vec![ScalarItem {
-                scalar: ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "is_not_null".to_string(),
-                    params: vec![],
-                    arguments: vec![column(lower_index)],
-                    return_type: Box::new(DataType::Boolean),
-                }),
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![column(
+                        lower_index,
+                    )])
+                    .unwrap(),
+                ),
                 index: output_index,
             }],
         };
@@ -401,13 +399,12 @@ mod tests {
         let input = [input_index].into_iter().collect();
         let down = EvalScalar {
             items: vec![ScalarItem {
-                scalar: ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "is_not_null".to_string(),
-                    params: vec![],
-                    arguments: vec![column(input_index)],
-                    return_type: Box::new(DataType::Boolean),
-                }),
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![column(
+                        input_index,
+                    )])
+                    .unwrap(),
+                ),
                 index: lower_index,
             }],
         };

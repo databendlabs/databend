@@ -229,7 +229,7 @@ fn parse_gcs_params(l: &mut UriLocation, root: String) -> Result<StorageParams> 
     let sp = StorageParams::Gcs(StorageGcsConfig {
         endpoint_url: endpoint,
         bucket: l.name.clone(),
-        root: root.clone(),
+        root,
         credential: l.connection.get("credential").cloned().unwrap_or_default(),
         allow_credential_chain: history_credential_chain(),
         network_config: None,

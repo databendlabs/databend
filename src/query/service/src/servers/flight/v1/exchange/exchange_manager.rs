@@ -565,7 +565,7 @@ impl DataExchangeManager {
                 Ok(Some(QueryInfo {
                     query_ctx,
                     query_executor: None,
-                    query_id: query_id.clone(),
+                    query_id,
                     started: AtomicBool::new(false),
                     current_executor: GlobalConfig::instance().query.node_id.clone(),
                     remove_leak_query_worker: None,

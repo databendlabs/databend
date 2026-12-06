@@ -47,9 +47,9 @@ pub use native::*;
 mod offset;
 pub use offset::*;
 #[cfg(feature = "serde_types")]
-use serde_derive::Deserialize;
+use serde::Deserialize;
 #[cfg(feature = "serde_types")]
-use serde_derive::Serialize;
+use serde::Serialize;
 
 /// The set of all implementations of the sealed trait [`NativeType`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

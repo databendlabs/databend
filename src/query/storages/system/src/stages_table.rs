@@ -101,7 +101,7 @@ impl AsyncSystemTable for StagesTable {
                     .get_ownership(&tenant, &OwnershipObject::Stage { name: stage_name })
                     .await
                     .ok()
-                    .and_then(|ownership| ownership.map(|o| o.role.clone())),
+                    .and_then(|ownership| ownership.map(|o| o.role)),
             );
             stage_type.push(stage.stage_type.to_string());
             if stage.stage_type == StageType::External {

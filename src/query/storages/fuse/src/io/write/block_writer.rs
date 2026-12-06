@@ -293,6 +293,8 @@ pub struct BlockBuilder {
     pub table_meta_timestamps: TableMetaTimestamps,
     /// Indicates whether column_hlls should be serialized into RawBlockHLL.
     pub serialize_hll: bool,
+    /// Writes column group files, under the column group prefix, instead of block files.
+    pub column_group_file: bool,
 }
 
 impl BlockBuilder {
@@ -335,6 +337,7 @@ impl BlockBuilder {
             granule_cluster_columns,
             self.table_meta_timestamps,
             self.serialize_hll,
+            self.column_group_file,
             cluster_stats,
             partition_stats,
         )?;

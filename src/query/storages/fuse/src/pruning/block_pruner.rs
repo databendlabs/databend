@@ -304,7 +304,6 @@ impl BlockPruner {
 
                 let mut prune_result =
                     BlockPruneResult::new(block_idx, block_meta.location.0.clone());
-                let block_meta = block_meta.clone();
                 let row_count = block_meta.row_count;
                 let range_input = RangeIndexInput::from_block_meta(
                     block_meta.as_ref(),

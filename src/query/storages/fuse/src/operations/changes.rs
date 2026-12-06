@@ -317,6 +317,7 @@ impl FuseTable {
 
         let mut pruner = FusePruner::create_with_pages(
             &ctx,
+            self.file_owner(),
             self.get_operator(),
             table_schema.clone(),
             &push_downs,

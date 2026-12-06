@@ -10,7 +10,6 @@ edition = { workspace = true }
 base64 = { workspace = true }
 bincode = { workspace = true }
 borsh = { workspace = true }
-byteorder = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
@@ -28,7 +27,6 @@ jiff = { workspace = true }
 lexical-core = { workspace = true }
 micromarshal = { workspace = true }
 roaring = { workspace = true }
-scroll = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
 wkt = { workspace = true }

@@ -15,7 +15,6 @@
 use databend_common_ast::Span;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
-use databend_common_expression::types::DataType;
 
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::SExpr;
@@ -116,17 +115,17 @@ impl RewritePredicates {
             return Ok(None);
         }
 
-        let mut expr = if predicates.len() == 1 {
-            predicates[0].clone()
-        } else {
-            FunctionCall {
+        let mut expr = match predicates {
+            // `and_filters` of no predicate is true.
+            [] => ConstantExpr {
                 span: None,
-                func_name: "and_filters".to_string(),
-                params: vec![],
-                arguments: predicates.to_vec(),
-                return_type: Box::new(DataType::Boolean),
+                value: Scalar::Boolean(true),
             }
-            .into()
+            .into(),
+            [predicate] => predicate.clone(),
+            predicates => {
+                FunctionCall::new(None, "and_filters", vec![], predicates.to_vec())?.into()
+            }
         };
         self.visit(&mut expr)?;
 
@@ -265,23 +264,24 @@ impl<'a> VisitorMut<'a> for RewritePredicates {
                 span,
                 func_name,
                 arguments,
-                return_type,
                 ..
             }) => match func_name.as_str() {
-                "and" | "and_filters" => {
-                    if func_name == "and" {
-                        *func_name = "and_filters".to_string();
-                    }
-                    *return_type = Box::new(DataType::Boolean);
-                    self.rewrite_and(*span, arguments)?
-                }
-                "or" | "or_filters" => {
-                    if func_name == "or" {
-                        *func_name = "or_filters".to_string();
-                    }
-                    *return_type = Box::new(DataType::Boolean);
-                    self.rewrite_or(*span, arguments)?
-                }
+                // A chain that remains is one `and_filters` or `or_filters` call of the
+                // flattened arguments.
+                "and" | "and_filters" => match self.rewrite_and(*span, arguments)? {
+                    Some(expr) => Some(expr),
+                    None => Some(
+                        FunctionCall::new(*span, "and_filters", vec![], std::mem::take(arguments))?
+                            .into(),
+                    ),
+                },
+                "or" | "or_filters" => match self.rewrite_or(*span, arguments)? {
+                    Some(expr) => Some(expr),
+                    None => Some(
+                        FunctionCall::new(*span, "or_filters", vec![], std::mem::take(arguments))?
+                            .into(),
+                    ),
+                },
                 "not" => {
                     if let ScalarExpr::FunctionCall(inner) = &mut arguments[0]
                         && inner.func_name == "not"

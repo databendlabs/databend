@@ -17,9 +17,6 @@ use std::io::Read;
 use std::io::Write;
 use std::sync::Arc;
 
-use byteorder::BigEndian;
-use byteorder::ReadBytesExt;
-use byteorder::WriteBytesExt;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::base::SpillProgress;
 use databend_common_exception::ErrorCode;
@@ -27,6 +24,30 @@ use databend_common_exception::Result;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
+
+#[inline]
+fn write_u8(bytes: &mut impl Write, v: u8) -> std::io::Result<()> {
+    bytes.write_all(&[v])
+}
+
+#[inline]
+fn write_u64_be(bytes: &mut impl Write, v: u64) -> std::io::Result<()> {
+    bytes.write_all(&v.to_be_bytes())
+}
+
+#[inline]
+fn read_u8(bytes: &mut impl Read) -> std::io::Result<u8> {
+    let mut buf = [0u8; 1];
+    bytes.read_exact(&mut buf)?;
+    Ok(buf[0])
+}
+
+#[inline]
+fn read_u64_be(bytes: &mut impl Read) -> std::io::Result<u64> {
+    let mut buf = [0u8; 8];
+    bytes.read_exact(&mut buf)?;
+    Ok(u64::from_be_bytes(buf))
+}
 
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug)]
@@ -57,44 +78,44 @@ impl ProgressInfo {
             ProgressInfo::WriteProgress(values) => (2_u8, values),
             ProgressInfo::ResultProgress(values) => (3_u8, values),
             ProgressInfo::SpillTotalStats(values) => {
-                bytes.write_u8(4)?;
-                bytes.write_u64::<BigEndian>(values.file_nums as u64)?;
-                bytes.write_u64::<BigEndian>(values.bytes as u64)?;
+                write_u8(bytes, 4)?;
+                write_u64_be(bytes, values.file_nums as u64)?;
+                write_u64_be(bytes, values.bytes as u64)?;
                 return Ok(());
             }
             ProgressInfo::MemoryUsage(memory_usage, peek_memory_usage) => {
-                bytes.write_u8(5)?;
-                bytes.write_u64::<BigEndian>(memory_usage as u64)?;
-                bytes.write_u64::<BigEndian>(peek_memory_usage as u64)?;
+                write_u8(bytes, 5)?;
+                write_u64_be(bytes, memory_usage as u64)?;
+                write_u64_be(bytes, peek_memory_usage as u64)?;
                 return Ok(());
             }
         };
 
-        bytes.write_u8(info_type)?;
-        bytes.write_u64::<BigEndian>(values.rows as u64)?;
-        bytes.write_u64::<BigEndian>(values.bytes as u64)?;
+        write_u8(bytes, info_type)?;
+        write_u64_be(bytes, values.rows as u64)?;
+        write_u64_be(bytes, values.bytes as u64)?;
         Ok(())
     }
 
     pub fn read<T: Read>(bytes: &mut T) -> Result<ProgressInfo> {
-        let info_type = bytes.read_u8()?;
+        let info_type = read_u8(bytes)?;
 
         if info_type == 4 {
-            let nums = bytes.read_u64::<BigEndian>()? as usize;
-            let bytes = bytes.read_u64::<BigEndian>()? as usize;
+            let nums = read_u64_be(bytes)? as usize;
+            let bytes = read_u64_be(bytes)? as usize;
             return Ok(ProgressInfo::SpillTotalStats(SpillProgress::new(
                 nums, bytes,
             )));
         }
 
         if info_type == 5 {
-            let memory_usage = bytes.read_u64::<BigEndian>()? as usize;
-            let peek_memory_usage = bytes.read_u64::<BigEndian>()? as usize;
+            let memory_usage = read_u64_be(bytes)? as usize;
+            let peek_memory_usage = read_u64_be(bytes)? as usize;
             return Ok(ProgressInfo::MemoryUsage(memory_usage, peek_memory_usage));
         }
 
-        let rows = bytes.read_u64::<BigEndian>()? as usize;
-        let bytes = bytes.read_u64::<BigEndian>()? as usize;
+        let rows = read_u64_be(bytes)? as usize;
+        let bytes = read_u64_be(bytes)? as usize;
 
         match info_type {
             1 => Ok(ProgressInfo::ScanProgress(ProgressValues { rows, bytes })),

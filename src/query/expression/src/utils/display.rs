@@ -1130,42 +1130,68 @@ pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 4096;
 /// characters and appending `...` when it is longer. Formatting stops at the
 /// limit, so a huge string or binary value is never fully rendered.
 pub(crate) fn truncated_display(value: &impl Display, max_chars: usize) -> String {
-    struct Truncated {
-        buf: String,
-        remaining: usize,
-        truncated: bool,
-    }
+    let mut buf = String::new();
+    // Writing to a `String` fails only if `value` fails to format itself.
+    let _ = write!(buf, "{}", TruncatedDisplay { value, max_chars });
+    buf
+}
 
-    impl Write for Truncated {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            match s.char_indices().nth(self.remaining) {
-                Some((idx, _)) => {
-                    self.buf.push_str(&s[..idx]);
-                    self.remaining = 0;
-                    self.truncated = true;
-                    // Stop the `Display` impl from formatting the rest.
-                    Err(std::fmt::Error)
-                }
-                None => {
-                    self.buf.push_str(s);
-                    self.remaining -= s.chars().count();
-                    Ok(())
+/// Displays an unbounded value quoted in the message of a row error, such as an argument, cut
+/// like an argument of the error: its first `MAX_ERROR_ARG_CHARS` characters, then `...` when
+/// it is longer. The rest of the message stays whole, and the value is never fully rendered.
+pub fn error_value<T: Display>(value: T) -> impl Display {
+    TruncatedDisplay {
+        value,
+        max_chars: MAX_ERROR_ARG_CHARS,
+    }
+}
+
+/// Displays the first `max_chars` characters of `value`, then `...` when it is longer.
+struct TruncatedDisplay<T> {
+    value: T,
+    max_chars: usize,
+}
+
+impl<T: Display> Display for TruncatedDisplay<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        struct Limited<'a, 'b> {
+            out: &'a mut Formatter<'b>,
+            remaining: usize,
+            truncated: bool,
+        }
+
+        impl Write for Limited<'_, '_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                match s.char_indices().nth(self.remaining) {
+                    Some((idx, _)) => {
+                        self.out.write_str(&s[..idx])?;
+                        self.remaining = 0;
+                        self.truncated = true;
+                        // Stop the `Display` impl from formatting the rest.
+                        Err(std::fmt::Error)
+                    }
+                    None => {
+                        self.out.write_str(s)?;
+                        self.remaining -= s.chars().count();
+                        Ok(())
+                    }
                 }
             }
         }
-    }
 
-    let mut out = Truncated {
-        buf: String::new(),
-        remaining: max_chars,
-        truncated: false,
-    };
-    // The only error comes from reaching the limit.
-    let _ = out.write_fmt(format_args!("{value}"));
-    if out.truncated {
-        out.buf.push_str("...");
+        let mut out = Limited {
+            out: f,
+            remaining: self.max_chars,
+            truncated: false,
+        };
+        let result = write!(out, "{}", self.value);
+        if out.truncated {
+            // The error comes from reaching the limit.
+            out.out.write_str("...")
+        } else {
+            result
+        }
     }
-    out.buf
 }
 
 impl<Index: ColumnIndex> Expr<Index> {
@@ -1436,10 +1462,13 @@ impl Display for FunctionProperty {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         let mut properties = Vec::new();
         if self.non_deterministic {
-            properties.push("non_deterministic");
+            properties.push("non_deterministic".to_string());
+        }
+        for dep in self.context_deps.iter() {
+            properties.push(format!("depends_on_{}", dep.name()));
         }
         if self.depends_on_other_rows {
-            properties.push("depends_on_other_rows");
+            properties.push("depends_on_other_rows".to_string());
         }
         if !properties.is_empty() {
             write!(f, "{{{}}}", properties.join(", "))?;

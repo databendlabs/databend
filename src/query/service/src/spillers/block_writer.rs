@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use byteorder::BigEndian;
-use byteorder::WriteBytesExt;
 use bytes::BufMut;
 use bytes::BytesMut;
 use databend_common_base::base::Alignment;
@@ -65,15 +63,13 @@ impl BlocksWriter {
     pub async fn close(mut self) -> Result<(Location, usize, usize)> {
         assert!(self.written > 0);
 
-        let bytes = BytesMut::new();
-
-        let mut offset_writer = bytes.writer();
         let written_blocks = self.offsets.len();
+        let mut bytes = BytesMut::with_capacity(written_blocks * size_of::<u64>());
         for offset in self.offsets {
-            offset_writer.write_u64::<BigEndian>(offset as u64)?;
+            bytes.put_u64(offset as u64);
         }
 
-        let bytes = offset_writer.into_inner().freeze();
+        let bytes = bytes.freeze();
         self.written += bytes.len();
         self.writer.write(bytes).await?;
         self.writer.close().await?;

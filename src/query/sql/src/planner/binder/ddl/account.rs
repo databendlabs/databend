@@ -139,7 +139,7 @@ impl Binder {
                     PrincipalIdentity::Role(_) => grant_object[0].available_privileges(false),
                 };
                 let plan = RevokePrivilegePlan {
-                    principal: principal.clone(),
+                    principal,
                     on: grant_object,
                     priv_types,
                 };

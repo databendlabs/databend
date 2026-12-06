@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
@@ -25,11 +26,10 @@ use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
-use once_cell::sync::OnceCell;
 
 use super::settings_getter_setter::SpillFileFormat;
 
-static DEFAULT_SETTINGS: OnceCell<Arc<DefaultSettings>> = OnceCell::new();
+static DEFAULT_SETTINGS: OnceLock<Arc<DefaultSettings>> = OnceLock::new();
 
 // Default value of cost factor settings
 #[allow(dead_code)]
@@ -1008,6 +1008,13 @@ impl DefaultSettings {
                 ("enable_materialized_view_rewrite", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables rewriting queries to scan matching materialized views.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_partial_update_dual_write", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Makes an UPDATE of a table with enable_partial_update also rewrite each changed block whole, so that binaries before v1.2.964, which do not know column groups, can still read the table after a rollback. Turn off once rolling back is no longer needed.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),

@@ -459,7 +459,7 @@ fn test_cast_invariants() {
 
 fn eval_sample(sql: &str) -> (Scalar, DataType) {
     let raw_expr = parser::parse_raw_expr(sql, &[], &BUILTIN_FUNCTIONS);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)
         .unwrap_or_else(|err| panic!("sample `{sql}`: {}", err.message()));
     let block = DataBlock::new(vec![], 1);
     let func_ctx = FunctionContext::default();
@@ -486,7 +486,7 @@ fn check_cast(is_try: bool, src_type: &DataType, dest_type: &DataType) -> Option
         }),
         dest_type: dest_type.clone(),
     };
-    type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).ok()
+    type_check::check(raw_expr, &BUILTIN_FUNCTIONS).ok()
 }
 
 /// Converts `values` as one column, or as a constant when `constant` is set and there is one

@@ -24,7 +24,6 @@ mod semaphore;
 mod shutdown_signal;
 mod singleton_instance;
 mod string;
-mod take_mut;
 mod watch_notify;
 
 pub use barrier::Barrier;
@@ -53,7 +52,6 @@ pub use string::mask_string;
 pub use string::short_sql;
 pub use string::unescape_for_key;
 pub use string::unescape_string;
-pub use take_mut::take_mut;
 pub use tokio;
 pub use uuid;
 pub use watch_notify::WatchNotify;

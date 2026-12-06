@@ -16,7 +16,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use databend_common_expression::Column;
-use databend_common_expression::EvalContext;
 use databend_common_expression::Function;
 use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
@@ -73,8 +72,7 @@ pub fn regexp_split_to_vec(
     text: &str,
     mut pattern: &str,
     flags_str: Option<&str>,
-    ctx: &mut EvalContext,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut literal_mode_from_prefix = false;
     if pattern.starts_with("***=") {
         pattern = &pattern[4..];
@@ -105,11 +103,7 @@ pub fn regexp_split_to_vec(
                     literal_mode_from_flags = true;
                 } // The 'q' flag indicates that the pattern is a literal string.
                 _ => {
-                    ctx.set_error(
-                        0,
-                        format!("Unsupported or unrecognized flag: '{}'", flag_char),
-                    );
-                    return vec![];
+                    return Err(format!("Unsupported or unrecognized flag: '{}'", flag_char));
                 }
             }
         }
@@ -185,15 +179,12 @@ pub fn regexp_split_to_vec(
             }
 
             if result.is_empty() && !text.is_empty() {
-                return vec![text.to_string()];
+                return Ok(vec![text.to_string()]);
             }
 
-            result
+            Ok(result)
         }
-        Err(e) => {
-            ctx.set_error(0, format_args!("Failed to compile regex: {}", e));
-            vec![]
-        }
+        Err(e) => Err(format!("Failed to compile regex: {}", e)),
     }
 }
 
@@ -218,9 +209,9 @@ fn build_regexp_split_to_table(
                 },
                 eval: FunctionEval::SRF {
                     eval: Box::new(|args, ctx, max_nums_per_row| {
-                        let arg = args[0].clone().to_owned();
-                        let delimiter = args[1].clone().to_owned();
-                        let flag = args[2].clone().to_owned();
+                        let arg = args[0].clone();
+                        let delimiter = args[1].clone();
+                        let flag = args[2].clone();
                         (0..ctx.num_rows)
                             .map(|row| {
                                 match (
@@ -233,8 +224,11 @@ fn build_regexp_split_to_table(
                                         ScalarRef::String(pattern),
                                         ScalarRef::String(flag),
                                     ) => {
-                                        let res =
-                                            regexp_split_to_vec(text, pattern, Some(flag), ctx);
+                                        let res = regexp_split_to_vec(text, pattern, Some(flag))
+                                            .unwrap_or_else(|err| {
+                                                ctx.set_error(row, err);
+                                                vec![]
+                                            });
                                         process_regexp_split_output(res, row, max_nums_per_row)
                                     }
                                     _ => unreachable!(),
@@ -253,13 +247,17 @@ fn build_regexp_split_to_table(
             },
             eval: FunctionEval::SRF {
                 eval: Box::new(|args, ctx, max_nums_per_row| {
-                    let arg = args[0].clone().to_owned();
-                    let delimiter = args[1].clone().to_owned();
+                    let arg = args[0].clone();
+                    let delimiter = args[1].clone();
                     (0..ctx.num_rows)
                         .map(
                             |row| match (arg.index(row).unwrap(), delimiter.index(row).unwrap()) {
                                 (ScalarRef::String(text), ScalarRef::String(pattern)) => {
-                                    let res = regexp_split_to_vec(text, pattern, None, ctx);
+                                    let res = regexp_split_to_vec(text, pattern, None)
+                                        .unwrap_or_else(|err| {
+                                            ctx.set_error(row, err);
+                                            vec![]
+                                        });
                                     process_regexp_split_output(res, row, max_nums_per_row)
                                 }
                                 _ => unreachable!(),

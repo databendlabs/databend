@@ -569,28 +569,28 @@ impl FuseTable {
         match segment_format {
             FuseSegmentFormat::Row => {
                 self.prune_segments_with_pipeline(
-                    pruner.clone(),
+                    pruner,
                     &mut prune_pipeline,
                     ctx.clone(),
                     plan.scan_id,
                     lazy_init_segments,
                     part_info_tx,
-                    derterministic_cache_key.clone(),
+                    derterministic_cache_key,
                     partitions_total,
                     plan_id,
                 )?;
             }
             FuseSegmentFormat::Column => {
                 self.prune_column_oriented_segments_with_pipeline(
-                    pruner.clone(),
+                    pruner,
                     &mut prune_pipeline,
                     ctx.clone(),
                     plan.scan_id,
                     lazy_init_segments,
                     part_info_tx,
-                    derterministic_cache_key.clone(),
-                    table_schema.clone(),
-                    internal_column_names.clone(),
+                    derterministic_cache_key,
+                    table_schema,
+                    internal_column_names,
                 )?;
             }
         }
@@ -1160,6 +1160,7 @@ impl FuseTable {
         table_schema: TableSchemaRef,
         dal: Operator,
     ) -> Result<FusePruner> {
+        let file_owner = self.file_owner();
         let ngram_args =
             Self::create_ngram_index_args(&self.table_info.meta.indexes, &self.schema(), false)?;
         let bloom_index_builder = if ctx
@@ -1174,6 +1175,7 @@ impl FuseTable {
 
             Some(BloomIndexRebuilder {
                 table_ctx: ctx.clone(),
+                file_owner: file_owner.clone(),
                 table_schema: table_schema.clone(),
                 table_dal: dal.clone(),
                 storage_format,
@@ -1202,8 +1204,9 @@ impl FuseTable {
 
         let pruner = FusePruner::create_with_pages(
             &ctx,
+            file_owner,
             dal,
-            table_schema.clone(),
+            table_schema,
             &push_downs,
             self.partition_pruning_info(ctx.clone()),
             cluster_key_meta,

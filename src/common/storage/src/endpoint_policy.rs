@@ -538,11 +538,7 @@ fn endpoint_port(url: &Url) -> Result<u16> {
 fn parse_cidrs(values: &[String]) -> Result<Vec<IpCidr>> {
     values
         .iter()
-        .map(|value| {
-            value
-                .parse::<IpCidr>()
-                .map_err(|err| ErrorCode::InvalidConfig(err.to_string()))
-        })
+        .map(|value| value.parse::<IpCidr>().map_err(ErrorCode::InvalidConfig))
         .collect()
 }
 
@@ -553,7 +549,7 @@ fn parse_protected_sockets(values: &[String]) -> Result<Vec<ProtectedSocket>> {
         .map(|value| {
             value
                 .parse::<ProtectedSocket>()
-                .map_err(|err| ErrorCode::InvalidConfig(err.to_string()))
+                .map_err(ErrorCode::InvalidConfig)
         })
         .collect()
 }

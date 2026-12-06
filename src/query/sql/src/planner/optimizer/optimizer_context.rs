@@ -81,7 +81,7 @@ impl OptimizerContext {
                     .split(',')
                     .map(|item| item.trim().to_lowercase())
                     .collect::<HashSet<_>>();
-                (skip_list_str.to_string(), skip_list)
+                (skip_list_str, skip_list)
             }
             _ => ("".to_string(), HashSet::new()),
         };

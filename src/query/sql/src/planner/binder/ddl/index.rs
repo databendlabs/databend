@@ -529,7 +529,7 @@ impl Binder {
                             "value `{value}` is invalid index tokenizer",
                         )));
                     }
-                    options.insert(INVERTED_INDEX_OPT_TOKENIZER.to_string(), value.to_string());
+                    options.insert(INVERTED_INDEX_OPT_TOKENIZER.to_string(), value);
                 }
                 INVERTED_INDEX_OPT_FILTERS => {
                     let raw_filters: Vec<&str> = value.split(',').collect();
@@ -543,10 +543,7 @@ impl Binder {
                         }
                         filters.push(filter);
                     }
-                    options.insert(
-                        INVERTED_INDEX_OPT_FILTERS.to_string(),
-                        filters.join(",").to_string(),
-                    );
+                    options.insert(INVERTED_INDEX_OPT_FILTERS.to_string(), filters.join(","));
                 }
                 INVERTED_INDEX_OPT_INDEX_RECORD => {
                     if !is_valid_index_record_values(&value) {
@@ -567,7 +564,7 @@ impl Binder {
                             "value `{value}` is invalid index mode option, must be one of: normal, decompose",
                         )));
                     }
-                    options.insert(INVERTED_INDEX_OPT_MODE.to_string(), value.to_string());
+                    options.insert(INVERTED_INDEX_OPT_MODE.to_string(), value);
                 }
                 INVERTED_INDEX_OPT_USER_DICTIONARY => {
                     // A stage location: case must be preserved.
@@ -698,7 +695,7 @@ impl Binder {
                     }
                     options.insert(
                         VECTOR_INDEX_OPT_DISTANCE.to_string(),
-                        distances.into_iter().join(",").to_string(),
+                        distances.into_iter().join(","),
                     );
                 }
                 VECTOR_INDEX_OPT_REFINE => {

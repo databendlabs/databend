@@ -373,7 +373,7 @@ impl IPhysicalPlan for CandidateInput {
             None,
             IS_TOPK_COUNT_CANDIDATE,
             &[],
-            &[
+            vec![
                 Expr::constant(Scalar::Binary(self.candidates.clone()), None),
                 Expr::ColumnRef(ColumnRef {
                     span: None,

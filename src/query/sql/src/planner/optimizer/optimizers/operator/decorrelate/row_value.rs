@@ -52,15 +52,7 @@ use crate::plans::SubqueryExpr;
 const MAX_NULLABLE_ROW_FIELDS: usize = 3;
 
 fn call(span: Span, name: &str, args: Vec<ScalarExpr>) -> Result<ScalarExpr> {
-    let mut func = FunctionCall {
-        span,
-        func_name: name.to_string(),
-        params: vec![],
-        arguments: args,
-        return_type: Box::new(DataType::Boolean),
-    };
-    func.refresh_return_type()?;
-    Ok(func.into())
+    Ok(FunctionCall::new(span, name, vec![], args)?.into())
 }
 
 fn fold(span: Span, op: &str, preds: Vec<ScalarExpr>) -> Result<ScalarExpr> {
@@ -134,14 +126,12 @@ pub(crate) fn row_value_fields(
         _ => {
             let mut fields = Vec::with_capacity(arity);
             for i in 1..=arity {
-                let mut get = FunctionCall {
+                let get = FunctionCall::new(
                     span,
-                    func_name: "get".to_string(),
-                    params: vec![Scalar::Number(NumberScalar::Int64(i as i64))],
-                    arguments: vec![child.clone()],
-                    return_type: Box::new(DataType::Null),
-                };
-                get.refresh_return_type()?;
+                    "get",
+                    vec![Scalar::Number(NumberScalar::Int64(i as i64))],
+                    vec![child.clone()],
+                )?;
                 fields.push(get.into());
             }
             fields
