@@ -2830,6 +2830,7 @@ fn test_nested_to_variant() {
     let table_type = tuple(&["v"], vec![TableDataType::Variant]);
     let column = Column::Tuple(vec![VariantType::from_data(vec![
         vec![],
+        vec![0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xAA],
         JSONB_NULL.to_vec(),
     ])]);
     let block = DataBlock::new_from_columns(vec![column]);
@@ -2847,6 +2848,6 @@ fn test_nested_to_variant() {
         panic!("expected a nullable column");
     };
     assert_eq!(result.validity().iter().collect::<Vec<_>>(), vec![
-        false, true
+        false, false, true
     ]);
 }

@@ -502,7 +502,6 @@ const JSONB_CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
 const JSONB_NULL_JENTRY: u32 = 0x0000_0000;
 const JSONB_STRING_TAG: u32 = 0x1000_0000;
 const JSONB_CONTAINER_TAG: u32 = 0x5000_0000;
-const JSONB_JENTRY_TYPE_MASK: u32 = 0x7000_0000;
 const JSONB_JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
 
 /// How each level of a nested type is encoded, resolved once per column.
@@ -606,7 +605,10 @@ impl NestedVariantWriter<'_> {
                 self.scratch.clear();
                 let mut scratch = std::mem::take(&mut self.scratch);
                 let result = self.encode_value(layout, column, row, &mut scratch);
-                let entry = result.and_then(|_| self.append_member(&scratch));
+                let entry = result.and_then(|_| match column {
+                    Column::Variant(_) => self.append_variant_member(&scratch),
+                    _ => self.append_member(&scratch),
+                });
                 self.scratch = scratch;
                 entry
             }
@@ -706,39 +708,32 @@ impl NestedVariantWriter<'_> {
         write_variant(scalar, self.tz, buf, table_data_type)
     }
 
-    /// Appends the JSONB value `raw` as a container member, as `jsonb`'s builders do: a
-    /// container whole, a scalar as its `JEntry` type and payload. `raw` may be the bytes of a
-    /// VARIANT member, so it is checked instead of trusted.
+    /// Appends the JSONB value `raw`, which `write_variant` just encoded, as a container
+    /// member: a container whole, a scalar as its `JEntry` and payload.
     fn append_member(&mut self, raw: &[u8]) -> std::result::Result<u32, jsonb::Error> {
         let word = |at: usize| {
             raw.get(at..at + 4)
                 .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
                 .ok_or(jsonb::Error::InvalidJsonb)
         };
-        // The checks `jsonb` makes on a header before a builder takes the value as a member.
-        let header = word(0)?;
-        let len = (header & JSONB_CONTAINER_HEADER_LEN_MASK) as usize;
-        let jentries_per_member = match header & JSONB_CONTAINER_HEADER_TYPE_MASK {
-            JSONB_SCALAR_CONTAINER_TAG if len == 0 => 0,
-            JSONB_ARRAY_CONTAINER_TAG => 1,
-            JSONB_OBJECT_CONTAINER_TAG => 2,
-            _ => return Err(jsonb::Error::InvalidJsonb),
-        };
-        if jentries_per_member != 0 {
-            // The JEntries the header declares have to be there.
-            if (raw.len() - 4) / 4 / jentries_per_member < len {
-                return Err(jsonb::Error::InvalidJsonb);
-            }
+        if word(0)? & JSONB_CONTAINER_HEADER_TYPE_MASK != JSONB_SCALAR_CONTAINER_TAG {
             self.buf.extend_from_slice(raw);
             return jentry(JSONB_CONTAINER_TAG, raw.len());
         }
         let entry = word(4)?;
-        if entry & JSONB_JENTRY_TYPE_MASK == JSONB_CONTAINER_TAG {
-            return Err(jsonb::Error::InvalidJsonb);
-        }
-        let len = (entry & JSONB_JENTRY_LEN_MASK) as usize;
-        let payload = raw.get(8..8 + len).ok_or(jsonb::Error::InvalidJsonb)?;
-        self.buf.extend_from_slice(payload);
+        self.buf.extend_from_slice(&raw[8..]);
+        Ok(entry)
+    }
+
+    /// Appends the bytes of a VARIANT value as a container member. They come from storage or a
+    /// file, so `jsonb` checks them, exactly as it does for the row-by-row encoder: the value
+    /// is built into an array of one member, whose `JEntry` and payload are then taken.
+    fn append_variant_member(&mut self, raw: &[u8]) -> std::result::Result<u32, jsonb::Error> {
+        let array = OwnedJsonb::build_array([RawJsonb::new(raw)])?;
+        // The array header, the `JEntry` of its member, then the payload of the member.
+        let array = array.as_ref();
+        let entry = u32::from_be_bytes(array[4..8].try_into().unwrap());
+        self.buf.extend_from_slice(&array[8..]);
         Ok(entry)
     }
 }
