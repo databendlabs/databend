@@ -220,13 +220,29 @@ fn index_depth_ranges<T: AsRef<[Scalar]>>(
     Ok((ranges, positions.len()))
 }
 
+/// The deepest point of a hotspot, which is a run of sweep points deeper than the
+/// depth threshold.
+#[derive(Clone, Copy)]
+pub(super) struct HotspotPeak {
+    /// Sweep position of the first deepest point.
+    pub(super) pos: usize,
+    pub(super) depth: usize,
+    /// Number of sweep points in the hotspot.
+    pub(super) width: usize,
+}
+
 /// Sweep geometry for bounded multi-peak planning.
 pub(super) struct HotspotScan {
-    point_depths: Vec<usize>,
+    /// Depth of each point in a hotspot without single-key contacts, and 0 outside
+    /// hotspots, so a plateau never leaves its hotspot. A block that starts at the key
+    /// where an open block ends shares only that key with it. A sorted run has such a
+    /// contact wherever equal keys span a block boundary, and no recluster removes it,
+    /// so it must not shrink a plateau that covers the run to the contact point.
+    plateau_depths: Vec<usize>,
     open_pos: Vec<usize>,
     close_pos: Vec<usize>,
-    pub(super) average_depth: f64,
-    pub(super) peaks: Vec<(usize, usize, usize)>,
+    average_depth: f64,
+    peaks: Vec<HotspotPeak>,
 }
 
 impl LinearReclusterStrategy {
@@ -260,27 +276,43 @@ impl LinearReclusterStrategy {
 
         let values = points_map.into_values().collect::<Vec<_>>();
         let mut point_depths = vec![0usize; values.len()];
+        let mut plateau_depths = vec![0usize; values.len()];
         let mut open_pos = vec![usize::MAX; indices.len()];
         let mut close_pos = vec![usize::MAX; indices.len()];
         let mut live = vec![false; indices.len()];
         let mut live_count = 0usize;
         let mut max_depth = 0usize;
         let mut peaks = Vec::new();
-        let mut current_peak: Option<(usize, usize, usize)> = None;
+        let mut current_peak: Option<HotspotPeak> = None;
         for (pos, (starts, ends)) in values.iter().enumerate() {
             let depth = calc_point_depth(live_count, starts, ends);
             point_depths[pos] = depth;
             max_depth = max_depth.max(depth);
             if depth as f64 > properties.depth_threshold {
+                // Each block starting here continues at most one block that ends here. A
+                // block ending here is still open; a block of a single key is in both
+                // lists, not open.
+                let contacts = ends
+                    .iter()
+                    .filter(|&&idx| live[idx])
+                    .count()
+                    .min(starts.len());
+                plateau_depths[pos] = (live_count + starts.len() - contacts).min(depth);
                 match &mut current_peak {
-                    Some((peak_pos, peak_depth, width)) => {
-                        *width += 1;
-                        if depth > *peak_depth {
-                            *peak_pos = pos;
-                            *peak_depth = depth;
+                    Some(peak) => {
+                        peak.width += 1;
+                        if depth > peak.depth {
+                            peak.pos = pos;
+                            peak.depth = depth;
                         }
                     }
-                    None => current_peak = Some((pos, depth, 1)),
+                    None => {
+                        current_peak = Some(HotspotPeak {
+                            pos,
+                            depth,
+                            width: 1,
+                        })
+                    }
                 }
             } else if let Some(peak) = current_peak.take() {
                 peaks.push(peak);
@@ -338,16 +370,8 @@ impl LinearReclusterStrategy {
             );
             return None;
         }
-        peaks.sort_by(
-            |(left_pos, left_depth, left_width), (right_pos, right_depth, right_width)| {
-                right_depth
-                    .cmp(left_depth)
-                    .then_with(|| right_width.cmp(left_width))
-                    .then_with(|| left_pos.cmp(right_pos))
-            },
-        );
         Some(HotspotScan {
-            point_depths,
+            plateau_depths,
             open_pos,
             close_pos,
             average_depth,
@@ -357,6 +381,15 @@ impl LinearReclusterStrategy {
 }
 
 impl HotspotScan {
+    /// Peaks in sweep order; the planner ranks them across groups.
+    pub(super) fn peaks(&self) -> &[HotspotPeak] {
+        &self.peaks
+    }
+
+    pub(super) fn average_depth(&self) -> f64 {
+        self.average_depth
+    }
+
     /// Build at most `limit` tasks around one peak. Skip-fill preserves the
     /// multi-peak exploration; contiguous runs compete under the same gain score.
     pub(super) fn peak_packs(
@@ -369,13 +402,15 @@ impl HotspotScan {
         blocks: &[&ReclusterBlock],
         budget: usize,
     ) -> Vec<(Vec<usize>, usize)> {
-        let peak_depth = self.point_depths[peak];
+        // The plateau is the area around the peak at its depth without single-key
+        // contacts. Points outside the hotspot are 0, below any peak.
+        let level = self.plateau_depths[peak];
         let mut left = peak;
-        while left > 0 && self.point_depths[left - 1] == peak_depth {
+        while left > 0 && self.plateau_depths[left - 1] >= level {
             left -= 1;
         }
         let mut right = peak;
-        while right + 1 < self.point_depths.len() && self.point_depths[right + 1] == peak_depth {
+        while right + 1 < self.plateau_depths.len() && self.plateau_depths[right + 1] >= level {
             right += 1;
         }
         let mut order = (0..indices.len())

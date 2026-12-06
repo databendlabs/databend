@@ -25,6 +25,7 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::servers::flight::v1::actions::ABORT_QUERY_ENV;
 use crate::servers::flight::v1::actions::GET_RUNNING_QUERY_DUMP;
 use crate::servers::flight::v1::actions::INIT_QUERY_FRAGMENTS;
 use crate::servers::flight::v1::actions::KILL_QUERY;
@@ -34,6 +35,7 @@ use crate::servers::flight::v1::actions::START_PREPARED_QUERY;
 use crate::servers::flight::v1::actions::SYSTEM_ACTION;
 use crate::servers::flight::v1::actions::get_running_query_dump::get_running_query_dump;
 use crate::servers::flight::v1::actions::init_query_env::INIT_QUERY_ENV;
+use crate::servers::flight::v1::actions::init_query_env::abort_query_env;
 use crate::servers::flight::v1::actions::init_query_env::init_query_env;
 use crate::servers::flight::v1::actions::init_query_fragments::init_query_fragments;
 use crate::servers::flight::v1::actions::kill_query::kill_query;
@@ -45,6 +47,20 @@ use crate::servers::flight::v1::actions::start_prepared_query::start_prepared_qu
 use crate::servers::flight::v1::actions::system_action::system_action;
 use crate::servers::flight::v1::actions::truncate_table::TRUNCATE_TABLE;
 use crate::servers::flight::v1::actions::truncate_table::truncate_table;
+use crate::table_maintenance::TableMaintenanceService;
+
+pub(crate) const FOREGROUND_IDLE: &str = "/actions/foreground_idle";
+pub(crate) const NODE_CAPACITY: &str = "/actions/node_capacity";
+
+/// A node's answer to a Recluster placement probe, read without reserving anything.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct NodeCapacity {
+    /// Memory tracked on the node now, for statement budgets.
+    pub memory_usage: u64,
+    /// The grant a new maintenance fragment could receive now; zero if none.
+    pub maintenance_memory: u64,
+    pub maintenance_threads: u64,
+}
 
 pub struct FlightActions {
     #[allow(clippy::type_complexity)]
@@ -143,6 +159,7 @@ impl FlightActions {
 pub fn flight_actions() -> FlightActions {
     FlightActions::create()
         .action(INIT_QUERY_ENV, init_query_env)
+        .action(ABORT_QUERY_ENV, abort_query_env)
         .action(INIT_QUERY_FRAGMENTS, init_query_fragments)
         .action(START_PREPARED_QUERY, start_prepared_query)
         .action(TRUNCATE_TABLE, truncate_table)
@@ -152,4 +169,11 @@ pub fn flight_actions() -> FlightActions {
         .action(GET_RUNNING_QUERY_DUMP, get_running_query_dump)
         .action(PERF, perf)
         .action(PING, ping)
+        // Probe without creating a query context or resetting the idle interval.
+        .action(FOREGROUND_IDLE, |(): ()| async {
+            Ok(TableMaintenanceService::foreground_is_idle())
+        })
+        .action(NODE_CAPACITY, |(): ()| async {
+            Ok(TableMaintenanceService::node_capacity())
+        })
 }

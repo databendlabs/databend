@@ -1012,7 +1012,7 @@ impl DefaultSettings {
                 }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",
+                    desc: "Enables Compact and permits automatic background Recluster after writes.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1033,7 +1033,7 @@ impl DefaultSettings {
                 }),
                 ("auto_compaction_segments_limit", DefaultSettingValue {
                     value: UserSettingValue::UInt64(3),
-                    desc: "The maximum number of segments that can be reclustered automatically triggered after write.",
+                    desc: "Deprecated; automatic recluster runs only in the background and ignores this setting.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=128)),
@@ -1086,6 +1086,20 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
+                }),
+                ("recluster_accumulation_secs", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(30),
+                    desc: "Minimum accumulation window for a new automatic background Recluster batch. Zero skips the window, but does not bypass write volume or foreground idle admission.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=600)),
+                }),
+                ("recluster_min_write_bytes", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1 << 30),
+                    desc: "Logical bytes a new automatic background Recluster batch needs to start after its accumulation window; a smaller batch waits for the warehouse to become idle. Zero starts it right after the window.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: None,
                 }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),

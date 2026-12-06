@@ -18,30 +18,26 @@ databend_common_tracing::register_module_tag!("[TABLE-HOOK]");
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::runtime::CatchUnwindFuture;
+use databend_common_base::runtime::LimitMemGuard;
+use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_catalog::lock::LockTableOption;
+use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
+use databend_common_meta_app::principal::SENSITIVE_SYSTEM_RESOURCE;
 use databend_common_pipeline::core::SharedLockGuard;
 use log::info;
 use log::warn;
 
 use crate::interpreters::hook::compact_hook::compact_after_write_enabled;
+use crate::interpreters::hook::hook::HookRoute;
 use crate::interpreters::hook::resolve_current_table_name_by_id;
+use crate::interpreters::hook::table_id_matches_target;
 use crate::sessions::QueryContext;
-use crate::sessions::TableContext;
-use crate::sessions::TableContextPartitionStats;
+use crate::sessions::TableContextTableAccess;
+use crate::table_maintenance::scheduler::TaskKind;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct TableHookTaskKey {
-    pub(super) catalog: String,
-    pub(super) table_id: u64,
-}
-
-pub(super) trait SchedulerTask: Send + 'static {
-    fn key(&self) -> TableHookTaskKey;
-
-    fn merge(&mut self, other: Self);
-}
-
+#[derive(Clone)]
 pub struct TableHookTarget {
     pub catalog: String,
     pub database: String,
@@ -52,7 +48,7 @@ pub struct TableHookTarget {
 impl TableHookTarget {
     /// Resolve separately for each stage: maintenance can outlive a rename or drop.
     /// Resolution refreshes the table cache and clears cached table metadata timestamps.
-    pub(super) async fn resolve(
+    pub(crate) async fn resolve(
         &self,
         ctx: &Arc<QueryContext>,
         hook_name: &str,
@@ -76,6 +72,36 @@ impl TableHookTarget {
             table_id: self.table_id,
         }))
     }
+
+    pub(super) fn is_system_history(&self) -> bool {
+        self.catalog == CATALOG_DEFAULT && self.database == SENSITIVE_SYSTEM_RESOURCE
+    }
+
+    /// A queued notification can outlive a rename, including a move into system_history.
+    pub(super) async fn resolve_background(
+        &self,
+        ctx: &Arc<QueryContext>,
+        kind: TaskKind,
+    ) -> Result<Option<(Self, Arc<dyn Table>)>> {
+        let Some(desc) = self.resolve(ctx, kind.name()).await? else {
+            return Ok(None);
+        };
+        let table = ctx
+            .get_table(&desc.catalog, &desc.database, &desc.table)
+            .await?;
+        if !table_id_matches_target(
+            kind.name(),
+            Some(desc.table_id),
+            table.get_id(),
+            &desc.catalog,
+            &desc.database,
+            &desc.table,
+        ) || !HookRoute::for_table(&desc, table.as_ref()).queues_background()
+        {
+            return Ok(None);
+        }
+        Ok(Some((desc, table)))
+    }
 }
 
 pub struct TableHookTask {
@@ -83,31 +109,24 @@ pub struct TableHookTask {
     pub target: TableHookTarget,
     pub hook_settings: TableHookTaskSettings,
     pub lock_opt: LockTableOption,
-    /// Only synchronous autocommit tasks carry a statement lock. Queued and post-commit
-    /// tasks carry none and acquire maintenance locks where required.
+    /// Only autocommit tasks carry a statement lock. Post-commit tasks carry none and
+    /// acquire maintenance locks where required.
     pub lock_guard: Option<SharedLockGuard>,
     pub operation_name: String,
     pub main_operation_start: Instant,
 }
 
 impl TableHookTask {
-    /// Run the same maintenance chain for autocommit and post-commit hooks, in both modes.
+    /// Run the same inline maintenance chain for autocommit and post-commit hooks.
     /// Release any handed-over statement lock after refresh and before analyze.
     ///
     /// Each stage lives with its own hook module: `execute_compact` in `compact_hook.rs`,
     /// `execute_refresh` in `refresh_hook.rs`, and `execute_analyze` in `analyze_hook.rs`.
-    pub(crate) async fn execute(mut self, is_async: bool) {
-        if is_async {
-            info!(
-                "Start async table hook job for operation {}, table_id={}, table={}",
-                self.operation_name, self.target.table_id, self.target.table
-            );
-        } else {
-            info!(
-                "Start sync table hook job for operation {}, table_id={}, table={}",
-                self.operation_name, self.target.table_id, self.target.table
-            );
-        }
+    pub(super) async fn execute(mut self, route: &HookRoute) {
+        info!(
+            "Start table hook job for operation {}, table_id={}, table={}",
+            self.operation_name, self.target.table_id, self.target.table
+        );
         if self.hook_settings.compact_after_write {
             self.execute_compact().await.unwrap_or_else(|e| {
                 warn!(
@@ -116,60 +135,25 @@ impl TableHookTask {
                 )
             });
         }
-        self.execute_refresh().await;
+        // Background maintenance cannot run on these tables.
+        if matches!(route, HookRoute::ForegroundOnly) {
+            self.execute_refresh().await;
+        }
         if let Some(guard) = self.lock_guard.take() {
             drop(guard.try_take());
         }
-        self.execute_analyze().await;
-        if is_async {
-            info!(
-                "Async table hook job completed for operation {}, table_id={}, table={}",
-                self.operation_name, self.target.table_id, self.target.table
-            );
-        } else {
-            info!(
-                "Sync table hook job completed for operation {}, table_id={}, table={}",
-                self.operation_name, self.target.table_id, self.target.table
-            );
+        // Statistics still publish through the table version, so Analyze remains inline.
+        // Background notifications are queued after it, so a panic must not escape.
+        if !matches!(route, HookRoute::CompactOnly)
+            && let Err(error) = CatchUnwindFuture::create(self.execute_analyze()).await
+        {
+            let _guard = LimitMemGuard::enter_unlimited();
+            warn!(table_id = self.target.table_id, error :? = error; "Table hook analyze panicked");
         }
-    }
-}
-
-impl SchedulerTask for TableHookTask {
-    fn key(&self) -> TableHookTaskKey {
-        TableHookTaskKey {
-            catalog: self.target.catalog.clone(),
-            table_id: self.target.table_id,
-        }
-    }
-
-    /// Combine pending inputs while keeping the latest task's execution context.
-    fn merge(&mut self, mut other: Self) {
-        other.hook_settings.merge(self.hook_settings);
-
-        other
-            .ctx
-            .written_segment_locations()
-            .extend(self.ctx.written_segment_locations().list());
-
-        let compaction_num_block_hint = self
-            .ctx
-            .get_compaction_num_block_hint(&self.target.table)
-            .saturating_add(other.ctx.get_compaction_num_block_hint(&other.target.table));
-        if compaction_num_block_hint > 0 {
-            other
-                .ctx
-                .set_compaction_num_block_hint(&other.target.table, compaction_num_block_hint);
-        }
-
-        if self.ctx.get_enable_auto_analyze() {
-            other.ctx.set_enable_auto_analyze(true);
-        }
-
-        other.main_operation_start = self.main_operation_start;
-        other.operation_name = self.operation_name.clone();
-
-        *self = other;
+        info!(
+            "Table hook job completed for operation {}, table_id={}, table={}",
+            self.operation_name, self.target.table_id, self.target.table
+        );
     }
 }
 
@@ -183,69 +167,5 @@ impl TableHookTaskSettings {
         Self {
             compact_after_write: compact_after_write_enabled(ctx),
         }
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.compact_after_write |= other.compact_after_write;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sessions::TableContextSettings;
-    use crate::test_kits::TestFixture;
-
-    fn table_hook_task(ctx: Arc<QueryContext>, table: &str) -> TableHookTask {
-        let hook_settings = TableHookTaskSettings::create(&ctx);
-        TableHookTask {
-            ctx,
-            target: TableHookTarget {
-                catalog: "default".to_string(),
-                database: "default".to_string(),
-                table: table.to_string(),
-                table_id: 1,
-            },
-            hook_settings,
-            lock_opt: LockTableOption::NoLock,
-            lock_guard: None,
-            operation_name: "insert".to_string(),
-            main_operation_start: Instant::now(),
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_table_hook_task_merge_accumulates_compaction_hint() -> Result<()> {
-        let fixture = TestFixture::setup().await?;
-        let old_ctx = fixture.new_query_ctx().await?;
-        let latest_ctx = fixture.new_query_ctx().await?;
-
-        old_ctx.set_compaction_num_block_hint("t", 7);
-        latest_ctx.set_compaction_num_block_hint("t", 5);
-        let mut task = table_hook_task(old_ctx, "t");
-        task.merge(table_hook_task(latest_ctx, "t"));
-
-        assert_eq!(task.ctx.get_compaction_num_block_hint("t"), 12);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_table_hook_task_merge_preserves_hook_settings() -> Result<()> {
-        let fixture = TestFixture::setup().await?;
-        let old_ctx = fixture.new_query_ctx().await?;
-        let latest_ctx = fixture.new_query_ctx().await?;
-
-        old_ctx
-            .get_settings()
-            .set_setting("enable_compact_after_write".to_string(), "1".to_string())?;
-        latest_ctx
-            .get_settings()
-            .set_setting("enable_compact_after_write".to_string(), "0".to_string())?;
-
-        let mut task = table_hook_task(old_ctx, "t");
-        task.merge(table_hook_task(latest_ctx, "t"));
-
-        assert!(task.hook_settings.compact_after_write);
-        Ok(())
     }
 }
