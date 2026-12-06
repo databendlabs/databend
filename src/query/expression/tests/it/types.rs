@@ -369,3 +369,144 @@ fn test_convert_types() {
         assert_eq!(c, c2, "in {idx} | datatype: {}", c.data_type());
     }
 }
+
+#[test]
+fn test_nested_column_to_variants_matches_row_encoding() {
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::types::DecimalDataType;
+    use databend_common_expression::types::DecimalSize;
+    use databend_common_expression::types::variant::JSONB_NULL;
+    use databend_common_expression::types::variant::try_cast_nested_column_to_variants;
+    use databend_common_expression::types::variant::try_cast_scalar_to_variant;
+
+    let fail = |row: usize, err: databend_common_exception::ErrorCode| panic!("row {row}: {err}");
+    let nullable = |ty: TableDataType| TableDataType::Nullable(Box::new(ty));
+    let tuple = |fields: Vec<(&str, TableDataType)>| TableDataType::Tuple {
+        fields_name: fields.iter().map(|(name, _)| name.to_string()).collect(),
+        fields_type: fields.into_iter().map(|(_, ty)| ty).collect(),
+    };
+    let string = || nullable(TableDataType::String);
+    let int64 = || nullable(TableDataType::Number(NumberDataType::Int64));
+    let decimal = || {
+        nullable(TableDataType::Decimal(DecimalDataType::Decimal128(
+            DecimalSize::new_unchecked(38, 9),
+        )))
+    };
+
+    // Members are deliberately out of name order, and nested several levels deep, like the
+    // STRUCT / LIST columns of a BigQuery export.
+    let attribute_values = tuple(vec![
+        ("VALUE_SOURCE", int64()),
+        ("NAME", string()),
+        ("ID", string()),
+    ]);
+    let attribute = tuple(vec![
+        ("ID", string()),
+        ("NAME", string()),
+        ("SOURCE", int64()),
+        ("PRICE", decimal()),
+        ("ACTIVE", nullable(TableDataType::Boolean)),
+        ("TS", nullable(TableDataType::Timestamp)),
+        (
+            "ATT_VALUES",
+            nullable(TableDataType::Array(Box::new(nullable(
+                attribute_values.clone(),
+            )))),
+        ),
+        ("TAGS", nullable(TableDataType::Array(Box::new(string())))),
+    ]);
+    let types = vec![
+        nullable(TableDataType::Array(Box::new(nullable(attribute.clone())))),
+        nullable(attribute.clone()),
+        attribute,
+        nullable(TableDataType::Array(Box::new(string()))),
+        nullable(TableDataType::Map(Box::new(tuple(vec![
+            ("key", TableDataType::String),
+            ("value", int64()),
+        ])))),
+        nullable(TableDataType::Map(Box::new(tuple(vec![
+            ("key", TableDataType::String),
+            ("value", nullable(attribute_values.clone())),
+        ])))),
+    ];
+
+    for table_data_type in types {
+        let data_type = DataType::from(&table_data_type);
+        let column = Column::random(&data_type, 300, None);
+        let tz = Tz::UTC;
+
+        let (inner, validity) = match &column {
+            Column::Nullable(nullable) => (nullable.column().clone(), Some(nullable.validity())),
+            column => (column.clone(), None),
+        };
+        let encoded = try_cast_nested_column_to_variants(
+            &inner,
+            &table_data_type.remove_nullable(),
+            &tz,
+            fail,
+        );
+        assert_eq!(encoded.len(), column.len());
+
+        for row in 0..column.len() {
+            if validity.is_some_and(|validity| !validity.get_bit(row)) {
+                continue;
+            }
+            let mut expected = vec![];
+            try_cast_scalar_to_variant(
+                inner.index(row).unwrap(),
+                &tz,
+                &mut expected,
+                Some(&table_data_type.remove_nullable()),
+            )
+            .unwrap();
+            assert_eq!(
+                encoded.index(row).unwrap(),
+                expected.as_slice(),
+                "row {row} of {table_data_type:?}"
+            );
+        }
+
+        // NULL rows of a nullable column inside the encoder are the JSONB null.
+        let encoded = try_cast_nested_column_to_variants(&column, &table_data_type, &tz, fail);
+        for row in 0..column.len() {
+            if validity.is_some_and(|validity| !validity.get_bit(row)) {
+                assert_eq!(encoded.index(row).unwrap(), JSONB_NULL);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_nested_column_to_variants_reports_bad_rows() {
+    use databend_common_expression::FromData;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::types::VariantType;
+    use databend_common_expression::types::variant::JSONB_NULL;
+    use databend_common_expression::types::variant::try_cast_nested_column_to_variants;
+
+    // A VARIANT member whose bytes are not JSONB fails its row only.
+    let column = Column::Tuple(vec![VariantType::from_data(vec![
+        vec![],
+        JSONB_NULL.to_vec(),
+    ])]);
+    let table_data_type = TableDataType::Tuple {
+        fields_name: vec!["v".to_string()],
+        fields_type: vec![TableDataType::Variant],
+    };
+    let mut failed = vec![];
+    let encoded =
+        try_cast_nested_column_to_variants(&column, &table_data_type, &Tz::UTC, |row, _| {
+            failed.push(row)
+        });
+    assert_eq!(failed, vec![0]);
+    assert_eq!(encoded.index(0).unwrap(), JSONB_NULL);
+    let mut expected = vec![];
+    databend_common_expression::types::variant::try_cast_scalar_to_variant(
+        column.index(1).unwrap(),
+        &Tz::UTC,
+        &mut expected,
+        Some(&table_data_type),
+    )
+    .unwrap();
+    assert_eq!(encoded.index(1).unwrap(), expected.as_slice());
+}

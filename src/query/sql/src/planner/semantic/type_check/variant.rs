@@ -30,6 +30,7 @@ use databend_common_expression::infer_schema_type;
 use databend_common_expression::resolve_type_name;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
+use databend_common_functions::scalars::nested_to_variant_function;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use jsonb::keypath::parse_key_paths;
@@ -626,85 +627,35 @@ where A: super::TypeCheckAdapter
         scalar: &ScalarExpr,
         is_try: bool,
     ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
-        if !matches!(source_type.remove_nullable(), DataType::Tuple(_)) {
+        if !matches!(
+            source_type.remove_nullable(),
+            DataType::Tuple(_) | DataType::Array(_) | DataType::Map(_)
+        ) {
             return None;
         }
-        // If the type of source column is a tuple, rewrite to json_object_keep_null function,
-        // using the name of tuple inner fields as the object name.
-        if let ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) = scalar {
-            let column_entry = self.metadata.read().column(column.index).clone();
-            if let ColumnEntry::BaseTableColumn(BaseTableColumn { data_type, .. }) = column_entry {
-                let new_scalar =
-                    match Self::rewrite_cast_to_variant(span, scalar, &data_type, is_try) {
-                        Ok(new_scalar) => new_scalar,
-                        Err(err) => return Some(Err(err)),
-                    };
-                let return_type = if is_try || source_type.is_nullable() {
-                    DataType::Nullable(Box::new(DataType::Variant))
-                } else {
-                    DataType::Variant
-                };
-                return Some(Ok(Box::new((new_scalar, return_type))));
-            }
-        }
-        None
-    }
-
-    fn rewrite_cast_to_variant(
-        span: Span,
-        scalar: &ScalarExpr,
-        data_type: &TableDataType,
-        is_try: bool,
-    ) -> Result<ScalarExpr> {
-        Ok(match data_type.remove_nullable() {
-            TableDataType::Tuple {
-                fields_name,
-                fields_type,
-            } => {
-                let mut args = Vec::with_capacity(fields_name.len() * 2);
-                for ((idx, field_name), field_type) in
-                    fields_name.iter().enumerate().zip(fields_type.iter())
-                {
-                    let key = ConstantExpr {
-                        span,
-                        value: Scalar::String(field_name.clone()),
-                    }
-                    .into();
-
-                    let value = FunctionCall::new(
-                        span,
-                        "get".to_string(),
-                        vec![Scalar::Number(NumberScalar::Int64((idx + 1) as i64))],
-                        vec![scalar.clone()],
-                    )?
-                    .into();
-
-                    let value =
-                        if matches!(field_type.remove_nullable(), TableDataType::Tuple { .. }) {
-                            Self::rewrite_cast_to_variant(span, &value, field_type, is_try)?
-                        } else {
-                            value
-                        };
-
-                    args.push(key);
-                    args.push(value);
-                }
-                let func_name = if is_try {
-                    "try_json_object_keep_null".to_string()
-                } else {
-                    "json_object_keep_null".to_string()
-                };
-                FunctionCall::new(span, func_name, vec![], args)?.into()
-            }
-            _ => {
-                let func_name = if is_try {
-                    "try_to_variant".to_string()
-                } else {
-                    "to_variant".to_string()
-                };
-                FunctionCall::new(span, func_name, vec![], vec![scalar.clone()])?.into()
-            }
-        })
+        // A nested table column is cast with the STRUCT member names of its table type, which
+        // the plain casts do not know.
+        let ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) = scalar else {
+            return None;
+        };
+        let column_entry = self.metadata.read().column(column.index).clone();
+        let ColumnEntry::BaseTableColumn(BaseTableColumn { data_type, .. }) = column_entry else {
+            return None;
+        };
+        let (func_name, table_type) = match nested_to_variant_function(&data_type, is_try) {
+            Ok(Some(function)) => function,
+            Ok(None) => return None,
+            Err(err) => return Some(Err(err)),
+        };
+        let return_type = if is_try || source_type.is_nullable() {
+            DataType::Nullable(Box::new(DataType::Variant))
+        } else {
+            DataType::Variant
+        };
+        let call = FunctionCall::new(span, func_name.to_string(), vec![table_type], vec![
+            scalar.clone(),
+        ]);
+        Some(call.map(|call| Box::new((call.into(), return_type))))
     }
 
     pub(super) fn resolve_map_access_from_scalar(

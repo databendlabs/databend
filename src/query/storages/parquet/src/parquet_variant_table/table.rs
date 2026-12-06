@@ -41,10 +41,18 @@ impl ParquetVariantTable {
     ) -> Result<(PartStatistics, Partitions)> {
         let operator = init_stage_operator(&stage_table_info.stage_info)?;
         let thread_num = ctx.get_settings().get_max_threads()? as usize;
-        let files = stage_table_info
-            .files_info
-            .list(&operator, thread_num, None)
-            .await?
+        // COPY has already selected the files to load: deduplicated against the load history
+        // and capped by MAX_FILES. Listing the location again would load every file under it.
+        let files = match &stage_table_info.files_to_copy {
+            Some(files) => files.clone(),
+            None => {
+                stage_table_info
+                    .files_info
+                    .list(&operator, thread_num, None)
+                    .await?
+            }
+        };
+        let files = files
             .into_iter()
             .filter(|f| f.size > 0)
             .map(|f| {

@@ -36,6 +36,7 @@ use databend_common_expression::FunctionSignature;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
+use databend_common_expression::TableDataType;
 use databend_common_expression::Value;
 use databend_common_expression::display::error_value;
 use databend_common_expression::display::scalar_ref_to_string;
@@ -78,6 +79,7 @@ use databend_common_expression::types::timestamp::check_timestamp;
 use databend_common_expression::types::timestamp::clamp_timestamp;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
 use databend_common_expression::types::variant::JSONB_NULL;
+use databend_common_expression::types::variant::try_cast_nested_column_to_variants;
 use databend_common_expression::types::variant::try_cast_scalar_to_variant;
 use databend_common_expression::utils::auto_detect_datetime::parse_date_with_auto;
 use databend_common_expression::utils::auto_detect_datetime::parse_timestamp_tz_with_auto;
@@ -1179,6 +1181,10 @@ pub fn register(registry: &mut FunctionRegistry) {
     }));
     registry.register_context_dependent(|registry| {
         registry.register_function_factory("to_variant", to_variant);
+    });
+    registry.register_context_dependent(|registry| {
+        registry.register_function_factory("nested_to_variant", nested_to_variant(false));
+        registry.register_function_factory("try_nested_to_variant", nested_to_variant(true));
     });
 
     registry.register_context_dependent(|registry| {
@@ -2724,6 +2730,163 @@ fn try_cast_column_to_variants(
         builder.commit_row();
     }
     builder.build()
+}
+
+/// The name and parameter of the function casting a nested value of `table_data_type` to
+/// VARIANT with its STRUCT member names, or `None` if the type holds no STRUCT.
+///
+/// `nested_to_variant(<table type>)(x)` (`try_nested_to_variant` for TRY_CAST) is how a cast of
+/// a nested table column to VARIANT keeps the member names: the casts only see the positions.
+/// The table type travels as a JSON string parameter. A NULL value is a NULL VARIANT.
+pub fn nested_to_variant_function(
+    table_data_type: &TableDataType,
+    is_try: bool,
+) -> Result<Option<(&'static str, Scalar)>, ErrorCode> {
+    if !table_type_contains_tuple(table_data_type) {
+        return Ok(None);
+    }
+    let table_type = serde_json::to_string(table_data_type).map_err(|err| {
+        ErrorCode::Internal(format!("cannot serialize {table_data_type:?}: {err}"))
+    })?;
+    let name = if is_try {
+        "try_nested_to_variant"
+    } else {
+        "nested_to_variant"
+    };
+    Ok(Some((name, Scalar::String(table_type))))
+}
+
+fn table_type_contains_tuple(table_data_type: &TableDataType) -> bool {
+    match table_data_type {
+        TableDataType::Tuple { .. } => true,
+        TableDataType::Nullable(inner) | TableDataType::Array(inner) => {
+            table_type_contains_tuple(inner)
+        }
+        // The entries of a MAP are (key, value) tuples, only a STRUCT value has member names.
+        TableDataType::Map(entry) => match entry.as_ref() {
+            TableDataType::Tuple { fields_type, .. } => {
+                fields_type.iter().any(table_type_contains_tuple)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn nested_to_variant(is_try: bool) -> FunctionFactory {
+    FunctionFactory::Closure(Box::new(
+        move |params: &[Scalar], args_type: &[DataType]| {
+            let ([Scalar::String(table_type)], [arg_type]) = (params, args_type) else {
+                return None;
+            };
+            let table_data_type: TableDataType = serde_json::from_str(table_type).ok()?;
+            let table_data_type = table_data_type.remove_nullable();
+            if DataType::from(&table_data_type) != arg_type.remove_nullable() {
+                return None;
+            }
+            let (name, return_type) = if is_try {
+                (
+                    "try_nested_to_variant",
+                    DataType::Nullable(Box::new(DataType::Variant)),
+                )
+            } else if arg_type.is_nullable_or_null() {
+                (
+                    "nested_to_variant",
+                    DataType::Nullable(Box::new(DataType::Variant)),
+                )
+            } else {
+                ("nested_to_variant", DataType::Variant)
+            };
+            Some(Arc::new(Function {
+                signature: FunctionSignature {
+                    name: name.to_string(),
+                    args_type: vec![arg_type.clone()],
+                    return_type,
+                },
+                eval: FunctionEval::Scalar {
+                    calc_domain: domain_evaluator(move |_, args_domain| {
+                        let may_fail = variant_encode_may_fail(&args_domain[0]);
+                        match &args_domain[0] {
+                            _ if may_fail && !is_try => FunctionDomain::MayThrow,
+                            Domain::Nullable(nullable_domain) => {
+                                FunctionDomain::Domain(Domain::Nullable(NullableDomain {
+                                    has_null: nullable_domain.has_null || may_fail,
+                                    value: Some(Box::new(Domain::Undefined)),
+                                }))
+                            }
+                            _ if is_try => {
+                                FunctionDomain::Domain(Domain::Nullable(NullableDomain {
+                                    has_null: may_fail,
+                                    value: Some(Box::new(Domain::Undefined)),
+                                }))
+                            }
+                            _ => FunctionDomain::Domain(Domain::Undefined),
+                        }
+                    }),
+                    eval: scalar_evaluator(move |args, ctx| {
+                        eval_nested_to_variant(&args[0], &table_data_type, is_try, ctx)
+                    }),
+                    derive_stat: None,
+                },
+            }))
+        },
+    ))
+}
+
+fn eval_nested_to_variant(
+    arg: &Value<AnyType>,
+    table_data_type: &TableDataType,
+    is_try: bool,
+    ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    let tz = ctx.func_ctx.tz;
+    match arg {
+        Value::Scalar(Scalar::Null) => Value::Scalar(Scalar::Null),
+        Value::Scalar(scalar) => {
+            let mut buf = Vec::new();
+            match try_cast_scalar_to_variant(scalar.as_ref(), &tz, &mut buf, Some(table_data_type))
+            {
+                Ok(()) => Value::Scalar(Scalar::Variant(buf)),
+                Err(_) if is_try => Value::Scalar(Scalar::Null),
+                Err(err) => {
+                    ctx.set_all_error(err.message());
+                    Value::Scalar(Scalar::Variant(JSONB_NULL.to_vec()))
+                }
+            }
+        }
+        Value::Column(col) => {
+            // NULL rows are written as JSON null by the encoder and masked by the validity.
+            let mut failed = vec![];
+            let encoded =
+                try_cast_nested_column_to_variants(col, table_data_type, &tz, |row, err| {
+                    if is_try {
+                        failed.push(row);
+                    } else {
+                        ctx.set_error(row, err.message());
+                    }
+                });
+            let validity = match col {
+                Column::Nullable(nullable) => Some(nullable.validity().clone()),
+                _ if is_try => Some(Bitmap::new_constant(true, col.len())),
+                _ => None,
+            };
+            let validity = validity.map(|validity| {
+                if failed.is_empty() {
+                    return validity;
+                }
+                let mut validity: MutableBitmap = validity.iter().collect();
+                for row in failed {
+                    validity.set(row, false);
+                }
+                validity.into()
+            });
+            let encoded = Column::Variant(encoded);
+            Value::Column(match validity {
+                Some(validity) => encoded.wrap_nullable(Some(validity)),
+                None => encoded,
+            })
+        }
+    }
 }
 
 fn array_construct_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {

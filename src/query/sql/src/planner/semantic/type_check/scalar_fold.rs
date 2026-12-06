@@ -131,9 +131,7 @@ impl ScalarFacts {
 ///
 /// `data_type` is the type the producer reports, which callers of the
 /// `(ScalarExpr, DataType)` interface receive. It can differ from
-/// `scalar.data_type()`: `CAST` of a nullable tuple column to `VARIANT`
-/// reports `Variant NULL` for a `json_object_keep_null` call returning
-/// `Variant`.
+/// `scalar.data_type()`.
 #[derive(Clone, Debug)]
 pub(super) struct BoundScalar {
     pub scalar: ScalarExpr,

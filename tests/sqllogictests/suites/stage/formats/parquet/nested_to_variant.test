@@ -1,0 +1,67 @@
+# A nested column cast to VARIANT keeps the STRUCT member names at every level, and a NULL
+# value stays NULL. COPY of a parquet file into VARIANT columns goes through the same cast.
+
+statement ok
+create or replace table nested_src(id int, t tuple(b string, a int) null, l array(tuple(y int, x string null)) null, m map(string, tuple(k int)) null);
+
+statement ok
+insert into nested_src values (1, ('b1', 1), [(2, 'x2'), (3, null)], {'k1': (4,)}), (2, null, null, null), (3, ('b3', null), [], {});
+
+query ????
+select id, t::variant, l::variant, m::variant from nested_src order by id;
+----
+1 {"a":1,"b":"b1"} [{"x":"x2","y":2},{"x":null,"y":3}] {"k1":{"k":4}}
+2 NULL NULL NULL
+3 {"a":null,"b":"b3"} [] {}
+
+query ???
+select id, try_cast(t as variant), try_cast(l as variant) from nested_src order by id;
+----
+1 {"a":1,"b":"b1"} [{"x":"x2","y":2},{"x":null,"y":3}]
+2 NULL NULL
+3 {"a":null,"b":"b3"} []
+
+statement ok
+create or replace stage nested_to_variant_s;
+
+statement ok
+copy into @nested_to_variant_s from nested_src file_format = (type = parquet);
+
+statement ok
+create or replace table nested_dst(id int, t variant, l variant, m variant);
+
+statement ok
+copy into nested_dst from @nested_to_variant_s file_format = (type = parquet);
+
+query ????
+select * from nested_dst order by id;
+----
+1 {"a":1,"b":"b1"} [{"x":"x2","y":2},{"x":null,"y":3}] {"k1":{"k":4}}
+2 NULL NULL NULL
+3 {"a":null,"b":"b3"} [] {}
+
+# MISSING_FIELD_AS = FIELD_DEFAULT loads without the query and fills the missing column.
+statement ok
+create or replace table nested_dst2(id int, t variant, l variant, m variant, extra int default 7);
+
+statement ok
+copy into nested_dst2 from @nested_to_variant_s file_format = (type = parquet missing_field_as = field_default);
+
+query ?????
+select * from nested_dst2 order by id;
+----
+1 {"a":1,"b":"b1"} [{"x":"x2","y":2},{"x":null,"y":3}] {"k1":{"k":4}} 7
+2 NULL NULL NULL 7
+3 {"a":null,"b":"b3"} [] {} 7
+
+statement ok
+drop stage nested_to_variant_s;
+
+statement ok
+drop table nested_src;
+
+statement ok
+drop table nested_dst;
+
+statement ok
+drop table nested_dst2;

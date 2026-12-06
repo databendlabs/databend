@@ -27,6 +27,7 @@ use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::scalars::nested_to_variant_function;
 use databend_common_meta_app::principal::NullAs;
 
 use crate::read::cast::load_can_auto_cast_to;
@@ -75,6 +76,10 @@ pub fn project_columnar(
                 });
 
                 if from_field.data_type == to_field.data_type {
+                    expr
+                } else if let Some(expr) =
+                    cast_nested_to_variant(&expr, from_field.data_type(), to_field.data_type())?
+                {
                     expr
                 } else if load_can_auto_cast_to(
                     &from_field.data_type().into(),
@@ -478,4 +483,37 @@ mod tests {
         assert_eq!(arg.id, 0);
         assert_eq!(lambda.return_type, cast.dest_type.remove_nullable());
     }
+}
+
+/// A nested column loaded into a VARIANT column keeps its STRUCT member names, as
+/// `CAST(column AS VARIANT)` does in the query that loads it by default.
+fn cast_nested_to_variant(
+    expr: &Expr,
+    from: &TableDataType,
+    to: &TableDataType,
+) -> databend_common_exception::Result<Option<Expr>> {
+    if to.remove_nullable() != TableDataType::Variant {
+        return Ok(None);
+    }
+    let Some((name, table_type)) = nested_to_variant_function(from, false)? else {
+        return Ok(None);
+    };
+    let variant = check_function(
+        None,
+        name,
+        &[table_type],
+        vec![expr.clone()],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let to_type = DataType::from(to);
+    if variant.data_type() == &to_type {
+        return Ok(Some(variant));
+    }
+    Ok(Some(check_cast(
+        None,
+        false,
+        variant,
+        &to_type,
+        &BUILTIN_FUNCTIONS,
+    )?))
 }
