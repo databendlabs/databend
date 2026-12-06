@@ -106,6 +106,43 @@ drop table nested_case_src;
 statement ok
 drop table nested_case_dst;
 
+# A VARIANT member of a STRUCT is loaded as the value it is. MISSING_FIELD_AS = FIELD_DEFAULT
+# reads the file without its logical types and sees a BINARY member, which it does not load.
+statement ok
+create or replace table nested_v_src(t tuple(v variant));
+
+statement ok
+insert into nested_v_src values ((parse_json('{"n":1}'),));
+
+statement ok
+create or replace stage nested_to_variant_v_s;
+
+statement ok
+copy into @nested_to_variant_v_s from nested_v_src file_format = (type = parquet);
+
+statement ok
+create or replace table nested_v_dst(t variant);
+
+statement ok
+copy into nested_v_dst from @nested_to_variant_v_s file_format = (type = parquet);
+
+query T
+select t['v']['n'] from nested_v_dst;
+----
+1
+
+statement error Cannot cast column t
+copy into nested_v_dst from @nested_to_variant_v_s file_format = (type = parquet missing_field_as = field_default) force = true;
+
+statement ok
+drop stage nested_to_variant_v_s;
+
+statement ok
+drop table nested_v_src;
+
+statement ok
+drop table nested_v_dst;
+
 statement ok
 drop stage nested_to_variant_s;
 

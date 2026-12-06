@@ -423,7 +423,7 @@ fn cast_nested_to_variant(
     );
     if !is_nested
         || to.remove_nullable() != TableDataType::Variant
-        || !map_keys_cast_to_variant(from)
+        || !nested_casts_to_variant(from)
     {
         return Ok(None);
     }
@@ -440,16 +440,17 @@ fn cast_nested_to_variant(
     Ok(Some(cast))
 }
 
-/// Whether every MAP in `table_data_type` has a key that can be the key of a VARIANT object.
-/// Files can hold other key types (BINARY for one); casting those is not supported.
-fn map_keys_cast_to_variant(table_data_type: &TableDataType) -> bool {
+/// Whether a nested type of a file can be cast to VARIANT. It cannot when it holds
+/// - a MAP whose key cannot be the key of a VARIANT object (BINARY for one), or
+/// - a BINARY member: as for a BINARY column, it may be a VARIANT whose type this reader did
+///   not get from the file, and would be loaded as binary data.
+fn nested_casts_to_variant(table_data_type: &TableDataType) -> bool {
     match table_data_type {
+        TableDataType::Binary => false,
         TableDataType::Nullable(inner) | TableDataType::Array(inner) => {
-            map_keys_cast_to_variant(inner)
+            nested_casts_to_variant(inner)
         }
-        TableDataType::Tuple { fields_type, .. } => {
-            fields_type.iter().all(map_keys_cast_to_variant)
-        }
+        TableDataType::Tuple { fields_type, .. } => fields_type.iter().all(nested_casts_to_variant),
         TableDataType::Map(entry) => match entry.remove_nullable() {
             TableDataType::Tuple { fields_type, .. } if fields_type.len() == 2 => {
                 matches!(
@@ -460,7 +461,7 @@ fn map_keys_cast_to_variant(table_data_type: &TableDataType) -> bool {
                         | TableDataType::Boolean
                         | TableDataType::Timestamp
                         | TableDataType::Date
-                ) && map_keys_cast_to_variant(&fields_type[1])
+                ) && nested_casts_to_variant(&fields_type[1])
             }
             _ => false,
         },
@@ -580,8 +581,15 @@ mod tests {
             );
         }
 
-        // A MAP key that cannot be the key of a VARIANT object is still rejected.
-        let err = project(map(TableDataType::Binary)).unwrap_err();
-        assert!(err.message().contains("Cannot cast column a"), "{err}");
+        // A MAP key that cannot be the key of a VARIANT object is still rejected, and so is a
+        // BINARY member, which may be a VARIANT of a file read without its logical types.
+        let binary_member = TableDataType::Tuple {
+            fields_name: vec!["v".to_string()],
+            fields_type: vec![TableDataType::Binary],
+        };
+        for from in [map(TableDataType::Binary), binary_member] {
+            let err = project(from).unwrap_err();
+            assert!(err.message().contains("Cannot cast column a"), "{err}");
+        }
     }
 }

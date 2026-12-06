@@ -337,7 +337,8 @@ fn write_variant(
                     ScalarRef::Boolean(v) => v.to_string(),
                     ScalarRef::Timestamp(v) => timestamp_to_string(v, tz).to_string(),
                     ScalarRef::Date(v) => date_to_string(v),
-                    _ => unreachable!(),
+                    // A file can hold a MAP with another key type, BINARY for one.
+                    _ => return Err(jsonb::Error::InvalidCast),
                 };
                 let mut val = vec![];
                 write_variant(v, tz, &mut val, typ.as_ref())?;

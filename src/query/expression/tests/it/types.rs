@@ -532,3 +532,20 @@ fn test_nested_column_to_variants_reports_bad_rows() {
         );
     }
 }
+
+#[test]
+fn test_map_with_unsupported_key_to_variant_is_an_error() {
+    use databend_common_expression::FromData;
+    use databend_common_expression::ScalarRef;
+    use databend_common_expression::types::BinaryType;
+    use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::variant::try_cast_scalar_to_variant;
+
+    // The entries of a MAP read from a file, with a BINARY key.
+    let entries = Column::Tuple(vec![
+        BinaryType::from_data(vec![b"k".as_slice()]),
+        Int32Type::from_data(vec![1i32]),
+    ]);
+    let mut buf = vec![];
+    assert!(try_cast_scalar_to_variant(ScalarRef::Map(entries), &Tz::UTC, &mut buf, None).is_err());
+}
