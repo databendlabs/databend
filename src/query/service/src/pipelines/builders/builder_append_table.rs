@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use databend_common_catalog::table::Table;
+use databend_common_catalog::table_context::TableContextPartitionStats;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
@@ -58,41 +59,87 @@ use crate::sessions::TableContextSettings;
 
 const MIN_SALT_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_SALT_STRIPE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TRACKED_PARTITIONS: usize = 4096;
+const MIN_BUFFERED_BLOCK_BYTES: usize = 1024;
 const MAX_CLUSTERED_LANE_SORT_RUN_BYTES: usize = 128 * 1024 * 1024;
 const MAX_UNCLUSTERED_LANE_SORT_RUN_BYTES: usize = 100 * 1024 * 1024;
 
-/// Computes the per-lane in-memory buffer budget for [`TransformBoundedMergeSort`].
+/// Computes the effective memory limit for bounded write-lane sorting, respecting
+/// sort spilling settings (`enable_sort_spill`, `force_sort_data_spill`,
+/// `sort_spilling_memory_ratio`) and query-level `max_query_memory_usage`.
 ///
-/// Returns `None` when `max_mem` cannot accommodate at least one `min_bytes_per_block`
-/// buffer per lane (at 25% of `max_mem` across all lanes), instructing the caller to
-/// fall back to the spillable local full-sort pipeline.
+/// Returns `None` when spilling is explicitly forced.
+fn effective_sort_memory_limit(
+    enable_sort_spill: bool,
+    force_sort_spill: bool,
+    max_memory_usage: usize,
+    sort_spilling_memory_ratio: usize,
+    max_query_memory_usage: usize,
+) -> Option<usize> {
+    if enable_sort_spill && force_sort_spill {
+        return None;
+    }
+    let global_limit = if max_memory_usage == 0 {
+        0
+    } else if enable_sort_spill && sort_spilling_memory_ratio != 0 {
+        let ratio = (sort_spilling_memory_ratio as f64 / 100.0).min(1.0);
+        (max_memory_usage as f64 * ratio) as usize
+    } else {
+        max_memory_usage
+    };
+    let effective = match (global_limit, max_query_memory_usage) {
+        (0, q) => q,
+        (g, 0) => g,
+        (g, q) => g.min(q),
+    };
+    Some(effective)
+}
+
+/// Computes `(bucket_flush_bytes, lane_buffer_bytes)` for [`TransformBoundedMergeSort`].
+///
+/// - `bucket_flush_bytes`: single-partition threshold (~1 full block) so hot partitions
+///   stream without accumulating excess memory.
+/// - `lane_buffer_bytes`: total-lane eviction cap (`effective_mem / (4 * max_threads)`),
+///   allowing many small partitions on high-memory nodes to grow toward full block size
+///   instead of evicting tiny fragments.
+///
+/// Returns `None` when `effective_mem` cannot hold at least one `min_bytes_per_block`
+/// buffer per lane, signaling fallback to the spillable local full-sort pipeline.
 fn compute_lane_sort_budget(
-    max_mem: usize,
+    effective_mem: usize,
     max_threads: usize,
     block_thresholds: &BlockThresholds,
     has_linear_cluster: bool,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     let min_block_bytes = block_thresholds.min_bytes_per_block.max(1);
-    let cap_bytes = if has_linear_cluster {
+    let bucket_flush = if has_linear_cluster {
         MAX_CLUSTERED_LANE_SORT_RUN_BYTES.max(min_block_bytes)
     } else {
         MAX_UNCLUSTERED_LANE_SORT_RUN_BYTES.max(min_block_bytes)
     };
-    if max_mem == 0 {
-        return Some(cap_bytes);
+    if effective_mem == 0 {
+        return Some((bucket_flush, bucket_flush.saturating_mul(8)));
     }
-    let per_lane_mem = max_mem / (max_threads.max(1).saturating_mul(4));
-    if per_lane_mem < min_block_bytes {
+    let lane_buffer = effective_mem / (max_threads.max(1).saturating_mul(4));
+    if lane_buffer < min_block_bytes {
         return None;
     }
-    Some(per_lane_mem.min(cap_bytes))
+    Some((bucket_flush.min(lane_buffer), lane_buffer))
+}
+
+#[derive(Default)]
+struct PartitionSaltState {
+    total_bytes: AtomicU64,
+    stripe_bytes: AtomicU64,
+    lane_step: AtomicU64,
 }
 
 struct PartitionKeyExchange {
     key_offsets: Vec<usize>,
-    /// Cumulative in-memory bytes routed per exact partition hash.
+    /// Bounded hot-partition tracker keyed by exact partition hash.
     /// Read-lock fast path avoids contention after a partition is first seen.
-    partition_bytes: RwLock<HashMap<u64, AtomicU64>>,
+    partitions: RwLock<HashMap<u64, PartitionSaltState>>,
+    max_tracked_partitions: usize,
     /// Bytes a partition accumulates in its primary lane before salting starts.
     salt_threshold_bytes: u64,
     /// Stripe size per lane rotation once a partition exceeds `salt_threshold_bytes + salt_stripe_bytes`.
@@ -101,25 +148,63 @@ struct PartitionKeyExchange {
 
 impl PartitionKeyExchange {
     fn new(key_offsets: Vec<usize>, salt_threshold_bytes: u64, salt_stripe_bytes: u64) -> Self {
+        Self::with_max_tracked(
+            key_offsets,
+            salt_threshold_bytes,
+            salt_stripe_bytes,
+            MAX_TRACKED_PARTITIONS,
+        )
+    }
+
+    fn with_max_tracked(
+        key_offsets: Vec<usize>,
+        salt_threshold_bytes: u64,
+        salt_stripe_bytes: u64,
+        max_tracked_partitions: usize,
+    ) -> Self {
         Self {
             key_offsets,
-            partition_bytes: RwLock::new(HashMap::new()),
+            partitions: RwLock::new(HashMap::new()),
+            max_tracked_partitions: max_tracked_partitions.max(1),
             salt_threshold_bytes,
             salt_stripe_bytes: salt_stripe_bytes.max(1),
         }
     }
 
-    fn add_partition_bytes(&self, hash: u64, bytes: u64) -> u64 {
-        {
-            let map = self.partition_bytes.read();
-            if let Some(counter) = map.get(&hash) {
-                return counter.fetch_add(bytes, Ordering::Relaxed);
-            }
+    fn route_with_state(
+        &self,
+        state: &PartitionSaltState,
+        base_lane: usize,
+        bytes: u64,
+        n: usize,
+    ) -> usize {
+        let prev = state.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let salt_start = self
+            .salt_threshold_bytes
+            .saturating_add(self.salt_stripe_bytes);
+        if prev < salt_start {
+            return base_lane;
         }
-        let mut map = self.partition_bytes.write();
-        map.entry(hash)
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(bytes, Ordering::Relaxed)
+        // Advance by +1 per routed stripe (or per oversized block) so hot partitions
+        // visit every lane even when `bytes` is a multiple of `salt_stripe_bytes * n`.
+        let step = if bytes >= self.salt_stripe_bytes {
+            state.lane_step.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            let prev_stripe = state.stripe_bytes.fetch_add(bytes, Ordering::Relaxed);
+            let next_stripe = prev_stripe.saturating_add(bytes);
+            if next_stripe >= self.salt_stripe_bytes {
+                let _ = state.stripe_bytes.compare_exchange(
+                    next_stripe,
+                    next_stripe % self.salt_stripe_bytes,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                state.lane_step.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                state.lane_step.load(Ordering::Relaxed)
+            }
+        };
+        (base_lane + step as usize) % n
     }
 
     fn select_lane(&self, hash: u64, bytes: u64, n: usize) -> usize {
@@ -127,16 +212,30 @@ impl PartitionKeyExchange {
         if n <= 1 || self.salt_threshold_bytes == 0 {
             return base_lane;
         }
-        let prev = self.add_partition_bytes(hash, bytes);
-        let salt_start = self
-            .salt_threshold_bytes
-            .saturating_add(self.salt_stripe_bytes);
-        if prev < salt_start {
-            base_lane
-        } else {
-            let stripe = ((prev - self.salt_threshold_bytes) / self.salt_stripe_bytes) as usize;
-            (base_lane + stripe) % n
+        {
+            let map = self.partitions.read();
+            if let Some(state) = map.get(&hash) {
+                return self.route_with_state(state, base_lane, bytes, n);
+            }
         }
+        let mut map = self.partitions.write();
+        if map.len() >= self.max_tracked_partitions && !map.contains_key(&hash) {
+            let cold_cutoff = self.salt_threshold_bytes / 2;
+            map.retain(|_, st| st.total_bytes.load(Ordering::Relaxed) >= cold_cutoff);
+            if map.len() >= self.max_tracked_partitions {
+                let mut entries: Vec<(u64, u64)> = map
+                    .iter()
+                    .map(|(&k, st)| (st.total_bytes.load(Ordering::Relaxed), k))
+                    .collect();
+                entries.sort_unstable_by_key(|&(b, _)| b);
+                let evict_count = (entries.len() / 2).max(1);
+                for (_, k) in entries.into_iter().take(evict_count) {
+                    map.remove(&k);
+                }
+            }
+        }
+        let state = map.entry(hash).or_default();
+        self.route_with_state(state, base_lane, bytes, n)
     }
 }
 
@@ -219,11 +318,13 @@ struct TransformBoundedMergeSort {
     partition_key_offsets: Vec<usize>,
     has_linear_cluster: bool,
     block_size: usize,
+    bucket_flush_bytes: usize,
     max_buffer_bytes: usize,
     enable_fixed_rows: bool,
     enable_loser_tree: bool,
 
     buckets: HashMap<Vec<Scalar>, PartitionSortBucket>,
+    drain_order: Vec<Vec<Scalar>>,
     total_buffered_bytes: usize,
     next_seq: u64,
     pending_input: Option<DataBlock>,
@@ -241,10 +342,12 @@ impl TransformBoundedMergeSort {
         partition_key_offsets: Vec<usize>,
         has_linear_cluster: bool,
         block_size: usize,
+        bucket_flush_bytes: usize,
         max_buffer_bytes: usize,
         enable_fixed_rows: bool,
         enable_loser_tree: bool,
     ) -> ProcessorPtr {
+        let max_buffer_bytes = max_buffer_bytes.max(1);
         ProcessorPtr::create(Box::new(Self {
             input,
             output,
@@ -253,10 +356,12 @@ impl TransformBoundedMergeSort {
             partition_key_offsets,
             has_linear_cluster,
             block_size: block_size.max(1),
-            max_buffer_bytes: max_buffer_bytes.max(1),
+            bucket_flush_bytes: bucket_flush_bytes.clamp(1, max_buffer_bytes),
+            max_buffer_bytes,
             enable_fixed_rows,
             enable_loser_tree,
             buckets: HashMap::new(),
+            drain_order: Vec::new(),
             total_buffered_bytes: 0,
             next_seq: 0,
             pending_input: None,
@@ -266,7 +371,9 @@ impl TransformBoundedMergeSort {
     }
 
     fn push_partition_block(&mut self, key: Vec<Scalar>, block: DataBlock) {
-        let bytes = block.memory_size();
+        // Charge a minimum per-block overhead so constant/NULL blocks with memory_size() == 0
+        // cannot accumulate unboundedly in `Vec<DataBlock>`.
+        let bytes = block.memory_size().max(MIN_BUFFERED_BLOCK_BYTES);
         self.total_buffered_bytes = self.total_buffered_bytes.saturating_add(bytes);
         let next_seq = &mut self.next_seq;
         let bucket = self.buckets.entry(key).or_insert_with(|| {
@@ -328,11 +435,24 @@ impl TransformBoundedMergeSort {
         Ok(())
     }
 
-    fn take_largest_bucket(&mut self) -> Option<Vec<DataBlock>> {
+    /// Picks a partition bucket to flush while input is still open:
+    /// 1) any single partition reaching `bucket_flush_bytes` (~1 full block), or
+    /// 2) the largest buffered partition once lane total reaches `max_buffer_bytes`.
+    fn take_flushable_bucket(&mut self) -> Option<Vec<DataBlock>> {
         let key = self
             .buckets
             .iter()
+            .filter(|(_, b)| b.bytes >= self.bucket_flush_bytes)
             .max_by_key(|(_, b)| (b.bytes, Reverse(b.seq)))
+            .or_else(|| {
+                (self.total_buffered_bytes >= self.max_buffer_bytes)
+                    .then(|| {
+                        self.buckets
+                            .iter()
+                            .max_by_key(|(_, b)| (b.bytes, Reverse(b.seq)))
+                    })
+                    .flatten()
+            })
             .map(|(k, _)| k.clone())?;
         let bucket = self.buckets.remove(&key)?;
         self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(bucket.bytes);
@@ -340,14 +460,23 @@ impl TransformBoundedMergeSort {
     }
 
     fn take_oldest_bucket(&mut self) -> Option<Vec<DataBlock>> {
-        let key = self
-            .buckets
-            .iter()
-            .min_by_key(|(_, b)| b.seq)
-            .map(|(k, _)| k.clone())?;
-        let bucket = self.buckets.remove(&key)?;
-        self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(bucket.bytes);
-        Some(bucket.blocks)
+        if self.drain_order.is_empty() && !self.buckets.is_empty() {
+            let mut ordered: Vec<(u64, Vec<Scalar>)> = self
+                .buckets
+                .iter()
+                .map(|(k, b)| (b.seq, k.clone()))
+                .collect();
+            // Sort descending by seq once at EOF so `pop()` drains oldest-first in O(1).
+            ordered.sort_unstable_by_key(|(seq, _)| Reverse(*seq));
+            self.drain_order = ordered.into_iter().map(|(_, k)| k).collect();
+        }
+        while let Some(key) = self.drain_order.pop() {
+            if let Some(bucket) = self.buckets.remove(&key) {
+                self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(bucket.bytes);
+                return Some(bucket.blocks);
+            }
+        }
+        None
     }
 
     fn start_flush(&mut self, blocks: Vec<DataBlock>) -> Result<()> {
@@ -355,14 +484,29 @@ impl TransformBoundedMergeSort {
             return Ok(());
         }
         if !self.has_linear_cluster {
-            // Coalesce small blocks of the same partition up to `self.block_size` rows
-            // so downstream resize/compaction sees compact single-partition chunks without
-            // paying sort-merge overhead.
+            // Coalesce small blocks of the same partition and slice oversized blocks
+            // into chunks of at most `self.block_size` rows without sort-merge overhead.
             let mut chunks: Vec<DataBlock> = Vec::new();
             let mut group: Vec<DataBlock> = Vec::new();
             let mut group_rows = 0usize;
             for block in blocks {
                 let rows = block.num_rows();
+                if rows > self.block_size {
+                    if !group.is_empty() {
+                        let merged = if group.len() == 1 {
+                            group.pop().unwrap()
+                        } else {
+                            DataBlock::concat(&group)?
+                        };
+                        chunks.push(merged);
+                        group.clear();
+                        group_rows = 0;
+                    }
+                    for start in (0..rows).step_by(self.block_size) {
+                        chunks.push(block.slice(start..(start + self.block_size).min(rows)));
+                    }
+                    continue;
+                }
                 if !group.is_empty() && group_rows.saturating_add(rows) > self.block_size {
                     let merged = if group.len() == 1 {
                         group.pop().unwrap()
@@ -440,11 +584,9 @@ impl Processor for TransformBoundedMergeSort {
             return Ok(Event::Sync);
         }
 
-        if self.total_buffered_bytes >= self.max_buffer_bytes {
-            if let Some(blocks) = self.take_largest_bucket() {
-                self.pending_flush = PendingFlush::Ready(blocks);
-                return Ok(Event::Sync);
-            }
+        if let Some(blocks) = self.take_flushable_bucket() {
+            self.pending_flush = PendingFlush::Ready(blocks);
+            return Ok(Event::Sync);
         }
 
         if self.input.is_finished() {
@@ -477,10 +619,8 @@ impl Processor for TransformBoundedMergeSort {
     fn process(&mut self) -> Result<()> {
         if let Some(block) = self.pending_input.take() {
             self.ingest_block(block)?;
-            if self.total_buffered_bytes >= self.max_buffer_bytes {
-                if let Some(blocks) = self.take_largest_bucket() {
-                    self.start_flush(blocks)?;
-                }
+            if let Some(blocks) = self.take_flushable_bucket() {
+                self.start_flush(blocks)?;
             }
             return Ok(());
         }
@@ -599,8 +739,9 @@ impl PipelineBuilder {
         let num_sort_columns = num_partition_columns + cluster_exprs.len();
         let fields = layout.out_fields[..num_sort_columns].to_vec();
 
-        // Sort each lane by the partition key, then by the linear cluster key, so a
-        // partition's blocks within a lane do not overlap on the cluster key.
+        // Sort each lane by the partition key, then by the linear cluster key, so small
+        // writes stay non-overlapping on the cluster key while bulk loads stream within
+        // the lane memory budget.
         let mut sort_desc: Vec<SortColumnDescription> = Vec::new();
         let mut push_key = |offset: usize| {
             if sort_desc.iter().all(|desc| desc.offset != offset) {
@@ -662,13 +803,19 @@ impl PipelineBuilder {
         let sort_schema = DataSchemaRefExt::create(fields);
         let enable_fixed_rows = settings.get_enable_fixed_rows_sort()?;
         let enable_loser_tree = settings.get_enable_loser_tree_merge_sort()?;
-        let max_mem = settings.get_max_memory_usage()? as usize;
+        let effective_mem = effective_sort_memory_limit(
+            ctx.get_enable_sort_spill(),
+            settings.get_force_sort_data_spill()?,
+            settings.get_max_memory_usage()? as usize,
+            settings.get_sort_spilling_memory_ratio()?,
+            settings.get_max_query_memory_usage()? as usize,
+        );
         let merge_block_rows = (settings.get_max_block_size()? as usize)
             .clamp(1, block_thresholds.max_rows_per_block.max(1));
 
-        if let Some(run_budget_bytes) =
-            compute_lane_sort_budget(max_mem, max_threads, &block_thresholds, has_linear_cluster)
-        {
+        if let Some((bucket_flush_bytes, lane_buffer_bytes)) = effective_mem.and_then(|mem| {
+            compute_lane_sort_budget(mem, max_threads, &block_thresholds, has_linear_cluster)
+        }) {
             let sort_desc_arc: Arc<[SortColumnDescription]> = sort_desc.clone().into();
             pipeline.add_transformer(|| {
                 TransformSortPartial::new(LimitType::None, sort_desc_arc.clone())
@@ -682,7 +829,8 @@ impl PipelineBuilder {
                     partition_key_offsets.clone(),
                     has_linear_cluster,
                     merge_block_rows,
-                    run_budget_bytes,
+                    bucket_flush_bytes,
+                    lane_buffer_bytes,
                     enable_fixed_rows,
                     enable_loser_tree,
                 ))
@@ -804,10 +952,11 @@ mod tests {
 
     type EmittedChunks = Vec<Vec<(i32, i32)>>;
 
-    fn drive_bounded_merge_sort(
+    fn drive_bounded_merge_sort_with_thresholds(
         blocks: Vec<DataBlock>,
         has_linear_cluster: bool,
         block_size: usize,
+        bucket_flush_bytes: usize,
         max_buffer_bytes: usize,
     ) -> Result<(EmittedChunks, bool)> {
         let input = InputPort::create();
@@ -828,10 +977,12 @@ mod tests {
             partition_key_offsets: vec![0],
             has_linear_cluster,
             block_size,
+            bucket_flush_bytes,
             max_buffer_bytes,
             enable_fixed_rows: true,
             enable_loser_tree: true,
             buckets: HashMap::new(),
+            drain_order: Vec::new(),
             total_buffered_bytes: 0,
             next_seq: 0,
             pending_input: None,
@@ -886,6 +1037,21 @@ mod tests {
         Ok((emitted, flushed_before_eof))
     }
 
+    fn drive_bounded_merge_sort(
+        blocks: Vec<DataBlock>,
+        has_linear_cluster: bool,
+        block_size: usize,
+        max_buffer_bytes: usize,
+    ) -> Result<(EmittedChunks, bool)> {
+        drive_bounded_merge_sort_with_thresholds(
+            blocks,
+            has_linear_cluster,
+            block_size,
+            max_buffer_bytes,
+            max_buffer_bytes,
+        )
+    }
+
     #[test]
     fn test_compute_lane_sort_budget() {
         let defaults = BlockThresholds::default();
@@ -893,14 +1059,14 @@ mod tests {
         let mib = 1024 * 1024;
 
         // Default thresholds (min=100MiB, max=250MiB), 16 threads, 8 GiB:
-        // must respect max_mem / (threads * 4) = 128 MiB instead of clamping up to 500 MiB.
-        let budget = compute_lane_sort_budget(8 * gib, 16, &defaults, true).unwrap();
-        assert!(budget <= (8 * gib) / (16 * 4));
-        assert!(budget >= defaults.min_bytes_per_block);
-        assert_eq!(budget, 128 * mib);
+        // lane_buffer = 8 GiB / (16 * 4) = 128 MiB; bucket_flush = 128 MiB clustered / 100 MiB unclustered.
+        let (bucket, lane) = compute_lane_sort_budget(8 * gib, 16, &defaults, true).unwrap();
+        assert_eq!(bucket, 128 * mib);
+        assert_eq!(lane, 128 * mib);
 
-        let unclustered = compute_lane_sort_budget(8 * gib, 16, &defaults, false).unwrap();
-        assert_eq!(unclustered, defaults.min_bytes_per_block);
+        let (u_bucket, u_lane) = compute_lane_sort_budget(8 * gib, 16, &defaults, false).unwrap();
+        assert_eq!(u_bucket, defaults.min_bytes_per_block);
+        assert_eq!(u_lane, 128 * mib);
 
         // When per-lane memory cannot hold even one min_bytes_per_block, fall back to spillable sort.
         assert_eq!(compute_lane_sort_budget(4 * gib, 16, &defaults, true), None);
@@ -909,14 +1075,36 @@ mod tests {
             None
         );
 
-        // Large memory is still capped per lane.
+        // On 16c / 128 GiB production nodes, single-bucket flush stays at 128 MiB while
+        // lane_buffer scales to the lane's memory share (2 GiB) so many small partitions
+        // can grow toward full blocks without premature tiny-block eviction.
         assert_eq!(
             compute_lane_sort_budget(128 * gib, 16, &defaults, true),
-            Some(MAX_CLUSTERED_LANE_SORT_RUN_BYTES)
+            Some((MAX_CLUSTERED_LANE_SORT_RUN_BYTES, 2 * gib))
         );
         assert_eq!(
             compute_lane_sort_budget(0, 16, &defaults, true),
-            Some(MAX_CLUSTERED_LANE_SORT_RUN_BYTES)
+            Some((
+                MAX_CLUSTERED_LANE_SORT_RUN_BYTES,
+                MAX_CLUSTERED_LANE_SORT_RUN_BYTES * 8
+            ))
+        );
+
+        // Sort spilling policy: force_sort_data_spill forces spillable fallback.
+        assert_eq!(
+            effective_sort_memory_limit(true, true, 64 * gib, 80, 0),
+            None
+        );
+        // Sort spilling ratio scales global memory limit.
+        let scaled = effective_sort_memory_limit(true, false, 8 * gib, 60, 0).unwrap();
+        assert_eq!(compute_lane_sort_budget(scaled, 16, &defaults, true), None);
+        // Lower query-level memory limit overrides global limit.
+        let query_limited =
+            effective_sort_memory_limit(true, false, 32 * gib, 80, 2 * gib).unwrap();
+        assert_eq!(query_limited, 2 * gib);
+        assert_eq!(
+            compute_lane_sort_budget(query_limited, 16, &defaults, true),
+            None
         );
     }
 
@@ -970,6 +1158,24 @@ mod tests {
             n,
             "hot single partition should spread across all lanes"
         );
+
+        // Regression: block_bytes = 2 * stripe with n = 2 must still visit both lanes
+        // (no modulo aliasing pinning all blocks to base_lane).
+        let mib = 1024 * 1024;
+        let even_exch = PartitionKeyExchange::new(vec![0], 64 * mib, 16 * mib);
+        let mut even_lanes = HashSet::new();
+        for _ in 0..8 {
+            even_lanes.insert(even_exch.select_lane(10, 32 * mib, 2));
+        }
+        assert_eq!(even_lanes, HashSet::from([0, 1]));
+
+        // Cold partitions cannot grow the tracker map past max_tracked_partitions.
+        let bounded = PartitionKeyExchange::with_max_tracked(vec![0], 64 * mib, 16 * mib, 8);
+        for h in 0..64u64 {
+            let lane = bounded.select_lane(h, 1024, 4);
+            assert_eq!(lane, (h % 4) as usize);
+            assert!(bounded.partitions.read().len() <= 8);
+        }
         Ok(())
     }
 
@@ -978,7 +1184,7 @@ mod tests {
         let block1 = int_block(vec![1, 1], vec![10, 30]);
         let block2 = int_block(vec![1, 1], vec![20, 40]);
         let block3 = int_block(vec![1, 1], vec![5, 15]);
-        let budget = block1.memory_size() + block2.memory_size();
+        let budget = block1.memory_size().max(MIN_BUFFERED_BLOCK_BYTES) * 2;
 
         let (runs, flushed_before_eof) =
             drive_bounded_merge_sort(vec![block1, block2, block3], true, 4, budget)?;
@@ -1002,7 +1208,7 @@ mod tests {
         let b1 = int_block(vec![1, 1, 1, 1], vec![1, 4, 7, 10]);
         let b2 = int_block(vec![1, 1, 1, 1], vec![2, 5, 8, 11]);
         let b3 = int_block(vec![1, 1, 1, 1], vec![3, 6, 9, 12]);
-        let large_budget = (b1.memory_size() + b2.memory_size() + b3.memory_size()) * 4;
+        let large_budget = MIN_BUFFERED_BLOCK_BYTES * 16;
 
         let (chunks, flushed_before_eof) =
             drive_bounded_merge_sort(vec![b1, b2, b3], true, 3, large_budget)?;
@@ -1021,11 +1227,12 @@ mod tests {
 
     #[test]
     fn test_bounded_merge_sort_preserves_small_partitions_across_runs() -> Result<()> {
-        // Interleave 3 budget-sized hot partition batches with 8 small partitions.
+        // Interleave 3 hot partition runs with 8 small partitions.
         // Only the hot partition should evict on budget pressure; each of the 8 small
         // partitions must remain buffered and emit a single sorted block at EOF.
-        let hot_chunk = int_block(vec![0; 64], (0..64).collect());
-        let budget = hot_chunk.memory_size() * 2;
+        let hot_rows = 512i32;
+        let hot_chunk = int_block(vec![0; hot_rows as usize], (0..hot_rows).collect());
+        let budget = hot_chunk.memory_size() * 2 + 8 * 3 * MIN_BUFFERED_BLOCK_BYTES;
 
         let mut inputs = Vec::new();
         for run in 0..3 {
@@ -1033,18 +1240,18 @@ mod tests {
             let small_p: Vec<i32> = (1..=8).collect();
             let small_c: Vec<i32> = (1..=8).map(|p| (3 - run) * 100 + p).collect();
             inputs.push(int_block(small_p, small_c));
-            // Two hot chunks exceed budget and trigger eviction of partition 0 only.
-            inputs.push(int_block(
-                vec![0; 64],
-                (0..64).map(|i| run * 1000 + i).collect(),
-            ));
-            inputs.push(int_block(
-                vec![0; 64],
-                (0..64).map(|i| run * 1000 + 64 + i).collect(),
-            ));
+            // Eight hot chunks exceed budget and trigger eviction of partition 0 only.
+            for k in 0..4 {
+                inputs.push(int_block(
+                    vec![0; hot_rows as usize],
+                    (0..hot_rows)
+                        .map(|i| run * 10000 + k * hot_rows + i)
+                        .collect(),
+                ));
+            }
         }
 
-        let (emitted, flushed_before_eof) = drive_bounded_merge_sort(inputs, true, 128, budget)?;
+        let (emitted, flushed_before_eof) = drive_bounded_merge_sort(inputs, true, 4096, budget)?;
         assert!(flushed_before_eof);
 
         let mut blocks_per_partition: HashMap<i32, usize> = HashMap::new();
@@ -1074,7 +1281,7 @@ mod tests {
                 300 + small_p
             ]);
         }
-        assert_eq!(rows_per_partition[&0].len(), 3 * 128);
+        assert_eq!(rows_per_partition[&0].len(), 3 * 4 * hot_rows as usize);
         Ok(())
     }
 
@@ -1082,7 +1289,7 @@ mod tests {
     fn test_bounded_merge_sort_unclustered_emits_contiguous_partitions() -> Result<()> {
         let b1 = int_block(vec![1, 1, 2, 2], vec![20, 10, 40, 30]);
         let b2 = int_block(vec![1, 2], vec![5, 15]);
-        let budget = (b1.memory_size() + b2.memory_size()) * 4;
+        let budget = MIN_BUFFERED_BLOCK_BYTES * 16;
 
         let (emitted, _) = drive_bounded_merge_sort(vec![b1, b2], false, 4, budget)?;
         // Unclustered path coalesces each partition's small blocks into a single chunk <= block_size
@@ -1094,12 +1301,177 @@ mod tests {
     }
 
     #[test]
+    fn test_bounded_merge_sort_bounds_zero_byte_const_null_blocks() -> Result<()> {
+        use databend_common_expression::BlockEntry;
+
+        let schema = DataSchemaRefExt::create(vec![
+            DataField::new("p", DataType::Null),
+            DataField::new("c", DataType::Null),
+        ]);
+        let sort_desc = int_sort_desc();
+        let make_null_block = || {
+            DataBlock::new(
+                vec![
+                    BlockEntry::Const(Scalar::Null, DataType::Null, 2),
+                    BlockEntry::Const(Scalar::Null, DataType::Null, 2),
+                ],
+                2,
+            )
+        };
+        assert_eq!(make_null_block().memory_size(), 0);
+
+        let input = InputPort::create();
+        let upstream = OutputPort::create();
+        let output = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+        downstream.set_need_data();
+
+        let mut proc = TransformBoundedMergeSort {
+            input,
+            output,
+            schema,
+            sort_desc,
+            partition_key_offsets: vec![0],
+            has_linear_cluster: false,
+            block_size: 4,
+            bucket_flush_bytes: MIN_BUFFERED_BLOCK_BYTES * 3,
+            max_buffer_bytes: MIN_BUFFERED_BLOCK_BYTES * 3,
+            enable_fixed_rows: true,
+            enable_loser_tree: true,
+            buckets: HashMap::new(),
+            drain_order: Vec::new(),
+            total_buffered_bytes: 0,
+            next_seq: 0,
+            pending_input: None,
+            pending_flush: PendingFlush::None,
+            output_data: None,
+        };
+
+        let mut pending = (0..10).map(|_| make_null_block());
+        let mut flushed_before_eof = false;
+        let mut eof_sent = false;
+        let mut total_rows = 0;
+
+        loop {
+            match proc.event()? {
+                Event::NeedData => {
+                    if let Some(b) = pending.next() {
+                        upstream.push_data(Ok(b));
+                    } else {
+                        eof_sent = true;
+                        upstream.finish();
+                    }
+                }
+                Event::NeedConsume => {
+                    if downstream.has_data() {
+                        if !eof_sent {
+                            flushed_before_eof = true;
+                        }
+                        total_rows += downstream.pull_data().unwrap()?.num_rows();
+                        downstream.set_need_data();
+                    }
+                }
+                Event::Sync => proc.process()?,
+                Event::Async => unreachable!(),
+                Event::Finished => break,
+            }
+        }
+        assert!(flushed_before_eof);
+        assert_eq!(total_rows, 20);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bounded_merge_sort_drains_many_partitions_in_fifo_order() -> Result<()> {
+        let count = 2000i32;
+        let inputs: Vec<DataBlock> = (0..count)
+            .rev()
+            .map(|p| int_block(vec![p], vec![p]))
+            .collect();
+        let (emitted, flushed_before_eof) = drive_bounded_merge_sort(
+            inputs,
+            false,
+            16,
+            (count as usize + 10) * MIN_BUFFERED_BLOCK_BYTES,
+        )?;
+        assert!(!flushed_before_eof);
+        let order: Vec<i32> = emitted.into_iter().map(|c| c[0].0).collect();
+        let expected: Vec<i32> = (0..count).rev().collect();
+        assert_eq!(order, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bounded_merge_sort_two_thresholds_keeps_many_partitions_near_full_block() -> Result<()>
+    {
+        // 20 partitions arriving uniformly over 6x `bucket_flush_bytes` total data.
+        // With `lane_buffer_bytes = 12 * bucket_flush_bytes`, small partitions grow to full
+        // `bucket_flush_bytes` instead of being prematurely evicted as tiny fragments.
+        let num_parts = 20i32;
+        let rows_per_batch = 128i32; // 1024 bytes = MIN_BUFFERED_BLOCK_BYTES
+        let batch_bytes = int_block(
+            vec![0; rows_per_batch as usize],
+            (0..rows_per_batch).collect(),
+        )
+        .memory_size()
+        .max(MIN_BUFFERED_BLOCK_BYTES);
+        let bucket_flush = batch_bytes * 4; // 4 batches = 512 rows per full bucket
+        let lane_buffer = bucket_flush * 12; // plenty of lane room for 20 partitions
+
+        let mut inputs = Vec::new();
+        for round in 0..8 {
+            for p in 0..num_parts {
+                inputs.push(int_block(
+                    vec![p; rows_per_batch as usize],
+                    (0..rows_per_batch).map(|i| round * 1000 + i).collect(),
+                ));
+            }
+        }
+
+        let (emitted, flushed_before_eof) = drive_bounded_merge_sort_with_thresholds(
+            inputs,
+            true,
+            1024,
+            bucket_flush,
+            lane_buffer,
+        )?;
+        assert!(flushed_before_eof);
+        // Under a single bucket_flush cap, 20 partitions would evict at ~1 batch each (~160 blocks).
+        // With two thresholds (`lane_buffer = 12 * bucket_flush`), median emitted run stays >= 75%
+        // of a full bucket and total blocks stay close to the ideal 40 (8 rounds * 20 parts / 4).
+        let mut sizes: Vec<usize> = emitted.iter().map(Vec::len).collect();
+        sizes.sort_unstable();
+        let median_rows = sizes[sizes.len() / 2];
+        assert!(
+            median_rows >= (rows_per_batch * 3) as usize,
+            "expected median run >= 3 batches, got {median_rows}"
+        );
+        assert!(
+            emitted.len() <= 50,
+            "expected near-ideal block count (<= 50 vs ideal 40), got {}",
+            emitted.len()
+        );
+        assert_eq!(
+            sizes.iter().sum::<usize>(),
+            (num_parts * 8 * rows_per_batch) as usize
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_bounded_merge_sort_slices_single_block_and_handles_null_partition_keys() -> Result<()> {
-        // 1) Single block exceeding block_size is streamed in <= block_size chunks.
-        let single = int_block(vec![1; 7], vec![10, 20, 30, 40, 50, 60, 70]);
-        let (chunks, _) = drive_bounded_merge_sort(vec![single], true, 3, 1024 * 1024)?;
-        let chunk_lens: Vec<usize> = chunks.iter().map(Vec::len).collect();
-        assert_eq!(chunk_lens, vec![3, 3, 1]);
+        // 1) Single block exceeding block_size is streamed in <= block_size chunks
+        //    on both clustered and unclustered paths.
+        for has_cluster in [true, false] {
+            let single = int_block(vec![1; 7], vec![10, 20, 30, 40, 50, 60, 70]);
+            let (chunks, _) = drive_bounded_merge_sort(vec![single], has_cluster, 3, 1024 * 1024)?;
+            let chunk_lens: Vec<usize> = chunks.iter().map(Vec::len).collect();
+            assert_eq!(chunk_lens, vec![3, 3, 1]);
+        }
 
         // 2) Nullable + composite partition keys group NULLs cleanly without panic.
         let schema = DataSchemaRefExt::create(vec![
@@ -1156,10 +1528,12 @@ mod tests {
             partition_key_offsets: vec![0, 1],
             has_linear_cluster: true,
             block_size: 8,
+            bucket_flush_bytes: 1024 * 1024,
             max_buffer_bytes: 1024 * 1024,
             enable_fixed_rows: true,
             enable_loser_tree: true,
             buckets: HashMap::new(),
+            drain_order: Vec::new(),
             total_buffered_bytes: 0,
             next_seq: 0,
             pending_input: None,

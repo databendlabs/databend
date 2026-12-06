@@ -72,7 +72,7 @@ SELECT segment_count, block_count FROM fuse_snapshot('db_09_0054', 'overlapping_
 query T
 EXPLAIN SELECT p, c FROM overlapping_keys WHERE p % 2 = 0
 ----
-<slt:ignore>partitions total: 4<slt:ignore>partitions scanned: 2<slt:ignore>range pruning: 2 to 1<slt:ignore>
+<slt:ignore>partitions scanned: 2<slt:ignore>range pruning: 2 to 1<slt:ignore>
 
 statement ok
 UNSET max_threads

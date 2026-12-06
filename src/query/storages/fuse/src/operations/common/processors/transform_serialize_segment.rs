@@ -490,15 +490,15 @@ impl<B: SegmentBuilder> Processor for TransformSerializeSegment<B> {
                 top_n,
                 level_stats,
             } => {
+                // Persist segment before stats so VACUUM (which derives `_hs` stats paths from
+                // `_sg` segment paths) cannot be left with an uncollectable orphan stats object.
+                self.data_accessor.write(&location, data).await?;
                 let mut hll = HashMap::new();
                 if let Some((stats_location, stats_data, summary)) = stats {
-                    tokio::try_join!(
-                        self.data_accessor.write(&location, data),
-                        self.data_accessor.write(&stats_location, stats_data),
-                    )?;
+                    self.data_accessor
+                        .write(&stats_location, stats_data)
+                        .await?;
                     hll = summary;
-                } else {
-                    self.data_accessor.write(&location, data).await?;
                 }
                 info!("fuse append wrote down segment {} ", location);
 
