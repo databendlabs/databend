@@ -36,7 +36,7 @@ use crate::ParquetSourceType;
 use crate::copy_into_table::CopyProjectionEvaluator;
 use crate::parquet_reader::DataBlockIterator;
 use crate::parquet_reader::ParquetReaderBuilder;
-use crate::schema::arrow_to_table_schema;
+use crate::schema::arrow_to_load_schema;
 
 pub struct InmMemoryFile {
     file_data: Bytes,
@@ -68,8 +68,9 @@ impl InmMemoryFile {
         parquet_meta_data.file_metadata();
         let arrow_schema = infer_schema_with_extension(parquet_meta_data.file_metadata())?;
         let schema_descr = parquet_meta_data.file_metadata().schema_descr_ptr();
-        let parquet_table_schema = Arc::new(arrow_to_table_schema(
+        let parquet_table_schema = Arc::new(arrow_to_load_schema(
             &arrow_schema,
+            &output_schema,
             case_sensitive,
             use_logic_type,
         )?);

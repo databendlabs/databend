@@ -502,6 +502,7 @@ const JSONB_CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
 const JSONB_NULL_JENTRY: u32 = 0x0000_0000;
 const JSONB_STRING_TAG: u32 = 0x1000_0000;
 const JSONB_CONTAINER_TAG: u32 = 0x5000_0000;
+const JSONB_JENTRY_TYPE_MASK: u32 = 0x7000_0000;
 const JSONB_JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
 
 /// How each level of a nested type is encoded, resolved once per column.
@@ -714,12 +715,18 @@ impl NestedVariantWriter<'_> {
                 .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
                 .ok_or(jsonb::Error::InvalidJsonb)
         };
-        let header = word(0)?;
-        if header & JSONB_CONTAINER_HEADER_TYPE_MASK != JSONB_SCALAR_CONTAINER_TAG {
-            self.buf.extend_from_slice(raw);
-            return jentry(JSONB_CONTAINER_TAG, raw.len());
+        match word(0)? & JSONB_CONTAINER_HEADER_TYPE_MASK {
+            JSONB_ARRAY_CONTAINER_TAG | JSONB_OBJECT_CONTAINER_TAG => {
+                self.buf.extend_from_slice(raw);
+                return jentry(JSONB_CONTAINER_TAG, raw.len());
+            }
+            JSONB_SCALAR_CONTAINER_TAG => {}
+            _ => return Err(jsonb::Error::InvalidJsonb),
         }
         let entry = word(4)?;
+        if entry & JSONB_JENTRY_TYPE_MASK == JSONB_CONTAINER_TAG {
+            return Err(jsonb::Error::InvalidJsonb);
+        }
         let len = (entry & JSONB_JENTRY_LEN_MASK) as usize;
         let payload = raw.get(8..8 + len).ok_or(jsonb::Error::InvalidJsonb)?;
         self.buf.extend_from_slice(payload);

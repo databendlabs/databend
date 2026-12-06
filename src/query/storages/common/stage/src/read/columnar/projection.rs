@@ -409,6 +409,40 @@ fn project_tuple(
     }
 }
 
+/// A nested column (STRUCT, ARRAY, MAP) loaded into a VARIANT column is cast as
+/// `CAST(column AS VARIANT)` casts it in the query that loads it by default: with the STRUCT
+/// member names of the file when it holds a STRUCT.
+fn cast_nested_to_variant(
+    expr: &Expr,
+    from: &TableDataType,
+    to: &TableDataType,
+) -> databend_common_exception::Result<Option<Expr>> {
+    let is_nested = matches!(
+        from.remove_nullable(),
+        TableDataType::Tuple { .. } | TableDataType::Array(_) | TableDataType::Map(_)
+    );
+    if !is_nested || to.remove_nullable() != TableDataType::Variant {
+        return Ok(None);
+    }
+    let to_type = DataType::from(to);
+    let Some((name, table_type)) = nested_to_variant_function(from, false)? else {
+        let cast = check_cast(None, false, expr.clone(), &to_type, &BUILTIN_FUNCTIONS)?;
+        return Ok(Some(cast));
+    };
+    let variant = check_function(
+        None,
+        name,
+        &[table_type],
+        vec![expr.clone()],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    if variant.data_type() == &to_type {
+        return Ok(Some(variant));
+    }
+    let cast = check_cast(None, false, variant, &to_type, &BUILTIN_FUNCTIONS)?;
+    Ok(Some(cast))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -483,37 +517,4 @@ mod tests {
         assert_eq!(arg.id, 0);
         assert_eq!(lambda.return_type, cast.dest_type.remove_nullable());
     }
-}
-
-/// A nested column loaded into a VARIANT column keeps its STRUCT member names, as
-/// `CAST(column AS VARIANT)` does in the query that loads it by default.
-fn cast_nested_to_variant(
-    expr: &Expr,
-    from: &TableDataType,
-    to: &TableDataType,
-) -> databend_common_exception::Result<Option<Expr>> {
-    if to.remove_nullable() != TableDataType::Variant {
-        return Ok(None);
-    }
-    let Some((name, table_type)) = nested_to_variant_function(from, false)? else {
-        return Ok(None);
-    };
-    let variant = check_function(
-        None,
-        name,
-        &[table_type],
-        vec![expr.clone()],
-        &BUILTIN_FUNCTIONS,
-    )?;
-    let to_type = DataType::from(to);
-    if variant.data_type() == &to_type {
-        return Ok(Some(variant));
-    }
-    Ok(Some(check_cast(
-        None,
-        false,
-        variant,
-        &to_type,
-        &BUILTIN_FUNCTIONS,
-    )?))
 }

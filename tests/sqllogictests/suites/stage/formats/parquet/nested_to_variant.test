@@ -54,6 +54,44 @@ select * from nested_dst2 order by id;
 2 NULL NULL NULL 7
 3 {"a":null,"b":"b3"} [] {} 7
 
+# Member names keep their case, and nested columns without a STRUCT load too, with and without
+# MISSING_FIELD_AS = FIELD_DEFAULT.
+statement ok
+create or replace table nested_case_src(id int, t tuple("B" string, "A" int), l array(tuple("Y" int)), s array(string), m map(string, int));
+
+statement ok
+insert into nested_case_src values (1, ('b1', 1), [(2,)], ['s1', 's2'], {'k': 1});
+
+statement ok
+create or replace stage nested_to_variant_case_s;
+
+statement ok
+copy into @nested_to_variant_case_s from nested_case_src file_format = (type = parquet);
+
+statement ok
+create or replace table nested_case_dst(id int, t variant, l variant, s variant, m variant);
+
+statement ok
+copy into nested_case_dst from @nested_to_variant_case_s file_format = (type = parquet);
+
+statement ok
+copy into nested_case_dst from @nested_to_variant_case_s file_format = (type = parquet missing_field_as = field_default) force = true;
+
+query ?????
+select * from nested_case_dst;
+----
+1 {"A":1,"B":"b1"} [{"Y":2}] ["s1","s2"] {"k":1}
+1 {"A":1,"B":"b1"} [{"Y":2}] ["s1","s2"] {"k":1}
+
+statement ok
+drop stage nested_to_variant_case_s;
+
+statement ok
+drop table nested_case_src;
+
+statement ok
+drop table nested_case_dst;
+
 statement ok
 drop stage nested_to_variant_s;
 
