@@ -2773,6 +2773,22 @@ fn table_type_contains_tuple(table_data_type: &TableDataType) -> bool {
     }
 }
 
+/// Whether every STRUCT in `table_data_type` has one name per member.
+fn tuples_are_well_formed(table_data_type: &TableDataType) -> bool {
+    match table_data_type {
+        TableDataType::Tuple {
+            fields_name,
+            fields_type,
+        } => {
+            fields_name.len() == fields_type.len() && fields_type.iter().all(tuples_are_well_formed)
+        }
+        TableDataType::Nullable(inner)
+        | TableDataType::Array(inner)
+        | TableDataType::Map(inner) => tuples_are_well_formed(inner),
+        _ => true,
+    }
+}
+
 fn nested_to_variant(is_try: bool) -> FunctionFactory {
     FunctionFactory::Closure(Box::new(
         move |params: &[Scalar], args_type: &[DataType]| {
@@ -2781,7 +2797,11 @@ fn nested_to_variant(is_try: bool) -> FunctionFactory {
             };
             let table_data_type: TableDataType = serde_json::from_str(table_type).ok()?;
             let table_data_type = table_data_type.remove_nullable();
-            if DataType::from(&table_data_type) != arg_type.remove_nullable() {
+            // The parameter is a string anyone can write in SQL: it has to be a well-formed
+            // type, and the type of the argument.
+            if !tuples_are_well_formed(&table_data_type)
+                || DataType::from(&table_data_type) != arg_type.remove_nullable()
+            {
                 return None;
             }
             let (name, return_type) = if is_try {

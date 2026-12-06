@@ -421,7 +421,10 @@ fn cast_nested_to_variant(
         from.remove_nullable(),
         TableDataType::Tuple { .. } | TableDataType::Array(_) | TableDataType::Map(_)
     );
-    if !is_nested || to.remove_nullable() != TableDataType::Variant {
+    if !is_nested
+        || to.remove_nullable() != TableDataType::Variant
+        || !map_keys_cast_to_variant(from)
+    {
         return Ok(None);
     }
     let to_type = DataType::from(to);
@@ -441,6 +444,34 @@ fn cast_nested_to_variant(
     }
     let cast = check_cast(None, false, variant, &to_type, &BUILTIN_FUNCTIONS)?;
     Ok(Some(cast))
+}
+
+/// Whether every MAP in `table_data_type` has a key that can be the key of a VARIANT object.
+/// Files can hold other key types (BINARY for one); casting those is not supported.
+fn map_keys_cast_to_variant(table_data_type: &TableDataType) -> bool {
+    match table_data_type {
+        TableDataType::Nullable(inner) | TableDataType::Array(inner) => {
+            map_keys_cast_to_variant(inner)
+        }
+        TableDataType::Tuple { fields_type, .. } => {
+            fields_type.iter().all(map_keys_cast_to_variant)
+        }
+        TableDataType::Map(entry) => match entry.remove_nullable() {
+            TableDataType::Tuple { fields_type, .. } if fields_type.len() == 2 => {
+                matches!(
+                    fields_type[0].remove_nullable(),
+                    TableDataType::String
+                        | TableDataType::Number(_)
+                        | TableDataType::Decimal(_)
+                        | TableDataType::Boolean
+                        | TableDataType::Timestamp
+                        | TableDataType::Date
+                ) && map_keys_cast_to_variant(&fields_type[1])
+            }
+            _ => false,
+        },
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -516,5 +547,47 @@ mod tests {
         };
         assert_eq!(arg.id, 0);
         assert_eq!(lambda.return_type, cast.dest_type.remove_nullable());
+    }
+
+    #[test]
+    fn test_project_nested_to_variant() {
+        let string = || TableDataType::Nullable(Box::new(TableDataType::String));
+        let item = TableDataType::Tuple {
+            fields_name: vec!["Y".to_string()],
+            fields_type: vec![string()],
+        };
+        let map = |key: TableDataType| {
+            TableDataType::Map(Box::new(TableDataType::Tuple {
+                fields_name: vec!["key".to_string(), "value".to_string()],
+                fields_type: vec![key, item.clone()],
+            }))
+        };
+        let project = |from: TableDataType| {
+            let input = Arc::new(TableSchema::new(vec![TableField::new("a", from)]));
+            let output = Arc::new(TableSchema::new(vec![TableField::new(
+                "a",
+                TableDataType::Nullable(Box::new(TableDataType::Variant)),
+            )]));
+            project_columnar(&input, &output, &NullAs::Error, &None, "f.parquet", false)
+        };
+
+        // STRUCT members keep their names, nested types without a STRUCT are cast as they are.
+        for from in [
+            TableDataType::Array(Box::new(item.clone())),
+            map(TableDataType::String),
+            TableDataType::Array(Box::new(string())),
+        ] {
+            let (exprs, columns) = project(from.clone()).unwrap();
+            assert_eq!(columns, vec![0]);
+            assert_eq!(
+                exprs[0].data_type(),
+                &DataType::Nullable(Box::new(DataType::Variant)),
+                "{from:?}"
+            );
+        }
+
+        // A MAP key that cannot be the key of a VARIANT object is still rejected.
+        let err = project(map(TableDataType::Binary)).unwrap_err();
+        assert!(err.message().contains("Cannot cast column a"), "{err}");
     }
 }

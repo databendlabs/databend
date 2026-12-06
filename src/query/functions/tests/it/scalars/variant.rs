@@ -2729,3 +2729,93 @@ fn test_array_slice(file: &mut impl Write) {
         ("c3", Int64Type::from_data(vec![4, -1, 3])),
     ]);
 }
+
+#[test]
+fn test_nested_to_variant() {
+    use databend_common_expression::Column;
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
+    use databend_common_expression::DataBlock;
+    use databend_common_expression::Evaluator;
+    use databend_common_expression::Expr;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::Value;
+    use databend_common_expression::type_check::check_function;
+    use databend_common_expression::types::variant::JSONB_NULL;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
+    use databend_common_functions::scalars::nested_to_variant_function;
+
+    let tuple = |names: &[&str], types: Vec<TableDataType>| TableDataType::Tuple {
+        fields_name: names.iter().map(|name| name.to_string()).collect(),
+        fields_type: types,
+    };
+    let func_ctx = FunctionContext::default();
+    let call = |is_try: bool, table_type: &TableDataType, arg: Expr| {
+        let (name, param) = nested_to_variant_function(table_type, is_try)
+            .unwrap()
+            .unwrap();
+        check_function(None, name, &[param], vec![arg], &BUILTIN_FUNCTIONS)
+    };
+
+    // A constant argument, with the names of the type.
+    let table_type = tuple(&["B", "a"], vec![
+        TableDataType::String,
+        TableDataType::Number(NumberDataType::Int32),
+    ]);
+    let constant = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Tuple(vec![
+            Scalar::String("x".to_string()),
+            Scalar::Number(NumberScalar::Int32(1)),
+        ]),
+        data_type: DataType::from(&table_type),
+    });
+    let expr = call(false, &table_type, constant.clone()).unwrap();
+    let block = DataBlock::empty_with_rows(1);
+    let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+    let Value::Scalar(Scalar::Variant(value)) = evaluator.run(&expr).unwrap() else {
+        panic!("expected a VARIANT scalar");
+    };
+    assert_eq!(
+        jsonb::RawJsonb::new(&value).to_string(),
+        r#"{"B":"x","a":1}"#
+    );
+
+    // A type that is not the type of the argument, or has no name for a member, is no function.
+    let other = tuple(&["B"], vec![TableDataType::String]);
+    assert!(call(false, &other, constant.clone()).is_err());
+    let unnamed = TableDataType::Tuple {
+        fields_name: vec!["B".to_string()],
+        fields_type: vec![
+            TableDataType::String,
+            TableDataType::Number(NumberDataType::Int32),
+        ],
+    };
+    assert!(call(false, &unnamed, constant).is_err());
+
+    // A row that cannot be encoded fails the cast, and is NULL for the TRY one.
+    let table_type = tuple(&["v"], vec![TableDataType::Variant]);
+    let column = Column::Tuple(vec![VariantType::from_data(vec![
+        vec![],
+        JSONB_NULL.to_vec(),
+    ])]);
+    let block = DataBlock::new_from_columns(vec![column]);
+    let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+    let column_ref = Expr::ColumnRef(ColumnRef {
+        span: None,
+        id: 0,
+        data_type: DataType::from(&table_type),
+        display_name: "t".to_string(),
+    });
+    let expr = call(false, &table_type, column_ref.clone()).unwrap();
+    assert!(evaluator.run(&expr).is_err());
+    let expr = call(true, &table_type, column_ref).unwrap();
+    let Value::Column(Column::Nullable(result)) = evaluator.run(&expr).unwrap() else {
+        panic!("expected a nullable column");
+    };
+    assert_eq!(result.validity().iter().collect::<Vec<_>>(), vec![
+        false, true
+    ]);
+}
