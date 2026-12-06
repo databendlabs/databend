@@ -53,6 +53,35 @@ SELECT now()::TIMESTAMP_TZ::TIMESTAMP = now()
 ----
 1
 
+# A TIMESTAMP carried in a VARIANT keeps its instant too, through the cast, `try_cast` and an
+# object field.
+query TITIT
+SELECT to_string(to_variant(to_timestamp(1704103200))::TIMESTAMP_TZ),
+       to_unix_timestamp(to_variant(to_timestamp(1704103200))::TIMESTAMP_TZ::TIMESTAMP),
+       to_string(try_cast(to_variant(to_timestamp(1720000000)) AS TIMESTAMP_TZ)),
+       to_unix_timestamp(try_cast(to_variant(to_timestamp(1720000000)) AS TIMESTAMP_TZ)::TIMESTAMP),
+       to_string(object_construct('at', to_timestamp(1704103200))['at']::TIMESTAMP_TZ)
+----
+2024-01-01 19:00:00.000000 +0900 1704103200 2024-07-03 18:46:40.000000 +0900 1720000000 2024-01-01 19:00:00.000000 +0900
+
+statement ok
+CREATE OR REPLACE TABLE logins_json_21324 (id INT, doc VARIANT)
+
+statement ok
+INSERT INTO logins_json_21324 SELECT id, object_construct('at', at) FROM logins_21324
+
+statement ok
+INSERT INTO logins_tz_21324 SELECT id + 10, doc['at'] FROM logins_json_21324
+
+query ITI
+SELECT id, to_string(at), to_unix_timestamp(at::TIMESTAMP) FROM logins_tz_21324 WHERE id > 10 ORDER BY id
+----
+11 2024-01-01 19:00:00.000000 +0900 1704103200
+12 2024-07-03 18:46:40.000000 +0900 1720000000
+
+statement ok
+DROP TABLE logins_json_21324
+
 # A zone with daylight saving time takes the offset of each instant.
 statement ok
 SET timezone = 'America/New_York'
