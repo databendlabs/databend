@@ -428,17 +428,11 @@ fn cast_nested_to_variant(
         return Ok(None);
     }
     let to_type = DataType::from(to);
-    let Some((name, table_type)) = nested_to_variant_function(from, false)? else {
+    let Some((name, names)) = nested_to_variant_function(from, false) else {
         let cast = check_cast(None, false, expr.clone(), &to_type, &BUILTIN_FUNCTIONS)?;
         return Ok(Some(cast));
     };
-    let variant = check_function(
-        None,
-        name,
-        &[table_type],
-        vec![expr.clone()],
-        &BUILTIN_FUNCTIONS,
-    )?;
+    let variant = check_function(None, name, &names, vec![expr.clone()], &BUILTIN_FUNCTIONS)?;
     if variant.data_type() == &to_type {
         return Ok(Some(variant));
     }

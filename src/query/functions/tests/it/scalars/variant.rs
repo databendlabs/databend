@@ -2753,10 +2753,8 @@ fn test_nested_to_variant() {
     };
     let func_ctx = FunctionContext::default();
     let call = |is_try: bool, table_type: &TableDataType, arg: Expr| {
-        let (name, param) = nested_to_variant_function(table_type, is_try)
-            .unwrap()
-            .unwrap();
-        check_function(None, name, &[param], vec![arg], &BUILTIN_FUNCTIONS)
+        let (name, names) = nested_to_variant_function(table_type, is_try).unwrap();
+        check_function(None, name, &names, vec![arg], &BUILTIN_FUNCTIONS)
     };
 
     // A constant argument, with the names of the type.
@@ -2794,6 +2792,39 @@ fn test_nested_to_variant() {
         ],
     };
     assert!(call(false, &unnamed, constant).is_err());
+
+    // Without a STRUCT there are no names to keep, and no function.
+    assert!(nested_to_variant_function(&TableDataType::Null, false).is_none());
+    for name in ["nested_to_variant", "try_nested_to_variant"] {
+        let null: Expr = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Null,
+            data_type: DataType::Null,
+        });
+        assert!(check_function(None, name, &[], vec![null], &BUILTIN_FUNCTIONS).is_err());
+    }
+
+    // A STRUCT nested 64 levels deep keeps the name of its innermost member.
+    let mut table_type = tuple(&["leaf"], vec![TableDataType::Number(
+        NumberDataType::Int32,
+    )]);
+    let mut scalar = Scalar::Tuple(vec![Scalar::Number(NumberScalar::Int32(7))]);
+    for level in 1..64 {
+        table_type = tuple(&[format!("l{level}").as_str()], vec![table_type]);
+        scalar = Scalar::Tuple(vec![scalar]);
+    }
+    let deep = Expr::Constant(Constant {
+        span: None,
+        scalar,
+        data_type: DataType::from(&table_type),
+    });
+    let expr = call(false, &table_type, deep).unwrap();
+    let Value::Scalar(Scalar::Variant(value)) = evaluator.run(&expr).unwrap() else {
+        panic!("expected a VARIANT scalar");
+    };
+    let json = jsonb::RawJsonb::new(&value).to_string();
+    assert!(json.starts_with(r#"{"l63":{"l62":"#), "{json}");
+    assert!(json.contains(r#"{"leaf":7}"#), "{json}");
 
     // A row that cannot be encoded fails the cast, and is NULL for the TRY one.
     let table_type = tuple(&["v"], vec![TableDataType::Variant]);

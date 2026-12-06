@@ -485,8 +485,12 @@ fn test_nested_column_to_variants_reports_bad_rows() {
     use databend_common_expression::types::variant::try_cast_nested_column_to_variants;
 
     // A VARIANT member whose bytes are not JSONB fails its row only.
+    // Row 0 has no bytes, row 1 is an array declaring one element it does not hold, row 2 a
+    // scalar header with length bits; row 3 is valid.
     let column = Column::Tuple(vec![VariantType::from_data(vec![
         vec![],
+        vec![0x80, 0x00, 0x00, 0x01],
+        vec![0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
         JSONB_NULL.to_vec(),
     ])]);
     let table_data_type = TableDataType::Tuple {
@@ -498,15 +502,30 @@ fn test_nested_column_to_variants_reports_bad_rows() {
         try_cast_nested_column_to_variants(&column, &table_data_type, &Tz::UTC, |row, _| {
             failed.push(row)
         });
-    assert_eq!(failed, vec![0]);
+    assert_eq!(failed, vec![0, 1, 2]);
     assert_eq!(encoded.index(0).unwrap(), JSONB_NULL);
     let mut expected = vec![];
     databend_common_expression::types::variant::try_cast_scalar_to_variant(
-        column.index(1).unwrap(),
+        column.index(3).unwrap(),
         &Tz::UTC,
         &mut expected,
         Some(&table_data_type),
     )
     .unwrap();
-    assert_eq!(encoded.index(1).unwrap(), expected.as_slice());
+    assert_eq!(encoded.index(3).unwrap(), expected.as_slice());
+
+    // The row-by-row encoder rejects the same rows.
+    for row in 0..3 {
+        let mut buf = vec![];
+        assert!(
+            databend_common_expression::types::variant::try_cast_scalar_to_variant(
+                column.index(row).unwrap(),
+                &Tz::UTC,
+                &mut buf,
+                Some(&table_data_type),
+            )
+            .is_err(),
+            "row {row}"
+        );
+    }
 }

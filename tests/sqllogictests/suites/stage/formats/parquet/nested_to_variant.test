@@ -21,6 +21,12 @@ select id, try_cast(t as variant), try_cast(l as variant) from nested_src order 
 2 NULL NULL
 3 {"a":null,"b":"b3"} []
 
+# A lambda parameter is not a table column: it is cast as before.
+query T
+select array_transform([[1, 2]], x -> x::variant)[1]::string;
+----
+[1,2]
+
 statement ok
 create or replace stage nested_to_variant_s;
 

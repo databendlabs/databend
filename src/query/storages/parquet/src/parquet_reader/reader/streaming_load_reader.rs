@@ -126,7 +126,7 @@ impl InmMemoryFile {
         let it =
             whole_file_reader.read_blocks_from_binary(self.file_data.clone(), &self.location)?;
         Ok(Box::new(it.into_iter().map(move |result_block| {
-            result_block.map(|block| project_eval.project(&block, &output_projection).unwrap())
+            result_block.and_then(|block| project_eval.project(&block, &output_projection))
         })))
     }
 }

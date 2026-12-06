@@ -715,13 +715,22 @@ impl NestedVariantWriter<'_> {
                 .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
                 .ok_or(jsonb::Error::InvalidJsonb)
         };
-        match word(0)? & JSONB_CONTAINER_HEADER_TYPE_MASK {
-            JSONB_ARRAY_CONTAINER_TAG | JSONB_OBJECT_CONTAINER_TAG => {
-                self.buf.extend_from_slice(raw);
-                return jentry(JSONB_CONTAINER_TAG, raw.len());
-            }
-            JSONB_SCALAR_CONTAINER_TAG => {}
+        // The checks `jsonb` makes on a header before a builder takes the value as a member.
+        let header = word(0)?;
+        let len = (header & JSONB_CONTAINER_HEADER_LEN_MASK) as usize;
+        let jentries_per_member = match header & JSONB_CONTAINER_HEADER_TYPE_MASK {
+            JSONB_SCALAR_CONTAINER_TAG if len == 0 => 0,
+            JSONB_ARRAY_CONTAINER_TAG => 1,
+            JSONB_OBJECT_CONTAINER_TAG => 2,
             _ => return Err(jsonb::Error::InvalidJsonb),
+        };
+        if jentries_per_member != 0 {
+            // The JEntries the header declares have to be there.
+            if (raw.len() - 4) / 4 / jentries_per_member < len {
+                return Err(jsonb::Error::InvalidJsonb);
+            }
+            self.buf.extend_from_slice(raw);
+            return jentry(JSONB_CONTAINER_TAG, raw.len());
         }
         let entry = word(4)?;
         if entry & JSONB_JENTRY_TYPE_MASK == JSONB_CONTAINER_TAG {

@@ -638,23 +638,24 @@ where A: super::TypeCheckAdapter
         let ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) = scalar else {
             return None;
         };
-        let column_entry = self.metadata.read().column(column.index).clone();
-        let ColumnEntry::BaseTableColumn(BaseTableColumn { data_type, .. }) = column_entry else {
+        // A lambda parameter is a column reference with no metadata entry.
+        let column_entry = self
+            .metadata
+            .read()
+            .columns()
+            .get(column.index.as_usize())
+            .cloned();
+        let Some(ColumnEntry::BaseTableColumn(BaseTableColumn { data_type, .. })) = column_entry
+        else {
             return None;
         };
-        let (func_name, table_type) = match nested_to_variant_function(&data_type, is_try) {
-            Ok(Some(function)) => function,
-            Ok(None) => return None,
-            Err(err) => return Some(Err(err)),
-        };
+        let (func_name, names) = nested_to_variant_function(&data_type, is_try)?;
         let return_type = if is_try || source_type.is_nullable() {
             DataType::Nullable(Box::new(DataType::Variant))
         } else {
             DataType::Variant
         };
-        let call = FunctionCall::new(span, func_name.to_string(), vec![table_type], vec![
-            scalar.clone(),
-        ]);
+        let call = FunctionCall::new(span, func_name.to_string(), names, vec![scalar.clone()]);
         Some(call.map(|call| Box::new((call.into(), return_type))))
     }
 

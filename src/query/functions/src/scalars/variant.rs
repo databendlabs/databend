@@ -41,6 +41,7 @@ use databend_common_expression::Value;
 use databend_common_expression::display::error_value;
 use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_expression::domain_evaluator;
+use databend_common_expression::infer_schema_type;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
@@ -2732,28 +2733,28 @@ fn try_cast_column_to_variants(
     builder.build()
 }
 
-/// The name and parameter of the function casting a nested value of `table_data_type` to
+/// The name and parameters of the function casting a nested value of `table_data_type` to
 /// VARIANT with its STRUCT member names, or `None` if the type holds no STRUCT.
 ///
-/// `nested_to_variant(<table type>)(x)` (`try_nested_to_variant` for TRY_CAST) is how a cast of
-/// a nested table column to VARIANT keeps the member names: the casts only see the positions.
-/// The table type travels as a JSON string parameter. A NULL value is a NULL VARIANT.
+/// `nested_to_variant(<names>)(x)` (`try_nested_to_variant` for TRY_CAST) is how a cast of a
+/// nested table column to VARIANT keeps the member names: the casts only see the positions.
+/// The parameters are the member names of every STRUCT of the type, in the order a depth-first
+/// walk meets them. A NULL value is a NULL VARIANT.
 pub fn nested_to_variant_function(
     table_data_type: &TableDataType,
     is_try: bool,
-) -> Result<Option<(&'static str, Scalar)>, ErrorCode> {
+) -> Option<(&'static str, Vec<Scalar>)> {
     if !table_type_contains_tuple(table_data_type) {
-        return Ok(None);
+        return None;
     }
-    let table_type = serde_json::to_string(table_data_type).map_err(|err| {
-        ErrorCode::Internal(format!("cannot serialize {table_data_type:?}: {err}"))
-    })?;
+    let mut names = vec![];
+    collect_tuple_names(table_data_type, &mut names);
     let name = if is_try {
         "try_nested_to_variant"
     } else {
         "nested_to_variant"
     };
-    Ok(Some((name, Scalar::String(table_type))))
+    Some((name, names))
 }
 
 fn table_type_contains_tuple(table_data_type: &TableDataType) -> bool {
@@ -2773,18 +2774,48 @@ fn table_type_contains_tuple(table_data_type: &TableDataType) -> bool {
     }
 }
 
-/// Whether every STRUCT in `table_data_type` has one name per member.
-fn tuples_are_well_formed(table_data_type: &TableDataType) -> bool {
+fn collect_tuple_names(table_data_type: &TableDataType, names: &mut Vec<Scalar>) {
     match table_data_type {
         TableDataType::Tuple {
             fields_name,
             fields_type,
         } => {
-            fields_name.len() == fields_type.len() && fields_type.iter().all(tuples_are_well_formed)
+            names.extend(fields_name.iter().cloned().map(Scalar::String));
+            for field_type in fields_type {
+                collect_tuple_names(field_type, names);
+            }
         }
         TableDataType::Nullable(inner)
         | TableDataType::Array(inner)
-        | TableDataType::Map(inner) => tuples_are_well_formed(inner),
+        | TableDataType::Map(inner) => collect_tuple_names(inner, names),
+        _ => {}
+    }
+}
+
+/// The inverse of [`collect_tuple_names`]: names the STRUCT members of `table_data_type` after
+/// `names`. Returns `false` if a name is missing or is not a string.
+fn apply_tuple_names<'a>(
+    table_data_type: &mut TableDataType,
+    names: &mut impl Iterator<Item = &'a Scalar>,
+) -> bool {
+    match table_data_type {
+        TableDataType::Tuple {
+            fields_name,
+            fields_type,
+        } => {
+            for field_name in fields_name.iter_mut() {
+                let Some(Scalar::String(name)) = names.next() else {
+                    return false;
+                };
+                field_name.clone_from(name);
+            }
+            fields_type
+                .iter_mut()
+                .all(|field_type| apply_tuple_names(field_type, names))
+        }
+        TableDataType::Nullable(inner)
+        | TableDataType::Array(inner)
+        | TableDataType::Map(inner) => apply_tuple_names(inner, names),
         _ => true,
     }
 }
@@ -2792,15 +2823,16 @@ fn tuples_are_well_formed(table_data_type: &TableDataType) -> bool {
 fn nested_to_variant(is_try: bool) -> FunctionFactory {
     FunctionFactory::Closure(Box::new(
         move |params: &[Scalar], args_type: &[DataType]| {
-            let ([Scalar::String(table_type)], [arg_type]) = (params, args_type) else {
+            let [arg_type] = args_type else {
                 return None;
             };
-            let table_data_type: TableDataType = serde_json::from_str(table_type).ok()?;
-            let table_data_type = table_data_type.remove_nullable();
-            // The parameter is a string anyone can write in SQL: it has to be a well-formed
-            // type, and the type of the argument.
-            if !tuples_are_well_formed(&table_data_type)
-                || DataType::from(&table_data_type) != arg_type.remove_nullable()
+            // The parameters can be written by hand in SQL: they have to name every STRUCT
+            // member of the argument, no more and no less.
+            let mut table_data_type = infer_schema_type(&arg_type.remove_nullable()).ok()?;
+            let mut names = params.iter();
+            if !table_type_contains_tuple(&table_data_type)
+                || !apply_tuple_names(&mut table_data_type, &mut names)
+                || names.next().is_some()
             {
                 return None;
             }
