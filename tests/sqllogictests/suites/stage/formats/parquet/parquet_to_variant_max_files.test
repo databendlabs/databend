@@ -1,0 +1,45 @@
+# COPY from (SELECT $1 FROM @stage) loads the files COPY selected: MAX_FILES caps a run, and a
+# file is not loaded again.
+
+statement ok
+create or replace stage variant_max_files_s;
+
+statement ok
+copy into @variant_max_files_s/a from (select 1 as c) file_format = (type = parquet);
+
+statement ok
+copy into @variant_max_files_s/b from (select 2 as c) file_format = (type = parquet);
+
+statement ok
+create or replace table variant_max_files_t(v variant);
+
+statement ok
+copy into variant_max_files_t from (select $1 from @variant_max_files_s) file_format = (type = parquet) max_files = 1;
+
+query I
+select count(*) from variant_max_files_t;
+----
+1
+
+statement ok
+copy into variant_max_files_t from (select $1 from @variant_max_files_s) file_format = (type = parquet) max_files = 1;
+
+query I
+select count(*) from variant_max_files_t;
+----
+2
+
+statement ok
+copy into variant_max_files_t from (select $1 from @variant_max_files_s) file_format = (type = parquet);
+
+query T
+select v from variant_max_files_t order by v['c']::int;
+----
+{"c":1}
+{"c":2}
+
+statement ok
+drop stage variant_max_files_s;
+
+statement ok
+drop table variant_max_files_t;
