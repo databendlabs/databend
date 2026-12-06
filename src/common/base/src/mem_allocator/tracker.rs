@@ -79,7 +79,7 @@ impl<T: Allocator> MetaTrackerAllocator<T> {
             return Err(AllocError);
         };
 
-        let address = Arc::into_raw(stat.clone()) as usize;
+        let address = MemStatBuffer::current().acquire_raw_ref(stat);
         Ok(Self::with_meta(allocated_ptr, layout, address))
     }
 
@@ -96,7 +96,7 @@ impl<T: Allocator> MetaTrackerAllocator<T> {
             return Err(AllocError);
         };
 
-        let address = Arc::into_raw(stat.clone()) as usize;
+        let address = MemStatBuffer::current().acquire_raw_ref(stat);
         Ok(Self::with_meta(allocated_ptr, layout, address))
     }
 
@@ -108,9 +108,10 @@ impl<T: Allocator> MetaTrackerAllocator<T> {
             return Some(adjusted_layout);
         }
 
-        let mem_stat = unsafe { Arc::from_raw(mem_stat_address as *const MemStat) };
-        MemStatBuffer::current().dealloc(&mem_stat, adjusted_layout.size() as i64);
-        unsafe { self.inner.deallocate(ptr, adjusted_layout) };
+        unsafe {
+            MemStatBuffer::current().dealloc_raw(mem_stat_address, adjusted_layout.size() as i64);
+            self.inner.deallocate(ptr, adjusted_layout);
+        }
         None
     }
 
@@ -132,7 +133,7 @@ impl<T: Allocator> MetaTrackerAllocator<T> {
             return Err(AllocError);
         };
 
-        let address = Arc::into_raw(stat.clone()) as usize;
+        let address = MemStatBuffer::current().acquire_raw_ref(stat);
         Ok(Self::with_meta(grow_ptr, new_layout, address))
     }
 
@@ -197,7 +198,7 @@ impl<T: Allocator> MetaTrackerAllocator<T> {
             return Err(AllocError);
         };
 
-        let address = Arc::into_raw(stat.clone()) as usize;
+        let address = MemStatBuffer::current().acquire_raw_ref(stat);
         Ok(Self::with_meta(grow_ptr, new_layout, address))
     }
 
@@ -279,8 +280,10 @@ impl<T: Allocator> MetaTrackerAllocator<T> {
             return Err(AllocError);
         };
 
-        let mem_stat = unsafe { Arc::from_raw(mem_stat_address as *const MemStat) };
-        MemStatBuffer::current().dealloc(&mem_stat, old_adjusted_layout.size() as i64);
+        unsafe {
+            MemStatBuffer::current()
+                .dealloc_raw(mem_stat_address, old_adjusted_layout.size() as i64);
+        }
         GlobalStatBuffer::current().force_alloc(new_layout.size() as i64);
         Ok(reduced_ptr)
     }

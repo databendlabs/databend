@@ -67,6 +67,16 @@ fn string_columns(table_schema: &TableSchema) -> HashSet<ColumnId> {
         .collect()
 }
 
+/// The column ids of the `Variant` and `Nullable(Variant)` leaf columns of `table_schema`.
+fn variant_columns(table_schema: &TableSchema) -> HashSet<ColumnId> {
+    table_schema
+        .leaf_fields()
+        .into_iter()
+        .filter(|field| field.data_type().remove_nullable() == TableDataType::Variant)
+        .map(|field| field.column_id())
+        .collect()
+}
+
 /// Parquet page size hard limit (~2GB). Arrow-rs 56.2.0+ errors if exceeded.
 pub(crate) const PARQUET_PAGE_SIZE_HARD_LIMIT: usize = i32::MAX as usize - (1 << 20);
 
@@ -192,6 +202,13 @@ pub fn build_parquet_writer_properties(
             .set_writer_version(WriterVersion::PARQUET_2_0)
             .set_dictionary_enabled(true)
             .set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT);
+        let variant_cols = variant_columns(table_schema);
+        for (column_id, components) in table_schema_arrow_leaf_paths(table_schema) {
+            if variant_cols.contains(&column_id) {
+                builder =
+                    builder.set_column_dictionary_enabled(ColumnPath::from(components), false);
+            }
+        }
         if let Some(cols_stats) = cols_stats {
             // Disable dictionary of columns that have high cardinality
             for (column_id, components) in table_schema_arrow_leaf_paths(table_schema) {
@@ -257,6 +274,11 @@ mod tests {
                 ],
             }),
             TableField::new("no_stats", TableDataType::String),
+            TableField::new("variant_col", TableDataType::Variant),
+            TableField::new(
+                "nullable_variant",
+                TableDataType::Nullable(Box::new(TableDataType::Variant)),
+            ),
         ])
     }
 
@@ -310,6 +332,14 @@ mod tests {
         assert!(
             props.dictionary_enabled(&column_paths[&column_id(&schema, "no_stats")]),
             "columns without NDV stats keep the default dictionary behavior"
+        );
+        assert!(
+            !props.dictionary_enabled(&column_paths[&column_id(&schema, "variant_col")]),
+            "VARIANT columns should disable dictionary encoding"
+        );
+        assert!(
+            !props.dictionary_enabled(&column_paths[&column_id(&schema, "nullable_variant")]),
+            "Nullable(VARIANT) columns should disable dictionary encoding"
         );
         for field in schema.leaf_fields() {
             assert_eq!(
