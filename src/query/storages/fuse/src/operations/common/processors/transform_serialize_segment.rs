@@ -164,7 +164,6 @@ impl<B: SegmentBuilder> TransformSerializeSegment<B> {
         output: Arc<OutputPort>,
         table: &FuseTable,
         thresholds: BlockThresholds,
-        _segment_builder: B,
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<Self> {
         let cluster_key_info = table.cluster_key_info();
@@ -247,23 +246,21 @@ pub fn new_serialize_segment_processor(
 ) -> Result<ProcessorPtr> {
     match table.segment_format {
         FuseSegmentFormat::Row => {
-            let processor = TransformSerializeSegment::new(
+            let processor = TransformSerializeSegment::<RowOrientedSegmentBuilder>::new(
                 input,
                 output,
                 table,
                 thresholds,
-                RowOrientedSegmentBuilder::default(),
                 table_meta_timestamps,
             )?;
             Ok(ProcessorPtr::create(Box::new(processor)))
         }
         FuseSegmentFormat::Column => {
-            let processor = TransformSerializeSegment::new(
+            let processor = TransformSerializeSegment::<ColumnOrientedSegmentBuilder>::new(
                 input,
                 output,
                 table,
                 thresholds,
-                ColumnOrientedSegmentBuilder::new(table.schema(), thresholds.block_per_segment),
                 table_meta_timestamps,
             )?;
             Ok(ProcessorPtr::create(Box::new(processor)))
