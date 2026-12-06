@@ -61,7 +61,7 @@ use crate::values::ScalarRef;
 use crate::with_vector_number_type;
 
 /// JSONB bytes representation of `null`.
-pub const JSONB_NULL: &[u8] = &[0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+pub const JSONB_NULL: &[u8] = &super::jsonb_writer::JSONB_NULL_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantType;
@@ -1179,7 +1179,7 @@ mod tests {
             None,
         );
         assert_matches_scalar_path(
-            &Column::String(StringColumn::from_slice(&["", "hello", "世界", "a\0b"])),
+            &Column::String(StringColumn::from_slice(["", "hello", "世界", "a\0b"])),
             None,
         );
         assert_matches_scalar_path(
@@ -1286,7 +1286,7 @@ mod tests {
     fn test_array_map_and_struct_match_scalar_path() {
         // Array<Nullable<String>> without TableDataType
         let inner = Column::Nullable(Box::new(NullableColumn::new(
-            Column::String(StringColumn::from_slice(&["b", "a", "c", "d"])),
+            Column::String(StringColumn::from_slice(["b", "a", "c", "d"])),
             Bitmap::from([true, false, true, true]),
         )));
         let arr = Column::Array(Box::new(ArrayColumn::new(
@@ -1296,7 +1296,7 @@ mod tests {
         assert_matches_scalar_path(&arr, None);
 
         // Map<String, Int64> with empty row, unsorted keys, and duplicate keys (last wins)
-        let keys = Column::String(StringColumn::from_slice(&["z", "a", "z", "m"]));
+        let keys = Column::String(StringColumn::from_slice(["z", "a", "z", "m"]));
         let vals = Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2, 3, 4])));
         let map = Column::Map(Box::new(ArrayColumn::new(
             Column::Tuple(vec![keys, vals]),
@@ -1306,7 +1306,7 @@ mod tests {
 
         // Map<Int64, String> (non-string keys, duplicate key)
         let ikeys = Column::Number(NumberColumn::Int64(Buffer::from(vec![10, 2, 10])));
-        let ivals = Column::String(StringColumn::from_slice(&["first", "two", "second"]));
+        let ivals = Column::String(StringColumn::from_slice(["first", "two", "second"]));
         let imap = Column::Map(Box::new(ArrayColumn::new(
             Column::Tuple(vec![ikeys, ivals]),
             Buffer::from(vec![0u64, 3]),
@@ -1315,7 +1315,7 @@ mod tests {
 
         // Map<Nullable<String>, Int64> with a null key in row 1 -> error in row 1, valid row 0 & 2
         let nkeys = Column::Nullable(Box::new(NullableColumn::new(
-            Column::String(StringColumn::from_slice(&["ok", "bad", "after"])),
+            Column::String(StringColumn::from_slice(["ok", "bad", "after"])),
             Bitmap::from([true, false, true]),
         )));
         let nvals = Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2, 3])));
@@ -1332,14 +1332,14 @@ mod tests {
         ]);
         let nested_map = Column::Map(Box::new(ArrayColumn::new(
             Column::Tuple(vec![
-                Column::String(StringColumn::from_slice(&["k2", "k1", "k3"])),
+                Column::String(StringColumn::from_slice(["k2", "k1", "k3"])),
                 inner_struct_col,
             ]),
             Buffer::from(vec![0u64, 2, 3]),
         )));
         let outer_struct = Column::Tuple(vec![
             Column::Nullable(Box::new(NullableColumn::new(
-                Column::String(StringColumn::from_slice(&["hello", "ignored"])),
+                Column::String(StringColumn::from_slice(["hello", "ignored"])),
                 Bitmap::from([true, false]),
             ))),
             nested_map,

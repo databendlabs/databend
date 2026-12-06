@@ -27,17 +27,70 @@ use crate::runtime::memory::stat_buffer_global::MEM_STAT_BUFFER_SIZE;
 #[thread_local]
 static mut MEM_STAT_BUFFER: MemStatBuffer = MemStatBuffer::empty(&GLOBAL_MEM_STAT);
 
-/// Upper bound on thread-local cached `Arc<MemStat>` strong references per thread.
+/// Upper bound on thread-local recycled `Arc<MemStat>` strong references.
+const MAX_CACHED_REFS: usize = 4096;
+
+/// Thread-local cache of the active query's `Arc<MemStat>` and recycled raw strong
+/// references (`Arc::into_raw`) returned by same-thread deallocations.
 ///
-/// Recycled from same-thread `dealloc_raw` calls and handed back to `acquire_raw_ref`
-/// without touching the shared `Arc<MemStat>` atomic reference count.
-const MAX_BORROWED_REFS: usize = 4096;
+/// Grouping `id`, `ptr`, `stat`, and `cached_refs` into one RAII owner keeps all
+/// invariants coupled:
+/// - `ptr == Arc::as_ptr(&stat) as usize` and `id == stat.id`.
+/// - `cached_refs` is the exact count of extra raw strong references to `stat`
+///   owned by this cache (in addition to `self.stat`).
+/// - `Drop` always drains `cached_refs` while `self.stat` still holds a strong
+///   reference, so draining can never drop `MemStat` mid-loop.
+struct CachedStat {
+    id: usize,
+    ptr: usize,
+    stat: Arc<MemStat>,
+    cached_refs: usize,
+}
+
+impl CachedStat {
+    fn new(stat: &Arc<MemStat>) -> Self {
+        Self {
+            id: stat.id,
+            ptr: Arc::as_ptr(stat) as usize,
+            stat: stat.clone(),
+            cached_refs: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn try_take_raw_ref(&mut self, ptr: usize) -> Option<usize> {
+        if self.ptr == ptr && self.cached_refs > 0 {
+            self.cached_refs -= 1;
+            Some(ptr)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn try_return_raw_ref(&mut self, ptr: usize) -> bool {
+        if self.ptr == ptr && self.cached_refs < MAX_CACHED_REFS {
+            self.cached_refs += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for CachedStat {
+    fn drop(&mut self) {
+        let count = std::mem::take(&mut self.cached_refs);
+        for _ in 0..count {
+            // Safety: each unit in `cached_refs` owns one raw strong reference from
+            // `Arc::into_raw`, and `self.stat` keeps `strong_count >= 1` throughout.
+            unsafe { drop(Arc::from_raw(self.ptr as *const MemStat)) };
+        }
+    }
+}
 
 pub struct MemStatBuffer {
-    pub(crate) cur_mem_stat_id: usize,
-    pub(crate) cur_mem_stat_ptr: usize,
-    pub(crate) cur_mem_stat: Option<Arc<MemStat>>,
-    pub(crate) borrowed_refs: usize,
+    cached: Option<CachedStat>,
     pub(crate) memory_usage: i64,
     // Whether to allow unlimited memory. Alloc memory will not panic if it is true.
     pub(crate) unlimited_flag: bool,
@@ -45,20 +98,11 @@ pub struct MemStatBuffer {
     destroyed_thread_local_macro: bool,
 }
 
-impl Drop for MemStatBuffer {
-    fn drop(&mut self) {
-        self.drain_borrowed_refs();
-    }
-}
-
 impl MemStatBuffer {
     pub const fn empty(global_mem_stat: &'static MemStat) -> MemStatBuffer {
         MemStatBuffer {
             global_mem_stat,
-            cur_mem_stat_id: 0,
-            cur_mem_stat_ptr: 0,
-            cur_mem_stat: None,
-            borrowed_refs: 0,
+            cached: None,
             memory_usage: 0,
             unlimited_flag: false,
             destroyed_thread_local_macro: false,
@@ -80,36 +124,31 @@ impl MemStatBuffer {
         self.memory_usage
     }
 
-    #[inline(never)]
-    fn drain_borrowed_refs(&mut self) {
-        let count = std::mem::take(&mut self.borrowed_refs);
-        if count > 0 {
-            let ptr = self.cur_mem_stat_ptr as *const MemStat;
-            // Safety: `self.cur_mem_stat` still holds a strong reference while draining,
-            // so none of these drops can reach strong_count == 0 or trigger `MemStat::drop`.
-            for _ in 0..count {
-                unsafe { drop(Arc::from_raw(ptr)) };
-            }
-        }
+    #[inline(always)]
+    fn is_cached(&self, id: usize) -> bool {
+        self.cached.as_ref().is_some_and(|c| c.id == id)
     }
 
-    /// Flushes accumulated `memory_usage` to the current `MemStat` while keeping
-    /// `cur_mem_stat` and `borrowed_refs` cached on this thread.
-    fn flush_current_usage<const FALLBACK: bool>(&mut self, alloc: i64) -> Result<(), OutOfLimit> {
+    /// Publishes accumulated `memory_usage` at a threshold boundary while keeping
+    /// `self.cached` (and its recycled refs) warm on this thread.
+    fn flush_usage<const FALLBACK: bool>(&mut self, alloc: i64) -> Result<(), OutOfLimit> {
         let memory_usage = std::mem::take(&mut self.memory_usage);
 
         if memory_usage == 0 {
             return Ok(());
         }
 
-        if let Some(mem_stat) = self.cur_mem_stat.as_ref() {
-            // Clone once per MEM_STAT_BUFFER_SIZE so `record_memory` is re-entrancy safe.
-            let mem_stat = mem_stat.clone();
-            return mem_stat.record_memory::<FALLBACK>(memory_usage, alloc);
+        match self.cached.as_ref() {
+            Some(cached) => {
+                // Clone once per MEM_STAT_BUFFER_SIZE so `self` is not borrowed across
+                // `record_memory` if it re-enters the allocator.
+                let stat = cached.stat.clone();
+                stat.record_memory::<FALLBACK>(memory_usage, alloc)
+            }
+            None => self
+                .global_mem_stat
+                .record_memory::<FALLBACK>(memory_usage, alloc),
         }
-
-        self.global_mem_stat
-            .record_memory::<FALLBACK>(memory_usage, alloc)
     }
 
     /// Returns a raw strong reference to `mem_stat` (`Arc::into_raw`), recycling a
@@ -117,18 +156,19 @@ impl MemStatBuffer {
     #[inline(always)]
     pub fn acquire_raw_ref(&mut self, mem_stat: &Arc<MemStat>) -> usize {
         let ptr = Arc::as_ptr(mem_stat) as usize;
-        if self.borrowed_refs > 0 && ptr == self.cur_mem_stat_ptr {
-            self.borrowed_refs -= 1;
-            return ptr;
+        if let Some(cached) = self.cached.as_mut()
+            && let Some(raw) = cached.try_take_raw_ref(ptr)
+        {
+            return raw;
         }
         Arc::into_raw(mem_stat.clone()) as usize
     }
 
     /// Records deallocation and takes ownership of one raw `Arc<MemStat>` reference
-    /// previously obtained from `acquire_raw_ref` / `Arc::into_raw`.
+    /// previously produced by `acquire_raw_ref` / `Arc::into_raw`.
     ///
-    /// On the common same-thread path, caches the reference in `borrowed_refs` instead
-    /// of performing an atomic `Arc::drop`.
+    /// On the common same-thread path, caches the reference instead of performing
+    /// an atomic `Arc::drop`.
     ///
     /// # Safety
     /// `mem_stat_address` must be a non-null raw pointer produced by `Arc::into_raw`
@@ -136,13 +176,12 @@ impl MemStatBuffer {
     #[inline(always)]
     pub unsafe fn dealloc_raw(&mut self, mem_stat_address: usize, memory_usage: i64) {
         if !self.destroyed_thread_local_macro
-            && mem_stat_address == self.cur_mem_stat_ptr
-            && self.borrowed_refs < MAX_BORROWED_REFS
+            && let Some(cached) = self.cached.as_mut()
+            && cached.try_return_raw_ref(mem_stat_address)
         {
-            self.borrowed_refs += 1;
             let delta = -memory_usage;
             if self.incr(delta) <= -MEM_STAT_BUFFER_SIZE {
-                let _ = self.flush_current_usage::<false>(delta);
+                let _ = self.flush_usage::<false>(delta);
             }
             return;
         }
@@ -151,20 +190,19 @@ impl MemStatBuffer {
         self.dealloc(&mem_stat, memory_usage);
     }
 
+    /// Publishes pending usage and detaches the cached `MemStat` (draining any
+    /// recycled references via `CachedStat::drop`).
     pub fn flush<const FALLBACK: bool>(&mut self, alloc: i64) -> Result<(), OutOfLimit> {
-        self.drain_borrowed_refs();
         let memory_usage = std::mem::take(&mut self.memory_usage);
-
-        self.cur_mem_stat_id = 0;
-        self.cur_mem_stat_ptr = 0;
-        let cur_mem_stat = self.cur_mem_stat.take();
+        // Detach before recording/dropping so any re-entrant allocation sees an empty buffer.
+        let cached = self.cached.take();
 
         if memory_usage == 0 {
             return Ok(());
         }
 
-        if let Some(mem_stat) = cur_mem_stat {
-            return mem_stat.record_memory::<FALLBACK>(memory_usage, alloc);
+        if let Some(cached) = cached {
+            return cached.stat.record_memory::<FALLBACK>(memory_usage, alloc);
         }
 
         self.global_mem_stat
@@ -180,7 +218,7 @@ impl MemStatBuffer {
             return Ok(());
         }
 
-        if mem_stat.id != self.cur_mem_stat_id {
+        if !self.is_cached(mem_stat.id) {
             if let Err(out_of_limit) = self.flush::<false>(0)
                 && !std::thread::panicking()
                 && !self.unlimited_flag
@@ -190,23 +228,21 @@ impl MemStatBuffer {
                 return Err(AllocError);
             }
 
-            self.cur_mem_stat_ptr = Arc::as_ptr(mem_stat) as usize;
-            self.cur_mem_stat = Some(mem_stat.clone());
-            self.cur_mem_stat_id = mem_stat.id;
+            self.cached = Some(CachedStat::new(mem_stat));
         }
 
         if self.incr(usage) >= MEM_STAT_BUFFER_SIZE {
             let alloc = usage;
             match !std::thread::panicking() && !self.unlimited_flag {
                 true => {
-                    if let Err(out_of_limit) = self.flush_current_usage::<true>(alloc) {
+                    if let Err(out_of_limit) = self.flush_usage::<true>(alloc) {
                         let _guard = LimitMemGuard::enter_unlimited();
                         ThreadTracker::replace_error_message(Some(format!("{:?}", out_of_limit)));
                         return Err(AllocError);
                     }
                 }
                 false => {
-                    let _ = self.flush_current_usage::<false>(0);
+                    let _ = self.flush_usage::<false>(0);
                 }
             };
         }
@@ -223,17 +259,14 @@ impl MemStatBuffer {
             return;
         }
 
-        if mem_stat.id != self.cur_mem_stat_id {
+        if !self.is_cached(mem_stat.id) {
             let _ = self.flush::<false>(0);
-
-            self.cur_mem_stat_ptr = Arc::as_ptr(mem_stat) as usize;
-            self.cur_mem_stat = Some(mem_stat.clone());
-            self.cur_mem_stat_id = mem_stat.id;
+            self.cached = Some(CachedStat::new(mem_stat));
         }
 
         if self.incr(memory_usage) >= MEM_STAT_BUFFER_SIZE {
             let alloc = memory_usage;
-            let _ = self.flush_current_usage::<false>(alloc);
+            let _ = self.flush_usage::<false>(alloc);
         }
     }
 
@@ -252,22 +285,19 @@ impl MemStatBuffer {
             Arc::as_ptr(mem_stat) as usize
         );
 
-        if mem_stat.id != self.cur_mem_stat_id {
+        if !self.is_cached(mem_stat.id) {
             if Arc::strong_count(mem_stat) == 1 {
                 let _ = mem_stat.record_memory::<false>(memory_usage, memory_usage);
                 return;
             }
 
             let _ = self.flush::<false>(0);
-
-            self.cur_mem_stat_ptr = Arc::as_ptr(mem_stat) as usize;
-            self.cur_mem_stat = Some(mem_stat.clone());
-            self.cur_mem_stat_id = mem_stat.id;
+            self.cached = Some(CachedStat::new(mem_stat));
         }
 
         if self.incr(memory_usage) <= -MEM_STAT_BUFFER_SIZE {
             let alloc = memory_usage;
-            let _ = self.flush_current_usage::<false>(alloc);
+            let _ = self.flush_usage::<false>(alloc);
         } else if Arc::strong_count(mem_stat) == 1 {
             let alloc = memory_usage;
             let _ = self.flush::<false>(alloc);
@@ -330,6 +360,7 @@ impl MemStatBuffer {
 #[cfg(test)]
 mod tests {
     use std::alloc::AllocError;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     use crate::runtime::GLOBAL_QUERIES_MANAGER;
@@ -337,6 +368,7 @@ mod tests {
     use crate::runtime::MemStat;
     use crate::runtime::memory::mem_stat::ParentMemStat;
     use crate::runtime::memory::stat_buffer_global::MEM_STAT_BUFFER_SIZE;
+    use crate::runtime::memory::stat_buffer_mem_stat::MAX_CACHED_REFS;
     use crate::runtime::memory::stat_buffer_mem_stat::MemStatBuffer;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -505,7 +537,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn test_borrowed_refs_recycle_and_drain() -> Result<(), AllocError> {
+    async fn test_cached_refs_recycle_and_drain() -> Result<(), AllocError> {
         static TEST_GLOBAL: MemStat = MemStat::global(&GLOBAL_QUERIES_MANAGER);
 
         let mut buffer = MemStatBuffer::empty(&TEST_GLOBAL);
@@ -515,32 +547,234 @@ mod tests {
             ParentMemStat::StaticRef(&TEST_GLOBAL),
         );
 
-        assert_eq!(std::sync::Arc::strong_count(&mem_stat), 1);
+        assert_eq!(Arc::strong_count(&mem_stat), 1);
 
-        // First allocation caches `cur_mem_stat` (+1) and takes one raw ref (+1) => 3.
+        // First allocation caches `mem_stat` (+1) and takes one raw ref (+1) => 3.
         buffer.alloc(&mem_stat, 1024)?;
         let raw1 = buffer.acquire_raw_ref(&mem_stat);
-        assert_eq!(std::sync::Arc::strong_count(&mem_stat), 3);
+        assert_eq!(Arc::strong_count(&mem_stat), 3);
 
-        // Same-thread dealloc_raw recycles the ref into `borrowed_refs` without dropping Arc.
+        // Same-thread dealloc_raw recycles the ref without dropping Arc.
         unsafe { buffer.dealloc_raw(raw1, 1024) };
-        assert_eq!(buffer.borrowed_refs, 1);
-        assert_eq!(std::sync::Arc::strong_count(&mem_stat), 3);
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
+        assert_eq!(Arc::strong_count(&mem_stat), 3);
 
         // Next acquire_raw_ref reuses the cached ref without increasing strong_count.
         buffer.alloc(&mem_stat, 1024)?;
         let raw2 = buffer.acquire_raw_ref(&mem_stat);
         assert_eq!(raw1, raw2);
-        assert_eq!(buffer.borrowed_refs, 0);
-        assert_eq!(std::sync::Arc::strong_count(&mem_stat), 3);
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 0);
+        assert_eq!(Arc::strong_count(&mem_stat), 3);
 
-        // Recycle again, then flush_and_detach must release both cached ref and `cur_mem_stat`.
+        // Recycle again, then flush_and_detach releases both cached ref and owner.
         unsafe { buffer.dealloc_raw(raw2, 1024) };
-        assert_eq!(buffer.borrowed_refs, 1);
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
         buffer.flush_and_detach();
-        assert_eq!(buffer.borrowed_refs, 0);
-        assert_eq!(std::sync::Arc::strong_count(&mem_stat), 1);
+        assert!(buffer.cached.is_none());
+        assert_eq!(Arc::strong_count(&mem_stat), 1);
         assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_cached_refs_cap_overflow() -> Result<(), AllocError> {
+        static TEST_GLOBAL: MemStat = MemStat::global(&GLOBAL_QUERIES_MANAGER);
+
+        let mut buffer = MemStatBuffer::empty(&TEST_GLOBAL);
+        let mem_stat = MemStat::create_child(
+            Some(String::from("cap")),
+            0,
+            ParentMemStat::StaticRef(&TEST_GLOBAL),
+        );
+
+        let total = MAX_CACHED_REFS + 100;
+        let mut raws = Vec::with_capacity(total);
+        for _ in 0..total {
+            buffer.alloc(&mem_stat, 512)?;
+            raws.push(buffer.acquire_raw_ref(&mem_stat));
+        }
+        assert_eq!(Arc::strong_count(&mem_stat), 2 + total);
+
+        for raw in raws {
+            unsafe { buffer.dealloc_raw(raw, 512) };
+        }
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, MAX_CACHED_REFS);
+        assert_eq!(Arc::strong_count(&mem_stat), 2 + MAX_CACHED_REFS);
+
+        buffer.flush_and_detach();
+        assert_eq!(Arc::strong_count(&mem_stat), 1);
+        assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
+        assert_eq!(TEST_GLOBAL.used.load(Ordering::Relaxed), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_cached_refs_drained_on_stat_switch() -> Result<(), AllocError> {
+        static TEST_GLOBAL: MemStat = MemStat::global(&GLOBAL_QUERIES_MANAGER);
+
+        let mut buffer = MemStatBuffer::empty(&TEST_GLOBAL);
+        let stat_a = MemStat::create_child(
+            Some(String::from("a")),
+            0,
+            ParentMemStat::StaticRef(&TEST_GLOBAL),
+        );
+        let stat_b = MemStat::create_child(
+            Some(String::from("b")),
+            0,
+            ParentMemStat::StaticRef(&TEST_GLOBAL),
+        );
+
+        buffer.alloc(&stat_a, 2048)?;
+        let raw_a1 = buffer.acquire_raw_ref(&stat_a);
+        buffer.alloc(&stat_a, 1024)?;
+        let raw_a2 = buffer.acquire_raw_ref(&stat_a);
+        unsafe { buffer.dealloc_raw(raw_a1, 2048) };
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
+
+        // Switching to stat_b must drain stat_a's cached refs and flush its remaining 1024B.
+        buffer.alloc(&stat_b, 512)?;
+        let raw_b = buffer.acquire_raw_ref(&stat_b);
+        assert_eq!(stat_a.used.load(Ordering::Relaxed), 1024);
+        // Only caller + live raw_a2 remain on stat_a.
+        assert_eq!(Arc::strong_count(&stat_a), 2);
+
+        // Freeing raw_a2 switches back to stat_a, flushing stat_b's 512B.
+        unsafe { buffer.dealloc_raw(raw_a2, 1024) };
+        assert_eq!(stat_b.used.load(Ordering::Relaxed), 512);
+        unsafe { buffer.dealloc_raw(raw_b, 512) };
+
+        buffer.flush_and_detach();
+        assert_eq!(stat_a.used.load(Ordering::Relaxed), 0);
+        assert_eq!(stat_b.used.load(Ordering::Relaxed), 0);
+        assert_eq!(TEST_GLOBAL.used.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&stat_a), 1);
+        assert_eq!(Arc::strong_count(&stat_b), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_threshold_flush_preserves_cached_refs() -> Result<(), AllocError> {
+        static TEST_GLOBAL: MemStat = MemStat::global(&GLOBAL_QUERIES_MANAGER);
+
+        let mut buffer = MemStatBuffer::empty(&TEST_GLOBAL);
+        let mem_stat = MemStat::create_child(
+            Some(String::from("threshold")),
+            0,
+            ParentMemStat::StaticRef(&TEST_GLOBAL),
+        );
+
+        // Seed 2 cached refs.
+        buffer.alloc(&mem_stat, 1024)?;
+        let r1 = buffer.acquire_raw_ref(&mem_stat);
+        buffer.alloc(&mem_stat, 1024)?;
+        let r2 = buffer.acquire_raw_ref(&mem_stat);
+        unsafe {
+            buffer.dealloc_raw(r1, 1024);
+            buffer.dealloc_raw(r2, 1024);
+        }
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 2);
+
+        // Crossing +MEM_STAT_BUFFER_SIZE flushes usage while keeping cached_refs intact.
+        buffer.alloc(&mem_stat, MEM_STAT_BUFFER_SIZE)?;
+        let big = buffer.acquire_raw_ref(&mem_stat);
+        assert_eq!(mem_stat.used.load(Ordering::Relaxed), MEM_STAT_BUFFER_SIZE);
+        assert_eq!(
+            TEST_GLOBAL.used.load(Ordering::Relaxed),
+            MEM_STAT_BUFFER_SIZE
+        );
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
+
+        // Crossing -MEM_STAT_BUFFER_SIZE flushes negative delta while keeping cached_refs intact.
+        unsafe { buffer.dealloc_raw(big, MEM_STAT_BUFFER_SIZE) };
+        assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
+        assert_eq!(TEST_GLOBAL.used.load(Ordering::Relaxed), 0);
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 2);
+
+        buffer.flush_and_detach();
+        assert_eq!(Arc::strong_count(&mem_stat), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_mark_destroyed_and_drop_drain_cached_refs() -> Result<(), AllocError> {
+        static TEST_GLOBAL: MemStat = MemStat::global(&GLOBAL_QUERIES_MANAGER);
+
+        let mem_stat = MemStat::create_child(
+            Some(String::from("drop")),
+            0,
+            ParentMemStat::StaticRef(&TEST_GLOBAL),
+        );
+
+        // Dropping MemStatBuffer directly must drain cached refs via CachedStat::drop.
+        {
+            let mut buffer = MemStatBuffer::empty(&TEST_GLOBAL);
+            buffer.alloc(&mem_stat, 1024)?;
+            let raw = buffer.acquire_raw_ref(&mem_stat);
+            unsafe { buffer.dealloc_raw(raw, 1024) };
+            assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
+            assert_eq!(Arc::strong_count(&mem_stat), 3);
+        }
+        assert_eq!(Arc::strong_count(&mem_stat), 1);
+
+        // mark_destroyed flushes usage, drains refs, and bypasses cache afterwards.
+        let mut buffer = MemStatBuffer::empty(&TEST_GLOBAL);
+        buffer.alloc(&mem_stat, 1024)?;
+        let raw = buffer.acquire_raw_ref(&mem_stat);
+        buffer.alloc(&mem_stat, 512)?;
+        let raw_live = buffer.acquire_raw_ref(&mem_stat);
+        unsafe { buffer.dealloc_raw(raw, 1024) };
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
+
+        buffer.mark_destroyed();
+        assert!(buffer.cached.is_none());
+        assert_eq!(mem_stat.used.load(Ordering::Relaxed), 512);
+        // Only caller + raw_live remain.
+        assert_eq!(Arc::strong_count(&mem_stat), 2);
+
+        unsafe { buffer.dealloc_raw(raw_live, 512) };
+        assert!(buffer.cached.is_none());
+        assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&mem_stat), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_oom_limit_does_not_leak_cached_refs() -> Result<(), AllocError> {
+        static TEST_GLOBAL: MemStat = MemStat::global(&GLOBAL_QUERIES_MANAGER);
+
+        let mut buffer = MemStatBuffer::empty(&TEST_GLOBAL);
+        let mem_stat = MemStat::create_child(
+            Some(String::from("oom")),
+            0,
+            ParentMemStat::StaticRef(&TEST_GLOBAL),
+        );
+        // `set_limit` clamps to MINIMUM_MEMORY_LIMIT (256 MiB).
+        mem_stat.set_limit(1, false);
+        let limit = mem_stat.get_limit();
+        assert!(limit > 0);
+
+        // Seed 1 cached ref.
+        buffer.alloc(&mem_stat, 1024)?;
+        let raw = buffer.acquire_raw_ref(&mem_stat);
+        unsafe { buffer.dealloc_raw(raw, 1024) };
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
+
+        // Exceeding the limit must fail without leaking cached refs.
+        assert!(
+            buffer
+                .alloc(&mem_stat, limit + MEM_STAT_BUFFER_SIZE)
+                .is_err()
+        );
+        assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
+
+        buffer.flush_and_detach();
+        assert!(buffer.cached.is_none());
+        assert_eq!(Arc::strong_count(&mem_stat), 1);
 
         Ok(())
     }

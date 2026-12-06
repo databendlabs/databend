@@ -30,21 +30,21 @@ use jsonb::OwnedJsonb;
 use jsonb::RawJsonb;
 
 // Container header tags (top 3 bits).
-pub const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
-pub const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
-pub const SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
-pub const CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
-pub const CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
+const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
+const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+const SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
+const CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
+const CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
 
 // JEntry type tags (bits 28..31) and 28-bit length mask.
-pub const NULL_JENTRY: u32 = 0x0000_0000;
-pub const STRING_TAG: u32 = 0x1000_0000;
-pub const NUMBER_TAG: u32 = 0x2000_0000;
-pub const FALSE_JENTRY: u32 = 0x3000_0000;
-pub const TRUE_JENTRY: u32 = 0x4000_0000;
-pub const CONTAINER_TAG: u32 = 0x5000_0000;
-pub const EXTENSION_TAG: u32 = 0x6000_0000;
-pub const JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
+const NULL_JENTRY: u32 = 0x0000_0000;
+const STRING_TAG: u32 = 0x1000_0000;
+const NUMBER_TAG: u32 = 0x2000_0000;
+const FALSE_JENTRY: u32 = 0x3000_0000;
+const TRUE_JENTRY: u32 = 0x4000_0000;
+const CONTAINER_TAG: u32 = 0x5000_0000;
+const EXTENSION_TAG: u32 = 0x6000_0000;
+const JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
 
 // Number payload type tags (matching jsonb::core::databend::constants).
 const NUMBER_ZERO: u8 = 0x00;
@@ -65,7 +65,7 @@ const EXTENSION_INTERVAL: u8 = 0x40;
 const EXTENSION_TIMESTAMP_NTZ: u8 = 0x50;
 
 /// Maximum container nesting depth, matching `jsonb::constants::MAX_NESTING_DEPTH`.
-pub const MAX_NESTING_DEPTH: usize = 512;
+const MAX_NESTING_DEPTH: usize = 512;
 
 /// Pre-encoded JSONB bytes for top-level scalar `null`.
 pub const JSONB_NULL_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -137,7 +137,7 @@ pub fn enter_depth(depth: usize) -> Result<usize, Error> {
 }
 
 #[inline]
-pub fn jentry(tag: u32, len: usize) -> Result<u32, Error> {
+fn jentry(tag: u32, len: usize) -> Result<u32, Error> {
     u32::try_from(len)
         .ok()
         .filter(|len| *len <= JENTRY_LEN_MASK)

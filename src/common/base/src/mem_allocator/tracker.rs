@@ -1416,4 +1416,95 @@ mod tests {
 
         with_mock_env(test_function, DefaultAllocator::default(), global_mem_stat);
     }
+
+    #[test]
+    fn test_multithread_refcache_and_cross_thread_dealloc() {
+        let global_mem_stat = Arc::new(MemStat::global(&GLOBAL_QUERIES_MANAGER));
+
+        let test_function = {
+            let global_mem_stat = global_mem_stat.clone();
+            move |mem_stat: Arc<MemStat>, allocator: Arc<dyn Allocator + Send + Sync + 'static>| {
+                const THREADS: usize = 8;
+                const ITERS: usize = 2000;
+
+                let (tx, rx) = std::sync::mpsc::channel::<(usize, Layout)>();
+                let mut handles = Vec::with_capacity(THREADS);
+
+                for tid in 0..THREADS {
+                    let stat = mem_stat.clone();
+                    let alloc = allocator.clone();
+                    let global = global_mem_stat.clone();
+                    let tx = tx.clone();
+
+                    handles.push(Thread::spawn(move || {
+                        let mut tracking_payload = ThreadTracker::new_tracking_payload();
+                        tracking_payload.mem_stat = Some(stat);
+                        let _guard = ThreadTracker::tracking(tracking_payload);
+                        let _mem_stat_guard = MemStatBuffer::mock(global.clone());
+                        let _global_stat_guard = GlobalStatBuffer::mock(global);
+
+                        for i in 0..ITERS {
+                            // Exercise same-thread recycle above 512B threshold.
+                            let layout =
+                                Layout::from_size_align(512 + ((i + tid) % 8) * 256, 8).unwrap();
+                            let ptr = alloc.allocate(layout).unwrap();
+                            if i % 16 == 0 {
+                                // Hand off to another thread to exercise cross-thread dealloc_raw.
+                                tx.send((ptr.as_non_null_ptr().as_ptr() as usize, layout))
+                                    .unwrap();
+                            } else if i % 7 == 0 {
+                                // Exercise grow and shrink across the 512B threshold.
+                                let bigger =
+                                    Layout::from_size_align(layout.size() + 512, 8).unwrap();
+                                let grown = unsafe {
+                                    alloc.grow(ptr.as_non_null_ptr(), layout, bigger).unwrap()
+                                };
+                                let small = Layout::from_size_align(256, 8).unwrap();
+                                let shrunk = unsafe {
+                                    alloc
+                                        .shrink(grown.as_non_null_ptr(), bigger, small)
+                                        .unwrap()
+                                };
+                                unsafe { alloc.deallocate(shrunk.as_non_null_ptr(), small) };
+                            } else {
+                                unsafe { alloc.deallocate(ptr.as_non_null_ptr(), layout) };
+                            }
+                        }
+
+                        // Small -> large cross-threshold grow then dealloc.
+                        let small = Layout::from_size_align(128, 8).unwrap();
+                        let large = Layout::from_size_align(1024, 8).unwrap();
+                        let p = alloc.allocate(small).unwrap();
+                        let p = unsafe { alloc.grow(p.as_non_null_ptr(), small, large).unwrap() };
+                        unsafe { alloc.deallocate(p.as_non_null_ptr(), large) };
+
+                        MemStatBuffer::current().flush_and_detach();
+                        let _ = GlobalStatBuffer::current().flush::<false>(0);
+                    }));
+                }
+                drop(tx);
+
+                // Drain cross-thread deallocations on the parent thread.
+                for (addr, layout) in rx {
+                    unsafe {
+                        allocator.deallocate(NonNull::new_unchecked(addr as *mut u8), layout);
+                    }
+                }
+
+                for h in handles {
+                    h.join().expect("worker thread panicked");
+                }
+
+                MemStatBuffer::current().flush_and_detach();
+                let _ = GlobalStatBuffer::current().flush::<false>(0);
+
+                assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
+                assert_eq!(global_mem_stat.used.load(Ordering::Relaxed), 0);
+                // Only `mem_stat` + parent `ThreadTracker` payload remain (no leaked refs).
+                assert_eq!(Arc::strong_count(&mem_stat), 2);
+            }
+        };
+
+        with_mock_env(test_function, DefaultAllocator::default(), global_mem_stat);
+    }
 }
