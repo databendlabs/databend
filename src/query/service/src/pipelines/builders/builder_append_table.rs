@@ -42,6 +42,7 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::sorts::SortedBlockIterator;
@@ -54,6 +55,7 @@ use parking_lot::RwLock;
 
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::builders::SortPipelineBuilder;
+use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 
@@ -320,11 +322,13 @@ struct TransformBoundedMergeSort {
     block_size: usize,
     bucket_flush_bytes: usize,
     max_buffer_bytes: usize,
+    memory_settings: MemorySettings,
     enable_fixed_rows: bool,
     enable_loser_tree: bool,
 
     buckets: HashMap<Vec<Scalar>, PartitionSortBucket>,
     drain_order: Vec<Vec<Scalar>>,
+    ready_bucket_count: usize,
     total_buffered_bytes: usize,
     next_seq: u64,
     pending_input: Option<DataBlock>,
@@ -344,6 +348,7 @@ impl TransformBoundedMergeSort {
         block_size: usize,
         bucket_flush_bytes: usize,
         max_buffer_bytes: usize,
+        memory_settings: MemorySettings,
         enable_fixed_rows: bool,
         enable_loser_tree: bool,
     ) -> ProcessorPtr {
@@ -358,10 +363,12 @@ impl TransformBoundedMergeSort {
             block_size: block_size.max(1),
             bucket_flush_bytes: bucket_flush_bytes.clamp(1, max_buffer_bytes),
             max_buffer_bytes,
+            memory_settings,
             enable_fixed_rows,
             enable_loser_tree,
             buckets: HashMap::new(),
             drain_order: Vec::new(),
+            ready_bucket_count: 0,
             total_buffered_bytes: 0,
             next_seq: 0,
             pending_input: None,
@@ -371,9 +378,12 @@ impl TransformBoundedMergeSort {
     }
 
     fn push_partition_block(&mut self, key: Vec<Scalar>, block: DataBlock) {
-        // Charge a minimum per-block overhead so constant/NULL blocks with memory_size() == 0
-        // cannot accumulate unboundedly in `Vec<DataBlock>`.
-        let bytes = block.memory_size().max(MIN_BUFFERED_BLOCK_BYTES);
+        // Charge both a minimum per-block overhead and per-row sort-key allowance so
+        // constant/NULL blocks with memory_size() == 0 cannot accumulate unbounded rows.
+        let bytes = block
+            .memory_size()
+            .max(block.num_rows().saturating_mul(8))
+            .max(MIN_BUFFERED_BLOCK_BYTES);
         self.total_buffered_bytes = self.total_buffered_bytes.saturating_add(bytes);
         let next_seq = &mut self.next_seq;
         let bucket = self.buckets.entry(key).or_insert_with(|| {
@@ -385,7 +395,11 @@ impl TransformBoundedMergeSort {
                 seq,
             }
         });
+        let was_ready = bucket.bytes >= self.bucket_flush_bytes;
         bucket.bytes = bucket.bytes.saturating_add(bytes);
+        if !was_ready && bucket.bytes >= self.bucket_flush_bytes {
+            self.ready_bucket_count += 1;
+        }
         bucket.blocks.push(block);
     }
 
@@ -437,25 +451,35 @@ impl TransformBoundedMergeSort {
 
     /// Picks a partition bucket to flush while input is still open:
     /// 1) any single partition reaching `bucket_flush_bytes` (~1 full block), or
-    /// 2) the largest buffered partition once lane total reaches `max_buffer_bytes`.
+    /// 2) the largest buffered partition once lane total reaches `max_buffer_bytes`
+    ///    or live memory pressure (`MemorySettings::check_spill()`) triggers.
+    ///
+    /// Fast-paths to `None` in O(1) when neither condition holds.
     fn take_flushable_bucket(&mut self) -> Option<Vec<DataBlock>> {
-        let key = self
-            .buckets
-            .iter()
-            .filter(|(_, b)| b.bytes >= self.bucket_flush_bytes)
-            .max_by_key(|(_, b)| (b.bytes, Reverse(b.seq)))
-            .or_else(|| {
-                (self.total_buffered_bytes >= self.max_buffer_bytes)
-                    .then(|| {
-                        self.buckets
-                            .iter()
-                            .max_by_key(|(_, b)| (b.bytes, Reverse(b.seq)))
-                    })
-                    .flatten()
-            })
-            .map(|(k, _)| k.clone())?;
+        if self.buckets.is_empty()
+            || (self.ready_bucket_count == 0
+                && self.total_buffered_bytes < self.max_buffer_bytes
+                && !self.memory_settings.check_spill())
+        {
+            return None;
+        }
+        let key = if self.ready_bucket_count > 0 {
+            self.buckets
+                .iter()
+                .filter(|(_, b)| b.bytes >= self.bucket_flush_bytes)
+                .max_by_key(|(_, b)| (b.bytes, Reverse(b.seq)))
+                .map(|(k, _)| k.clone())
+        } else {
+            self.buckets
+                .iter()
+                .max_by_key(|(_, b)| (b.bytes, Reverse(b.seq)))
+                .map(|(k, _)| k.clone())
+        }?;
         let bucket = self.buckets.remove(&key)?;
         self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(bucket.bytes);
+        if bucket.bytes >= self.bucket_flush_bytes {
+            self.ready_bucket_count = self.ready_bucket_count.saturating_sub(1);
+        }
         Some(bucket.blocks)
     }
 
@@ -473,6 +497,9 @@ impl TransformBoundedMergeSort {
         while let Some(key) = self.drain_order.pop() {
             if let Some(bucket) = self.buckets.remove(&key) {
                 self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(bucket.bytes);
+                if bucket.bytes >= self.bucket_flush_bytes {
+                    self.ready_bucket_count = self.ready_bucket_count.saturating_sub(1);
+                }
                 return Some(bucket.blocks);
             }
         }
@@ -584,11 +611,6 @@ impl Processor for TransformBoundedMergeSort {
             return Ok(Event::Sync);
         }
 
-        if let Some(blocks) = self.take_flushable_bucket() {
-            self.pending_flush = PendingFlush::Ready(blocks);
-            return Ok(Event::Sync);
-        }
-
         if self.input.is_finished() {
             if let Some(blocks) = self.take_oldest_bucket() {
                 self.pending_flush = PendingFlush::Ready(blocks);
@@ -596,6 +618,11 @@ impl Processor for TransformBoundedMergeSort {
             }
             self.output.finish();
             return Ok(Event::Finished);
+        }
+
+        if let Some(blocks) = self.take_flushable_bucket() {
+            self.pending_flush = PendingFlush::Ready(blocks);
+            return Ok(Event::Sync);
         }
 
         if self.input.has_data() {
@@ -816,6 +843,7 @@ impl PipelineBuilder {
         if let Some((bucket_flush_bytes, lane_buffer_bytes)) = effective_mem.and_then(|mem| {
             compute_lane_sort_budget(mem, max_threads, &block_thresholds, has_linear_cluster)
         }) {
+            let memory_settings = MemorySettings::from_sort_settings(&ctx)?;
             let sort_desc_arc: Arc<[SortColumnDescription]> = sort_desc.clone().into();
             pipeline.add_transformer(|| {
                 TransformSortPartial::new(LimitType::None, sort_desc_arc.clone())
@@ -831,6 +859,7 @@ impl PipelineBuilder {
                     merge_block_rows,
                     bucket_flush_bytes,
                     lane_buffer_bytes,
+                    memory_settings.clone(),
                     enable_fixed_rows,
                     enable_loser_tree,
                 ))
@@ -979,10 +1008,12 @@ mod tests {
             block_size,
             bucket_flush_bytes,
             max_buffer_bytes,
+            memory_settings: MemorySettings::builder().with_workload_group(false).build(),
             enable_fixed_rows: true,
             enable_loser_tree: true,
             buckets: HashMap::new(),
             drain_order: Vec::new(),
+            ready_bucket_count: 0,
             total_buffered_bytes: 0,
             next_seq: 0,
             pending_input: None,
@@ -1340,10 +1371,12 @@ mod tests {
             block_size: 4,
             bucket_flush_bytes: MIN_BUFFERED_BLOCK_BYTES * 3,
             max_buffer_bytes: MIN_BUFFERED_BLOCK_BYTES * 3,
+            memory_settings: MemorySettings::builder().with_workload_group(false).build(),
             enable_fixed_rows: true,
             enable_loser_tree: true,
             buckets: HashMap::new(),
             drain_order: Vec::new(),
+            ready_bucket_count: 0,
             total_buffered_bytes: 0,
             next_seq: 0,
             pending_input: None,
@@ -1530,10 +1563,12 @@ mod tests {
             block_size: 8,
             bucket_flush_bytes: 1024 * 1024,
             max_buffer_bytes: 1024 * 1024,
+            memory_settings: MemorySettings::builder().with_workload_group(false).build(),
             enable_fixed_rows: true,
             enable_loser_tree: true,
             buckets: HashMap::new(),
             drain_order: Vec::new(),
+            ready_bucket_count: 0,
             total_buffered_bytes: 0,
             next_seq: 0,
             pending_input: None,
@@ -1579,6 +1614,84 @@ mod tests {
         }
         assert_eq!(non_null_part_c, vec![5, 15]);
         assert_eq!(null_part_c, vec![1, 2, 8, 9]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bounded_merge_sort_flushes_early_under_live_memory_pressure() -> Result<()> {
+        // Even with a huge lane/bucket budget, live MemorySettings::check_spill() pressure
+        // (e.g. workload group or global memory limit reached) flushes buffered buckets before EOF.
+        let pressure_settings = MemorySettings::builder().with_max_memory_usage(0).build();
+        assert!(pressure_settings.check_spill());
+
+        let input = InputPort::create();
+        let upstream = OutputPort::create();
+        let output = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+        downstream.set_need_data();
+
+        let mut proc = TransformBoundedMergeSort {
+            input,
+            output,
+            schema: int_schema(),
+            sort_desc: int_sort_desc(),
+            partition_key_offsets: vec![0],
+            has_linear_cluster: true,
+            block_size: 64,
+            bucket_flush_bytes: 128 * 1024 * 1024,
+            max_buffer_bytes: 1024 * 1024 * 1024,
+            memory_settings: pressure_settings,
+            enable_fixed_rows: true,
+            enable_loser_tree: true,
+            buckets: HashMap::new(),
+            drain_order: Vec::new(),
+            ready_bucket_count: 0,
+            total_buffered_bytes: 0,
+            next_seq: 0,
+            pending_input: None,
+            pending_flush: PendingFlush::None,
+            output_data: None,
+        };
+
+        let mut pending = vec![
+            int_block(vec![1, 1], vec![10, 20]),
+            int_block(vec![1, 1], vec![5, 15]),
+        ]
+        .into_iter();
+        let mut flushed_before_eof = false;
+        let mut eof_sent = false;
+        let mut total_rows = 0;
+
+        loop {
+            match proc.event()? {
+                Event::NeedData => {
+                    if let Some(b) = pending.next() {
+                        upstream.push_data(Ok(b));
+                    } else {
+                        eof_sent = true;
+                        upstream.finish();
+                    }
+                }
+                Event::NeedConsume => {
+                    if downstream.has_data() {
+                        if !eof_sent {
+                            flushed_before_eof = true;
+                        }
+                        total_rows += downstream.pull_data().unwrap()?.num_rows();
+                        downstream.set_need_data();
+                    }
+                }
+                Event::Sync => proc.process()?,
+                Event::Async => unreachable!(),
+                Event::Finished => break,
+            }
+        }
+        assert!(flushed_before_eof);
+        assert_eq!(total_rows, 4);
         Ok(())
     }
 }
