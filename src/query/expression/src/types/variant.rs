@@ -244,8 +244,11 @@ fn write_variant(
     scalar: ScalarRef,
     tz: &Tz,
     buf: &mut Vec<u8>,
-    table_data_type: Option<&TableDataType>,
+    mut table_data_type: Option<&TableDataType>,
 ) -> std::result::Result<(), jsonb::Error> {
+    while let Some(TableDataType::Nullable(inner)) = table_data_type {
+        table_data_type = Some(inner.as_ref());
+    }
     let opaque_buf;
     let value = match scalar {
         ScalarRef::Null => jsonb::Value::Null,
@@ -677,8 +680,14 @@ impl<'a> NestedVariantWriter<'a> {
             }
             (_, Column::Null { .. }) => Ok(self.writer.write_null_member()),
             (_, Column::Boolean(col)) => Ok(self.writer.write_bool_member(col.get_bit(row))),
-            (_, Column::EmptyArray { .. }) => self.writer.write_empty_array_member(),
-            (_, Column::EmptyMap { .. }) => self.writer.write_empty_object_member(),
+            (_, Column::EmptyArray { .. }) => {
+                enter_depth(depth)?;
+                self.writer.write_empty_array_member()
+            }
+            (_, Column::EmptyMap { .. }) => {
+                enter_depth(depth)?;
+                self.writer.write_empty_object_member()
+            }
             (_, Column::String(col)) => self.writer.write_str_member(col.value(row).as_bytes()),
             (_, Column::Number(_))
             | (_, Column::Decimal(_))
@@ -1136,20 +1145,24 @@ mod tests {
     use crate::types::number::F64;
     use crate::types::string::StringColumn;
 
-    fn assert_matches_scalar_path(col: &Column, table_data_type: Option<&TableDataType>) {
+    fn assert_matches_scalar_path_with_tz(
+        col: &Column,
+        table_data_type: Option<&TableDataType>,
+        tz: &Tz,
+    ) {
         let mut fast_errs = Vec::new();
         let fast = match table_data_type {
-            Some(ty) => try_cast_nested_column_to_variants(col, ty, &UTC, |r, e| {
+            Some(ty) => try_cast_nested_column_to_variants(col, ty, tz, |r, e| {
                 fast_errs.push((r, e.code()))
             }),
-            None => try_cast_column_to_variants(col, &UTC, |r, e| fast_errs.push((r, e.code()))),
+            None => try_cast_column_to_variants(col, tz, |r, e| fast_errs.push((r, e.code()))),
         };
 
         let mut slow_errs = Vec::new();
         let mut slow_builder = BinaryColumnBuilder::with_capacity(col.len(), 0);
         for (row, scalar) in col.iter().enumerate() {
             if let Err(err) =
-                try_cast_scalar_to_variant(scalar, &UTC, &mut slow_builder.data, table_data_type)
+                try_cast_scalar_to_variant(scalar, tz, &mut slow_builder.data, table_data_type)
             {
                 slow_builder.put_slice(JSONB_NULL);
                 slow_errs.push((row, err.code()));
@@ -1167,6 +1180,10 @@ mod tests {
                 "byte mismatch at row {row}"
             );
         }
+    }
+
+    fn assert_matches_scalar_path(col: &Column, table_data_type: Option<&TableDataType>) {
+        assert_matches_scalar_path_with_tz(col, table_data_type, &UTC);
     }
 
     #[test]
@@ -1377,5 +1394,421 @@ mod tests {
                 .collect(),
         );
         assert_matches_scalar_path(&tup11, None);
+    }
+
+    #[test]
+    fn test_all_integer_widths_and_nullable_wrappers() {
+        assert_matches_scalar_path(
+            &Column::Number(NumberColumn::Int8(Buffer::from(vec![
+                0,
+                1,
+                -1,
+                i8::MIN,
+                i8::MAX,
+            ]))),
+            None,
+        );
+        assert_matches_scalar_path(
+            &Column::Number(NumberColumn::Int16(Buffer::from(vec![
+                0,
+                i8::MIN as i16 - 1,
+                i16::MIN,
+                i16::MAX,
+            ]))),
+            None,
+        );
+        assert_matches_scalar_path(
+            &Column::Number(NumberColumn::Int32(Buffer::from(vec![
+                0,
+                i16::MAX as i32 + 1,
+                i32::MIN,
+                i32::MAX,
+            ]))),
+            None,
+        );
+        assert_matches_scalar_path(
+            &Column::Number(NumberColumn::UInt8(Buffer::from(vec![0, 1, u8::MAX]))),
+            None,
+        );
+        assert_matches_scalar_path(
+            &Column::Number(NumberColumn::UInt16(Buffer::from(vec![
+                0,
+                u8::MAX as u16 + 1,
+                u16::MAX,
+            ]))),
+            None,
+        );
+        assert_matches_scalar_path(
+            &Column::Number(NumberColumn::UInt32(Buffer::from(vec![
+                0,
+                u16::MAX as u32 + 1,
+                u32::MAX,
+            ]))),
+            None,
+        );
+
+        // Nullable wrapping scalars, EmptyArray, EmptyMap, Array, Map, and Tuple (all-null & mixed).
+        let nullable_str = Column::Nullable(Box::new(NullableColumn::new(
+            Column::String(StringColumn::from_slice(["a", "b", "c"])),
+            Bitmap::from([false, true, false]),
+        )));
+        assert_matches_scalar_path(&nullable_str, None);
+
+        let all_null_int = Column::Nullable(Box::new(NullableColumn::new(
+            Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2, 3]))),
+            Bitmap::from([false, false, false]),
+        )));
+        assert_matches_scalar_path(&all_null_int, None);
+
+        let nullable_empty_arr = Column::Nullable(Box::new(NullableColumn::new(
+            Column::EmptyArray { len: 3 },
+            Bitmap::from([true, false, true]),
+        )));
+        assert_matches_scalar_path(&nullable_empty_arr, None);
+
+        let nullable_empty_map = Column::Nullable(Box::new(NullableColumn::new(
+            Column::EmptyMap { len: 3 },
+            Bitmap::from([false, true, true]),
+        )));
+        assert_matches_scalar_path(&nullable_empty_map, None);
+
+        let struct_with_nulls = Column::Nullable(Box::new(NullableColumn::new(
+            Column::Tuple(vec![
+                Column::EmptyArray { len: 2 },
+                Column::EmptyMap { len: 2 },
+                Column::Null { len: 2 },
+            ]),
+            Bitmap::from([true, false]),
+        )));
+        let struct_ty = TableDataType::Nullable(Box::new(TableDataType::Tuple {
+            fields_name: vec!["ea".to_string(), "em".to_string(), "n".to_string()],
+            fields_type: vec![
+                TableDataType::EmptyArray,
+                TableDataType::EmptyMap,
+                TableDataType::Null,
+            ],
+        }));
+        assert_matches_scalar_path(&struct_with_nulls, Some(&struct_ty));
+    }
+
+    #[test]
+    fn test_map_all_key_types_non_utc_and_nested_maps() {
+        // Map<Boolean, String>
+        let bmap = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::Boolean(Bitmap::from([true, false, true])),
+                Column::String(StringColumn::from_slice(["t1", "f", "t2"])),
+            ]),
+            Buffer::from(vec![0u64, 3]),
+        )));
+        assert_matches_scalar_path(&bmap, None);
+
+        // Map<Decimal64, Int64>
+        let dmap = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::Decimal(DecimalColumn::Decimal64(
+                    Buffer::from(vec![1050, -25, 1050]),
+                    DecimalSize::new(10, 2).unwrap(),
+                )),
+                Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2, 3]))),
+            ]),
+            Buffer::from(vec![0u64, 3]),
+        )));
+        assert_matches_scalar_path(&dmap, None);
+
+        // Map<Date, Int64>
+        let dtmap = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::Date(Buffer::from(vec![19000, 0, -10])),
+                Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2, 3]))),
+            ]),
+            Buffer::from(vec![0u64, 3]),
+        )));
+        assert_matches_scalar_path(&dtmap, None);
+
+        // Map<Timestamp, String> under non-UTC timezone.
+        let tsmap = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::Timestamp(Buffer::from(vec![
+                    1_700_000_000_000_000,
+                    1_700_086_400_123_456,
+                ])),
+                Column::String(StringColumn::from_slice(["a", "b"])),
+            ]),
+            Buffer::from(vec![0u64, 2]),
+        )));
+        assert_matches_scalar_path_with_tz(&tsmap, None, &chrono_tz::America::Sao_Paulo);
+
+        // Map<Binary, Int64>: empty map row succeeds, non-empty fails with InvalidCast, next empty succeeds.
+        let bin_keys = BinaryColumn::new(
+            Buffer::from(vec![0x01u8, 0x02]),
+            Buffer::from(vec![0u64, 2]),
+        );
+        let bin_map = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::Binary(bin_keys),
+                Column::Number(NumberColumn::Int64(Buffer::from(vec![42]))),
+            ]),
+            Buffer::from(vec![0u64, 0, 1, 1]),
+        )));
+        assert_matches_scalar_path(&bin_map, None);
+
+        // Map<Nullable<Int64>, String>: null key in row 1 errors; row 0 and row 2 succeed cleanly.
+        let ni_keys = Column::Nullable(Box::new(NullableColumn::new(
+            Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2, 3, 4]))),
+            Bitmap::from([true, false, true, true]),
+        )));
+        let ni_vals = Column::String(StringColumn::from_slice(["v1", "bad", "v3", "v4"]));
+        let ni_map = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![ni_keys, ni_vals]),
+            Buffer::from(vec![0u64, 1, 2, 4]),
+        )));
+        assert_matches_scalar_path(&ni_map, None);
+
+        // Nested Map<String, Map<String, Int64>> (verifies stack-style map_indices recursion safety).
+        let inner_str_map = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::String(StringColumn::from_slice(["b", "a", "c", "a"])),
+                Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2, 3, 4]))),
+            ]),
+            Buffer::from(vec![0u64, 2, 4]),
+        )));
+        let outer_str_map = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::String(StringColumn::from_slice(["m2", "m1"])),
+                inner_str_map,
+            ]),
+            Buffer::from(vec![0u64, 2]),
+        )));
+        assert_matches_scalar_path(&outer_str_map, None);
+
+        // Nested Map<Int64, Map<Nullable<Int64>, String>> with an inner error in row 0, valid row 1.
+        let inner_int_map = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::Nullable(Box::new(NullableColumn::new(
+                    Column::Number(NumberColumn::Int64(Buffer::from(vec![10, 20, 30]))),
+                    Bitmap::from([false, true, true]),
+                ))),
+                Column::String(StringColumn::from_slice(["bad", "ok1", "ok2"])),
+            ]),
+            Buffer::from(vec![0u64, 1, 3]),
+        )));
+        let outer_int_map = Column::Map(Box::new(ArrayColumn::new(
+            Column::Tuple(vec![
+                Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2]))),
+                inner_int_map,
+            ]),
+            Buffer::from(vec![0u64, 1, 2]),
+        )));
+        assert_matches_scalar_path(&outer_int_map, None);
+    }
+
+    #[test]
+    fn test_variant_column_and_nested_variant_validation() {
+        let mut valid_a = Vec::new();
+        jsonb::Value::String("hello".into())
+            .write_to_vec(&mut valid_a)
+            .unwrap();
+        let mut valid_b = Vec::new();
+        jsonb::Value::Array(vec![jsonb::Value::Bool(true)])
+            .write_to_vec(&mut valid_b)
+            .unwrap();
+
+        let mut vb = BinaryColumnBuilder::with_capacity(2, 32);
+        vb.put_slice(&valid_a);
+        vb.commit_row();
+        vb.put_slice(&valid_b);
+        vb.commit_row();
+        let variant_col = vb.build();
+
+        // Top-level Column::Variant fast path and Nullable<Variant>.
+        assert_matches_scalar_path(&Column::Variant(variant_col.clone()), None);
+        let nullable_variant = Column::Nullable(Box::new(NullableColumn::new(
+            Column::Variant(variant_col),
+            Bitmap::from([true, false]),
+        )));
+        assert_matches_scalar_path(&nullable_variant, None);
+
+        // Nested Variant inside Struct: row 0 valid, row 1 corrupt JSONB (errors), row 2 valid.
+        let mut mixed_vb = BinaryColumnBuilder::with_capacity(3, 32);
+        mixed_vb.put_slice(&valid_a);
+        mixed_vb.commit_row();
+        mixed_vb.put_slice(&[0xFF, 0xFF]);
+        mixed_vb.commit_row();
+        mixed_vb.put_slice(&valid_b);
+        mixed_vb.commit_row();
+        let struct_with_variant = Column::Tuple(vec![
+            Column::Variant(mixed_vb.build()),
+            Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2, 3]))),
+        ]);
+        let ty = TableDataType::Tuple {
+            fields_name: vec!["v".to_string(), "id".to_string()],
+            fields_type: vec![
+                TableDataType::Variant,
+                TableDataType::Number(crate::types::NumberDataType::Int64),
+            ],
+        };
+        assert_matches_scalar_path(&struct_with_variant, Some(&ty));
+    }
+
+    #[test]
+    fn test_fallback_column_types_top_level_and_nested() {
+        use crate::types::encoded::DictColumn;
+        use crate::types::encoded::EncodedColumn;
+        use crate::types::encoded::NarrowBuffer;
+        use crate::types::opaque::OpaqueColumn;
+        use crate::types::vector::VectorColumn;
+
+        // Column::Encoded (DictColumn) top-level and inside Struct.
+        let dict_col = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(
+            NarrowBuffer::U8(Buffer::from(vec![1u8, 0, 1])),
+            Column::String(StringColumn::from_slice(["alpha", "beta"])),
+        ))));
+        assert_matches_scalar_path(&dict_col, None);
+
+        // Column::Vector top-level and inside Struct.
+        let vec_col = Column::Vector(VectorColumn::Float32((
+            Buffer::from(vec![
+                F32::from(1.0f32),
+                F32::from(2.5f32),
+                F32::from(-3.0f32),
+                F32::from(0.0f32),
+                F32::from(4.0f32),
+                F32::from(5.0f32),
+            ]),
+            2,
+        )));
+        assert_matches_scalar_path(&vec_col, None);
+
+        // Column::Opaque top-level and inside Struct.
+        let opaque_col = Column::Opaque(OpaqueColumn::Opaque1(Buffer::from(vec![
+            [0x0102_0304_0506_0708u64],
+            [0u64],
+            [u64::MAX],
+        ])));
+        assert_matches_scalar_path(&opaque_col, None);
+
+        let wrapped = Column::Tuple(vec![dict_col, vec_col, opaque_col]);
+        let ty = TableDataType::Tuple {
+            fields_name: vec!["d".to_string(), "v".to_string(), "o".to_string()],
+            fields_type: vec![
+                TableDataType::String,
+                TableDataType::Vector(crate::types::vector::VectorDataType::Float32(2)),
+                TableDataType::Opaque(1),
+            ],
+        };
+        assert_matches_scalar_path(&wrapped, Some(&ty));
+    }
+
+    #[test]
+    fn test_struct_edge_cases_and_duplicate_field_names() {
+        // Anonymous Tuple with <= 9 fields (fast path) and 1 field.
+        let tup3 = Column::Tuple(vec![
+            Column::String(StringColumn::from_slice(["a", "b"])),
+            Column::Boolean(Bitmap::from([true, false])),
+            Column::Number(NumberColumn::Int32(Buffer::from(vec![10, -20]))),
+        ]);
+        assert_matches_scalar_path(&tup3, None);
+
+        // Duplicate STRUCT field names must fall back and report the same error as scalar path.
+        let dup_col = Column::Tuple(vec![
+            Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 2]))),
+            Column::Number(NumberColumn::Int64(Buffer::from(vec![3, 4]))),
+        ]);
+        let dup_ty = TableDataType::Tuple {
+            fields_name: vec!["dup".to_string(), "dup".to_string()],
+            fields_type: vec![
+                TableDataType::Number(crate::types::NumberDataType::Int64),
+                TableDataType::Number(crate::types::NumberDataType::Int64),
+            ],
+        };
+        let mut errs = Vec::new();
+        let out = try_cast_nested_column_to_variants(&dup_col, &dup_ty, &UTC, |r, e| {
+            errs.push((r, e.code()))
+        });
+        assert_eq!(errs.len(), 2);
+        assert_eq!(out.index(0), Some(JSONB_NULL));
+        assert_eq!(out.index(1), Some(JSONB_NULL));
+    }
+
+    #[test]
+    fn test_recursion_limit_512_and_513() {
+        fn make_nested_arrays(depth: usize) -> Column {
+            let mut col = Column::Number(NumberColumn::Int64(Buffer::from(vec![7])));
+            for _ in 0..depth {
+                col = Column::Array(Box::new(ArrayColumn::new(col, Buffer::from(vec![0u64, 1]))));
+            }
+            col
+        }
+
+        // Depth 512 succeeds.
+        let ok_col = make_nested_arrays(512);
+        let mut ok_errs = Vec::new();
+        let ok_res = try_cast_column_to_variants(&ok_col, &UTC, |r, e| ok_errs.push((r, e)));
+        assert!(ok_errs.is_empty());
+        assert_eq!(ok_res.len(), 1);
+        assert!(RawJsonb::new(ok_res.index(0).unwrap()).to_value().is_ok());
+
+        // Depth 513 exceeds MAX_NESTING_DEPTH and reports error cleanly with JSONB_NULL.
+        let bad_col = make_nested_arrays(513);
+        let mut bad_errs = Vec::new();
+        let bad_res =
+            try_cast_column_to_variants(&bad_col, &UTC, |r, e| bad_errs.push((r, e.message())));
+        assert_eq!(bad_errs.len(), 1);
+        assert!(
+            bad_errs[0].1.contains("512"),
+            "unexpected err: {:?}",
+            bad_errs
+        );
+        assert_eq!(bad_res.index(0), Some(JSONB_NULL));
+    }
+
+    #[test]
+    fn test_empty_columns_and_large_shrink_to_fit() {
+        // 0-row columns across scalar, Array, Map, Nullable, Struct.
+        assert_matches_scalar_path(
+            &Column::String(StringColumn::from_slice([] as [&str; 0])),
+            None,
+        );
+        assert_matches_scalar_path(
+            &Column::Array(Box::new(ArrayColumn::new(
+                Column::Number(NumberColumn::Int64(Buffer::from(Vec::<i64>::new()))),
+                Buffer::from(vec![0u64]),
+            ))),
+            None,
+        );
+        assert_matches_scalar_path(
+            &Column::Map(Box::new(ArrayColumn::new(
+                Column::Tuple(vec![
+                    Column::String(StringColumn::from_slice([] as [&str; 0])),
+                    Column::Number(NumberColumn::Int64(Buffer::from(Vec::<i64>::new()))),
+                ]),
+                Buffer::from(vec![0u64]),
+            ))),
+            None,
+        );
+
+        // Large column (> 200 KiB encoded) exercising Vec growth + shrink_to_fit.
+        let n = 4096usize;
+        let strings: Vec<String> = (0..n)
+            .map(|i| format!("payload-value-{i:08}-padding-bytes"))
+            .collect();
+        let str_refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+        let large_struct = Column::Tuple(vec![
+            Column::String(StringColumn::from_slice(str_refs)),
+            Column::Number(NumberColumn::Int64(Buffer::from(
+                (0..n as i64).collect::<Vec<_>>(),
+            ))),
+            Column::Boolean(Bitmap::from((0..n).map(|i| i % 2 == 0).collect::<Vec<_>>())),
+        ]);
+        let ty = TableDataType::Tuple {
+            fields_name: vec!["s".to_string(), "id".to_string(), "flag".to_string()],
+            fields_type: vec![
+                TableDataType::String,
+                TableDataType::Number(crate::types::NumberDataType::Int64),
+                TableDataType::Boolean,
+            ],
+        };
+        assert_matches_scalar_path(&large_struct, Some(&ty));
     }
 }

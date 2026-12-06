@@ -480,3 +480,336 @@ impl JsonbBufWriter {
         Ok(entry)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use jsonb::Date;
+    use jsonb::Interval;
+    use jsonb::Number;
+    use jsonb::Timestamp;
+    use jsonb::TimestampNtz;
+    use jsonb::TimestampTz;
+    use jsonb::Value;
+
+    use super::*;
+
+    fn encode_ref(value: &Value<'_>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        value.write_to_vec(&mut buf).unwrap();
+        buf
+    }
+
+    fn encode_row(f: impl FnOnce(&mut JsonbBufWriter) -> Result<(), Error>) -> Vec<u8> {
+        let mut w = JsonbBufWriter::with_capacity(0);
+        f(&mut w).unwrap();
+        w.into_vec()
+    }
+
+    #[test]
+    fn test_scalar_rows_match_jsonb_encoder() {
+        assert_eq!(
+            encode_row(|w| {
+                w.write_null_row();
+                Ok(())
+            }),
+            encode_ref(&Value::Null)
+        );
+        assert_eq!(
+            encode_row(|w| {
+                w.write_bool_row(true);
+                Ok(())
+            }),
+            encode_ref(&Value::Bool(true))
+        );
+        assert_eq!(
+            encode_row(|w| {
+                w.write_bool_row(false);
+                Ok(())
+            }),
+            encode_ref(&Value::Bool(false))
+        );
+        assert_eq!(
+            encode_row(|w| {
+                w.write_empty_array_row();
+                Ok(())
+            }),
+            encode_ref(&Value::Array(vec![]))
+        );
+        assert_eq!(
+            encode_row(|w| {
+                w.write_empty_object_row();
+                Ok(())
+            }),
+            encode_ref(&Value::Object(BTreeMap::new()))
+        );
+
+        for s in ["", "ascii", "中文🚀", "a\0b\nc"] {
+            let actual = encode_row(|w| w.write_scalar_row(|w| w.write_str_member(s.as_bytes())));
+            assert_eq!(actual, encode_ref(&Value::String(s.into())));
+        }
+
+        for b in [b"".as_slice(), b"\x00", b"\x00\x01\xfe\xff"] {
+            let actual = encode_row(|w| w.write_scalar_row(|w| w.write_binary_member(b)));
+            assert_eq!(actual, encode_ref(&Value::Binary(b)));
+        }
+
+        // Every compact integer width boundary for i64.
+        for v in [
+            0i64,
+            1,
+            -1,
+            i8::MIN as i64,
+            i8::MAX as i64,
+            i8::MIN as i64 - 1,
+            i8::MAX as i64 + 1,
+            i16::MIN as i64,
+            i16::MAX as i64,
+            i16::MIN as i64 - 1,
+            i16::MAX as i64 + 1,
+            i32::MIN as i64,
+            i32::MAX as i64,
+            i32::MIN as i64 - 1,
+            i32::MAX as i64 + 1,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            let actual = encode_row(|w| w.write_scalar_row(|w| w.write_i64_member(v)));
+            assert_eq!(
+                actual,
+                encode_ref(&Value::Number(Number::Int64(v))),
+                "i64={v}"
+            );
+        }
+
+        // Every compact integer width boundary for u64.
+        for v in [
+            0u64,
+            1,
+            u8::MAX as u64,
+            u8::MAX as u64 + 1,
+            u16::MAX as u64,
+            u16::MAX as u64 + 1,
+            u32::MAX as u64,
+            u32::MAX as u64 + 1,
+            u64::MAX,
+        ] {
+            let actual = encode_row(|w| w.write_scalar_row(|w| w.write_u64_member(v)));
+            assert_eq!(
+                actual,
+                encode_ref(&Value::Number(Number::UInt64(v))),
+                "u64={v}"
+            );
+        }
+
+        // Floats including signed zero, subnormals, NaN, and infinities.
+        for v in [
+            0.0f64,
+            -0.0,
+            1.5,
+            -42.125,
+            5e-324,
+            f64::MIN_POSITIVE,
+            f64::MIN,
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let actual = encode_row(|w| w.write_scalar_row(|w| w.write_f64_member(v)));
+            assert_eq!(
+                actual,
+                encode_ref(&Value::Number(Number::Float64(v))),
+                "f64={v}"
+            );
+        }
+
+        // Decimals (64, 128, 256).
+        let d64 = encode_row(|w| w.write_scalar_row(|w| w.write_decimal64_member(2, -12345)));
+        assert_eq!(
+            d64,
+            encode_ref(&Value::Number(Number::Decimal64(Decimal64 {
+                scale: 2,
+                value: -12345
+            })))
+        );
+        let d128 = encode_row(|w| {
+            w.write_scalar_row(|w| w.write_decimal128_member(6, 987_654_321_012_345_678_901i128))
+        });
+        assert_eq!(
+            d128,
+            encode_ref(&Value::Number(Number::Decimal128(Decimal128 {
+                scale: 6,
+                value: 987_654_321_012_345_678_901i128
+            })))
+        );
+        let d256 = encode_row(|w| {
+            w.write_scalar_row(|w| w.write_decimal256_member(4, i256::from(-999_999_999i64)))
+        });
+        assert_eq!(
+            d256,
+            encode_ref(&Value::Number(Number::Decimal256(Decimal256 {
+                scale: 4,
+                value: i256::from(-999_999_999i64)
+            })))
+        );
+
+        // Date, Timestamp, TimestampTz, TimestampNtz, Interval.
+        assert_eq!(
+            encode_row(|w| w.write_scalar_row(|w| w.write_date_member(-365))),
+            encode_ref(&Value::Date(Date { value: -365 }))
+        );
+        assert_eq!(
+            encode_row(|w| w.write_scalar_row(|w| w.write_timestamp_member(1_700_000_000_123_456))),
+            encode_ref(&Value::Timestamp(Timestamp {
+                value: 1_700_000_000_123_456
+            }))
+        );
+        assert_eq!(
+            encode_row(|w| w
+                .write_scalar_row(|w| w.write_timestamp_tz_member(1_700_000_000_000_000, -10800))),
+            encode_ref(&Value::TimestampTz(TimestampTz {
+                value: 1_700_000_000_000_000,
+                offset: -10800
+            }))
+        );
+        assert_eq!(
+            encode_row(|w| w.write_scalar_row(|w| w.write_timestamp_ntz_member(-42))),
+            encode_ref(&Value::TimestampNtz(TimestampNtz { value: -42 }))
+        );
+        assert_eq!(
+            encode_row(|w| w.write_scalar_row(|w| w.write_interval_member(-2, 15, 999_000))),
+            encode_ref(&Value::Interval(Interval {
+                months: -2,
+                days: 15,
+                micros: 999_000
+            }))
+        );
+    }
+
+    #[test]
+    fn test_object_template_and_nested_containers_match_jsonb() {
+        let tmpl =
+            ObjectTemplate::try_new([b"a".as_slice(), b"arr", b"empty", b"z"].into_iter()).unwrap();
+
+        let actual = encode_row(|w| {
+            let mut j = w.begin_templated_object(&tmpl);
+
+            let e0 = w.write_i64_member(42)?;
+            w.set_jentry(&mut j, e0);
+
+            let arr_start = w.len();
+            let mut aj = w.begin_array(3)?;
+            let a0 = w.write_null_member();
+            w.set_jentry(&mut aj, a0);
+            let a1 = w.write_bool_member(true);
+            w.set_jentry(&mut aj, a1);
+            let a2 = w.write_str_member(b"hi")?;
+            w.set_jentry(&mut aj, a2);
+            let e1 = JsonbBufWriter::finish_container_member(w.len() - arr_start)?;
+            w.set_jentry(&mut j, e1);
+
+            let e2 = w.write_empty_object_member()?;
+            w.set_jentry(&mut j, e2);
+
+            let e3 = w.write_empty_array_member()?;
+            w.set_jentry(&mut j, e3);
+            Ok(())
+        });
+
+        let mut expected_obj = BTreeMap::new();
+        expected_obj.insert("a".to_string(), Value::Number(Number::Int64(42)));
+        expected_obj.insert(
+            "arr".to_string(),
+            Value::Array(vec![
+                Value::Null,
+                Value::Bool(true),
+                Value::String("hi".into()),
+            ]),
+        );
+        expected_obj.insert("empty".to_string(), Value::Object(BTreeMap::new()));
+        expected_obj.insert("z".to_string(), Value::Array(vec![]));
+
+        assert_eq!(actual, encode_ref(&Value::Object(expected_obj)));
+        // Also verify RawJsonb round-trip decoding.
+        assert!(RawJsonb::new(&actual).to_value().is_ok());
+
+        // Empty ObjectTemplate matches empty object.
+        let empty_tmpl = ObjectTemplate::try_new(std::iter::empty()).unwrap();
+        let empty_actual = encode_row(|w| {
+            let _ = w.begin_templated_object(&empty_tmpl);
+            Ok(())
+        });
+        assert_eq!(empty_actual, encode_ref(&Value::Object(BTreeMap::new())));
+    }
+
+    #[test]
+    fn test_append_encoded_and_raw_variant_members() {
+        let scalar_raw = encode_ref(&Value::String("nested".into()));
+        let obj_raw = encode_ref(&Value::Object(BTreeMap::from([(
+            "k".to_string(),
+            Value::Bool(false),
+        )])));
+
+        let actual = encode_row(|w| {
+            let mut j = w.begin_array(3)?;
+            let e0 = w.append_encoded_member(&scalar_raw)?;
+            w.set_jentry(&mut j, e0);
+            let e1 = w.append_encoded_member(&obj_raw)?;
+            w.set_jentry(&mut j, e1);
+            let e2 = w.append_raw_variant_member(&obj_raw)?;
+            w.set_jentry(&mut j, e2);
+            Ok(())
+        });
+
+        let expected = encode_ref(&Value::Array(vec![
+            Value::String("nested".into()),
+            Value::Object(BTreeMap::from([("k".to_string(), Value::Bool(false))])),
+            Value::Object(BTreeMap::from([("k".to_string(), Value::Bool(false))])),
+        ]));
+        assert_eq!(actual, expected);
+
+        // Truncated/corrupt bytes must error.
+        let mut w = JsonbBufWriter::with_capacity(0);
+        assert!(w.append_encoded_member(&[0x20]).is_err());
+        assert!(w.append_raw_variant_member(&[0xFF, 0xFF]).is_err());
+    }
+
+    #[test]
+    fn test_limits_and_error_cases() {
+        // Depth limit: 0..511 succeeds (512 levels), 512 fails.
+        for d in 0..MAX_NESTING_DEPTH {
+            assert_eq!(enter_depth(d), Ok(d + 1));
+        }
+        assert_eq!(
+            enter_depth(MAX_NESTING_DEPTH),
+            Err(Error::RecursionLimitExceeded)
+        );
+
+        // JEntry 28-bit length limit.
+        assert!(jentry(STRING_TAG, JENTRY_LEN_MASK as usize).is_ok());
+        assert_eq!(
+            jentry(STRING_TAG, JENTRY_LEN_MASK as usize + 1),
+            Err(Error::ValueTooLarge)
+        );
+
+        // Container 29-bit element count limit.
+        let mut w = JsonbBufWriter::with_capacity(0);
+        assert_eq!(
+            w.begin_array(CONTAINER_HEADER_LEN_MASK as usize + 1),
+            Err(Error::ValueTooLarge)
+        );
+        assert_eq!(
+            w.begin_object(CONTAINER_HEADER_LEN_MASK as usize + 1),
+            Err(Error::ValueTooLarge)
+        );
+
+        // Out-of-precision decimals must be rejected without writing bytes.
+        let before = w.len();
+        assert!(w.write_decimal64_member(20, 1).is_err());
+        assert!(w.write_decimal128_member(40, 1).is_err());
+        assert!(w.write_decimal256_member(80, i256::from(1)).is_err());
+        assert_eq!(w.len(), before);
+    }
+}
