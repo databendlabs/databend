@@ -3411,6 +3411,7 @@ Functions overloads:
 202 multiply(Int64 NULL, Interval NULL) :: Interval NULL
 203 multiply(Interval, Int64) :: Interval
 204 multiply(Interval NULL, Int64 NULL) :: Interval NULL
+0 nested_to_variant FACTORY
 0 not(Boolean) :: Boolean
 1 not(Boolean NULL) :: Boolean NULL
 0 noteq(Variant, Variant) :: Boolean
@@ -4964,6 +4965,7 @@ Functions overloads:
 1 try_inet_aton(String NULL) :: UInt32 NULL
 0 try_inet_ntoa(Int64) :: String NULL
 1 try_inet_ntoa(Int64 NULL) :: String NULL
+0 try_nested_to_variant FACTORY
 0 try_object_construct FACTORY
 0 try_object_construct_keep_null FACTORY
 0 try_parse_json(Variant) :: Variant NULL

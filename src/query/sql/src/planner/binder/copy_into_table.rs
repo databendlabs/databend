@@ -394,7 +394,8 @@ impl Binder {
                         }),
                     },
                 };
-                // cast types to variant, tuple will be rewrite as `json_object_keep_null`
+                // cast types to variant, a nested column keeps its STRUCT member names
+                // (see `TypeChecker::resolve_cast_to_variant`)
                 let expr = if dest_field.data_type().remove_nullable() == DataType::Variant {
                     Expr::Cast {
                         span: None,

@@ -30,6 +30,7 @@ use databend_common_expression::infer_schema_type;
 use databend_common_expression::resolve_type_name;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
+use databend_common_functions::scalars::nested_to_variant_function;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use jsonb::keypath::parse_key_paths;
@@ -626,28 +627,47 @@ where A: super::TypeCheckAdapter
         scalar: &ScalarExpr,
         is_try: bool,
     ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
-        if !matches!(source_type.remove_nullable(), DataType::Tuple(_)) {
+        let ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) = scalar else {
             return None;
-        }
-        // If the type of source column is a tuple, rewrite to json_object_keep_null function,
-        // using the name of tuple inner fields as the object name.
-        if let ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) = scalar {
-            let column_entry = self.metadata.read().column(column.index).clone();
-            if let ColumnEntry::BaseTableColumn(BaseTableColumn { data_type, .. }) = column_entry {
-                let new_scalar =
-                    match Self::rewrite_cast_to_variant(span, scalar, &data_type, is_try) {
-                        Ok(new_scalar) => new_scalar,
-                        Err(err) => return Some(Err(err)),
-                    };
-                let return_type = if is_try || source_type.is_nullable() {
-                    DataType::Nullable(Box::new(DataType::Variant))
-                } else {
-                    DataType::Variant
-                };
-                return Some(Ok(Box::new((new_scalar, return_type))));
+        };
+        // A lambda parameter is a column reference with no metadata entry.
+        let (data_type, from_stage) = {
+            let metadata = self.metadata.read();
+            let ColumnEntry::BaseTableColumn(BaseTableColumn {
+                data_type,
+                table_index,
+                ..
+            }) = metadata.columns().get(column.index.as_usize())?
+            else {
+                return None;
+            };
+            let from_stage = metadata
+                .tables()
+                .get(*table_index)
+                .is_some_and(|table| table.is_source_of_stage());
+            (data_type.clone(), from_stage)
+        };
+        let new_scalar = if from_stage {
+            // A column of a staged file keeps the STRUCT member names of the file at every
+            // level (STRUCT, ARRAY and MAP of STRUCT), and a NULL value stays NULL, so that
+            // nested files load into VARIANT columns as they are.
+            let (func_name, names) = nested_to_variant_function(&data_type, is_try)?;
+            FunctionCall::new(span, func_name.to_string(), names, vec![scalar.clone()])
+                .map(ScalarExpr::from)
+        } else {
+            // If the type of a table column is a tuple, rewrite to json_object_keep_null
+            // function, using the name of tuple inner fields as the object name.
+            if !matches!(source_type.remove_nullable(), DataType::Tuple(_)) {
+                return None;
             }
-        }
-        None
+            Self::rewrite_cast_to_variant(span, scalar, &data_type, is_try)
+        };
+        let return_type = if is_try || source_type.is_nullable() {
+            DataType::Nullable(Box::new(DataType::Variant))
+        } else {
+            DataType::Variant
+        };
+        Some(new_scalar.map(|new_scalar| Box::new((new_scalar, return_type))))
     }
 
     fn rewrite_cast_to_variant(
