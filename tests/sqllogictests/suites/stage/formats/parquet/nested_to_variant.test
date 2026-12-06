@@ -1,5 +1,5 @@
-# A nested column cast to VARIANT keeps the STRUCT member names at every level, and a NULL
-# value stays NULL. COPY of a parquet file into VARIANT columns goes through the same cast.
+# A nested column of a staged file cast to VARIANT keeps the STRUCT member names at every level,
+# and a NULL value stays NULL. COPY of a parquet file into VARIANT columns uses the same cast.
 
 statement ok
 create or replace table nested_src(id int, t tuple(b string, a int) null, l array(tuple(y int, x string null)) null, m map(string, tuple(k int)) null);
@@ -7,31 +7,39 @@ create or replace table nested_src(id int, t tuple(b string, a int) null, l arra
 statement ok
 insert into nested_src values (1, ('b1', 1), [(2, 'x2'), (3, null)], {'k1': (4,)}), (2, null, null, null), (3, ('b3', null), [], {});
 
+statement ok
+create or replace stage nested_to_variant_s;
+
+statement ok
+copy into @nested_to_variant_s from nested_src file_format = (type = parquet);
+
 query ????
-select id, t::variant, l::variant, m::variant from nested_src order by id;
+select id, t::variant, l::variant, m::variant from @nested_to_variant_s (file_format => 'parquet') order by id;
 ----
 1 {"a":1,"b":"b1"} [{"x":"x2","y":2},{"x":null,"y":3}] {"k1":{"k":4}}
 2 NULL NULL NULL
 3 {"a":null,"b":"b3"} [] {}
 
 query ???
-select id, try_cast(t as variant), try_cast(l as variant) from nested_src order by id;
+select id, try_cast(t as variant), try_cast(l as variant) from @nested_to_variant_s (file_format => 'parquet') order by id;
 ----
 1 {"a":1,"b":"b1"} [{"x":"x2","y":2},{"x":null,"y":3}]
 2 NULL NULL
 3 {"a":null,"b":"b3"} []
 
-# A lambda parameter is not a table column: it is cast as before.
+# The cast of a table column is not changed.
+query ????
+select id, t::variant, l::variant, m::variant from nested_src order by id;
+----
+1 {"a":1,"b":"b1"} [{"1":2,"2":"x2"},{"1":3,"2":null}] {"k1":{"1":4}}
+2 {"a":null,"b":null} NULL NULL
+3 {"a":null,"b":"b3"} [] {}
+
+# Nor is the cast of a lambda parameter, which is no table column.
 query T
 select array_transform([[1, 2]], x -> x::variant)[1]::string;
 ----
 [1,2]
-
-statement ok
-create or replace stage nested_to_variant_s;
-
-statement ok
-copy into @nested_to_variant_s from nested_src file_format = (type = parquet);
 
 statement ok
 create or replace table nested_dst(id int, t variant, l variant, m variant);
