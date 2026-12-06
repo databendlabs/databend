@@ -194,8 +194,13 @@ impl BlockReader {
         if self.length_only_columns.is_empty() {
             return Ok(columns);
         }
-        for field in self.projected_schema.fields.iter() {
-            if !self.length_only_columns.contains(&field.column_id) || field.is_nested() {
+        for (field, nested) in self
+            .projected_schema
+            .fields
+            .iter()
+            .zip(self.project_nested.iter())
+        {
+            if !self.length_only_columns.contains(&field.column_id) || *nested {
                 continue;
             }
             let Some(chunk) = chunk_of(field.column_id) else {
@@ -470,7 +475,7 @@ impl BlockReader {
                 continue;
             }
             let data_type: DataType = field.data_type().into();
-            let is_nested = field.is_nested();
+            let is_nested = self.project_nested[i];
             let encoding = self.column_encodings.get(&field.column_id).copied();
 
             // NOTE, there is something tricky here:

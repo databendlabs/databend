@@ -9,6 +9,42 @@ create or replace database test_length_only
 statement ok
 use test_length_only
 
+# A string field of a nullable tuple is not read as lengths only: its leaf alone does not
+# hold the nulls of the tuple.
+statement ok
+create or replace table nt(id int, tp tuple(int null, string null) null)
+
+statement ok
+insert into nt values (0, null), (1, (1, null)), (2, (1, '')), (3, null), (4, (1, null)), (5, (1, 'a'))
+
+statement ok
+insert into nt values (6, (2, '')), (7, (2, '')), (8, (2, 'b'))
+
+query I
+select count(*) from nt where tp.2 = ''
+----
+3
+
+query I
+select count(*) from nt where tp.2 <> ''
+----
+2
+
+query I
+select count(*) from nt where octet_length(tp.2) = 0
+----
+3
+
+query I
+select count(*) from nt where tp.2 <= ''
+----
+3
+
+query II
+select count_if(tp.2 = ''), count_if(tp.2 <> '') from nt
+----
+3 2
+
 statement ok
 create or replace table t(id int, s string, n string null) row_per_block = 10000
 
