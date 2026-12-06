@@ -1,0 +1,94 @@
+# TIMESTAMP and TIMESTAMP_TZ both hold the UTC instant. Casting a TIMESTAMP to TIMESTAMP_TZ in
+# a session time zone other than UTC used to subtract the zone's offset from the instant, so
+# INSERT ... SELECT, VALUES (now()) and ALTER TABLE ... MODIFY COLUMN stored an earlier or a
+# later instant under the right offset.
+
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE OR REPLACE TABLE logins_21324 (id INT, at TIMESTAMP)
+
+statement ok
+INSERT INTO logins_21324 VALUES (1, to_timestamp(1704103200)), (2, to_timestamp(1720000000))
+
+statement ok
+CREATE OR REPLACE TABLE logins_tz_21324 (id INT, at TIMESTAMP_TZ)
+
+statement ok
+SET timezone = 'Asia/Tokyo'
+
+# The cast keeps the instant, and the offset is the one of the zone at that instant.
+query ITITI
+SELECT id,
+       to_string(at::TIMESTAMP_TZ),
+       to_unix_timestamp(at::TIMESTAMP_TZ::TIMESTAMP),
+       to_string(try_to_timestamp_tz(at)),
+       to_unix_timestamp(try_to_timestamp_tz(at)::TIMESTAMP)
+FROM logins_21324 ORDER BY id
+----
+1 2024-01-01 19:00:00.000000 +0900 1704103200 2024-01-01 19:00:00.000000 +0900 1704103200
+2 2024-07-03 18:46:40.000000 +0900 1720000000 2024-07-03 18:46:40.000000 +0900 1720000000
+
+# Assignment of a TIMESTAMP to a TIMESTAMP_TZ column.
+statement ok
+INSERT INTO logins_tz_21324 SELECT id, at FROM logins_21324
+
+statement ok
+INSERT INTO logins_tz_21324 VALUES (3, now())
+
+query ITI
+SELECT id, to_string(at), to_unix_timestamp(at::TIMESTAMP) FROM logins_tz_21324 WHERE id < 3 ORDER BY id
+----
+1 2024-01-01 19:00:00.000000 +0900 1704103200
+2 2024-07-03 18:46:40.000000 +0900 1720000000
+
+query B
+SELECT abs(to_unix_timestamp(now()) - to_unix_timestamp(at::TIMESTAMP)) < 600 FROM logins_tz_21324 WHERE id = 3
+----
+1
+
+query B
+SELECT now()::TIMESTAMP_TZ::TIMESTAMP = now()
+----
+1
+
+# A zone with daylight saving time takes the offset of each instant.
+statement ok
+SET timezone = 'America/New_York'
+
+query IT
+SELECT id, to_string(at::TIMESTAMP_TZ) FROM logins_21324 ORDER BY id
+----
+1 2024-01-01 05:00:00.000000 -0500
+2 2024-07-03 05:46:40.000000 -0400
+
+# The same day converted through DATE and through TIMESTAMP is the same instant.
+statement ok
+SET timezone = 'Asia/Tokyo'
+
+query TTT
+SELECT to_string('2024-06-01'::DATE::TIMESTAMP_TZ),
+       to_string('2024-06-01'::DATE::TIMESTAMP::TIMESTAMP_TZ),
+       to_string('2024-06-01 00:00:00'::TIMESTAMP_TZ)
+----
+2024-06-01 00:00:00.000000 +0900 2024-06-01 00:00:00.000000 +0900 2024-06-01 00:00:00.000000 +0900
+
+# MODIFY COLUMN rewrites the stored values with the same cast.
+statement ok
+ALTER TABLE logins_21324 MODIFY COLUMN at TIMESTAMP_TZ
+
+query ITI
+SELECT id, to_string(at), to_unix_timestamp(at::TIMESTAMP) FROM logins_21324 ORDER BY id
+----
+1 2024-01-01 19:00:00.000000 +0900 1704103200
+2 2024-07-03 18:46:40.000000 +0900 1720000000
+
+statement ok
+DROP TABLE logins_21324
+
+statement ok
+DROP TABLE logins_tz_21324
+
+statement ok
+SET timezone = 'UTC'

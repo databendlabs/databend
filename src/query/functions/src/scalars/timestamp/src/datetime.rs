@@ -931,23 +931,16 @@ fn register_timestamp_to_timestamp_tz(registry: &mut FunctionRegistry) {
         ctx: &mut EvalContext,
     ) -> Value<TimestampTzType> {
         try_vectorize_with_builder_1_arg::<TimestampType, TimestampTzType, _>(|val, output, ctx| {
-            let components = components_from_timestamp(val, &ctx.func_ctx.tz);
-            let offset = components.offset_seconds;
-            let Some(offset_micros) = i64::from(offset).checked_mul(MICROS_PER_SEC) else {
-                output.push(timestamp_tz::default());
-                return Err("Invalid date: timezone offset is out of range".to_string());
-            };
-            let Some(timestamp) = val.checked_sub(offset_micros) else {
-                output.push(timestamp_tz::default());
-                return Err("Invalid date: timestamp timezone value is out of range".to_string());
-            };
-            let timestamp = match check_timestamp(timestamp) {
+            // Both types hold the UTC instant, so the cast keeps it and only takes the offset
+            // of the session time zone at that instant.
+            let timestamp = match check_timestamp(val) {
                 Ok(timestamp) => timestamp,
                 Err(err) => {
                     output.push(timestamp_tz::default());
                     return Err(err);
                 }
             };
+            let offset = components_from_timestamp(timestamp, &ctx.func_ctx.tz).offset_seconds;
             output.push(timestamp_tz::new(timestamp, offset));
             Ok(())
         })(val, ctx)
