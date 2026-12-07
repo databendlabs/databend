@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
@@ -31,17 +32,22 @@ use crate::operations::merge_into::mutator::GrouperIo;
 use crate::operations::merge_into::mutator::GrouperIoResult;
 use crate::operations::merge_into::mutator::GrouperStep;
 use crate::operations::merge_into::mutator::MatchedRowGrouper;
+use crate::operations::merge_into::mutator::split_runs;
+use crate::operations::merge_into::processors::BlockPatchTask;
 
 /// Collects the matched rows of its lane and, once the input ends, emits them grouped by
-/// target block. The input blocks are payload blocks, with `_row_id` at position 0. Under
-/// memory pressure the rows are spilled through `S`, see [`MatchedRowGrouper`].
+/// target block: one [`BlockPatchTask`] per target block. The input blocks are payload blocks,
+/// with `_row_id` at position 0. Under memory pressure the rows are spilled through `S`, see
+/// [`MatchedRowGrouper`].
 pub struct TransformMatchedGrouper<S: DataBlockSpill> {
     input: Arc<InputPort>,
     output: Arc<OutputPort>,
     grouper: MatchedRowGrouper,
     spiller: S,
     input_data: Option<DataBlock>,
-    output_data: Option<DataBlock>,
+    /// The rows of the target block the grouper is emitting.
+    task: Option<BlockPatchTask>,
+    output_data: VecDeque<DataBlock>,
     io: Option<GrouperIo>,
     /// Set after an IO of the input phase, to look for the next one before more input.
     check_input_io: bool,
@@ -77,7 +83,8 @@ impl<S: DataBlockSpill> TransformMatchedGrouper<S> {
             grouper,
             spiller,
             input_data: None,
-            output_data: None,
+            task: None,
+            output_data: VecDeque::new(),
             io: None,
             check_input_io: false,
             finished: false,
@@ -100,11 +107,11 @@ impl<S: DataBlockSpill> Processor for TransformMatchedGrouper<S> {
             self.input.finish();
             return Ok(Event::Finished);
         }
-        if let Some(data) = self.output_data.take() {
+        if let Some(data) = self.output_data.pop_front() {
             if self.output.can_push() {
                 self.output.push_data(Ok(data));
             } else {
-                self.output_data = Some(data);
+                self.output_data.push_front(data);
             }
             return Ok(Event::NeedConsume);
         }
@@ -139,9 +146,29 @@ impl<S: DataBlockSpill> Processor for TransformMatchedGrouper<S> {
             self.check_input_io = self.io.is_some();
         } else {
             match self.grouper.next_step()? {
-                GrouperStep::Output(block) => self.output_data = Some(block),
+                GrouperStep::Output(block) => {
+                    // The rows of a target block are consecutive, in one or more blocks.
+                    for (prefix, run) in split_runs(&block) {
+                        match &mut self.task {
+                            Some(task) if task.prefix == prefix => task.runs.push(run),
+                            task => {
+                                let next = BlockPatchTask {
+                                    prefix,
+                                    runs: vec![run],
+                                };
+                                if let Some(task) = task.replace(next) {
+                                    self.output_data.push_back(task.into_block());
+                                }
+                            }
+                        }
+                    }
+                }
                 GrouperStep::Io(io) => self.io = Some(io),
-                GrouperStep::Finished => self.finished = true,
+                GrouperStep::Finished => {
+                    self.output_data
+                        .extend(self.task.take().map(BlockPatchTask::into_block));
+                    self.finished = true;
+                }
             }
         }
         Ok(())

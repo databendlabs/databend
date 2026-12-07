@@ -31,6 +31,8 @@ pub use processor_merge_into_not_matched::MergeIntoNotMatchedProcessor;
 pub use processor_merge_into_not_matched::UnMatchedExprs;
 pub use processor_merge_into_split::MutationSplitProcessor;
 pub use processor_merge_into_split_row_number_and_log::RowNumberAndLogSplitProcessor;
+pub(crate) use transform_block_patcher::BlockPatchTask;
+pub(crate) use transform_block_patcher::PatcherShared;
 pub(crate) use transform_block_patcher::TransformBlockPatcher;
 pub use transform_matched_block_mutation::TransformMatchedBlockMutation;
 pub use transform_matched_grouper::TransformMatchedGrouper;

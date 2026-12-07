@@ -82,6 +82,7 @@ use crate::spillers::MutationGroupSpiller;
 ///   project to payload                  MergeIntoNotMatchedProcessor
 ///   BlockIdPartitionExchange            fill columns, compact, cluster sort
 ///   TransformMatchedGrouper (spills)    TransformSerializeBlock
+///   Resize: a task per target block           |
 ///   TransformBlockPatcher                     |
 ///             +--------> MutationLogs <-------+
 /// ```
@@ -223,18 +224,18 @@ impl IPhysicalPlan for MutationInPlace {
                     })
                     .collect();
                 pipeline.add_pipe(Pipe::create(lanes, lanes, groupers));
-                let patchers = (0..lanes)
-                    .map(|_| {
-                        table.in_place_update_patcher(
-                            builder.ctx.clone(),
-                            &self.spec,
-                            patch_cluster_stats_gen.clone(),
-                            self.segments.clone(),
-                            self.table_meta_timestamps,
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                pipeline.add_pipe(Pipe::create(lanes, lanes, patchers));
+                // The groupers emit a task per target block; each goes to the first patcher
+                // that takes one.
+                pipeline.resize(max_threads, true)?;
+                let patchers = table.in_place_update_patchers(
+                    builder.ctx.clone(),
+                    &self.spec,
+                    patch_cluster_stats_gen.clone(),
+                    self.segments.clone(),
+                    self.table_meta_timestamps,
+                    max_threads,
+                )?;
+                pipeline.add_pipe(Pipe::create(max_threads, max_threads, patchers));
                 if mixed {
                     pipeline.try_resize(1)?;
                 }

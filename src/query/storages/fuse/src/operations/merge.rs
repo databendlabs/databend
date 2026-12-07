@@ -29,6 +29,7 @@ use super::merge_into::InPlaceUpdateSpec;
 use super::merge_into::MatchedAggregator;
 use super::merge_into::MatchedAggregatorConfig;
 use super::merge_into::PatchSpec;
+use super::merge_into::PatcherShared;
 use super::merge_into::TransformBlockPatcher;
 use super::mutation::SegmentIndex;
 use crate::FuseTable;
@@ -146,16 +147,17 @@ impl FuseTable {
         Ok(aggregator.into_pipe_item())
     }
 
-    /// A [`TransformBlockPatcher`] for the in-place matched path of MERGE INTO and
-    /// UPDATE ... FROM. Its input holds the rows of each target block consecutively.
-    pub fn in_place_update_patcher(
+    /// `num_patchers` [`TransformBlockPatcher`]s for the in-place matched path of MERGE INTO
+    /// and UPDATE ... FROM. They share the IO budget and take one task per target block.
+    pub fn in_place_update_patchers(
         &self,
         ctx: Arc<dyn TableContext>,
         spec: &InPlaceUpdateSpec,
         cluster_stats_gen: ClusterStatsGenerator,
         segment_locations: Vec<(SegmentIndex, Location)>,
         table_meta_timestamps: TableMetaTimestamps,
-    ) -> Result<PipeItem> {
+        num_patchers: usize,
+    ) -> Result<Vec<PipeItem>> {
         let func_ctx = ctx.get_function_context()?;
         let block_builder =
             self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps)?;
@@ -166,12 +168,13 @@ impl FuseTable {
             .iter()
             .map(|field| DataType::from(field.data_type()))
             .collect::<Vec<_>>();
-        let spec = PatchSpec::try_create(spec, &stored_types, func_ctx)?;
         let config = MatchedAggregatorConfig::try_create(self, block_builder)?;
-        Ok(TransformBlockPatcher::into_pipe_item(
-            config,
-            spec,
-            segment_locations,
-        ))
+        let shared = PatcherShared::create(config, segment_locations, num_patchers);
+        (0..num_patchers)
+            .map(|_| {
+                let spec = PatchSpec::try_create(spec, &stored_types, func_ctx.clone())?;
+                Ok(TransformBlockPatcher::into_pipe_item(shared.clone(), spec))
+            })
+            .collect()
     }
 }

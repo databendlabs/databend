@@ -14,7 +14,10 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::time::Instant;
 
+use bytes::BytesMut;
+use databend_common_base::runtime::UnlimitedFuture;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::Result;
@@ -24,10 +27,15 @@ use databend_common_metrics::storage::*;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::TableDataCacheKey;
+use databend_storages_common_cache::UnitsRead;
 use databend_storages_common_cache::kinds::column;
+use databend_storages_common_io::MergeIOReadResult;
+use databend_storages_common_io::OwnerMemory;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockDataFile;
+use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
+use opendal::Buffer;
 
 use crate::BlockReadResult;
 use crate::io::BlockReadContext;
@@ -63,7 +71,90 @@ impl BlockReader {
     }
 }
 
+impl BlockReader {
+    /// Reads the projected columns of `block`, as [`Self::read_files_by_merge_io`] does, for a
+    /// reader of every column of the block. A block in one file whose columns no cache may hold
+    /// is read with one request for the whole file, instead of a request per merged range of
+    /// column chunks.
+    #[async_backtrace::framed]
+    pub async fn read_block_files(
+        &self,
+        settings: &ReadSettings,
+        block: &BlockMeta,
+    ) -> Result<BlockReadResult> {
+        let context = self.read_context();
+        let projected_bytes = context
+            .project_indices()
+            .values()
+            .filter_map(|(column_id, _, _)| block.col_metas.get(column_id))
+            .map(|meta| meta.offset_length().1)
+            .sum::<u64>();
+        let cached = FuseCaches::instance()
+            .column_arrays
+            .with_policy(self.policy)
+            .is_enabled()
+            || DiskCachedStorage::new(self.operator.clone())
+                .uses_disk(CacheKind::of::<column::Data>(), self.policy.disk);
+        // A file that also holds the chunks of dropped columns is read by range.
+        if block.is_split() || cached || projected_bytes * 2 < block.file_size {
+            return context
+                .read_files_by_merge_io(settings, &block.data_files(), &None)
+                .await;
+        }
+        context
+            .read_whole_file(&block.location.0, block.file_size, &block.col_metas)
+            .await
+    }
+}
+
 impl BlockReadContext {
+    /// The projected columns of the file at `location`, of `len` bytes, read with one request.
+    async fn read_whole_file(
+        &self,
+        location: &str,
+        len: u64,
+        columns_meta: &HashMap<ColumnId, ColumnMeta>,
+    ) -> Result<BlockReadResult> {
+        metrics_inc_remote_io_read_parts(1);
+        let start = Instant::now();
+        let op = self.operator().clone();
+        let buffer = UnlimitedFuture::create(async move {
+            let reader = op.reader(location).await?;
+            // One exact-sized buffer, charged to the reading query, as merge IO reads.
+            let mut buf = BytesMut::with_capacity(len as usize);
+            reader.read_into(&mut buf, 0..len).await?;
+            Ok::<_, opendal::Error>(Buffer::from(buf.freeze()))
+        })
+        .await
+        .map_err(|err| self.file_owner.missing_file_error("Block file", err.into()))?;
+        metrics_inc_remote_io_read_milliseconds(start.elapsed().as_millis() as u64);
+        metrics_inc_remote_io_seeks(1);
+        metrics_inc_remote_io_read_bytes(len);
+        metrics_inc_remote_io_seeks_after_merged(1);
+        metrics_inc_remote_io_read_bytes_after_merged(len);
+        Profile::record_usize_profile(ProfileStatisticsName::ScanBytesFromRemote, len as usize);
+
+        let mut columns_chunk_offsets = HashMap::with_capacity(columns_meta.len());
+        for (column_id, _, _) in self.project_indices().values() {
+            if let Some(column_meta) = columns_meta.get(column_id) {
+                let (offset, len) = column_meta.offset_length();
+                let range = offset as usize..(offset + len) as usize;
+                columns_chunk_offsets.insert(*column_id, (0, range));
+            }
+        }
+        let fetched = MergeIOReadResult::create(
+            OwnerMemory::create(vec![(0, buffer)]),
+            columns_chunk_offsets,
+            location.to_string(),
+        );
+        let block_read_res = BlockReadResult::from(UnitsRead {
+            cached: HashMap::new(),
+            fetched,
+        });
+        self.report_cache_metrics(&block_read_res, std::iter::once(&(0..len)));
+        Ok(block_read_res)
+    }
+
     /// Reads the projected columns of a block from each of its data files at the same time.
     #[async_backtrace::framed]
     pub async fn read_files_by_merge_io(

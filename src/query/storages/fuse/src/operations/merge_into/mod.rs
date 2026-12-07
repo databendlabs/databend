@@ -24,6 +24,7 @@ pub use processors::MatchedSplitProcessor;
 pub use processors::MergeIntoNotMatchedProcessor;
 pub use processors::MixRowIdKindAndLog;
 pub use processors::MutationSplitProcessor;
+pub(crate) use processors::PatcherShared;
 pub use processors::RowNumberAndLogSplitProcessor;
 pub use processors::SourceFullMatched;
 pub(crate) use processors::TransformBlockPatcher;
