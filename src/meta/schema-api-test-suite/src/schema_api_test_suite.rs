@@ -134,7 +134,7 @@ use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::MarkedDeletedIndexType;
 use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
-use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_IDS;
+use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::RenameDictionaryReq;
@@ -2466,23 +2466,11 @@ impl SchemaApiTestSuite {
                 source_before_create.ident.seq,
             ));
             // A new FUSE table records that no MV reads it.
-            assert_eq!(
-                source_before_create
-                    .meta
-                    .materialized_view_ids()
-                    .map(|mv_ids| mv_ids.len()),
-                Some(0)
-            );
+            assert_eq!(source_before_create.meta.materialized_view_count(), Some(0));
             let created = mt.create_table(req).await?;
             let source_after_create = util.get_table().await?;
             assert!(source_after_create.ident.seq > source_before_create.ident.seq);
-            assert_eq!(
-                source_after_create
-                    .meta
-                    .materialized_view_ids()
-                    .map(|mv_ids| mv_ids.len()),
-                Some(1)
-            );
+            assert_eq!(source_after_create.meta.materialized_view_count(), Some(1));
             assert_eq!(
                 source_after_create.meta.options.get("change_tracking"),
                 Some(&"true".to_string())
@@ -2647,13 +2635,7 @@ impl SchemaApiTestSuite {
                 .await?;
             assert!(updated_source.meta.schema.has_field("added"));
             assert_eq!(updated_source.meta.comment, "ordinary metadata update");
-            assert_eq!(
-                updated_source
-                    .meta
-                    .materialized_view_ids()
-                    .map(|mv_ids| mv_ids.len()),
-                Some(1)
-            );
+            assert_eq!(updated_source.meta.materialized_view_count(), Some(1));
             assert_eq!(
                 updated_source
                     .meta
@@ -2666,13 +2648,7 @@ impl SchemaApiTestSuite {
 
         let source_mv_count = |table_id| async move {
             let table_meta = mt.get_pb(&TableId::new(table_id)).await?;
-            anyhow::Ok(
-                table_meta
-                    .unwrap()
-                    .data
-                    .materialized_view_ids()
-                    .map(|mv_ids| mv_ids.len()),
-            )
+            anyhow::Ok(table_meta.unwrap().data.materialized_view_count())
         };
 
         let current_mv = mt
@@ -2683,38 +2659,11 @@ impl SchemaApiTestSuite {
                 &definition,
             ))
             .await?;
-        // A source that already tracks changes is still updated, with its MVs.
-        let source_mv_ids = BTreeSet::from([mv_id, current_mv.table_id]);
-        assert_eq!(
-            util.get_table().await?.meta.materialized_view_ids(),
-            Some(source_mv_ids.clone())
-        );
+        // A source that already tracks changes is still updated, with its MV count.
+        assert_eq!(source_mv_count(source_table_id).await?, Some(2));
 
-        // The MVs are read by the recorded ids as they are listed; a recorded id of an MV that
-        // no longer exists, or of an MV of another source, is skipped.
-        {
-            let listed = mt
-                .list_valid_mvs_by_source_table_id(&tenant, source_table_id, None)
-                .await?;
-            assert_eq!(listed.len(), 2);
-            let mut recorded = source_mv_ids.clone();
-            recorded.insert(u64::MAX);
-            let read = mt
-                .list_valid_mvs_by_source_table_id(&tenant, source_table_id, Some(&recorded))
-                .await?;
-            assert_eq!(read, listed);
-            let of_other_source = mt
-                .list_valid_mvs_by_source_table_id(
-                    &tenant,
-                    replacement_source_table_id,
-                    Some(&source_mv_ids),
-                )
-                .await?;
-            assert!(of_other_source.is_empty());
-        }
-
-        // The meta API owns the ids: a metadata commit keeps them whatever the caller writes, and
-        // a table without them, as created by an older version, gets the ids of its bindings.
+        // The meta API owns the count: a metadata commit keeps it whatever the caller writes, and
+        // a table without one, as created by an older version, gets the number of its bindings.
         for (caller_count, stored_count) in [(Some("7"), Some("2")), (None, None)] {
             let source_table = util.get_table().await?;
             if stored_count.is_none() {
@@ -2722,7 +2671,10 @@ impl SchemaApiTestSuite {
                     .upsert_table_option(UpsertTableOptionReq {
                         table_id: source_table_id,
                         seq: MatchSeq::Exact(source_table.ident.seq),
-                        options: HashMap::from([(OPT_KEY_MATERIALIZED_VIEW_IDS.to_string(), None)]),
+                        options: HashMap::from([(
+                            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+                            None,
+                        )]),
                     })
                     .await;
                 assert!(reply.is_ok());
@@ -2731,12 +2683,13 @@ impl SchemaApiTestSuite {
             let source_table = util.get_table().await?;
             let mut new_source_meta = source_table.meta.clone();
             match caller_count {
-                Some(count) => new_source_meta
-                    .options
-                    .insert(OPT_KEY_MATERIALIZED_VIEW_IDS.to_string(), count.to_string()),
+                Some(count) => new_source_meta.options.insert(
+                    OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+                    count.to_string(),
+                ),
                 None => new_source_meta
                     .options
-                    .remove(OPT_KEY_MATERIALIZED_VIEW_IDS),
+                    .remove(OPT_KEY_MATERIALIZED_VIEW_COUNT),
             };
             let result = mt
                 .update_multi_table_meta(&tenant, UpdateMultiTableMetaReq {

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -149,10 +148,10 @@ use super::garbage_collection_api::HistoryTablesForGc;
 use super::garbage_collection_api::ORPHAN_POSTFIX;
 use super::garbage_collection_api::get_history_tables_for_gc;
 use super::materialized_view_api::MVSourceChanges;
-use super::materialized_view_api::carry_materialized_view_ids;
+use super::materialized_view_api::carry_materialized_view_count;
 use super::materialized_view_api::mget_responses;
 use super::materialized_view_api::put_source_table_metas;
-use super::materialized_view_api::records_materialized_view_ids;
+use super::materialized_view_api::records_materialized_view_count;
 use super::schema_api::VersionedTable;
 use super::schema_api::construct_drop_table_txn_operations;
 use super::schema_api::get_db_by_id_or_err;
@@ -560,8 +559,8 @@ where
 
         // A new table has no materialized view yet.
         let mut table_meta = req.table_meta.clone();
-        if records_materialized_view_ids(&table_meta) {
-            table_meta.set_materialized_view_ids(&BTreeSet::new());
+        if records_materialized_view_count(&table_meta) {
+            table_meta.set_materialized_view_count(0);
         }
 
         let mut trials = txn_backoff(None, func_name!());
@@ -755,7 +754,7 @@ where
                     mv_changes.add(source_table_id, table_id);
                 }
 
-                // Write the source option update and the MV ids of each source whose MVs
+                // Write the source option update and the MV count of each source whose MVs
                 // change in one put per source, each guarded by the sequence it is read at.
                 let source_metas = put_source_table_metas(
                     self,
@@ -909,7 +908,7 @@ where
             if opt.1 == 0 {
                 return Ok(DropTableReply {});
             }
-            // Dropping an MV rewrites the MV ids of its source, if the source still exists.
+            // Dropping an MV rewrites the MV count of its source, if the source still exists.
             put_source_table_metas(self, tenant, None, &mv_changes, &mut txn).await?;
 
             let (succ, _responses) = send_txn(self, txn).await?;
@@ -1614,7 +1613,7 @@ where
                 ))
             })?;
             // Guarded by the `tb_meta_seq` condition below.
-            carry_materialized_view_ids(
+            carry_materialized_view_count(
                 self,
                 tenant,
                 req.table_id,

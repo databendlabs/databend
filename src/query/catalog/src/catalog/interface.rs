@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::unimplemented;
@@ -238,14 +237,11 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
         mv_table_id: u64,
     ) -> Result<Option<SeqV<MVDefinition>>>;
 
-    /// Get the valid MVs of a source table, for query rewrite. `recorded_mv_ids` are the ids
-    /// its `TableMeta` records, see `TableMeta::materialized_view_ids`: the MVs are read by
-    /// them. `None` lists the MVs of the source.
+    /// Get the valid MVs of a source table, for query rewrite.
     async fn list_valid_mvs_by_source_table_id(
         &self,
         _tenant: &Tenant,
         _source_table_id: u64,
-        _recorded_mv_ids: Option<&BTreeSet<u64>>,
     ) -> Result<Vec<MVInfo>> {
         Ok(vec![])
     }

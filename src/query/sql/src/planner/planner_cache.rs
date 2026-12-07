@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -136,7 +135,7 @@ impl Planner {
         let mv_fingerprints = visitor
             .mv_sources
             .iter()
-            .map(|(source, _)| mv_fingerprint(source.1, &mv_source_bindings[source]))
+            .map(|source| mv_fingerprint(source.1, &mv_source_bindings[source]))
             .collect::<Vec<_>>();
 
         let func_ctx = self.ctx.get_function_context()?;
@@ -171,10 +170,10 @@ impl Planner {
     /// The valid materialized views of each source table, once per table. `None` if one cannot
     /// be read; the statement is then not cached. Read only once the statement is known to be
     /// cacheable, as keying a plan that is not cached would read them for nothing.
-    async fn read_mv_source_bindings(&self, sources: &[MVSource]) -> Option<MVSourceBindings> {
+    async fn read_mv_source_bindings(&self, sources: &[(String, u64)]) -> Option<MVSourceBindings> {
         let tenant = self.ctx.get_tenant();
         let mut bindings = MVSourceBindings::with_capacity(sources.len());
-        for (source @ (catalog, source_table_id), recorded_mv_ids) in sources {
+        for source @ (catalog, source_table_id) in sources {
             if bindings.contains_key(source) {
                 continue;
             }
@@ -183,11 +182,7 @@ impl Planner {
                 .get_catalog(catalog)
                 .await
                 .ok()?
-                .list_valid_mvs_by_source_table_id(
-                    &tenant,
-                    *source_table_id,
-                    recorded_mv_ids.as_ref(),
-                )
+                .list_valid_mvs_by_source_table_id(&tenant, *source_table_id)
                 .await
                 .ok()?;
             bindings.insert(source.clone(), Arc::new(materialized_views));
@@ -443,16 +438,12 @@ impl Planner {
 struct TableRefVisitor {
     ctx: Arc<dyn TableContext>,
     table_snapshots: Vec<TableSnapshot>,
-    // Each table read that may be the source of materialized views.
-    mv_sources: Vec<MVSource>,
+    // The catalog and id of each table read, a possible source of materialized views.
+    mv_sources: Vec<(String, u64)>,
     name_resolution_ctx: NameResolutionContext,
     cache_miss: bool,
     has_security_policy: bool,
 }
-
-/// The catalog and id of a table, and the ids of the materialized views it records, see
-/// `TableMeta::materialized_view_ids`.
-type MVSource = ((String, u64), Option<BTreeSet<u64>>);
 
 pub(crate) struct PlanCacheContext {
     /// The key of the whole statement.
@@ -638,13 +629,11 @@ impl TableRefVisitor {
                         return;
                     }
                     // Its materialized views are read once the whole statement is known to be
-                    // cacheable: see `read_mv_source_bindings`. A table that records that it has
-                    // no MV has none to read; one created later rewrites its metadata, which
-                    // changes the table snapshot of the cached plan.
-                    let recorded_mv_ids = table.get_table_info().meta.materialized_view_ids();
-                    if !recorded_mv_ids.as_ref().is_some_and(BTreeSet::is_empty) {
-                        self.mv_sources
-                            .push(((catalog_name, table.get_id()), recorded_mv_ids));
+                    // cacheable: see `read_mv_source_bindings`. A table that records no MV has
+                    // none to read; one created later rewrites its metadata, which changes the
+                    // table snapshot of the cached plan.
+                    if table.get_table_info().meta.may_have_materialized_views() {
+                        self.mv_sources.push((catalog_name, table.get_id()));
                     }
                     if let Some(snapshot) = TableSnapshot::from_resolved_table(table.as_ref()) {
                         self.has_security_policy |= snapshot.has_security_policy();
