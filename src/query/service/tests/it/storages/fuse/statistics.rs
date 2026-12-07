@@ -12,11 +12,13 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Column;
@@ -51,6 +53,7 @@ use databend_query::storages::fuse::io::TableMetaLocationGenerator;
 use databend_query::storages::fuse::statistics::ClusterStatsGenerator;
 use databend_query::storages::fuse::statistics::ClusterStatsKey;
 use databend_query::storages::fuse::statistics::ClusterStatsLayout;
+use databend_query::storages::fuse::statistics::ColumnDefaults;
 use databend_query::storages::fuse::statistics::RowOrientedSegmentBuilder;
 use databend_query::storages::fuse::statistics::VectorClusterInfo;
 use databend_query::storages::fuse::statistics::VectorClusterOperator;
@@ -61,6 +64,8 @@ use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
+use databend_storages_common_table_meta::meta::ColumnMeta;
+use databend_storages_common_table_meta::meta::ColumnMetaV0;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::Statistics;
@@ -980,6 +985,168 @@ fn test_reduce_block_meta() -> anyhow::Result<()> {
     assert_eq!(acc_file_size, stats.compressed_byte_size);
     assert_eq!(acc_bloom_filter_index_size, stats.index_size);
 
+    Ok(())
+}
+
+// A block written before ADD COLUMN does not store the column and reads it as the
+// default value. A block that stores a column without statistics leaves it unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_column_statistics_complete_with_defaults() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+    let int = |v: i32| Scalar::Number(NumberScalar::Int32(v));
+    let int_type = TableDataType::Number(NumberDataType::Int32);
+    let schema = TableSchema::new(vec![
+        TableField::new_from_column_id("id", int_type.clone(), 0),
+        TableField::new_from_column_id("c", int_type.wrap_nullable(), 1)
+            .with_default_expr(Some("5".to_string())),
+        TableField::new_from_column_id("ts", TableDataType::Timestamp, 2)
+            .with_default_expr(Some("'2024-01-01 00:00:00'".to_string())),
+        TableField::new_from_column_id(
+            "a",
+            TableDataType::Array(Box::new(int_type.clone())).wrap_nullable(),
+            3,
+        ),
+        TableField::new_from_column_id("ts_utc", TableDataType::Timestamp, 4)
+            .with_default_expr(Some("'2024-01-01 00:00:00.000000+00:00'".to_string())),
+    ]);
+    let defaults = ColumnDefaults::new(ctx, Arc::new(schema));
+
+    let block = |stats: &[(u32, i32)], stored: &[u32]| {
+        let col_stats = stats
+            .iter()
+            .map(|(id, v)| (*id, ColumnStatistics::new(int(*v), int(*v), 0, 4, Some(1))))
+            .collect::<HashMap<_, _>>();
+        let col_metas = stored
+            .iter()
+            .map(|id| (*id, ColumnMeta::Parquet(ColumnMetaV0::new(0, 4, 1))))
+            .collect::<HashMap<_, _>>();
+        BlockMeta::new(
+            1,
+            4,
+            4,
+            col_stats,
+            col_metas,
+            None,
+            ("".to_owned(), 0),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Lz4Raw,
+            None,
+        )
+    };
+    let reduce =
+        |blocks: &[BlockMeta]| reduce_block_metas(blocks, BlockThresholds::default(), None);
+    let old = block(&[(0, 1)], &[0]);
+    let new = block(&[(0, 2), (1, 10)], &[0, 1]);
+    let no_stats = block(&[(0, 3)], &[0, 1]);
+
+    // `old` does not store the column and counts as the default 5.
+    let blocks = [old, new.clone()];
+    let summary = reduce(&blocks)?;
+    let Cow::Owned(mut stats) = defaults.segment_summary(&summary, &blocks) else {
+        panic!("expected the missing column statistics to be filled");
+    };
+    assert_eq!(stats.col_stats[&1].min(), &int(5));
+    assert_eq!(stats.col_stats[&1].max(), &int(10));
+    // A timestamp default without an offset, read in the time zone of each session, and
+    // an array leaf without a default are not completed, and do not keep the summary
+    // incomplete. A timestamp default with an offset is the same instant everywhere.
+    assert!(!stats.col_stats.contains_key(&2) && !stats.col_stats.contains_key(&3));
+    let utc = Scalar::Timestamp(1_704_067_200_000_000);
+    assert_eq!(stats.col_stats[&4].min(), &utc);
+    assert!(defaults.is_complete(&stats));
+
+    // `no_stats` stores the column without statistics: it stays unknown.
+    let blocks = [no_stats.clone(), new];
+    let summary = reduce(&blocks)?;
+    assert!(
+        !(defaults.segment_summary(&summary, &blocks))
+            .col_stats
+            .contains_key(&1)
+    );
+    // And subtracting those rows leaves it unknown.
+    reducers::deduct_statistics_mut(&mut stats, &reduce(&[no_stats])?);
+    assert!(!stats.col_stats.contains_key(&1));
+
+    // So does subtracting more NULLs than counted, as older versions could count.
+    let with_nulls = |row_count, null_count| Statistics {
+        row_count,
+        col_stats: HashMap::from([(
+            1,
+            ColumnStatistics::new(int(5), int(5), null_count, 0, None),
+        )]),
+        ..Default::default()
+    };
+    let mut stats = with_nulls(3, 1);
+    reducers::deduct_statistics_mut(&mut stats, &with_nulls(2, 2));
+    assert!(!stats.col_stats.contains_key(&1));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_column_statistics_complete_with_literal_defaults() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+    let timestamp = TableDataType::Timestamp;
+    let timestamp_tz = TableDataType::TimestampTz;
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let pair = TableDataType::Tuple {
+        fields_name: vec!["ts".to_string(), "n".to_string()],
+        fields_type: vec![timestamp.clone(), int.clone()],
+    };
+    for (data_type, default, complete) in [
+        (timestamp.clone(), "'2024-01-01 00:00:00'", false),
+        (timestamp.clone(), "'2024-01-01 00:00:00'::TIMESTAMP", false),
+        (
+            timestamp.clone(),
+            "to_timestamp('2024-01-01 00:00:00')",
+            false,
+        ),
+        (timestamp.clone(), "'2024-01-01 00:00:00+00:00'", true),
+        (timestamp.clone(), "'2024-02-30 00:00:00+00:00'", false),
+        (timestamp.wrap_nullable(), "NULL", true),
+        (timestamp_tz.clone(), "'2024-01-01T08:00:00+0800'", true),
+        // As DDL stores a TIMESTAMP_TZ value.
+        (
+            timestamp_tz.clone(),
+            "'2024-01-01 08:00:00.000000 +0800'",
+            true,
+        ),
+        (timestamp_tz, "'2024-01-01 08:00:00'", false),
+        (TableDataType::Date, "'2024-01-01'", true),
+        (TableDataType::Date, "'2024-02-30'", false),
+        (int.clone(), "-5", true),
+        (int.clone(), "1.9", false),
+        (
+            int,
+            "to_minute(to_timestamp('2024-01-01 00:00:00+00:00'))",
+            false,
+        ),
+        (pair.clone(), "('2024-01-01T00:00:00Z', -5)", true),
+        (pair, "('2024-01-01 00:00:00', -5)", false),
+    ] {
+        let field = TableField::new("a", data_type).with_default_expr(Some(default.to_string()));
+        let schema = TableSchema::new(vec![field]);
+        let defaults = ColumnDefaults::of_fields(ctx.clone(), &schema, |_| true);
+        let mut summary = Statistics {
+            row_count: 2,
+            ..Default::default()
+        };
+        defaults.complete_new_columns(&mut summary);
+        for id in schema.field(0).leaf_column_ids() {
+            assert_eq!(summary.col_stats.contains_key(&id), complete, "{default}");
+        }
+    }
     Ok(())
 }
 

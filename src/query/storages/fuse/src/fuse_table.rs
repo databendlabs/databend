@@ -1519,8 +1519,11 @@ impl Table for FuseTable {
                 .read_segments::<Arc<CompactSegmentInfo>>(chunk, CachePolicy::READ_ONLY)
                 .await?;
             let mut partial_col_stats = Vec::with_capacity(chunk_size);
-            // 1. Carry the previously reduced ranges
-            partial_col_stats.push(reduced);
+            // 1. Carry the previously reduced ranges: a column takes ranges only from
+            // all inputs, so there are none to carry before the first chunk.
+            if idx > 0 {
+                partial_col_stats.push(reduced);
+            }
             // 2. Append ranges of this chunk
             for compacted_seg in segments.into_iter() {
                 let segment = compacted_seg?;

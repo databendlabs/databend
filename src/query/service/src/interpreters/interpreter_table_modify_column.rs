@@ -477,20 +477,17 @@ impl ModifyTableColumnInterpreter {
                     modify_comment = true;
                 }
 
-                // Check for NULL values in columns that are being changed to NOT NULL
+                // Check for NULL values in columns that are being changed to NOT NULL.
+                // Without statistics of the column, the table rebuild below checks the
+                // values when it casts them.
                 if old_field.data_type.is_nullable() && !field.data_type.is_nullable() {
                     let statistics_provider = fuse_table
                         .column_statistics_provider(self.ctx.clone())
                         .await?;
-                    let column_stat = statistics_provider
-                        .column_statistics(old_field.column_id)
-                        .ok_or_else(|| {
-                            ErrorCode::UnknownColumn(format!(
-                                "Cannot find statistics for column '{}' (id: {})",
-                                field.name, old_field.column_id
-                            ))
-                        })?;
-                    if column_stat.null_count() > 0 {
+                    if let Some(column_stat) =
+                        statistics_provider.column_statistics(old_field.column_id)
+                        && column_stat.null_count() > 0
+                    {
                         return Err(ErrorCode::BadArguments(format!(
                             "Cannot change column '{}' to NOT NULL: contains {} NULL values",
                             field.name,
@@ -546,6 +543,8 @@ impl ModifyTableColumnInterpreter {
                 // 1. alter column from string to binary in parquet or data type not changed.
                 // 2. default expr and computed expr not changed. Otherwise, we need fill value for
                 //    new added column.
+                // A changed default must rewrite the data: segment statistics count the rows
+                // that do not store a column as its current default (`ColumnDefaults`).
                 if ((format_as_parquet && is_alter_column_string_to_binary)
                     || is_metadata_only_decimal_widening
                     || old_field.data_type == field.data_type)

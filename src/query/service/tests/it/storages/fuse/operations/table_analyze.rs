@@ -612,6 +612,76 @@ fn table_options_with_histogram(
     )
 }
 
+// ANALYZE completes the snapshot summary from the blocks, and keeps the segments.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_analyze_completes_added_column_snapshot_stats() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    for sql in [
+        "set enable_compact_after_write = 0",
+        "create table t_added(id int) enable_auto_analyze = 0",
+        "insert into t_added values (1)",
+        "insert into t_added values (2)",
+        "alter table t_added add column c int default 5",
+        "insert into t_added values (3, 10)",
+        // Removes a segment whole, whose summary lacks `c`.
+        "delete from t_added where id = 1",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let table = latest_fuse_table(&ctx, "t_added").await?;
+    let before = table.read_table_snapshot().await?.unwrap();
+    assert!(!before.summary.col_stats.contains_key(&1));
+
+    fixture
+        .execute_command("analyze table t_added noscan")
+        .await?;
+    let table = latest_fuse_table(&ctx, "t_added").await?;
+    let after = table.read_table_snapshot().await?.unwrap();
+    assert_eq!(after.segments, before.segments);
+    let int = |v| Scalar::Number(NumberScalar::Int32(v));
+    assert_eq!(after.summary.col_stats[&1].min(), &int(5));
+    assert_eq!(after.summary.col_stats[&1].max(), &int(10));
+    Ok(())
+}
+
+// A column without statistics can still hold values, as after DELETE removes a segment that
+// lacks them: append Top-N must not be built from the inserted rows alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_append_top_n_needs_column_statistics() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    for sql in [
+        "set enable_table_snapshot_stats = 1",
+        "set enable_compact_after_write = 0",
+        "create table t_top(a int) approx_distinct_columns = '' enable_auto_analyze = 0",
+        "insert into t_top select number::int from numbers(100)",
+        "alter table t_top add column b int null",
+        "alter table t_top set options(analyze_frequency_columns = 'b', analyze_top_n_size = 2)",
+        "insert into t_top select number::int + 100, 1 from numbers(100)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    // ADD COLUMN gives `b` the statistics of the rows before it: all NULL.
+    assert!(has_top_n(&ctx, "t_top", 1).await?);
+
+    // Removes the segment written before ADD COLUMN whole: its summary lacks `b`.
+    for sql in [
+        "delete from t_top where a < 100",
+        "insert into t_top select number::int, 7 from numbers(10)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    assert!(!has_top_n(&ctx, "t_top", 1).await?);
+    Ok(())
+}
+
+async fn has_top_n(ctx: &Arc<QueryContext>, name: &str, column_id: ColumnId) -> Result<bool> {
+    let table = latest_fuse_table(ctx, name).await?;
+    let provider = table.column_statistics_provider(ctx.clone()).await?;
+    Ok(provider.top_n(column_id).is_some())
+}
+
 /// The hook path: NOSCAN, HLL and column statistics only.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_analyze_rebases_append_only_snapshot() -> anyhow::Result<()> {
