@@ -174,6 +174,46 @@ SELECT id, stock > 0 FROM o1 ORDER BY id
 2 1
 3 1
 
+## A SET of a cluster key column to the value WHERE equates it with stays in place, also when
+## duplicate matches take the first non-NULL value of each column.
+statement ok
+CREATE TABLE ck (id INT, part INT, v INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO ck VALUES (1, 7, 1), (2, 7, 2), (3, 8, 3)
+
+statement ok
+CREATE TABLE ck_src (id INT, part INT, v INT NULL)
+
+statement ok
+INSERT INTO ck_src VALUES (1, 7, NULL), (1, 7, 10), (2, 7, 20)
+
+statement error 1135
+UPDATE ck SET part = s.part, v = s.v FROM ck_src AS s WHERE ck.id = s.id AND ck.part = s.part
+
+statement ok
+set error_on_nondeterministic_update = 0
+
+query I
+UPDATE ck SET part = s.part, v = s.v FROM ck_src AS s WHERE ck.id = s.id AND ck.part = s.part
+----
+2
+
+statement ok
+set error_on_nondeterministic_update = 1
+
+query III
+SELECT id, part, v FROM ck ORDER BY id
+----
+1 7 10
+2 7 20
+3 8 3
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck
+----
+1
+
 statement ok
 DROP FUNCTION js_in_place_id
 

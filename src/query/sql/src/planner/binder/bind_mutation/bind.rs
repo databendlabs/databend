@@ -289,12 +289,13 @@ impl Binder {
         let in_place = self.decide_in_place_update(
             &table,
             &bind_context,
+            &input,
             &mutation_type,
             &mutation_strategy,
             update_from,
             target_table_index,
             target_table_row_id_index,
-            &matched_evaluators,
+            &mut matched_evaluators,
         )?;
         if in_place.is_some() {
             // The matched clauses read target columns from the target blocks, not the input.

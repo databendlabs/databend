@@ -277,6 +277,142 @@ SELECT count(DISTINCT _block_name) FROM p
 ----
 2
 
+## A SET of a cluster key column to the value that ON equates it with keeps the column, so the
+## update stays in place, also through UPDATE *.
+statement ok
+CREATE OR REPLACE TABLE ck(k INT, part INT, v INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO ck VALUES (1, 7, 1), (2, 7, 2), (3, 8, 3)
+
+statement ok
+CREATE OR REPLACE TABLE ck_src(k INT, part INT, v INT)
+
+statement ok
+INSERT INTO ck_src VALUES (1, 7, 10), (2, 7, 20), (4, 7, 40)
+
+query II
+MERGE INTO ck USING ck_src AS s ON ck.part = s.part AND ck.k = s.k WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *
+----
+1 2
+
+query III
+SELECT k, part, v FROM ck ORDER BY k
+----
+1 7 10
+2 7 20
+3 8 3
+4 7 40
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck WHERE k IN (1, 2, 3)
+----
+1
+
+## The same through a constant, and through the condition of the WHEN clause.
+query I
+MERGE INTO ck USING (SELECT 100 AS v) s ON ck.part = 7 AND ck.k < 3 WHEN MATCHED THEN UPDATE SET ck.part = 7, ck.v = s.v
+----
+2
+
+query I
+MERGE INTO ck USING ck_src AS s ON ck.k = s.k WHEN MATCHED AND ck.part = s.part THEN UPDATE SET ck.part = s.part, ck.v = ck.v + 1
+----
+3
+
+query III
+SELECT k, part, v FROM ck ORDER BY k
+----
+1 7 101
+2 7 101
+3 8 3
+4 7 41
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck WHERE k IN (1, 2, 3)
+----
+1
+
+## When every assignment keeps its column, the matched rows still count as updated, and a
+## target row that two source rows match still fails with 1135.
+query I
+MERGE INTO ck USING ck_src AS s ON ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.k = s.k
+----
+3
+
+statement error 1135
+MERGE INTO ck USING (SELECT 1::INT AS k UNION ALL SELECT 1::INT) s ON ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.k = s.k
+
+query III
+SELECT k, part, v FROM ck ORDER BY k
+----
+1 7 101
+2 7 101
+3 8 3
+4 7 41
+
+## A TRY_CAST of a source column is evaluated: a value it cannot cast becomes NULL.
+query I
+MERGE INTO ck USING (SELECT 4::INT AS k, 'x' AS v) s ON ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.v = TRY_CAST(s.v AS INT)
+----
+1
+
+query I
+SELECT count(*) FROM ck WHERE k = 4 AND v IS NULL
+----
+1
+
+## A cluster key that may change keeps the RowFetch-based path: a value other than the one ON
+## equates the column with,
+query I
+MERGE INTO ck USING ck_src AS s ON ck.part = s.part AND ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.part = s.part + 1
+----
+3
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck WHERE k IN (1, 2, 3)
+----
+2
+
+## IS NOT DISTINCT FROM, which also holds for two NULLs,
+statement ok
+CREATE OR REPLACE TABLE nd(k INT, part INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO nd VALUES (1, NULL), (2, 2)
+
+query I
+MERGE INTO nd USING (SELECT 1::INT AS k, NULL::INT AS part) s ON nd.k = s.k AND nd.part IS NOT DISTINCT FROM s.part WHEN MATCHED THEN UPDATE *
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM nd
+----
+2
+
+## and a float, where -0.0 = 0.0.
+statement ok
+CREATE OR REPLACE TABLE fk(k FLOAT, v INT) CLUSTER BY (k)
+
+statement ok
+INSERT INTO fk VALUES (0.0, 1), (1.0, 2)
+
+query I
+MERGE INTO fk USING (SELECT -0.0::FLOAT AS k, 10::INT AS v) s ON fk.k = s.k WHEN MATCHED THEN UPDATE *
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM fk
+----
+2
+
+query I
+SELECT v FROM fk WHERE k = 0
+----
+10
+
 ## A clause that reads a target internal column other than _row_id:
 statement ok
 CREATE OR REPLACE TABLE i(id INT, s STRING)

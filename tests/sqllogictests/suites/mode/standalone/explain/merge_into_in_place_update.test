@@ -105,5 +105,41 @@ CommitSink
                     ├── apply join filters: [#0]
                     └── estimated rows: 2.00
 
+## A SET of a cluster key column to the value ON equates it with keeps the column: UPDATE *
+## stays in place.
+query T
+EXPLAIN MERGE INTO c USING (SELECT 1::INT AS id, 5::INT AS v) s ON c.id = s.id WHEN MATCHED THEN UPDATE *
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.c
+    └── HashJoin
+        ├── output columns: [c._row_id (#4), v (#1), id (#0)]
+        ├── join type: INNER
+        ├── build keys: [CAST(s.id (#0) AS Int32 NULL)]
+        ├── probe keys: [c.id (#2)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:CAST(s.id (#0) AS Int32 NULL), probe targets:[c.id (#2)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [id (#0), v (#1)]
+        │   ├── expressions: [1, 5]
+        │   ├── estimated rows: 1.00
+        │   └── DummyTableScan
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.c
+            ├── scan id: 0
+            ├── output columns: [id (#2), _row_id (#4)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
 statement ok
 DROP DATABASE test_explain_in_place_update

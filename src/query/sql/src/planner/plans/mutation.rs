@@ -57,7 +57,8 @@ pub struct MatchedEvaluator {
 /// qualifies; `None` selects the RowFetch-based path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InPlaceUpdate {
-    /// The fields of `schema_with_stream()` that any matched clause assigns.
+    /// The fields of `schema_with_stream()` that a matched clause assigns. An assignment of a
+    /// value the field already holds is dropped from the clauses and is not in the set.
     pub update_set: BTreeSet<FieldIndex>,
     pub dedup: DedupMode,
 }

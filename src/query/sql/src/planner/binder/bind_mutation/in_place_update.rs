@@ -23,7 +23,9 @@ use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
+use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
 
@@ -37,12 +39,14 @@ use crate::bind_normalized_key_exprs;
 use crate::binder::Binder;
 use crate::binder::MutationStrategy;
 use crate::binder::MutationType;
+use crate::binder::conjunctions;
 use crate::optimizer::ir::SExpr;
 use crate::parse_cluster_keys;
 use crate::parse_computed_field_index_expr;
 use crate::plans::AsyncFunctionCall;
 use crate::plans::DedupMode;
 use crate::plans::InPlaceUpdate;
+use crate::plans::JoinType;
 use crate::plans::MatchedEvaluator;
 use crate::plans::RelOperator;
 use crate::plans::UDFCall;
@@ -122,20 +126,214 @@ fn function_reads_target(expr: &ScalarExpr, is_target: &dyn Fn(Symbol) -> bool) 
     Ok(visitor.found)
 }
 
+/// One side of an equality that holds for every matched row.
+#[derive(Clone, PartialEq)]
+enum Term {
+    Column(Symbol),
+    /// An integer constant equal to an integer column, by value.
+    Integer(i128),
+    /// A constant of the type of the column it equals.
+    Constant(Scalar),
+}
+
+impl Term {
+    fn constant(value: &Scalar) -> Self {
+        match value {
+            Scalar::Number(number) if number.is_integer() => {
+                Term::Integer(number.integer_to_i128().unwrap())
+            }
+            value => Term::Constant(value.clone()),
+        }
+    }
+}
+
+/// The equalities `column = term` that hold for every row a matched clause takes, taken from
+/// the top-level conjuncts of the mutation input and of the clause condition. Only `=` counts:
+/// it holds for non-NULL equal values only, so a column that equals a term holds the same
+/// value as the term.
+#[derive(Clone, Default)]
+struct MatchedEqualities {
+    equalities: Vec<(Symbol, Term)>,
+}
+
+impl MatchedEqualities {
+    /// The equalities of the conjuncts that hold for every output row of `s_expr` with a
+    /// target row: the filters, and the conditions of the joins that do not pad the target
+    /// side with NULLs for a row they keep. Stops at any other operator.
+    fn of_input(s_expr: &SExpr, target_table_index: IndexType) -> Self {
+        let mut equalities = Self::default();
+        equalities.collect_input(s_expr, target_table_index);
+        equalities
+    }
+
+    fn collect_input(&mut self, s_expr: &SExpr, target_table_index: IndexType) {
+        match s_expr.plan() {
+            RelOperator::Filter(filter) => {
+                filter.predicates.iter().for_each(|scalar| self.add(scalar));
+            }
+            RelOperator::Join(join) => {
+                let joins_target = match join.join_type {
+                    JoinType::Inner | JoinType::Cross => true,
+                    // A row with a target row joins it to a source row.
+                    JoinType::Right => s_expr
+                        .children()
+                        .next()
+                        .is_some_and(|left| contains_scan(left, target_table_index)),
+                    JoinType::Left => s_expr
+                        .children()
+                        .nth(1)
+                        .is_some_and(|right| contains_scan(right, target_table_index)),
+                    _ => false,
+                };
+                if !joins_target {
+                    return;
+                }
+                for condition in &join.equi_conditions {
+                    if !condition.is_null_equal {
+                        self.add_pair(&condition.left, &condition.right);
+                    }
+                }
+                join.non_equi_conditions
+                    .iter()
+                    .for_each(|scalar| self.add(scalar));
+            }
+            _ => return,
+        }
+        for child in s_expr.children() {
+            self.collect_input(child, target_table_index);
+        }
+    }
+
+    fn add(&mut self, predicate: &ScalarExpr) {
+        for conjunct in conjunctions(predicate) {
+            if let ScalarExpr::FunctionCall(call) = conjunct
+                && call.func_name == "eq"
+                && let [left, right] = call.arguments.as_slice()
+            {
+                self.add_pair(left, right);
+            }
+        }
+    }
+
+    fn add_pair(&mut self, left: &ScalarExpr, right: &ScalarExpr) {
+        let (left, right) = (strip_nullable_cast(left), strip_nullable_cast(right));
+        match (left, right) {
+            (ScalarExpr::BoundColumnRef(left), ScalarExpr::BoundColumnRef(right)) => {
+                let data_type = left.column.data_type.remove_nullable();
+                if has_exact_equality(&data_type)
+                    && data_type == right.column.data_type.remove_nullable()
+                {
+                    self.equalities
+                        .push((left.column.index, Term::Column(right.column.index)));
+                    self.equalities
+                        .push((right.column.index, Term::Column(left.column.index)));
+                }
+            }
+            (ScalarExpr::BoundColumnRef(column), ScalarExpr::ConstantExpr(constant))
+            | (ScalarExpr::ConstantExpr(constant), ScalarExpr::BoundColumnRef(column)) => {
+                let data_type = column.column.data_type.remove_nullable();
+                let constant_type = constant.value.as_ref().infer_data_type();
+                let term = match (&constant_type, &data_type) {
+                    // `=` compares the integers.
+                    (DataType::Number(from), DataType::Number(to)) if widens_to(*from, *to) => {
+                        Term::constant(&constant.value)
+                    }
+                    _ if constant_type == data_type && has_exact_equality(&data_type) => {
+                        Term::Constant(constant.value.clone())
+                    }
+                    _ => return,
+                };
+                self.equalities.push((column.column.index, term));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `SET target = value` keeps the value of `target` in every row it applies to.
+    /// An integer constant is cast to the type of the integer column it equals: the cast
+    /// keeps its value.
+    fn keeps(&self, target: Symbol, value: &ScalarExpr) -> bool {
+        let term = match strip_nullable_cast(value) {
+            ScalarExpr::BoundColumnRef(column) if column.column.index == target => return true,
+            ScalarExpr::BoundColumnRef(column) => Term::Column(column.column.index),
+            ScalarExpr::ConstantExpr(constant) => Term::constant(&constant.value),
+            _ => return false,
+        };
+        self.equalities
+            .iter()
+            .any(|(column, equal)| *column == target && *equal == term)
+    }
+}
+
+/// `scalar` without the casts that only change its nullability.
+fn strip_nullable_cast(scalar: &ScalarExpr) -> &ScalarExpr {
+    match scalar {
+        ScalarExpr::CastExpr(cast)
+            if !cast.is_try
+                && cast.argument.data_type().remove_nullable()
+                    == cast.target_type.remove_nullable() =>
+        {
+            strip_nullable_cast(&cast.argument)
+        }
+        _ => scalar,
+    }
+}
+
+/// Whether two values of `data_type` that are `=` are the same value. Not floats, where
+/// `-0.0 = 0.0`.
+fn has_exact_equality(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Boolean
+        | DataType::String
+        | DataType::Date
+        | DataType::Timestamp
+        | DataType::Decimal(_) => true,
+        DataType::Number(number) => number.is_integer(),
+        _ => false,
+    }
+}
+
+/// Whether every value of integer type `from` is a value of integer type `to`, so that `=`
+/// between them compares integers.
+fn widens_to(from: NumberDataType, to: NumberDataType) -> bool {
+    from.is_integer()
+        && to.is_integer()
+        && match (from.is_signed(), to.is_signed()) {
+            (false, true) => from.bit_width() < to.bit_width(),
+            (true, false) => false,
+            _ => from.bit_width() <= to.bit_width(),
+        }
+}
+
+fn contains_scan(s_expr: &SExpr, table_index: IndexType) -> bool {
+    match s_expr.plan() {
+        RelOperator::Scan(scan) => scan.table_index == table_index,
+        _ => s_expr
+            .children()
+            .any(|child| contains_scan(child, table_index)),
+    }
+}
+
 impl Binder {
     /// Decides whether the matched rows of a mutation are updated in place, see
     /// [`InPlaceUpdate`]. `None` keeps the RowFetch-based path.
+    ///
+    /// An UPDATE clause that sets a column to a value the column already holds in every row
+    /// the clause takes (`SET t.k = s.k` under `t.k = s.k`) does not change it. On the
+    /// in-place path such assignments are dropped from `matched_evaluators`, so the column
+    /// can be a cluster or partition key and is not rewritten.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decide_in_place_update(
         &self,
         table: &Arc<dyn Table>,
         bind_context: &BindContext,
+        input: &SExpr,
         mutation_type: &MutationType,
         strategy: &MutationStrategy,
         update_from: bool,
         target_table_index: IndexType,
         row_id_index: Symbol,
-        matched_evaluators: &[MatchedEvaluator],
+        matched_evaluators: &mut [MatchedEvaluator],
     ) -> Result<Option<InPlaceUpdate>> {
         if !self
             .ctx
@@ -179,8 +377,8 @@ impl Binder {
         let is_target =
             |column: Symbol| metadata.column(column).table_index() == Some(target_table_index);
         let mut used_columns = ColumnSet::new();
-        let mut update_set = BTreeSet::new();
-        for evaluator in matched_evaluators {
+        let mut assigned = BTreeSet::new();
+        for evaluator in matched_evaluators.iter() {
             let update_list = evaluator.update.iter().flatten();
             for expr in evaluator
                 .condition
@@ -192,12 +390,12 @@ impl Binder {
                 }
                 expr.collect_used_columns(&mut used_columns);
             }
-            update_set.extend(update_list.map(|(field, _)| *field));
+            assigned.extend(update_list.map(|(field, _)| *field));
         }
         // `UPDATE *` numbers its fields without the computed ones; on a table with computed
         // columns its fields may name a computed column.
         let schema_with_stream = table.schema_with_stream();
-        if update_set
+        if assigned
             .iter()
             .any(|field| schema_with_stream.field(*field).computed_expr().is_some())
         {
@@ -216,6 +414,29 @@ impl Binder {
             if metadata.column(column).is_stream_column() {
                 return Ok(None);
             }
+        }
+
+        let input_equalities = MatchedEqualities::of_input(input, target_table_index);
+        let mut unchanged = Vec::with_capacity(matched_evaluators.len());
+        let mut update_set = BTreeSet::new();
+        for evaluator in matched_evaluators.iter() {
+            let mut fields = BTreeSet::new();
+            if let Some(update_list) = &evaluator.update {
+                let mut equalities = input_equalities.clone();
+                if let Some(condition) = &evaluator.condition {
+                    equalities.add(condition);
+                }
+                for (field, expr) in update_list {
+                    let name = schema_with_stream.field(*field).name();
+                    let target = Self::find_column_index(&metadata, target_table_index, name)?;
+                    if equalities.keeps(target, expr) {
+                        fields.insert(*field);
+                    } else {
+                        update_set.insert(*field);
+                    }
+                }
+            }
+            unchanged.push(fields);
         }
         drop(metadata);
 
@@ -248,6 +469,11 @@ impl Binder {
             return Ok(None);
         }
 
+        for (evaluator, fields) in matched_evaluators.iter_mut().zip(unchanged) {
+            if let Some(update_list) = &mut evaluator.update {
+                update_list.retain(|field, _| !fields.contains(field));
+            }
+        }
         Ok(Some(InPlaceUpdate {
             update_set,
             dedup: DedupMode::Error,
