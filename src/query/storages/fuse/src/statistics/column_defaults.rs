@@ -51,9 +51,10 @@ use crate::statistics::scalar_min_max;
 /// Holds the leaf columns of a stored field whose type has statistics and whose default
 /// is deterministic: changing the default rewrites the data (`do_set_data_type` in
 /// `interpreter_table_modify_column.rs`), so the default stays what the rows that do not
-/// store the column read. A default expression of a timestamp is left out unless it is
-/// NULL: a reader evaluates it in the time zone of its session, so statistics written
-/// by one session do not hold in another.
+/// store the column read. A default that is not the same value in every session time zone
+/// is left out, such as a timestamp stored without an offset before #21319: a reader
+/// evaluates it in the zone of its session, so statistics written by one session would
+/// not hold in another.
 #[derive(Default)]
 pub struct ColumnDefaults {
     /// The leaf columns of the stored fields whose type has statistics: the columns a
@@ -127,12 +128,9 @@ impl ColumnDefaults {
                     Ok(binder) => binder
                         .parse_and_bind(&DataField::from(field))
                         .is_ok_and(|expr| expr.is_deterministic())
-                        .then(|| binder.get_scalar(field).ok())
+                        .then(|| binder.get_scalar_in_any_time_zone(field).ok())
                         .flatten()
-                        .filter(|value| {
-                            value.is_null()
-                                || !reads_session_time_zone(&DataType::from(field.data_type()))
-                        }),
+                        .flatten(),
                     Err(_) => None,
                 }
             };
@@ -242,18 +240,5 @@ impl ColumnDefaults {
                 summary.col_stats.insert(*id, stats);
             }
         }
-    }
-}
-
-/// Whether a value of `data_type` parsed from the text of a default expression depends on
-/// the time zone of the session: a timestamp default is stored without a zone.
-fn reads_session_time_zone(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Timestamp | DataType::TimestampTz => true,
-        DataType::Nullable(inner) | DataType::Array(inner) | DataType::Map(inner) => {
-            reads_session_time_zone(inner)
-        }
-        DataType::Tuple(fields) => fields.iter().any(reads_session_time_zone),
-        _ => false,
     }
 }

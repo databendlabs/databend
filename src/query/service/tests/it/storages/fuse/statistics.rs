@@ -1007,6 +1007,8 @@ async fn test_column_statistics_complete_with_defaults() -> anyhow::Result<()> {
             TableDataType::Array(Box::new(int_type.clone())).wrap_nullable(),
             3,
         ),
+        TableField::new_from_column_id("ts_utc", TableDataType::Timestamp, 4)
+            .with_default_expr(Some("'2024-01-01 00:00:00.000000+00:00'".to_string())),
     ]);
     let defaults = ColumnDefaults::new(ctx, Arc::new(schema));
 
@@ -1055,19 +1057,22 @@ async fn test_column_statistics_complete_with_defaults() -> anyhow::Result<()> {
     };
     assert_eq!(stats.col_stats[&1].min(), &int(5));
     assert_eq!(stats.col_stats[&1].max(), &int(10));
-    // A timestamp default, read in the time zone of each session, and an array leaf
-    // without a default are not completed, and do not keep the summary incomplete.
+    // A timestamp default without an offset, read in the time zone of each session, and
+    // an array leaf without a default are not completed, and do not keep the summary
+    // incomplete. A timestamp default with an offset is the same instant everywhere.
     assert!(!stats.col_stats.contains_key(&2) && !stats.col_stats.contains_key(&3));
+    let utc = Scalar::Timestamp(1_704_067_200_000_000);
+    assert_eq!(stats.col_stats[&4].min(), &utc);
     assert!(defaults.is_complete(&stats));
 
     // `no_stats` stores the column without statistics: it stays unknown.
     let blocks = [no_stats.clone(), new];
     let summary = reduce(&blocks)?;
-    assert!(matches!(
-        defaults.segment_summary(&summary, &blocks),
-        Cow::Borrowed(_)
-    ));
-    assert!(!summary.col_stats.contains_key(&1));
+    assert!(
+        !(defaults.segment_summary(&summary, &blocks))
+            .col_stats
+            .contains_key(&1)
+    );
     // And subtracting those rows leaves it unknown.
     reducers::deduct_statistics_mut(&mut stats, &reduce(&[no_stats])?);
     assert!(!stats.col_stats.contains_key(&1));

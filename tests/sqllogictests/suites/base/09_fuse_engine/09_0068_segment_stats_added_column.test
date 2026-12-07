@@ -131,8 +131,8 @@ SELECT id FROM t_redefault WHERE c = 5
 ----
 1
 
-# A timestamp default is read in the time zone of the session: COMPACT SEGMENT in
-# one zone does not give it statistics that prune the rows in another.
+# A timestamp default is stored with its offset and is the same instant in every
+# time zone: COMPACT SEGMENT in one zone completes statistics that hold in another.
 statement ok
 CREATE TABLE t_tz (id INT) ROW_PER_BLOCK = 1
 
@@ -156,6 +156,11 @@ SELECT id FROM t_tz WHERE ts = '2024-01-01 00:00:00' ORDER BY id
 ----
 1
 2
+
+query T
+EXPLAIN SELECT id FROM t_tz WHERE ts = '2030-01-01 00:00:00'
+----
+<slt:ignore>range pruning: 1 to 0<slt:ignore>
 
 # ADD COLUMN with a non-deterministic default rewrites every row by UPDATE: the
 # snapshot takes the statistics of the rewritten rows.
