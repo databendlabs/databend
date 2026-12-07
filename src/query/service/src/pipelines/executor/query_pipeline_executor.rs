@@ -627,6 +627,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_finish_preserves_first_concrete_cause() -> anyhow::Result<()> {
+        let _fixture = TestFixture::setup().await?;
+        let executor = create_test_executor("test-finish-preserves-first-concrete-cause", true)?;
+        let finished_code = || executor.finished_error.lock().as_ref().unwrap().code();
+
+        executor.finish(Some(ErrorCode::aborting()));
+        assert_eq!(finished_code(), ErrorCode::ABORTED_QUERY);
+
+        executor.finish(Some(ErrorCode::QueryKilled("KILL QUERY")));
+        assert_eq!(finished_code(), ErrorCode::QUERY_KILLED);
+
+        executor.finish(Some(ErrorCode::Internal("later failure")));
+        assert_eq!(finished_code(), ErrorCode::QUERY_KILLED);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_memory_limit_diagnostics_release_finished_error() -> anyhow::Result<()> {
         let _fixture = TestFixture::setup().await?;
         let executor = create_test_executor("test-memory-limit-diagnostics-lock-order", true)?;
