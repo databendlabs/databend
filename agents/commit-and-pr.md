@@ -12,10 +12,17 @@
 - Follow the [PR template](../.github/PULL_REQUEST_TEMPLATE.md) without changing its structure:
   - Keep `## Summary` concise and clear. Avoid long blocks of prose. Put motivation, changes, tests, links, and risks here. Prefer short bullets for changes and a small table when comparing options, measurements, or test results.
   - For a behavior change, pick one input or workload and compare the outcome on `main` with the outcome in the PR. If the difference is in the steps rather than the result, a short ASCII diagram can show where the paths diverge. Skip the diagram if a sentence is clearer.
+  - For changes that span multiple areas, touch shared hot paths, or carry compatibility/performance tradeoffs, add a compact impact table (`Area | Affected | Unchanged / Tradeoff`) in `## Summary`. Group by logical area or behavior boundary (typically 2–5 rows — never one row per file), keep cells to short phrases, and skip the table for small, single-area changes:
+
+    | Area | Affected | Unchanged / Tradeoff |
+    | --- | --- | --- |
+    | `VARIANT` encoding | `CAST` / `TO_VARIANT` / `COPY INTO` | Byte-identical JSONB; `PARSE_JSON` unchanged; shared 512 depth limit |
+    | `VARIANT` Parquet write | Fuse writes of `VARIANT` leaves | Standard `PLAIN` (read-compatible); +0.7%–1.9% size on repeated values |
   - Do not add new sections (`## Changes`, `## Implementation`, ...).
   - In `## Tests`, `## Type of change`, and `## Compatibility`, only tick checkboxes. Do not add, remove, or reword items, and do not append text below the list. Describe test files and cases in Summary, including the reason when ticking `No Test`.
   - Under `## Harden Review`, keep the visible [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link when creating or editing the PR body. Check `Passed` only after the review is complete and no P0 or P1 issues remain open. Fill in `Models` with the models used, or `None` for a human-only review.
   - In `## AI assistance`, only fill in the existing fields.
+- When updating an existing PR description, fetch the current body first (`gh pr view <PR> --json body -q .body`) and update only the target sections. Never regenerate the full body from the template or clear/reset existing fields, checkboxes, or manual edits in untouched sections unless explicitly asked.
 - In Summary, attach screenshots or sample queries when UI, SQL plans, or system tables change, and call out rollout risks such as migrations, config toggles, or backfills.
 - Push the branch to your fork and create the PR into `origin`.
 - You can use `gh` tooling for the PR flow.
