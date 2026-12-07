@@ -299,7 +299,7 @@ mod tests {
             block.num_rows(),
         )?;
         let payloads = table
-            .payload
+            .into_partitioned_payload()
             .into_non_empty_bucket_payloads()
             .map(|(bucket, payload)| AggregatePayload {
                 bucket: bucket as isize,
