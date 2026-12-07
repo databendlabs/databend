@@ -5,14 +5,14 @@ This is Databend's [sqllogictest](https://www.sqlite.org/sqllogictest/doc/trunk/
 Before running the following commands, you should generate **databend-sqllogictests** binary file.
 
 ---
-Run all tests under the three handlers(mysql, http) in turn.
+Run all tests with the `mysql` and `http` handlers in turn.
 ```shell
 databend-sqllogictests
 ```
 ---
-Run all tests with specific handler.
+Run all tests with a specific handler (`mysql` or `http`). Use a comma-separated list to run both in the specified order.
 ```shell
-databend-sqllogictests --handlers <handler_name>
+databend-sqllogictests --handlers http,mysql
 ```
 ---
 Run tests by glob pattern.
