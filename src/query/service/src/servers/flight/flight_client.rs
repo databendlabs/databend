@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 
 use arrow_flight::Action;
 use arrow_flight::FlightData;
@@ -371,17 +374,76 @@ impl FlightReceiver {
     }
 }
 
+/// Flight response stream wrapper that signals a `WatchNotify` when dropped
+/// (e.g., when the remote Flight client cancels or finishes a `LIMIT` query).
+pub struct NotifyingFlightStream {
+    rx: Pin<Box<Receiver<std::result::Result<FlightData, Status>>>>,
+    closed_notify: Arc<WatchNotify>,
+}
+
+impl NotifyingFlightStream {
+    pub fn new(
+        rx: Receiver<std::result::Result<FlightData, Status>>,
+        closed_notify: Arc<WatchNotify>,
+    ) -> Self {
+        Self {
+            rx: Box::pin(rx),
+            closed_notify,
+        }
+    }
+}
+
+impl futures::Stream for NotifyingFlightStream {
+    type Item = std::result::Result<FlightData, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for NotifyingFlightStream {
+    fn drop(&mut self) {
+        self.rx.close();
+        self.closed_notify.notify_waiters();
+    }
+}
+
+#[derive(Clone)]
 pub struct FlightSender {
     tx: Sender<std::result::Result<FlightData, Status>>,
+    receiver_closed: Option<Arc<WatchNotify>>,
 }
 
 impl FlightSender {
     pub fn create(tx: Sender<std::result::Result<FlightData, Status>>) -> FlightSender {
-        FlightSender { tx }
+        FlightSender {
+            tx,
+            receiver_closed: None,
+        }
+    }
+
+    pub fn create_with_close_notify(
+        tx: Sender<std::result::Result<FlightData, Status>>,
+        receiver_closed: Arc<WatchNotify>,
+    ) -> FlightSender {
+        FlightSender {
+            tx,
+            receiver_closed: Some(receiver_closed),
+        }
     }
 
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+
+    pub fn is_receiver_closed(&self) -> bool {
+        self.receiver_closed
+            .as_ref()
+            .is_some_and(|notify| notify.has_notified())
+    }
+
+    pub fn receiver_closed_notify(&self) -> Option<Arc<WatchNotify>> {
+        self.receiver_closed.clone()
     }
 
     #[async_backtrace::framed]
@@ -404,14 +466,30 @@ pub enum FlightExchange {
         notify: Arc<WatchNotify>,
         receiver: Receiver<Result<FlightData>>,
     },
-    Sender(Sender<std::result::Result<FlightData, Status>>),
+    Sender {
+        sender: Sender<std::result::Result<FlightData, Status>>,
+        receiver_closed: Option<Arc<WatchNotify>>,
+    },
 }
 
 impl FlightExchange {
     pub fn create_sender(
         sender: Sender<std::result::Result<FlightData, Status>>,
     ) -> FlightExchange {
-        FlightExchange::Sender(sender)
+        FlightExchange::Sender {
+            sender,
+            receiver_closed: None,
+        }
+    }
+
+    pub fn create_sender_with_close_notify(
+        sender: Sender<std::result::Result<FlightData, Status>>,
+        receiver_closed: Arc<WatchNotify>,
+    ) -> FlightExchange {
+        FlightExchange::Sender {
+            sender,
+            receiver_closed: Some(receiver_closed),
+        }
     }
 
     pub fn create_receiver(
@@ -423,7 +501,13 @@ impl FlightExchange {
 
     pub fn convert_to_sender(self) -> FlightSender {
         match self {
-            FlightExchange::Sender(tx) => FlightSender { tx },
+            FlightExchange::Sender {
+                sender: tx,
+                receiver_closed,
+            } => FlightSender {
+                tx,
+                receiver_closed,
+            },
             _ => unreachable!(),
         }
     }

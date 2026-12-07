@@ -40,6 +40,10 @@ use crate::sessions::TableContextTableFactory;
 pub struct FusePrune {
     pub meta: PhysicalPlanMeta,
     pub source: Box<DataSourcePlan>,
+    /// Row budget (`limit + offset`) propagated from an enclosing `Limit` so
+    /// distributed pruning uses progressive segment/block dispatch.
+    #[serde(default)]
+    pub row_limit: Option<usize>,
 }
 
 #[typetag::serde]
@@ -112,20 +116,22 @@ impl IPhysicalPlan for FusePrune {
         let table = builder.ctx.build_table_from_source_plan(&self.source)?;
         builder.ctx.set_partitions(self.source.parts.clone())?;
 
-        if let Some(prune_pipeline) = table.build_prune_pipeline(
+        let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+        if let Some(prune_pipeline) = fuse_table.do_build_prune_pipeline_with_limit_hint(
             builder.ctx.clone(),
             &self.source,
             &mut builder.main_pipeline,
             self.get_id(),
+            self.row_limit,
         )? {
             builder.pipelines.push(prune_pipeline);
         }
 
-        let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-        fuse_table.do_read_pruned_partitions(
+        fuse_table.do_read_pruned_partitions_with_limit_hint(
             builder.ctx.clone(),
             &self.source,
             &mut builder.main_pipeline,
+            self.row_limit,
         )?;
         builder.exchange_injector = FusePartExchangeInjector::create();
         Ok(())
@@ -134,9 +140,17 @@ impl IPhysicalPlan for FusePrune {
 
 impl FusePrune {
     pub fn create(source: Box<DataSourcePlan>) -> PhysicalPlan {
+        Self::create_with_limit(source, None)
+    }
+
+    pub fn create_with_limit(
+        source: Box<DataSourcePlan>,
+        row_limit: Option<usize>,
+    ) -> PhysicalPlan {
         PhysicalPlan::new(FusePrune {
             meta: PhysicalPlanMeta::new("FusePrune"),
             source,
+            row_limit,
         })
     }
 }

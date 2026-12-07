@@ -91,8 +91,9 @@ impl ExchangeTransform {
         let exchange_params = ExchangeParams::NodeShuffleExchange(params.clone());
         let exchange_manager = ctx.get_exchange_manager();
         let flight_senders = exchange_manager.get_flight_sender(&exchange_params)?;
+        let waker = pipeline.get_waker();
 
-        for (destination_id, sender) in flight_senders {
+        for (idx, (destination_id, sender)) in flight_senders.into_iter().enumerate() {
             items.push(match destination_id == params.executor_id {
                 true => {
                     if local_pipe == 1 {
@@ -101,7 +102,7 @@ impl ExchangeTransform {
                         create_resize_item(1, local_pipe)
                     }
                 }
-                false => create_writer_item(sender, false),
+                false => create_writer_item(idx, waker.clone(), sender, false),
             });
         }
 

@@ -34,9 +34,9 @@ use crate::FuseTable;
 use crate::SegmentLocation;
 use crate::io::BlockReader;
 use crate::io::VirtualColumnReader;
-use crate::operations::read::build_fuse_source_pipeline;
 use crate::operations::read::fuse_source::build_fuse_partitions_source_pipeline;
 use crate::operations::read::fuse_source::build_fuse_read_transform_pipeline;
+use crate::operations::read::fuse_source::build_fuse_source_pipeline_with_drop_filter;
 
 type FuseDataReaders = (Arc<BlockReader>, Arc<Option<VirtualColumnReader>>);
 
@@ -134,7 +134,20 @@ impl FuseTable {
         plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
     ) -> Result<()> {
+        self.do_read_pruned_partitions_with_limit_hint(ctx, plan, pipeline, None)
+    }
+
+    /// Build a source that only emits the block partitions produced by the pruning pipeline,
+    /// streaming single parts without waiting to fill a batch under a row `LIMIT`.
+    pub fn do_read_pruned_partitions_with_limit_hint(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+        pipeline: &mut Pipeline,
+        row_limit: Option<usize>,
+    ) -> Result<()> {
         self.check_format_supported()?;
+        let receiver_drop_filter = self.pruned_result_drop_filter.lock().take();
         let Some(receiver) = self.pruned_result_receiver.lock().take() else {
             return match plan.parts.is_empty() {
                 true => pipeline.add_source(EmptySource::create, 1),
@@ -144,10 +157,22 @@ impl FuseTable {
             };
         };
 
-        let batch_size = ctx.get_settings().get_storage_fetch_part_num()? as usize;
+        let batch_size = if row_limit.is_some() {
+            1
+        } else {
+            ctx.get_settings().get_storage_fetch_part_num()? as usize
+        };
         // Metadata delivery is cheap and a single receiver preserves useful batching. Block reads
         // are expanded back to the configured IO parallelism after the exchange.
-        build_fuse_partitions_source_pipeline(ctx, pipeline, plan, 1, Some(receiver), batch_size)
+        build_fuse_partitions_source_pipeline(
+            ctx,
+            pipeline,
+            plan,
+            1,
+            Some(receiver),
+            receiver_drop_filter,
+            batch_size,
+        )
     }
 
     /// Attach block reading to a pipeline that already emits `BlockPartitionMeta`.
@@ -277,8 +302,13 @@ impl FuseTable {
             self.pruned_result_receiver.lock().take()
         };
 
+        let receiver_drop_filter = if enable_prune_pipeline {
+            self.pruned_result_drop_filter.lock().take()
+        } else {
+            None
+        };
         let table_schema = self.schema_with_stream();
-        build_fuse_source_pipeline(
+        build_fuse_source_pipeline_with_drop_filter(
             ctx.clone(),
             self.storage_format,
             table_schema,
@@ -289,6 +319,7 @@ impl FuseTable {
             max_io_requests,
             virtual_reader,
             rx,
+            receiver_drop_filter,
         )?;
 
         Ok(())

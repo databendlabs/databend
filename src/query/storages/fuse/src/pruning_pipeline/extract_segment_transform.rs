@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_pipeline::core::InputPort;
@@ -36,6 +37,7 @@ pub struct ExtractSegmentTransform {
     policy: CachePolicy,
     pruning_ctx: Arc<PruningContext>,
     pruning_cost: PruningCostController,
+    runtime_scan_filters: RuntimeScanFilters,
 }
 
 impl ExtractSegmentTransform {
@@ -45,12 +47,14 @@ impl ExtractSegmentTransform {
         policy: CachePolicy,
         pruning_ctx: Arc<PruningContext>,
         pruning_cost: PruningCostController,
+        runtime_scan_filters: RuntimeScanFilters,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(
             BlockMetaAccumulatingTransformer::create(input, output, ExtractSegmentTransform {
                 policy,
                 pruning_ctx,
                 pruning_cost,
+                runtime_scan_filters,
             }),
         ))
     }
@@ -60,6 +64,10 @@ impl BlockMetaAccumulatingTransform<PrunedCompactSegmentMeta> for ExtractSegment
     const NAME: &'static str = "ExtractSegmentTransform";
 
     fn transform(&mut self, data: PrunedCompactSegmentMeta) -> Result<Option<DataBlock>> {
+        if self.runtime_scan_filters.is_finished() {
+            return Ok(None);
+        }
+
         let (segment_location, info) = data.segments;
 
         let block_metas = Self::extract_block_metas(

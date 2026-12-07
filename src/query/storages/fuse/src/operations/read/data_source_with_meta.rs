@@ -21,17 +21,30 @@ use databend_common_expression::BlockMetaInfoPtr;
 use serde::Deserializer;
 use serde::Serializer;
 
+use crate::operations::read::progressive_limit_gate::ProgressiveLimitPermit;
+
 pub struct DataSourceWithMeta<T> {
     // Meta information of data carried.
     // Currently, the concrete type behind the PartInfoPtr is FusePartInfo.
     pub meta: Vec<PartInfoPtr>,
     pub data: Vec<T>,
+    /// Optional wave-concurrency permit held through Parquet decoding until
+    /// downstream consumes the block.
+    pub permit: Option<ProgressiveLimitPermit>,
 }
 
 impl<T> DataSourceWithMeta<T>
 where DataSourceWithMeta<T>: BlockMetaInfo
 {
     pub fn create(part: Vec<PartInfoPtr>, data: Vec<T>) -> BlockMetaInfoPtr {
+        Self::create_with_permit(part, data, None)
+    }
+
+    pub fn create_with_permit(
+        part: Vec<PartInfoPtr>,
+        data: Vec<T>,
+        permit: Option<ProgressiveLimitPermit>,
+    ) -> BlockMetaInfoPtr {
         {
             let part_len = part.len();
             let data_len = data.len();
@@ -42,7 +55,11 @@ where DataSourceWithMeta<T>: BlockMetaInfo
             );
         }
 
-        Box::new(DataSourceWithMeta { meta: part, data })
+        Box::new(DataSourceWithMeta {
+            meta: part,
+            data,
+            permit,
+        })
     }
 }
 

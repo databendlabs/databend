@@ -96,11 +96,15 @@ impl<const MODE: usize> TransformLimitImpl<MODE> {
 
         if self.take_remaining >= rows {
             self.take_remaining -= rows;
+            if self.take_remaining == 0 {
+                self.finish_scan();
+            }
             return data_block;
         }
 
         let remaining = self.take_remaining;
         self.take_remaining = 0;
+        self.finish_scan();
         data_block.slice(0..remaining)
     }
 
@@ -118,6 +122,9 @@ impl<const MODE: usize> TransformLimitImpl<MODE> {
                 self.skip_remaining = 0;
                 let length = std::cmp::min(self.take_remaining, rows - offset);
                 self.take_remaining -= length;
+                if self.take_remaining == 0 {
+                    self.finish_scan();
+                }
                 Some(data_block.slice(offset..(offset + length)))
             }
             _ => {
@@ -158,6 +165,10 @@ impl<const MODE: usize> Processor for TransformLimitImpl<MODE> {
         }
 
         if let Some(data_block) = self.output_data_block.take() {
+            if self.take_remaining == 0 && (MODE == ONLY_LIMIT || MODE == OFFSET_AND_LIMIT) {
+                self.finish_scan();
+                self.input.finish();
+            }
             self.output.push_data(Ok(data_block));
             return Ok(Event::NeedConsume);
         }
@@ -244,5 +255,33 @@ mod tests {
             assert!(matches!(processor.event().unwrap(), Event::Finished));
             assert!(filter.finished());
         }
+    }
+
+    #[test]
+    fn limit_finishes_runtime_scan_filter_immediately_on_reaching_zero() {
+        let upstream = OutputPort::create();
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+        downstream.set_need_data();
+
+        let filter = Arc::new(RuntimeLimitFilter::with_limit(2));
+        let mut processor =
+            TransformLimit::try_create(Some(2), 0, input, output, Some(filter.clone())).unwrap();
+
+        upstream.push_data(Ok(DataBlock::empty_with_rows(5)));
+        assert!(matches!(processor.event().unwrap(), Event::Sync));
+        processor.process().unwrap();
+
+        // Filter must fire as soon as process() satisfies the limit, before downstream consumes.
+        assert!(filter.finished());
+        assert!(matches!(processor.event().unwrap(), Event::NeedConsume));
+        assert!(upstream.is_finished());
+        let block = downstream.pull_data().unwrap().unwrap();
+        assert_eq!(block.num_rows(), 2);
     }
 }

@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
@@ -33,6 +34,7 @@ use crate::pruning_pipeline::LazySegmentMeta;
 pub struct SegmentPruneTransform<T: PrunedSegmentMeta> {
     pub segment_pruner: Arc<SegmentPruner>,
     pub pruning_ctx: Arc<PruningContext>,
+    runtime_scan_filters: RuntimeScanFilters,
     pub _marker: std::marker::PhantomData<T>,
 }
 
@@ -43,12 +45,29 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
         segment_pruner: Arc<SegmentPruner>,
         pruning_context: Arc<PruningContext>,
     ) -> Result<ProcessorPtr> {
+        Self::create_with_runtime_filters(
+            input,
+            output,
+            segment_pruner,
+            pruning_context,
+            RuntimeScanFilters::default(),
+        )
+    }
+
+    pub fn create_with_runtime_filters(
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+        segment_pruner: Arc<SegmentPruner>,
+        pruning_context: Arc<PruningContext>,
+        runtime_scan_filters: RuntimeScanFilters,
+    ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncAccumulatingTransformer::create(
             input,
             output,
             SegmentPruneTransform::<T> {
                 segment_pruner,
                 pruning_ctx: pruning_context,
+                runtime_scan_filters,
                 _marker: std::marker::PhantomData,
             },
         )))
@@ -60,6 +79,10 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
     const NAME: &'static str = "SegmentPruneTransform";
 
     async fn transform(&mut self, mut data: DataBlock) -> Result<Option<DataBlock>> {
+        if self.runtime_scan_filters.is_finished() {
+            return Ok(None);
+        }
+
         if let Some(ptr) = data.take_meta() {
             if let Some(meta) = LazySegmentMeta::downcast_from(ptr) {
                 let location = meta.segment_location;
@@ -68,10 +91,25 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
                         return Ok(None);
                     }
                 }
-                let mut pruned_segments = self
-                    .segment_pruner
-                    .pruning_generic::<T>(vec![location])
-                    .await?;
+
+                let mut pruned_segments = if self.runtime_scan_filters.is_empty() {
+                    self.segment_pruner
+                        .pruning_generic::<T>(vec![location])
+                        .await?
+                } else {
+                    let prune_fut = self.segment_pruner.pruning_generic::<T>(vec![location]);
+                    tokio::pin!(prune_fut);
+                    loop {
+                        let rechecks = self.runtime_scan_filters.recheck_notified();
+                        if self.runtime_scan_filters.is_finished() {
+                            return Ok(None);
+                        }
+                        tokio::select! {
+                            res = &mut prune_fut => break res?,
+                            _ = futures::future::select_all(rechecks) => {}
+                        }
+                    }
+                };
 
                 if pruned_segments.is_empty() {
                     return Ok(None);

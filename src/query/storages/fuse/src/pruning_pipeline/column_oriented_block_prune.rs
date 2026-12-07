@@ -138,6 +138,9 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
         let mut pruning_tasks = Vec::with_capacity(block_num);
 
         for block_idx in 0..block_num {
+            if self.runtime_scan_filters.is_finished() {
+                return Ok(true);
+            }
             self.block_pruner.pruning_ctx.check_aborting()?;
             let location_path = location_path_col.index(block_idx).unwrap().to_string();
 
@@ -358,10 +361,31 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
         // Execute all pruning tasks in parallel
         if !pruning_tasks.is_empty() {
             // Wait for all tasks to complete and propagate both join errors and pruning errors.
-            self.block_pruner
-                .pruning_ctx
-                .run_tasks(pruning_semaphore.clone(), pruning_tasks)
-                .await?;
+            if self.runtime_scan_filters.is_empty() {
+                self.block_pruner
+                    .pruning_ctx
+                    .run_tasks(pruning_semaphore.clone(), pruning_tasks)
+                    .await?;
+            } else {
+                let run_fut = self
+                    .block_pruner
+                    .pruning_ctx
+                    .run_tasks(pruning_semaphore.clone(), pruning_tasks);
+                tokio::pin!(run_fut);
+                loop {
+                    let rechecks = self.runtime_scan_filters.recheck_notified();
+                    if self.runtime_scan_filters.is_finished() {
+                        return Ok(true);
+                    }
+                    tokio::select! {
+                        res = &mut run_fut => {
+                            res?;
+                            break;
+                        }
+                        _ = futures::future::select_all(rechecks) => {}
+                    }
+                }
+            }
         }
         Ok(false)
     }

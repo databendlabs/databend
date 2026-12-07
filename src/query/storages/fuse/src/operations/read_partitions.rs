@@ -36,6 +36,7 @@ use databend_common_catalog::plan::ReadPartitionsPruningMode;
 use databend_common_catalog::plan::TopK;
 use databend_common_catalog::plan::VirtualColumnInfo;
 use databend_common_catalog::query_kind::QueryKind;
+use databend_common_catalog::runtime_filter_info::RuntimeLimitFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_catalog::table::ReusablePrunedMetas;
 use databend_common_catalog::table::Table;
@@ -101,6 +102,8 @@ use crate::fuse_part::FuseBlockPartInfo;
 use crate::fuse_part::PartColumnGroup;
 use crate::io::BloomIndexRebuilder;
 use crate::io::FuseCaches;
+use crate::operations::read::progressive_limit_gate::reorder_for_progressive_limit;
+use crate::operations::read::progressive_limit_gate::should_use_progressive_limit;
 use crate::pruning::BlockPruner;
 use crate::pruning::FusePruner;
 use crate::pruning::SegmentLocation;
@@ -473,6 +476,17 @@ impl FuseTable {
         source_pipeline: &mut Pipeline,
         plan_id: u32,
     ) -> Result<Option<Pipeline>> {
+        self.do_build_prune_pipeline_with_limit_hint(ctx, plan, source_pipeline, plan_id, None)
+    }
+
+    pub fn do_build_prune_pipeline_with_limit_hint(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+        source_pipeline: &mut Pipeline,
+        plan_id: u32,
+        limit_hint: Option<usize>,
+    ) -> Result<Option<Pipeline>> {
         let snapshot = plan.statistics.snapshot.clone();
         let table_schema = self.schema_with_stream();
         let internal_column_names = plan
@@ -505,8 +519,27 @@ impl FuseTable {
         }
         let push_downs = plan.push_downs.clone();
         let max_io_requests = self.adjust_io_request(&ctx)?;
-        let (part_info_tx, part_info_rx) = async_channel::bounded(max_io_requests);
+        let dry_run = matches!(ctx.get_query_kind(), QueryKind::Explain);
+        let mut runtime_scan_filters = ctx.get_runtime_scan_filters(plan.scan_id);
+        let drop_filter = if !dry_run {
+            let filter = match limit_hint {
+                Some(limit) => Arc::new(RuntimeLimitFilter::with_limit(limit)),
+                None => Arc::new(RuntimeLimitFilter::new()),
+            };
+            runtime_scan_filters.push(filter.clone());
+            Some(filter)
+        } else {
+            None
+        };
+        let progressive_limit = should_use_progressive_limit(&runtime_scan_filters, dry_run);
+        let channel_cap = if progressive_limit {
+            max_io_requests.clamp(1, 8)
+        } else {
+            max_io_requests
+        };
+        let (part_info_tx, part_info_rx) = async_channel::bounded(channel_cap);
         self.pruned_result_receiver.lock().replace(part_info_rx);
+        *self.pruned_result_drop_filter.lock() = drop_filter;
 
         // If we can get the pruning result from cache, we don't need to prune again, but need sent
         // the parts to the next pipeline
@@ -526,11 +559,15 @@ impl FuseTable {
                 ctx.set_pruned_partitions_stats(plan_id, stat);
                 let sender = part_info_tx.clone();
                 info!("Retrieved pruning result from cache");
+                let mut partitions = part.partitions;
+                if progressive_limit {
+                    reorder_for_progressive_limit(&mut partitions);
+                }
                 source_pipeline.set_on_init(move || {
                     // We cannot use the runtime associated with the query to avoid increasing its lifetime.
                     // Sending only awaits the bounded channel, it does not block the runtime.
                     GlobalIORuntime::instance().spawn(async move {
-                        for part in part.partitions {
+                        for part in partitions {
                             // the sql may be killed or early stop, ignore the error
                             if sender.send(Ok(part)).await.is_err() {
                                 break;
@@ -571,6 +608,7 @@ impl FuseTable {
                     &mut prune_pipeline,
                     ctx.clone(),
                     plan.scan_id,
+                    runtime_scan_filters,
                     lazy_init_segments,
                     part_info_tx,
                     derterministic_cache_key,
@@ -584,6 +622,7 @@ impl FuseTable {
                     &mut prune_pipeline,
                     ctx.clone(),
                     plan.scan_id,
+                    runtime_scan_filters,
                     lazy_init_segments,
                     part_info_tx,
                     derterministic_cache_key,
@@ -757,6 +796,7 @@ impl FuseTable {
         prune_pipeline: &mut Pipeline,
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
+        runtime_scan_filters: RuntimeScanFilters,
         segments: Vec<SegmentLocation>,
         part_info_tx: Sender<Result<PartInfoPtr>>,
         derterministic_cache_key: Option<String>,
@@ -767,9 +807,23 @@ impl FuseTable {
         // point in having more processors than segments to prune on this node:
         // the surplus would only add processors to the executor graph.
         let (max_threads, max_io_requests) = self.prune_pipeline_widths(&ctx, segments.len())?;
+        let dry_run = matches!(ctx.get_query_kind(), QueryKind::Explain);
+        let progressive_limit = should_use_progressive_limit(&runtime_scan_filters, dry_run);
+        let mut segments = segments;
+        if progressive_limit {
+            reorder_for_progressive_limit(&mut segments);
+        }
+
         let segments = LazySegmentQueue::new(segments);
         prune_pipeline.add_source(
-            |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
+            |output| {
+                LazySegmentReceiverSource::create_with_runtime_filters(
+                    ctx.clone(),
+                    segments.clone(),
+                    output,
+                    runtime_scan_filters.clone(),
+                )
+            },
             max_threads,
         )?;
         let segment_pruner = SegmentPruner::create(
@@ -784,11 +838,12 @@ impl FuseTable {
         // cache and many segments this is otherwise several times slower.
         prune_pipeline.try_resize(max_io_requests)?;
         prune_pipeline.add_transform(|input, output| {
-            SegmentPruneTransform::<PrunedCompactSegmentMeta>::create(
+            SegmentPruneTransform::<PrunedCompactSegmentMeta>::create_with_runtime_filters(
                 input,
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                runtime_scan_filters.clone(),
             )
         })?;
         // Block-level pruning below is CPU bound; go back to `max_threads`.
@@ -796,7 +851,6 @@ impl FuseTable {
 
         // Under runtime TopN (`enable_top_n`), schedule the most promising
         // segments first so the shared boundary converges early.
-        let runtime_scan_filters = ctx.get_runtime_scan_filters(scan_id);
         Self::add_runtime_top_n_segment_reorder::<PrunedCompactSegmentMeta>(
             prune_pipeline,
             &runtime_scan_filters,
@@ -812,6 +866,7 @@ impl FuseTable {
                 pruning_ctx.ctx.cache_policy(),
                 pruning_ctx.clone(),
                 pruning_cost.clone(),
+                runtime_scan_filters.clone(),
             )
         })?;
         let sample_probability = table_sample(&pruner.push_down)?;
@@ -839,12 +894,19 @@ impl FuseTable {
                     output,
                     block_pruner.clone(),
                     runtime_filter_prune_context_for_block.clone(),
+                    runtime_scan_filters.clone(),
+                    progressive_limit,
                 )
             })?;
         } else {
             // sync pruning without a bloom index and inverted index.
             prune_pipeline.add_transform(|input, output| {
-                SyncBlockPruneTransform::create(input, output, block_pruner.clone())
+                SyncBlockPruneTransform::create(
+                    input,
+                    output,
+                    block_pruner.clone(),
+                    runtime_scan_filters.clone(),
+                )
             })?;
         }
 
@@ -915,7 +977,6 @@ impl FuseTable {
             && enable_prune_cache_for_query(&ctx)?
             && runtime_filter_prune_context.is_none()
             && runtime_scan_filters.preferred_filter().is_none();
-        let dry_run = matches!(ctx.get_query_kind(), QueryKind::Explain);
         let send_part_state = Arc::new(SendPartState::create(
             derterministic_cache_key,
             limit,
@@ -923,6 +984,7 @@ impl FuseTable {
             self.data_metrics.clone(),
             partitions_total,
         ));
+        let runtime_scan_filters_for_finish = runtime_scan_filters.clone();
         prune_pipeline.add_sink(|input| {
             SendPartInfoSink::create(
                 input,
@@ -942,7 +1004,7 @@ impl FuseTable {
                 // only populating cache when the pipeline is finished successfully
                 let pruned_part_stats = send_part_state.get_pruned_stats();
                 ctx.set_pruned_partitions_stats(plan_id, pruned_part_stats);
-                if enable_prune_cache {
+                if enable_prune_cache && !runtime_scan_filters_for_finish.is_finished() {
                     info!("Prune cache enabled");
                     send_part_state.populating_cache();
                 }
@@ -993,6 +1055,7 @@ impl FuseTable {
         prune_pipeline: &mut Pipeline,
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
+        runtime_scan_filters: RuntimeScanFilters,
         segments: Vec<SegmentLocation>,
         part_info_tx: Sender<Result<PartInfoPtr>>,
         _derterministic_cache_key: Option<String>,
@@ -1066,7 +1129,6 @@ impl FuseTable {
                 }
             }
         }
-        let runtime_scan_filters = ctx.get_runtime_scan_filters(scan_id);
         if let Some((_, order)) = runtime_scan_filters.preferred_filter()
             && is_physical_column(order.column_id)
             && !block_prune_column_ids.contains(&order.column_id)
@@ -1099,17 +1161,30 @@ impl FuseTable {
             segment_column_projection.clone(),
         )?;
 
+        let dry_run = matches!(ctx.get_query_kind(), QueryKind::Explain);
+        let mut segments = segments;
+        if should_use_progressive_limit(&runtime_scan_filters, dry_run) {
+            reorder_for_progressive_limit(&mut segments);
+        }
         let segments = LazySegmentQueue::new(segments);
         prune_pipeline.add_source(
-            |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
+            |output| {
+                LazySegmentReceiverSource::create_with_runtime_filters(
+                    ctx.clone(),
+                    segments.clone(),
+                    output,
+                    runtime_scan_filters.clone(),
+                )
+            },
             max_threads,
         )?;
         prune_pipeline.add_transform(|input, output| {
-            SegmentPruneTransform::<PrunedColumnOrientedSegmentMeta>::create(
+            SegmentPruneTransform::<PrunedColumnOrientedSegmentMeta>::create_with_runtime_filters(
                 input,
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                runtime_scan_filters.clone(),
             )
         })?;
         // Same segment scheduling as the row-oriented path.
@@ -1119,7 +1194,6 @@ impl FuseTable {
             max_threads,
         )?;
         // TODO(Sky): deal with sample
-        let dry_run = matches!(ctx.get_query_kind(), QueryKind::Explain);
         prune_pipeline.add_sink(|input| {
             ColumnOrientedBlockPruneSink::create(
                 input,

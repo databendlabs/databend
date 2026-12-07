@@ -103,6 +103,7 @@ fn top_n_cache_source(plan: &PhysicalPlan) -> Option<&DataSourcePlan> {
 pub(super) fn register_runtime_limit_filter(
     ctx: &QueryContext,
     input: &PhysicalPlan,
+    row_limit: usize,
 ) -> Option<Arc<RuntimeLimitFilter>> {
     let source = runtime_scan_data_source(input)?;
     let DataSourceInfo::TableSource(table_info) = &source.source_info else {
@@ -112,7 +113,7 @@ pub(super) fn register_runtime_limit_filter(
         return None;
     }
 
-    let filter = Arc::new(RuntimeLimitFilter::new());
+    let filter = Arc::new(RuntimeLimitFilter::with_limit(row_limit));
     ctx.register_runtime_scan_filter(source.scan_id, filter.clone());
     Some(filter)
 }
@@ -339,6 +340,10 @@ fn runtime_scan_data_source(plan: &PhysicalPlan) -> Option<&DataSourcePlan> {
 
     if let Some(eval_scalar) = plan.as_any().downcast_ref::<EvalScalar>() {
         return runtime_scan_data_source(&eval_scalar.input);
+    }
+
+    if let Some(limit) = plan.as_any().downcast_ref::<crate::physical_plans::Limit>() {
+        return runtime_scan_data_source(&limit.input);
     }
 
     None

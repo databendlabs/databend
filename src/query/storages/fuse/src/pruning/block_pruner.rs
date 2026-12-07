@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_catalog::plan::block_id_in_segment;
+use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_exception::Result;
 use databend_common_expression::BLOCK_NAME_COL_NAME;
 use databend_common_metrics::storage::*;
@@ -184,6 +185,27 @@ impl BlockPruner {
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
+        self.block_pruning_with_filters(
+            segment_location,
+            block_metas,
+            block_meta_indexes,
+            projected_virtual_schema,
+            runtime_stats_pruner,
+            None,
+        )
+        .await
+    }
+
+    #[async_backtrace::framed]
+    pub async fn block_pruning_with_filters(
+        &self,
+        segment_location: SegmentLocation,
+        block_metas: Arc<Vec<Arc<BlockMeta>>>,
+        block_meta_indexes: Vec<(usize, Arc<BlockMeta>)>,
+        projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
+        runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
+        runtime_scan_filters: Option<&RuntimeScanFilters>,
+    ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let pruning_semaphore = &self.pruning_ctx.pruning_semaphore;
@@ -194,7 +216,10 @@ impl BlockPruner {
         let mut block_meta_indexes = block_meta_indexes.into_iter();
         let pruning_tasks = std::iter::from_fn(|| {
             // check limit speculatively
-            if limit_pruner.exceeded() || pruning_ctx.check_aborting().is_err() {
+            if limit_pruner.exceeded()
+                || pruning_ctx.check_aborting().is_err()
+                || runtime_scan_filters.is_some_and(RuntimeScanFilters::is_finished)
+            {
                 return None;
             }
 
@@ -249,9 +274,17 @@ impl BlockPruner {
                     // not pruned by block zone map index,
                     let pruning_ctx = pruning_ctx.clone();
                     let projected_virtual_schema = projected_virtual_schema.clone();
+                    let runtime_scan_filters = runtime_scan_filters.cloned();
                     let v: BlockPruningFuture = Box::new(move |permit: OwnedSemaphorePermit| {
                         Box::pin(async move {
                             let _permit = permit;
+                            if runtime_scan_filters
+                                .as_ref()
+                                .is_some_and(RuntimeScanFilters::is_finished)
+                            {
+                                prune_result.keep = false;
+                                return Ok(prune_result);
+                            }
                             Self::prune_after_range(
                                 pruning_ctx,
                                 prune_result,
@@ -469,6 +502,25 @@ impl BlockPruner {
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
+        self.block_pruning_sync_with_filters(
+            segment_location,
+            block_metas,
+            block_meta_indexes,
+            projected_virtual_schema,
+            runtime_stats_pruner,
+            None,
+        )
+    }
+
+    pub fn block_pruning_sync_with_filters(
+        &self,
+        segment_location: SegmentLocation,
+        block_metas: Arc<Vec<Arc<BlockMeta>>>,
+        block_meta_indexes: Vec<(usize, Arc<BlockMeta>)>,
+        projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
+        runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
+        runtime_scan_filters: Option<&RuntimeScanFilters>,
+    ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let limit_pruner = self.pruning_ctx.limit_pruner.clone();
@@ -487,7 +539,9 @@ impl BlockPruner {
             }
 
             // check limit speculatively
-            if limit_pruner.exceeded() {
+            if limit_pruner.exceeded()
+                || runtime_scan_filters.is_some_and(RuntimeScanFilters::is_finished)
+            {
                 break;
             }
             let row_count = block_meta.row_count;

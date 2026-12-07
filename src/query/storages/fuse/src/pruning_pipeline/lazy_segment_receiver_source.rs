@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -48,6 +49,7 @@ impl LazySegmentQueue {
 
 pub struct LazySegmentReceiverSource {
     segments: Arc<LazySegmentQueue>,
+    runtime_scan_filters: RuntimeScanFilters,
 }
 
 impl LazySegmentReceiverSource {
@@ -56,7 +58,19 @@ impl LazySegmentReceiverSource {
         segments: Arc<LazySegmentQueue>,
         output_port: Arc<OutputPort>,
     ) -> Result<ProcessorPtr> {
-        SyncSourcer::create(ctx.get_scan_progress(), output_port, Self { segments })
+        Self::create_with_runtime_filters(ctx, segments, output_port, RuntimeScanFilters::default())
+    }
+
+    pub fn create_with_runtime_filters(
+        ctx: Arc<dyn TableContext>,
+        segments: Arc<LazySegmentQueue>,
+        output_port: Arc<OutputPort>,
+        runtime_scan_filters: RuntimeScanFilters,
+    ) -> Result<ProcessorPtr> {
+        SyncSourcer::create(ctx.get_scan_progress(), output_port, Self {
+            segments,
+            runtime_scan_filters,
+        })
     }
 }
 
@@ -65,6 +79,9 @@ impl SyncSource for LazySegmentReceiverSource {
     const RECORD_SCAN_PROGRESS: bool = false;
 
     fn generate(&mut self) -> Result<Option<DataBlock>> {
+        if self.runtime_scan_filters.is_finished() {
+            return Ok(None);
+        }
         match self.segments.next() {
             Some(segment) => Ok(Some(DataBlock::empty_with_meta(LazySegmentMeta::create(
                 segment,

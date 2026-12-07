@@ -24,6 +24,7 @@ use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::StealablePartitions;
+use databend_common_catalog::runtime_filter_info::RuntimeLimitFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_catalog::runtime_filter_info::RuntimeScanStatistics;
 use databend_common_catalog::table_context::TableContext;
@@ -36,6 +37,8 @@ use databend_common_pipeline::core::SourcePipeBuilder;
 use log::info;
 
 use super::block_format::FuseParquetBlockFormat;
+use super::progressive_limit_gate::ProgressiveLimitGate;
+use super::progressive_limit_gate::should_use_progressive_limit;
 use super::read_block_context::ReadBlockContext;
 use super::read_data_transform::ReadDataTransform;
 use crate::FuseStorageFormat;
@@ -56,23 +59,58 @@ pub fn build_fuse_source_pipeline(
     table_schema: Arc<TableSchema>,
     pipeline: &mut Pipeline,
     block_reader: Arc<BlockReader>,
+    max_threads: usize,
+    plan: &DataSourcePlan,
+    max_io_requests: usize,
+    virtual_reader: Arc<Option<VirtualColumnReader>>,
+    receiver: Option<Receiver<Result<PartInfoPtr>>>,
+) -> Result<()> {
+    build_fuse_source_pipeline_with_drop_filter(
+        ctx,
+        storage_format,
+        table_schema,
+        pipeline,
+        block_reader,
+        max_threads,
+        plan,
+        max_io_requests,
+        virtual_reader,
+        receiver,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_fuse_source_pipeline_with_drop_filter(
+    ctx: Arc<dyn TableContext>,
+    storage_format: FuseStorageFormat,
+    table_schema: Arc<TableSchema>,
+    pipeline: &mut Pipeline,
+    block_reader: Arc<BlockReader>,
     mut max_threads: usize,
     plan: &DataSourcePlan,
     mut max_io_requests: usize,
     virtual_reader: Arc<Option<VirtualColumnReader>>,
     receiver: Option<Receiver<Result<PartInfoPtr>>>,
+    receiver_drop_filter: Option<Arc<RuntimeLimitFilter>>,
 ) -> Result<()> {
     let original_max_io_requests = max_io_requests;
     (max_threads, max_io_requests) = adjust_threads_and_request(max_threads, max_io_requests, plan);
 
     let batch_size = ctx.get_settings().get_storage_fetch_part_num()? as usize;
-    let source_batch_size = if receiver.is_some() { 1 } else { batch_size };
+    let runtime_scan_filters = ctx.get_runtime_scan_filters(plan.scan_id);
+    let source_batch_size = if receiver.is_some() || runtime_scan_filters.row_limit().is_some() {
+        1
+    } else {
+        batch_size
+    };
     build_fuse_partitions_source_pipeline(
         ctx.clone(),
         pipeline,
         plan,
         max_io_requests,
         receiver,
+        receiver_drop_filter,
         source_batch_size,
     )?;
 
@@ -97,11 +135,16 @@ pub(crate) fn build_fuse_partitions_source_pipeline(
     plan: &DataSourcePlan,
     max_io_requests: usize,
     receiver: Option<Receiver<Result<PartInfoPtr>>>,
+    receiver_drop_filter: Option<Arc<RuntimeLimitFilter>>,
     batch_size: usize,
 ) -> Result<()> {
     let waker = pipeline.get_waker();
     let stream: Arc<dyn PartitionStream> = match receiver {
-        Some(rx) => Arc::new(ReceiverPartitionStream::with_batch_size(rx, batch_size)),
+        Some(rx) => Arc::new(ReceiverPartitionStream::with_batch_size_and_drop_filter(
+            rx,
+            batch_size,
+            receiver_drop_filter,
+        )),
         None => {
             let partitions = dispatch_partitions(ctx.clone(), plan, max_io_requests);
             let partitions = StealablePartitions::new(partitions, ctx.clone());
@@ -200,6 +243,9 @@ pub(crate) fn build_fuse_read_transform_pipeline(
     } else {
         None
     };
+    let runtime_scan_filters = ctx.get_runtime_scan_filters(plan.scan_id);
+    let progressive_limit_gate = should_use_progressive_limit(&runtime_scan_filters, false)
+        .then(|| ProgressiveLimitGate::new(1, max_io_requests, runtime_scan_filters.row_limit()));
     pipeline.add_transform(|input, output| {
         ReadDataTransform::create(
             plan.scan_id,
@@ -212,6 +258,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             record_partitions,
             prewhere_info,
             outputs_columns,
+            progressive_limit_gate.clone(),
             input,
             output,
         )

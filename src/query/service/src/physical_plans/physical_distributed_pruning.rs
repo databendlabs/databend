@@ -14,9 +14,14 @@
 
 use std::collections::HashSet;
 
+use databend_common_sql::executor::physical_plans::FragmentKind;
+
 use super::BroadcastSink;
+use super::EvalScalar;
 use super::Exchange;
+use super::Filter;
 use super::FuseBlockRead;
+use super::Limit;
 use super::MaterializedCTE;
 use super::PhysicalPlan;
 use super::PhysicalPlanCast;
@@ -38,7 +43,7 @@ pub fn optimize_distributed_fuse_pruning(
         return plan.clone();
     }
 
-    rewrite(plan, eligible_scan_ids, false)
+    rewrite(plan, eligible_scan_ids, false, None)
 }
 
 #[recursive::recursive]
@@ -46,13 +51,32 @@ fn rewrite(
     plan: &PhysicalPlan,
     eligible_scan_ids: &HashSet<usize>,
     can_host_distributed_reader: bool,
+    row_limit: Option<usize>,
 ) -> PhysicalPlan {
     if can_host_distributed_reader
         && let Some(scan) = TableScan::from_physical_plan(plan)
         && eligible_scan_ids.contains(&scan.scan_id)
     {
-        return FuseBlockRead::create(scan.clone());
+        return FuseBlockRead::create_with_limit(scan.clone(), row_limit);
     }
+
+    // Propagate a tight `Limit` budget down row-preserving wrappers and Merge exchanges
+    // so distributed `FusePrune` fragments also prune progressively instead of scanning
+    // every segment eagerly.
+    let child_row_limit = if let Some(limit) = plan.as_any().downcast_ref::<Limit>() {
+        limit
+            .limit
+            .map(|l| l.saturating_add(limit.offset))
+            .map(|budget| row_limit.map_or(budget, |outer| outer.min(budget)))
+    } else if Filter::check_physical_plan(plan) || EvalScalar::check_physical_plan(plan) {
+        row_limit
+    } else if let Some(exchange) = Exchange::from_physical_plan(plan) {
+        matches!(exchange.kind, FragmentKind::Merge)
+            .then_some(row_limit)
+            .flatten()
+    } else {
+        None
+    };
 
     // Replacing a scan inside an Exchange input splits that non-root fragment into a pruning
     // source and an intermediate reader fragment. Fragmenter schedules the reader on all
@@ -69,6 +93,7 @@ fn rewrite(
                 child,
                 eligible_scan_ids,
                 children_can_host_distributed_reader,
+                child_row_limit,
             )
         })
         .collect();
@@ -142,7 +167,31 @@ mod tests {
         let block_read = FuseBlockRead::from_physical_plan(&outer_exchange.input).unwrap();
         let metadata_exchange = Exchange::from_physical_plan(&block_read.input).unwrap();
         assert_eq!(metadata_exchange.kind, FragmentKind::Normal);
-        assert!(FusePrune::check_physical_plan(&metadata_exchange.input));
+        let fuse_prune = FusePrune::from_physical_plan(&metadata_exchange.input).unwrap();
+        assert_eq!(fuse_prune.row_limit, None);
+
+        let limited_input = PhysicalPlan::new(Exchange {
+            meta: PhysicalPlanMeta::new("Exchange"),
+            input: table_scan(1),
+            kind: FragmentKind::Merge,
+            keys: vec![],
+            ignore_exchange: false,
+            allow_adjust_parallelism: true,
+        });
+        let limited = PhysicalPlan::new(Limit {
+            meta: PhysicalPlanMeta::new("Limit"),
+            input: limited_input,
+            limit: Some(50),
+            offset: 0,
+            stat_info: None,
+        });
+        let limited = optimize_distributed_fuse_pruning(&limited, &eligible);
+        let limit_node = limited.as_any().downcast_ref::<Limit>().unwrap();
+        let outer_exchange = Exchange::from_physical_plan(&limit_node.input).unwrap();
+        let block_read = FuseBlockRead::from_physical_plan(&outer_exchange.input).unwrap();
+        let metadata_exchange = Exchange::from_physical_plan(&block_read.input).unwrap();
+        let fuse_prune = FusePrune::from_physical_plan(&metadata_exchange.input).unwrap();
+        assert_eq!(fuse_prune.row_limit, Some(50));
     }
 
     fn materialized_cte(input: PhysicalPlan) -> PhysicalPlan {

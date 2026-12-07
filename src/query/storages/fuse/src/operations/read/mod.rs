@@ -20,6 +20,7 @@ pub mod length_only;
 mod parquet_data_source;
 mod parquet_data_source_deserializer;
 mod parquet_rows_fetcher;
+pub(crate) mod progressive_limit_gate;
 mod read_block_context;
 mod read_data_transform;
 mod read_state;

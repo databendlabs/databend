@@ -92,6 +92,7 @@ async fn apply_snapshot_pruning(
         &mut prune_pipeline,
         ctx.clone(),
         0,
+        databend_common_catalog::runtime_filter_info::RuntimeScanFilters::default(),
         segment_locs,
         res_tx,
         cache_key,

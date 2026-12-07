@@ -67,6 +67,7 @@ use crate::pipelines::attach_runtime_filter_logger;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::pipelines::executor::PlanNodeMemoryUsage;
+use crate::pipelines::executor::WatchNotify;
 use crate::schedulers::QueryFragmentsActions;
 use crate::servers::flight::DoExchangeParams;
 use crate::servers::flight::FlightClient;
@@ -74,6 +75,7 @@ use crate::servers::flight::FlightExchange;
 use crate::servers::flight::FlightOperation;
 use crate::servers::flight::FlightReceiver;
 use crate::servers::flight::FlightSender;
+use crate::servers::flight::NotifyingFlightStream;
 use crate::servers::flight::add_flight_error_context;
 use crate::servers::flight::keep_alive::build_keep_alive_config;
 use crate::servers::flight::v1::actions::INIT_QUERY_FRAGMENTS;
@@ -704,7 +706,7 @@ impl DataExchangeManager {
         &self,
         query: String,
         channel_id: String,
-    ) -> Result<Receiver<std::result::Result<FlightData, Status>>> {
+    ) -> Result<NotifyingFlightStream> {
         let queries_coordinator_guard = self.queries_coordinator.lock();
         let queries_coordinator = unsafe { &mut *queries_coordinator_guard.deref().get() };
 
@@ -1114,19 +1116,21 @@ impl QueryCoordinator {
     pub fn register_flight_channel_sender(
         &mut self,
         channel_id: String,
-    ) -> Result<Receiver<std::result::Result<FlightData, Status>>> {
+    ) -> Result<NotifyingFlightStream> {
         let (tx, rx) = async_channel::bounded(8);
+        let closed_notify = Arc::new(WatchNotify::new());
+        let sender = FlightExchange::create_sender_with_close_notify(tx, closed_notify.clone())
+            .convert_to_sender();
         match self.flight_data_senders.entry(channel_id) {
             Entry::Occupied(mut v) => {
-                v.get_mut()
-                    .push(FlightExchange::create_sender(tx).convert_to_sender());
+                v.get_mut().push(sender);
             }
             Entry::Vacant(v) => {
-                v.insert(vec![FlightExchange::create_sender(tx).convert_to_sender()]);
+                v.insert(vec![sender]);
             }
         }
 
-        Ok(rx)
+        Ok(NotifyingFlightStream::new(rx, closed_notify))
     }
 
     pub fn register_flight_channel_receiver(

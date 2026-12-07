@@ -39,6 +39,7 @@ use super::condition_cache;
 use super::condition_cache::ConditionKeys;
 use super::parquet_data_source::BlockSource;
 use super::parquet_data_source::ParquetDataSource;
+use super::progressive_limit_gate::ProgressiveLimitGate;
 use super::read_block_context::ReadBlockContext;
 use crate::FuseBlockPartInfo;
 use crate::io::BlockReader;
@@ -67,6 +68,8 @@ pub struct ReadDataTransform {
     all_true_read_block_context: Option<Arc<ReadBlockContext>>,
     /// Whether the scan outputs columns (or virtual columns), besides the internal ones.
     outputs_columns: bool,
+    /// Progressive wave-concurrency gate for low-`LIMIT` scans.
+    progressive_limit_gate: Option<Arc<ProgressiveLimitGate>>,
 }
 
 impl ReadDataTransform {
@@ -82,6 +85,7 @@ impl ReadDataTransform {
         record_partitions: bool,
         prewhere_info: Option<&PrewhereInfo>,
         outputs_columns: bool,
+        progressive_limit_gate: Option<Arc<ProgressiveLimitGate>>,
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
     ) -> Result<ProcessorPtr> {
@@ -115,6 +119,7 @@ impl ReadDataTransform {
                 condition_keys,
                 all_true_read_block_context,
                 outputs_columns,
+                progressive_limit_gate,
             },
         )))
     }
@@ -173,6 +178,10 @@ impl AsyncBlockingTransform for ReadDataTransform {
         // Batch only the metadata. Return each block before reading the next one so downstream
         // backpressure bounds both the read concurrency and the buffered block data.
         'parts: for part in self.parts.by_ref() {
+            if self.runtime_scan_filters.is_finished() {
+                self.parts = Vec::new().into_iter();
+                break 'parts;
+            }
             let part_info = FuseBlockPartInfo::from_part(&part)?;
             let virtual_stats = part_info
                 .block_meta_index
@@ -233,6 +242,17 @@ impl AsyncBlockingTransform for ReadDataTransform {
                 }
             }
 
+            let permit = match &self.progressive_limit_gate {
+                Some(gate) => match gate.acquire(&self.runtime_scan_filters).await {
+                    Some(permit) => Some(permit),
+                    None => {
+                        self.parts = Vec::new().into_iter();
+                        break 'parts;
+                    }
+                },
+                None => None,
+            };
+
             let read_block_context =
                 all_true_read_block_context.unwrap_or(&self.read_block_context);
             let mut source = if self.runtime_scan_filters.is_empty() {
@@ -257,7 +277,11 @@ impl AsyncBlockingTransform for ReadDataTransform {
 
             source.condition = condition;
             return Ok(Some(DataBlock::empty_with_meta(
-                DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(source)]),
+                DataSourceWithMeta::create_with_permit(
+                    vec![part],
+                    vec![BlockSource::Parquet(source)],
+                    permit,
+                ),
             )));
         }
 

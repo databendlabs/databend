@@ -35,6 +35,7 @@ use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::StreamColumn;
+use databend_common_catalog::runtime_filter_info::RuntimeLimitFilter;
 use databend_common_catalog::table::Bound;
 use databend_common_catalog::table::ColumnRange;
 use databend_common_catalog::table::ColumnStatisticsProvider;
@@ -197,6 +198,8 @@ pub struct FuseTable {
     pub(crate) changes_desc: Option<ChangesDesc>,
 
     pub pruned_result_receiver: Arc<Mutex<PartInfoReceiver>>,
+    /// Signals the lazy prune pipeline to stop as soon as the consumer drops `pruned_result_receiver`.
+    pub(crate) pruned_result_drop_filter: Arc<Mutex<Option<Arc<RuntimeLimitFilter>>>>,
 }
 
 type PartInfoReceiver = Option<Receiver<Result<PartInfoPtr>>>;
@@ -296,6 +299,7 @@ impl FuseTable {
             table_type,
             changes_desc: None,
             pruned_result_receiver: Arc::new(Mutex::new(None)),
+            pruned_result_drop_filter: Arc::new(Mutex::new(None)),
         }))
     }
 

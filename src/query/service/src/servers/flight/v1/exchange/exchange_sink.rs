@@ -98,10 +98,14 @@ impl ExchangeSink {
 
                 let output = senders.len();
                 pipeline.try_resize(output)?;
+                let waker = pipeline.get_waker();
 
                 let items = senders
                     .into_iter()
-                    .map(|(_, sender)| create_writer_item(sender, params.ignore_exchange))
+                    .enumerate()
+                    .map(|(idx, (_, sender))| {
+                        create_writer_item(idx, waker.clone(), sender, params.ignore_exchange)
+                    })
                     .collect::<Vec<_>>();
 
                 pipeline.add_pipe(Pipe::create(output, 0, items));
@@ -119,10 +123,12 @@ impl ExchangeSink {
 
                 // exchange writer sink
                 let len = pipeline.output_len();
+                let waker = pipeline.get_waker();
 
                 let items = senders
                     .into_iter()
-                    .map(|(_, sender)| create_writer_item(sender, false))
+                    .enumerate()
+                    .map(|(idx, (_, sender))| create_writer_item(idx, waker.clone(), sender, false))
                     .collect::<Vec<_>>();
 
                 pipeline.add_pipe(Pipe::create(len, 0, items));

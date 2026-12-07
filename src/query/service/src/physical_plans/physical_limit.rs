@@ -43,7 +43,7 @@ use crate::pipelines::PipelineBuilder;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Limit {
-    meta: PhysicalPlanMeta,
+    pub(crate) meta: PhysicalPlanMeta,
     pub input: PhysicalPlan,
     pub limit: Option<usize>,
     pub offset: usize,
@@ -113,9 +113,13 @@ impl IPhysicalPlan for Limit {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
-        let runtime_limit_filter = self
-            .limit
-            .and_then(|_| register_runtime_limit_filter(&builder.ctx, &self.input));
+        let runtime_limit_filter = self.limit.and_then(|limit| {
+            register_runtime_limit_filter(
+                &builder.ctx,
+                &self.input,
+                limit.saturating_add(self.offset),
+            )
+        });
 
         self.input.build_pipeline(builder)?;
 

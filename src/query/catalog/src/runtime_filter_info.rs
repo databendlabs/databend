@@ -163,6 +163,11 @@ pub trait RuntimeScanFilter: Send + Sync {
     fn preferred_order(&self) -> Option<RuntimeScanOrder> {
         None
     }
+
+    /// Row budget (`limit + offset`) of a runtime `LIMIT` filter, if any.
+    fn row_limit(&self) -> Option<usize> {
+        None
+    }
 }
 
 #[derive(Clone, Default)]
@@ -212,6 +217,13 @@ impl RuntimeScanFilters {
             }
         }
         None
+    }
+
+    pub fn row_limit(&self) -> Option<usize> {
+        self.filters
+            .iter()
+            .filter_map(|filter| filter.row_limit())
+            .min()
     }
 }
 
@@ -385,6 +397,7 @@ impl RuntimeScanFilter for RuntimeTopNFilter {
 pub struct RuntimeLimitFilter {
     finished: AtomicBool,
     recheck: RuntimeFilterNotify,
+    limit: Option<usize>,
 }
 
 impl RuntimeLimitFilter {
@@ -392,6 +405,15 @@ impl RuntimeLimitFilter {
         Self {
             finished: AtomicBool::new(false),
             recheck: RuntimeFilterNotify::new(),
+            limit: None,
+        }
+    }
+
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            finished: AtomicBool::new(false),
+            recheck: RuntimeFilterNotify::new(),
+            limit: Some(limit),
         }
     }
 
@@ -419,6 +441,10 @@ impl RuntimeScanFilter for RuntimeLimitFilter {
 
     fn recheck_notified(&self) -> RuntimeScanFilterFuture {
         self.recheck.notified()
+    }
+
+    fn row_limit(&self) -> Option<usize> {
+        self.limit
     }
 }
 
@@ -777,6 +803,15 @@ mod tests {
         let unchanged = filter.recheck_notified();
         filter.finish();
         assert!(timeout(Duration::from_millis(10), unchanged).await.is_err());
+
+        let mut filters = RuntimeScanFilters::default();
+        assert_eq!(filters.row_limit(), None);
+        filters.push(Arc::new(RuntimeLimitFilter::new()));
+        assert_eq!(filters.row_limit(), None);
+        filters.push(Arc::new(RuntimeLimitFilter::with_limit(50)));
+        assert_eq!(filters.row_limit(), Some(50));
+        filters.push(Arc::new(RuntimeLimitFilter::with_limit(10)));
+        assert_eq!(filters.row_limit(), Some(10));
     }
 
     #[test]

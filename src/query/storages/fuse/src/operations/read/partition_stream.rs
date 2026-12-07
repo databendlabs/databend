@@ -14,12 +14,15 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use async_channel::Receiver;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::StealablePartitions;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
+use databend_common_catalog::runtime_filter_info::RuntimeLimitFilter;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -66,13 +69,36 @@ impl PartitionStream for StealPartitionStream {
 pub struct ReceiverPartitionStream {
     receiver: Receiver<Result<PartInfoPtr>>,
     max_batch_size: usize,
+    on_drop_finish: Option<Arc<RuntimeLimitFilter>>,
+    eof: AtomicBool,
 }
 
 impl ReceiverPartitionStream {
+    #[cfg(test)]
     pub fn with_batch_size(receiver: Receiver<Result<PartInfoPtr>>, max_batch_size: usize) -> Self {
+        Self::with_batch_size_and_drop_filter(receiver, max_batch_size, None)
+    }
+
+    pub fn with_batch_size_and_drop_filter(
+        receiver: Receiver<Result<PartInfoPtr>>,
+        max_batch_size: usize,
+        on_drop_finish: Option<Arc<RuntimeLimitFilter>>,
+    ) -> Self {
         Self {
             receiver,
             max_batch_size: max_batch_size.max(1),
+            on_drop_finish,
+            eof: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Drop for ReceiverPartitionStream {
+    fn drop(&mut self) {
+        if !self.eof.load(Ordering::Acquire)
+            && let Some(filter) = &self.on_drop_finish
+        {
+            filter.finish();
         }
     }
 }
@@ -83,7 +109,10 @@ impl PartitionStream for ReceiverPartitionStream {
         let first = match self.receiver.recv().await {
             Ok(Ok(part)) => part,
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Ok(None),
+            Err(_) => {
+                self.eof.store(true, Ordering::Release);
+                return Ok(None);
+            }
         };
 
         let mut parts = Vec::with_capacity(self.max_batch_size);
