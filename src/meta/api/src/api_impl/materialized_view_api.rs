@@ -194,7 +194,7 @@ type RawMVTarget = (
     Option<SeqV<DBIdTableName>>,
 );
 
-async fn mget_responses<KV>(
+pub(crate) async fn mget_responses<KV>(
     kv_api: &KV,
     keys: &[String],
 ) -> Result<Vec<TxnGetResponse>, MetaError>

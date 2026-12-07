@@ -113,9 +113,11 @@ use databend_common_meta_app::schema::SetTableRowAccessPolicyReply;
 use databend_common_meta_app::schema::SetTableRowAccessPolicyReq;
 use databend_common_meta_app::schema::SwapTableReply;
 use databend_common_meta_app::schema::SwapTableReq;
+use databend_common_meta_app::schema::TableIdHint;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
+use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_meta_app::schema::TableTag;
 use databend_common_meta_app::schema::TruncateTableReply;
 use databend_common_meta_app::schema::TruncateTableReq;
@@ -143,10 +145,12 @@ use fastrace::func_name;
 use log::info;
 use log::warn;
 
+use crate::catalogs::default::TableIdHints;
 use crate::catalogs::default::catalog_context::CatalogContext;
 use crate::databases::Database;
 use crate::databases::DatabaseContext;
 use crate::databases::DatabaseFactory;
+use crate::databases::DefaultDatabase;
 use crate::meta_service_error;
 use crate::meta_txn_error;
 use crate::sessions::TableContext;
@@ -221,6 +225,7 @@ impl MutableCatalog {
             meta,
             storage_factory: Arc::new(storage_factory),
             database_factory: Arc::new(database_factory),
+            table_id_hints: Arc::new(TableIdHints::new()),
         };
         Ok(MutableCatalog {
             ctx,
@@ -575,9 +580,41 @@ impl Catalog for MutableCatalog {
         db_name: &str,
         table_name: &str,
     ) -> Result<(Arc<dyn Table>, Option<u64>)> {
-        let db = self.get_database(tenant, db_name).await?;
-        let table = db.get_table(table_name).await?;
-        Ok((table, Some(db.get_db_info().database_id.db_id)))
+        let name = TableNameIdent::new(tenant.clone(), db_name, table_name);
+        let hints = &self.ctx.table_id_hints;
+        let (db_info, table_niv) = match self
+            .ctx
+            .meta
+            .get_table_with_db(&name, hints.get(&name))
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                hints.set(&name, None);
+                return Err(err.into());
+            }
+        };
+        let db = self.build_db_instance(&db_info)?;
+        let db_id = db_info.database_id.db_id;
+
+        // Only a default database keeps its tables under the names `get_table_with_db` reads.
+        if !DefaultDatabase::is_default_engine(db_info.engine()) {
+            hints.set(&name, None);
+            return Ok((db.get_table(table_name).await?, Some(db_id)));
+        }
+        let Some(table_niv) = table_niv else {
+            hints.set(&name, None);
+            return Err(DefaultDatabase::unknown_table_error(db_name, table_name));
+        };
+        hints.set(
+            &name,
+            Some(TableIdHint {
+                db_id,
+                table_id: table_niv.id().table_id,
+            }),
+        );
+        let table_info = DefaultDatabase::table_info(db_name, table_name, table_niv);
+        Ok((db.get_table_by_info(&table_info)?, Some(db_id)))
     }
 
     #[async_backtrace::framed]

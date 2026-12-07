@@ -93,6 +93,7 @@ use databend_common_meta_app::schema::DBIdTableName;
 use databend_common_meta_app::schema::DatabaseId;
 use databend_common_meta_app::schema::DatabaseIdHistoryIdent;
 use databend_common_meta_app::schema::DatabaseIdToName;
+use databend_common_meta_app::schema::DatabaseInfo;
 use databend_common_meta_app::schema::DatabaseMeta;
 use databend_common_meta_app::schema::DbIdList;
 use databend_common_meta_app::schema::DeleteLockRevReq;
@@ -151,6 +152,7 @@ use databend_common_meta_app::schema::TableCloneByGroupIdent;
 use databend_common_meta_app::schema::TableCopiedFileInfo;
 use databend_common_meta_app::schema::TableCopiedFileNameIdent;
 use databend_common_meta_app::schema::TableId;
+use databend_common_meta_app::schema::TableIdHint;
 use databend_common_meta_app::schema::TableIdHistoryIdent;
 use databend_common_meta_app::schema::TableIdList;
 use databend_common_meta_app::schema::TableIdToName;
@@ -180,6 +182,7 @@ use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
 use databend_common_meta_app::schema::index_id_to_name_ident::IndexIdToNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::schema::sequence_storage::SequenceStorageIdent;
+use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_app::tenant::ToTenant;
@@ -362,6 +365,7 @@ impl SchemaApiTestSuite {
         self.drop_table_without_table_id_list(&b.build().await)
             .await?;
         self.table_rename(&b.build().await).await?;
+        self.table_get_with_db_hint(&b.build().await).await?;
         self.table_swap(&b.build().await).await?;
         self.table_update_meta(&b.build().await).await?;
 
@@ -3619,6 +3623,74 @@ impl SchemaApiTestSuite {
         let id_list: TableIdList = deserialize_struct(&seqv.data)?;
         assert_eq!(id_list.id_list[0], tid);
 
+        Ok(())
+    }
+
+    /// `get_table_with_db` returns what resolving the names returns, whatever the hint.
+    async fn table_get_with_db_hint<
+        MT: kvapi::KVApi<Error = MetaError> + DatabaseApi + TableApi,
+    >(
+        &self,
+        mt: &MT,
+    ) -> anyhow::Result<()> {
+        let mut util = DbTableHarness::new(mt, "tenant_get_table_with_db", "db1", "tb1", "JSON");
+        util.create_db().await?;
+        util.create_table().await?;
+        let tenant = util.tenant();
+        let name = TableNameIdent::new(&tenant, "db1", "tb1");
+        let missing_name = TableNameIdent::new(&tenant, "db1", "tb_missing");
+
+        // The result without a hint, and with each hint, which must all agree.
+        let resolve = async |name: &TableNameIdent, hints: &[TableIdHint]| {
+            let expected = mt.get_table_with_db(name, None).await;
+            for hint in hints {
+                let got = mt.get_table_with_db(name, Some(*hint)).await;
+                assert_eq!(
+                    format!("{got:?}"),
+                    format!("{expected:?}"),
+                    "hint {hint:?} for {name}"
+                );
+            }
+            expected
+        };
+        let ids_of = |resolved: &(Arc<DatabaseInfo>, Option<TableNIV>)| TableIdHint {
+            db_id: resolved.0.database_id.db_id,
+            table_id: resolved.1.as_ref().unwrap().id().table_id,
+        };
+
+        let resolved = resolve(&name, &[]).await?;
+        let hint = ids_of(&resolved);
+        assert_eq!(hint.db_id, *util.db_id());
+        assert_eq!(resolved.1.as_ref().unwrap().name().table_name, "tb1");
+        let other_table = TableIdHint {
+            table_id: hint.table_id + 1000,
+            ..hint
+        };
+        let other_db = TableIdHint {
+            db_id: hint.db_id + 1000,
+            ..hint
+        };
+        let stale_hints = [hint, other_table, other_db];
+        resolve(&name, &stale_hints).await?;
+        assert!(resolve(&missing_name, &stale_hints).await?.1.is_none());
+
+        // The name now points to another table.
+        util.drop_table_by_id().await?;
+        assert!(resolve(&name, &stale_hints).await?.1.is_none());
+        util.create_table().await?;
+        let recreated = ids_of(&resolve(&name, &stale_hints).await?);
+        assert_eq!(recreated.db_id, hint.db_id);
+        assert_ne!(recreated.table_id, hint.table_id);
+
+        // The database name now points to another database.
+        util.drop_db().await?;
+        let err = resolve(&name, &[hint, recreated]).await.unwrap_err();
+        assert_eq!(ErrorCode::UNKNOWN_DATABASE, ErrorCode::from(err).code());
+        util.create_db().await?;
+        assert!(resolve(&name, &[hint, recreated]).await?.1.is_none());
+        util.create_table().await?;
+        let in_new_db = ids_of(&resolve(&name, &[hint, recreated]).await?);
+        assert_ne!(in_new_db.db_id, hint.db_id);
         Ok(())
     }
 

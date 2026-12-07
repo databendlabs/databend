@@ -23,6 +23,7 @@ mod system;
 pub use database::Database;
 pub use database_context::DatabaseContext;
 pub use database_factory::DatabaseFactory;
+pub use default::DefaultDatabase;
 pub use information_schema::InformationSchemaDatabase;
 pub use shared::SharedDatabase;
 pub use system::SystemDatabase;

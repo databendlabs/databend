@@ -177,6 +177,7 @@ pub use table::SwapTableReq;
 pub use table::TableCopiedFileInfo;
 pub use table::TableCopiedFileNameIdent;
 pub use table::TableId;
+pub use table::TableIdHint;
 pub use table::TableIdHistoryIdent;
 pub use table::TableIdList;
 pub use table::TableIdTagName;

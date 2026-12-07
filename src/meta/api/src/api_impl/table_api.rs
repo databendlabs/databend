@@ -64,6 +64,7 @@ use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::DBIdTableName;
 use databend_common_meta_app::schema::DatabaseId;
+use databend_common_meta_app::schema::DatabaseInfo;
 use databend_common_meta_app::schema::DatabaseType;
 use databend_common_meta_app::schema::DropTableByIdReq;
 use databend_common_meta_app::schema::DropTableReply;
@@ -92,6 +93,7 @@ use databend_common_meta_app::schema::TableCloneBinding;
 use databend_common_meta_app::schema::TableCloneByGroupIdent;
 use databend_common_meta_app::schema::TableCopiedFileNameIdent;
 use databend_common_meta_app::schema::TableId;
+use databend_common_meta_app::schema::TableIdHint;
 use databend_common_meta_app::schema::TableIdHistoryIdent;
 use databend_common_meta_app::schema::TableIdList;
 use databend_common_meta_app::schema::TableIdToName;
@@ -147,6 +149,7 @@ use super::garbage_collection_api::ORPHAN_POSTFIX;
 use super::garbage_collection_api::get_history_tables_for_gc;
 use super::materialized_view_api::MVSourceChanges;
 use super::materialized_view_api::carry_materialized_view_count;
+use super::materialized_view_api::mget_responses;
 use super::materialized_view_api::put_source_table_metas;
 use super::materialized_view_api::records_materialized_view_count;
 use super::schema_api::VersionedTable;
@@ -158,6 +161,7 @@ use crate::DEFAULT_MGET_SIZE;
 use crate::assert_table_exist;
 use crate::deserialize_struct;
 use crate::error_util::table_has_to_not_exist;
+use crate::error_util::unknown_database_error;
 use crate::fetch_id;
 use crate::kv_app_error::KVAppError;
 use crate::kv_fetch_util::deserialize_struct_get_response;
@@ -1890,6 +1894,88 @@ where
         .await??;
 
         Ok(UpsertTableOptionReply {})
+    }
+
+    /// Get a database and one of its tables by name.
+    ///
+    /// Resolving the names reads the database name, the database, the table name and the table
+    /// one after another: four meta-service round trips. With a `hint` of the ids the names
+    /// resolved to before, all four are read in one batch, and each name mapping is checked to
+    /// still point to the hinted id whose metadata the batch read. A stale hint only costs the
+    /// round trips of the reads it got wrong, so the result is the same as without a hint.
+    ///
+    /// The table is `None` when the database has no table of that name.
+    #[logcall::logcall]
+    #[fastrace::trace]
+    async fn get_table_with_db(
+        &self,
+        name: &TableNameIdent,
+        hint: Option<TableIdHint>,
+    ) -> Result<(Arc<DatabaseInfo>, Option<TableNIV>), KVAppError> {
+        debug!(name :? =(name), hint :? =(hint); "TableApi: {}", func_name!());
+
+        let db_name = name.db_name_ident();
+        let mut keys = vec![db_name.to_string_key()];
+        if let Some(hint) = hint {
+            keys.push(DatabaseId::new(hint.db_id).to_string_key());
+            keys.push(DBIdTableName::new(hint.db_id, &name.table_name).to_string_key());
+            keys.push(TableId::new(hint.table_id).to_string_key());
+        }
+        let mut responses = mget_responses(self, &keys).await?.into_iter();
+
+        let (_, seq_db_id) =
+            deserialize_struct_get_response::<DatabaseNameIdent>(responses.next().unwrap())?;
+        let seq_db_id = seq_db_id
+            .ok_or_else(|| unknown_database_error(&db_name, "get_database"))
+            .map_err(KVAppError::AppError)?;
+        let db_id = seq_db_id.data;
+        let dbid_tbname = DBIdTableName::new(db_id.db_id, &name.table_name);
+
+        // The metadata of the database, its table id, and the metadata of the hinted table.
+        let (db_meta, table_id, hinted_table_meta) = match hint {
+            Some(hint) if hint.db_id == db_id.db_id => {
+                let (_, db_meta) =
+                    deserialize_struct_get_response::<DatabaseId>(responses.next().unwrap())?;
+                let (_, table_id) =
+                    deserialize_struct_get_response::<DBIdTableName>(responses.next().unwrap())?;
+                let (_, table_meta) =
+                    deserialize_struct_get_response::<TableId>(responses.next().unwrap())?;
+                let hinted_table_meta = match &table_id {
+                    Some(table_id) if table_id.data.table_id == hint.table_id => table_meta,
+                    _ => None,
+                };
+                (db_meta, table_id, hinted_table_meta)
+            }
+            _ => {
+                let keys = vec![db_id.to_string_key(), dbid_tbname.to_string_key()];
+                let mut responses = mget_responses(self, &keys).await?.into_iter();
+                let (_, db_meta) =
+                    deserialize_struct_get_response::<DatabaseId>(responses.next().unwrap())?;
+                let (_, table_id) =
+                    deserialize_struct_get_response::<DBIdTableName>(responses.next().unwrap())?;
+                (db_meta, table_id, None)
+            }
+        };
+
+        let db_meta = db_meta
+            .ok_or_else(|| unknown_database_error(&db_name, "get_database"))
+            .map_err(KVAppError::AppError)?;
+        let db_info = Arc::new(DatabaseInfo {
+            database_id: db_id,
+            name_ident: db_name,
+            meta: db_meta,
+        });
+
+        let Some(table_id) = table_id else {
+            return Ok((db_info, None));
+        };
+        let table_meta = match hinted_table_meta {
+            Some(table_meta) => Some(table_meta),
+            None => self.get_pb(&table_id.data).await?,
+        };
+        let table =
+            table_meta.map(|table_meta| TableNIV::new(dbid_tbname, table_id.data, table_meta));
+        Ok((db_info, table))
     }
 
     #[logcall::logcall]
