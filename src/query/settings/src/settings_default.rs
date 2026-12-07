@@ -1110,6 +1110,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_recluster_tail_rounds", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Makes RECLUSTER FINAL on an aggressive-recluster table without LIMIT give some rounds to the segments behind the scan range, from the oldest one: one round in 9 while the range has deep tasks, one in 4 while it has tasks of medium depth, and every round while it has shallow tasks only (below 4 times the recluster depth threshold), until they are all scanned. Such a round repacks windows as the scan range does with enable_recluster_compact_window_segments. The statement then ends once the range has shallow tasks only, after a last round that repacks its windows.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),
                     desc: "Sets the seconds that recluster final will be timeout.",

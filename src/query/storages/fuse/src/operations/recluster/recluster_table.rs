@@ -337,7 +337,8 @@ impl FuseTable {
 
         // Carry is tied to the current cluster key because cached block metas
         // may be normalized during candidate probing.
-        let carry_has_state = !carry.pending.is_empty() || carry.scan_cursor != 0;
+        let carry_has_state =
+            !carry.pending.is_empty() || carry.scan_cursor != 0 || !carry.tail.pending.is_empty();
         if carry_has_state
             && carry.cluster_key_id != mutator.properties.cluster_key_info.cluster_key_id()
         {
@@ -348,6 +349,7 @@ impl FuseTable {
             );
             carry.scan_cursor = 0;
             carry.pending.clear();
+            carry.tail = Default::default();
         }
         carry.cluster_key_id = mutator.properties.cluster_key_info.cluster_key_id();
 
@@ -372,11 +374,54 @@ impl FuseTable {
         let mut repack_count = 0;
         let mut recluster_segment_pruner = None;
         let mut decode_semaphore = None;
+        // Tail rounds keep their progress in the carry, which only an aggressive FINAL keeps
+        // across rounds. LIMIT bounds the scan, and a vector full pass rewrites its blocks
+        // wherever they are.
+        let tail_rounds = mode == ReclusterMode::Aggressive
+            && limit.is_none()
+            && carry.vector_full_pass.is_none()
+            && ctx.get_settings().get_enable_recluster_tail_rounds()?;
+        if tail_rounds && carry.tail.finished {
+            return Ok(Some((ReclusterParts::default(), snapshot)));
+        }
+        let mut tail_round = tail_rounds
+            && carry
+                .tail
+                .wants_tail_round(mutator.early_accept_depth(), mutator.shallow_depth());
 
         let parts = loop {
-            // Step 1: validate carried windows against the fresh snapshot.
-            let carry_in = carry.pending.len();
-            let valid_carry = std::mem::take(&mut carry.pending)
+            // Step 1: pick the scan range: the head range at the scan cursor, or in a tail
+            // round the range before the scanned tail, never reaching into the head range.
+            let head_start = carry.scan_cursor.min(number_segments);
+            let head_end = head_start.saturating_add(chunk_size).min(number_segments);
+            let tail_end = carry
+                .tail
+                .unscanned_end(&live_segments, number_segments)
+                .clamp(head_end, number_segments);
+            let (scan_start, scan_end) = if tail_round {
+                (tail_end.saturating_sub(chunk_size).max(head_end), tail_end)
+            } else {
+                (head_start, head_end)
+            };
+            if tail_round && scan_start >= scan_end {
+                info!(
+                    "recluster: tail rounds scanned the tail head_end={} number_segments={}",
+                    head_end, number_segments,
+                );
+                carry.tail.done = true;
+                carry.tail.pending.clear();
+                tail_round = false;
+                continue;
+            }
+
+            // Validate the carried windows of the range against the fresh snapshot.
+            let carried = if tail_round {
+                std::mem::take(&mut carry.tail.pending)
+            } else {
+                std::mem::take(&mut carry.pending)
+            };
+            let carry_in = carried.len();
+            let valid_carry = carried
                 .into_iter()
                 .filter(|window| {
                     let within_budget = mutator.task_budget.is_none_or(|budget| {
@@ -406,12 +451,11 @@ impl FuseTable {
                 .filter(|window| !window.has_tasks())
                 .count();
             let has_cached_stable_windows = cached_stable_window_count > 0;
-            let scan_start = carry.scan_cursor.min(number_segments);
-            let scan_end = scan_start.saturating_add(chunk_size).min(number_segments);
 
             debug!(
-                "recluster: candidate scan mode={:?} carry_in={} carry_valid={} scan_cursor={} scan_start={} scan_end={} chunk_size={}",
+                "recluster: candidate scan mode={:?} tail_round={} carry_in={} carry_valid={} scan_cursor={} scan_start={} scan_end={} chunk_size={}",
                 mode,
+                tail_round,
                 carry_in,
                 valid_carry.len(),
                 carry.scan_cursor,
@@ -420,7 +464,8 @@ impl FuseTable {
                 chunk_size,
             );
 
-            // Step 2: scan this fixed range, excluding still-carried windows.
+            // Step 2: scan this fixed range, excluding still-carried windows of both the head
+            // and the tail.
             // Carried tasks count toward early accept before new probing. When they already
             // reach it, the range is still scanned to repack its windows, without probing.
             let mut early_accept_count = valid_carry
@@ -432,12 +477,16 @@ impl FuseTable {
                 && (early_accept_count < mutator.max_tasks || mutator.compacts_window_segments())
             {
                 let scan_range = &snapshot.segments[scan_start..scan_end];
-                let carry_locations = (!valid_carry.is_empty()).then(|| {
-                    valid_carry
-                        .iter()
-                        .flat_map(|window| window.segments.iter().map(|(location, _)| location))
-                        .collect::<HashSet<_>>()
-                });
+                let other_carry = if tail_round {
+                    &carry.pending
+                } else {
+                    &carry.tail.pending
+                };
+                let carry_locations = valid_carry
+                    .iter()
+                    .chain(other_carry)
+                    .flat_map(|window| window.segments.iter().map(|(location, _)| location))
+                    .collect::<HashSet<_>>();
                 let mut scan_locations = Vec::with_capacity(scan_range.len());
                 for (offset, location) in scan_range.iter().enumerate() {
                     // Intentional FINAL semantics: claimed segments are treated as work delegated
@@ -445,9 +494,7 @@ impl FuseTable {
                     // if every remaining candidate is claimed, it may return success even if an
                     // owner later fails. A subsequent RECLUSTER statement can pick that work up.
                     if claimed_segments.contains(location.0.as_str())
-                        || carry_locations
-                            .as_ref()
-                            .is_some_and(|locations| locations.contains(location))
+                        || carry_locations.contains(location)
                     {
                         continue;
                     }
@@ -496,7 +543,8 @@ impl FuseTable {
                 .await?;
 
                 let status = format!(
-                    "[FUSE-RECLUSTER] Scanned segment range: scan_start={} scan_end={} scanned_segments={} probe_segments={} segment_progress={}/{} elapsed={:?}",
+                    "[FUSE-RECLUSTER] Scanned segment range: tail_round={} scan_start={} scan_end={} scanned_segments={} probe_segments={} segment_progress={}/{} elapsed={:?}",
+                    tail_round,
                     scan_start,
                     scan_end,
                     scan_segments,
@@ -606,6 +654,8 @@ impl FuseTable {
                 }
             }
 
+            // The maximum depth of the tasks selected by this round.
+            let mut selected_depth = 0;
             let (_, parts) = if pending_windows.is_empty() && compaction_windows.is_empty() {
                 (0, ReclusterParts::default())
             } else {
@@ -647,6 +697,31 @@ impl FuseTable {
                         select_task_candidates(&pending_windows, &sorted_tasks, mutator.max_tasks)
                     }
                 };
+                // The head has shallow tasks only, and nothing is left behind it: the statement
+                // ends rather than follow the writes, leaving those tasks to a later recluster.
+                // This round still repacks its windows.
+                let max_selected_depth = selected_task_indices
+                    .iter()
+                    .zip(&pending_windows)
+                    .flat_map(|(indices, window)| {
+                        indices.iter().map(|&idx| window.tasks[idx].score.max_depth)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if tail_rounds
+                    && !tail_round
+                    && (carry.tail.done || tail_end <= head_end)
+                    && (max_selected_depth as f64) < mutator.shallow_depth()
+                {
+                    info!(
+                        "recluster: tail rounds end the statement with shallow head tasks max_depth={} shallow_depth={}",
+                        max_selected_depth,
+                        mutator.shallow_depth(),
+                    );
+                    selected_task_indices.iter_mut().for_each(Vec::clear);
+                    carry.tail.finished = true;
+                }
+                selected_depth = max_selected_depth;
                 let mut selected_count = 0;
                 let mut selected_blocks = 0;
                 for (window_idx, indices) in selected_task_indices.iter().enumerate() {
@@ -748,6 +823,13 @@ impl FuseTable {
                     MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                 )));
             }
+            if !parts.is_empty() && tail_round {
+                // Unselected windows stay with the tail range, which the next tail round
+                // continues.
+                carry.tail.pending = pending_windows;
+                carry.tail.head_rounds = 0;
+                break parts;
+            }
             if !parts.is_empty() {
                 // Keep unselected windows as best-effort continuation state for this scan range.
                 // Empty windows cache stable probes while other tasks are still being rewritten.
@@ -755,25 +837,48 @@ impl FuseTable {
                 // whole range once against the latest snapshot before declaring it stable.
                 carry.pending = pending_windows;
                 carry.scan_cursor = scan_start;
+                carry.tail.head_rounds += 1;
+                carry.tail.head_depth = Some(selected_depth);
+                break parts;
+            }
+
+            if carry.tail.finished {
                 break parts;
             }
 
             if has_cached_stable_windows {
+                // The carried windows of the range were taken above: the range is scanned
+                // again in full.
                 debug!(
-                    "recluster: verify candidate range without stable-window cache scan_start={} scan_end={} stable_windows={}",
-                    scan_start, scan_end, cached_stable_window_count,
+                    "recluster: verify candidate range without stable-window cache tail_round={} scan_start={} scan_end={} stable_windows={}",
+                    tail_round, scan_start, scan_end, cached_stable_window_count,
                 );
-                carry.pending.clear();
                 continue;
             }
 
             // Step 5: stable range, advance to the next scan range.
-            carry.pending.clear();
+            if tail_round {
+                // The scanned tail grows toward the head; the next tail range is scanned in
+                // this call, until the tail is scanned.
+                carry.tail.scanned_from = Some((
+                    snapshot.segments[scan_start].clone(),
+                    number_segments - scan_start,
+                ));
+                debug!(
+                    "recluster: tail range stable next_tail_end={} number_segments={}",
+                    scan_start, number_segments,
+                );
+                continue;
+            }
             carry.scan_cursor = scan_end;
             debug!(
                 "recluster: candidate stable range advanced next_scan_start={} number_segments={}",
                 scan_end, number_segments,
             );
+            // The head reached the scanned tail: the whole table is scanned.
+            if tail_rounds && carry.tail.done && scan_end >= tail_end {
+                break parts;
+            }
             // LIMIT stops after the first non-pruned scan range.
             if scan_end >= number_segments || (limit.is_some() && scan_had_compact_segments) {
                 break parts;
