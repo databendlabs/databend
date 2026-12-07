@@ -14,13 +14,12 @@
 
 //! The in-place matched path of MERGE INTO and UPDATE ... FROM.
 //!
-//! [`MatchedRowGrouper`] collects the matched rows of a pipeline lane and emits them grouped by
-//! target block. [`BlockPatch`] applies the matched clauses to one target block, read once, and
+//! [`super::MatchedRowGrouper`] collects the matched rows of a pipeline lane and emits them
+//! grouped by target block. [`BlockPatch`] applies the matched clauses to one target block, read once, and
 //! produces the block with the updated rows in place and the deleted rows removed.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 
 use ahash::AHashMap;
 use databend_common_catalog::plan::split_row_id;
@@ -28,7 +27,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
-use databend_common_expression::ColumnVec;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
@@ -93,7 +91,7 @@ fn row_offsets(block: &DataBlock, row_id_offset: usize) -> Vec<u32> {
         .collect()
 }
 
-fn full_column(entry: &BlockEntry) -> Column {
+pub(super) fn full_column(entry: &BlockEntry) -> Column {
     entry.to_column().decode_owned()
 }
 
@@ -451,122 +449,6 @@ pub(crate) fn split_runs(block: &DataBlock) -> Vec<(u64, DataBlock)> {
     runs
 }
 
-/// Collects the matched rows of a lane, then emits them grouped by target block: the rows of a
-/// block are consecutive, in one or more output blocks.
-pub(crate) struct MatchedRowGrouper {
-    max_block_size: usize,
-    arena: Vec<DataBlock>,
-    groups: AHashMap<u64, Vec<RowPtr>>,
-    output: Option<GroupedRows>,
-}
-
-struct GroupedRows {
-    columns: Vec<ColumnVec>,
-    data_types: Vec<DataType>,
-    groups: VecDeque<Vec<RowPtr>>,
-}
-
-impl MatchedRowGrouper {
-    pub(crate) fn new(max_block_size: usize) -> Self {
-        Self {
-            max_block_size: max_block_size.max(1),
-            arena: vec![],
-            groups: AHashMap::new(),
-            output: None,
-        }
-    }
-
-    pub(crate) fn push(&mut self, block: DataBlock) {
-        if block.is_empty() {
-            return;
-        }
-        let num_rows = block.num_rows();
-        // Decode every column, so that all the blocks of a column take the same layout.
-        let block = DataBlock::from_iter(
-            block
-                .columns()
-                .iter()
-                .map(|entry| BlockEntry::from(full_column(entry))),
-            num_rows,
-        );
-        debug_assert!(
-            block
-                .columns()
-                .iter()
-                .all(|entry| !entry.value().is_encoded())
-        );
-
-        let chunk_index = self.arena.len() as u32;
-        let column = block.get_by_offset(0).to_column().remove_nullable();
-        let row_ids = column.into_number().unwrap().into_u_int64().unwrap();
-        for (row_index, row_id) in row_ids.iter().enumerate() {
-            self.groups
-                .entry(split_row_id(*row_id).0)
-                .or_default()
-                .push(RowPtr {
-                    chunk_index,
-                    row_index: row_index as u32,
-                });
-        }
-        self.arena.push(block);
-    }
-
-    /// The next output block, once every input block is pushed.
-    pub(crate) fn next_block(&mut self) -> Option<DataBlock> {
-        if self.output.is_none() {
-            if self.arena.is_empty() {
-                return None;
-            }
-            let arena = std::mem::take(&mut self.arena);
-            let num_columns = arena[0].num_columns();
-            let data_types = (0..num_columns)
-                .map(|index| arena[0].get_by_offset(index).data_type())
-                .collect();
-            let columns = (0..num_columns)
-                .map(|index| {
-                    let columns = arena
-                        .iter()
-                        .map(|block| block.get_by_offset(index).to_column())
-                        .collect::<Vec<_>>();
-                    Column::take_downcast_column_vec(&columns)
-                })
-                .collect();
-            let mut groups = std::mem::take(&mut self.groups)
-                .into_iter()
-                .collect::<Vec<_>>();
-            groups.sort_unstable_by_key(|(prefix, _)| *prefix);
-            self.output = Some(GroupedRows {
-                columns,
-                data_types,
-                groups: groups.into_iter().map(|(_, rows)| rows).collect(),
-            });
-        }
-
-        let output = self.output.as_mut().unwrap();
-        let mut batch = Vec::new();
-        while let Some(group) = output.groups.front_mut() {
-            if batch.is_empty() && group.len() > self.max_block_size {
-                let rest = group.split_off(self.max_block_size);
-                batch = std::mem::replace(group, rest);
-                break;
-            }
-            if !batch.is_empty() && batch.len() + group.len() > self.max_block_size {
-                break;
-            }
-            batch.extend(output.groups.pop_front().unwrap());
-        }
-        if batch.is_empty() {
-            self.output = None;
-            return None;
-        }
-        Some(DataBlock::take_column_vec(
-            &output.columns,
-            &output.data_types,
-            &batch,
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use databend_common_catalog::plan::compute_row_id;
@@ -576,10 +458,7 @@ mod tests {
     use databend_common_expression::Scalar;
     use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::AccessType;
-    use databend_common_expression::types::DictColumn;
-    use databend_common_expression::types::EncodedColumn;
     use databend_common_expression::types::Int32Type;
-    use databend_common_expression::types::NarrowBuffer;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::UInt64Type;
@@ -911,52 +790,5 @@ mod tests {
             .map(|(prefix, run)| (*prefix, int32_values(run, 1)))
             .collect_vec();
         assert_eq!(runs, vec![(1, vec![0, 1]), (2, vec![2]), (1, vec![3])]);
-    }
-
-    #[test]
-    fn test_grouper_groups_rows_by_block() {
-        // The arena mixes a dictionary-encoded nullable column and a plain nullable one.
-        let dict = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(
-            NarrowBuffer::pack([0_u64, 1, 0].into_iter(), 1),
-            Int32Type::from_data(vec![10, 20]),
-        ))))
-        .wrap_nullable(Some(vec![true, true, false].into()));
-        let first = DataBlock::new(vec![row_ids(&[(2, 0), (1, 0), (2, 1)]), dict.into()], 3);
-        let second = DataBlock::new(
-            vec![
-                row_ids(&[(1, 1), (3, 0), (2, 2)]),
-                Int32Type::from_opt_data(vec![Some(30), None, Some(40)]).into(),
-            ],
-            3,
-        );
-
-        for max_block_size in [1, 2, 3, 100] {
-            let mut grouper = MatchedRowGrouper::new(max_block_size);
-            grouper.push(first.clone());
-            grouper.push(DataBlock::empty());
-            grouper.push(second.clone());
-            let mut rows = vec![];
-            while let Some(block) = grouper.next_block() {
-                assert!(block.num_rows() <= max_block_size);
-                let ids = block.get_by_offset(0).to_column();
-                let ids = UInt64Type::try_downcast_column(&ids).unwrap();
-                let values = block.get_by_offset(1).to_column();
-                let (_, validity) = values.validity();
-                let values = Int32Type::try_downcast_column(&values.remove_nullable()).unwrap();
-                for row in 0..block.num_rows() {
-                    let valid = validity.unwrap().get_bit(row);
-                    rows.push((split_row_id(ids[row]), valid.then(|| values[row])));
-                }
-            }
-            assert_eq!(rows, vec![
-                ((1, 0), Some(20)),
-                ((1, 1), Some(30)),
-                ((2, 0), Some(10)),
-                ((2, 1), None),
-                ((2, 2), Some(40)),
-                ((3, 0), None),
-            ]);
-            assert!(grouper.next_block().is_none());
-        }
     }
 }

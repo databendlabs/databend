@@ -70,6 +70,7 @@ use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
+use crate::spillers::MutationGroupSpiller;
 
 /// The matched and not-matched work of a MERGE INTO or UPDATE ... FROM whose matched rows are
 /// updated in place. Replaces `MutationSplit`, `RowFetch`, `MutationManipulate`,
@@ -80,7 +81,7 @@ use crate::pipelines::PipelineBuilder;
 ///             matched |                 | not matched
 ///   project to payload                  MergeIntoNotMatchedProcessor
 ///   BlockIdPartitionExchange            fill columns, compact, cluster sort
-///   TransformMatchedGrouper             TransformSerializeBlock
+///   TransformMatchedGrouper (spills)    TransformSerializeBlock
 ///   TransformBlockPatcher                     |
 ///             +--------> MutationLogs <-------+
 /// ```
@@ -203,8 +204,15 @@ impl IPhysicalPlan for MutationInPlace {
                     pipeline.try_resize(1)?;
                 }
                 let lanes = pipeline.output_len();
+                let spiller = MutationGroupSpiller::create(builder.ctx.clone())?;
                 let groupers = (0..lanes)
-                    .map(|_| TransformMatchedGrouper::into_pipe_item(max_block_size))
+                    .map(|_| {
+                        TransformMatchedGrouper::into_pipe_item(
+                            max_block_size,
+                            spiller.clone(),
+                            spiller.memory_settings().clone(),
+                        )
+                    })
                     .collect();
                 pipeline.add_pipe(Pipe::create(lanes, lanes, groupers));
                 let patchers = (0..lanes)

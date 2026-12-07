@@ -217,28 +217,7 @@ pub struct ReclusterSpiller {
 
 impl ReclusterSpiller {
     pub fn create(ctx: Arc<QueryContext>) -> Result<Self> {
-        let settings = ctx.get_settings();
-        let disk_bytes_limit = GlobalConfig::instance().spill.sort_spill_bytes_limit();
-        let enable_dio = settings.get_enable_dio()?;
-        let disk_spill = TempDirManager::instance()
-            .get_disk_spill_dir(disk_bytes_limit, &ctx.get_id())
-            .map(|temp_dir| SpillerDiskConfig::new(temp_dir, enable_dio))
-            .transpose()?;
-        let config = SpillerConfig {
-            spiller_type: SpillerType::Recluster,
-            location_prefix: ctx.query_id_spill_prefix(),
-            disk_spill,
-            use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-            writer_pool_bytes: settings
-                .get_spill_writer_memory_pool_size_mb()?
-                .saturating_mul(1024 * 1024),
-        };
-        let memory_settings = MemorySettings::from_sort_settings(&ctx)?;
-        let inner = Arc::new(SpillerInner::new(
-            ctx,
-            DataOperator::instance().spill_operator(),
-            config,
-        )?);
+        let (inner, memory_settings) = buffer_spiller(ctx, SpillerType::Recluster)?;
         Ok(Self {
             inner,
             memory_settings,
@@ -259,6 +238,69 @@ impl DataBlockSpill for ReclusterSpiller {
     async fn restore(&self, location: &Location) -> Result<DataBlock> {
         self.inner.read_spilled_file(location).await
     }
+}
+
+/// Spiller for the matched rows that an in-place MERGE INTO or UPDATE ... FROM groups by
+/// target block. Like [`ReclusterSpiller`], it follows the sort spill settings.
+#[derive(Clone)]
+pub struct MutationGroupSpiller {
+    inner: Arc<SpillerInner<Arc<QueryContext>>>,
+    memory_settings: MemorySettings,
+}
+
+impl MutationGroupSpiller {
+    pub fn create(ctx: Arc<QueryContext>) -> Result<Self> {
+        let (inner, memory_settings) = buffer_spiller(ctx, SpillerType::MergeInto)?;
+        Ok(Self {
+            inner,
+            memory_settings,
+        })
+    }
+
+    pub fn memory_settings(&self) -> &MemorySettings {
+        &self.memory_settings
+    }
+}
+
+#[async_trait::async_trait]
+impl DataBlockSpill for MutationGroupSpiller {
+    async fn merge_and_spill(&self, data_block: Vec<DataBlock>) -> Result<Location> {
+        self.inner.spill(data_block).await
+    }
+
+    async fn restore(&self, location: &Location) -> Result<DataBlock> {
+        self.inner.read_spilled_file(location).await
+    }
+}
+
+/// A spiller that writes through the query context, with the sort spill memory settings.
+fn buffer_spiller(
+    ctx: Arc<QueryContext>,
+    spiller_type: SpillerType,
+) -> Result<(Arc<SpillerInner<Arc<QueryContext>>>, MemorySettings)> {
+    let settings = ctx.get_settings();
+    let disk_bytes_limit = GlobalConfig::instance().spill.sort_spill_bytes_limit();
+    let enable_dio = settings.get_enable_dio()?;
+    let disk_spill = TempDirManager::instance()
+        .get_disk_spill_dir(disk_bytes_limit, &ctx.get_id())
+        .map(|temp_dir| SpillerDiskConfig::new(temp_dir, enable_dio))
+        .transpose()?;
+    let config = SpillerConfig {
+        spiller_type,
+        location_prefix: ctx.query_id_spill_prefix(),
+        disk_spill,
+        use_parquet: settings.get_spilling_file_format()?.is_parquet(),
+        writer_pool_bytes: settings
+            .get_spill_writer_memory_pool_size_mb()?
+            .saturating_mul(1024 * 1024),
+    };
+    let memory_settings = MemorySettings::from_sort_settings(&ctx)?;
+    let inner = Arc::new(SpillerInner::new(
+        ctx,
+        DataOperator::instance().spill_operator(),
+        config,
+    )?);
+    Ok((inner, memory_settings))
 }
 
 #[derive(Clone, Default)]

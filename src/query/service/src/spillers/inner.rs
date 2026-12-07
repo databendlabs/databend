@@ -47,6 +47,7 @@ pub enum SpillerType {
     MaterializedCTE,
     ResultSet,
     Recluster,
+    MergeInto,
 }
 
 impl Display for SpillerType {
@@ -60,6 +61,7 @@ impl Display for SpillerType {
             SpillerType::MaterializedCTE => write!(f, "MaterializedCTE"),
             SpillerType::ResultSet => write!(f, "ResultSet"),
             SpillerType::Recluster => write!(f, "Recluster"),
+            SpillerType::MergeInto => write!(f, "MergeInto"),
         }
     }
 }
