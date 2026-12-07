@@ -180,10 +180,8 @@ impl VirtualColumnReader {
         let schema = Self::read_schema(virtual_block_meta)?;
         let mut ranges = Vec::with_capacity(virtual_block_meta.read_slots.len());
         for (slot_index, slot) in virtual_block_meta.read_slots.iter().enumerate() {
-            ranges.push((
-                slot_index as ColumnId,
-                slot.offset..(slot.offset + slot.len),
-            ));
+            let slot_id = VirtualReadSlotId(slot_index as u32);
+            ranges.push((slot_id.0, slot.offset..(slot.offset + slot.len)));
         }
 
         // Sidecar column chunks, from the virtual block meta, are units of the disk cache.

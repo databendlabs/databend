@@ -19,8 +19,8 @@ use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ColumnId;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_pruner::VirtualReadSlotId;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::SingleColumnMeta;
 
@@ -233,7 +233,7 @@ impl ReadBlockContext {
             .enumerate()
             .map(|(slot_index, slot)| {
                 (
-                    slot_index as ColumnId,
+                    VirtualReadSlotId(slot_index as u32).0,
                     ColumnMeta::Parquet(SingleColumnMeta {
                         offset: slot.offset,
                         len: slot.len,
@@ -253,7 +253,7 @@ impl ReadBlockContext {
                 .enumerate()
                 .map(|(slot_index, slot)| {
                     (
-                        slot_index as ColumnId,
+                        VirtualReadSlotId(slot_index as u32).0,
                         crate::io::virtual_offset_mark(&meta.virtual_block_location, slot.offset),
                     )
                 }),
