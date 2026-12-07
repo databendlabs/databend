@@ -21,6 +21,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::converts::arrow::table_schema_arrow_leaf_paths;
+use databend_common_expression::is_internal_column_id;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::table::TableCompression;
 use parquet::basic::Encoding;
@@ -155,6 +156,32 @@ pub fn build_parquet_writer_properties(
             .set_writer_version(WriterVersion::PARQUET_2_0)
             .set_dictionary_enabled(true)
             .set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT);
+        let leaf_fields = table_schema.leaf_fields();
+        if leaf_fields
+            .iter()
+            .any(|f| f.data_type().remove_nullable() == TableDataType::Variant)
+        {
+            let arrow_fields: Vec<arrow_schema::Field> = table_schema
+                .fields()
+                .iter()
+                .filter(|f| !is_internal_column_id(f.column_id()))
+                .map(arrow_schema::Field::from)
+                .collect();
+            let arrow_schema = arrow_schema::Schema::new(arrow_fields);
+            if let Ok(pq_schema) =
+                parquet::arrow::ArrowSchemaConverter::new().convert(&arrow_schema)
+            {
+                debug_assert_eq!(leaf_fields.len(), pq_schema.num_columns());
+                if leaf_fields.len() == pq_schema.num_columns() {
+                    for (field, col_desc) in leaf_fields.into_iter().zip(pq_schema.columns()) {
+                        if field.data_type().remove_nullable() == TableDataType::Variant {
+                            builder = builder
+                                .set_column_dictionary_enabled(col_desc.path().clone(), false);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(cols_stats) = cols_stats {
             // Disable dictionary of columns that have high cardinality
             for (column_id, components) in table_schema_arrow_leaf_paths(table_schema) {
@@ -220,6 +247,11 @@ mod tests {
                 ],
             }),
             TableField::new("no_stats", TableDataType::String),
+            TableField::new("variant_col", TableDataType::Variant),
+            TableField::new(
+                "nullable_variant",
+                TableDataType::Nullable(Box::new(TableDataType::Variant)),
+            ),
         ])
     }
 
@@ -273,6 +305,14 @@ mod tests {
         assert!(
             props.dictionary_enabled(&column_paths[&column_id(&schema, "no_stats")]),
             "columns without NDV stats keep the default dictionary behavior"
+        );
+        assert!(
+            !props.dictionary_enabled(&column_paths[&column_id(&schema, "variant_col")]),
+            "VARIANT columns should disable dictionary encoding"
+        );
+        assert!(
+            !props.dictionary_enabled(&column_paths[&column_id(&schema, "nullable_variant")]),
+            "Nullable(VARIANT) columns should disable dictionary encoding"
         );
         for field in schema.leaf_fields() {
             assert_eq!(
@@ -390,5 +430,83 @@ mod tests {
                 "dictionary must remain disabled when enable_dictionary is false",
             );
         }
+    }
+
+    #[test]
+    fn test_array_variant_disables_dictionary_in_written_parquet() {
+        use databend_common_expression::Column;
+        use databend_common_expression::types::ArrayColumn;
+        use databend_common_expression::types::VariantType;
+        use databend_common_expression::types::variant::JSONB_NULL;
+
+        let schema = TableSchema::new(vec![
+            TableField::new(
+                "arr_v",
+                TableDataType::Array(Box::new(TableDataType::Variant)),
+            ),
+            TableField::new("ctrl", TableDataType::String),
+        ]);
+
+        let rows = 128usize;
+        let arr_col = Column::Array(Box::new(ArrayColumn::new(
+            VariantType::from_data(vec![JSONB_NULL.to_vec(); rows]),
+            (0..=rows as u64).collect::<Vec<_>>().into(),
+        )));
+        let ctrl_col = StringType::from_data(vec!["repeated"; rows]);
+
+        let block = DataBlock::new(
+            vec![BlockEntry::Column(arr_col), BlockEntry::from(ctrl_col)],
+            rows,
+        );
+
+        let parquet =
+            blocks_to_parquet(&schema, vec![block], TableCompression::Zstd, true, None).unwrap();
+        let file = bytes::Bytes::from(parquet.payload.concat());
+        let reader = parquet::file::serialized_reader::SerializedFileReader::new(file).unwrap();
+        let rg = reader.metadata().row_group(0);
+
+        assert!(
+            rg.column(0).dictionary_page_offset().is_none(),
+            "ARRAY(VARIANT) leaf chunk should not have a dictionary page"
+        );
+        assert!(
+            rg.column(1).dictionary_page_offset().is_some(),
+            "low-cardinality control String column should still have a dictionary page"
+        );
+    }
+
+    #[test]
+    fn test_variant_dictionary_disabled_with_internal_columns_in_schema() {
+        use databend_common_expression::ROW_ID_COL_NAME;
+        use databend_common_expression::ROW_ID_COLUMN_ID;
+
+        let mut schema = TableSchema::new(vec![TableField::new("a", TableDataType::String)]);
+        schema.add_internal_field(
+            ROW_ID_COL_NAME,
+            TableDataType::Number(NumberDataType::UInt64),
+            ROW_ID_COLUMN_ID,
+        );
+        schema
+            .add_columns(&[
+                TableField::new("v", TableDataType::Variant),
+                TableField::new("s", TableDataType::String),
+            ])
+            .unwrap();
+
+        let props = build_parquet_writer_properties(
+            TableCompression::Zstd,
+            true,
+            None::<&StatisticsOfColumns>,
+            None,
+            100,
+            &schema,
+            None,
+            None,
+            None,
+        );
+
+        assert!(props.dictionary_enabled(&ColumnPath::from(vec!["a".to_string()])));
+        assert!(!props.dictionary_enabled(&ColumnPath::from(vec!["v".to_string()])));
+        assert!(props.dictionary_enabled(&ColumnPath::from(vec!["s".to_string()])));
     }
 }

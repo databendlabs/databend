@@ -2719,17 +2719,9 @@ fn variant_encode_may_fail(domain: &Domain) -> bool {
 fn try_cast_column_to_variants(
     col: &Column,
     tz: &Tz,
-    mut on_error: impl FnMut(usize, ErrorCode),
+    on_error: impl FnMut(usize, ErrorCode),
 ) -> BinaryColumn {
-    let mut builder = BinaryColumnBuilder::with_capacity(col.len(), 0);
-    for (row, scalar) in col.iter().enumerate() {
-        if let Err(err) = try_cast_scalar_to_variant(scalar, tz, &mut builder.data, None) {
-            builder.put_slice(JSONB_NULL);
-            on_error(row, err);
-        }
-        builder.commit_row();
-    }
-    builder.build()
+    databend_common_expression::types::variant::try_cast_column_to_variants(col, tz, on_error)
 }
 
 /// The name and parameters of the function casting a nested value of `table_data_type` to
