@@ -32,11 +32,8 @@ use databend_common_catalog::plan::split_row_id;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
-use databend_common_expression::Column;
-use databend_common_expression::ColumnVec;
 use databend_common_expression::DataBlock;
 use databend_common_expression::types::Bitmap;
-use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_hashtable::RowPtr;
 use databend_common_pipeline_transforms::MemorySettings;
@@ -289,11 +286,15 @@ enum Waiting {
     PeelRestSpill,
 }
 
-/// The rows of a group, taken by prefix in batches of at most `max_block_size` rows.
+/// The rows of a group, taken by prefix in batches of at most `max_block_size` rows. The
+/// prefixes are taken in the order of their first row, and a block is released once every
+/// prefix with a row in it is taken.
 struct GroupedRows {
-    columns: Vec<ColumnVec>,
-    data_types: Vec<DataType>,
+    blocks: Vec<Option<DataBlock>>,
+    /// The rows of each prefix not taken yet.
     groups: VecDeque<Vec<RowPtr>>,
+    /// Per prefix in `groups`: the blocks that hold no row of a later prefix.
+    releases: VecDeque<Vec<usize>>,
 }
 
 impl GroupedRows {
@@ -305,34 +306,29 @@ impl GroupedRows {
         if blocks.is_empty() {
             return None;
         }
-        let mut groups = AHashMap::<u64, Vec<RowPtr>>::new();
+        let mut group_of_prefix = AHashMap::<u64, usize>::new();
+        let mut groups = Vec::<Vec<RowPtr>>::new();
+        let mut releases = Vec::<Vec<usize>>::new();
         for (chunk_index, block) in blocks.iter().enumerate() {
+            let mut last_group = 0;
             for (row_index, prefix) in row_prefixes(block).enumerate() {
-                groups.entry(prefix).or_default().push(RowPtr {
+                let group = *group_of_prefix.entry(prefix).or_insert_with(|| {
+                    groups.push(vec![]);
+                    releases.push(vec![]);
+                    groups.len() - 1
+                });
+                groups[group].push(RowPtr {
                     chunk_index: chunk_index as u32,
                     row_index: row_index as u32,
                 });
+                last_group = last_group.max(group);
             }
+            releases[last_group].push(chunk_index);
         }
-        let num_columns = blocks[0].num_columns();
-        let data_types = (0..num_columns)
-            .map(|index| blocks[0].get_by_offset(index).data_type())
-            .collect();
-        let columns = (0..num_columns)
-            .map(|index| {
-                let columns = blocks
-                    .iter()
-                    .map(|block| block.get_by_offset(index).to_column())
-                    .collect::<Vec<_>>();
-                Column::take_downcast_column_vec(&columns)
-            })
-            .collect();
-        let mut groups = groups.into_iter().collect::<Vec<_>>();
-        groups.sort_unstable_by_key(|(prefix, _)| *prefix);
         Some(Self {
-            columns,
-            data_types,
-            groups: groups.into_iter().map(|(_, rows)| rows).collect(),
+            blocks: blocks.into_iter().map(Some).collect(),
+            groups: groups.into(),
+            releases: releases.into(),
         })
     }
 
@@ -340,6 +336,7 @@ impl GroupedRows {
     /// rows takes several blocks.
     fn next_block(&mut self, max_block_size: usize) -> Option<DataBlock> {
         let mut batch = Vec::new();
+        let mut released = Vec::new();
         while let Some(group) = self.groups.front_mut() {
             if batch.is_empty() && group.len() > max_block_size {
                 let rest = group.split_off(max_block_size);
@@ -350,9 +347,30 @@ impl GroupedRows {
                 break;
             }
             batch.extend(self.groups.pop_front().unwrap());
+            released.extend(self.releases.pop_front().unwrap());
         }
-        (!batch.is_empty())
-            .then(|| DataBlock::take_column_vec(&self.columns, &self.data_types, &batch))
+        if batch.is_empty() {
+            return None;
+        }
+
+        // Take from the blocks the batch reads only.
+        let mut chunks = AHashMap::<u32, u32>::new();
+        let mut sources = Vec::new();
+        let indices = batch
+            .iter()
+            .map(|row| {
+                let chunk = *chunks.entry(row.chunk_index).or_insert_with(|| {
+                    sources.push(self.blocks[row.chunk_index as usize].clone().unwrap());
+                    sources.len() as u32 - 1
+                });
+                (chunk, row.row_index)
+            })
+            .collect::<Vec<_>>();
+        let block = DataBlock::take_blocks(&sources, &indices);
+        for chunk_index in released {
+            self.blocks[chunk_index] = None;
+        }
+        Some(block)
     }
 }
 
@@ -773,6 +791,7 @@ mod tests {
     use std::sync::Mutex;
 
     use databend_common_catalog::plan::compute_row_id;
+    use databend_common_expression::Column;
     use databend_common_expression::FromData;
     use databend_common_expression::types::AccessType;
     use databend_common_expression::types::DictColumn;
@@ -1091,6 +1110,42 @@ mod tests {
         };
         assert!(err.message().contains("forced restore failure"));
         Ok(())
+    }
+
+    #[test]
+    fn test_grouped_rows_release_taken_blocks() {
+        // Block 0 holds prefixes 0 and 1, block 1 prefixes 1 and 2, block 2 prefix 3.
+        let ids = |rows: &[(u64, u64)]| {
+            let ids = rows.iter().map(|(p, o)| (compute_row_id(*p, *o), None));
+            payload(&ids.collect::<Vec<_>>())
+        };
+        let blocks = vec![
+            ids(&[(0, 0), (1, 0)]),
+            ids(&[(1, 1), (2, 0)]),
+            ids(&[(3, 0)]),
+        ];
+        let mut grouped = GroupedRows::create(blocks).unwrap();
+        let live = |grouped: &GroupedRows| {
+            grouped
+                .blocks
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>()
+        };
+        let mut taken = vec![];
+        let mut expected_live = [vec![true, true, true], vec![false, true, true], vec![
+            false, false, false,
+        ]]
+        .into_iter();
+        while let Some(block) = grouped.next_block(2) {
+            taken.extend(
+                read_rows(&block)
+                    .into_iter()
+                    .map(|(id, _)| split_row_id(id)),
+            );
+            assert_eq!(live(&grouped), expected_live.next().unwrap());
+        }
+        assert_eq!(taken, vec![(0, 0), (1, 0), (1, 1), (2, 0), (3, 0)]);
     }
 
     #[test]

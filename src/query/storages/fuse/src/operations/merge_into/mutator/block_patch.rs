@@ -43,6 +43,7 @@ use databend_common_sql::executor::physical_plans::MatchExpr;
 
 use super::MatchedOps;
 use super::MatchedOpsResult;
+use super::matched_ops::LastUpdateOps;
 
 /// How the in-place path of a mutation patches target blocks. Built by the physical planner.
 ///
@@ -52,12 +53,16 @@ use super::MatchedOpsResult;
 pub struct InPlaceUpdateSpec {
     pub payload_num_columns: usize,
     /// The target columns the clauses read: (position in the stored block, wrap in Nullable).
+    /// Unless `last_update` is set, they include every assigned column: a row an UPDATE
+    /// clause takes keeps the current value of a column the clause does not assign.
     pub target_columns: Vec<(usize, bool)>,
     /// The clauses, over the payload followed by `target_columns`.
     pub matched: MatchExpr,
     /// Field of `schema_with_stream()` -> its position in the evaluation input.
     pub field_index_of_input_schema: HashMap<FieldIndex, usize>,
-    pub can_try_update_column_only: bool,
+    /// Set when the last clause is the only UPDATE: its values in `matched` are the assigned
+    /// expressions, not `if(...)` over the current values. See [`LastUpdateOps`].
+    pub last_update: bool,
     /// The assigned columns: (field of `schema_with_stream()`, position in the stored block).
     pub update_columns: Vec<(FieldIndex, usize)>,
     /// Stored computed columns that depend on an assigned column: (position in the stored
@@ -101,6 +106,9 @@ fn cast_column(
     data_type: &DataType,
     func_ctx: &FunctionContext,
 ) -> Result<Column> {
+    if &entry.data_type() == data_type {
+        return Ok(full_column(entry));
+    }
     let expr = check(
         RawExpr::Cast {
             span: None,
@@ -136,10 +144,31 @@ fn patch_column(
     Column::take_column_vec_indices(&columns, data_type.clone(), src)
 }
 
+enum PatchOps {
+    Clauses(MatchedOps),
+    LastUpdate(LastUpdateOps),
+}
+
+impl PatchOps {
+    fn apply(&self, block: DataBlock) -> Result<MatchedOpsResult> {
+        match self {
+            PatchOps::Clauses(ops) => ops.apply(block),
+            PatchOps::LastUpdate(ops) => ops.apply(block),
+        }
+    }
+
+    fn value_position(&self, field_index: FieldIndex) -> usize {
+        match self {
+            PatchOps::Clauses(ops) => ops.value_position(field_index),
+            PatchOps::LastUpdate(ops) => ops.value_position(field_index),
+        }
+    }
+}
+
 /// [`InPlaceUpdateSpec`] resolved against the table.
 pub(crate) struct PatchSpec {
     target_columns: Vec<(usize, bool)>,
-    ops: MatchedOps,
+    ops: PatchOps,
     /// (field of `schema_with_stream()`, position in the stored block, stored type).
     update_columns: Vec<(FieldIndex, usize, DataType)>,
     computed_columns: Vec<(usize, Expr, DataType)>,
@@ -154,15 +183,24 @@ impl PatchSpec {
         stored_types: &[DataType],
         func_ctx: FunctionContext,
     ) -> Result<Self> {
-        let ops = MatchedOps::try_create(
-            &func_ctx,
-            0,
-            &spec.matched,
-            spec.field_index_of_input_schema.clone(),
-            spec.payload_num_columns + spec.target_columns.len(),
-            false,
-            spec.can_try_update_column_only,
-        )?;
+        let input_num_fields = spec.payload_num_columns + spec.target_columns.len();
+        let ops = if spec.last_update {
+            PatchOps::LastUpdate(LastUpdateOps::try_create(
+                &func_ctx,
+                &spec.matched,
+                input_num_fields,
+            )?)
+        } else {
+            PatchOps::Clauses(MatchedOps::try_create(
+                &func_ctx,
+                0,
+                &spec.matched,
+                spec.field_index_of_input_schema.clone(),
+                input_num_fields,
+                false,
+                false,
+            )?)
+        };
         Ok(Self {
             target_columns: spec.target_columns.clone(),
             ops,
@@ -198,7 +236,7 @@ pub(crate) struct PatchedBlock {
 /// One target block being patched. Fed the matched rows of the block, in any order and in any
 /// number of runs, then finished.
 pub(crate) struct BlockPatch {
-    /// The stored block, with full, decoded columns.
+    /// The stored block as read. Only the columns the patch replaces are decoded.
     stored: DataBlock,
     /// Per row of `stored`: UNTOUCHED, UPDATED or DELETED.
     state: Vec<u8>,
@@ -215,11 +253,6 @@ pub(crate) struct BlockPatch {
 impl BlockPatch {
     pub(crate) fn new(stored: DataBlock) -> Self {
         let num_rows = stored.num_rows();
-        let entries = stored
-            .columns()
-            .iter()
-            .map(|entry| full_column(entry).into());
-        let stored = DataBlock::from_iter(entries, num_rows);
         Self {
             stored,
             state: vec![UNTOUCHED; num_rows],
@@ -326,7 +359,7 @@ impl BlockPatch {
         let num_rows = self.stored.num_rows();
         let mut entries = self.stored.take_columns();
         for (k, (_, position, data_type)) in spec.update_columns.iter().enumerate() {
-            let base = entries[*position].to_column();
+            let base = full_column(&entries[*position]);
             let patches = self
                 .updates
                 .iter()
@@ -359,7 +392,7 @@ impl BlockPatch {
                     .run(expr)?
                     .convert_to_full_column(data_type, updated_rows)
                     .decode_owned();
-                let base = entries[*position].to_column();
+                let base = full_column(&entries[*position]);
                 entries[*position] =
                     patch_column(base, std::iter::once(value), data_type, &src).into();
             }
@@ -546,7 +579,7 @@ mod tests {
                 (None, Some(vec![(1, set_b.as_remote_expr())])),
             ],
             field_index_of_input_schema: HashMap::from([(1, 2)]),
-            can_try_update_column_only: false,
+            last_update: false,
             update_columns: vec![(1, 1)],
             computed_columns,
             any_columns: None,
@@ -637,7 +670,7 @@ mod tests {
                 None,
             )],
             field_index_of_input_schema: HashMap::new(),
-            can_try_update_column_only: false,
+            last_update: false,
             update_columns: vec![],
             computed_columns: vec![],
             any_columns: None,
@@ -704,7 +737,7 @@ mod tests {
             target_columns: vec![(1, false), (2, false)],
             matched: vec![(None, Some(vec![set(1, 1, 3), set(2, 2, 4)]))],
             field_index_of_input_schema: HashMap::from([(1, 3), (2, 4)]),
-            can_try_update_column_only: false,
+            last_update: false,
             update_columns: vec![(1, 1), (2, 2)],
             computed_columns: vec![],
             any_columns: Some(vec![1, 2]),
@@ -764,6 +797,82 @@ mod tests {
             row(1, None, Some(7)),
         ]);
         assert_eq!((b, c), (vec![Some(5), None], vec![Some(2), Some(7)]));
+    }
+
+    /// `WHEN s = -1 THEN DELETE WHEN MATCHED AND <condition> THEN UPDATE SET b = 100 DIV s`
+    /// over the payload `(_row_id, s)`. Unless `last_update`, the value is
+    /// `if(predicate, 100 DIV s, b)` over `(_row_id, s, b)`, as for several UPDATE clauses.
+    fn div_spec(last_update: bool, condition: Expr) -> PatchSpec {
+        let is_deleted = function("eq", vec![
+            column(1, int32()),
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Number(NumberScalar::Int32(-1)),
+                data_type: int32(),
+            }),
+        ]);
+        let hundred = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Number(NumberScalar::Int32(100)),
+            data_type: int32(),
+        });
+        let value = check_cast(function("div", vec![hundred, column(1, int32())]), &int32());
+        let (target_columns, value, field_index_of_input_schema) = if last_update {
+            (vec![], value, HashMap::new())
+        } else {
+            let value = function("if", vec![
+                column(3, DataType::Boolean),
+                value,
+                column(2, int32()),
+            ]);
+            (vec![(1, false)], value, HashMap::from([(1, 2)]))
+        };
+        let spec = InPlaceUpdateSpec {
+            payload_num_columns: 2,
+            target_columns,
+            matched: vec![
+                (Some(is_deleted.as_remote_expr()), None),
+                (
+                    Some(condition.as_remote_expr()),
+                    Some(vec![(1, value.as_remote_expr())]),
+                ),
+            ],
+            field_index_of_input_schema,
+            last_update,
+            update_columns: vec![(1, 1)],
+            computed_columns: vec![],
+            any_columns: None,
+        };
+        PatchSpec::try_create(&spec, &[int32(), int32()], FunctionContext::default()).unwrap()
+    }
+
+    #[test]
+    fn test_last_update_evaluates_values_of_taken_rows_only() {
+        let s_is = |name: &str| {
+            function(name, vec![
+                column(1, int32()),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int32(0)),
+                    data_type: int32(),
+                }),
+            ])
+        };
+        let rows = [(0, -1), (1, 0), (2, 5), (3, 4)];
+        for last_update in [false, true] {
+            // The row with s = 0 is not taken, so 100 DIV 0 is not evaluated.
+            let spec = div_spec(last_update, s_is("noteq"));
+            let result = patch(&spec, 5, vec![payload(&rows)]).unwrap().unwrap();
+            let block = result.block.unwrap();
+            assert_eq!(int32_values(&block, 0), vec![1, 2, 3, 4]);
+            assert_eq!(int32_values(&block, 1), vec![0, 20, 25, 0]);
+            assert_eq!((result.updated_rows, result.deleted_rows), (2, 1));
+
+            // The row with s = 0 is taken: both forms fail with the same error.
+            let spec = div_spec(last_update, s_is("gte"));
+            let err = patch(&spec, 5, vec![payload(&rows)]).err().unwrap();
+            assert_eq!(err.code(), ErrorCode::BAD_ARGUMENTS, "{err}");
+        }
     }
 
     #[test]

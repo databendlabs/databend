@@ -319,7 +319,6 @@ impl PhysicalPlanBuilder {
             distributed,
             row_id_index,
             row_id_shuffle,
-            can_try_update_column_only,
             database_name,
             table_name,
             ..
@@ -391,12 +390,21 @@ impl PhysicalPlanBuilder {
             payload.push(position);
             eval_fields.push(mutation_input_schema.field(position).clone());
         }
-        // Each assigned target field is read too: an UPDATE keeps it in the rows whose
-        // clause does not assign it.
+        // With several UPDATE clauses, or one followed by a DELETE, the clauses are evaluated
+        // as `if(condition, value, current value)`, which reads every assigned target field.
+        let last_update = matched_evaluators
+            .iter()
+            .filter(|evaluator| evaluator.update.is_some())
+            .count()
+            == 1
+            && matched_evaluators
+                .last()
+                .is_some_and(|evaluator| evaluator.update.is_some());
         let mut eval_targets = target_fields
             .iter()
             .filter(|(column, (field_index, _, _))| {
-                used_columns.contains(column) || in_place.update_set.contains(field_index)
+                used_columns.contains(column)
+                    || (!last_update && in_place.update_set.contains(field_index))
             })
             .collect::<Vec<_>>();
         eval_targets.sort_by_key(|(_, (field_index, _, _))| *field_index);
@@ -435,6 +443,15 @@ impl PhysicalPlanBuilder {
                     update_list
                         .into_iter()
                         .map(|(field_index, expr)| {
+                            // The value branch of `if(predicate, value, current value)`.
+                            let expr = match expr {
+                                RemoteExpr::FunctionCall { id, mut args, .. }
+                                    if last_update && id.name() == "if" && args.len() == 3 =>
+                                {
+                                    args.swap_remove(1)
+                                }
+                                expr => expr,
+                            };
                             let expr =
                                 expr.as_expr(&BUILTIN_FUNCTIONS)
                                     .project_column_ref(|name| {
@@ -533,7 +550,7 @@ impl PhysicalPlanBuilder {
                 target_columns,
                 matched,
                 field_index_of_input_schema,
-                can_try_update_column_only: *can_try_update_column_only,
+                last_update,
                 update_columns,
                 computed_columns,
                 any_columns,

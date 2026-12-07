@@ -14,18 +14,25 @@
 
 use std::collections::HashMap;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Evaluator;
+use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Value;
+use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::BooleanType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 
 use super::DeleteByExprMutator;
 use super::UpdateByExprMutator;
+use super::utils::eval_predicate;
 
 enum MatchedOp {
     Update(UpdateByExprMutator),
@@ -187,5 +194,135 @@ impl MatchedOps {
             delete_row_ids,
             updated,
         })
+    }
+}
+
+/// The matched clauses when the last one is the only UPDATE and its values are the assigned
+/// expressions, not `if(condition, value, current value)`. The DELETE clauses take their rows
+/// in order, then the UPDATE takes the rows its condition selects, and its values are
+/// evaluated on those rows only: the rows an `if` evaluates its value branch on.
+pub struct LastUpdateOps {
+    deletes: Vec<Option<Expr>>,
+    condition: Option<Expr>,
+    /// The values that are not plain columns, appended to the input in this order.
+    exprs: Vec<Expr>,
+    /// Field of `schema_with_stream()` -> input position of its new value.
+    positions: HashMap<FieldIndex, usize>,
+    func_ctx: FunctionContext,
+}
+
+impl LastUpdateOps {
+    pub fn try_create(
+        func_ctx: &FunctionContext,
+        matched: &MatchExpr,
+        input_num_fields: usize,
+    ) -> Result<Self> {
+        let predicate = |condition: &Option<RemoteExpr>| {
+            condition
+                .as_ref()
+                .map(|expr| cast_expr_to_non_null_boolean(expr.as_expr(&BUILTIN_FUNCTIONS)))
+                .transpose()
+        };
+        let Some(((condition, Some(update_list)), deletes)) = matched.split_last() else {
+            return Err(ErrorCode::Internal(
+                "in-place update: the last matched clause is not an UPDATE",
+            ));
+        };
+        let deletes = deletes
+            .iter()
+            .map(|(condition, update_list)| match update_list {
+                None => predicate(condition),
+                Some(_) => Err(ErrorCode::Internal(
+                    "in-place update: an UPDATE clause before the last one",
+                )),
+            })
+            .collect::<Result<_>>()?;
+        let mut exprs = Vec::new();
+        let mut positions = HashMap::with_capacity(update_list.len());
+        for (field, expr) in update_list {
+            // As in the column-only mode of `MatchedOps`: the patch casts the value to the
+            // stored type. A TRY_CAST is evaluated.
+            let column = match expr {
+                RemoteExpr::Cast {
+                    is_try: false,
+                    expr,
+                    ..
+                } => expr.as_ref(),
+                expr => expr,
+            };
+            let position = match column {
+                RemoteExpr::ColumnRef { id, .. } => *id,
+                _ => {
+                    exprs.push(expr.as_expr(&BUILTIN_FUNCTIONS));
+                    input_num_fields + exprs.len() - 1
+                }
+            };
+            positions.insert(*field, position);
+        }
+        Ok(Self {
+            deletes,
+            condition: predicate(condition)?,
+            exprs,
+            positions,
+            func_ctx: func_ctx.clone(),
+        })
+    }
+
+    /// The input position of the new value of `field_index` in [`MatchedOpsResult::updated`].
+    pub fn value_position(&self, field_index: FieldIndex) -> usize {
+        self.positions[&field_index]
+    }
+
+    pub fn apply(&self, mut block: DataBlock) -> Result<MatchedOpsResult> {
+        let mut delete_row_ids = Vec::new();
+        let row_ids = |block: &DataBlock| {
+            DataBlock::new(vec![block.get_by_offset(0).clone()], block.num_rows())
+        };
+        for condition in &self.deletes {
+            let Some(condition) = condition else {
+                delete_row_ids.push(row_ids(&block));
+                return Ok(MatchedOpsResult {
+                    delete_row_ids,
+                    updated: DataBlock::empty(),
+                });
+            };
+            let selected = self.select(&block, condition)?;
+            let deleted = block.clone().filter_with_bitmap(&selected)?;
+            if !deleted.is_empty() {
+                delete_row_ids.push(row_ids(&deleted));
+            }
+            block = block.filter_with_bitmap(&!&selected)?;
+        }
+        if let Some(condition) = &self.condition {
+            let selected = self.select(&block, condition)?;
+            block = block.filter_with_bitmap(&selected)?;
+        }
+        if !block.is_empty() && !self.exprs.is_empty() {
+            let evaluator = Evaluator::new(&block, &self.func_ctx, &BUILTIN_FUNCTIONS);
+            let values = self
+                .exprs
+                .iter()
+                .map(|expr| {
+                    let value = evaluator.run(expr)?;
+                    Ok(BlockEntry::new(value, || {
+                        (expr.data_type().clone(), block.num_rows())
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for value in values {
+                block.add_entry(value);
+            }
+        }
+        Ok(MatchedOpsResult {
+            delete_row_ids,
+            updated: block,
+        })
+    }
+
+    fn select(&self, block: &DataBlock, condition: &Expr) -> Result<Bitmap> {
+        let Value::Column(selected) = eval_predicate(block, condition, &self.func_ctx)? else {
+            unreachable!("eval_predicate returns a column")
+        };
+        Ok(selected)
     }
 }
