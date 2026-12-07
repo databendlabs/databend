@@ -14,6 +14,7 @@
 
 mod delete_by_expr_mutator;
 mod matched_mutator;
+mod matched_ops;
 mod merge_into_split_mutator;
 mod split_by_expr_mutator;
 mod update_by_expr_mutator;
@@ -24,6 +25,8 @@ pub use matched_mutator::MatchedAggregator;
 pub use matched_mutator::MatchedAggregatorConfig;
 pub(crate) use matched_mutator::MatchedBlockMutationTask;
 pub(crate) use matched_mutator::PreparedMatchedMutation;
+pub(crate) use matched_ops::MatchedOps;
+pub(crate) use matched_ops::MatchedOpsResult;
 pub use merge_into_split_mutator::MutationSplitMutator;
 pub use split_by_expr_mutator::SplitByExprMutator;
 pub use update_by_expr_mutator::UpdateByExprMutator;

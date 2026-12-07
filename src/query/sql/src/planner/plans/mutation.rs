@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use databend_common_exception::ErrorCode;
@@ -51,6 +52,28 @@ pub struct MatchedEvaluator {
     pub update: Option<HashMap<FieldIndex, ScalarExpr>>,
 }
 
+/// Rewrites each matched target block once, keeping the updated rows in their block. Set by
+/// the binder when the setting `enable_mutation_in_place_update` is on and the mutation
+/// qualifies; `None` selects the RowFetch-based path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InPlaceUpdate {
+    /// The fields of `schema_with_stream()` that any matched clause assigns.
+    pub update_set: BTreeSet<FieldIndex>,
+    pub dedup: DedupMode,
+}
+
+/// How rows that match one target row more than once are handled.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DedupMode {
+    /// Two updates, or an update and a delete, of one target row fail with error 1135. Two
+    /// deletes count once.
+    Error,
+    /// `UPDATE ... FROM` with `error_on_nondeterministic_update = 0`: each of these source
+    /// columns takes, per target row, the first non-NULL value among the matched rows, the
+    /// same as the `any()` rewrite of the RowFetch-based path.
+    AnyPerColumn { columns: Vec<Symbol> },
+}
+
 #[derive(Clone)]
 pub struct Mutation {
     pub catalog_name: String,
@@ -87,6 +110,7 @@ pub struct Mutation {
     pub truncate_table: bool,
     /// Present only for a MATERIALIZE TTL deletion. Rechecked after commit conflicts.
     pub expected_ttl: Option<String>,
+    pub in_place: Option<InPlaceUpdate>,
 }
 
 impl std::fmt::Debug for Mutation {
@@ -102,6 +126,7 @@ impl std::fmt::Debug for Mutation {
                 "can_try_update_column_only",
                 &self.can_try_update_column_only,
             )
+            .field("in_place", &self.in_place)
             .finish()
     }
 }
@@ -185,12 +210,14 @@ impl PartialEq for Mutation {
             && self.unmatched_evaluators == other.unmatched_evaluators
             && self.distributed == other.distributed
             && self.can_try_update_column_only == other.can_try_update_column_only
+            && self.in_place == other.in_place
     }
 }
 
 impl std::hash::Hash for Mutation {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.row_id_index.hash(state);
+        self.in_place.hash(state);
     }
 }
 

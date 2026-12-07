@@ -1,0 +1,80 @@
+## Table-level NDV after MERGE INTO and UPDATE ... FROM.
+##
+## With auto analyze off, the mutation commit does not merge the HLL of the rows it writes, so
+## `fuse_statistic` keeps the NDV from before the mutation: `b` stays at 1 although the
+## mutation writes new distinct values to it. This file records that behavior.
+
+statement ok
+CREATE OR REPLACE DATABASE test_mutation_ndv
+
+statement ok
+USE test_mutation_ndv
+
+statement ok
+set enable_auto_analyze = 0
+
+statement ok
+CREATE OR REPLACE TABLE t_matched(a INT, b INT)
+
+statement ok
+INSERT INTO t_matched SELECT number, 0 FROM numbers(1000)
+
+query I
+MERGE INTO t_matched USING (SELECT number AS a, number + 100000 AS b FROM numbers(1000)) s ON t_matched.a = s.a WHEN MATCHED THEN UPDATE SET t_matched.b = s.b
+----
+1000
+
+query I
+SELECT count(DISTINCT b) FROM t_matched
+----
+1000
+
+query TI
+SELECT column_name, distinct_count FROM fuse_statistic('test_mutation_ndv', 't_matched') WHERE column_name = 'b'
+----
+b 1
+
+statement ok
+CREATE OR REPLACE TABLE t_mixed(a INT, b INT)
+
+statement ok
+INSERT INTO t_mixed SELECT number, 0 FROM numbers(1000)
+
+query II
+MERGE INTO t_mixed USING (SELECT number AS a, number + 100000 AS b FROM numbers(1010)) s ON t_mixed.a = s.a WHEN MATCHED THEN UPDATE SET t_mixed.b = s.b WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b)
+----
+10 1000
+
+query I
+SELECT count(DISTINCT b) FROM t_mixed
+----
+1010
+
+query TI
+SELECT column_name, distinct_count FROM fuse_statistic('test_mutation_ndv', 't_mixed') WHERE column_name = 'b'
+----
+b 1
+
+statement ok
+CREATE OR REPLACE TABLE t_update(a INT, b INT)
+
+statement ok
+INSERT INTO t_update SELECT number, 0 FROM numbers(1000)
+
+query I
+UPDATE t_update SET b = s.b FROM (SELECT number AS a, number + 100000 AS b FROM numbers(1000)) s WHERE t_update.a = s.a
+----
+1000
+
+query I
+SELECT count(DISTINCT b) FROM t_update
+----
+1000
+
+query TI
+SELECT column_name, distinct_count FROM fuse_statistic('test_mutation_ndv', 't_update') WHERE column_name = 'b'
+----
+b 1
+
+statement ok
+DROP DATABASE test_mutation_ndv

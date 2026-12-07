@@ -305,6 +305,7 @@ impl Binder {
             direct_filter: vec![],
             truncate_table: false,
             expected_ttl,
+            in_place: None,
         };
 
         if mutation_strategy == MutationStrategy::NotMatchedOnly && !insert_only(&mutation) {
