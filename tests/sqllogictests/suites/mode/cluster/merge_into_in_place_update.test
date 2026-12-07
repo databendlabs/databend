@@ -1,0 +1,38 @@
+## Distributed MERGE INTO and UPDATE ... FROM with enable_mutation_in_place_update = 1. The
+## block_id exchange sends all the matched rows of a target block to one node, and the
+## mutation logs of every node reach the commit.
+
+query I
+SELECT if(count(*) >= 2, 1, 0) FROM system.clusters
+----
+1
+
+statement ok
+SET enable_distributed_merge_into = 1
+
+statement ok
+SET enable_distributed_replace_into = 1
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+include ../../base/09_fuse_engine/09_0033_distributed_merge_into_without_enable.test
+
+include ../../base/09_fuse_engine/09_0037_target_build_merge_into_without_distributed_enable.test
+
+include ../../base/09_fuse_engine/09_0051_merge_into_block_id_repartition.test
+
+include ../../base/09_fuse_engine/09_0061_mutation_key_matrix.test
+
+include ../../base/09_fuse_engine/09_0071_merge_into_in_place_update.test
+
+include ../../base/03_common/03_0057_update_from_in_place_update.test
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+statement ok
+UNSET enable_distributed_replace_into
+
+statement ok
+UNSET enable_distributed_merge_into
