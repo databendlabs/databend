@@ -438,12 +438,22 @@ fn write_variant_with_depth(
         }
         ScalarRef::Geometry(bytes) => {
             let geom = Ewkb(bytes).to_json().expect("failed to decode wkb data");
-            return jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf);
+            let start = buf.len();
+            jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)?;
+            if depth > 0 {
+                check_raw_depth(&buf[start..], depth)?;
+            }
+            return Ok(());
         }
         ScalarRef::Geography(bytes) => {
             // todo: Implement direct conversion, omitting intermediate processes
             let geom = Ewkb(bytes.0).to_json().expect("failed to decode wkb data");
-            return jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf);
+            let start = buf.len();
+            jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)?;
+            if depth > 0 {
+                check_raw_depth(&buf[start..], depth)?;
+            }
+            return Ok(());
         }
         ScalarRef::Vector(scalar) => {
             let next_depth = enter_depth(depth)?;
@@ -1978,6 +1988,34 @@ mod tests {
                     511,
                 );
                 assert_matches_scalar_path(&int_map_513, None);
+
+                // Spatial Point produces 2 containers (GeoJSON object + coordinates array):
+                // 510 enclosing arrays + Point = 512 succeeds & decodes; 511 + Point = 513 fails
+                // identically on both scalar and column paths.
+                let mut wkb_point = Vec::with_capacity(21);
+                wkb_point.push(1u8); // little-endian
+                wkb_point.extend_from_slice(&1u32.to_le_bytes()); // Point
+                wkb_point.extend_from_slice(&1.0f64.to_le_bytes());
+                wkb_point.extend_from_slice(&2.0f64.to_le_bytes());
+                let geom_col = Column::Geometry(BinaryColumn::new(
+                    Buffer::from(wkb_point),
+                    Buffer::from(vec![0u64, 21]),
+                ));
+
+                let geom_512 = wrap_arrays(geom_col.clone(), 510);
+                assert_matches_scalar_path(&geom_512, None);
+                let g_ok =
+                    try_cast_column_to_variants(&geom_512, &UTC, |_, e| panic!("unexpected: {e}"));
+                assert!(RawJsonb::new(g_ok.index(0).unwrap()).to_value().is_ok());
+
+                let geom_513 = wrap_arrays(geom_col, 511);
+                assert_matches_scalar_path(&geom_513, None);
+                let mut g_errs = Vec::new();
+                let _ = try_cast_column_to_variants(&geom_513, &UTC, |r, e| {
+                    g_errs.push((r, e.message()))
+                });
+                assert_eq!(g_errs.len(), 1);
+                assert!(g_errs[0].1.contains("512"));
             })
             .unwrap()
             .join()

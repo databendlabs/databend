@@ -44,7 +44,6 @@ const FALSE_JENTRY: u32 = 0x3000_0000;
 const TRUE_JENTRY: u32 = 0x4000_0000;
 const CONTAINER_TAG: u32 = 0x5000_0000;
 const EXTENSION_TAG: u32 = 0x6000_0000;
-const JENTRY_IS_OFF_FLAG: u32 = 0x8000_0000;
 const JENTRY_TYPE_MASK: u32 = 0x7000_0000;
 const JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
 
@@ -169,9 +168,6 @@ pub fn check_raw_depth(raw: &[u8], depth: usize) -> Result<(), Error> {
         for i in 0..len {
             let jpos = 4 + 4 * i;
             let entry = u32::from_be_bytes(raw[jpos..jpos + 4].try_into().unwrap());
-            if entry & JENTRY_IS_OFF_FLAG != 0 {
-                return Ok(());
-            }
             let Some(next_off) = offset.checked_add((entry & JENTRY_LEN_MASK) as usize) else {
                 return Ok(());
             };
@@ -185,9 +181,6 @@ pub fn check_raw_depth(raw: &[u8], depth: usize) -> Result<(), Error> {
     for i in 0..len {
         let jpos = val_jentry_start + 4 * i;
         let entry = u32::from_be_bytes(raw[jpos..jpos + 4].try_into().unwrap());
-        if entry & JENTRY_IS_OFF_FLAG != 0 {
-            return Ok(());
-        }
         let elen = (entry & JENTRY_LEN_MASK) as usize;
         let Some(end) = offset.checked_add(elen) else {
             return Ok(());
@@ -852,6 +845,19 @@ mod tests {
         );
         assert_eq!(
             w.append_raw_variant_member(&obj_raw, MAX_NESTING_DEPTH),
+            Err(Error::RecursionLimitExceeded)
+        );
+
+        // High bit (bit 31) on a JEntry is masked out by jsonb's decoder, so check_raw_depth
+        // must still walk nested containers behind it rather than exiting early.
+        let mut nested_arr = encode_ref(&Value::Array(vec![Value::Array(vec![])]));
+        // Set bit 31 on the outer array's single JEntry at bytes 4..8.
+        nested_arr[4] |= 0x80;
+        assert!(RawJsonb::new(&nested_arr).to_value().is_ok());
+        // 2-level nested array at depth 510 -> total 512 (ok); at depth 511 -> total 513 (err).
+        assert!(check_raw_depth(&nested_arr, MAX_NESTING_DEPTH - 2).is_ok());
+        assert_eq!(
+            check_raw_depth(&nested_arr, MAX_NESTING_DEPTH - 1),
             Err(Error::RecursionLimitExceeded)
         );
     }
