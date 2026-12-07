@@ -28,6 +28,9 @@ TEST_LAYOUT = load_script("ci-check-test-module-layout.py", "ci_check_test_modul
 COL_ID = load_script("ci-check-column-id-casts.py", "ci_check_column_id_casts")
 STATELESS = load_script("ci-check-stateless-naming.py", "ci_check_stateless_naming")
 DOC_LINKS = load_script("ci-check-doc-links.py", "ci_check_doc_links")
+OPT_RULES = load_script(
+    "ci-check-optimizer-rule-patterns.py", "ci_check_optimizer_rule_patterns"
+)
 
 
 class TestModuleLayoutTests(unittest.TestCase):
@@ -169,6 +172,22 @@ class DocLinksTests(unittest.TestCase):
             lic_problems = DOC_LINKS.check_licensing_paths(root)
             self.assertEqual(len(lic_problems), 1)
             self.assertIn("src/missing_ee.rs", lic_problems[0])
+
+
+class OptimizerRulePatternTests(unittest.TestCase):
+    def test_detects_noop_self_transform(self):
+        src = """
+// state.add_result(s_expr.clone()); in comment ignored
+if filter.depends_on_other_rows() {
+    state.add_result(s_expr.clone());
+    return Ok(());
+}
+"""
+        self.assertEqual(OPT_RULES.find_self_transforms(src), [4])
+
+    def test_early_return_ok_passes(self):
+        src = "if filter.depends_on_other_rows() { return Ok(()); }\n"
+        self.assertEqual(OPT_RULES.find_self_transforms(src), [])
 
 
 if __name__ == "__main__":
