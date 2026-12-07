@@ -34,9 +34,11 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::RawExpr;
 use databend_common_expression::RemoteExpr;
+use databend_common_expression::ScalarRef;
 use databend_common_expression::type_check::check;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
+use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_hashtable::RowPtr;
 use databend_common_sql::executor::physical_plans::MatchExpr;
@@ -71,6 +73,9 @@ pub struct InPlaceUpdateSpec {
     /// `Some` for `UPDATE ... FROM` with `error_on_nondeterministic_update = 0`: these payload
     /// columns take, per target row, the first non-NULL value among its matched rows.
     pub any_columns: Option<Vec<usize>>,
+    /// The positions in the stored block of the cluster key columns in `update_columns` or
+    /// `computed_columns`. See [`PatchedBlock::cluster_key_changed`].
+    pub cluster_key_positions: Vec<usize>,
 }
 
 const UNTOUCHED: u8 = 0;
@@ -173,6 +178,7 @@ pub(crate) struct PatchSpec {
     update_columns: Vec<(FieldIndex, usize, DataType)>,
     computed_columns: Vec<(usize, Expr, DataType)>,
     any_columns: Option<Vec<usize>>,
+    cluster_key_positions: Vec<usize>,
     func_ctx: FunctionContext,
 }
 
@@ -221,6 +227,7 @@ impl PatchSpec {
                 })
                 .collect(),
             any_columns: spec.any_columns.clone(),
+            cluster_key_positions: spec.cluster_key_positions.clone(),
             func_ctx,
         })
     }
@@ -231,6 +238,10 @@ pub(crate) struct PatchedBlock {
     pub block: Option<DataBlock>,
     pub updated_rows: u64,
     pub deleted_rows: u64,
+    /// Whether an updated row holds a value of a cluster key column other than its stored
+    /// one. If not, the stored cluster key columns are kept, and the block keeps the order
+    /// of the stored block.
+    pub cluster_key_changed: bool,
 }
 
 /// One target block being patched. Fed the matched rows of the block, in any order and in any
@@ -358,6 +369,11 @@ impl BlockPatch {
 
         let num_rows = self.stored.num_rows();
         let mut entries = self.stored.take_columns();
+        let stored_keys = spec
+            .cluster_key_positions
+            .iter()
+            .map(|position| (*position, entries[*position].clone()))
+            .collect::<Vec<_>>();
         for (k, (_, position, data_type)) in spec.update_columns.iter().enumerate() {
             let base = full_column(&entries[*position]);
             let patches = self
@@ -398,6 +414,15 @@ impl BlockPatch {
             }
         }
 
+        let cluster_key_changed = stored_keys.iter().any(|(position, stored)| {
+            !same_updated_values(stored, &entries[*position], &self.state)
+        });
+        if !cluster_key_changed {
+            for (position, stored) in stored_keys {
+                entries[position] = stored;
+            }
+        }
+
         let mut block = DataBlock::new(entries, num_rows);
         if deleted_rows > 0 {
             let mut bitmap = MutableBitmap::with_capacity(num_rows);
@@ -410,7 +435,50 @@ impl BlockPatch {
             block: (!block.is_empty()).then_some(block),
             updated_rows: updated_rows as u64,
             deleted_rows: deleted_rows as u64,
+            cluster_key_changed,
         }))
+    }
+}
+
+/// Whether `patched` holds the value of `stored` in every updated row, as the same
+/// representation: two NULLs are the same, two floats are the same if their bits are.
+fn same_updated_values(stored: &BlockEntry, patched: &BlockEntry, state: &[u8]) -> bool {
+    state
+        .iter()
+        .enumerate()
+        .filter(|(_, state)| **state == UPDATED)
+        .all(|(row, _)| match (stored.index(row), patched.index(row)) {
+            (Some(stored), Some(patched)) => same_value(stored, patched),
+            _ => false,
+        })
+}
+
+fn same_value(left: ScalarRef, right: ScalarRef) -> bool {
+    match (left, right) {
+        (
+            ScalarRef::Number(NumberScalar::Float32(left)),
+            ScalarRef::Number(NumberScalar::Float32(right)),
+        ) => left.to_bits() == right.to_bits(),
+        (
+            ScalarRef::Number(NumberScalar::Float64(left)),
+            ScalarRef::Number(NumberScalar::Float64(right)),
+        ) => left.to_bits() == right.to_bits(),
+        (ScalarRef::Tuple(left), ScalarRef::Tuple(right)) => {
+            left.len() == right.len()
+                && left
+                    .into_iter()
+                    .zip(right)
+                    .all(|(left, right)| same_value(left, right))
+        }
+        (ScalarRef::Array(left), ScalarRef::Array(right))
+        | (ScalarRef::Map(left), ScalarRef::Map(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(left, right)| same_value(left, right))
+        }
+        (left, right) => left == right,
     }
 }
 
@@ -491,6 +559,8 @@ mod tests {
     use databend_common_expression::Scalar;
     use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::AccessType;
+    use databend_common_expression::types::F32;
+    use databend_common_expression::types::Float32Type;
     use databend_common_expression::types::Int32Type;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
@@ -554,6 +624,14 @@ mod tests {
     /// `WHEN s = -1 THEN DELETE WHEN s = -2 THEN DELETE WHEN MATCHED THEN UPDATE SET b = s`,
     /// over `(_row_id, s, b)`.
     fn spec(computed_columns: Vec<(usize, RemoteExpr)>) -> PatchSpec {
+        keyed_spec(computed_columns, vec![])
+    }
+
+    /// [`spec`], with the columns at `cluster_key_positions` in the cluster key.
+    fn keyed_spec(
+        computed_columns: Vec<(usize, RemoteExpr)>,
+        cluster_key_positions: Vec<usize>,
+    ) -> PatchSpec {
         let is = |value: i32| {
             function("eq", vec![
                 column(1, int32()),
@@ -583,6 +661,7 @@ mod tests {
             update_columns: vec![(1, 1)],
             computed_columns,
             any_columns: None,
+            cluster_key_positions,
         };
         PatchSpec::try_create(
             &spec,
@@ -674,6 +753,7 @@ mod tests {
             update_columns: vec![],
             computed_columns: vec![],
             any_columns: None,
+            cluster_key_positions: vec![],
         };
         let set_nothing = PatchSpec::try_create(
             &set_nothing,
@@ -741,6 +821,7 @@ mod tests {
             update_columns: vec![(1, 1), (2, 2)],
             computed_columns: vec![],
             any_columns: Some(vec![1, 2]),
+            cluster_key_positions: vec![],
         };
         let types = vec![int32(), nullable_int32.clone(), nullable_int32.clone()];
         let spec = PatchSpec::try_create(&spec, &types, FunctionContext::default()).unwrap();
@@ -842,6 +923,7 @@ mod tests {
             update_columns: vec![(1, 1)],
             computed_columns: vec![],
             any_columns: None,
+            cluster_key_positions: vec![],
         };
         PatchSpec::try_create(&spec, &[int32(), int32()], FunctionContext::default()).unwrap()
     }
@@ -873,6 +955,84 @@ mod tests {
             let err = patch(&spec, 5, vec![payload(&rows)]).err().unwrap();
             assert_eq!(err.code(), ErrorCode::BAD_ARGUMENTS, "{err}");
         }
+    }
+
+    #[test]
+    fn test_patch_detects_changed_cluster_key_values() {
+        // b is the cluster key: setting it to its stored value 0, in any row, keeps it.
+        let spec = keyed_spec(vec![], vec![1]);
+        let result = patch(&spec, 5, vec![payload(&[(1, 0), (3, 0), (0, -1)])])
+            .unwrap()
+            .unwrap();
+        assert!(!result.cluster_key_changed);
+        assert_eq!(int32_values(&result.block.unwrap(), 1), vec![0; 4]);
+
+        let result = patch(&spec, 5, vec![payload(&[(1, 0)]), payload(&[(3, 7)])])
+            .unwrap()
+            .unwrap();
+        assert!(result.cluster_key_changed);
+        assert_eq!(int32_values(&result.block.unwrap(), 1), vec![0, 0, 0, 7, 0]);
+
+        // A deleted row does not change the key.
+        let result = patch(&spec, 5, vec![payload(&[(2, -2)])]).unwrap().unwrap();
+        assert!(!result.cluster_key_changed);
+
+        // Without a cluster key column, a change is not looked for.
+        let result = patch(&keyed_spec(vec![], vec![]), 5, vec![payload(&[(3, 7)])])
+            .unwrap()
+            .unwrap();
+        assert!(!result.cluster_key_changed);
+
+        // A computed cluster key column: c = a + b changes when b does.
+        let c = check_cast(
+            function("plus", vec![column(0, int32()), column(1, int32())]),
+            &int32(),
+        );
+        let spec = keyed_spec(vec![(2, c.as_remote_expr())], vec![2]);
+        for (value, changed) in [(0, false), (5, true)] {
+            let mut stored = stored(3);
+            stored.add_entry(Int32Type::from_data(vec![0, 1, 2]).into());
+            let mut patch = BlockPatch::new(stored);
+            patch.apply(&spec, payload(&[(1, value)])).unwrap();
+            let result = patch.finish(&spec).unwrap().unwrap();
+            assert_eq!(result.cluster_key_changed, changed, "b = {value}");
+        }
+    }
+
+    #[test]
+    fn test_same_value_compares_representations() {
+        let f32 = |value: f32| Scalar::Number(NumberScalar::Float32(value.into()));
+        let f64 = |value: f64| Scalar::Number(NumberScalar::Float64(value.into()));
+        let same = |left: &Scalar, right: &Scalar| same_value(left.as_ref(), right.as_ref());
+        assert!(same(&f32(1.5), &f32(1.5)));
+        assert!(!same(&f32(0.0), &f32(-0.0)));
+        assert!(!same(&f64(-0.0), &f64(0.0)));
+        assert!(same(&f64(f64::NAN), &f64(f64::NAN)));
+        let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        assert!(!same(&f64(f64::NAN), &f64(other_nan)));
+        assert!(same(&Scalar::Null, &Scalar::Null));
+        assert!(!same(&Scalar::Null, &f32(0.0)));
+        assert!(same(
+            &Scalar::String("a".to_string()),
+            &Scalar::String("a".to_string())
+        ));
+        assert!(!same(
+            &Scalar::Tuple(vec![f32(1.0), f32(0.0)]),
+            &Scalar::Tuple(vec![f32(1.0), f32(-0.0)])
+        ));
+        let array = |value: f32| Scalar::Array(Float32Type::from_data(vec![F32::from(value)]));
+        assert!(same(&array(2.0), &array(2.0)));
+        assert!(!same(&array(0.0), &array(-0.0)));
+
+        // Two NULLs are the same value; only the updated rows are compared.
+        let stored = BlockEntry::from(Int32Type::from_opt_data(vec![None, Some(1), Some(2)]));
+        let patched = BlockEntry::from(Int32Type::from_opt_data(vec![None, Some(1), None]));
+        assert!(same_updated_values(&stored, &patched, &[
+            UPDATED, UPDATED, UNTOUCHED
+        ]));
+        assert!(!same_updated_values(&stored, &patched, &[
+            UPDATED, UPDATED, UPDATED
+        ]));
     }
 
     #[test]

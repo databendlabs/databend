@@ -59,7 +59,8 @@ CommitSink
             ├── push downs: [filters: [], limit: NONE]
             └── estimated rows: 2.00
 
-## A SET of a cluster key column keeps the RowFetch-based path.
+## A SET of a cluster key column stays in place: a block whose cluster key values change is
+## sorted again.
 statement ok
 CREATE TABLE c(id INT, v INT) CLUSTER BY (id)
 
@@ -70,22 +71,104 @@ query T
 EXPLAIN MERGE INTO c USING (SELECT 1 AS id) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET c.id = 3
 ----
 CommitSink
-└── DataMutation
+└── MutationInPlace
     ├── target table: default.test_explain_in_place_update.c
+    └── HashJoin
+        ├── output columns: [c._row_id (#3), id (#0)]
+        ├── join type: INNER
+        ├── build keys: [CAST(s.id (#0) AS Int32 NULL)]
+        ├── probe keys: [c.id (#1)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:CAST(s.id (#0) AS Int32 NULL), probe targets:[c.id (#1)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [id (#0)]
+        │   ├── expressions: [1]
+        │   ├── estimated rows: 1.00
+        │   └── DummyTableScan
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.c
+            ├── scan id: 0
+            ├── output columns: [id (#1), _row_id (#3)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
+## UPDATE * of a cluster key that ON does not equate with the source stays in place.
+statement ok
+CREATE TABLE cs(id INT, part INT, v INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO cs VALUES (1, 7, 1), (2, 7, 2)
+
+query T
+EXPLAIN MERGE INTO cs USING (SELECT 1::INT AS id, 7::INT AS part, 5::INT AS v) s ON cs.part = 7 AND cs.id = s.id WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.cs
+    └── HashJoin
+        ├── output columns: [cs._row_id (#6), id (#0), part (#1), v (#2)]
+        ├── join type: RIGHT OUTER
+        ├── build keys: [CAST(s.id (#0) AS Int32 NULL)]
+        ├── probe keys: [cs.id (#3)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:CAST(s.id (#0) AS Int32 NULL), probe targets:[cs.id (#3)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [id (#0), part (#1), v (#2)]
+        │   ├── expressions: [1, 7, 5]
+        │   ├── estimated rows: 1.00
+        │   └── DummyTableScan
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.cs
+            ├── scan id: 0
+            ├── output columns: [id (#3), _row_id (#6)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>, bloom pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [is_true(cs.part (#4) = 7)], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
+## A SET of a PARTITION BY column keeps the RowFetch-based path.
+statement ok
+CREATE TABLE p(id INT, v INT) PARTITION BY (v)
+
+statement ok
+INSERT INTO p VALUES (1, 1), (2, 1)
+
+query T
+EXPLAIN MERGE INTO p USING (SELECT 1 AS id) s ON p.id = s.id WHEN MATCHED THEN UPDATE SET p.v = 2
+----
+CommitSink
+└── DataMutation
+    ├── target table: default.test_explain_in_place_update.p
     └── MutationManipulate
-        ├── matched update: [condition: None, update set id = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), 3, c.id (#1))]
+        ├── matched update: [condition: None, update set v = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), 2, p.v (#2))]
         └── RowFetch
-            ├── output columns: [c.id (#1), c._row_id (#3), id (#0), c.v (#2)]
+            ├── output columns: [p.id (#1), p._row_id (#3), id (#0), p.v (#2)]
             ├── columns to fetch: [v]
             └── HashJoin
-                ├── output columns: [c.id (#1), c._row_id (#3), id (#0)]
+                ├── output columns: [p.id (#1), p._row_id (#3), id (#0)]
                 ├── join type: INNER
                 ├── build keys: [CAST(s.id (#0) AS Int32 NULL)]
-                ├── probe keys: [c.id (#1)]
+                ├── probe keys: [p.id (#1)]
                 ├── keys is null equal: [false]
                 ├── filters: []
                 ├── build join filters:
-                │   └── filter id:0, build key:CAST(s.id (#0) AS Int32 NULL), probe targets:[c.id (#1)@scan0], filter type:bloom,inlist,min_max
+                │   └── filter id:0, build key:CAST(s.id (#0) AS Int32 NULL), probe targets:[p.id (#1)@scan0], filter type:bloom,inlist,min_max
                 ├── estimated rows: 1.00
                 ├── EvalScalar(Build)
                 │   ├── output columns: [id (#0)]
@@ -93,7 +176,7 @@ CommitSink
                 │   ├── estimated rows: 1.00
                 │   └── DummyTableScan
                 └── TableScan(Probe)
-                    ├── table: default.test_explain_in_place_update.c
+                    ├── table: default.test_explain_in_place_update.p
                     ├── scan id: 0
                     ├── output columns: [id (#1), _row_id (#3)]
                     ├── read rows: 2

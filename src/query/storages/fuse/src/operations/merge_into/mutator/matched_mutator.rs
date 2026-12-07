@@ -282,6 +282,27 @@ pub(crate) fn serialize_rewritten_block(
     })
 }
 
+/// Encodes a rewritten target block whose cluster key values changed, as an UPDATE writes a
+/// block: sorted by the cluster key, with new cluster statistics of level 0. CPU-bound.
+pub(crate) fn serialize_resorted_block(
+    context: &AggregationContext,
+    block: DataBlock,
+) -> Result<BlockSerialization> {
+    context.block_builder.build(block, |block, generator| {
+        let block = generator
+            .eval_operators
+            .iter()
+            .try_fold(block, |block, op| op.execute(&generator.func_ctx, block))?;
+        let sort_descs = generator.sort_descs();
+        let block = if sort_descs.is_empty() {
+            block
+        } else {
+            DataBlock::sort(&block, &sort_descs, None)?
+        };
+        generator.gen_stats_for_append(block)
+    })
+}
+
 /// Writes a block from [`serialize_rewritten_block`] and returns the log entry that replaces
 /// the block at `index` with it.
 pub(crate) async fn write_rewritten_block(

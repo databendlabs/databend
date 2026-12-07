@@ -224,8 +224,8 @@ SELECT id, v, s FROM t ORDER BY id
 statement ok
 set enable_merge_into_row_fetch = 1
 
-## Cases that keep the RowFetch-based path, where the updated row moves to a new block.
-## A SET of a cluster key column:
+## A SET of a cluster key column stays in place: a block in which a cluster key value changes
+## is sorted again and gets new cluster statistics, as an UPDATE writes it.
 statement ok
 CREATE OR REPLACE TABLE c(id INT, v INT) CLUSTER BY (id)
 
@@ -240,7 +240,29 @@ MERGE INTO c USING (SELECT 1 AS id) s ON c.id = s.id WHEN MATCHED THEN UPDATE SE
 query I
 SELECT count(DISTINCT _block_name) FROM c
 ----
-2
+1
+
+query II
+SELECT id, v FROM c ORDER BY _row_id
+----
+2 2
+3 1
+4 4
+
+query TTI
+SELECT min, max, level FROM clustering_statistics('test_in_place_update', 'c')
+----
+[2] [4] 0
+
+query II
+SELECT id, v FROM c WHERE id = 3
+----
+3 1
+
+query I
+SELECT count(*) FROM c WHERE id = 1
+----
+0
 
 ## A SET of a column the cluster key does not use stays in place.
 query I
@@ -258,9 +280,175 @@ SELECT id, v FROM c ORDER BY id
 query I
 SELECT count(DISTINCT _block_name) FROM c
 ----
+1
+
+## Expression and multi-column cluster keys.
+statement ok
+CREATE OR REPLACE TABLE ce(k INT, v INT) CLUSTER BY (k + 1)
+
+statement ok
+INSERT INTO ce VALUES (1, 1), (2, 2), (3, 3)
+
+query I
+MERGE INTO ce USING (SELECT 1 AS k, 9 AS new_k UNION ALL SELECT 3, 0) s ON ce.k = s.k WHEN MATCHED THEN UPDATE SET ce.k = s.new_k
+----
 2
 
-## A SET of a PARTITION BY column:
+query II
+SELECT k, v FROM ce ORDER BY _row_id
+----
+0 3
+2 2
+9 1
+
+query TT
+SELECT min, max FROM clustering_statistics('test_in_place_update', 'ce')
+----
+[1] [10]
+
+query II
+SELECT k, v FROM ce WHERE k = 9
+----
+9 1
+
+statement ok
+CREATE OR REPLACE TABLE cm(a INT, b INT, v INT) CLUSTER BY (a, b)
+
+statement ok
+INSERT INTO cm VALUES (1, 1, 1), (1, 2, 2), (2, 1, 3)
+
+query I
+MERGE INTO cm USING (SELECT 2 AS v, 0 AS b UNION ALL SELECT 3, 5) s ON cm.v = s.v WHEN MATCHED THEN UPDATE SET cm.b = s.b
+----
+2
+
+query III
+SELECT a, b, v FROM cm ORDER BY _row_id
+----
+1 0 2
+1 1 1
+2 5 3
+
+query TT
+SELECT min, max FROM clustering_statistics('test_in_place_update', 'cm')
+----
+[1, 0] [2, 5]
+
+query III
+SELECT a, b, v FROM cm WHERE a = 2 AND b = 5
+----
+2 5 3
+
+## A Hilbert cluster key: the block gets the new bounds of each dimension.
+statement ok
+CREATE OR REPLACE TABLE ch(a INT, b INT, v INT) CLUSTER BY HILBERT(a, b)
+
+statement ok
+INSERT INTO ch VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)
+
+query I
+MERGE INTO ch USING (SELECT 1 AS v, 10 AS a UNION ALL SELECT 3, 0) s ON ch.v = s.v WHEN MATCHED THEN UPDATE SET ch.a = s.a
+----
+2
+
+query TT
+SELECT min, max FROM clustering_statistics('test_in_place_update', 'ch')
+----
+[0, 1] [10, 3]
+
+query III
+SELECT a, b, v FROM ch WHERE a = 10
+----
+10 1 1
+
+query I
+SELECT count(DISTINCT _block_name) FROM ch
+----
+1
+
+## A cluster key column assigned through UPDATE * to the value it holds keeps the block and its
+## cluster statistics, although ON does not equate the column with its new value.
+statement ok
+CREATE OR REPLACE TABLE cs(id INT, part INT, v INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO cs VALUES (1, 7, 1), (2, 7, 2), (3, 7, 3)
+
+statement ok
+CREATE OR REPLACE TABLE cs_src(id INT, part INT, v INT)
+
+statement ok
+INSERT INTO cs_src VALUES (1, 7, 10), (3, 7, 30), (4, 7, 40)
+
+query II
+MERGE INTO cs USING cs_src AS s ON cs.part = 7 AND cs.id = s.id WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *
+----
+1 2
+
+query III
+SELECT id, part, v FROM cs ORDER BY id
+----
+1 7 10
+2 7 2
+3 7 30
+4 7 40
+
+query I
+SELECT count(DISTINCT _block_name) FROM cs WHERE id IN (1, 2, 3)
+----
+1
+
+## Change tracking: the stream columns of a sorted block keep the position of each row in the
+## stored block, as with the setting off.
+statement ok
+CREATE OR REPLACE TABLE cc1(k INT, v INT) CLUSTER BY (k) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO cc1 VALUES (1, 10), (2, 20), (3, 30)
+
+query I
+MERGE INTO cc1 USING (SELECT 1 AS k) s ON cc1.k = s.k WHEN MATCHED THEN UPDATE SET cc1.k = 5
+----
+1
+
+query III
+SELECT k, v, _origin_block_row_num FROM cc1 ORDER BY k
+----
+2 20 1
+3 30 2
+5 10 0
+
+query I
+SELECT count(DISTINCT _block_name) FROM cc1
+----
+1
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+statement ok
+CREATE OR REPLACE TABLE cc0(k INT, v INT) CLUSTER BY (k) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO cc0 VALUES (1, 10), (2, 20), (3, 30)
+
+query I
+MERGE INTO cc0 USING (SELECT 1 AS k) s ON cc0.k = s.k WHEN MATCHED THEN UPDATE SET cc0.k = 5
+----
+1
+
+query III
+SELECT k, v, _origin_block_row_num FROM cc0 ORDER BY k
+----
+2 20 1
+3 30 2
+5 10 0
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+## A SET of a PARTITION BY column keeps the RowFetch-based path, where the updated row moves to
+## a new block:
 statement ok
 CREATE OR REPLACE TABLE p(id INT, v INT) PARTITION BY (v)
 
@@ -362,8 +550,8 @@ SELECT count(*) FROM ck WHERE k = 4 AND v IS NULL
 ----
 1
 
-## A cluster key that may change keeps the RowFetch-based path: a value other than the one ON
-## equates the column with,
+## A cluster key that may change stays in place, too: a value other than the one ON equates
+## the column with,
 query I
 MERGE INTO ck USING ck_src AS s ON ck.part = s.part AND ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.part = s.part + 1
 ----
@@ -372,7 +560,15 @@ MERGE INTO ck USING ck_src AS s ON ck.part = s.part AND ck.k = s.k WHEN MATCHED 
 query I
 SELECT count(DISTINCT _block_name) FROM ck WHERE k IN (1, 2, 3)
 ----
-2
+1
+
+query II
+SELECT k, part FROM ck ORDER BY k
+----
+1 8
+2 8
+3 8
+4 8
 
 ## IS NOT DISTINCT FROM, which also holds for two NULLs,
 statement ok
@@ -389,7 +585,7 @@ MERGE INTO nd USING (SELECT 1::INT AS k, NULL::INT AS part) s ON nd.k = s.k AND 
 query I
 SELECT count(DISTINCT _block_name) FROM nd
 ----
-2
+1
 
 ## and a float, where -0.0 = 0.0.
 statement ok
@@ -406,12 +602,29 @@ MERGE INTO fk USING (SELECT -0.0::FLOAT AS k, 10::INT AS v) s ON fk.k = s.k WHEN
 query I
 SELECT count(DISTINCT _block_name) FROM fk
 ----
-2
+1
 
 query I
 SELECT v FROM fk WHERE k = 0
 ----
 10
+
+## A SET of -0.0 over 0.0 changes the value: the block keeps -0.0.
+query I
+MERGE INTO fk USING (SELECT -0.0::FLOAT AS k) s ON fk.v = 10 WHEN MATCHED THEN UPDATE SET fk.k = s.k
+----
+1
+
+query IB
+SELECT v, atan2(k, -1.0) < 0 FROM fk ORDER BY v
+----
+2 0
+10 1
+
+query I
+SELECT count(DISTINCT _block_name) FROM fk
+----
+1
 
 ## A clause that reads a target internal column other than _row_id:
 statement ok

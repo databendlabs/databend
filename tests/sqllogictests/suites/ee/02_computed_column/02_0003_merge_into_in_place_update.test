@@ -85,6 +85,64 @@ SELECT id, a, b, s, v, c FROM t1 ORDER BY id
 3 80 0 80 160 0
 4 0 1 1 0 10
 
+## A cluster key column after a virtual computed column: the cluster statistics of a patched
+## block are those of its stored columns.
+statement ok
+CREATE TABLE t3(id INT, v BIGINT AS (id * 2) VIRTUAL, k INT) CLUSTER BY (k)
+
+statement ok
+INSERT INTO t3 (id, k) VALUES (1, 10), (2, 20)
+
+query I
+MERGE INTO t3 USING (SELECT 1 AS id) src ON t3.id = src.id WHEN MATCHED THEN UPDATE SET t3.id = 3
+----
+1
+
+query I
+MERGE INTO t3 USING (SELECT 2 AS id) src ON t3.id = src.id WHEN MATCHED THEN UPDATE SET t3.k = 5
+----
+1
+
+query III
+SELECT id, v, k FROM t3 ORDER BY _row_id
+----
+2 4 5
+3 6 10
+
+query TT
+SELECT min, max FROM clustering_statistics('test_computed_in_place_update', 't3')
+----
+[5] [10]
+
+## A stored computed cluster key column that a SET changes: the block is sorted again.
+statement ok
+CREATE TABLE t4(id INT, a INT, s BIGINT AS (a + 1) STORED) CLUSTER BY (s)
+
+statement ok
+INSERT INTO t4 (id, a) VALUES (1, 1), (2, 2), (3, 3)
+
+query I
+MERGE INTO t4 USING (SELECT 1 AS id, 10 AS a) src ON t4.id = src.id WHEN MATCHED THEN UPDATE SET t4.a = src.a
+----
+1
+
+query III
+SELECT id, a, s FROM t4 ORDER BY _row_id
+----
+2 2 3
+3 3 4
+1 10 11
+
+query TT
+SELECT min, max FROM clustering_statistics('test_computed_in_place_update', 't4')
+----
+[3] [11]
+
+query I
+SELECT count(DISTINCT _block_name) FROM t4
+----
+1
+
 statement ok
 set enable_mutation_in_place_update = 0
 

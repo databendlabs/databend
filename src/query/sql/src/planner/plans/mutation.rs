@@ -60,6 +60,10 @@ pub struct InPlaceUpdate {
     /// The fields of `schema_with_stream()` that a matched clause assigns. An assignment of a
     /// value the field already holds is dropped from the clauses and is not in the set.
     pub update_set: BTreeSet<FieldIndex>,
+    /// The fields of the cluster key that a matched clause may change: assigned fields, and
+    /// stored computed fields that depend on one. A patched block in which one of them
+    /// changes is sorted again and gets new cluster statistics.
+    pub cluster_key_writes: BTreeSet<FieldIndex>,
     pub dedup: DedupMode,
 }
 

@@ -214,6 +214,30 @@ SELECT count(DISTINCT _block_name) FROM ck
 ----
 1
 
+## A SET of a cluster key column to another value stays in place, too: the block gets new
+## cluster statistics.
+query I
+UPDATE ck SET part = s.part + 1 FROM ck_src AS s WHERE ck.id = s.id AND s.v = 20
+----
+1
+
+query III
+SELECT id, part, v FROM ck ORDER BY id
+----
+1 7 10
+2 8 20
+3 8 3
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck
+----
+1
+
+query TT
+SELECT min, max FROM clustering_statistics('test_update_in_place_update', 'ck')
+----
+[7] [8]
+
 statement ok
 DROP FUNCTION js_in_place_id
 

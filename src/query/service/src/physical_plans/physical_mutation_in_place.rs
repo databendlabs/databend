@@ -155,6 +155,14 @@ impl IPhysicalPlan for MutationInPlace {
             block_thresholds,
             DataSchema::from(table.schema_with_stream()).into(),
         )?;
+        // The patched blocks are stored blocks, without the virtual computed columns.
+        let stored_schema = table.schema_with_stream().remove_virtual_computed_fields();
+        let patch_cluster_stats_gen = table.get_cluster_stats_gen(
+            builder.ctx.clone(),
+            0,
+            block_thresholds,
+            DataSchema::from(&stored_schema).into(),
+        )?;
         let max_threads = builder.settings.get_max_threads()? as usize;
         let max_block_size = builder.settings.get_max_block_size()? as usize;
 
@@ -220,7 +228,7 @@ impl IPhysicalPlan for MutationInPlace {
                         table.in_place_update_patcher(
                             builder.ctx.clone(),
                             &self.spec,
-                            cluster_stats_gen.clone(),
+                            patch_cluster_stats_gen.clone(),
                             self.segments.clone(),
                             self.table_meta_timestamps,
                         )
@@ -508,6 +516,12 @@ impl PhysicalPlanBuilder {
             ),
         };
 
+        let cluster_key_positions = in_place
+            .cluster_key_writes
+            .iter()
+            .map(|field_index| stored_position(*field_index))
+            .collect::<Result<Vec<_>>>()?;
+
         let unmatched = unmatched_evaluators
             .iter()
             .map(|evaluator| {
@@ -554,6 +568,7 @@ impl PhysicalPlanBuilder {
                 update_columns,
                 computed_columns,
                 any_columns,
+                cluster_key_positions,
             },
             unmatched,
             unmatched_schema: mutation_input_schema,

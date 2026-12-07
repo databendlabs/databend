@@ -46,6 +46,7 @@ use crate::operations::merge_into::mutator::BlockPatch;
 use crate::operations::merge_into::mutator::MatchedAggregatorConfig;
 use crate::operations::merge_into::mutator::PatchSpec;
 use crate::operations::merge_into::mutator::PatchedBlock;
+use crate::operations::merge_into::mutator::serialize_resorted_block;
 use crate::operations::merge_into::mutator::serialize_rewritten_block;
 use crate::operations::merge_into::mutator::split_runs;
 use crate::operations::merge_into::mutator::start_prefix;
@@ -213,6 +214,7 @@ impl TransformBlockPatcher {
             block,
             updated_rows,
             deleted_rows,
+            cluster_key_changed,
         }) = patch.finish(&self.spec)?
         else {
             return Ok(());
@@ -236,12 +238,16 @@ impl TransformBlockPatcher {
             ));
             return Ok(());
         };
+        // The stream columns keep the position of each row in the stored block.
         if let Some(stream_ctx) = &context.stream_ctx {
             let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0)?;
             block = stream_ctx.apply(block, &stream_meta)?;
         }
-        let serialized =
-            serialize_rewritten_block(context, block, block_meta.cluster_stats.clone())?;
+        let serialized = if cluster_key_changed {
+            serialize_resorted_block(context, block)?
+        } else {
+            serialize_rewritten_block(context, block, block_meta.cluster_stats.clone())?
+        };
         self.encoded = Some(EncodedBlock {
             index,
             serialized,

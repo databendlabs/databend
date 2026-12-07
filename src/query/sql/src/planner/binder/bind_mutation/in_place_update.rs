@@ -30,6 +30,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
 
 use crate::BindContext;
+use crate::ClusterKeys;
 use crate::ColumnEntry;
 use crate::ColumnSet;
 use crate::IndexType;
@@ -440,33 +441,52 @@ impl Binder {
         }
         drop(metadata);
 
-        // A rewritten block keeps its cluster statistics and its partition.
+        // A rewritten block keeps its partition, so a partition key must not change. A block
+        // whose cluster key values change is sorted again and gets new cluster statistics,
+        // except for a vector cluster key, whose blocks are grouped by a kmeans over the rows of
+        // a write. A key over a virtual computed field cannot be evaluated over a stored block.
         let mut write_set = update_set.clone();
         write_set.extend(
             affected_stored_computed_fields(self.ctx.clone(), table.as_ref(), &update_set)?
                 .into_iter()
                 .map(|(field, _)| field),
         );
-        let mut keys = Vec::new();
+        let table_schema = table.schema();
+        let is_virtual = |field: &FieldIndex| {
+            matches!(
+                table_schema.field(*field).computed_expr(),
+                Some(ComputedExpr::Virtual(_))
+            )
+        };
+        let mut cluster_key_writes = BTreeSet::new();
         if let Some(cluster_keys) = table.resolve_cluster_keys() {
-            keys.extend(
-                parse_cluster_keys(self.ctx.clone(), table.clone(), cluster_keys)?.into_keys(),
-            );
+            let cluster_keys = parse_cluster_keys(self.ctx.clone(), table.clone(), cluster_keys)?;
+            let vector = matches!(cluster_keys, ClusterKeys::Vector { .. });
+            for key in cluster_keys.into_keys() {
+                for field in key.column_refs().keys() {
+                    if is_virtual(field) {
+                        return Ok(None);
+                    }
+                    if write_set.contains(field) {
+                        cluster_key_writes.insert(*field);
+                    }
+                }
+            }
+            if vector && !cluster_key_writes.is_empty() {
+                return Ok(None);
+            }
         }
         if let Some(partition_keys) = table.options().get(OPT_KEY_PARTITION_BY) {
             let partition_keys = parse_cluster_key_exprs(partition_keys)?;
-            keys.extend(bind_normalized_key_exprs(
-                self.ctx.clone(),
-                table.clone(),
-                partition_keys,
-            )?);
-        }
-        if keys.iter().any(|key| {
-            key.column_refs()
-                .keys()
-                .any(|field| write_set.contains(field))
-        }) {
-            return Ok(None);
+            let partition_keys =
+                bind_normalized_key_exprs(self.ctx.clone(), table.clone(), partition_keys)?;
+            if partition_keys.iter().any(|key| {
+                key.column_refs()
+                    .keys()
+                    .any(|field| write_set.contains(field) || is_virtual(field))
+            }) {
+                return Ok(None);
+            }
         }
 
         for (evaluator, fields) in matched_evaluators.iter_mut().zip(unchanged) {
@@ -476,6 +496,7 @@ impl Binder {
         }
         Ok(Some(InPlaceUpdate {
             update_set,
+            cluster_key_writes,
             dedup: DedupMode::Error,
         }))
     }
