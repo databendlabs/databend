@@ -24,15 +24,16 @@
 //! reuses the cached plan with the literals replaced. A literal is a parameter only where binding
 //! and optimization carry its value without looking at it, see [`LiteralParams::extract`]: the
 //! value compared with a column, the bounds of `BETWEEN` on a column, and the query vector of a
-//! distance function on a column. A literal in any other place, such as a `LIKE` pattern, whose
-//! value selects how it is bound, or `LIMIT`, stays in the cache key.
+//! distance function on a column. A literal in any other place stays in the cache key: a `LIKE`
+//! pattern, whose value selects how it is bound, `LIMIT`, or a select target, whose text names
+//! the output column.
 //!
 //! The plan keeps a parameter as a constant with the span of the literal: folding a literal into a
 //! larger expression gives the constant the span of that expression. So the plan of other values
 //! is the cached plan with each constant of a parameter span replaced, see [`replace_params`].
 //! Before a plan is cached for parameters, [`replaceable_in`] checks that every parameter is
 //! found as such a constant, of a type the literal converts to without loss, in an operator whose
-//! expressions are all replaced. Otherwise the plan is cached for its values only.
+//! expressions are all replaced. Otherwise the plan is cached under the whole statement.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -43,6 +44,7 @@ use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::Literal;
+use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UnaryOperator;
@@ -92,8 +94,6 @@ pub(crate) struct Param {
     data_type: DataType,
     /// The query vector of a distance function, which a vector index scan holds as its values.
     is_query_vector: bool,
-    /// The SQL text, which an output column named after an expression holding it contains.
-    text: String,
 }
 
 impl Param {
@@ -165,7 +165,6 @@ impl LiteralParams {
                 value,
                 data_type,
                 is_query_vector,
-                text: expr.to_string(),
             });
         }
         // A literal bound twice, as a rewrite of the statement may copy one, is one parameter;
@@ -311,27 +310,50 @@ fn child_mut(expr: &mut Expr, position: usize) -> Option<&mut Expr> {
     }
 }
 
+/// A literal of a select target is not a parameter: an output column without an alias is named
+/// after the text of its expression.
 #[derive(Default, Visitor)]
-#[visitor(Expr(enter))]
+#[visitor(Expr(enter), SelectTarget)]
 struct ParamFinder {
+    select_targets: usize,
     found: bool,
 }
 
 impl ParamFinder {
+    fn enter_select_target(&mut self, _target: &SelectTarget) {
+        self.select_targets += 1;
+    }
+
+    fn exit_select_target(&mut self, _target: &SelectTarget) {
+        self.select_targets -= 1;
+    }
+
     fn enter_expr(&mut self, expr: &Expr) {
-        self.found |= !params_of(expr).is_empty();
+        self.found |= self.select_targets == 0 && !params_of(expr).is_empty();
     }
 }
 
 /// Replaces each parameter with a hole.
 #[derive(Default, VisitorMut)]
-#[visitor(Expr(enter))]
+#[visitor(Expr(enter), SelectTarget)]
 struct ParamExtractor {
+    select_targets: usize,
     exprs: Vec<(Expr, bool)>,
 }
 
 impl ParamExtractor {
+    fn enter_select_target(&mut self, _target: &mut SelectTarget) {
+        self.select_targets += 1;
+    }
+
+    fn exit_select_target(&mut self, _target: &mut SelectTarget) {
+        self.select_targets -= 1;
+    }
+
     fn enter_expr(&mut self, expr: &mut Expr) {
+        if self.select_targets > 0 {
+            return;
+        }
         for (position, is_query_vector) in params_of(expr) {
             let Some(param) = child_mut(expr, position) else {
                 continue;
@@ -413,10 +435,7 @@ fn cast_value(
 /// documentation.
 pub(crate) fn replaceable_in(plan: &Plan, params: &[Param], func_ctx: &FunctionContext) -> bool {
     let Plan::Query {
-        s_expr,
-        metadata,
-        bind_context,
-        ..
+        s_expr, metadata, ..
     } = plan
     else {
         return false;
@@ -428,7 +447,9 @@ pub(crate) fn replaceable_in(plan: &Plan, params: &[Param], func_ctx: &FunctionC
         let metadata = metadata.read();
         // The constants of a materialized view or of a policy are bound from another text,
         // whose spans may be those of the parameters; the computed columns too. A materialized
-        // view also answers only the values its definition covers.
+        // view also answers only the values its definition covers. No other text is bound into
+        // a cached plan: a statement that reads a view or calls a user-defined function is not
+        // cached.
         if metadata.has_materialized_view_candidates()
             || metadata.tables().iter().any(|table| {
                 let table = table.table();
@@ -442,13 +463,6 @@ pub(crate) fn replaceable_in(plan: &Plan, params: &[Param], func_ctx: &FunctionC
         {
             return false;
         }
-    }
-    if bind_context.columns.iter().any(|column| {
-        params
-            .iter()
-            .any(|param| column.column_name.contains(param.text.as_str()))
-    }) {
-        return false;
     }
     let mut replacer = ParamReplacer::new(params, params, func_ctx, true);
     replacer

@@ -16,13 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
+use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::NumberScalar;
-use databend_common_sql::MetadataRef;
 use databend_common_sql::Planner;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::resolve_context_values;
@@ -158,15 +158,17 @@ async fn test_variables_key_values_by_type() -> Result<()> {
     Ok(())
 }
 
-/// Plans `sql` and returns the metadata of the plan, which a plan from the cache shares with
-/// the cached plan.
-async fn plan_root(fixture: &TestFixture, sql: &str) -> Result<MetadataRef> {
+/// Plans `sql` and returns the first table of the plan. Binding resolves a new table instance,
+/// so a plan that comes from the cache, as it is or with its literals replaced, has the table
+/// of the cached plan.
+async fn plan_root(fixture: &TestFixture, sql: &str) -> Result<Arc<dyn Table>> {
     let ctx = fixture.new_query_ctx().await?;
     let (plan, _) = Planner::new(ctx).plan_sql(sql).await?;
     let Plan::Query { metadata, .. } = plan else {
         panic!("expected a query plan for {sql}");
     };
-    Ok(metadata)
+    let table = metadata.read().table(0).table();
+    Ok(table)
 }
 
 async fn query_ids(fixture: &TestFixture, sql: &str) -> Result<Vec<String>> {
@@ -335,6 +337,17 @@ async fn test_planner_cache_reuses_plans_for_other_literals() -> Result<()> {
             "SELECT t.id FROM t JOIN t2 ON t.id = t2.id WHERE t2.v = 'y'",
             Some(true),
         ),
+        // A literal of a select target names its column and stays in the key.
+        (
+            "SELECT id, id = 1 FROM t WHERE id = 1",
+            "SELECT id, id = 1 FROM t WHERE id = 2",
+            Some(true),
+        ),
+        (
+            "SELECT id, id = 1 FROM t WHERE id = 1",
+            "SELECT id, id = 2 FROM t WHERE id = 1",
+            Some(false),
+        ),
         // A literal of another type keys another plan.
         (
             "SELECT id FROM t WHERE price > 1.5",
@@ -466,6 +479,13 @@ async fn test_planner_cache_reuses_plans_for_other_literals() -> Result<()> {
         if let Some(reused) = reused {
             assert_eq!(Arc::ptr_eq(&cached_root, &other_root), reused, "{other}");
         }
+        // A statement of the same form does not evict the plan: it is still served from the
+        // cache, from its own plan or from the plan of the other statement.
+        let again = plan_root(&fixture, &cached).await?;
+        assert!(
+            Arc::ptr_eq(&again, &cached_root) || Arc::ptr_eq(&again, &other_root),
+            "{cached} must still be cached after {other}"
+        );
         for sql in [&other, &cached] {
             assert_eq!(
                 query_rows(&fixture, sql, true).await?,

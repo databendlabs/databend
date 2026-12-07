@@ -1806,9 +1806,10 @@ mod tests {
             )
         };
         let span = |start: usize| Some((start..start + 1).into());
-        assert_eq!(constant_spans(vec![spanned(ComparisonOp::Equal, 1, 10)]), vec![
-            span(10)
-        ]);
+        assert_eq!(
+            constant_spans(vec![spanned(ComparisonOp::Equal, 1, 10)]),
+            vec![span(10)]
+        );
         assert_eq!(
             constant_spans(vec![
                 spanned(ComparisonOp::GTE, 1, 10),
