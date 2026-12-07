@@ -53,6 +53,7 @@ pub use hash::CityHasher64;
 pub use hash::DFHash;
 pub use string::ALL_STRING_FUNC_NAMES;
 pub use string::PURE_STRING_FUNC_NAMES;
+pub use variant::nested_to_variant_function;
 
 pub fn register(registry: &mut FunctionRegistry) {
     // Only the variant functions that read the session are context dependent.

@@ -19,6 +19,7 @@ use arrow_schema::Field as ArrowField;
 use arrow_schema::Schema as ArrowSchema;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_storages_common_stage::schema_date_time_to_int;
 
@@ -60,6 +61,47 @@ pub(crate) fn arrow_to_table_schema(
             }
         })
         .collect::<Vec<_>>();
+    table_schema_of(schema, fields, use_logic_type)
+}
+
+/// The schema of a file loaded into the columns of `output_schema`.
+///
+/// As [`arrow_to_table_schema`], except that a column loaded into a VARIANT column keeps the
+/// case of its STRUCT member names: they become the keys of the value, they are not matched
+/// against the table.
+pub(crate) fn arrow_to_load_schema(
+    schema: &ArrowSchema,
+    output_schema: &TableSchema,
+    case_sensitive: bool,
+    use_logic_type: bool,
+) -> Result<TableSchema> {
+    if case_sensitive {
+        return arrow_to_table_schema(schema, case_sensitive, use_logic_type);
+    }
+    let fields = schema
+        .fields
+        .iter()
+        .map(|f| {
+            let name = f.name().to_lowercase();
+            let loads_into_variant = output_schema.fields().iter().any(|to| {
+                to.name().to_lowercase() == name
+                    && to.data_type().remove_nullable() == TableDataType::Variant
+            });
+            if loads_into_variant {
+                Arc::new(f.as_ref().clone().with_name(name))
+            } else {
+                Arc::new(lower_field_name(f))
+            }
+        })
+        .collect::<Vec<_>>();
+    table_schema_of(schema, fields, use_logic_type)
+}
+
+fn table_schema_of(
+    schema: &ArrowSchema,
+    fields: Vec<Arc<ArrowField>>,
+    use_logic_type: bool,
+) -> Result<TableSchema> {
     let schema = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
     let mut schema = TableSchema::try_from(&schema).map_err(ErrorCode::from_std_error)?;
     if !use_logic_type {

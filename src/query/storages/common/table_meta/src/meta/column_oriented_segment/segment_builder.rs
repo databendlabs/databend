@@ -115,6 +115,8 @@ impl ColumnOrientedSegmentBuilder {
     }
 }
 
+const INITIAL_SEGMENT_BUILDER_CAPACITY: usize = 16;
+
 struct ColStatBuilder {
     min: ColumnBuilder,
     max: ColumnBuilder,
@@ -126,16 +128,16 @@ struct ColStatBuilder {
 }
 
 impl ColStatBuilder {
-    fn new(data_type: &TableDataType, block_per_segment: usize) -> Self {
+    fn new(data_type: &TableDataType, initial_capacity: usize) -> Self {
         // A bound is null when the block has no value of the column or the
         // bound is unknown, whatever the type of the column.
         let data_type = DataType::from(data_type).wrap_nullable();
         Self {
-            min: ColumnBuilder::with_capacity(&data_type, block_per_segment),
-            max: ColumnBuilder::with_capacity(&data_type, block_per_segment),
-            null_count: Vec::with_capacity(block_per_segment),
-            in_memory_size: Vec::with_capacity(block_per_segment),
-            distinct_of_values: Vec::with_capacity(block_per_segment),
+            min: ColumnBuilder::with_capacity(&data_type, initial_capacity),
+            max: ColumnBuilder::with_capacity(&data_type, initial_capacity),
+            null_count: Vec::with_capacity(initial_capacity),
+            in_memory_size: Vec::with_capacity(initial_capacity),
+            distinct_of_values: Vec::with_capacity(initial_capacity),
             summary: ColumnStatistics::new(Scalar::Null, Scalar::Null, 0, 0, Some(0)),
         }
     }
@@ -284,6 +286,9 @@ impl SegmentBuilder for ColumnOrientedSegmentBuilder {
 
     fn new(table_schema: TableSchemaRef, block_per_segment: usize) -> Self {
         let segment_schema = segment_schema(&table_schema);
+        // Cap initial capacity so opening multiple partitioned segment builders on wide
+        // tables grows on demand instead of pre-allocating `block_per_segment` slots per column.
+        let initial_capacity = block_per_segment.min(INITIAL_SEGMENT_BUILDER_CAPACITY);
 
         let mut column_stats = HashMap::new();
         let mut column_meta = HashMap::new();
@@ -292,29 +297,29 @@ impl SegmentBuilder for ColumnOrientedSegmentBuilder {
             if supported_stat_type(&field.data_type().into()) {
                 column_stats.insert(
                     field.column_id(),
-                    ColStatBuilder::new(field.data_type(), block_per_segment),
+                    ColStatBuilder::new(field.data_type(), initial_capacity),
                 );
             }
             column_meta.insert(field.column_id(), ColMetaBuilder::default());
         }
 
         Self {
-            row_count: Vec::with_capacity(block_per_segment),
-            block_size: Vec::with_capacity(block_per_segment),
-            file_size: Vec::with_capacity(block_per_segment),
-            cluster_stats: Vec::with_capacity(block_per_segment),
-            partition_stats: Vec::with_capacity(block_per_segment),
+            row_count: Vec::with_capacity(initial_capacity),
+            block_size: Vec::with_capacity(initial_capacity),
+            file_size: Vec::with_capacity(initial_capacity),
+            cluster_stats: Vec::with_capacity(initial_capacity),
+            partition_stats: Vec::with_capacity(initial_capacity),
             location: (
-                Vec::with_capacity(block_per_segment),
-                Vec::with_capacity(block_per_segment),
+                Vec::with_capacity(initial_capacity),
+                Vec::with_capacity(initial_capacity),
             ),
-            bloom_filter_index_location: LocationsWithOption::new_with_capacity(block_per_segment),
-            bloom_filter_index_size: Vec::with_capacity(block_per_segment),
-            inverted_index_size: Vec::with_capacity(block_per_segment),
-            inverted_index_metas: Vec::with_capacity(block_per_segment),
-            virtual_block_meta: Vec::with_capacity(block_per_segment),
-            compression: Vec::with_capacity(block_per_segment),
-            create_on: Vec::with_capacity(block_per_segment),
+            bloom_filter_index_location: LocationsWithOption::new_with_capacity(initial_capacity),
+            bloom_filter_index_size: Vec::with_capacity(initial_capacity),
+            inverted_index_size: Vec::with_capacity(initial_capacity),
+            inverted_index_metas: Vec::with_capacity(initial_capacity),
+            virtual_block_meta: Vec::with_capacity(initial_capacity),
+            compression: Vec::with_capacity(initial_capacity),
+            create_on: Vec::with_capacity(initial_capacity),
             column_stats,
             column_meta,
             segment_schema,
@@ -475,5 +480,57 @@ mod tests {
             Scalar::Null,
             Scalar::Null
         ]);
+    }
+
+    #[test]
+    fn test_column_oriented_segment_builder_grows_on_demand() {
+        use databend_common_expression::TableField;
+        use databend_common_expression::TableSchemaRefExt;
+        use databend_common_expression::types::NumberDataType;
+
+        let fields = (0..200)
+            .map(|i| {
+                TableField::new(
+                    &format!("c{i}"),
+                    TableDataType::Number(NumberDataType::Int64),
+                )
+            })
+            .collect();
+        let schema = TableSchemaRefExt::create(fields);
+
+        let builders: Vec<_> = (0..32)
+            .map(|_| ColumnOrientedSegmentBuilder::new(schema.clone(), 1000))
+            .collect();
+
+        for builder in &builders {
+            assert_eq!(builder.block_per_segment, 1000);
+            assert!(builder.row_count.capacity() <= INITIAL_SEGMENT_BUILDER_CAPACITY);
+            assert!(builder.column_stats.len() == 200);
+            for stat in builder.column_stats.values() {
+                assert!(stat.null_count.capacity() <= INITIAL_SEGMENT_BUILDER_CAPACITY);
+                assert!(stat.in_memory_size.capacity() <= INITIAL_SEGMENT_BUILDER_CAPACITY);
+                assert!(stat.distinct_of_values.capacity() <= INITIAL_SEGMENT_BUILDER_CAPACITY);
+            }
+        }
+
+        // Verify a builder still grows cleanly past INITIAL_SEGMENT_BUILDER_CAPACITY.
+        let mut stat = ColStatBuilder::new(
+            &TableDataType::Number(NumberDataType::Int64),
+            INITIAL_SEGMENT_BUILDER_CAPACITY,
+        );
+        for i in 0..32i64 {
+            stat.push(&ColumnStatistics::new(
+                Scalar::Number(databend_common_expression::types::NumberScalar::Int64(i)),
+                Scalar::Number(databend_common_expression::types::NumberScalar::Int64(
+                    i + 1,
+                )),
+                0,
+                8,
+                Some(1),
+            ));
+        }
+        assert_eq!(stat.null_count.len(), 32);
+        assert_eq!(stat.min.build().len(), 32);
+        assert_eq!(stat.max.build().len(), 32);
     }
 }

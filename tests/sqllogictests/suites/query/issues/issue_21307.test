@@ -1,0 +1,92 @@
+# A TIMESTAMP default is folded at DDL time and stored as SQL text. The text used to carry no
+# offset, so each reader parsed it in its own session time zone and rows written before
+# ADD COLUMN, or inserted without the column, read a different instant in each zone.
+
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE OR REPLACE TABLE t_21307 (id INT)
+
+statement ok
+INSERT INTO t_21307 VALUES (1)
+
+statement ok
+ALTER TABLE t_21307 ADD COLUMN ts TIMESTAMP DEFAULT '2024-01-01 00:00:00'
+
+statement ok
+INSERT INTO t_21307 VALUES (2, '2000-01-01 00:00:00')
+
+query II
+SELECT id, ts::INT64 FROM t_21307 ORDER BY id
+----
+1 1704067200000000
+2 946684800000000
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query II
+SELECT id, ts::INT64 FROM t_21307 ORDER BY id
+----
+1 1704067200000000
+2 946684800000000
+
+# An INSERT that omits the column fills the same instant in any zone.
+statement ok
+INSERT INTO t_21307 (id) VALUES (3)
+
+statement ok
+SET timezone = 'America/Los_Angeles'
+
+statement ok
+INSERT INTO t_21307 (id) VALUES (4)
+
+query II
+SELECT id, ts::INT64 FROM t_21307 ORDER BY id
+----
+1 1704067200000000
+2 946684800000000
+3 1704067200000000
+4 1704067200000000
+
+# The literal of a default is read in the zone of the DDL session, once.
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+ALTER TABLE t_21307 ADD COLUMN ts_sh TIMESTAMP DEFAULT '2024-01-01 00:00:00'
+
+statement ok
+ALTER TABLE t_21307 ADD COLUMN ts_arr ARRAY(TIMESTAMP) DEFAULT ['2024-01-01 00:00:00'::TIMESTAMP]
+
+query II
+SELECT ts_sh::INT64, ts_arr[1]::INT64 FROM t_21307 WHERE id = 1
+----
+1704038400000000 1704038400000000
+
+statement ok
+SET timezone = 'UTC'
+
+query II
+SELECT ts_sh::INT64, ts_arr[1]::INT64 FROM t_21307 WHERE id = 1
+----
+1704038400000000 1704038400000000
+
+statement ok
+INSERT INTO t_21307 (id) VALUES (5)
+
+query III
+SELECT ts::INT64, ts_sh::INT64, ts_arr[1]::INT64 FROM t_21307 WHERE id = 5
+----
+1704067200000000 1704038400000000 1704038400000000
+
+query TT
+SELECT name, default_expression FROM system.columns WHERE database = currentDatabase() AND table = 't_21307' AND name LIKE 'ts%' ORDER BY name
+----
+ts '2024-01-01 00:00:00.000000+00:00'
+ts_arr ['2023-12-31 16:00:00.000000+00:00']
+ts_sh '2023-12-31 16:00:00.000000+00:00'
+
+statement ok
+DROP TABLE t_21307
