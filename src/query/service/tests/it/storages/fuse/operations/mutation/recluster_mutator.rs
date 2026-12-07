@@ -1083,6 +1083,83 @@ async fn test_compact_window_segments_repacks_every_window_of_the_range() -> any
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_compact_window_segments_scans_when_carry_reaches_early_accept() -> anyhow::Result<()>
+{
+    let fixture = TestFixture::setup().await?;
+    create_underfull_segments(&fixture, 96).await?;
+    let table = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    // Blocks this small are compacted: the 32 blocks of each window make one task as
+    // deep as its blocks, an early accept once the task bytes reach 3/4 of the memory.
+    fixture
+        .execute_command(&format!(
+            "alter table {table} set options(row_per_block = 100000)"
+        ))
+        .await?;
+    let table = fixture.latest_default_table().await?;
+    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+    let summary = fuse_table
+        .read_table_snapshot()
+        .await?
+        .unwrap()
+        .summary
+        .clone();
+    let window_bytes = summary.uncompressed_byte_size / summary.block_count * 32;
+
+    let round = |compact: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let ctx = fixture.new_query_ctx().await?;
+            let settings = ctx.get_settings();
+            // Two windows probed at once.
+            settings.set_max_threads(8)?;
+            settings.set_recluster_block_size(window_bytes)?;
+            settings.set_setting(
+                "enable_recluster_compact_window_segments".into(),
+                compact.into(),
+            )?;
+            anyhow::Ok(ctx as Arc<dyn TableContext>)
+        }
+    };
+    // The first round selects the task of one window and carries the other probed one,
+    // whose task is an early accept.
+    let mut carry = ReclusterFinalCarry::default();
+    let (parts, _) = fuse_table
+        .do_recluster(
+            round("0").await?,
+            None,
+            None,
+            ReclusterMode::Aggressive,
+            &mut carry,
+            &HashSet::new(),
+        )
+        .await?
+        .expect("the table has a snapshot");
+    assert_eq!(parts.tasks.len(), 1);
+    assert_eq!(parts.removed_segment_indexes.len(), 32);
+
+    // The carried task reaches the early accept target, so nothing is probed; the range
+    // is scanned all the same, and its other windows are repacked.
+    let (parts, _) = fuse_table
+        .do_recluster(
+            round("1").await?,
+            None,
+            None,
+            ReclusterMode::Aggressive,
+            &mut carry,
+            &HashSet::new(),
+        )
+        .await?
+        .expect("the table has a snapshot");
+    assert_eq!(parts.tasks.len(), 1);
+    assert_eq!(parts.removed_segment_indexes.len(), 96);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_compact_window_segments_final_claims_more_than_one_claim() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     create_underfull_segments(&fixture, 300).await?;

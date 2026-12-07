@@ -421,13 +421,15 @@ impl FuseTable {
             );
 
             // Step 2: scan this fixed range, excluding still-carried windows.
-            // Carried tasks count toward early accept before new probing.
+            // Carried tasks count toward early accept before new probing. When they already
+            // reach it, the range is still scanned to repack its windows, without probing.
             let mut early_accept_count = valid_carry
                 .iter()
                 .flat_map(|window| window.tasks.iter())
                 .filter(|task| mutator.passes_early_accept(task))
                 .count();
-            let scan_locations = if scan_start < scan_end && early_accept_count < mutator.max_tasks
+            let scan_locations = if scan_start < scan_end
+                && (early_accept_count < mutator.max_tasks || mutator.compacts_window_segments())
             {
                 let scan_range = &snapshot.segments[scan_start..scan_end];
                 let carry_locations = (!valid_carry.is_empty()).then(|| {
