@@ -25,23 +25,13 @@ use super::FunctionSignature;
 use super::NullableInput;
 use super::ScalarFunction;
 use super::ScalarFunctionDomain;
-use super::function_factory::PassthroughNullableDomain;
-use super::register_vectorize::PartialEvalPolicy;
-use super::register_vectorize::VectorizedFn1;
-use super::register_vectorize::VectorizedFn2;
-use super::register_vectorize::passthrough_nullable_1_arg;
-use super::register_vectorize::passthrough_nullable_2_arg;
-use super::register_vectorize::try_vectorize_with_builder_1_arg;
-use super::register_vectorize::vectorize_1_arg;
-use super::register_vectorize::vectorize_1_arg_with_policy;
-use super::register_vectorize::vectorize_2_arg;
-use super::register_vectorize::vectorize_2_arg_with_policy;
+use super::register_vectorize::*;
 use crate::EvalContext;
 use crate::FunctionContext;
 use crate::FunctionDomain;
 use crate::Scalar;
-use crate::VectorizedFn0;
 use crate::function_stat::DeriveStat;
+use crate::function_stat::ScalarFunctionStat;
 use crate::property::Domain;
 use crate::stat_distribution::ReturnStat;
 use crate::stat_distribution::StatBinaryArg;
@@ -51,7 +41,6 @@ use crate::types::AccessType;
 use crate::types::AnyType;
 use crate::types::ArgType;
 use crate::types::DataType;
-use crate::types::NullableType;
 use crate::types::ReturnType;
 use crate::values::Value;
 
@@ -65,15 +54,37 @@ impl FunctionRegistry {
     }
 }
 
+/// The overload that a typed function registers for its arguments nullable, see
+/// [`NullableInput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NullableVariant {
+    /// The overload returns NULL where an argument is NULL, see
+    /// [`NullableInput::PassthroughVariant`].
+    Passthrough,
+    /// As `Passthrough`, for a function that returns a nullable result, see
+    /// [`NullableInput::CombineVariant`].
+    Combine,
+}
+
+impl NullableVariant {
+    /// How the overload whose nullable variant is the overload `variant` takes nullable
+    /// arguments.
+    fn input(self, variant: usize) -> NullableInput {
+        match self {
+            NullableVariant::Passthrough => NullableInput::PassthroughVariant { variant },
+            NullableVariant::Combine => NullableInput::CombineVariant { variant },
+        }
+    }
+}
+
 pub struct FunctionBuilder<'a, const IS_FACTORY: bool> {
     registry: &'a mut FunctionRegistry,
     name: String,
     property: Option<FunctionProperty>,
     aliases: Vec<String>,
     functions: Vec<Function>,
-    /// The positions in `functions` of the functions followed by their
-    /// passthrough nullable variant.
-    passthrough_pairs: Vec<usize>,
+    /// The positions in `functions` of the functions followed by their nullable variant.
+    nullable_pairs: Vec<(usize, NullableVariant)>,
     factory: Option<FunctionFactory>,
 }
 
@@ -88,7 +99,7 @@ impl<'a, const IS_FACTORY: bool> FunctionBuilder<'a, IS_FACTORY> {
             property: None,
             aliases: Vec::new(),
             functions: Vec::new(),
-            passthrough_pairs: Vec::new(),
+            nullable_pairs: Vec::new(),
             factory: None,
         }
     }
@@ -114,12 +125,10 @@ impl<'a, const IS_FACTORY: bool> FunctionBuilder<'a, IS_FACTORY> {
             registry.properties.insert(name.to_string(), property);
         }
 
-        if !aliases.is_empty() {
-            for alias in aliases {
-                let previous = registry.aliases.insert(alias, name.to_string());
-                if previous.is_some() {
-                    unreachable!();
-                }
+        for alias in aliases {
+            let previous = registry.aliases.insert(alias, name.to_string());
+            if previous.is_some() {
+                unreachable!();
             }
         }
     }
@@ -136,8 +145,8 @@ impl<'a> ScalarBuilder<'a> {
             name,
             property,
             aliases,
-            mut functions,
-            passthrough_pairs,
+            functions,
+            nullable_pairs,
             ..
         } = self;
 
@@ -147,15 +156,14 @@ impl<'a> ScalarBuilder<'a> {
         );
 
         let first = registry.next_function_id(&name);
-        for function in functions.drain(..) {
+        for function in functions {
             assert_eq!(function.signature.name, name);
             registry.register_function(function);
         }
-        for position in passthrough_pairs {
+        // Ids follow the order of `functions`, and a nullable variant comes right after its base.
+        for (position, nullable) in nullable_pairs {
             let id = first + position;
-            registry.record_nullable_input(&name, id, NullableInput::PassthroughVariant {
-                variant: id + 1,
-            });
+            registry.record_nullable_input(&name, id, nullable.input(id + 1));
         }
 
         Self::register_common(registry, &name, property, aliases);
@@ -216,9 +224,9 @@ pub trait ScalarFunctionCollect {
     fn name(&self) -> &str;
     fn collect(&mut self, function: Function);
 
-    /// Collect the passthrough nullable variant of the function collected
-    /// last, if any: a factory collects it alone.
-    fn collect_nullable_variant(&mut self, function: Function) {
+    /// Collect the nullable variant of the function collected last, if any: a factory collects
+    /// it alone.
+    fn collect_nullable_variant(&mut self, function: Function, _nullable: NullableVariant) {
         self.collect(function);
     }
 }
@@ -234,13 +242,14 @@ impl<'a> ScalarFunctionCollect for ScalarBuilder<'a> {
         self.functions.push(function);
     }
 
-    fn collect_nullable_variant(&mut self, function: Function) {
+    fn collect_nullable_variant(&mut self, function: Function, nullable: NullableVariant) {
+        // `register` relies on the variant coming right after its base.
         let base = self
             .functions
             .len()
             .checked_sub(1)
             .expect("a nullable variant follows its function");
-        self.passthrough_pairs.push(base);
+        self.nullable_pairs.push((base, nullable));
         self.functions.push(function);
     }
 }
@@ -277,64 +286,164 @@ pub struct ScalarFunctionArityBuilder<B> {
 }
 
 impl<B: ScalarFunctionCollect> ScalarFunctionArityBuilder<B> {
-    pub fn typed_0_arg<O: ArgType>(self) -> TypedNullaryFunctionBuilder<O, B> {
-        self.with_type_0_arg(O::data_type())
+    pub fn typed_0_arg<O: ArgType>(self) -> TypedFunctionBuilder<(), O, B> {
+        self.typed()
     }
 
-    pub fn with_type_0_arg<O: ReturnType>(
-        self,
-        return_type: DataType,
-    ) -> TypedNullaryFunctionBuilder<O, B> {
-        TypedNullaryFunctionBuilder {
-            builder: self.builder,
-            return_type,
-            calc_domain: None,
-            derive_stat: None,
-        }
-    }
-
-    pub fn typed_1_arg<I: ArgType, O: ArgType>(self) -> TypedUnaryFunctionBuilder<I, O, B> {
-        TypedUnaryFunctionBuilder::new(self.builder)
-    }
-
-    pub fn with_type_1_arg<I: AccessType, O: ReturnType>(
-        self,
-        arg_type: DataType,
-        return_type: DataType,
-    ) -> TypedUnaryFunctionBuilder<I, O, B> {
-        TypedUnaryFunctionBuilder::new_with_type(self.builder, arg_type, return_type)
+    pub fn typed_1_arg<I: ArgType, O: ArgType>(self) -> TypedFunctionBuilder<(I,), O, B> {
+        self.typed()
     }
 
     pub fn typed_2_arg<I1: ArgType, I2: ArgType, O: ArgType>(
         self,
-    ) -> TypedBinaryFunctionBuilder<I1, I2, O, B> {
-        self.with_type_2_arg([I1::data_type(), I2::data_type()], O::data_type())
+    ) -> TypedFunctionBuilder<(I1, I2), O, B> {
+        self.typed()
     }
 
-    pub fn with_type_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
+    pub fn typed_3_arg<I1: ArgType, I2: ArgType, I3: ArgType, O: ArgType>(
         self,
-        args_type: [DataType; 2],
-        return_type: DataType,
-    ) -> TypedBinaryFunctionBuilder<I1, I2, O, B> {
-        TypedBinaryFunctionBuilder::with_type(self.builder, args_type, return_type)
+    ) -> TypedFunctionBuilder<(I1, I2, I3), O, B> {
+        self.typed()
+    }
+
+    pub fn typed_4_arg<I1: ArgType, I2: ArgType, I3: ArgType, I4: ArgType, O: ArgType>(
+        self,
+    ) -> TypedFunctionBuilder<(I1, I2, I3, I4), O, B> {
+        self.typed()
+    }
+
+    /// A function of the arguments `A`, see [`TypedArgs`], that returns `O`.
+    pub fn typed<A: TypedArgTypes, O: ArgType>(self) -> TypedFunctionBuilder<A, O, B> {
+        TypedFunctionBuilder {
+            builder: self.builder,
+            args_type: A::data_types(),
+            return_type: O::data_type(),
+            calc_domain: None,
+            derive_stat: None,
+            nullable: None,
+        }
     }
 }
 
-pub struct TypedNullaryFunctionBuilder<O: ReturnType, B: ScalarFunctionCollect> {
+type DomainFn<A, O> =
+    Arc<dyn Fn(&FunctionContext, &<A as TypedArgs>::Domains) -> FunctionDomain<O> + Send + Sync>;
+
+/// Builds a function of the typed arguments `A` that returns `O`, and its nullable variant if
+/// asked for. The methods that take the domain calculation and the kernel are those of the arity
+/// of `A`.
+pub struct TypedFunctionBuilder<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> {
     builder: B,
+    args_type: Vec<DataType>,
     return_type: DataType,
-    calc_domain: Option<fn(&FunctionContext) -> FunctionDomain<O>>,
+    /// The domain of a call is `Full` without it.
+    calc_domain: Option<DomainFn<A, O>>,
     derive_stat: Option<DeriveStat>,
+    /// The nullable variant to build, if any.
+    nullable: Option<NullableVariant>,
 }
 
-impl<O: ReturnType, B: ScalarFunctionCollect> TypedNullaryFunctionBuilder<O, B> {
-    pub fn calc_domain(mut self, calc_domain: fn(&FunctionContext) -> FunctionDomain<O>) -> Self {
+impl<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder<A, O, B> {
+    /// Also build the variant for the arguments nullable, which returns NULL where an argument
+    /// is NULL, see [`Function::passthrough_nullable`].
+    pub fn passthrough_nullable(self) -> Self {
         assert!(
-            self.calc_domain.is_none(),
-            "typed calc_domain already specified"
+            !self.return_type.is_nullable_or_null(),
+            "function `{}` has nullable output, passthrough nullable requires non-nullable types",
+            self.builder.name()
         );
+        self.with_nullable_variant(NullableVariant::Passthrough)
+    }
+
+    /// As `passthrough_nullable`, for a function that returns a nullable result: the variant
+    /// keeps the NULLs of the result.
+    pub fn combine_nullable(self) -> Self {
+        assert!(
+            self.return_type.is_nullable(),
+            "function `{}` has non-nullable output, combine nullable requires nullable output",
+            self.builder.name()
+        );
+        self.with_nullable_variant(NullableVariant::Combine)
+    }
+
+    fn with_nullable_variant(mut self, nullable: NullableVariant) -> Self {
+        assert!(
+            !self.args_type.is_empty() && self.args_type.iter().all(|ty| !ty.is_nullable_or_null()),
+            "function `{}` has no or nullable arguments, a nullable variant requires non-nullable arguments",
+            self.builder.name()
+        );
+        self.nullable = Some(nullable);
+        self
+    }
+
+    fn with_calc_domain(mut self, calc_domain: DomainFn<A, O>) -> Self {
+        assert!(self.calc_domain.is_none(), "calc_domain already specified");
         self.calc_domain = Some(calc_domain);
         self
+    }
+
+    fn finish_with<F>(self, eval: F) -> B
+    where F: Fn(A::Values, &mut EvalContext) -> Value<O> + Copy + Send + Sync + 'static {
+        let Self {
+            mut builder,
+            args_type,
+            return_type,
+            calc_domain,
+            derive_stat,
+            nullable,
+        } = self;
+
+        let signature = FunctionSignature {
+            name: builder.name().to_string(),
+            args_type,
+            return_type: return_type.clone(),
+        };
+        let calc_domain = TypedDomain::<A, O> {
+            calc_domain,
+            return_type: return_type.clone(),
+        };
+        let eval = TypedFunction::<A, O, F> {
+            eval,
+            return_type,
+            _marker: PhantomData,
+        };
+        let derive_stat = || -> Option<Box<dyn ScalarFunctionStat>> {
+            derive_stat.map(|stat| Box::new(stat) as _)
+        };
+
+        // A factory creates one function for the arguments it is asked for: the nullable
+        // variant alone if there is one.
+        if nullable.is_none() || !B::FOR_FACTORY {
+            builder.collect(Function {
+                signature: signature.clone(),
+                eval: FunctionEval::Scalar {
+                    calc_domain: Box::new(calc_domain.clone()),
+                    eval: Box::new(eval.clone()),
+                    derive_stat: derive_stat(),
+                },
+            });
+        }
+        if let Some(nullable) = nullable {
+            let variant = Function::with_passthrough_nullable(
+                signature,
+                calc_domain,
+                eval,
+                derive_stat(),
+                true,
+            );
+            builder.collect_nullable_variant(variant, nullable);
+        }
+        builder
+    }
+}
+
+impl<O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder<(), O, B> {
+    pub fn calc_domain(
+        self,
+        calc_domain: impl Fn(&FunctionContext) -> FunctionDomain<O> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_calc_domain(Arc::new(move |ctx: &FunctionContext, (): &()| {
+            calc_domain(ctx)
+        }))
     }
 
     pub fn derive_stat(
@@ -347,134 +456,11 @@ impl<O: ReturnType, B: ScalarFunctionCollect> TypedNullaryFunctionBuilder<O, B> 
 
     pub fn vectorized<F>(self, eval: F) -> B
     where F: VectorizedFn0<O> + 'static {
-        let Self {
-            builder,
-            return_type,
-            calc_domain,
-            derive_stat,
-        } = self;
-        let mut builder = builder;
-        let calc_domain = calc_domain.expect("typed calc_domain must be specified");
-
-        let signature = FunctionSignature {
-            name: builder.name().to_string(),
-            args_type: Vec::new(),
-            return_type: return_type.clone(),
-        };
-
-        let calc_wrapper = TypedNullaryCalcDomain {
-            calc_domain,
-            return_type: return_type.clone(),
-            _marker: PhantomData,
-        };
-        let eval_wrapper = TypedNullaryFunction {
-            func: eval,
-            return_type,
-            _marker: PhantomData,
-        };
-
-        builder.collect(Function {
-            signature,
-            eval: FunctionEval::Scalar {
-                calc_domain: Box::new(calc_wrapper),
-                eval: Box::new(eval_wrapper),
-                derive_stat: derive_stat.map(|eval| Box::new(eval) as _),
-            },
-        });
-        builder
+        self.finish_with(move |(), ctx| eval(ctx))
     }
 }
 
-#[derive(Clone)]
-struct TypedNullaryCalcDomain<O: ReturnType> {
-    calc_domain: fn(&FunctionContext) -> FunctionDomain<O>,
-    return_type: DataType,
-    _marker: PhantomData<fn() -> O>,
-}
-
-impl<O> ScalarFunctionDomain for TypedNullaryCalcDomain<O>
-where O: ReturnType
-{
-    fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
-        debug_assert!(
-            domains.is_empty(),
-            "nullary functions expect zero arguments"
-        );
-        (self.calc_domain)(ctx).map(|domain| O::upcast_domain_with_type(domain, &self.return_type))
-    }
-}
-
-#[derive(Clone)]
-struct TypedNullaryFunction<O: ReturnType, F: VectorizedFn0<O> + 'static> {
-    func: F,
-    return_type: DataType,
-    _marker: PhantomData<fn() -> O>,
-}
-
-impl<O, F> ScalarFunction for TypedNullaryFunction<O, F>
-where
-    O: ReturnType,
-    F: VectorizedFn0<O>,
-{
-    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
-        debug_assert!(args.is_empty(), "nullary functions expect zero arguments");
-        Value::upcast_with_type((self.func)(ctx), &self.return_type)
-    }
-}
-
-pub struct TypedUnaryFunctionBuilder<I: AccessType, O: AccessType, B: ScalarFunctionCollect> {
-    builder: B,
-    args_type: [DataType; 1],
-    return_type: DataType,
-    calc_domain: Option<fn(&FunctionContext, &I::Domain) -> FunctionDomain<O>>,
-    derive_stat: Option<DeriveStat>,
-    passthrough_nullable: bool,
-    _marker: PhantomData<fn(I) -> O>,
-}
-
-impl<I: ArgType, O: ArgType, B: ScalarFunctionCollect> TypedUnaryFunctionBuilder<I, O, B> {
-    pub fn new(builder: B) -> Self {
-        Self::new_with_type(builder, I::data_type(), O::data_type())
-    }
-}
-
-impl<I: AccessType, O: ReturnType, B: ScalarFunctionCollect> TypedUnaryFunctionBuilder<I, O, B> {
-    pub fn new_with_type(builder: B, arg_type: DataType, return_type: DataType) -> Self {
-        TypedUnaryFunctionBuilder {
-            builder,
-            args_type: [arg_type],
-            return_type,
-            calc_domain: None,
-            derive_stat: None,
-            passthrough_nullable: false,
-            _marker: PhantomData,
-        }
-    }
-
-    pub fn passthrough_nullable(mut self) -> Self {
-        assert!(
-            ![&self.args_type[0], &self.return_type]
-                .into_iter()
-                .any(|ty| ty.is_nullable()),
-            "function `{}` has nullable argument or output, passthrough nullable requires non-nullable types",
-            self.builder.name()
-        );
-        self.passthrough_nullable = true;
-        self
-    }
-
-    pub fn calc_domain(
-        mut self,
-        calc_domain: fn(&FunctionContext, &I::Domain) -> FunctionDomain<O>,
-    ) -> Self {
-        assert!(
-            self.calc_domain.is_none(),
-            "typed calc_domain already specified"
-        );
-        self.calc_domain = Some(calc_domain);
-        self
-    }
-
+impl<I: AccessType, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder<(I,), O, B> {
     pub fn derive_stat(
         mut self,
         func: fn(StatUnaryArg, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>,
@@ -482,244 +468,11 @@ impl<I: AccessType, O: ReturnType, B: ScalarFunctionCollect> TypedUnaryFunctionB
         self.derive_stat = Some(DeriveStat::Unary(func));
         self
     }
-
-    pub fn vectorized<F>(self, func: F) -> B
-    where F: VectorizedFn1<I, O> + 'static {
-        self.finish_with(func)
-    }
-
-    pub fn each_row<F>(self, func: F) -> B
-    where F: Fn(I::ScalarRef<'_>, &mut EvalContext) -> O::Scalar + Send + Sync + Copy + 'static
-    {
-        self.finish_with(vectorize_1_arg(func))
-    }
-
-    pub fn each_row_with_policy<F>(self, policy: PartialEvalPolicy, func: F) -> B
-    where F: Fn(I::ScalarRef<'_>, &mut EvalContext) -> O::Scalar + Send + Sync + Copy + 'static
-    {
-        self.finish_with(vectorize_1_arg_with_policy(policy, func))
-    }
-
-    pub fn each_row_throw<F, E>(self, func: F) -> B
-    where
-        E: fmt::Display + 'static,
-        F: Fn(I::ScalarRef<'_>, &mut EvalContext) -> Result<O::Scalar, E>
-            + Send
-            + Sync
-            + Copy
-            + 'static,
-    {
-        self.finish_with(try_vectorize_with_builder_1_arg::<I, O, E>(
-            move |a, output, ctx| match func(a, ctx) {
-                Err(msg) => {
-                    O::push_default(output);
-                    Err(msg)
-                }
-                Ok(val) => {
-                    O::push_item(output, O::to_scalar_ref(&val));
-                    Ok(())
-                }
-            },
-        ))
-    }
-
-    pub fn each_row_heavy(self, func: fn(I::ScalarRef<'_>, &mut EvalContext) -> O::Scalar) -> B {
-        self.each_row_with_policy(PartialEvalPolicy::SkipInactiveRows, func)
-    }
-
-    fn finish_with<F>(self, func: F) -> B
-    where F: VectorizedFn1<I, O> + 'static {
-        let Self {
-            builder,
-            args_type,
-            return_type,
-            calc_domain,
-            derive_stat,
-            passthrough_nullable,
-            ..
-        } = self;
-        let mut builder = builder;
-
-        let signature = FunctionSignature {
-            name: builder.name().to_string(),
-            args_type: args_type.to_vec(),
-            return_type: return_type.clone(),
-        };
-
-        let calc_wrapper = TypedUnaryCalcDomain::<I, O> {
-            calc_domain: calc_domain.unwrap_or(|_, _| FunctionDomain::Full),
-            return_type: return_type.clone(),
-            _marker: PhantomData,
-        };
-
-        if !(passthrough_nullable && B::FOR_FACTORY) {
-            builder.collect(Function {
-                signature: signature.clone(),
-                eval: FunctionEval::Scalar {
-                    calc_domain: Box::new(calc_wrapper.clone()),
-                    eval: Box::new(TypedUnaryFunction::<I, O, F> {
-                        func,
-                        return_type,
-                        _marker: PhantomData,
-                    }),
-                    derive_stat: derive_stat.map(|eval| Box::new(eval) as _),
-                },
-            });
-            if B::FOR_FACTORY {
-                return builder;
-            }
-        }
-
-        if passthrough_nullable {
-            builder.collect_nullable_variant(Self::build_passthrough_nullable(
-                signature,
-                calc_wrapper,
-                derive_stat,
-                func,
-            ));
-        }
-
-        builder
-    }
-
-    fn build_passthrough_nullable<F>(
-        signature: FunctionSignature,
-        calc_wrapper: TypedUnaryCalcDomain<I, O>,
-        derive_stat: Option<DeriveStat>,
-        eval: F,
-    ) -> Function
-    where
-        F: VectorizedFn1<I, O> + 'static,
-    {
-        let FunctionSignature {
-            name,
-            args_type,
-            return_type,
-        } = signature;
-        Function {
-            signature: FunctionSignature {
-                name,
-                args_type: args_type.into_iter().map(|ty| ty.wrap_nullable()).collect(),
-                return_type: return_type.wrap_nullable(),
-            },
-            eval: FunctionEval::Scalar {
-                calc_domain: Box::new(PassthroughNullableDomain(calc_wrapper)),
-                eval: Box::new(NullableUnaryFunction::<I, O, _> {
-                    eval,
-                    return_type: return_type.wrap_nullable(),
-                    _marker: PhantomData,
-                }),
-                derive_stat: derive_stat.map(|eval| Box::new(eval) as _),
-            },
-        }
-    }
 }
 
-#[derive(Clone)]
-struct TypedUnaryCalcDomain<I: AccessType, O: ReturnType> {
-    calc_domain: fn(&FunctionContext, &I::Domain) -> FunctionDomain<O>,
-    return_type: DataType,
-    _marker: PhantomData<fn(I) -> O>,
-}
-
-impl<I, O> ScalarFunctionDomain for TypedUnaryCalcDomain<I, O>
-where
-    I: AccessType,
-    O: ReturnType,
+impl<I1: AccessType, I2: AccessType, O: ReturnType, B: ScalarFunctionCollect>
+    TypedFunctionBuilder<(I1, I2), O, B>
 {
-    fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
-        debug_assert_eq!(domains.len(), 1, "unary functions expect one argument");
-        let arg = I::try_downcast_domain(&domains[0]).unwrap();
-        (self.calc_domain)(ctx, &arg)
-            .map(|domain| O::upcast_domain_with_type(domain, &self.return_type))
-    }
-}
-
-#[derive(Clone)]
-struct TypedUnaryFunction<I: AccessType, O: ReturnType, F: VectorizedFn1<I, O> + 'static> {
-    func: F,
-    return_type: DataType,
-    _marker: PhantomData<fn(I) -> O>,
-}
-
-impl<I, O, F> ScalarFunction for TypedUnaryFunction<I, O, F>
-where
-    I: AccessType,
-    O: ReturnType,
-    F: VectorizedFn1<I, O> + 'static,
-{
-    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
-        debug_assert_eq!(args.len(), 1, "unary functions expect one argument");
-        let arg = args[0].try_downcast().unwrap();
-        let value = (self.func)(arg, ctx);
-        Value::upcast_with_type(value, &self.return_type)
-    }
-}
-
-#[derive(Clone)]
-struct NullableUnaryFunction<I: AccessType, O: ReturnType, F: VectorizedFn1<I, O> + 'static> {
-    eval: F,
-    return_type: DataType,
-    _marker: PhantomData<fn(I) -> O>,
-}
-
-impl<I, O, F> ScalarFunction for NullableUnaryFunction<I, O, F>
-where
-    I: AccessType,
-    O: ReturnType,
-    F: VectorizedFn1<I, O> + 'static,
-{
-    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
-        debug_assert_eq!(args.len(), 1, "unary functions expect one argument");
-        let arg = args[0].try_downcast::<NullableType<I>>().unwrap();
-        let value = passthrough_nullable_1_arg(self.eval)(arg, ctx);
-        Value::upcast_with_type(value, &self.return_type)
-    }
-}
-
-pub struct TypedBinaryFunctionBuilder<
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType,
-    B: ScalarFunctionCollect,
-> {
-    builder: B,
-    args_type: [DataType; 2],
-    return_type: DataType,
-    calc_domain: Option<fn(&FunctionContext, &I1::Domain, &I2::Domain) -> FunctionDomain<O>>,
-    derive_stat: Option<DeriveStat>,
-    passthrough_nullable: bool,
-    _marker: PhantomData<fn(I1, I2) -> O>,
-}
-
-impl<I1, I2, O, B> TypedBinaryFunctionBuilder<I1, I2, O, B>
-where
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType,
-    B: ScalarFunctionCollect,
-{
-    pub fn with_type(builder: B, args_type: [DataType; 2], return_type: DataType) -> Self {
-        Self {
-            builder,
-            args_type,
-            return_type,
-            calc_domain: None,
-            derive_stat: None,
-            passthrough_nullable: false,
-            _marker: PhantomData,
-        }
-    }
-
-    pub fn calc_domain(
-        mut self,
-        calc_domain: fn(&FunctionContext, &I1::Domain, &I2::Domain) -> FunctionDomain<O>,
-    ) -> Self {
-        assert!(self.calc_domain.is_none(), "calc_domain already specified");
-        self.calc_domain = Some(calc_domain);
-        self
-    }
-
     pub fn derive_stat(
         mut self,
         func: fn(StatBinaryArg, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>,
@@ -727,215 +480,156 @@ where
         self.derive_stat = Some(DeriveStat::Binary(func));
         self
     }
+}
 
-    pub fn passthrough_nullable(mut self) -> Self {
-        assert!(
-            ![&self.args_type[0], &self.args_type[1], &self.return_type]
-                .into_iter()
-                .any(|ty| ty.is_nullable()),
-            "function `{}` has nullable argument or output, passthrough nullable requires non-nullable types",
-            self.builder.name()
-        );
+/// The methods of [`TypedFunctionBuilder`] that take the domain calculation and the kernel of a
+/// function of 1 to 4 arguments, in the shape of that arity.
+macro_rules! impl_typed_function_builder {
+    (
+        $VectorizedFn:ident,
+        $vectorize:ident,
+        $try_vectorize_with_builder:ident,
+        $($I:ident $arg:ident $domain:ident),+
+    ) => {
+        impl<$($I: AccessType,)+ O: ReturnType, B: ScalarFunctionCollect>
+            TypedFunctionBuilder<($($I,)+), O, B>
+        {
+            pub fn calc_domain(
+                self,
+                calc_domain: impl Fn(&FunctionContext, $(&$I::Domain),+) -> FunctionDomain<O>
+                + Send
+                + Sync
+                + 'static,
+            ) -> Self {
+                self.with_calc_domain(Arc::new(
+                    move |ctx: &FunctionContext, ($($domain,)+): &($($I::Domain,)+)| {
+                        calc_domain(ctx, $($domain),+)
+                    },
+                ))
+            }
 
-        self.passthrough_nullable = true;
-        self
-    }
+            pub fn vectorized<F>(self, func: F) -> B
+            where F: $VectorizedFn<$($I,)+ O> + 'static {
+                self.finish_with(move |($($arg,)+), ctx| func($($arg,)+ ctx))
+            }
 
-    pub fn vectorized<F>(self, func: F) -> B
-    where F: VectorizedFn2<I1, I2, O> + 'static {
-        self.finish_with(func)
-    }
+            pub fn each_row<F>(self, func: F) -> B
+            where F: Fn($($I::ScalarRef<'_>,)+ &mut EvalContext) -> O::Scalar
+                    + Send
+                    + Sync
+                    + Copy
+                    + 'static {
+                self.vectorized($vectorize(func))
+            }
 
-    pub fn each_row<F>(self, func: F) -> B
-    where F: Fn(I1::ScalarRef<'_>, I2::ScalarRef<'_>, &mut EvalContext) -> O::Scalar
-            + Send
-            + Sync
-            + Copy
-            + 'static {
-        self.finish_with(vectorize_2_arg(func))
-    }
-
-    pub fn each_row_with_policy<F>(self, policy: PartialEvalPolicy, func: F) -> B
-    where F: Fn(I1::ScalarRef<'_>, I2::ScalarRef<'_>, &mut EvalContext) -> O::Scalar
-            + Send
-            + Sync
-            + Copy
-            + 'static {
-        self.finish_with(vectorize_2_arg_with_policy(policy, func))
-    }
-
-    pub fn each_row_heavy(
-        self,
-        func: fn(I1::ScalarRef<'_>, I2::ScalarRef<'_>, &mut EvalContext) -> O::Scalar,
-    ) -> B {
-        self.each_row_with_policy(PartialEvalPolicy::SkipInactiveRows, func)
-    }
-
-    fn finish_with<F>(self, func: F) -> B
-    where F: VectorizedFn2<I1, I2, O> + 'static {
-        let Self {
-            builder,
-            args_type,
-            return_type,
-            calc_domain,
-            derive_stat,
-            passthrough_nullable,
-            ..
-        } = self;
-        let mut builder = builder;
-
-        let calc_domain = calc_domain.expect("typed calc_domain must be specified");
-
-        let signature = FunctionSignature {
-            name: builder.name().to_string(),
-            args_type: args_type.to_vec(),
-            return_type,
-        };
-
-        let calc_wrapper = TypedBinaryCalcDomain::<I1, I2, O> {
-            calc_domain,
-            return_type: signature.return_type.clone(),
-            _marker: PhantomData,
-        };
-        let eval_wrapper = TypedBinaryFunction::<I1, I2, O, _> {
-            func,
-            return_type: signature.return_type.clone(),
-            _marker: PhantomData,
-        };
-
-        if !(passthrough_nullable && B::FOR_FACTORY) {
-            builder.collect(Function {
-                signature: signature.clone(),
-                eval: FunctionEval::Scalar {
-                    calc_domain: Box::new(calc_wrapper.clone()),
-                    eval: Box::new(eval_wrapper),
-                    derive_stat: derive_stat.map(|eval| Box::new(eval) as _),
-                },
-            });
-            if B::FOR_FACTORY {
-                return builder;
+            /// As `each_row`, for a kernel that may fail, see `try_vectorize_with_builder_1_arg`.
+            pub fn each_row_throw<F, E>(self, func: F) -> B
+            where
+                E: fmt::Display + 'static,
+                F: Fn($($I::ScalarRef<'_>,)+ &mut EvalContext) -> Result<O::Scalar, E>
+                    + Send
+                    + Sync
+                    + Copy
+                    + 'static,
+            {
+                self.vectorized($try_vectorize_with_builder::<$($I,)+ O, E>(
+                    move |$($arg,)+ output, ctx| match func($($arg,)+ ctx) {
+                        Ok(value) => {
+                            O::push_item(output, O::to_scalar_ref(&value));
+                            Ok(())
+                        }
+                        Err(err) => {
+                            O::push_default(output);
+                            Err(err)
+                        }
+                    },
+                ))
             }
         }
-
-        if passthrough_nullable {
-            builder.collect_nullable_variant(Self::build_passthrough_nullable_binary::<_>(
-                signature,
-                calc_wrapper,
-                derive_stat,
-                func,
-            ));
-        }
-
-        builder
-    }
-
-    fn build_passthrough_nullable_binary<F>(
-        signature: FunctionSignature,
-        calc_wrapper: TypedBinaryCalcDomain<I1, I2, O>,
-        derive_stat: Option<DeriveStat>,
-        eval: F,
-    ) -> Function
-    where
-        F: VectorizedFn2<I1, I2, O> + 'static,
-    {
-        let FunctionSignature {
-            name,
-            args_type,
-            return_type,
-        } = signature;
-        Function {
-            signature: FunctionSignature {
-                name,
-                args_type: args_type.into_iter().map(|ty| ty.wrap_nullable()).collect(),
-                return_type: return_type.wrap_nullable(),
-            },
-            eval: FunctionEval::Scalar {
-                calc_domain: Box::new(PassthroughNullableDomain(calc_wrapper)),
-                eval: Box::new(NullableBinaryFunction::<I1, I2, O, _> {
-                    eval,
-                    return_type: return_type.wrap_nullable(),
-                    _marker: PhantomData,
-                }),
-                derive_stat: derive_stat.map(|eval| Box::new(eval) as _),
-            },
-        }
-    }
+    };
 }
 
-#[derive(Clone)]
-struct TypedBinaryCalcDomain<I1: AccessType, I2: AccessType, O: ReturnType> {
-    calc_domain: fn(&FunctionContext, &I1::Domain, &I2::Domain) -> FunctionDomain<O>,
+impl_typed_function_builder!(
+    VectorizedFn1,
+    vectorize_1_arg,
+    try_vectorize_with_builder_1_arg,
+    I1 arg1 domain1
+);
+impl_typed_function_builder!(
+    VectorizedFn2,
+    vectorize_2_arg,
+    try_vectorize_with_builder_2_arg,
+    I1 arg1 domain1,
+    I2 arg2 domain2
+);
+impl_typed_function_builder!(
+    VectorizedFn3,
+    vectorize_3_arg,
+    try_vectorize_with_builder_3_arg,
+    I1 arg1 domain1,
+    I2 arg2 domain2,
+    I3 arg3 domain3
+);
+impl_typed_function_builder!(
+    VectorizedFn4,
+    vectorize_4_arg,
+    try_vectorize_with_builder_4_arg,
+    I1 arg1 domain1,
+    I2 arg2 domain2,
+    I3 arg3 domain3,
+    I4 arg4 domain4
+);
+
+/// The domain calculation of a typed function on the domains of [`AnyType`].
+struct TypedDomain<A: TypedArgs, O: ReturnType> {
+    calc_domain: Option<DomainFn<A, O>>,
     return_type: DataType,
-    _marker: PhantomData<fn(I1, I2) -> O>,
 }
 
-impl<I1, I2, O> ScalarFunctionDomain for TypedBinaryCalcDomain<I1, I2, O>
-where
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType,
-{
+impl<A: TypedArgs, O: ReturnType> Clone for TypedDomain<A, O> {
+    fn clone(&self) -> Self {
+        Self {
+            calc_domain: self.calc_domain.clone(),
+            return_type: self.return_type.clone(),
+        }
+    }
+}
+
+impl<A: TypedArgs, O: ReturnType> ScalarFunctionDomain for TypedDomain<A, O> {
     fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
-        debug_assert_eq!(domains.len(), 2, "binary functions expect two arguments");
-        let arg1 = I1::try_downcast_domain(&domains[0]).unwrap();
-        let arg2 = I2::try_downcast_domain(&domains[1]).unwrap();
-        (self.calc_domain)(ctx, &arg1, &arg2)
+        let Some(calc_domain) = &self.calc_domain else {
+            return FunctionDomain::Full;
+        };
+        calc_domain(ctx, &A::downcast_domains(domains))
             .map(|domain| O::upcast_domain_with_type(domain, &self.return_type))
     }
 }
 
-#[derive(Clone)]
-struct TypedBinaryFunction<
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType,
-    F: VectorizedFn2<I1, I2, O> + 'static,
-> {
-    func: F,
+/// The kernel of a typed function on the values of [`AnyType`].
+struct TypedFunction<A, O, F> {
+    eval: F,
     return_type: DataType,
-    _marker: PhantomData<fn(I1, I2) -> O>,
+    _marker: PhantomData<fn(A) -> O>,
 }
 
-impl<I1, I2, O, F> ScalarFunction for TypedBinaryFunction<I1, I2, O, F>
-where
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType,
-    F: VectorizedFn2<I1, I2, O> + 'static,
-{
-    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
-        debug_assert_eq!(args.len(), 2, "binary functions expect two arguments");
-        let arg1 = args[0].try_downcast().unwrap();
-        let arg2 = args[1].try_downcast().unwrap();
-        let value = (self.func)(arg1, arg2, ctx);
-        Value::upcast_with_type(value, &self.return_type)
+impl<A, O, F: Copy> Clone for TypedFunction<A, O, F> {
+    fn clone(&self) -> Self {
+        Self {
+            eval: self.eval,
+            return_type: self.return_type.clone(),
+            _marker: PhantomData,
+        }
     }
 }
 
-#[derive(Clone)]
-struct NullableBinaryFunction<
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType,
-    F: VectorizedFn2<I1, I2, O> + 'static,
-> {
-    eval: F,
-    return_type: DataType,
-    _marker: PhantomData<fn(I1, I2) -> O>,
-}
-
-impl<I1, I2, O, F> ScalarFunction for NullableBinaryFunction<I1, I2, O, F>
+impl<A, O, F> ScalarFunction for TypedFunction<A, O, F>
 where
-    I1: AccessType,
-    I2: AccessType,
+    A: TypedArgs,
     O: ReturnType,
-    F: VectorizedFn2<I1, I2, O> + 'static,
+    F: Fn(A::Values, &mut EvalContext) -> Value<O> + Send + Sync + 'static,
 {
     fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
-        debug_assert_eq!(args.len(), 2, "binary functions expect two arguments");
-        let arg1 = args[0].try_downcast::<NullableType<I1>>().unwrap();
-        let arg2 = args[1].try_downcast::<NullableType<I2>>().unwrap();
-        let value = passthrough_nullable_2_arg(|a, b, ctx| (self.eval)(a, b, ctx))(arg1, arg2, ctx);
+        let value = (self.eval)(A::downcast_values(args), ctx);
         Value::upcast_with_type(value, &self.return_type)
     }
 }

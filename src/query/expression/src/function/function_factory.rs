@@ -119,6 +119,7 @@ impl Function {
                 .all(|ty| !ty.is_nullable_or_null())
         );
 
+        let return_type = signature.return_type.clone();
         let signature = FunctionSignature {
             name: signature.name.clone(),
             args_type: signature
@@ -132,7 +133,7 @@ impl Function {
         Function {
             signature,
             eval: FunctionEval::Scalar {
-                calc_domain: Box::new(PassthroughNullableDomain(calc_domain)),
+                calc_domain: Box::new(PassthroughNullableDomain(calc_domain, return_type)),
                 eval: Box::new(PassthroughNullable(eval)),
                 derive_stat,
             },
@@ -204,7 +205,7 @@ impl Function {
     }
 }
 
-pub struct PassthroughNullableDomain<T>(pub T);
+pub struct PassthroughNullableDomain<T>(pub T, pub DataType);
 
 impl<T> ScalarFunctionDomain for PassthroughNullableDomain<T>
 where T: ScalarFunctionDomain
@@ -231,7 +232,7 @@ where T: ScalarFunctionDomain
             }
         }
 
-        self.0.domain_eval(ctx, &args_domain).map(|result_domain| {
+        expand_full(self.0.domain_eval(ctx, &args_domain), &self.1).map(|result_domain| {
             let (result_has_null, result_domain) = match result_domain {
                 Domain::Nullable(NullableDomain { has_null, value }) => (has_null, value),
                 domain => (false, Some(Box::new(domain))),
@@ -241,6 +242,17 @@ where T: ScalarFunctionDomain
                 value: result_domain,
             })
         })
+    }
+}
+
+/// `Full` as the full domain of `return_type`, so that the nullable variant is NULL only where an
+/// argument is NULL.
+fn expand_full(domain: FunctionDomain<AnyType>, return_type: &DataType) -> FunctionDomain<AnyType> {
+    match domain {
+        FunctionDomain::Full if !return_type.has_generic() => {
+            FunctionDomain::Domain(Domain::full(return_type))
+        }
+        domain => domain,
     }
 }
 
