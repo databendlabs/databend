@@ -375,7 +375,7 @@ pub struct TrackingGuard {
 
 impl TrackingGuard {
     pub fn flush(&self) -> Result<(), OutOfLimit> {
-        if let Err(out_of_memory) = MemStatBuffer::current().flush::<false>(0) {
+        if let Err(out_of_memory) = MemStatBuffer::flush_current::<false>(0) {
             let _ = GlobalStatBuffer::current().flush::<false>(0);
             return Err(out_of_memory);
         }
@@ -423,7 +423,7 @@ impl<T: Future> Future for TrackingFuture<T> {
 
 impl Drop for ThreadTracker {
     fn drop(&mut self) {
-        MemStatBuffer::current().mark_destroyed();
+        MemStatBuffer::mark_destroyed_current();
         GlobalStatBuffer::current().mark_destroyed();
     }
 }
@@ -477,7 +477,7 @@ impl ThreadTracker {
         };
 
         let _guard = LimitMemGuard::enter_unlimited();
-        let _ = MemStatBuffer::current().flush::<false>(0);
+        let _ = MemStatBuffer::flush_current::<false>(0);
         let _ = GlobalStatBuffer::current().flush::<false>(0);
 
         TRACKER.with(move |x| {
@@ -525,7 +525,7 @@ impl ThreadTracker {
     /// Finish accounting on a thread that will be reused instead of exiting.
     pub fn flush_worker_memory() {
         let _guard = LimitMemGuard::enter_unlimited();
-        MemStatBuffer::current().flush_and_detach();
+        MemStatBuffer::flush_and_detach_current();
         let _ = GlobalStatBuffer::current().flush::<false>(0);
     }
 

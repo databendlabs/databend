@@ -101,6 +101,46 @@ impl Drop for CachedStat {
     }
 }
 
+/// Detached flush state extracted while briefly borrowing `MemStatBuffer` so
+/// `record_memory` and `CachedStat::drop` always run without an active `&mut` borrow.
+type FlushWork = (i64, Option<CachedStat>, &'static MemStat);
+type UsageWork = (i64, Option<Arc<MemStat>>, &'static MemStat);
+
+enum DeallocSwitch {
+    Ready,
+    DirectDestroyed,
+    DirectUnique,
+    Flush(FlushWork),
+}
+
+enum DeallocFlush {
+    None,
+    Usage(UsageWork),
+    Full(FlushWork),
+}
+
+fn run_flush_work<const FALLBACK: bool>(work: FlushWork, alloc: i64) -> Result<(), OutOfLimit> {
+    let (memory_usage, cached, global_mem_stat) = work;
+    if memory_usage == 0 {
+        return Ok(());
+    }
+    if let Some(cached) = cached {
+        return cached.stat.record_memory::<FALLBACK>(memory_usage, alloc);
+    }
+    global_mem_stat.record_memory::<FALLBACK>(memory_usage, alloc)
+}
+
+fn run_usage_work<const FALLBACK: bool>(work: UsageWork, alloc: i64) -> Result<(), OutOfLimit> {
+    let (memory_usage, stat, global_mem_stat) = work;
+    if memory_usage == 0 {
+        return Ok(());
+    }
+    if let Some(stat) = stat {
+        return stat.record_memory::<FALLBACK>(memory_usage, alloc);
+    }
+    global_mem_stat.record_memory::<FALLBACK>(memory_usage, alloc)
+}
+
 pub struct MemStatBuffer {
     cached: Option<CachedStat>,
     pub(crate) memory_usage: i64,
@@ -138,8 +178,13 @@ impl MemStatBuffer {
         }
     }
 
+    #[inline(always)]
+    fn current_ptr() -> *mut MemStatBuffer {
+        addr_of_mut!(MEM_STAT_BUFFER)
+    }
+
     pub fn current() -> &'static mut MemStatBuffer {
-        unsafe { &mut *addr_of_mut!(MEM_STAT_BUFFER) }
+        unsafe { &mut *Self::current_ptr() }
     }
 
     pub fn set_unlimited_flag(&mut self, flag: bool) -> bool {
@@ -158,26 +203,22 @@ impl MemStatBuffer {
         self.cached.as_ref().is_some_and(|c| c.id == id)
     }
 
-    /// Publishes accumulated `memory_usage` at a threshold boundary while keeping
-    /// `self.cached` (and its recycled refs) warm on this thread.
-    fn flush_usage<const FALLBACK: bool>(&mut self, alloc: i64) -> Result<(), OutOfLimit> {
+    fn take_flush_work(&mut self) -> FlushWork {
         let memory_usage = std::mem::take(&mut self.memory_usage);
+        // Detach before recording/dropping so any re-entrant allocation sees an empty buffer.
+        let cached = self.cached.take();
+        (memory_usage, cached, self.global_mem_stat)
+    }
 
+    fn take_usage_work(&mut self) -> Option<UsageWork> {
+        let memory_usage = std::mem::take(&mut self.memory_usage);
         if memory_usage == 0 {
-            return Ok(());
+            return None;
         }
-
-        match self.cached.as_ref() {
-            Some(cached) => {
-                // Clone once per MEM_STAT_BUFFER_SIZE so `self` is not borrowed across
-                // `record_memory` if it re-enters the allocator.
-                let stat = cached.stat.clone();
-                stat.record_memory::<FALLBACK>(memory_usage, alloc)
-            }
-            None => self
-                .global_mem_stat
-                .record_memory::<FALLBACK>(memory_usage, alloc),
-        }
+        // Clone once per MEM_STAT_BUFFER_SIZE so `self` is not borrowed across
+        // `record_memory` if it re-enters the allocator.
+        let stat = self.cached.as_ref().map(|c| c.stat.clone());
+        Some((memory_usage, stat, self.global_mem_stat))
     }
 
     /// Returns a raw strong reference to `mem_stat` (`Arc::into_raw`), recycling a
@@ -193,6 +234,11 @@ impl MemStatBuffer {
         Arc::into_raw(mem_stat.clone()) as usize
     }
 
+    #[inline(always)]
+    pub fn acquire_raw_ref_current(mem_stat: &Arc<MemStat>) -> usize {
+        unsafe { (*Self::current_ptr()).acquire_raw_ref(mem_stat) }
+    }
+
     /// Records deallocation and takes ownership of one raw `Arc<MemStat>` reference
     /// previously produced by `acquire_raw_ref` / `Arc::into_raw`.
     ///
@@ -204,42 +250,85 @@ impl MemStatBuffer {
     /// (or `acquire_raw_ref`) whose strong reference ownership is transferred here.
     #[inline(always)]
     pub unsafe fn dealloc_raw(&mut self, mem_stat_address: usize, memory_usage: i64) {
-        if self.state == BufferState::Active
-            && let Some(cached) = self.cached.as_mut()
-            && cached.try_return_raw_ref(mem_stat_address)
-        {
-            let delta = -memory_usage;
-            if self.incr(delta) <= -MEM_STAT_BUFFER_SIZE {
-                let _ = self.flush_usage::<false>(delta);
+        unsafe { Self::dealloc_raw_ptr(self as *mut Self, mem_stat_address, memory_usage) }
+    }
+
+    /// Reentrancy-safe TLS entry point for `dealloc_raw` that ends its short mutable
+    /// borrow before any `record_memory` or `CachedStat::drop` callback runs.
+    ///
+    /// # Safety
+    /// Same as `dealloc_raw`.
+    #[inline(always)]
+    pub unsafe fn dealloc_raw_current(mem_stat_address: usize, memory_usage: i64) {
+        unsafe { Self::dealloc_raw_ptr(Self::current_ptr(), mem_stat_address, memory_usage) }
+    }
+
+    #[inline(always)]
+    unsafe fn dealloc_raw_ptr(buf: *mut MemStatBuffer, mem_stat_address: usize, memory_usage: i64) {
+        let fast_work = unsafe {
+            let b = &mut *buf;
+            if b.state == BufferState::Active
+                && let Some(cached) = b.cached.as_mut()
+                && cached.try_return_raw_ref(mem_stat_address)
+            {
+                let delta = -memory_usage;
+                if b.incr(delta) <= -MEM_STAT_BUFFER_SIZE {
+                    Some(b.take_usage_work())
+                } else {
+                    return;
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(work) = fast_work {
+            if let Some(work) = work {
+                let _ = run_usage_work::<false>(work, -memory_usage);
             }
             return;
         }
 
         let mem_stat = unsafe { Arc::from_raw(mem_stat_address as *const MemStat) };
-        self.dealloc(&mem_stat, memory_usage);
+        Self::dealloc_ptr(buf, &mem_stat, memory_usage);
     }
 
     /// Publishes pending usage and detaches the cached `MemStat` (draining any
     /// recycled references via `CachedStat::drop`).
     pub fn flush<const FALLBACK: bool>(&mut self, alloc: i64) -> Result<(), OutOfLimit> {
-        let memory_usage = std::mem::take(&mut self.memory_usage);
-        // Detach before recording/dropping so any re-entrant allocation sees an empty buffer.
-        let cached = self.cached.take();
+        Self::flush_ptr::<FALLBACK>(self as *mut Self, alloc)
+    }
 
-        if memory_usage == 0 {
-            return Ok(());
-        }
+    pub fn flush_current<const FALLBACK: bool>(alloc: i64) -> Result<(), OutOfLimit> {
+        Self::flush_ptr::<FALLBACK>(Self::current_ptr(), alloc)
+    }
 
-        if let Some(cached) = cached {
-            return cached.stat.record_memory::<FALLBACK>(memory_usage, alloc);
-        }
-
-        self.global_mem_stat
-            .record_memory::<FALLBACK>(memory_usage, alloc)
+    fn flush_ptr<const FALLBACK: bool>(
+        buf: *mut MemStatBuffer,
+        alloc: i64,
+    ) -> Result<(), OutOfLimit> {
+        let work = unsafe { (*buf).take_flush_work() };
+        run_flush_work::<FALLBACK>(work, alloc)
     }
 
     pub fn alloc(&mut self, mem_stat: &Arc<MemStat>, usage: i64) -> Result<(), AllocError> {
-        match self.state {
+        Self::alloc_ptr(self as *mut Self, mem_stat, usage)
+    }
+
+    pub fn alloc_current(mem_stat: &Arc<MemStat>, usage: i64) -> Result<(), AllocError> {
+        Self::alloc_ptr(Self::current_ptr(), mem_stat, usage)
+    }
+
+    fn alloc_ptr(
+        buf: *mut MemStatBuffer,
+        mem_stat: &Arc<MemStat>,
+        usage: i64,
+    ) -> Result<(), AllocError> {
+        let (state, unlimited) = unsafe {
+            let b = &*buf;
+            (b.state, b.unlimited_flag)
+        };
+        match state {
             BufferState::Destroyed => {
                 let used = mem_stat.used.fetch_add(usage, Ordering::Relaxed);
                 mem_stat
@@ -248,14 +337,14 @@ impl MemStatBuffer {
                 return Ok(());
             }
             BufferState::Untracked => {
-                let res = if !std::thread::panicking() && !self.unlimited_flag {
+                let res = if !std::thread::panicking() && !unlimited {
                     mem_stat.record_memory::<true>(usage, usage)
                 } else {
                     mem_stat.record_memory::<false>(usage, 0)
                 };
                 if let Err(out_of_limit) = res
                     && !std::thread::panicking()
-                    && !self.unlimited_flag
+                    && !unlimited
                 {
                     let _guard = LimitMemGuard::enter_unlimited();
                     ThreadTracker::replace_error_message(Some(format!("{:?}", out_of_limit)));
@@ -266,21 +355,33 @@ impl MemStatBuffer {
             BufferState::Active => {}
         }
 
-        while !self.is_cached(mem_stat.id) {
-            if self.state != BufferState::Active {
-                let used = mem_stat.used.fetch_add(usage, Ordering::Relaxed);
-                mem_stat
-                    .peak_used
-                    .fetch_max(used + usage, Ordering::Relaxed);
-                return Ok(());
-            }
-            if self.cached.is_none() && self.memory_usage == 0 {
-                self.cached = Some(CachedStat::new(mem_stat));
+        loop {
+            let pending = unsafe {
+                let b = &mut *buf;
+                if b.is_cached(mem_stat.id) {
+                    None
+                } else if b.state != BufferState::Active {
+                    let used = mem_stat.used.fetch_add(usage, Ordering::Relaxed);
+                    mem_stat
+                        .peak_used
+                        .fetch_max(used + usage, Ordering::Relaxed);
+                    return Ok(());
+                } else if b.cached.is_none() && b.memory_usage == 0 {
+                    b.cached = Some(CachedStat::new(mem_stat));
+                    None
+                } else {
+                    Some(b.take_flush_work())
+                }
+            };
+
+            let Some(work) = pending else {
                 break;
-            }
-            if let Err(out_of_limit) = self.flush::<false>(0)
+            };
+            let res = run_flush_work::<false>(work, 0);
+            let unlimited = unsafe { (*buf).unlimited_flag };
+            if let Err(out_of_limit) = res
                 && !std::thread::panicking()
-                && !self.unlimited_flag
+                && !unlimited
             {
                 let _guard = LimitMemGuard::enter_unlimited();
                 ThreadTracker::replace_error_message(Some(format!("{:?}", out_of_limit)));
@@ -288,27 +389,41 @@ impl MemStatBuffer {
             }
         }
 
-        if self.incr(usage) >= MEM_STAT_BUFFER_SIZE {
-            let alloc = usage;
-            match !std::thread::panicking() && !self.unlimited_flag {
-                true => {
-                    if let Err(out_of_limit) = self.flush_usage::<true>(alloc) {
-                        let _guard = LimitMemGuard::enter_unlimited();
-                        ThreadTracker::replace_error_message(Some(format!("{:?}", out_of_limit)));
-                        return Err(AllocError);
-                    }
+        let usage_work = unsafe {
+            let b = &mut *buf;
+            if b.incr(usage) >= MEM_STAT_BUFFER_SIZE {
+                let enforce = !std::thread::panicking() && !b.unlimited_flag;
+                b.take_usage_work().map(|work| (work, enforce))
+            } else {
+                None
+            }
+        };
+
+        if let Some((work, enforce)) = usage_work {
+            if enforce {
+                if let Err(out_of_limit) = run_usage_work::<true>(work, usage) {
+                    let _guard = LimitMemGuard::enter_unlimited();
+                    ThreadTracker::replace_error_message(Some(format!("{:?}", out_of_limit)));
+                    return Err(AllocError);
                 }
-                false => {
-                    let _ = self.flush_usage::<false>(0);
-                }
-            };
+            } else {
+                let _ = run_usage_work::<false>(work, 0);
+            }
         }
 
         Ok(())
     }
 
     pub fn force_alloc(&mut self, mem_stat: &Arc<MemStat>, memory_usage: i64) {
-        match self.state {
+        Self::force_alloc_ptr(self as *mut Self, mem_stat, memory_usage);
+    }
+
+    pub fn force_alloc_current(mem_stat: &Arc<MemStat>, memory_usage: i64) {
+        Self::force_alloc_ptr(Self::current_ptr(), mem_stat, memory_usage);
+    }
+
+    fn force_alloc_ptr(buf: *mut MemStatBuffer, mem_stat: &Arc<MemStat>, memory_usage: i64) {
+        match unsafe { (*buf).state } {
             BufferState::Destroyed => {
                 let used = mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
                 mem_stat
@@ -323,31 +438,57 @@ impl MemStatBuffer {
             BufferState::Active => {}
         }
 
-        while !self.is_cached(mem_stat.id) {
-            if self.state != BufferState::Active {
-                let used = mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
-                mem_stat
-                    .peak_used
-                    .fetch_max(used + memory_usage, Ordering::Relaxed);
-                return;
-            }
-            if self.cached.is_none() && self.memory_usage == 0 {
-                self.cached = Some(CachedStat::new(mem_stat));
+        loop {
+            let pending = unsafe {
+                let b = &mut *buf;
+                if b.is_cached(mem_stat.id) {
+                    None
+                } else if b.state != BufferState::Active {
+                    let used = mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
+                    mem_stat
+                        .peak_used
+                        .fetch_max(used + memory_usage, Ordering::Relaxed);
+                    return;
+                } else if b.cached.is_none() && b.memory_usage == 0 {
+                    b.cached = Some(CachedStat::new(mem_stat));
+                    None
+                } else {
+                    Some(b.take_flush_work())
+                }
+            };
+
+            let Some(work) = pending else {
                 break;
-            }
-            let _ = self.flush::<false>(0);
+            };
+            let _ = run_flush_work::<false>(work, 0);
         }
 
-        if self.incr(memory_usage) >= MEM_STAT_BUFFER_SIZE {
-            let alloc = memory_usage;
-            let _ = self.flush_usage::<false>(alloc);
+        let usage_work = unsafe {
+            let b = &mut *buf;
+            if b.incr(memory_usage) >= MEM_STAT_BUFFER_SIZE {
+                b.take_usage_work()
+            } else {
+                None
+            }
+        };
+
+        if let Some(work) = usage_work {
+            let _ = run_usage_work::<false>(work, memory_usage);
         }
     }
 
     pub fn dealloc(&mut self, mem_stat: &Arc<MemStat>, memory_usage: i64) {
+        Self::dealloc_ptr(self as *mut Self, mem_stat, memory_usage);
+    }
+
+    pub fn dealloc_current(mem_stat: &Arc<MemStat>, memory_usage: i64) {
+        Self::dealloc_ptr(Self::current_ptr(), mem_stat, memory_usage);
+    }
+
+    fn dealloc_ptr(buf: *mut MemStatBuffer, mem_stat: &Arc<MemStat>, memory_usage: i64) {
         let memory_usage = -memory_usage;
 
-        match self.state {
+        match unsafe { (*buf).state } {
             BufferState::Destroyed => {
                 mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
                 return;
@@ -366,28 +507,61 @@ impl MemStatBuffer {
             Arc::as_ptr(mem_stat) as usize
         );
 
-        while !self.is_cached(mem_stat.id) {
-            if self.state != BufferState::Active {
-                mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
-                return;
+        loop {
+            let step = unsafe {
+                let b = &mut *buf;
+                if b.is_cached(mem_stat.id) {
+                    DeallocSwitch::Ready
+                } else if b.state != BufferState::Active {
+                    DeallocSwitch::DirectDestroyed
+                } else if Arc::strong_count(mem_stat) == 1 {
+                    DeallocSwitch::DirectUnique
+                } else if b.cached.is_none() && b.memory_usage == 0 {
+                    b.cached = Some(CachedStat::new(mem_stat));
+                    DeallocSwitch::Ready
+                } else {
+                    DeallocSwitch::Flush(b.take_flush_work())
+                }
+            };
+
+            match step {
+                DeallocSwitch::Ready => break,
+                DeallocSwitch::DirectDestroyed => {
+                    mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
+                    return;
+                }
+                DeallocSwitch::DirectUnique => {
+                    let _ = mem_stat.record_memory::<false>(memory_usage, memory_usage);
+                    return;
+                }
+                DeallocSwitch::Flush(work) => {
+                    let _ = run_flush_work::<false>(work, 0);
+                }
             }
-            if Arc::strong_count(mem_stat) == 1 {
-                let _ = mem_stat.record_memory::<false>(memory_usage, memory_usage);
-                return;
-            }
-            if self.cached.is_none() && self.memory_usage == 0 {
-                self.cached = Some(CachedStat::new(mem_stat));
-                break;
-            }
-            let _ = self.flush::<false>(0);
         }
 
-        if self.incr(memory_usage) <= -MEM_STAT_BUFFER_SIZE {
-            let alloc = memory_usage;
-            let _ = self.flush_usage::<false>(alloc);
-        } else if Arc::strong_count(mem_stat) == 1 {
-            let alloc = memory_usage;
-            let _ = self.flush::<false>(alloc);
+        let flush_step = unsafe {
+            let b = &mut *buf;
+            if b.incr(memory_usage) <= -MEM_STAT_BUFFER_SIZE {
+                match b.take_usage_work() {
+                    Some(work) => DeallocFlush::Usage(work),
+                    None => DeallocFlush::None,
+                }
+            } else if Arc::strong_count(mem_stat) == 1 {
+                DeallocFlush::Full(b.take_flush_work())
+            } else {
+                DeallocFlush::None
+            }
+        };
+
+        match flush_step {
+            DeallocFlush::None => {}
+            DeallocFlush::Usage(work) => {
+                let _ = run_usage_work::<false>(work, memory_usage);
+            }
+            DeallocFlush::Full(work) => {
+                let _ = run_flush_work::<false>(work, memory_usage);
+            }
         }
 
         // NOTE: De-allocation does not panic
@@ -397,17 +571,45 @@ impl MemStatBuffer {
 
     /// Publish pending accounting and release the cached owner, even when allocations
     /// and frees cancelled out. Unlike `mark_destroyed`, the buffer remains reusable.
+    #[cfg(test)]
     pub(crate) fn flush_and_detach(&mut self) {
-        while self.cached.is_some() || self.memory_usage != 0 {
-            let _ = self.flush::<false>(0);
+        Self::flush_and_detach_ptr(self as *mut Self);
+    }
+
+    pub(crate) fn flush_and_detach_current() {
+        Self::flush_and_detach_ptr(Self::current_ptr());
+    }
+
+    fn flush_and_detach_ptr(buf: *mut MemStatBuffer) {
+        loop {
+            let work = unsafe {
+                let b = &mut *buf;
+                if b.cached.is_none() && b.memory_usage == 0 {
+                    break;
+                }
+                b.take_flush_work()
+            };
+            let _ = run_flush_work::<false>(work, 0);
         }
     }
 
     pub fn mark_destroyed(&mut self) {
+        Self::mark_destroyed_ptr(self as *mut Self);
+    }
+
+    pub fn mark_destroyed_current() {
+        Self::mark_destroyed_ptr(Self::current_ptr());
+    }
+
+    fn mark_destroyed_ptr(buf: *mut MemStatBuffer) {
         let _guard = LimitMemGuard::enter_unlimited();
 
-        self.state = BufferState::Destroyed;
-        let _ = self.flush::<false>(0);
+        let work = unsafe {
+            let b = &mut *buf;
+            b.state = BufferState::Destroyed;
+            b.take_flush_work()
+        };
+        let _ = run_flush_work::<false>(work, 0);
     }
 }
 
@@ -420,7 +622,7 @@ pub struct MockGuard {
 #[cfg(test)]
 impl MockGuard {
     pub fn flush(&mut self) -> Result<(), OutOfLimit> {
-        MemStatBuffer::current().flush::<false>(0)
+        MemStatBuffer::flush_current::<false>(0)
     }
 }
 
@@ -892,7 +1094,7 @@ mod tests {
 
         std::thread::spawn(move || {
             for raw in raws {
-                unsafe { MemStatBuffer::current().dealloc_raw(raw, chunk_size) };
+                unsafe { MemStatBuffer::dealloc_raw_current(raw, chunk_size) };
             }
             // Intentionally exit without calling `flush()` or `ThreadTracker`.
         })
@@ -947,8 +1149,8 @@ mod tests {
                 // Free 4 MiB (flushes C via `flush_usage` and keeps C cached) followed by
                 // 1 KiB (buffered on C via `dealloc_raw` fast path).
                 unsafe {
-                    MemStatBuffer::current().dealloc_raw(big, MEM_STAT_BUFFER_SIZE);
-                    MemStatBuffer::current().dealloc_raw(small, 1024);
+                    MemStatBuffer::dealloc_raw_current(big, MEM_STAT_BUFFER_SIZE);
+                    MemStatBuffer::dealloc_raw_current(small, 1024);
                 }
             }
             false
@@ -957,13 +1159,13 @@ mod tests {
         let _mock = MemStatBuffer::mock(Arc::new(MemStat::global(&TEST_MANAGER)));
 
         // Buffer 1 KiB on A (below threshold, not yet flushed).
-        MemStatBuffer::current().alloc(&stat_a, 1024)?;
+        MemStatBuffer::alloc_current(&stat_a, 1024)?;
         assert_eq!(stat_a.used.load(Ordering::Relaxed), 0);
 
         // Switching A -> B flushes A (+1 KiB -> exceeds LIMIT -> triggers GC freeing C's
         // 4 MiB + 1 KiB). C's buffered -1 KiB must be settled to C before installing B.
-        MemStatBuffer::current().alloc(&stat_b, 2048)?;
-        MemStatBuffer::current().flush_and_detach();
+        MemStatBuffer::alloc_current(&stat_b, 2048)?;
+        MemStatBuffer::flush_and_detach_current();
 
         assert!(gc_ran.load(Ordering::Relaxed));
         assert_eq!(stat_a.used.load(Ordering::Relaxed), 1024);
