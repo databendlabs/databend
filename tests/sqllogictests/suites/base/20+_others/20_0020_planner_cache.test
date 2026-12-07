@@ -60,80 +60,538 @@ SELECT * FROM t1 ORDER BY a;
 2 s
 3 s
 
-# A plan is cached without the literals compared with columns and reused for other values.
+# A plan is cached without the literals compared with columns and reused for other values:
+# each statement is followed by one of the same form, then run again.
 statement ok
-CREATE TABLE t_params (id INT, name STRING, price DECIMAL(10, 2));
+CREATE TABLE t_params (id INT, name STRING, price DECIMAL(10, 2), d DATE);
 
 statement ok
-INSERT INTO t_params VALUES (1, 'a', 1.50), (2, 'b', 2.25), (3, 'ab', 3.00), (-1, 'c', 0.10);
+INSERT INTO t_params VALUES (1, 'a', 1.50, '2024-01-01'), (2, 'b', 2.25, '2024-01-02'), (3, 'ab', 3.00, '2024-01-03'), (-1, 'c', 0.10, '2024-01-04');
 
+statement ok
+CREATE TABLE t_params2 (id INT, v STRING);
+
+statement ok
+INSERT INTO t_params2 VALUES (1, 'x'), (2, 'y'), (3, 'x');
+
+# The literals compared with a column are parameters.
 query I
-SELECT id FROM t_params WHERE id = 1;
+SELECT id FROM t_params WHERE id = 1 ORDER BY 1;
 ----
 1
 
 query I
-SELECT id FROM t_params WHERE id = 2;
+SELECT id FROM t_params WHERE id = 2 ORDER BY 1;
 ----
 2
 
 query I
-SELECT id FROM t_params WHERE id = -1;
+SELECT id FROM t_params WHERE id = 1 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE 2 >= id ORDER BY 1;
+----
+-1
+1
+2
+
+query I
+SELECT id FROM t_params WHERE 3 >= id ORDER BY 1;
+----
+-1
+1
+2
+3
+
+query I
+SELECT id FROM t_params WHERE 2 >= id ORDER BY 1;
+----
+-1
+1
+2
+
+query I
+SELECT id FROM t_params WHERE id = -1 ORDER BY 1;
 ----
 -1
 
 query I
-SELECT id FROM t_params WHERE name = 'ab';
+SELECT id FROM t_params WHERE id = -2 ORDER BY 1;
 ----
-3
 
 query I
-SELECT id FROM t_params WHERE price > 2.25 ORDER BY id;
+SELECT id FROM t_params WHERE id = -1 ORDER BY 1;
 ----
-3
+-1
 
 query I
-SELECT id FROM t_params WHERE id BETWEEN 2 AND 3 ORDER BY id;
-----
-2
-3
-
-query I
-SELECT id FROM t_params WHERE id BETWEEN 3 AND 3 ORDER BY id;
-----
-3
-
-query I
-SELECT id FROM t_params WHERE id > 0 AND id <> 2 ORDER BY id;
-----
-1
-3
-
-query I
-SELECT id FROM t_params WHERE id > 2 AND id <> 2 ORDER BY id;
-----
-3
-
-query I
-SELECT id FROM t_params WHERE id >= 1 AND id <= 1 ORDER BY id;
-----
-1
-
-query I
-SELECT id FROM t_params WHERE id >= 1 AND id <= 3 ORDER BY id;
+SELECT id FROM t_params WHERE id > -1 ORDER BY 1;
 ----
 1
 2
 3
 
 query I
-SELECT id FROM t_params WHERE name LIKE 'a%' ORDER BY id;
+SELECT id FROM t_params WHERE id > -128 ORDER BY 1;
+----
+-1
+1
+2
+3
+
+query I
+SELECT id FROM t_params WHERE id > -1 ORDER BY 1;
+----
+1
+2
+3
+
+query I
+SELECT id FROM t_params WHERE name = 'a' ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE name = 'ab' ORDER BY 1;
+----
+3
+
+query I
+SELECT id FROM t_params WHERE name = 'a' ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE price > 1.50 ORDER BY 1;
+----
+2
+3
+
+query I
+SELECT id FROM t_params WHERE price > 2.25 ORDER BY 1;
+----
+3
+
+query I
+SELECT id FROM t_params WHERE price > 1.50 ORDER BY 1;
+----
+2
+3
+
+query I
+SELECT id FROM t_params WHERE id BETWEEN 1 AND 2 ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT id FROM t_params WHERE id BETWEEN 2 AND 3 ORDER BY 1;
+----
+2
+3
+
+query I
+SELECT id FROM t_params WHERE id BETWEEN 1 AND 2 ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT count(*) FROM t_params WHERE id > 0 AND name <> 'a';
+----
+2
+
+query I
+SELECT count(*) FROM t_params WHERE id > 1 AND name <> 'b';
+----
+1
+
+query I
+SELECT count(*) FROM t_params WHERE id > 0 AND name <> 'a';
+----
+2
+
+query I
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t2.v = 'x' ORDER BY 1;
 ----
 1
 3
 
 query I
-SELECT id FROM t_params WHERE name LIKE 'a' ORDER BY id;
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t2.v = 'y' ORDER BY 1;
+----
+2
+
+query I
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t2.v = 'x' ORDER BY 1;
+----
+1
+3
+
+# A literal of a select target names its column and is not a parameter.
+query IB
+SELECT id, id = 1 FROM t_params WHERE id = 1 ORDER BY 1;
+----
+1 1
+
+query IB
+SELECT id, id = 1 FROM t_params WHERE id = 2 ORDER BY 1;
+----
+2 0
+
+query IB
+SELECT id, id = 1 FROM t_params WHERE id = 1 ORDER BY 1;
+----
+1 1
+
+query IB
+SELECT id, id = 1 FROM t_params WHERE id = 1 ORDER BY 1;
+----
+1 1
+
+query IB
+SELECT id, id = 2 FROM t_params WHERE id = 1 ORDER BY 1;
+----
+1 0
+
+query IB
+SELECT id, id = 1 FROM t_params WHERE id = 1 ORDER BY 1;
+----
+1 1
+
+query IB
+SELECT id, id = 1 FROM t_params ORDER BY 1;
+----
+-1 0
+1 1
+2 0
+3 0
+
+query IB
+SELECT id, id = 2 FROM t_params ORDER BY 1;
+----
+-1 0
+1 0
+2 1
+3 0
+
+query IB
+SELECT id, id = 1 FROM t_params ORDER BY 1;
+----
+-1 0
+1 1
+2 0
+3 0
+
+# A literal of another type has another plan.
+query I
+SELECT id FROM t_params WHERE price > 1.5 ORDER BY 1;
+----
+2
+3
+
+query I
+SELECT id FROM t_params WHERE price > 2.25 ORDER BY 1;
+----
+3
+
+query I
+SELECT id FROM t_params WHERE price > 1.5 ORDER BY 1;
+----
+2
+3
+
+query I
+SELECT id FROM t_params WHERE id = 1 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id = 300 ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE id = 1 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id = 2.0 ORDER BY 1;
+----
+2
+
+query I
+SELECT id FROM t_params WHERE id = 2.5 ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE id = 2.0 ORDER BY 1;
+----
+2
+
+query I
+SELECT id FROM t_params WHERE d = '2024-01-01' ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE d = '2024-01-02' ORDER BY 1;
+----
+2
+
+query I
+SELECT id FROM t_params WHERE d = '2024-01-01' ORDER BY 1;
+----
+1
+
+# A literal that binding or optimization looks at is not a parameter.
+query I
+SELECT id FROM t_params WHERE name LIKE 'a%' ORDER BY 1;
+----
+1
+3
+
+query I
+SELECT id FROM t_params WHERE name LIKE 'a' ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE name LIKE 'a%' ORDER BY 1;
+----
+1
+3
+
+query I
+SELECT id FROM t_params ORDER BY id LIMIT 1;
+----
+-1
+
+query I
+SELECT id FROM t_params ORDER BY id LIMIT 2;
+----
+-1
+1
+
+query I
+SELECT id FROM t_params ORDER BY id LIMIT 1;
+----
+-1
+
+# Predicates that the optimizer merges, absorbs, or derives from each other.
+query I
+SELECT id FROM t_params WHERE id > 1 AND id > 2 ORDER BY 1;
+----
+3
+
+query I
+SELECT id FROM t_params WHERE id > 3 AND id > 2 ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE id > 1 AND id > 2 ORDER BY 1;
+----
+3
+
+query I
+SELECT id FROM t_params WHERE id = 1 AND id = 2 ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE id = 1 AND id = 1 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id = 1 AND id = 2 ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE id = 1 OR id = 1 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id = 1 OR id = 2 ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT id FROM t_params WHERE id = 1 OR id = 1 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id = 1 OR id = 2 ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT id FROM t_params WHERE id = 3 OR id = 3 ORDER BY 1;
+----
+3
+
+query I
+SELECT id FROM t_params WHERE id = 1 OR id = 2 ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT id FROM t_params WHERE id >= 1 AND id <= 1 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id >= 1 AND id <= 3 ORDER BY 1;
+----
+1
+2
+3
+
+query I
+SELECT id FROM t_params WHERE id >= 1 AND id <= 1 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id = 1 AND id > 0 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id = 1 AND id > 5 ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE id = 1 AND id > 0 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id > 0 AND id <> 2 ORDER BY 1;
+----
+1
+3
+
+query I
+SELECT id FROM t_params WHERE id > 2 AND id <> 2 ORDER BY 1;
+----
+3
+
+query I
+SELECT id FROM t_params WHERE id > 0 AND id <> 2 ORDER BY 1;
+----
+1
+3
+
+query I
+SELECT id FROM t_params WHERE id <> 1 AND id <> 2 ORDER BY 1;
+----
+-1
+3
+
+query I
+SELECT id FROM t_params WHERE id <> 1 AND id <> 1 ORDER BY 1;
+----
+-1
+2
+3
+
+query I
+SELECT id FROM t_params WHERE id <> 1 AND id <> 2 ORDER BY 1;
+----
+-1
+3
+
+query I
+SELECT id FROM t_params WHERE id > 1 AND id < 3 ORDER BY 1;
+----
+2
+
+query I
+SELECT id FROM t_params WHERE id > 3 AND id < 1 ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE id > 1 AND id < 3 ORDER BY 1;
+----
+2
+
+query I
+SELECT id FROM t_params WHERE price = 1.50 AND price > 1.00 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE price = 1.50 AND price > 2.00 ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE price = 1.50 AND price > 1.00 ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE name = 'a' AND name = 'b' ORDER BY 1;
+----
+
+query I
+SELECT id FROM t_params WHERE name = 'a' AND name = 'a' ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE name = 'a' AND name = 'b' ORDER BY 1;
+----
+
+query I
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t.id = 1 AND t2.id < 3 ORDER BY 1;
+----
+1
+
+query I
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t.id = 3 AND t2.id < 3 ORDER BY 1;
+----
+
+query I
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t.id = 1 AND t2.id < 3 ORDER BY 1;
+----
+1
+
+query I
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t.id > 1 ORDER BY 1;
+----
+2
+3
+
+query I
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t.id > 2 ORDER BY 1;
+----
+3
+
+query I
+SELECT t.id FROM t_params AS t JOIN t_params2 AS t2 ON t.id = t2.id WHERE t.id > 1 ORDER BY 1;
+----
+2
+3
+
+query I
+SELECT id FROM t_params WHERE id = (SELECT max(id) FROM t_params WHERE id < 2) ORDER BY 1;
+----
+1
+
+query I
+SELECT id FROM t_params WHERE id = (SELECT max(id) FROM t_params WHERE id < 3) ORDER BY 1;
+----
+2
+
+query I
+SELECT id FROM t_params WHERE id = (SELECT max(id) FROM t_params WHERE id < 2) ORDER BY 1;
 ----
 1
 

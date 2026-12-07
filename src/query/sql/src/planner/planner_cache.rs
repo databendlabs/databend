@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -141,8 +142,7 @@ impl Planner {
         let func_ctx = self.ctx.get_function_context()?;
         let params =
             LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx);
-        let formatted_stmt = stmt.to_string();
-        let key_of = |stmt: &str| {
+        let key_of = |stmt: &dyn Display| {
             self.planner_cache_key_for_stmt(
                 stmt,
                 visitor.has_security_policy,
@@ -150,14 +150,20 @@ impl Planner {
                 distributed,
             )
         };
-        let cache_key = key_of(&formatted_stmt)?;
-        let params = match params {
-            Some(params) => Some(BoundParams {
-                cache_key: key_of(&params.key)?,
-                params: params.params,
-                formatted_stmt,
-            }),
-            None => None,
+        let (cache_key, params) = match params {
+            Some(params) => {
+                // The statement is formatted once, for its key and for the plans of its values.
+                let formatted_stmt = stmt.to_string();
+                (
+                    key_of(&formatted_stmt)?,
+                    Some(BoundParams {
+                        cache_key: key_of(&params.key)?,
+                        params: params.params,
+                        formatted_stmt,
+                    }),
+                )
+            }
+            None => (key_of(stmt)?, None),
         };
         Ok(Some(PlanCacheContext {
             cache_key,
@@ -195,7 +201,7 @@ impl Planner {
     /// single-node context of the task service, and a local plan leaves a cluster unused.
     fn planner_cache_key_for_stmt(
         &self,
-        stmt: &str,
+        stmt: &dyn Display,
         has_security_policy: bool,
         mv_fingerprints: &[String],
         distributed: bool,
@@ -344,36 +350,33 @@ impl Planner {
         else {
             return None;
         };
-        // The query result cache is keyed by the statement, which holds the values.
-        let formatted_ast = formatted_ast
-            .as_ref()
-            .map(|_| current.formatted_stmt.clone());
-        if *cached == current.params {
-            return Some(Plan::Query {
-                s_expr: s_expr.clone(),
-                metadata: metadata.clone(),
-                bind_context: bind_context.clone(),
-                rewrite_kind: rewrite_kind.clone(),
-                formatted_ast,
-                ignore_result: *ignore_result,
-            });
-        }
-        let func_ctx = self.ctx.get_function_context().ok()?;
-        let expr = replace_params(
-            s_expr.planned().ok()?.expr(),
-            cached,
-            &current.params,
-            &func_ctx,
-        )?;
+        let (s_expr, metadata) = if *cached == current.params {
+            (s_expr.clone(), metadata.clone())
+        } else {
+            let func_ctx = self.ctx.get_function_context().ok()?;
+            let expr = replace_params(
+                s_expr.planned().ok()?.expr(),
+                cached,
+                &current.params,
+                &func_ctx,
+            )?;
+            (
+                Box::new(QueryPlan::Planned(PlannedQuery::new(expr))),
+                // Building the pipeline writes the source plan of a lazily read table, with the
+                // values pushed down to it, to the metadata: queries of other values must not
+                // share it.
+                Arc::new(RwLock::new(metadata.read().clone())),
+            )
+        };
         Some(Plan::Query {
-            s_expr: Box::new(QueryPlan::Planned(PlannedQuery::new(expr))),
-            // Building the pipeline writes the source plan of a lazily read table, with the
-            // values pushed down to it, to the metadata: queries of other values must not share
-            // it.
-            metadata: Arc::new(RwLock::new(metadata.read().clone())),
+            s_expr,
+            metadata,
             bind_context: bind_context.clone(),
             rewrite_kind: rewrite_kind.clone(),
-            formatted_ast,
+            // The query result cache is keyed by the statement, which holds the values.
+            formatted_ast: formatted_ast
+                .as_ref()
+                .map(|_| current.formatted_stmt.clone()),
             ignore_result: *ignore_result,
         })
     }

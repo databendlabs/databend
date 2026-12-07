@@ -39,7 +39,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use databend_common_ast::Range;
-use databend_common_ast::Span;
 use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall;
@@ -58,9 +57,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
 use databend_common_expression::types::VectorScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use derive_visitor::Drive;
 use derive_visitor::DriveMut;
-use derive_visitor::Visitor;
 use derive_visitor::VisitorMut;
 
 use crate::BindContext;
@@ -68,6 +65,7 @@ use crate::Metadata;
 use crate::NameResolutionContext;
 use crate::TypeChecker;
 use crate::optimizer::ir::PExpr;
+use crate::planner::semantic::is_vector_distance_function;
 use crate::plans::ConstantExpr;
 use crate::plans::Exchange;
 use crate::plans::PhysicalRelOperator;
@@ -79,10 +77,6 @@ use crate::plans::VisitorMut as ScalarVisitorMut;
 
 /// The hole a parameter leaves in the statement that keys the cache.
 const PARAM_HOLE: &str = "__plan_param";
-
-/// The distance functions whose vector argument is a parameter, as bound by
-/// `TypeChecker::try_rewrite_vector_function`.
-const VECTOR_DISTANCE_FUNCTIONS: [&str; 3] = ["cosine_distance", "l1_distance", "l2_distance"];
 
 /// A literal of a statement, bound.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +97,11 @@ impl Param {
             _ => None,
         }
     }
+
+    /// The spans a constant of the parameter may have in the plan.
+    fn spans(&self) -> impl Iterator<Item = Range> {
+        [Some(self.span), self.inner_span].into_iter().flatten()
+    }
 }
 
 /// The parameters of a statement, and the statement without them, which keys the cache.
@@ -120,19 +119,13 @@ impl LiteralParams {
         name_resolution_ctx: &NameResolutionContext,
         func_ctx: &FunctionContext,
     ) -> Option<Self> {
-        // Find a parameter before copying the statement.
-        let mut finder = ParamFinder::default();
-        stmt.drive(&mut finder);
-        if !finder.found {
-            return None;
-        }
-
         let mut key_stmt = stmt.clone();
         let mut extractor = ParamExtractor::default();
         key_stmt.drive_mut(&mut extractor);
-        let mut checker = KeyStmtChecker::default();
-        key_stmt.drive(&mut checker);
-        if checker.unsupported || checker.holes != extractor.exprs.len() {
+        if extractor.exprs.is_empty()
+            || extractor.unsupported
+            || extractor.holes != extractor.exprs.len()
+        {
             return None;
         }
 
@@ -182,12 +175,6 @@ impl LiteralParams {
             params,
         })
     }
-}
-
-fn is_vector_distance_function(name: &str) -> bool {
-    VECTOR_DISTANCE_FUNCTIONS
-        .iter()
-        .any(|function| function.eq_ignore_ascii_case(name))
 }
 
 fn is_column(expr: &Expr) -> bool {
@@ -251,67 +238,37 @@ fn is_comparison(op: &BinaryOperator) -> bool {
     )
 }
 
-/// The child of an expression that is a parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ParamSlot {
-    /// An operand of a comparison with a column.
-    ComparisonLeft,
-    ComparisonRight,
-    /// A bound of `BETWEEN` on a column.
-    BetweenLow,
-    BetweenHigh,
-    /// The query vector of a distance function on a column.
-    QueryVectorFirstArg,
-    QueryVectorSecondArg,
-}
-
-impl ParamSlot {
-    fn is_query_vector(self) -> bool {
-        matches!(self, Self::QueryVectorFirstArg | Self::QueryVectorSecondArg)
-    }
-
-    /// The child of `expr` in this slot.
-    fn child_mut(self, expr: &mut Expr) -> Option<&mut Expr> {
-        match (self, expr) {
-            (Self::ComparisonLeft, Expr::BinaryOp { left, .. }) => Some(left),
-            (Self::ComparisonRight, Expr::BinaryOp { right, .. }) => Some(right),
-            (Self::BetweenLow, Expr::Between { low, .. }) => Some(low),
-            (Self::BetweenHigh, Expr::Between { high, .. }) => Some(high),
-            (Self::QueryVectorFirstArg, Expr::FunctionCall { func, .. }) => func.args.first_mut(),
-            (Self::QueryVectorSecondArg, Expr::FunctionCall { func, .. }) => func.args.get_mut(1),
-            _ => None,
-        }
-    }
-}
-
-/// The parameters among the children of `expr`.
-fn params_of(expr: &Expr) -> Vec<ParamSlot> {
+/// The parameters among the children of `expr`, and whether each is a query vector.
+fn params_of(expr: &mut Expr) -> Vec<(&mut Expr, bool)> {
     match expr {
         Expr::BinaryOp {
             op, left, right, ..
-        } if is_comparison(op) => match (left.as_ref(), right.as_ref()) {
-            (left, right) if is_column(left) && is_scalar_literal(right) => {
-                vec![ParamSlot::ComparisonRight]
+        } if is_comparison(op) => {
+            if is_column(left) && is_scalar_literal(right) {
+                vec![(right.as_mut(), false)]
+            } else if is_scalar_literal(left) && is_column(right) {
+                vec![(left.as_mut(), false)]
+            } else {
+                vec![]
             }
-            (left, right) if is_scalar_literal(left) && is_column(right) => {
-                vec![ParamSlot::ComparisonLeft]
-            }
-            _ => vec![],
-        },
+        }
         Expr::Between {
             expr, low, high, ..
-        } if is_column(expr) => [(low, ParamSlot::BetweenLow), (high, ParamSlot::BetweenHigh)]
+        } if is_column(expr) => [low, high]
             .into_iter()
-            .filter(|(bound, _)| is_scalar_literal(bound))
-            .map(|(_, slot)| slot)
+            .filter(|bound| is_scalar_literal(bound))
+            .map(|bound| (bound.as_mut(), false))
             .collect(),
-        Expr::FunctionCall { func, .. } => query_vector_of(func).into_iter().collect(),
+        Expr::FunctionCall { func, .. } => query_vector_of(func)
+            .into_iter()
+            .map(|vector| (vector, true))
+            .collect(),
         _ => vec![],
     }
 }
 
 /// The query vector argument of a distance function whose other argument is a column.
-fn query_vector_of(func: &FunctionCall) -> Option<ParamSlot> {
+fn query_vector_of(func: &mut FunctionCall) -> Option<&mut Expr> {
     if !is_vector_distance_function(&func.name.name)
         || func.distinct
         || !func.params.is_empty()
@@ -322,46 +279,28 @@ fn query_vector_of(func: &FunctionCall) -> Option<ParamSlot> {
     {
         return None;
     }
-    match func.args.as_slice() {
-        [left, vector] if is_column(left) && is_vector_literal(vector) => {
-            Some(ParamSlot::QueryVectorSecondArg)
-        }
-        [vector, right] if is_vector_literal(vector) && is_column(right) => {
-            Some(ParamSlot::QueryVectorFirstArg)
-        }
+    match func.args.as_mut_slice() {
+        [left, vector] if is_column(left) && is_vector_literal(vector) => Some(vector),
+        [vector, right] if is_vector_literal(vector) && is_column(right) => Some(vector),
         _ => None,
     }
 }
 
+/// Replaces each parameter with a hole, in one pass of the statement.
+///
 /// A literal of a select target is not a parameter: an output column without an alias is named
 /// after the text of its expression.
-#[derive(Default, Visitor)]
-#[visitor(Expr(enter), SelectTarget)]
-struct ParamFinder {
-    select_targets: usize,
-    found: bool,
-}
-
-impl ParamFinder {
-    fn enter_select_target(&mut self, _target: &SelectTarget) {
-        self.select_targets += 1;
-    }
-
-    fn exit_select_target(&mut self, _target: &SelectTarget) {
-        self.select_targets -= 1;
-    }
-
-    fn enter_expr(&mut self, expr: &Expr) {
-        self.found |= self.select_targets == 0 && !params_of(expr).is_empty();
-    }
-}
-
-/// Replaces each parameter with a hole.
 #[derive(Default, VisitorMut)]
 #[visitor(Expr(enter), SelectTarget)]
 struct ParamExtractor {
     select_targets: usize,
+    // The parameters, and whether each is a query vector.
     exprs: Vec<(Expr, bool)>,
+    // The holes of the parameters met: an expression is entered before its children, so the
+    // hole a parameter left is met after it. Any other one is a hole of the statement.
+    holes: usize,
+    // The statement has a hole or a placeholder of its own.
+    unsupported: bool,
 }
 
 impl ParamExtractor {
@@ -374,37 +313,21 @@ impl ParamExtractor {
     }
 
     fn enter_expr(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Hole { name, .. } if name == PARAM_HOLE => self.holes += 1,
+            Expr::Hole { .. } | Expr::Placeholder { .. } => self.unsupported = true,
+            _ => {}
+        }
         if self.select_targets > 0 {
             return;
         }
-        for slot in params_of(expr) {
-            let Some(param) = slot.child_mut(expr) else {
-                continue;
-            };
+        for (param, is_query_vector) in params_of(expr) {
             let span = param.span();
             let param = std::mem::replace(param, Expr::Hole {
                 span,
                 name: PARAM_HOLE.to_string(),
             });
-            self.exprs.push((param, slot.is_query_vector()));
-        }
-    }
-}
-
-/// Counts the holes of the parameters, and finds any other hole.
-#[derive(Default, Visitor)]
-#[visitor(Expr(enter))]
-struct KeyStmtChecker {
-    holes: usize,
-    unsupported: bool,
-}
-
-impl KeyStmtChecker {
-    fn enter_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Hole { name, .. } if name == PARAM_HOLE => self.holes += 1,
-            Expr::Hole { .. } | Expr::Placeholder { .. } => self.unsupported = true,
-            _ => {}
+            self.exprs.push((param, is_query_vector));
         }
     }
 }
@@ -490,20 +413,29 @@ pub(crate) fn replaceable_in(plan: &Plan, params: &[Param], func_ctx: &FunctionC
     let mut replacer = ParamReplacer::new(params, params, func_ctx, true);
     replacer
         .replace_expr(planned.expr())
-        .is_ok_and(|_| !replacer.unsupported && replacer.counts.iter().all(|count| *count > 0))
+        .is_ok_and(|_| !replacer.counts.contains(&0))
 }
 
-/// The plan `expr` of the values `from`, with them replaced by `to`; `None` if one of `to` does not
-/// convert to the type of its constant. The plan must be one `from` is [`replaceable_in`].
+/// The plan `expr` of the values `from`, with them replaced by `to`; `None` if `to` are not
+/// literals of the same types, or if one does not convert to the type of its constant. The plan
+/// must be one `from` is [`replaceable_in`].
 pub(crate) fn replace_params(
     expr: &PExpr,
     from: &[Param],
     to: &[Param],
     func_ctx: &FunctionContext,
 ) -> Option<PExpr> {
+    if from.len() != to.len()
+        || from
+            .iter()
+            .zip(to)
+            .any(|(from, to)| from.data_type != to.data_type)
+    {
+        return None;
+    }
     let mut replacer = ParamReplacer::new(from, to, func_ctx, false);
     let replaced = replacer.replace_expr(expr).ok()?;
-    if replacer.unsupported || replacer.counts.contains(&0) {
+    if replacer.counts.contains(&0) {
         return None;
     }
     Some(replaced.unwrap_or_else(|| expr.clone()))
@@ -518,8 +450,8 @@ struct ParamReplacer<'a> {
     func_ctx: &'a FunctionContext,
     /// Checks that `from` are replaceable, see [`replaceable_in`].
     verify: bool,
+    /// How many constants of each parameter are replaced.
     counts: Vec<usize>,
-    unsupported: bool,
 }
 
 impl<'a> ParamReplacer<'a> {
@@ -535,19 +467,23 @@ impl<'a> ParamReplacer<'a> {
             func_ctx,
             verify,
             counts: vec![0; from.len()],
-            unsupported: from.len() != to.len()
-                || from
-                    .iter()
-                    .zip(to)
-                    .any(|(from, to)| from.data_type != to.data_type),
         }
     }
 
-    fn param_of(&self, span: Span) -> Option<usize> {
-        let span = span?;
+    /// The parameter a constant of `span` is bound from.
+    fn param_of(&self, span: Range) -> Option<usize> {
         self.from
             .iter()
-            .position(|param| param.span == span || param.inner_span == Some(span))
+            .position(|param| param.spans().any(|param_span| param_span == span))
+    }
+
+    /// Whether `plan`, printed, holds a constant of a parameter.
+    fn prints_param(&self, plan: &PhysicalRelOperator) -> bool {
+        let plan = format!("{plan:?}");
+        self.from
+            .iter()
+            .flat_map(Param::spans)
+            .any(|span| plan.contains(&format!("{:?}", Some(span))))
     }
 
     /// The expression with the parameters replaced; `None` when it holds none.
@@ -584,39 +520,50 @@ impl<'a> ParamReplacer<'a> {
         &mut self,
         plan: &PhysicalRelOperator,
     ) -> Result<Option<PhysicalRelOperator>, Unsupported> {
-        let before = self.counts.iter().sum::<usize>();
-        let plan = match plan {
-            PhysicalRelOperator::Scan(scan) => {
-                let mut scan = scan.clone();
-                self.replace_scan(&mut scan)?;
-                PhysicalRelOperator::Scan(scan)
+        let replaced = match plan {
+            PhysicalRelOperator::Scan(_)
+            | PhysicalRelOperator::EvalScalar(_)
+            | PhysicalRelOperator::Filter(_)
+            | PhysicalRelOperator::Aggregate(_)
+            | PhysicalRelOperator::Exchange(_) => true,
+            PhysicalRelOperator::Join(join) => join.spatial_join.is_none(),
+            _ => false,
+        };
+        if !replaced {
+            // The operator is kept as it is, so it must hold no parameter. These hold no
+            // constant.
+            let holds_no_constant = match plan {
+                PhysicalRelOperator::Sort(sort) => sort.window_partition.is_none(),
+                PhysicalRelOperator::Limit(_) | PhysicalRelOperator::TopN(_) => true,
+                _ => false,
+            };
+            if self.verify && !holds_no_constant && self.prints_param(plan) {
+                return Err(Unsupported);
             }
+            return Ok(None);
+        }
+
+        let before = self.counts.iter().sum::<usize>();
+        let mut plan = plan.clone();
+        match &mut plan {
+            PhysicalRelOperator::Scan(scan) => self.replace_scan(scan)?,
             PhysicalRelOperator::EvalScalar(eval) => {
-                let mut eval = eval.clone();
                 for item in &mut eval.items {
                     self.replace_scalar(&mut item.scalar)?;
                 }
-                PhysicalRelOperator::EvalScalar(eval)
             }
-            PhysicalRelOperator::Filter(filter) => {
-                let mut filter = filter.clone();
-                self.replace_scalars(&mut filter.predicates)?;
-                PhysicalRelOperator::Filter(filter)
-            }
+            PhysicalRelOperator::Filter(filter) => self.replace_scalars(&mut filter.predicates)?,
             PhysicalRelOperator::Aggregate(aggregate) => {
-                let mut aggregate = aggregate.clone();
+                let aggregate = &mut aggregate.aggregate;
                 for item in aggregate
-                    .aggregate
                     .group_items
                     .iter_mut()
-                    .chain(aggregate.aggregate.aggregate_functions.iter_mut())
+                    .chain(aggregate.aggregate_functions.iter_mut())
                 {
                     self.replace_scalar(&mut item.scalar)?;
                 }
-                PhysicalRelOperator::Aggregate(aggregate)
             }
-            PhysicalRelOperator::Join(join) if join.spatial_join.is_none() => {
-                let mut join = join.clone();
+            PhysicalRelOperator::Join(join) => {
                 for condition in &mut join.equi_conditions {
                     self.replace_scalar(&mut condition.left)?;
                     self.replace_scalar(&mut condition.right)?;
@@ -626,34 +573,12 @@ impl<'a> ParamReplacer<'a> {
                     self.replace_scalar(&mut filter.probe_key)?;
                     self.replace_scalar(&mut filter.build_key)?;
                 }
-                PhysicalRelOperator::Join(join)
             }
-            PhysicalRelOperator::Exchange(exchange) => {
-                let mut exchange = exchange.clone();
-                if let Exchange::NodeToNodeHash(keys) | Exchange::GlobalHash(keys) = &mut exchange {
-                    self.replace_scalars(keys)?;
-                }
-                PhysicalRelOperator::Exchange(exchange)
-            }
-            PhysicalRelOperator::Sort(sort) if sort.window_partition.is_none() => return Ok(None),
-            PhysicalRelOperator::Limit(_) | PhysicalRelOperator::TopN(_) => return Ok(None),
-            plan => {
-                // Any other operator is kept as it is, so it must hold no parameter.
-                if self.verify {
-                    let plan = format!("{plan:?}");
-                    if self.from.iter().any(|param| {
-                        [Some(param.span), param.inner_span]
-                            .into_iter()
-                            .flatten()
-                            .any(|span| plan.contains(&format!("{:?}", Some(span))))
-                    }) {
-                        self.unsupported = true;
-                        return Err(Unsupported);
-                    }
-                }
-                return Ok(None);
-            }
-        };
+            PhysicalRelOperator::Exchange(
+                Exchange::NodeToNodeHash(keys) | Exchange::GlobalHash(keys),
+            ) => self.replace_scalars(keys)?,
+            _ => {}
+        }
         Ok((self.counts.iter().sum::<usize>() > before).then_some(plan))
     }
 
@@ -693,24 +618,12 @@ impl<'a> ParamReplacer<'a> {
     }
 
     fn replace_scalar(&mut self, scalar: &mut ScalarExpr) -> Result<(), Unsupported> {
-        match scalar {
-            ScalarExpr::ConstantExpr(constant) => {
-                let data_type = constant.value.as_ref().infer_data_type();
-                self.replace_constant(constant, &data_type)
-            }
-            ScalarExpr::TypedConstantExpr(constant, data_type) => {
-                let data_type = data_type.clone();
-                self.replace_constant(constant, &data_type)
-            }
-            scalar => {
-                let mut visitor = ScalarParamVisitor {
-                    replacer: self,
-                    result: Ok(()),
-                };
-                let _ = ScalarVisitorMut::visit(&mut visitor, scalar);
-                visitor.result
-            }
-        }
+        let mut visitor = ScalarParamVisitor {
+            replacer: self,
+            result: Ok(()),
+        };
+        let _ = ScalarVisitorMut::visit(&mut visitor, scalar);
+        visitor.result
     }
 
     fn replace_constant(
@@ -718,7 +631,7 @@ impl<'a> ParamReplacer<'a> {
         constant: &mut ConstantExpr,
         data_type: &DataType,
     ) -> Result<(), Unsupported> {
-        let Some(i) = self.param_of(constant.span) else {
+        let Some(i) = constant.span.and_then(|span| self.param_of(span)) else {
             return Ok(());
         };
         let (from, to) = (&self.from[i], &self.to[i]);
@@ -727,7 +640,6 @@ impl<'a> ParamReplacer<'a> {
                 || cast_value(self.func_ctx, &from.value, &from.data_type, data_type).as_ref()
                     != Some(&constant.value))
         {
-            self.unsupported = true;
             return Err(Unsupported);
         }
         constant.value =
@@ -737,7 +649,7 @@ impl<'a> ParamReplacer<'a> {
     }
 }
 
-/// Replaces the constants nested in a scalar expression.
+/// Replaces the constants of a scalar expression.
 struct ScalarParamVisitor<'r, 'a> {
     replacer: &'r mut ParamReplacer<'a>,
     result: Result<(), Unsupported>,
@@ -749,8 +661,14 @@ impl<'s> ScalarVisitorMut<'s> for ScalarParamVisitor<'_, '_> {
             return Ok(());
         }
         match expr {
-            ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(..) => {
-                self.result = self.replacer.replace_scalar(expr);
+            ScalarExpr::ConstantExpr(constant) => {
+                let data_type = constant.value.as_ref().infer_data_type();
+                self.result = self.replacer.replace_constant(constant, &data_type);
+                Ok(())
+            }
+            // Walking the expression would not give the type of the constant.
+            ScalarExpr::TypedConstantExpr(constant, data_type) => {
+                self.result = self.replacer.replace_constant(constant, data_type);
                 Ok(())
             }
             expr => crate::plans::walk_expr_mut(self, expr),
@@ -762,7 +680,6 @@ impl<'s> ScalarVisitorMut<'s> for ScalarParamVisitor<'_, '_> {
         _subquery: &'s mut SubqueryExpr,
     ) -> databend_common_exception::Result<()> {
         // A subquery is planned apart and its constants are not visited.
-        self.replacer.unsupported = true;
         self.result = Err(Unsupported);
         Ok(())
     }

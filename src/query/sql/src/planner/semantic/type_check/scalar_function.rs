@@ -246,7 +246,7 @@ where A: TypeCheckAdapter
         func_name: &str,
         args: Vec<BoundScalar>,
     ) -> Result<BoundScalar> {
-        if Self::is_vector_function(func_name) {
+        if super::vector::is_vector_distance_function(func_name) {
             let scalars = args
                 .iter()
                 .map(|arg| arg.scalar.clone())

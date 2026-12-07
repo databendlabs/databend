@@ -96,6 +96,7 @@ mod subquery;
 mod udf;
 mod variant;
 mod vector;
+pub(crate) use vector::is_vector_distance_function;
 mod window;
 
 #[derive(Clone, Copy)]
