@@ -25,10 +25,22 @@ use crate::runtime::memory::OutOfLimit;
 use crate::runtime::memory::stat_buffer_global::MEM_STAT_BUFFER_SIZE;
 
 #[thread_local]
-static mut MEM_STAT_BUFFER: MemStatBuffer = MemStatBuffer::empty(&GLOBAL_MEM_STAT);
+static mut MEM_STAT_BUFFER: MemStatBuffer = MemStatBuffer::new_untracked(&GLOBAL_MEM_STAT);
 
 /// Upper bound on thread-local recycled `Arc<MemStat>` strong references.
 const MAX_CACHED_REFS: usize = 4096;
+
+/// Lifecycle state governing whether this `MemStatBuffer` may retain `CachedStat`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferState {
+    /// Static thread-local buffer on a thread that has not initialized `ThreadTracker`;
+    /// never retains `Arc<MemStat>` because no exit destructor is registered.
+    Untracked,
+    /// Teardown is guaranteed (`ThreadTracker::drop` or stack `Drop`); caching is safe.
+    Active,
+    /// Thread exit teardown already ran; use direct relaxed atomic accounting only.
+    Destroyed,
+}
 
 /// Thread-local cache of the active query's `Arc<MemStat>` and recycled raw strong
 /// references (`Arc::into_raw`) returned by same-thread deallocations.
@@ -95,17 +107,34 @@ pub struct MemStatBuffer {
     // Whether to allow unlimited memory. Alloc memory will not panic if it is true.
     pub(crate) unlimited_flag: bool,
     pub(crate) global_mem_stat: &'static MemStat,
-    destroyed_thread_local_macro: bool,
+    state: BufferState,
 }
 
 impl MemStatBuffer {
+    const fn new_untracked(global_mem_stat: &'static MemStat) -> MemStatBuffer {
+        MemStatBuffer {
+            global_mem_stat,
+            cached: None,
+            memory_usage: 0,
+            unlimited_flag: false,
+            state: BufferState::Untracked,
+        }
+    }
+
     pub const fn empty(global_mem_stat: &'static MemStat) -> MemStatBuffer {
         MemStatBuffer {
             global_mem_stat,
             cached: None,
             memory_usage: 0,
             unlimited_flag: false,
-            destroyed_thread_local_macro: false,
+            state: BufferState::Active,
+        }
+    }
+
+    /// Marks this thread's buffer active once `ThreadTracker` teardown is registered.
+    pub(crate) fn activate(&mut self) {
+        if self.state == BufferState::Untracked {
+            self.state = BufferState::Active;
         }
     }
 
@@ -175,7 +204,7 @@ impl MemStatBuffer {
     /// (or `acquire_raw_ref`) whose strong reference ownership is transferred here.
     #[inline(always)]
     pub unsafe fn dealloc_raw(&mut self, mem_stat_address: usize, memory_usage: i64) {
-        if !self.destroyed_thread_local_macro
+        if self.state == BufferState::Active
             && let Some(cached) = self.cached.as_mut()
             && cached.try_return_raw_ref(mem_stat_address)
         {
@@ -210,12 +239,31 @@ impl MemStatBuffer {
     }
 
     pub fn alloc(&mut self, mem_stat: &Arc<MemStat>, usage: i64) -> Result<(), AllocError> {
-        if self.destroyed_thread_local_macro {
-            let used = mem_stat.used.fetch_add(usage, Ordering::Relaxed);
-            mem_stat
-                .peak_used
-                .fetch_max(used + usage, Ordering::Relaxed);
-            return Ok(());
+        match self.state {
+            BufferState::Destroyed => {
+                let used = mem_stat.used.fetch_add(usage, Ordering::Relaxed);
+                mem_stat
+                    .peak_used
+                    .fetch_max(used + usage, Ordering::Relaxed);
+                return Ok(());
+            }
+            BufferState::Untracked => {
+                let res = if !std::thread::panicking() && !self.unlimited_flag {
+                    mem_stat.record_memory::<true>(usage, usage)
+                } else {
+                    mem_stat.record_memory::<false>(usage, 0)
+                };
+                if let Err(out_of_limit) = res
+                    && !std::thread::panicking()
+                    && !self.unlimited_flag
+                {
+                    let _guard = LimitMemGuard::enter_unlimited();
+                    ThreadTracker::replace_error_message(Some(format!("{:?}", out_of_limit)));
+                    return Err(AllocError);
+                }
+                return Ok(());
+            }
+            BufferState::Active => {}
         }
 
         if !self.is_cached(mem_stat.id) {
@@ -251,12 +299,19 @@ impl MemStatBuffer {
     }
 
     pub fn force_alloc(&mut self, mem_stat: &Arc<MemStat>, memory_usage: i64) {
-        if self.destroyed_thread_local_macro {
-            let used = mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
-            mem_stat
-                .peak_used
-                .fetch_max(used + memory_usage, Ordering::Relaxed);
-            return;
+        match self.state {
+            BufferState::Destroyed => {
+                let used = mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
+                mem_stat
+                    .peak_used
+                    .fetch_max(used + memory_usage, Ordering::Relaxed);
+                return;
+            }
+            BufferState::Untracked => {
+                let _ = mem_stat.record_memory::<false>(memory_usage, memory_usage);
+                return;
+            }
+            BufferState::Active => {}
         }
 
         if !self.is_cached(mem_stat.id) {
@@ -273,9 +328,16 @@ impl MemStatBuffer {
     pub fn dealloc(&mut self, mem_stat: &Arc<MemStat>, memory_usage: i64) {
         let memory_usage = -memory_usage;
 
-        if self.destroyed_thread_local_macro {
-            mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
-            return;
+        match self.state {
+            BufferState::Destroyed => {
+                mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
+                return;
+            }
+            BufferState::Untracked => {
+                let _ = mem_stat.record_memory::<false>(memory_usage, memory_usage);
+                return;
+            }
+            BufferState::Active => {}
         }
 
         debug_assert_eq!(
@@ -317,7 +379,7 @@ impl MemStatBuffer {
     pub fn mark_destroyed(&mut self) {
         let _guard = LimitMemGuard::enter_unlimited();
 
-        self.destroyed_thread_local_macro = true;
+        self.state = BufferState::Destroyed;
         let _ = self.flush::<false>(0);
     }
 }
@@ -777,5 +839,39 @@ mod tests {
         assert_eq!(Arc::strong_count(&mem_stat), 1);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_dealloc_only_plain_thread_does_not_retain_mem_stat() {
+        static TEST_GLOBAL: MemStat = MemStat::global(&GLOBAL_QUERIES_MANAGER);
+
+        let mem_stat = MemStat::create_child(
+            Some(String::from("plain_dealloc_thread")),
+            0,
+            ParentMemStat::StaticRef(&TEST_GLOBAL),
+        );
+        // Simulate tracked allocations totaling > MEM_STAT_BUFFER_SIZE (4 MiB) handed off
+        // to a plain OS thread that never initializes `ThreadTracker` and never calls `flush`.
+        let chunks = 6usize;
+        let chunk_size = 1024 * 1024i64;
+        mem_stat
+            .used
+            .fetch_add(chunks as i64 * chunk_size, Ordering::Relaxed);
+        let raws: Vec<usize> = (0..chunks)
+            .map(|_| Arc::into_raw(mem_stat.clone()) as usize)
+            .collect();
+        assert_eq!(Arc::strong_count(&mem_stat), 1 + chunks);
+
+        std::thread::spawn(move || {
+            for raw in raws {
+                unsafe { MemStatBuffer::current().dealloc_raw(raw, chunk_size) };
+            }
+            // Intentionally exit without calling `flush()` or `ThreadTracker`.
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(Arc::strong_count(&mem_stat), 1);
+        assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
     }
 }

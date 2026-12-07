@@ -67,16 +67,6 @@ fn string_columns(table_schema: &TableSchema) -> HashSet<ColumnId> {
         .collect()
 }
 
-/// The column ids of the `Variant` and `Nullable(Variant)` leaf columns of `table_schema`.
-fn variant_columns(table_schema: &TableSchema) -> HashSet<ColumnId> {
-    table_schema
-        .leaf_fields()
-        .into_iter()
-        .filter(|field| field.data_type().remove_nullable() == TableDataType::Variant)
-        .map(|field| field.column_id())
-        .collect()
-}
-
 /// Parquet page size hard limit (~2GB). Arrow-rs 56.2.0+ errors if exceeded.
 pub(crate) const PARQUET_PAGE_SIZE_HARD_LIMIT: usize = i32::MAX as usize - (1 << 20);
 
@@ -202,11 +192,14 @@ pub fn build_parquet_writer_properties(
             .set_writer_version(WriterVersion::PARQUET_2_0)
             .set_dictionary_enabled(true)
             .set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT);
-        let variant_cols = variant_columns(table_schema);
-        for (column_id, components) in table_schema_arrow_leaf_paths(table_schema) {
-            if variant_cols.contains(&column_id) {
-                builder =
-                    builder.set_column_dictionary_enabled(ColumnPath::from(components), false);
+        let arrow_schema: arrow_schema::Schema = table_schema.into();
+        if let Ok(pq_schema) = parquet::arrow::arrow_to_parquet_schema(&arrow_schema) {
+            let leaf_fields = table_schema.leaf_fields();
+            debug_assert_eq!(leaf_fields.len(), pq_schema.num_columns());
+            for (field, col_desc) in leaf_fields.into_iter().zip(pq_schema.columns()) {
+                if field.data_type().remove_nullable() == TableDataType::Variant {
+                    builder = builder.set_column_dictionary_enabled(col_desc.path().clone(), false);
+                }
             }
         }
         if let Some(cols_stats) = cols_stats {
@@ -457,5 +450,66 @@ mod tests {
                 "dictionary must remain disabled when enable_dictionary is false",
             );
         }
+    }
+
+    #[test]
+    fn test_array_variant_disables_dictionary_in_written_parquet() {
+        use databend_common_column::buffer::Buffer;
+        use databend_common_expression::Column;
+        use databend_common_expression::DataType;
+        use databend_common_expression::Value;
+        use databend_common_expression::types::AnyType;
+        use databend_common_expression::types::ArrayColumn;
+        use databend_common_expression::types::BinaryColumnBuilder;
+        use databend_common_expression::types::variant::JSONB_NULL;
+
+        let schema = TableSchema::new(vec![
+            TableField::new(
+                "arr_v",
+                TableDataType::Array(Box::new(TableDataType::Variant)),
+            ),
+            TableField::new("ctrl", TableDataType::String),
+        ]);
+
+        let rows = 128usize;
+        let mut vb = BinaryColumnBuilder::with_capacity(rows, rows * JSONB_NULL.len());
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.push(0u64);
+        for i in 0..rows {
+            vb.put_slice(JSONB_NULL);
+            vb.commit_row();
+            offsets.push((i + 1) as u64);
+        }
+        let arr_col = Column::Array(Box::new(ArrayColumn::<AnyType>::new(
+            Column::Variant(vb.build()),
+            Buffer::from(offsets),
+        )));
+        let ctrl_col = StringType::from_data(vec!["repeated"; rows]);
+
+        let block = DataBlock::new(
+            vec![
+                BlockEntry {
+                    data_type: DataType::Array(Box::new(DataType::Variant)),
+                    value: Value::Column(arr_col),
+                },
+                BlockEntry::from(ctrl_col),
+            ],
+            rows,
+        );
+
+        let parquet =
+            blocks_to_parquet(&schema, vec![block], TableCompression::Zstd, true, None).unwrap();
+        let file = bytes::Bytes::from(parquet.payload.concat());
+        let reader = parquet::file::serialized_reader::SerializedFileReader::new(file).unwrap();
+        let rg = reader.metadata().row_group(0);
+
+        assert!(
+            rg.column(0).dictionary_page_offset().is_none(),
+            "ARRAY(VARIANT) leaf chunk should not have a dictionary page"
+        );
+        assert!(
+            rg.column(1).dictionary_page_offset().is_some(),
+            "low-cardinality control String column should still have a dictionary page"
+        );
     }
 }

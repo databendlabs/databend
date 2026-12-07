@@ -434,6 +434,9 @@ impl Drop for ThreadTracker {
 /// A MemStat might receive memory stat from more than one ThreadTracker.
 impl ThreadTracker {
     pub(crate) fn empty() -> Self {
+        // `TRACKER` TLS initialization registers `ThreadTracker::drop`, which calls
+        // `MemStatBuffer::mark_destroyed` on thread exit, so thread-local caching is safe.
+        MemStatBuffer::current().activate();
         Self {
             out_of_limit_desc: None,
             payload: Arc::new(TrackingPayload {
