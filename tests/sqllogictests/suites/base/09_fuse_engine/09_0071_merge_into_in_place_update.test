@@ -317,20 +317,109 @@ SELECT count(DISTINCT _block_name) FROM j
 ----
 2
 
-## Change tracking:
+## Change tracking: the stream columns of each row are those of the RowFetch-based path.
 statement ok
-CREATE OR REPLACE TABLE ct(id INT, v INT) CHANGE_TRACKING = true
+set enable_mutation_in_place_update = 1
 
 statement ok
-INSERT INTO ct VALUES (1, 1), (2, 2)
+CREATE OR REPLACE TABLE ct1(id INT, v INT) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct1 VALUES (1, 1), (2, 2), (3, 3)
+
+statement ok
+INSERT INTO ct1 VALUES (4, 4), (5, 5)
 
 query I
-MERGE INTO ct USING (SELECT 1 AS id) s ON ct.id = s.id WHEN MATCHED THEN UPDATE SET ct.v = 10
+MERGE INTO ct1 USING (SELECT number + 1 AS id FROM numbers(5) WHERE number IN (0, 3)) s ON ct1.id = s.id WHEN MATCHED THEN UPDATE SET ct1.v = ct1.v * 10
+----
+2
+
+query III
+MERGE INTO ct1 USING (SELECT 2 AS id UNION ALL SELECT 5 UNION ALL SELECT 6) s ON ct1.id = s.id WHEN MATCHED AND s.id = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET ct1.v = 50 WHEN NOT MATCHED THEN INSERT VALUES (s.id, 6)
+----
+1 1 1
+
+query IIIB
+SELECT min(id), max(id), count(*), any(_origin_version IS NULL) FROM ct1 GROUP BY _origin_block_id ORDER BY min(id)
+----
+1 3 2 0
+4 5 2 0
+6 6 1 1
+
+query III
+SELECT id, v, _origin_block_row_num FROM ct1 ORDER BY id
+----
+1 10 0
+3 3 2
+4 40 0
+5 50 1
+6 6 NULL
+
+query I
+SELECT count(DISTINCT _origin_version) FROM ct1
 ----
 1
 
+statement ok
+set enable_mutation_in_place_update = 0
+
+statement ok
+CREATE OR REPLACE TABLE ct0(id INT, v INT) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct0 VALUES (1, 1), (2, 2), (3, 3)
+
+statement ok
+INSERT INTO ct0 VALUES (4, 4), (5, 5)
+
 query I
-SELECT count(DISTINCT _block_name) FROM ct
+MERGE INTO ct0 USING (SELECT number + 1 AS id FROM numbers(5) WHERE number IN (0, 3)) s ON ct0.id = s.id WHEN MATCHED THEN UPDATE SET ct0.v = ct0.v * 10
+----
+2
+
+query III
+MERGE INTO ct0 USING (SELECT 2 AS id UNION ALL SELECT 5 UNION ALL SELECT 6) s ON ct0.id = s.id WHEN MATCHED AND s.id = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET ct0.v = 50 WHEN NOT MATCHED THEN INSERT VALUES (s.id, 6)
+----
+1 1 1
+
+query IIIB
+SELECT min(id), max(id), count(*), any(_origin_version IS NULL) FROM ct0 GROUP BY _origin_block_id ORDER BY min(id)
+----
+1 3 2 0
+4 5 2 0
+6 6 1 1
+
+query III
+SELECT id, v, _origin_block_row_num FROM ct0 ORDER BY id
+----
+1 10 0
+3 3 2
+4 40 0
+5 50 1
+6 6 NULL
+
+query I
+SELECT count(DISTINCT _origin_version) FROM ct0
+----
+1
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+## A clause that reads a stream column keeps the RowFetch-based path.
+query I
+MERGE INTO ct1 USING (SELECT 3 AS id) s ON ct1.id = s.id WHEN MATCHED THEN UPDATE SET ct1.v = ct1._origin_block_row_num
+----
+1
+
+query II
+SELECT id, v FROM ct1 WHERE id = 3
+----
+3 2
+
+query I
+SELECT count(DISTINCT _block_name) FROM ct1 WHERE id IN (1, 3)
 ----
 2
 

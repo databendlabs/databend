@@ -158,13 +158,6 @@ impl Binder {
             || table.engine() != FUSE_ENGINE
             || table.is_column_oriented()
             || virtual_column
-            // Not yet supported.
-            || table.change_tracking_enabled()
-            || table
-                .schema()
-                .fields()
-                .iter()
-                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))))
         {
             return Ok(None);
         }
@@ -198,6 +191,15 @@ impl Binder {
                 expr.collect_used_columns(&mut used_columns);
             }
             update_set.extend(update_list.map(|(field, _)| *field));
+        }
+        // `UPDATE *` numbers its fields without the computed ones; on a table with computed
+        // columns its fields may name a computed column.
+        let schema_with_stream = table.schema_with_stream();
+        if update_set
+            .iter()
+            .any(|field| schema_with_stream.field(*field).computed_expr().is_some())
+        {
+            return Ok(None);
         }
         // The clauses read target columns from the stored block: only its stored, top-level
         // columns. A stream column read in a scan holds a value the scan fills in, not the
