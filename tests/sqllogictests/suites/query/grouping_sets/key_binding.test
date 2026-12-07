@@ -691,6 +691,20 @@ SELECT a AS k, grouping(k + 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
 statement error (?s)1006.*Arguments of grouping should be group by expressions
 SELECT a AS k, k AS m, grouping(m) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
 
+# grouping() takes only arguments. A call with parameters is the form bound
+# over the grouping id, which is not written.
+statement error (?s)1065.*grouping takes only arguments, without parameters or DISTINCT
+SELECT a, grouping(0)(a) FROM t GROUP BY ROLLUP(a)
+
+statement error (?s)1065.*grouping takes only arguments, without parameters or DISTINCT
+SELECT grouping(0)(a::UINT32) FROM t
+
+statement error (?s)1065.*grouping takes only arguments, without parameters or DISTINCT
+SELECT grouping('x')(a) FROM t
+
+statement error (?s)1065.*grouping takes only arguments, without parameters or DISTINCT
+SELECT a AS k, k AS m, grouping(DISTINCT m) FROM t GROUP BY ROLLUP(a)
+
 # grouping() works in QUALIFY and in window arguments. QUALIFY filters after
 # the window, which sees every row.
 query III rowsort
