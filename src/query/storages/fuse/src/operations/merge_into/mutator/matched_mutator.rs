@@ -69,11 +69,11 @@ use crate::operations::mutation::SegmentIndex;
 use crate::operations::read_block;
 
 pub(crate) struct AggregationContext {
-    write_settings: WriteSettings,
-    read_settings: ReadSettings,
+    pub(crate) write_settings: WriteSettings,
+    pub(crate) read_settings: ReadSettings,
     block_builder: BlockBuilder,
-    block_reader: Arc<BlockReader>,
-    stream_ctx: Option<StreamContext>,
+    pub(crate) block_reader: Arc<BlockReader>,
+    pub(crate) stream_ctx: Option<StreamContext>,
 }
 
 type UpdateOffset = HashSet<usize>;
@@ -281,11 +281,11 @@ impl PreparedMatchedMutation {
 }
 
 pub struct MatchedAggregatorConfig {
-    ctx: Arc<dyn TableContext>,
+    pub(crate) ctx: Arc<dyn TableContext>,
     file_owner: Arc<TableFileOwner>,
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
-    aggregation_ctx: Arc<AggregationContext>,
+    pub(crate) aggregation_ctx: Arc<AggregationContext>,
 }
 
 impl MatchedAggregatorConfig {
@@ -334,6 +334,16 @@ impl MatchedAggregatorConfig {
                 stream_ctx,
             }),
         })
+    }
+}
+
+impl MatchedAggregatorConfig {
+    pub(crate) async fn read_segment(&self, location: &Location) -> Result<SegmentInfo> {
+        let compact_segment_info = self
+            .segment_cache
+            .get_for_table(&self.file_owner, &self.segment_reader, location)
+            .await?;
+        compact_segment_info.try_into()
     }
 }
 
@@ -472,16 +482,7 @@ impl MatchedAggregator {
                         segment_idx
                     ))
                 })?;
-                let compact_segment_info = self
-                    .config
-                    .segment_cache
-                    .get_for_table(
-                        &self.config.file_owner,
-                        &self.config.segment_reader,
-                        location,
-                    )
-                    .await?;
-                entry.insert(compact_segment_info.try_into()?);
+                entry.insert(self.config.read_segment(location).await?);
             }
         }
 

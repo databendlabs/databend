@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod block_patch;
 mod delete_by_expr_mutator;
 mod matched_mutator;
 mod matched_ops;
@@ -19,6 +20,13 @@ mod merge_into_split_mutator;
 mod split_by_expr_mutator;
 mod update_by_expr_mutator;
 mod utils;
+pub(crate) use block_patch::BlockPatch;
+pub use block_patch::InPlaceUpdateSpec;
+pub(crate) use block_patch::MatchedRowGrouper;
+pub(crate) use block_patch::PatchSpec;
+pub(crate) use block_patch::PatchedBlock;
+pub(crate) use block_patch::split_runs;
+pub(crate) use block_patch::start_prefix;
 pub use delete_by_expr_mutator::DeleteByExprMutator;
 pub(crate) use matched_mutator::BatchCompletion;
 pub use matched_mutator::MatchedAggregator;
