@@ -1,0 +1,109 @@
+## EXPLAIN of MERGE INTO with enable_mutation_in_place_update = 1. The target scan reads only
+## the ON columns and _row_id; MutationInPlace replaces the RowFetch-based nodes.
+
+statement ok
+CREATE OR REPLACE DATABASE test_explain_in_place_update
+
+statement ok
+USE test_explain_in_place_update
+
+statement ok
+CREATE TABLE t(id INT, v INT NOT NULL, s STRING)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b')
+
+statement ok
+CREATE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (2, 200, 'update'), (3, 0, 'insert')
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+query T
+EXPLAIN MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'delete' THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v, src.op)
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.t
+    └── HashJoin
+        ├── output columns: [src.id (#0), src.v (#1), src.op (#2), t._row_id (#6)]
+        ├── join type: LEFT OUTER
+        ├── build keys: [t.id (#3)]
+        ├── probe keys: [src.id (#0)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── estimated rows: 2.00
+        ├── TableScan(Build)
+        │   ├── table: default.test_explain_in_place_update.t
+        │   ├── scan id: 1
+        │   ├── output columns: [id (#3), _row_id (#6)]
+        │   ├── read rows: 2
+        │   ├── read size: < 1 KiB
+        │   ├── partitions total: 1
+        │   ├── partitions scanned: 1
+        │   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+        │   ├── push downs: [filters: [], limit: NONE]
+        │   └── estimated rows: 2.00
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.src
+            ├── scan id: 0
+            ├── output columns: [id (#0), v (#1), op (#2)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            └── estimated rows: 2.00
+
+## A SET of a cluster key column keeps the RowFetch-based path.
+statement ok
+CREATE TABLE c(id INT, v INT) CLUSTER BY (id)
+
+statement ok
+INSERT INTO c VALUES (1, 1), (2, 2)
+
+query T
+EXPLAIN MERGE INTO c USING (SELECT 1 AS id) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET c.id = 3
+----
+CommitSink
+└── DataMutation
+    ├── target table: default.test_explain_in_place_update.c
+    └── MutationManipulate
+        ├── matched update: [condition: None, update set id = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), 3, c.id (#1))]
+        └── RowFetch
+            ├── output columns: [c.id (#1), c._row_id (#3), id (#0), c.v (#2)]
+            ├── columns to fetch: [v]
+            └── HashJoin
+                ├── output columns: [c.id (#1), c._row_id (#3), id (#0)]
+                ├── join type: INNER
+                ├── build keys: [CAST(s.id (#0) AS Int32 NULL)]
+                ├── probe keys: [c.id (#1)]
+                ├── keys is null equal: [false]
+                ├── filters: []
+                ├── build join filters:
+                │   └── filter id:0, build key:CAST(s.id (#0) AS Int32 NULL), probe targets:[c.id (#1)@scan0], filter type:bloom,inlist,min_max
+                ├── estimated rows: 1.00
+                ├── EvalScalar(Build)
+                │   ├── output columns: [id (#0)]
+                │   ├── expressions: [1]
+                │   ├── estimated rows: 1.00
+                │   └── DummyTableScan
+                └── TableScan(Probe)
+                    ├── table: default.test_explain_in_place_update.c
+                    ├── scan id: 0
+                    ├── output columns: [id (#1), _row_id (#3)]
+                    ├── read rows: 2
+                    ├── read size: < 1 KiB
+                    ├── partitions total: 1
+                    ├── partitions scanned: 1
+                    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                    ├── push downs: [filters: [], limit: NONE]
+                    ├── apply join filters: [#0]
+                    └── estimated rows: 2.00
+
+statement ok
+DROP DATABASE test_explain_in_place_update

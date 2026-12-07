@@ -37,6 +37,7 @@ use crate::ScalarBinder;
 use crate::ScalarExpr;
 use crate::Symbol;
 use crate::binder::Binder;
+use crate::binder::bind_mutation::in_place_update::reset_target_scan;
 use crate::binder::bind_mutation::mutation_expression::MutationExpression;
 use crate::binder::bind_mutation::mutation_expression::MutationExpressionBindResult;
 use crate::binder::util::TableIdentifier;
@@ -281,6 +282,25 @@ impl Binder {
         input = self.add_bound_columns_into_expr(&mut bind_context, input)?;
         required_columns.extend(bind_context.bound_internal_columns.values().copied());
 
+        let in_place = self.decide_in_place_update(
+            &table,
+            &bind_context,
+            &mutation_type,
+            &mutation_strategy,
+            target_table_index,
+            target_table_row_id_index,
+            &matched_evaluators,
+        )?;
+        if in_place.is_some() {
+            // The matched clauses read target columns from the target blocks, not the input.
+            input = reset_target_scan(&input, target_table_index);
+            let metadata = self.metadata.read();
+            required_columns.retain(|column| {
+                *column == target_table_row_id_index
+                    || metadata.column(*column).table_index() != Some(target_table_index)
+            });
+        }
+
         let mutation = crate::plans::Mutation {
             catalog_name,
             database_name,
@@ -305,7 +325,7 @@ impl Binder {
             direct_filter: vec![],
             truncate_table: false,
             expected_ttl,
-            in_place: None,
+            in_place,
         };
 
         if mutation_strategy == MutationStrategy::NotMatchedOnly && !insert_only(&mutation) {

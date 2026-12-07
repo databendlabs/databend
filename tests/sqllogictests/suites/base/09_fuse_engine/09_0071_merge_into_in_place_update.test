@@ -1,0 +1,338 @@
+## MERGE INTO with enable_mutation_in_place_update = 1: the matched rows are updated in
+## their block, and each matched block is read and written once. The results, the errors and
+## the affected row counts are those of the RowFetch-based path.
+
+statement ok
+CREATE OR REPLACE DATABASE test_in_place_update
+
+statement ok
+USE test_in_place_update
+
+## Keep the block layout each statement writes.
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE t(id INT, v INT NOT NULL, s STRING)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
+
+statement ok
+INSERT INTO t VALUES (4, 40, 'd'), (5, 50, 'e')
+
+statement ok
+CREATE TABLE blocks_before AS SELECT DISTINCT _block_name AS name FROM t
+
+statement ok
+CREATE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (2, 200, 'update'), (4, 0, 'skip')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'update' THEN UPDATE SET t.v = src.v
+----
+1
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 10 a
+2 200 b
+3 30 c
+4 40 d
+5 50 e
+
+## The updated row stays in its block: no block is added.
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 't') LIMIT 1
+----
+2
+
+query I
+SELECT count(DISTINCT _block_name) FROM t WHERE id IN (1, 2, 3)
+----
+1
+
+## The block of 4 is matched, but no row of it changes: it is not rewritten.
+query I
+SELECT count(*) FROM t WHERE _block_name IN (SELECT name FROM blocks_before)
+----
+2
+
+## A target row that several source rows match, of which one satisfies a WHEN clause.
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (1, 100, 'update'), (1, 0, 'skip'), (1, 0, 'skip')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'update' THEN UPDATE SET t.v = src.v
+----
+1
+
+## Several source rows delete one target row: it is deleted once.
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (3, 0, 'delete'), (3, 0, 'delete'), (5, 0, 'delete')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'delete' THEN DELETE
+----
+2
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 100 a
+2 200 b
+4 40 d
+
+## Every row of the block of 4 is deleted: the block is removed.
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 't') LIMIT 1
+----
+2
+
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (4, 0, 'delete')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN DELETE
+----
+1
+
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 't') LIMIT 1
+----
+1
+
+## A target row updated twice, or updated and deleted through two WHEN clauses, fails with
+## 1135 and changes nothing.
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (1, 1, 'update'), (1, 2, 'update')
+
+statement error 1135
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v
+
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (2, 1, 'update'), (2, 0, 'delete')
+
+statement error 1135
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'delete' THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = src.v
+
+statement error 1135
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'update' THEN UPDATE SET t.v = src.v WHEN MATCHED THEN DELETE
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 100 a
+2 200 b
+
+## MixedMatched: a NOT NULL target column becomes nullable in the join; the update casts it
+## back. A NULL assigned to it fails as in the RowFetch-based path.
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (1, 11, 'update'), (2, 0, 'delete'), (6, 60, 'insert')
+
+query III
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'delete' THEN DELETE WHEN MATCHED THEN UPDATE SET t.s = 'u' WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v, src.op)
+----
+1 1 1
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 100 u
+6 60 insert
+
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (1, NULL, 'update')
+
+statement error 1006
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, 0, src.op)
+
+statement error 1006
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+statement error 1006
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, 0, src.op)
+
+statement error 1006
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+## UPDATE * and a SET over target columns; enable_merge_into_row_fetch does not matter.
+statement ok
+set enable_merge_into_row_fetch = 0
+
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, s STRING)
+
+statement ok
+INSERT INTO src VALUES (1, 1000, 'star'), (6, 6000, 'star')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE *
+----
+2
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 1000 star
+6 6000 star
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND t.v > 1000 THEN UPDATE SET t.v = t.v + 1, t.s = concat(t.s, src.s)
+----
+1
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 1000 star
+6 6001 starstar
+
+statement ok
+set enable_merge_into_row_fetch = 1
+
+## Cases that keep the RowFetch-based path, where the updated row moves to a new block.
+## A SET of a cluster key column:
+statement ok
+CREATE OR REPLACE TABLE c(id INT, v INT) CLUSTER BY (id)
+
+statement ok
+INSERT INTO c VALUES (1, 1), (2, 2), (4, 4)
+
+query I
+MERGE INTO c USING (SELECT 1 AS id) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET c.id = 3
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM c
+----
+2
+
+## A SET of a column the cluster key does not use stays in place.
+query I
+MERGE INTO c USING (SELECT 2 AS id) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET c.v = 20
+----
+1
+
+query II
+SELECT id, v FROM c ORDER BY id
+----
+2 20
+3 1
+4 4
+
+query I
+SELECT count(DISTINCT _block_name) FROM c
+----
+2
+
+## A SET of a PARTITION BY column:
+statement ok
+CREATE OR REPLACE TABLE p(id INT, v INT) PARTITION BY (v)
+
+statement ok
+INSERT INTO p VALUES (1, 1), (2, 1)
+
+query I
+MERGE INTO p USING (SELECT 1 AS id) s ON p.id = s.id WHEN MATCHED THEN UPDATE SET p.v = 2
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM p
+----
+2
+
+## A clause that reads a target internal column other than _row_id:
+statement ok
+CREATE OR REPLACE TABLE i(id INT, s STRING)
+
+statement ok
+INSERT INTO i VALUES (1, 'a'), (2, 'b')
+
+query I
+MERGE INTO i USING (SELECT 1 AS id) s ON i.id = s.id WHEN MATCHED THEN UPDATE SET i.s = i._block_name
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM i
+----
+2
+
+## Virtual columns:
+statement ok
+CREATE OR REPLACE TABLE j(id INT, v VARIANT) ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO j VALUES (1, '{"a": 1}'), (2, '{"a": 2}')
+
+query I
+MERGE INTO j USING (SELECT 1 AS id) s ON j.id = s.id WHEN MATCHED THEN UPDATE SET j.v = '{"a": 10}'
+----
+1
+
+query IT
+SELECT id, v['a'] FROM j ORDER BY id
+----
+1 10
+2 2
+
+query I
+SELECT count(DISTINCT _block_name) FROM j
+----
+2
+
+## Change tracking:
+statement ok
+CREATE OR REPLACE TABLE ct(id INT, v INT) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct VALUES (1, 1), (2, 2)
+
+query I
+MERGE INTO ct USING (SELECT 1 AS id) s ON ct.id = s.id WHEN MATCHED THEN UPDATE SET ct.v = 10
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM ct
+----
+2
+
+statement ok
+DROP DATABASE test_in_place_update

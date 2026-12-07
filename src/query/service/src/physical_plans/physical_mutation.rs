@@ -602,6 +602,19 @@ impl PhysicalPlanBuilder {
             return Ok(plan);
         }
 
+        if let Some(in_place) = &mutation.in_place {
+            return self.build_mutation_in_place(
+                plan,
+                mutation,
+                in_place,
+                table.as_ref(),
+                mutation_input_schema,
+                mutation_build_info,
+                target_database,
+                &target_table_name,
+            );
+        }
+
         let is_not_matched_only = matches!(strategy, MutationStrategy::NotMatchedOnly);
         let row_id_offset = if !is_not_matched_only {
             mutation_input_schema.index_of(&row_id_index.to_string())?
@@ -843,7 +856,7 @@ impl PhysicalPlanBuilder {
         Ok(physical_plan)
     }
 
-    fn scalar_expr_to_remote_expr(
+    pub(crate) fn scalar_expr_to_remote_expr(
         &self,
         scalar_expr: &ScalarExpr,
         schema: DataSchemaRef,
