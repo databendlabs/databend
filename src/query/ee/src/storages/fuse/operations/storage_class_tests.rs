@@ -469,6 +469,41 @@ mod real_s3 {
         .await
     }
 
+    /// A dynamic table follows its own database, not its sources: it inherits the DB
+    /// class, an explicit option wins, and SET applies to objects of later refreshes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an explicitly configured real AWS S3 bucket"]
+    async fn dynamic_table_follows_own_database_class() -> anyhow::Result<()> {
+        run_case("dynamic", async |c| {
+            c.sql("SET experimental_s3_storage_class = 'standard'")
+                .await?;
+            c.sql(&format!(
+                "CREATE DATABASE source_db OPTIONS(DEFAULT_STORAGE_CONNECTION = 'storage_class_s3', DEFAULT_STORAGE_PATH = '{}', DEFAULT_S3_STORAGE_CLASS = 'standard')",
+                c.uri("source/")
+            ))
+            .await?;
+            c.sql("CREATE TABLE source_db.src(id INT)").await?;
+            c.sql("INSERT INTO source_db.src VALUES (1)").await?;
+            c.create_database(Some("intelligent_tiering")).await?;
+            c.sql("CREATE DYNAMIC TABLE storage_class.inherited AS SELECT id FROM source_db.src")
+                .await?;
+            c.probe("external/", "INTELLIGENT_TIERING").await?;
+            c.table("inherited", "external/", "INTELLIGENT_TIERING")
+                .await?;
+            c.sql("CREATE DYNAMIC TABLE storage_class.explicit S3_STORAGE_CLASS = 'standard' AS SELECT id FROM source_db.src")
+                .await?;
+            c.probe("external/", "STANDARD").await?;
+            c.table("explicit", "external/", "STANDARD").await?;
+            c.sql("ALTER TABLE storage_class.inherited SET OPTIONS(S3_STORAGE_CLASS = 'standard')")
+                .await?;
+            c.sql("INSERT INTO source_db.src VALUES (2)").await?;
+            c.sql("REFRESH DYNAMIC TABLE storage_class.inherited")
+                .await?;
+            c.table("inherited", "external/", "STANDARD").await
+        })
+        .await
+    }
+
     /// Without a DB/table override, IT session affects both probes, but neither the
     /// table option nor persisted storage parameters may capture that session choice.
     #[tokio::test(flavor = "multi_thread")]

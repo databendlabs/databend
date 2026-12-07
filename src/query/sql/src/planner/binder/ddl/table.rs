@@ -1007,49 +1007,22 @@ impl Binder {
         };
 
         // Construct a UriLocation from database defaults if table doesn't have explicit location
-        let uri_location_to_use: Option<UriLocation> = if uri_location.is_none()
-            && matches!(engine, Engine::Fuse)
-        {
-            if let Some(database_info) = fuse_database.as_ref() {
-                // Extract database-level default connection options
-                let default_connection_name =
-                    database_info.options().get(DEFAULT_STORAGE_CONNECTION);
-                let default_path = database_info.options().get(DEFAULT_STORAGE_PATH);
-
-                // If both database defaults exist, construct UriLocation
-                if let (Some(connection_name), Some(path)) = (default_connection_name, default_path)
-                {
-                    // Get the connection object to access its storage_params
-                    match stage_resolver.resolve_connection(connection_name).await {
-                        Ok(connection) => {
-                            // Construct UriLocation using the database defaults
-                            match UriLocation::from_uri(path.clone(), connection.storage_params) {
-                                Ok(uri) => Some(uri),
-                                Err(e) => {
-                                    return Err(ErrorCode::BadArguments(format!(
-                                        "Failed to parse database default storage path '{}': {}",
-                                        path, e
-                                    )));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return Err(ErrorCode::BadArguments(format!(
-                                "Database default connection '{}' does not exist: {}",
-                                connection_name, e
-                            )));
-                        }
+        let uri_location_to_use: Option<UriLocation> =
+            if uri_location.is_none() && matches!(engine, Engine::Fuse) {
+                match fuse_database.as_ref() {
+                    Some(database_info) => {
+                        Self::database_default_storage_location(
+                            &stage_resolver,
+                            database_info.options(),
+                        )
+                        .await?
                     }
-                } else {
-                    None
+                    None => None,
                 }
             } else {
-                None
-            }
-        } else {
-            // Use the provided uri_location by cloning it
-            uri_location.clone()
-        };
+                // Use the provided uri_location by cloning it
+                uri_location.clone()
+            };
 
         if catalog.support_partition() != (engine == Engine::Iceberg) {
             return Err(ErrorCode::TableEngineNotSupported(format!(
@@ -1132,39 +1105,10 @@ impl Binder {
         }
 
         let storage_params = match (uri_location_to_use.as_ref(), engine) {
-            (Some(uri), Engine::Fuse) => {
-                let mut uri = UriLocation {
-                    protocol: uri.protocol.clone(),
-                    name: uri.name.clone(),
-                    path: uri.path.clone(),
-                    connection: uri.connection.clone(),
-                };
-                let sp = stage_resolver
-                    .resolve_storage_params_from_uri(
-                        &mut uri,
-                        "when create TABLE with external location",
-                    )
-                    .await?;
-
-                // create a temporary op to check if params is correct
-                let op = init_operator_with_policy_scope(&sp, EndpointPolicyScope::External)?;
-                check_operator(&op, &sp).await?;
-
-                // Verify essential privileges.
-                // The permission check might fail for reasons other than the permissions themselves,
-                // such as network communication issues.
-                let storage_class = if is_temporary {
-                    S3StorageClass::Standard
-                } else if let Some(value) = options.get(OPT_KEY_S3_STORAGE_CLASS) {
-                    value
-                        .parse::<S3StorageClass>()
-                        .map_err(ErrorCode::TableOptionInvalid)?
-                } else {
-                    self.ctx.get_settings().get_s3_storage_class()?
-                };
-                verify_external_location_privileges(&sp, storage_class).await?;
-                Some(sp)
-            }
+            (Some(uri), Engine::Fuse) => Some(
+                self.resolve_external_storage_params(&stage_resolver, uri, &options, is_temporary)
+                    .await?,
+            ),
             (Some(uri), _) => Err(ErrorCode::BadArguments(format!(
                 "Incorrect CREATE query: CREATE TABLE with external location is only supported for FUSE engine, but got {:?} for {:?}",
                 engine, uri
@@ -1437,6 +1381,76 @@ impl Binder {
             index_user_dictionaries,
         };
         Ok(Plan::CreateTable(Box::new(plan)))
+    }
+
+    /// The external location a FUSE-backed table inherits from its database, if the
+    /// database has both a default storage connection and a default storage path.
+    pub(in crate::planner::binder) async fn database_default_storage_location(
+        stage_resolver: &StageResolver<Arc<dyn TableContext>>,
+        database_options: &BTreeMap<String, String>,
+    ) -> Result<Option<UriLocation>> {
+        let (Some(connection_name), Some(path)) = (
+            database_options.get(DEFAULT_STORAGE_CONNECTION),
+            database_options.get(DEFAULT_STORAGE_PATH),
+        ) else {
+            return Ok(None);
+        };
+        let connection = stage_resolver
+            .resolve_connection(connection_name)
+            .await
+            .map_err(|e| {
+                ErrorCode::BadArguments(format!(
+                    "Database default connection '{}' does not exist: {}",
+                    connection_name, e
+                ))
+            })?;
+        let uri = UriLocation::from_uri(path.clone(), connection.storage_params).map_err(|e| {
+            ErrorCode::BadArguments(format!(
+                "Failed to parse database default storage path '{}': {}",
+                path, e
+            ))
+        })?;
+        Ok(Some(uri))
+    }
+
+    /// Resolve an external FUSE-backed table location and verify access with the
+    /// storage class the table will write with. `options` must already contain any
+    /// class inherited from the database.
+    pub(in crate::planner::binder) async fn resolve_external_storage_params(
+        &self,
+        stage_resolver: &StageResolver<Arc<dyn TableContext>>,
+        uri: &UriLocation,
+        options: &BTreeMap<String, String>,
+        is_temporary: bool,
+    ) -> Result<StorageParams> {
+        let mut uri = UriLocation {
+            protocol: uri.protocol.clone(),
+            name: uri.name.clone(),
+            path: uri.path.clone(),
+            connection: uri.connection.clone(),
+        };
+        let sp = stage_resolver
+            .resolve_storage_params_from_uri(&mut uri, "when create TABLE with external location")
+            .await?;
+
+        // create a temporary op to check if params is correct
+        let op = init_operator_with_policy_scope(&sp, EndpointPolicyScope::External)?;
+        check_operator(&op, &sp).await?;
+
+        // Verify essential privileges.
+        // The permission check might fail for reasons other than the permissions themselves,
+        // such as network communication issues.
+        let storage_class = if is_temporary {
+            S3StorageClass::Standard
+        } else if let Some(value) = options.get(OPT_KEY_S3_STORAGE_CLASS) {
+            value
+                .parse::<S3StorageClass>()
+                .map_err(ErrorCode::TableOptionInvalid)?
+        } else {
+            self.ctx.get_settings().get_s3_storage_class()?
+        };
+        verify_external_location_privileges(&sp, storage_class).await?;
+        Ok(sp)
     }
 
     #[async_backtrace::framed]

@@ -1,0 +1,111 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+# A dynamic table stored at its database's default external location is vacuumed
+# there, both while it lives and after it is dropped.
+
+statement ok
+DROP DATABASE IF EXISTS vacuum_dt_ext
+
+statement ok
+DROP DATABASE IF EXISTS vacuum_dt_src
+
+statement ok
+CREATE OR REPLACE CONNECTION vacuum_dt_conn STORAGE_TYPE = 'fs'
+
+# The stage lists the dynamic table's storage root; clear what an earlier run left there.
+statement ok
+CREATE OR REPLACE STAGE vacuum_dt_stage URL = 'fs:///tmp/03_0025_vacuum_dt_ext/'
+
+statement ok
+REMOVE @vacuum_dt_stage
+
+statement ok
+CREATE DATABASE vacuum_dt_src
+
+statement ok
+CREATE TABLE vacuum_dt_src.src(c INT NOT NULL)
+
+statement ok
+INSERT INTO vacuum_dt_src.src VALUES (1), (2)
+
+statement ok
+CREATE DATABASE vacuum_dt_ext OPTIONS (
+    DEFAULT_STORAGE_CONNECTION = 'vacuum_dt_conn',
+    DEFAULT_STORAGE_PATH = 'fs:///tmp/03_0025_vacuum_dt_ext/'
+)
+
+statement ok
+SET data_retention_time_in_days = 0
+
+statement ok
+CREATE DYNAMIC TABLE vacuum_dt_ext.dt AS SELECT c FROM vacuum_dt_src.src
+
+statement ok
+INSERT INTO vacuum_dt_src.src VALUES (3)
+
+statement ok
+REFRESH DYNAMIC TABLE vacuum_dt_ext.dt
+
+# Both the initial creation and the refresh wrote a snapshot to the external location.
+query I
+SELECT count() FROM list_stage(location => '@vacuum_dt_stage') WHERE name LIKE '%/_ss/%'
+----
+2
+
+statement ok
+SELECT * FROM fuse_vacuum2('vacuum_dt_ext', 'dt')
+
+# Retention is zero, so only the latest snapshot survives, and it is still readable.
+query I
+SELECT count() FROM list_stage(location => '@vacuum_dt_stage') WHERE name LIKE '%/_ss/%'
+----
+1
+
+query I
+SELECT c FROM vacuum_dt_ext.dt ORDER BY c
+----
+1
+2
+3
+
+statement ok
+DROP TABLE vacuum_dt_ext.dt
+
+statement ok
+VACUUM DROP TABLE FROM vacuum_dt_ext
+
+# Only the external location permission probe is left.
+query T
+SELECT name FROM list_stage(location => '@vacuum_dt_stage')
+----
+_v_d77aa11285c22e0e1d4593a035c98c0d
+
+statement ok
+UNSET data_retention_time_in_days
+
+statement ok
+DROP DATABASE vacuum_dt_ext
+
+statement ok
+DROP DATABASE vacuum_dt_src
+
+statement ok
+REMOVE @vacuum_dt_stage
+
+statement ok
+DROP STAGE vacuum_dt_stage
+
+statement ok
+DROP CONNECTION vacuum_dt_conn
