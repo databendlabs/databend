@@ -22,7 +22,6 @@ use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnView;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::ArgType;
@@ -34,7 +33,6 @@ use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::DecimalType;
 use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::NumberDataType;
-use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::ValueType;
@@ -164,30 +162,35 @@ where
     }
 
     fn serialize(
-        &self,
+        states: AggregateStateSet<'_>,
         builders: &mut [ColumnBuilder],
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
         let (sum_builders, count_builders) = builders.split_at_mut(1);
         let mut sum_builder = S::downcast_builder(&mut sum_builders[0]);
-        sum_builder.push_item(S::to_scalar_ref(&self.value));
-        count_builders[0].push(ScalarRef::Number(NumberScalar::UInt64(self.count)));
-        Ok(())
+        let mut count_builder = UInt64Type::downcast_builder(&mut count_builders[0]);
+        states.for_each_state::<Self>(None, |state| {
+            sum_builder.push_item(S::to_scalar_ref(&state.value));
+            count_builder.push_item(state.count);
+        })
     }
 
     fn merge_serialized(
-        &mut self,
-        sum: ScalarRef<'_>,
-        count: ScalarRef<'_>,
+        input: MergeSerializedInput<'_>,
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let sum = S::try_downcast_scalar(&sum)?;
-        let ScalarRef::Number(NumberScalar::UInt64(count)) = count else {
-            unreachable!()
-        };
-        self.value += S::to_owned_scalar(sum);
-        self.count += count;
-        Ok(())
+        try_merge_serialized_pair::<Self, S, UInt64Type>(
+            input.states,
+            input.state,
+            input.filter,
+            0,
+            1,
+            |state, sum, count| {
+                state.value += S::to_owned_scalar(sum);
+                state.count += count;
+                Ok(())
+            },
+        )
     }
 
     fn merge_result(
@@ -276,28 +279,31 @@ where T: Decimal + std::ops::AddAssign
     }
 
     fn serialize(
-        &self,
+        states: AggregateStateSet<'_>,
         builders: &mut [ColumnBuilder],
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
         let (sum_builders, count_builders) = builders.split_at_mut(1);
         let mut sum_builder = DecimalType::<T>::downcast_builder(&mut sum_builders[0]);
-        sum_builder.push_item(DecimalType::<T>::to_scalar_ref(&self.value));
-        count_builders[0].push(ScalarRef::Number(NumberScalar::UInt64(self.count)));
-        Ok(())
+        let mut count_builder = UInt64Type::downcast_builder(&mut count_builders[0]);
+        states.for_each_state::<Self>(None, |state| {
+            sum_builder.push_item(DecimalType::<T>::to_scalar_ref(&state.value));
+            count_builder.push_item(state.count);
+        })
     }
 
     fn merge_serialized(
-        &mut self,
-        sum: ScalarRef<'_>,
-        count: ScalarRef<'_>,
+        input: MergeSerializedInput<'_>,
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let sum = DecimalType::<T>::try_downcast_scalar(&sum)?;
-        let ScalarRef::Number(NumberScalar::UInt64(count)) = count else {
-            unreachable!()
-        };
-        self.add_internal(count, sum)
+        try_merge_serialized_pair::<Self, DecimalType<T>, UInt64Type>(
+            input.states,
+            input.state,
+            input.filter,
+            0,
+            1,
+            |state, sum, count| state.add_internal(count, sum),
+        )
     }
 
     fn merge_result(
@@ -442,15 +448,13 @@ where
     }
 
     fn serialize(
-        &self,
+        states: AggregateStateSet<'_>,
         builders: &mut [ColumnBuilder],
         function_info: &Self::FunctionInfo,
     ) -> Result<()>;
 
     fn merge_serialized(
-        &mut self,
-        sum: ScalarRef<'_>,
-        count: ScalarRef<'_>,
+        input: MergeSerializedInput<'_>,
         function_info: &Self::FunctionInfo,
     ) -> Result<()>;
 
@@ -526,19 +530,11 @@ where
     }
 
     fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
-        input.states.try_for_each_state::<S>(None, |state| {
-            state.serialize(input.builders, &self.function_info)
-        })
+        S::serialize(input.states, input.builders, &self.function_info)
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        input.try_for_each_state::<S>(|state, row| {
-            state.merge_serialized(
-                super::serialized_scalar_at(input.state, row, 0),
-                super::serialized_scalar_at(input.state, row, 1),
-                &self.function_info,
-            )
-        })
+        S::merge_serialized(input, &self.function_info)
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
