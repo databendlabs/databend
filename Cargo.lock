@@ -3997,6 +3997,7 @@ dependencies = [
  "databend-common-expression",
  "databend-common-expression-test-support",
  "databend-common-functions",
+ "databend-common-io",
  "databend-common-license",
  "databend-common-management",
  "databend-common-meta-api",

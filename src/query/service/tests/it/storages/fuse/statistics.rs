@@ -1116,8 +1116,15 @@ async fn test_column_statistics_complete_with_literal_defaults() -> anyhow::Resu
         (timestamp.clone(), "'2024-02-30 00:00:00+00:00'", false),
         (timestamp.wrap_nullable(), "NULL", true),
         (timestamp_tz.clone(), "'2024-01-01T08:00:00+0800'", true),
+        // As DDL stores a TIMESTAMP_TZ value.
+        (
+            timestamp_tz.clone(),
+            "'2024-01-01 08:00:00.000000 +0800'",
+            true,
+        ),
         (timestamp_tz, "'2024-01-01 08:00:00'", false),
         (TableDataType::Date, "'2024-01-01'", true),
+        (TableDataType::Date, "'2024-02-30'", false),
         (int.clone(), "-5", true),
         (int.clone(), "1.9", false),
         (
