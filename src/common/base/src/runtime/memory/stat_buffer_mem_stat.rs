@@ -266,7 +266,18 @@ impl MemStatBuffer {
             BufferState::Active => {}
         }
 
-        if !self.is_cached(mem_stat.id) {
+        while !self.is_cached(mem_stat.id) {
+            if self.state != BufferState::Active {
+                let used = mem_stat.used.fetch_add(usage, Ordering::Relaxed);
+                mem_stat
+                    .peak_used
+                    .fetch_max(used + usage, Ordering::Relaxed);
+                return Ok(());
+            }
+            if self.cached.is_none() && self.memory_usage == 0 {
+                self.cached = Some(CachedStat::new(mem_stat));
+                break;
+            }
             if let Err(out_of_limit) = self.flush::<false>(0)
                 && !std::thread::panicking()
                 && !self.unlimited_flag
@@ -275,8 +286,6 @@ impl MemStatBuffer {
                 ThreadTracker::replace_error_message(Some(format!("{:?}", out_of_limit)));
                 return Err(AllocError);
             }
-
-            self.cached = Some(CachedStat::new(mem_stat));
         }
 
         if self.incr(usage) >= MEM_STAT_BUFFER_SIZE {
@@ -314,9 +323,19 @@ impl MemStatBuffer {
             BufferState::Active => {}
         }
 
-        if !self.is_cached(mem_stat.id) {
+        while !self.is_cached(mem_stat.id) {
+            if self.state != BufferState::Active {
+                let used = mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
+                mem_stat
+                    .peak_used
+                    .fetch_max(used + memory_usage, Ordering::Relaxed);
+                return;
+            }
+            if self.cached.is_none() && self.memory_usage == 0 {
+                self.cached = Some(CachedStat::new(mem_stat));
+                break;
+            }
             let _ = self.flush::<false>(0);
-            self.cached = Some(CachedStat::new(mem_stat));
         }
 
         if self.incr(memory_usage) >= MEM_STAT_BUFFER_SIZE {
@@ -347,14 +366,20 @@ impl MemStatBuffer {
             Arc::as_ptr(mem_stat) as usize
         );
 
-        if !self.is_cached(mem_stat.id) {
+        while !self.is_cached(mem_stat.id) {
+            if self.state != BufferState::Active {
+                mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
+                return;
+            }
             if Arc::strong_count(mem_stat) == 1 {
                 let _ = mem_stat.record_memory::<false>(memory_usage, memory_usage);
                 return;
             }
-
+            if self.cached.is_none() && self.memory_usage == 0 {
+                self.cached = Some(CachedStat::new(mem_stat));
+                break;
+            }
             let _ = self.flush::<false>(0);
-            self.cached = Some(CachedStat::new(mem_stat));
         }
 
         if self.incr(memory_usage) <= -MEM_STAT_BUFFER_SIZE {
@@ -373,7 +398,9 @@ impl MemStatBuffer {
     /// Publish pending accounting and release the cached owner, even when allocations
     /// and frees cancelled out. Unlike `mark_destroyed`, the buffer remains reusable.
     pub(crate) fn flush_and_detach(&mut self) {
-        let _ = self.flush::<false>(0);
+        while self.cached.is_some() || self.memory_usage != 0 {
+            let _ = self.flush::<false>(0);
+        }
     }
 
     pub fn mark_destroyed(&mut self) {
@@ -874,5 +901,78 @@ mod tests {
 
         assert_eq!(Arc::strong_count(&mem_stat), 1);
         assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_reentrant_flush_preserves_other_tracker_delta_on_switch() -> Result<(), AllocError> {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        use crate::runtime::memory::memory_manager::QueriesMemoryManager;
+
+        static TEST_MANAGER: QueriesMemoryManager = QueriesMemoryManager::create();
+        static TEST_GLOBAL: MemStat = MemStat::global(&TEST_MANAGER);
+
+        const LIMIT: i64 = 256 * 1024 * 1024;
+        TEST_GLOBAL.set_limit(LIMIT, false);
+
+        let make_stat = |name: &str| {
+            let mut stat = MemStat::create_child(
+                Some(String::from(name)),
+                0,
+                ParentMemStat::StaticRef(&TEST_GLOBAL),
+            );
+            Arc::get_mut(&mut stat).unwrap().queries_memory_manager = &TEST_MANAGER;
+            stat
+        };
+
+        let stat_a = make_stat("reentrant_a");
+        let stat_b = make_stat("reentrant_b");
+        let stat_c = make_stat("reentrant_c");
+
+        let c_total = MEM_STAT_BUFFER_SIZE + 1024;
+        stat_c.used.store(c_total, Ordering::Relaxed);
+        TEST_GLOBAL.used.store(LIMIT, Ordering::Relaxed);
+        TEST_MANAGER.request_exceeded_memory(&stat_c, Some(&String::from("reentrant_c")));
+
+        let raw_c_big = Arc::into_raw(stat_c.clone()) as usize;
+        let raw_c_small = Arc::into_raw(stat_c.clone()) as usize;
+        let pending_frees = Mutex::new(Some((raw_c_big, raw_c_small)));
+        let gc_ran = Arc::new(AtomicBool::new(false));
+        let gc_ran_cb = gc_ran.clone();
+
+        TEST_MANAGER.set_gc_handle(move |_, _| {
+            if let Some((big, small)) = pending_frees.lock().unwrap().take() {
+                gc_ran_cb.store(true, Ordering::Relaxed);
+                // Free 4 MiB (flushes C via `flush_usage` and keeps C cached) followed by
+                // 1 KiB (buffered on C via `dealloc_raw` fast path).
+                unsafe {
+                    MemStatBuffer::current().dealloc_raw(big, MEM_STAT_BUFFER_SIZE);
+                    MemStatBuffer::current().dealloc_raw(small, 1024);
+                }
+            }
+            false
+        });
+
+        let _mock = MemStatBuffer::mock(Arc::new(MemStat::global(&TEST_MANAGER)));
+
+        // Buffer 1 KiB on A (below threshold, not yet flushed).
+        MemStatBuffer::current().alloc(&stat_a, 1024)?;
+        assert_eq!(stat_a.used.load(Ordering::Relaxed), 0);
+
+        // Switching A -> B flushes A (+1 KiB -> exceeds LIMIT -> triggers GC freeing C's
+        // 4 MiB + 1 KiB). C's buffered -1 KiB must be settled to C before installing B.
+        MemStatBuffer::current().alloc(&stat_b, 2048)?;
+        MemStatBuffer::current().flush_and_detach();
+
+        assert!(gc_ran.load(Ordering::Relaxed));
+        assert_eq!(stat_a.used.load(Ordering::Relaxed), 1024);
+        assert_eq!(stat_b.used.load(Ordering::Relaxed), 2048);
+        assert_eq!(stat_c.used.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&stat_a), 1);
+        assert_eq!(Arc::strong_count(&stat_b), 1);
+        assert_eq!(Arc::strong_count(&stat_c), 1);
+
+        Ok(())
     }
 }
