@@ -16,33 +16,16 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
-use std::time::Instant;
 
-use bollard::Docker;
-use bollard::container::RemoveContainerOptions;
 use glob::glob;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::GenericImage;
-use testcontainers::ImageExt;
-use testcontainers::core::IntoContainerPort;
-use testcontainers::core::WaitFor;
-use testcontainers::core::client::docker_client_instance;
-use testcontainers::core::logs::consumer::logging_consumer::LoggingConsumer;
-use testcontainers::runners::AsyncRunner;
 use walkdir::WalkDir;
 
 use crate::arg::SqlLogicTestArgs;
-use crate::client::QueryResultFormat;
 use crate::error::DSqlLogicTestError;
 use crate::error::Result;
-
-const CONTAINER_RETRY_TIMES: usize = 3;
-const CONTAINER_STARTUP_TIMEOUT_SECONDS: u64 = 60;
-const CONTAINER_TIMEOUT_SECONDS: u64 = 300;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct HttpSessionConf {
@@ -248,101 +231,6 @@ pub fn collect_test_files(args: &SqlLogicTestArgs) -> Result<Vec<PathBuf>> {
         files.push(file);
     }
     Ok(files)
-}
-
-pub async fn run_ttc_container(
-    image: &str,
-    port: u16,
-    http_server_port: u16,
-    cs: &mut Vec<ContainerAsync<GenericImage>>,
-    query_result_format: QueryResultFormat,
-) -> Result<()> {
-    let docker = &docker_client_instance().await?;
-    let mut images = image.split(":");
-    let image = images.next().unwrap();
-    let tag = images.next().unwrap_or("latest");
-
-    use rand::Rng;
-    use rand::distributions::Alphanumeric;
-    let rng = rand::thread_rng();
-    let x: String = rng
-        .sample_iter(&Alphanumeric)
-        .take(5)
-        .map(char::from)
-        .collect();
-    let container_name = format!("databend-ttc-{}-{}", port, x);
-    let start = Instant::now();
-    println!("Starting container {container_name}");
-    let mut dsn = format!(
-        "databend://root:@127.0.0.1:{}?sslmode=disable",
-        http_server_port
-    );
-    if matches!(query_result_format, QueryResultFormat::Arrow) {
-        dsn = format!("{dsn}&query_result_format=arrow");
-    }
-
-    let mut i = 1;
-    loop {
-        let log_consumer = LoggingConsumer::new();
-
-        let container_res = GenericImage::new(image, tag)
-            .with_exposed_port(port.tcp())
-            .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-            .with_startup_timeout(Duration::from_secs(CONTAINER_STARTUP_TIMEOUT_SECONDS))
-            .with_network("host")
-            .with_env_var("DATABEND_DSN", &dsn)
-            .with_env_var("TTC_PORT", format!("{port}"))
-            .with_container_name(&container_name)
-            .with_log_consumer(log_consumer)
-            .start()
-            .await;
-        let duration = start.elapsed().as_secs();
-        match container_res {
-            Ok(container) => {
-                println!(
-                    "Started container {container_name} {} using {duration} secs",
-                    container.id(),
-                );
-                cs.push(container);
-                return Ok(());
-            }
-            Err(err) => {
-                eprintln!(
-                    "Failed to start container {container_name} using {duration} secs: {err}"
-                );
-                stop_container(docker, &container_name).await;
-                if i == CONTAINER_RETRY_TIMES || duration >= CONTAINER_TIMEOUT_SECONDS {
-                    break;
-                } else {
-                    println!(
-                        "Retrying to start container {container_name} {i} after {duration} secs",
-                    );
-                    i += 1;
-                }
-            }
-        }
-    }
-    Err(format!("Start {container_name} failed").into())
-}
-
-async fn stop_container(docker: &Docker, container_name: &str) {
-    if docker
-        .inspect_container(container_name, None)
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let _ = docker.stop_container(container_name, None).await;
-    let _ = docker
-        .remove_container(
-            container_name,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await;
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
