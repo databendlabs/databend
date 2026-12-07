@@ -57,6 +57,7 @@ use databend_common_storage::StageFileInfo;
 use databend_common_storage::init_stage_operator;
 use databend_common_storage::parquet::infer_schema_with_extension;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_paimon::PaimonTable;
 use databend_common_storages_parquet::read_metas_in_parallel_for_copy;
 use databend_query_storage_stage_support::StageTable;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -991,6 +992,18 @@ impl Interpreter for CopyIntoTableInterpreter {
             );
 
             to_table.check_mutable()?;
+
+            // INSERT routes the rows of a fixed-bucket primary-key Paimon table so that each
+            // bucket is written by one lane; COPY appends without that route, and the commit
+            // would reject the buckets written by several lanes after writing data files.
+            if let Ok(paimon) = PaimonTable::try_from_table(to_table.as_ref())
+                && paimon.is_fixed_bucket_primary_key()
+            {
+                return Err(ErrorCode::TableEngineNotSupported(format!(
+                    "COPY INTO is not supported for the Paimon primary-key table {}.{} with fixed buckets, use INSERT INTO ... SELECT instead",
+                    plan.database_name, plan.table_name
+                )));
+            }
 
             if self.plan.no_file_to_copy {
                 self.ctx.attach_query_lineage(None);

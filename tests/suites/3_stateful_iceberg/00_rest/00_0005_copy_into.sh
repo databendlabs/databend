@@ -7,11 +7,18 @@ db="iceberg_copy_into"
 dir="/tmp/${db}"
 
 rm -rf "${dir}"
-mkdir -p "${dir}/csv" "${dir}/bad" "${dir}/parquet" "${dir}/purge"
+mkdir -p "${dir}/csv" "${dir}/bad" "${dir}/parquet" "${dir}/purge" "${dir}/abort"
 printf '1,a\n2,b\n' >"${dir}/csv/f1.csv"
 printf '3,c\n' >"${dir}/csv/f2.csv"
 printf '4,d\nx,e\n5,f\n' >"${dir}/bad/f3.csv"
 printf '6,g\n' >"${dir}/purge/f4.csv"
+# A small valid file finishes and reaches the commit sink before the bad last row of the
+# large file aborts the load.
+printf '7,h\n' >"${dir}/abort/f5.csv"
+{
+	seq 100 100099 | awk '{print $1 ",v" $1}'
+	echo 'x,bad'
+} >"${dir}/abort/f6.csv"
 
 # Run one statement in the iceberg catalog and print the error it is expected to return.
 error_of() {
@@ -59,6 +66,15 @@ run "SELECT * FROM ${db}.t ORDER BY a;"
 # ON_ERROR = CONTINUE skips the bad row and reports it per file.
 run "COPY INTO ${db}.t FROM 'fs://${dir}/bad/' FILE_FORMAT = (TYPE = CSV) FORCE = TRUE ON_ERROR = CONTINUE;"
 run "SELECT * FROM ${db}.t WHERE a BETWEEN 4 AND 5 ORDER BY a;"
+
+# A failed COPY commits nothing, not even the files finished before the error.
+before=$(snapshots t)
+error_of "COPY INTO ${db}.t FROM 'fs://${dir}/abort/' FILE_FORMAT = (TYPE = CSV) FORCE = TRUE"
+# The aborted sink used to commit in a background task, so give it time before checking.
+sleep 2
+after=$(snapshots t)
+echo "new snapshots after a failed COPY: $((after - before))"
+run "SELECT count(*) FROM ${db}.t;"
 
 # PURGE removes the loaded files after the commit.
 run "COPY INTO ${db}.t FROM 'fs://${dir}/purge/' FILE_FORMAT = (TYPE = CSV) FORCE = TRUE PURGE = TRUE;"

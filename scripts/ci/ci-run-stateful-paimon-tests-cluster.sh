@@ -17,4 +17,5 @@ echo "Starting Paimon stateful tests"
 	--run-dir 3_stateful_paimon \
 	--print-time \
 	'^02_0000_multi_node_scan\.sh$' \
-	'^02_0001_cluster_write\.sh$'
+	'^02_0001_cluster_write\.sh$' \
+	'^02_0002_cluster_copy\.sh$'

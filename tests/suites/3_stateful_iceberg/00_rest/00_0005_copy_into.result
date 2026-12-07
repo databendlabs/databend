@@ -21,6 +21,12 @@ f2.csv	1	0	NULL	NULL
 f3.csv	2	1	Invalid value 'x' for column 0 (a Int64 NULL): invalid text for number	2
 4	d
 5	f
+>>>> COPY INTO iceberg_copy_into.t FROM 'fs:///tmp/iceberg_copy_into/abort/' FILE_FORMAT = (TYPE = CSV) FORCE = TRUE
+Error: APIError: QueryFailed: [1046]Invalid value 'x' for column 0 (a Int64 NULL): invalid text for number
+at file 'f6.csv', line 100000
+<<<<
+new snapshots after a failed COPY: 0
+8
 f4.csv	1	0	NULL	NULL
 files left after purge: 0
 9
