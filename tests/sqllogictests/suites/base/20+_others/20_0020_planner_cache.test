@@ -285,6 +285,27 @@ SELECT id, id = 1 FROM t_params ORDER BY 1;
 2 0
 3 0
 
+# A literal of a group key is not a parameter: the other expressions are matched with it.
+query BI
+SELECT id = 1, count(*) FROM t_params GROUP BY id = 1 ORDER BY 1;
+----
+0 3
+1 1
+
+statement error 1065
+SELECT id = 1, count(*) FROM t_params GROUP BY id = 2;
+
+query I
+SELECT count(*) FROM t_params WHERE id > 0 GROUP BY id > 1 ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT count(*) FROM t_params WHERE id > 1 GROUP BY id > 1 ORDER BY 1;
+----
+2
+
 # A literal of another type has another plan.
 query I
 SELECT id FROM t_params WHERE price > 1.5 ORDER BY 1;

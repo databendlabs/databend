@@ -25,8 +25,8 @@
 //! and optimization carry its value without looking at it, see [`LiteralParams::extract`]: the
 //! value compared with a column, the bounds of `BETWEEN` on a column, and the query vector of a
 //! distance function on a column. A literal in any other place stays in the cache key: a `LIKE`
-//! pattern, whose value selects how it is bound, `LIMIT`, or a select target, whose text names
-//! the output column.
+//! pattern, whose value selects how it is bound, `LIMIT`, a select target, whose text names the
+//! output column, or a group key, which the other expressions of the statement are matched with.
 //!
 //! The plan keeps a parameter as a constant with the span of the literal: folding a literal into a
 //! larger expression gives the constant the span of that expression. So the plan of other values
@@ -42,6 +42,7 @@ use databend_common_ast::Range;
 use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall;
+use databend_common_ast::ast::GroupBy;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::Statement;
@@ -66,8 +67,13 @@ use crate::NameResolutionContext;
 use crate::TypeChecker;
 use crate::optimizer::ir::PExpr;
 use crate::planner::semantic::is_vector_distance_function;
+use crate::plans::Aggregate;
 use crate::plans::ConstantExpr;
+use crate::plans::EvalScalar;
 use crate::plans::Exchange;
+use crate::plans::Filter;
+use crate::plans::Join;
+use crate::plans::PhysicalAggregate;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::Plan;
 use crate::plans::ScalarExpr;
@@ -288,12 +294,15 @@ fn query_vector_of(func: &mut FunctionCall) -> Option<&mut Expr> {
 
 /// Replaces each parameter with a hole, in one pass of the statement.
 ///
-/// A literal of a select target is not a parameter: an output column without an alias is named
-/// after the text of its expression.
+/// A literal of a select target or of `GROUP BY` is not a parameter. An output column without
+/// an alias is named after the text of its expression, and an expression of the statement is
+/// valid when it is the same as a group key: `SELECT a = 1 FROM t GROUP BY a = 1` is, and with
+/// `GROUP BY a = 2` is not.
 #[derive(Default, VisitorMut)]
-#[visitor(Expr(enter), SelectTarget)]
+#[visitor(Expr(enter), SelectTarget, GroupBy)]
 struct ParamExtractor {
-    select_targets: usize,
+    // How many select targets and `GROUP BY` the expression is in.
+    kept: usize,
     // The parameters, and whether each is a query vector.
     exprs: Vec<(Expr, bool)>,
     // The holes of the parameters met: an expression is entered before its children, so the
@@ -305,11 +314,19 @@ struct ParamExtractor {
 
 impl ParamExtractor {
     fn enter_select_target(&mut self, _target: &mut SelectTarget) {
-        self.select_targets += 1;
+        self.kept += 1;
     }
 
     fn exit_select_target(&mut self, _target: &mut SelectTarget) {
-        self.select_targets -= 1;
+        self.kept -= 1;
+    }
+
+    fn enter_group_by(&mut self, _group_by: &mut GroupBy) {
+        self.kept += 1;
+    }
+
+    fn exit_group_by(&mut self, _group_by: &mut GroupBy) {
+        self.kept -= 1;
     }
 
     fn enter_expr(&mut self, expr: &mut Expr) {
@@ -318,7 +335,7 @@ impl ParamExtractor {
             Expr::Hole { .. } | Expr::Placeholder { .. } => self.unsupported = true,
             _ => {}
         }
-        if self.select_targets > 0 {
+        if self.kept > 0 {
             return;
         }
         for (param, is_query_vector) in params_of(expr) {
@@ -543,33 +560,56 @@ impl<'a> ParamReplacer<'a> {
             return Ok(None);
         }
 
+        // Each operator is taken apart field by field, so that a field added to it does not
+        // compile until it is replaced or ignored here: a constant left as it is would give the
+        // plan of other values the rows of these.
         let before = self.counts.iter().sum::<usize>();
         let mut plan = plan.clone();
         match &mut plan {
             PhysicalRelOperator::Scan(scan) => self.replace_scan(scan)?,
-            PhysicalRelOperator::EvalScalar(eval) => {
-                for item in &mut eval.items {
+            PhysicalRelOperator::EvalScalar(EvalScalar { items }) => {
+                for item in items {
                     self.replace_scalar(&mut item.scalar)?;
                 }
             }
-            PhysicalRelOperator::Filter(filter) => self.replace_scalars(&mut filter.predicates)?,
-            PhysicalRelOperator::Aggregate(aggregate) => {
-                let aggregate = &mut aggregate.aggregate;
-                for item in aggregate
-                    .group_items
-                    .iter_mut()
-                    .chain(aggregate.aggregate_functions.iter_mut())
-                {
+            PhysicalRelOperator::Filter(Filter { predicates }) => {
+                self.replace_scalars(predicates)?
+            }
+            PhysicalRelOperator::Aggregate(PhysicalAggregate {
+                mode: _,
+                aggregate:
+                    Aggregate {
+                        group_items,
+                        aggregate_functions,
+                        from_distinct: _,
+                        rank_limit: _,
+                        grouping_sets: _,
+                        adaptive_topk_count: _,
+                    },
+            }) => {
+                for item in group_items.iter_mut().chain(aggregate_functions) {
                     self.replace_scalar(&mut item.scalar)?;
                 }
             }
-            PhysicalRelOperator::Join(join) => {
-                for condition in &mut join.equi_conditions {
+            PhysicalRelOperator::Join(Join {
+                equi_conditions,
+                non_equi_conditions,
+                runtime_filters,
+                join_type: _,
+                marker_index: _,
+                from_correlated_subquery: _,
+                is_lateral: _,
+                single_to_inner: _,
+                build_side_cache_info: _,
+                // Not a spatial join, see above.
+                spatial_join: _,
+            }) => {
+                for condition in equi_conditions {
                     self.replace_scalar(&mut condition.left)?;
                     self.replace_scalar(&mut condition.right)?;
                 }
-                self.replace_scalars(&mut join.non_equi_conditions)?;
-                for filter in &mut join.runtime_filters {
+                self.replace_scalars(non_equi_conditions)?;
+                for filter in runtime_filters {
                     self.replace_scalar(&mut filter.probe_key)?;
                     self.replace_scalar(&mut filter.build_key)?;
                 }
@@ -583,19 +623,38 @@ impl<'a> ParamReplacer<'a> {
     }
 
     fn replace_scan(&mut self, scan: &mut Scan) -> Result<(), Unsupported> {
-        if let Some(predicates) = &mut scan.push_down_predicates {
+        let Scan {
+            push_down_predicates,
+            secure_predicates,
+            prewhere,
+            runtime_filters,
+            vector_index,
+            // The text of a search is not a parameter.
+            inverted_index: _,
+            table_index: _,
+            columns: _,
+            limit: _,
+            order_by: _,
+            change_type: _,
+            update_stream_columns: _,
+            is_lazy_table: _,
+            sample: _,
+            scan_id: _,
+            statistics: _,
+        } = scan;
+        for predicates in [push_down_predicates, secure_predicates]
+            .into_iter()
+            .flatten()
+        {
             self.replace_scalars(predicates)?;
         }
-        if let Some(predicates) = &mut scan.secure_predicates {
-            self.replace_scalars(predicates)?;
-        }
-        if let Some(prewhere) = &mut scan.prewhere {
+        if let Some(prewhere) = prewhere {
             self.replace_scalars(&mut prewhere.predicates)?;
         }
-        for filter in &mut scan.runtime_filters {
+        for filter in runtime_filters {
             self.replace_scalar(&mut filter.probe_key)?;
         }
-        if let Some(vector_index) = &mut scan.vector_index {
+        if let Some(vector_index) = vector_index {
             let position = self
                 .from
                 .iter()

@@ -582,15 +582,17 @@ impl Catalog for MutableCatalog {
     ) -> Result<(Arc<dyn Table>, Option<u64>)> {
         let name = TableNameIdent::new(tenant.clone(), db_name, table_name);
         let hints = &self.ctx.table_id_hints;
-        let (db_info, table_niv) = match self
-            .ctx
-            .meta
-            .get_table_with_db(&name, hints.get(&name))
-            .await
-        {
+        let hint = hints.get(&name);
+        // Most lookups resolve to what the hint tells: write it only when it changes.
+        let set_hint = |resolved: Option<TableIdHint>| {
+            if resolved != hint {
+                hints.set(&name, resolved);
+            }
+        };
+        let (db_info, table_niv) = match self.ctx.meta.get_table_with_db(&name, hint).await {
             Ok(res) => res,
             Err(err) => {
-                hints.set(&name, None);
+                set_hint(None);
                 return Err(err.into());
             }
         };
@@ -599,20 +601,17 @@ impl Catalog for MutableCatalog {
 
         // Only a default database keeps its tables under the names `get_table_with_db` reads.
         if !DefaultDatabase::is_default_engine(db_info.engine()) {
-            hints.set(&name, None);
+            set_hint(None);
             return Ok((db.get_table(table_name).await?, Some(db_id)));
         }
         let Some(table_niv) = table_niv else {
-            hints.set(&name, None);
+            set_hint(None);
             return Err(DefaultDatabase::unknown_table_error(db_name, table_name));
         };
-        hints.set(
-            &name,
-            Some(TableIdHint {
-                db_id,
-                table_id: table_niv.id().table_id,
-            }),
-        );
+        set_hint(Some(TableIdHint {
+            db_id,
+            table_id: table_niv.id().table_id,
+        }));
         let table_info = DefaultDatabase::table_info(db_name, table_name, table_niv);
         Ok((db.get_table_by_info(&table_info)?, Some(db_id)))
     }

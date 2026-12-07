@@ -267,6 +267,18 @@ async fn test_planner_cache_reuses_plans_for_other_literals() -> Result<()> {
             "SELECT id, cosine_distance(embedding, [0, 1, 0]::VECTOR(3)) FROM t_vector ORDER BY 2 LIMIT 1",
             false,
         ),
+        // A literal of a group key stays in the key too: the other expressions of the statement
+        // are matched with it.
+        (
+            "SELECT count(*) FROM t WHERE id > 0 GROUP BY id > 1",
+            "SELECT count(*) FROM t WHERE id > 1 GROUP BY id > 1",
+            true,
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY id > 1",
+            "SELECT count(*) FROM t GROUP BY id > 2",
+            false,
+        ),
         // A literal of another type keys another plan.
         (
             "SELECT id FROM t WHERE price > 1.5",
@@ -303,6 +315,25 @@ async fn test_planner_cache_reuses_plans_for_other_literals() -> Result<()> {
         }
         sql
     };
+    // A statement that is invalid because an expression is not a group key stays invalid after
+    // a statement of the same form, with that group key, is cached.
+    for (valid, invalid) in [
+        (
+            "SELECT id = 1, count(*) FROM t GROUP BY id = 1",
+            "SELECT id = 1, count(*) FROM t GROUP BY id = 2",
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY id > 1 HAVING id > 1",
+            "SELECT count(*) FROM t GROUP BY id > 1 HAVING id > 2",
+        ),
+    ] {
+        plan_root(&fixture, &qualify(valid)).await?;
+        assert!(
+            plan_root(&fixture, &qualify(invalid)).await.is_err(),
+            "{invalid} after {valid}"
+        );
+    }
+
     for (cached, other, reused) in cases {
         let (cached, other) = (qualify(cached), qualify(other));
         let cached_root = plan_root(&fixture, &cached).await?;
