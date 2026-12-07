@@ -39,14 +39,12 @@ use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
-use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::error_to_null;
 use databend_common_expression::serialize::EPOCH_DAYS_FROM_CE;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_builder_2_arg;
-use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
 use databend_common_expression::try_vectorize_with_builder_3_arg;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
@@ -151,7 +149,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_context_dependent(crate::date_arithmetic::register_timestamp_add_sub);
 
     // convert_timezone( target_timezone, 'timestamp')
-    registry.register_context_dependent(register_convert_timezone);
+    registry.register_context_dependent(crate::convert_timezone::register_convert_timezone);
 
     // date_from_parts(year, month, day)
     // timestamp_from_parts(year, month, day, hour, minute, second [, nanosecond])
@@ -253,49 +251,6 @@ fn timestamp_tz_domain_to_timestamp_domain(
         min: check_timestamp(domain.min.timestamp()).ok()?,
         max: check_timestamp(domain.max.timestamp()).ok()?,
     })
-}
-
-fn register_convert_timezone(registry: &mut FunctionRegistry) {
-    // 2 arguments function [target_timezone, src_timestamp]
-    registry.register_passthrough_nullable_2_arg::<StringType, TimestampType, TimestampType, _, _>(
-        "convert_timezone",
-        |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<StringType, TimestampType, TimestampType, _>(
-            PartialEvalPolicy::SkipInactiveRows,
-            |target_tz, src_timestamp, output, ctx| {
-                let source_tz = &ctx.func_ctx.tz;
-                let t_tz = match target_tz.parse::<Tz>() {
-                    Ok(tz) => tz,
-                    Err(e) => {
-                        output.push(0);
-                        return Err(format!("cannot parse target `timezone`. {}", e));
-                    }
-                };
-
-                let source_components = components_from_timestamp(src_timestamp, source_tz);
-                let target_components = components_from_timestamp(src_timestamp, &t_tz);
-                let src_dst_from_utc = source_components.offset_seconds;
-                let target_dst_from_utc = target_components.offset_seconds;
-
-                // `convert_timezone` returns the target wall clock reinterpreted in
-                // the session zone, so shift the instant by the offset difference.
-                let instant_micros = src_timestamp;
-                let offset_as_micros_sec = (target_dst_from_utc - src_dst_from_utc) as i64;
-                let result = offset_as_micros_sec
-                    .checked_mul(MICROS_PER_SEC)
-                    .and_then(|offset| instant_micros.checked_add(offset))
-                    .filter(|result| (TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(result));
-                match result {
-                    Some(result) => output.push(result),
-                    None => {
-                        output.push(0);
-                        return Err("Invalid date: converted timestamp is out of range".to_string());
-                    }
-                }
-                Ok(())
-            },
-        ),
-    );
 }
 
 /// Parse a string to timestamp with full fallback chain:

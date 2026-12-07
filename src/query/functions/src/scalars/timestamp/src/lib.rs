@@ -23,6 +23,7 @@
 #![feature(deref_patterns)]
 extern crate core;
 
+mod convert_timezone;
 pub mod date_arithmetic;
 pub mod date_conversion;
 mod date_extract;
