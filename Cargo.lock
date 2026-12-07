@@ -8938,8 +8938,7 @@ dependencies = [
 [[package]]
 name = "jsonb"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67a0bcfcd844ffabd0e9e7b49d07f0b6259afe139c417da6e6a33843662d8e74"
+source = "git+https://github.com/b41sh/jsonb.git?rev=28d91619d7ac8d327d2644428346284ba44903d6#28d91619d7ac8d327d2644428346284ba44903d6"
 dependencies = [
  "byteorder",
  "ethnum",

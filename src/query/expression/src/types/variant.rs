@@ -13,8 +13,7 @@
 // limitations under the License.
 
 use core::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use chrono_tz::Tz;
@@ -23,9 +22,14 @@ use databend_common_exception::Result;
 use databend_common_io::deserialize_bitmap;
 use geozero::ToJson;
 use geozero::wkb::Ewkb;
-use jsonb::OwnedJsonb;
+use jsonb::DuplicateKeyPolicy;
+pub use jsonb::JSONB_NULL;
+use jsonb::ObjectTemplate;
 use jsonb::RawJsonb;
 use jsonb::Value;
+use jsonb::ValueWriter;
+use jsonb::write_jsonb_to;
+use smallvec::SmallVec;
 
 use super::AccessType;
 use super::AnyType;
@@ -45,11 +49,6 @@ use super::binary::BinaryColumnIter;
 use super::column_type_error;
 use super::date::date_to_string;
 use super::domain_type_error;
-use super::jsonb_writer::JsonbBufWriter;
-use super::jsonb_writer::ObjectTemplate;
-use super::jsonb_writer::check_raw_depth;
-use super::jsonb_writer::enter_depth;
-use super::map::KvPair;
 use super::number::NumberScalar;
 use super::scalar_type_error;
 use super::timestamp::timestamp_to_string;
@@ -59,10 +58,6 @@ use crate::property::Domain;
 use crate::values::Column;
 use crate::values::Scalar;
 use crate::values::ScalarRef;
-use crate::with_vector_number_type;
-
-/// JSONB bytes representation of `null`.
-pub const JSONB_NULL: &[u8] = &super::jsonb_writer::JSONB_NULL_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantType;
@@ -239,243 +234,6 @@ impl VariantType {
     }
 }
 
-/// Appends the JSONB encoding of `scalar` to `buf`, or leaves `buf` unchanged
-/// and returns the JSONB error.
-fn write_variant(
-    scalar: ScalarRef,
-    tz: &Tz,
-    buf: &mut Vec<u8>,
-    table_data_type: Option<&TableDataType>,
-) -> std::result::Result<(), jsonb::Error> {
-    write_variant_with_depth(scalar, tz, buf, table_data_type, 0)
-}
-
-fn write_variant_with_depth(
-    scalar: ScalarRef,
-    tz: &Tz,
-    buf: &mut Vec<u8>,
-    mut table_data_type: Option<&TableDataType>,
-    depth: usize,
-) -> std::result::Result<(), jsonb::Error> {
-    while let Some(TableDataType::Nullable(inner)) = table_data_type {
-        table_data_type = Some(inner.as_ref());
-    }
-    let opaque_buf;
-    let value = match scalar {
-        ScalarRef::Null => jsonb::Value::Null,
-        ScalarRef::EmptyArray => {
-            enter_depth(depth)?;
-            jsonb::Value::Array(vec![])
-        }
-        ScalarRef::EmptyMap => {
-            enter_depth(depth)?;
-            jsonb::Value::Object(jsonb::Object::new())
-        }
-        ScalarRef::Number(n) => match n {
-            NumberScalar::UInt8(n) => n.into(),
-            NumberScalar::UInt16(n) => n.into(),
-            NumberScalar::UInt32(n) => n.into(),
-            NumberScalar::UInt64(n) => n.into(),
-            NumberScalar::Int8(n) => n.into(),
-            NumberScalar::Int16(n) => n.into(),
-            NumberScalar::Int32(n) => n.into(),
-            NumberScalar::Int64(n) => n.into(),
-            NumberScalar::Float32(n) => n.0.into(),
-            NumberScalar::Float64(n) => n.0.into(),
-        },
-        ScalarRef::Decimal(x) => match x {
-            DecimalScalar::Decimal64(value, size) => {
-                let dec = jsonb::Decimal64 {
-                    scale: size.scale(),
-                    value,
-                };
-                jsonb::Value::Number(jsonb::Number::Decimal64(dec))
-            }
-            DecimalScalar::Decimal128(value, size) => {
-                let dec = jsonb::Decimal128 {
-                    scale: size.scale(),
-                    value,
-                };
-                jsonb::Value::Number(jsonb::Number::Decimal128(dec))
-            }
-            DecimalScalar::Decimal256(value, size) => {
-                let dec = jsonb::Decimal256 {
-                    scale: size.scale(),
-                    value: value.0,
-                };
-                jsonb::Value::Number(jsonb::Number::Decimal256(dec))
-            }
-        },
-        ScalarRef::Boolean(b) => jsonb::Value::Bool(b),
-        ScalarRef::Binary(s) => jsonb::Value::Binary(s),
-        ScalarRef::Opaque(o) => {
-            opaque_buf = o.to_le_bytes();
-            jsonb::Value::Binary(&opaque_buf)
-        }
-        ScalarRef::String(s) => jsonb::Value::String(s.into()),
-        ScalarRef::Timestamp(ts) => jsonb::Value::Timestamp(jsonb::Timestamp { value: ts }),
-        ScalarRef::TimestampTz(ts_tz) => jsonb::Value::TimestampTz(jsonb::TimestampTz {
-            value: ts_tz.timestamp(),
-            offset: ts_tz.seconds_offset(),
-        }),
-        ScalarRef::TimestampNtz(ts) => {
-            jsonb::Value::TimestampNtz(jsonb::TimestampNtz { value: ts })
-        }
-        ScalarRef::Date(d) => jsonb::Value::Date(jsonb::Date { value: d }),
-        ScalarRef::Interval(i) => {
-            let interval = jsonb::Interval {
-                months: i.months(),
-                days: i.days(),
-                micros: i.microseconds(),
-            };
-            jsonb::Value::Interval(interval)
-        }
-        ScalarRef::Array(col) => {
-            let next_depth = enter_depth(depth)?;
-            let typ = if let Some(TableDataType::Array(typ)) = table_data_type {
-                Some(typ.remove_nullable())
-            } else {
-                None
-            };
-            let items = write_variants_with_depth(col.iter(), tz, typ.as_ref(), next_depth)?;
-            let owned_jsonb = OwnedJsonb::build_array(items.iter().map(RawJsonb::new))?;
-            buf.extend_from_slice(owned_jsonb.as_ref());
-            return Ok(());
-        }
-        ScalarRef::Map(col) => {
-            let next_depth = enter_depth(depth)?;
-            // The entries of a MAP are (key, value) tuples; the values are written as values.
-            let typ = match table_data_type {
-                Some(TableDataType::Map(entry)) => match entry.remove_nullable() {
-                    TableDataType::Tuple { fields_type, .. } if fields_type.len() == 2 => {
-                        Some(fields_type[1].remove_nullable())
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-
-            let kv_col = KvPair::<AnyType, AnyType>::try_downcast_column(&col).unwrap();
-            let mut kvs = BTreeMap::new();
-            for (k, v) in kv_col.iter() {
-                let key = match k {
-                    ScalarRef::String(v) => v.to_string(),
-                    ScalarRef::Number(v) => v.to_string(),
-                    ScalarRef::Decimal(v) => v.to_string(),
-                    ScalarRef::Boolean(v) => v.to_string(),
-                    ScalarRef::Timestamp(v) => timestamp_to_string(v, tz).to_string(),
-                    ScalarRef::Date(v) => date_to_string(v),
-                    // A file can hold a MAP with another key type, BINARY for one.
-                    _ => return Err(jsonb::Error::InvalidCast),
-                };
-                let mut val = vec![];
-                write_variant_with_depth(v, tz, &mut val, typ.as_ref(), next_depth)?;
-                kvs.insert(key, val);
-            }
-            let owned_jsonb =
-                OwnedJsonb::build_object(kvs.iter().map(|(k, v)| (k, RawJsonb::new(&v[..]))))?;
-            buf.extend_from_slice(owned_jsonb.as_ref());
-            return Ok(());
-        }
-        ScalarRef::Bitmap(b) => {
-            enter_depth(depth)?;
-            return jsonb::Value::Array(
-                deserialize_bitmap(b)
-                    .unwrap()
-                    .iter()
-                    .map(|x| x.into())
-                    .collect(),
-            )
-            .write_to_vec(buf);
-        }
-        ScalarRef::Tuple(fields) => {
-            let next_depth = enter_depth(depth)?;
-            let owned_jsonb = match table_data_type {
-                Some(TableDataType::Tuple {
-                    fields_name,
-                    fields_type,
-                }) => {
-                    assert_eq!(fields.len(), fields_type.len());
-                    let iter = fields.into_iter();
-                    let mut builder = BinaryColumnBuilder::with_capacity(iter.size_hint().0, 0);
-                    for (scalar, typ) in iter.zip(fields_type) {
-                        write_variant_with_depth(
-                            scalar,
-                            tz,
-                            &mut builder.data,
-                            Some(&typ.remove_nullable()),
-                            next_depth,
-                        )?;
-                        builder.commit_row();
-                    }
-                    let values = builder.build();
-                    OwnedJsonb::build_object(
-                        values
-                            .iter()
-                            .enumerate()
-                            .map(|(i, bytes)| (fields_name[i].clone(), RawJsonb::new(bytes))),
-                    )?
-                }
-                _ => {
-                    let values = write_variants_with_depth(fields, tz, None, next_depth)?;
-                    OwnedJsonb::build_object(
-                        values
-                            .iter()
-                            .enumerate()
-                            .map(|(i, bytes)| (format!("{}", i + 1), RawJsonb::new(bytes))),
-                    )?
-                }
-            };
-            buf.extend_from_slice(owned_jsonb.as_ref());
-            return Ok(());
-        }
-        ScalarRef::Variant(bytes) => {
-            if depth > 0 {
-                check_raw_depth(bytes, depth)?;
-            }
-            buf.extend_from_slice(bytes);
-            return Ok(());
-        }
-        ScalarRef::Geometry(bytes) => {
-            let geom = Ewkb(bytes).to_json().expect("failed to decode wkb data");
-            let start = buf.len();
-            jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)?;
-            if depth > 0 {
-                check_raw_depth(&buf[start..], depth)?;
-            }
-            return Ok(());
-        }
-        ScalarRef::Geography(bytes) => {
-            // todo: Implement direct conversion, omitting intermediate processes
-            let geom = Ewkb(bytes.0).to_json().expect("failed to decode wkb data");
-            let start = buf.len();
-            jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), buf)?;
-            if depth > 0 {
-                check_raw_depth(&buf[start..], depth)?;
-            }
-            return Ok(());
-        }
-        ScalarRef::Vector(scalar) => {
-            let next_depth = enter_depth(depth)?;
-            with_vector_number_type!(|NUM_TYPE| match scalar {
-                VectorScalarRef::NUM_TYPE(vals) => {
-                    let items = write_variants_with_depth(
-                        vals.iter()
-                            .map(|n| ScalarRef::Number(NumberScalar::NUM_TYPE(*n))),
-                        tz,
-                        None,
-                        next_depth,
-                    )?;
-                    let owned_jsonb = OwnedJsonb::build_array(items.iter().map(RawJsonb::new))?;
-                    buf.extend_from_slice(owned_jsonb.as_ref());
-                    return Ok(());
-                }
-            })
-        }
-    };
-    value.write_to_vec(buf)
-}
-
 /// Appends the JSONB encoding of `scalar` to `buf`, for values that are known
 /// to fit the JSONB limits, such as values read back from storage. Use
 /// [`try_cast_scalar_to_variant`] for user input.
@@ -485,7 +243,9 @@ pub fn cast_scalar_to_variant(
     buf: &mut Vec<u8>,
     table_data_type: Option<&TableDataType>,
 ) {
-    write_variant(scalar, tz, buf, table_data_type).expect("failed to encode scalar as jsonb");
+    NestedVariantWriter::new(tz)
+        .write_scalar_row(buf, scalar, table_data_type)
+        .expect("failed to encode scalar as jsonb");
 }
 
 /// Appends the JSONB encoding of `scalar` to `buf`.
@@ -499,11 +259,9 @@ pub fn try_cast_scalar_to_variant(
     buf: &mut Vec<u8>,
     table_data_type: Option<&TableDataType>,
 ) -> Result<()> {
-    let start = buf.len();
-    write_variant(scalar, tz, buf, table_data_type).map_err(|err| {
-        buf.truncate(start);
-        jsonb_encode_error(err)
-    })
+    NestedVariantWriter::new(tz)
+        .write_scalar_row(buf, scalar, table_data_type)
+        .map_err(jsonb_encode_error)
 }
 
 /// Encodes each scalar as JSONB, failing as [`try_cast_scalar_to_variant`] does.
@@ -520,19 +278,11 @@ fn write_variants(
     tz: &Tz,
     table_data_type: Option<&TableDataType>,
 ) -> std::result::Result<BinaryColumn, jsonb::Error> {
-    write_variants_with_depth(scalars, tz, table_data_type, 0)
-}
-
-fn write_variants_with_depth(
-    scalars: impl IntoIterator<Item = ScalarRef>,
-    tz: &Tz,
-    table_data_type: Option<&TableDataType>,
-    depth: usize,
-) -> std::result::Result<BinaryColumn, jsonb::Error> {
     let iter = scalars.into_iter();
     let mut builder = BinaryColumnBuilder::with_capacity(iter.size_hint().0, 0);
+    let mut writer = NestedVariantWriter::new(tz);
     for scalar in iter {
-        write_variant_with_depth(scalar, tz, &mut builder.data, table_data_type, depth)?;
+        writer.write_scalar_row(&mut builder.data, scalar, table_data_type)?;
         builder.commit_row();
     }
     Ok(builder.build())
@@ -561,618 +311,578 @@ pub fn cast_scalars_to_variants(
 }
 
 /// How each level of a nested type is encoded, resolved once per column.
-enum NestedVariantLayout {
+struct NestedVariantLayout<'a> {
+    table_data_type: Option<&'a TableDataType>,
+    kind: LayoutKind<'a>,
+}
+
+enum LayoutKind<'a> {
     /// A STRUCT as a JSONB object: `fields[i]` named `names[i]`, written in `order`, which
     /// sorts the members by name as JSONB requires. The object header, key `JEntry`s, zeroed
     /// value `JEntry` slots, and key bytes are precomputed once in `template`.
     Object {
         template: ObjectTemplate,
         order: Vec<usize>,
-        fields: Vec<NestedVariantLayout>,
+        fields: Vec<NestedVariantLayout<'a>>,
     },
-    Array(Box<NestedVariantLayout>),
-    Map(Box<NestedVariantLayout>),
+    Array(Box<NestedVariantLayout<'a>>),
+    Map(Box<NestedVariantLayout<'a>>),
     /// Encodes `Array`, `Map`, anonymous `Tuple`, and all scalar columns directly from `Column`
     /// without needing `TableDataType` metadata.
     Dynamic,
-    /// Fallback carrying a `TableDataType` (e.g., duplicate STRUCT field names or oversized
-    /// header/key so `write_variant` reports the exact error).
-    Value(TableDataType),
+    /// Encode through the scalar path, e.g. to report duplicate STRUCT field names.
+    Fallback,
 }
 
-impl NestedVariantLayout {
-    fn new(table_data_type: &TableDataType) -> Self {
-        match table_data_type.remove_nullable() {
+impl<'a> NestedVariantLayout<'a> {
+    const DYNAMIC: Self = Self {
+        table_data_type: None,
+        kind: LayoutKind::Dynamic,
+    };
+
+    fn new(mut table_data_type: &'a TableDataType) -> Self {
+        while let TableDataType::Nullable(inner) = table_data_type {
+            table_data_type = inner;
+        }
+        Self {
+            table_data_type: Some(table_data_type),
+            kind: Self::kind(table_data_type),
+        }
+    }
+
+    fn kind(table_data_type: &'a TableDataType) -> LayoutKind<'a> {
+        match table_data_type {
             TableDataType::Tuple {
                 fields_name,
                 fields_type,
             } => {
                 let mut order = (0..fields_name.len()).collect::<Vec<_>>();
                 order.sort_by(|a, b| fields_name[*a].cmp(&fields_name[*b]));
-                if order
-                    .windows(2)
-                    .any(|pair| fields_name[pair[0]] == fields_name[pair[1]])
-                {
-                    // `write_variant` rejects duplicate keys; let it report the error.
-                    return Self::Value(table_data_type.remove_nullable());
-                }
-                let Ok(template) =
-                    ObjectTemplate::try_new(order.iter().map(|&i| fields_name[i].as_bytes()))
-                else {
-                    return Self::Value(table_data_type.remove_nullable());
+                // Duplicate or oversized names fall back so the scalar writer reports the error.
+                let Ok(template) = ObjectTemplate::try_new(
+                    order.iter().map(|&i| fields_name[i].as_str()),
+                    DuplicateKeyPolicy::Reject,
+                ) else {
+                    return LayoutKind::Fallback;
                 };
                 let fields = fields_type.iter().map(Self::new).collect();
-                Self::Object {
+                LayoutKind::Object {
                     template,
                     order,
                     fields,
                 }
             }
-            TableDataType::Array(item) => Self::Array(Box::new(Self::new(&item))),
-            TableDataType::Map(entry) => match entry.remove_nullable() {
-                TableDataType::Tuple { fields_type, .. } if fields_type.len() == 2 => {
-                    Self::Map(Box::new(Self::new(&fields_type[1])))
+            TableDataType::Array(item) => LayoutKind::Array(Box::new(Self::new(item))),
+            TableDataType::Map(entry) => {
+                let mut entry = entry.as_ref();
+                while let TableDataType::Nullable(inner) = entry {
+                    entry = inner;
                 }
-                _ => Self::Dynamic,
-            },
-            _ => Self::Dynamic,
+                match entry {
+                    TableDataType::Tuple { fields_type, .. } if fields_type.len() == 2 => {
+                        LayoutKind::Map(Box::new(Self::new(&fields_type[1])))
+                    }
+                    _ => LayoutKind::Dynamic,
+                }
+            }
+            _ => LayoutKind::Dynamic,
         }
     }
 }
 
-/// Writes JSONB values of a column straight into one buffer using [`JsonbBufWriter`].
+#[derive(Default)]
+struct MapKeyScratch {
+    rows: Vec<usize>,
+    formatted: String,
+    spans: Vec<Range<usize>>,
+}
+
+/// Feeds SQL values directly to jsonb's single-buffer writer.
 struct NestedVariantWriter<'a> {
     tz: &'a Tz,
-    writer: JsonbBufWriter,
-    // Reused scratch buffer for rare fallback leaf types (e.g., Geometry/Bitmap/Encoded).
-    scratch: Vec<u8>,
-    // Reused stack buffers for sorting/deduplicating MAP keys without per-row allocations.
-    map_indices: Vec<usize>,
-    map_key_buf: Vec<u8>,
-    map_key_spans: Vec<(usize, usize, usize)>,
+    geojson: Vec<u8>,
+    // Nested MAPs borrow distinct buffers from the pool until their values are written.
+    map_keys: Vec<MapKeyScratch>,
 }
 
 impl<'a> NestedVariantWriter<'a> {
-    fn with_capacity(tz: &'a Tz, cap: usize) -> Self {
+    fn new(tz: &'a Tz) -> Self {
         Self {
             tz,
-            writer: JsonbBufWriter::with_capacity(cap),
-            scratch: Vec::new(),
-            map_indices: Vec::new(),
-            map_key_buf: Vec::new(),
-            map_key_spans: Vec::new(),
+            geojson: Vec::new(),
+            map_keys: Vec::new(),
         }
     }
 
-    /// Writes row `row` of `column` as a top-level JSONB value.
+    fn write_scalar_row(
+        &mut self,
+        out: &mut Vec<u8>,
+        scalar: ScalarRef<'_>,
+        table_data_type: Option<&TableDataType>,
+    ) -> std::result::Result<(), jsonb::Error> {
+        if let ScalarRef::Variant(bytes) = scalar {
+            out.extend_from_slice(bytes);
+            return Ok(());
+        }
+        write_jsonb_to(out, |writer| {
+            self.write_scalar(writer, scalar, table_data_type)
+        })
+    }
+
+    fn write_scalar(
+        &mut self,
+        writer: &mut ValueWriter<'_>,
+        scalar: ScalarRef<'_>,
+        mut table_data_type: Option<&TableDataType>,
+    ) -> std::result::Result<(), jsonb::Error> {
+        while let Some(TableDataType::Nullable(inner)) = table_data_type {
+            table_data_type = Some(inner.as_ref());
+        }
+        match scalar {
+            ScalarRef::Null => writer.null(),
+            ScalarRef::EmptyArray => writer.array(0, |_, _| Ok(())),
+            ScalarRef::EmptyMap => writer.object(0, |_| Ok(())),
+            ScalarRef::Number(n) => match n {
+                NumberScalar::Int8(n) => writer.int64(i64::from(n)),
+                NumberScalar::Int16(n) => writer.int64(i64::from(n)),
+                NumberScalar::Int32(n) => writer.int64(i64::from(n)),
+                NumberScalar::Int64(n) => writer.int64(n),
+                NumberScalar::UInt8(n) => writer.uint64(u64::from(n)),
+                NumberScalar::UInt16(n) => writer.uint64(u64::from(n)),
+                NumberScalar::UInt32(n) => writer.uint64(u64::from(n)),
+                NumberScalar::UInt64(n) => writer.uint64(n),
+                NumberScalar::Float32(n) => writer.float64(f64::from(n.0)),
+                NumberScalar::Float64(n) => writer.float64(n.0),
+            },
+            ScalarRef::Decimal(d) => match d {
+                DecimalScalar::Decimal64(n, size) => writer.decimal64(size.scale(), n),
+                DecimalScalar::Decimal128(n, size) => writer.decimal128(size.scale(), n),
+                DecimalScalar::Decimal256(n, size) => writer.decimal256(size.scale(), n.0),
+            },
+            ScalarRef::Boolean(b) => writer.boolean(b),
+            ScalarRef::Binary(b) => writer.binary(b),
+            ScalarRef::Opaque(o) => writer.binary(&o.to_le_bytes()),
+            ScalarRef::String(s) => writer.string(s),
+            ScalarRef::Timestamp(ts) => writer.timestamp(ts),
+            ScalarRef::TimestampTz(ts) => writer.timestamp_tz(ts.timestamp(), ts.seconds_offset()),
+            ScalarRef::TimestampNtz(ts) => writer.timestamp_ntz(ts),
+            ScalarRef::Date(d) => writer.date(d),
+            ScalarRef::Interval(i) => writer.interval(i.months(), i.days(), i.microseconds()),
+            ScalarRef::Array(col) => {
+                let item_type = match table_data_type {
+                    Some(TableDataType::Array(item)) => Some(item.as_ref()),
+                    _ => None,
+                };
+                let mut iter = col.iter();
+                writer.array(col.len(), |_, child| {
+                    self.write_scalar(
+                        child,
+                        iter.next().ok_or(jsonb::Error::InvalidJsonb)?,
+                        item_type,
+                    )
+                })
+            }
+            ScalarRef::Map(col) => {
+                let value_type = match table_data_type {
+                    Some(TableDataType::Map(entry)) => {
+                        let mut entry = entry.as_ref();
+                        while let TableDataType::Nullable(inner) = entry {
+                            entry = inner;
+                        }
+                        match entry {
+                            TableDataType::Tuple { fields_type, .. } if fields_type.len() == 2 => {
+                                Some(&fields_type[1])
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                self.write_map_entries(writer, &col, 0..col.len(), |this, child, values, i| {
+                    let scalar = values.index(i).ok_or(jsonb::Error::InvalidJsonb)?;
+                    this.write_scalar(child, scalar, value_type)
+                })
+            }
+            ScalarRef::Tuple(mut fields) => match table_data_type {
+                Some(TableDataType::Tuple {
+                    fields_name,
+                    fields_type,
+                }) => {
+                    if fields.len() != fields_name.len() || fields.len() != fields_type.len() {
+                        return Err(jsonb::Error::InvalidObject);
+                    }
+                    let mut order: SmallVec<[usize; 16]> = (0..fields.len()).collect();
+                    order.sort_unstable_by(|&a, &b| fields_name[a].cmp(&fields_name[b]));
+                    writer.object_from_sorted_keys(
+                        order.iter().map(|&i| fields_name[i].as_str()),
+                        DuplicateKeyPolicy::Reject,
+                        |i, child| {
+                            let i = order[i];
+                            self.write_scalar(
+                                child,
+                                std::mem::take(&mut fields[i]),
+                                Some(&fields_type[i]),
+                            )
+                        },
+                    )
+                }
+                _ => write_positional_tuple(writer, fields.len(), |i, child| {
+                    self.write_scalar(child, std::mem::take(&mut fields[i]), None)
+                }),
+            },
+            ScalarRef::Bitmap(b) => {
+                let bitmap = deserialize_bitmap(b).unwrap();
+                let len = usize::try_from(bitmap.len()).map_err(|_| jsonb::Error::ValueTooLarge)?;
+                let mut values = bitmap.iter();
+                writer.array(len, |_, child| {
+                    child.uint64(values.next().ok_or(jsonb::Error::InvalidJsonb)?)
+                })
+            }
+            ScalarRef::Variant(bytes) => writer.raw(RawJsonb::new(bytes)),
+            ScalarRef::Geometry(bytes) => self.write_geometry(writer, bytes),
+            ScalarRef::Geography(bytes) => self.write_geometry(writer, bytes.0),
+            ScalarRef::Vector(VectorScalarRef::Int8(values)) => {
+                writer.array(values.len(), |i, child| child.int64(i64::from(values[i])))
+            }
+            ScalarRef::Vector(VectorScalarRef::Float32(values)) => writer
+                .array(values.len(), |i, child| {
+                    child.float64(f64::from(values[i].0))
+                }),
+        }
+    }
+
+    fn write_geometry(
+        &mut self,
+        writer: &mut ValueWriter<'_>,
+        bytes: &[u8],
+    ) -> std::result::Result<(), jsonb::Error> {
+        let geom = Ewkb(bytes).to_json().expect("failed to decode wkb data");
+        self.geojson.clear();
+        jsonb::parse_owned_jsonb_with_buf(geom.as_bytes(), &mut self.geojson)?;
+        writer.raw(RawJsonb::new(&self.geojson))
+    }
+
+    /// Writes one row. Existing top-level VARIANT values pass through unchanged.
     fn write_row(
         &mut self,
-        layout: &NestedVariantLayout,
-        column: &Column,
+        out: &mut Vec<u8>,
+        layout: &NestedVariantLayout<'_>,
+        mut column: &Column,
         row: usize,
-        depth: usize,
     ) -> std::result::Result<(), jsonb::Error> {
-        match (layout, column) {
-            (_, Column::Nullable(nullable)) => {
-                if nullable.validity().get_bit(row) {
-                    self.write_row(layout, nullable.column(), row, depth)
-                } else {
-                    self.writer.write_null_row();
-                    Ok(())
-                }
+        while let Column::Nullable(nullable) = column {
+            if !nullable.validity().get_bit(row) {
+                return write_jsonb_to(out, |writer| writer.null());
             }
-            (_, Column::Null { .. }) => {
-                self.writer.write_null_row();
+            column = nullable.column();
+        }
+        match (&layout.kind, column) {
+            (_, Column::Variant(col)) => {
+                out.extend_from_slice(col.index(row).ok_or(jsonb::Error::InvalidJsonb)?);
                 Ok(())
             }
-            (_, Column::EmptyArray { .. }) => {
-                enter_depth(depth)?;
-                self.writer.write_empty_array_row();
-                Ok(())
+            (_, Column::Encoded(_)) => {
+                let scalar = column.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
+                self.write_scalar_row(out, scalar, layout.table_data_type)
             }
-            (_, Column::EmptyMap { .. }) => {
-                enter_depth(depth)?;
-                self.writer.write_empty_object_row();
-                Ok(())
+            _ => write_jsonb_to(out, |writer| self.write_value(writer, layout, column, row)),
+        }
+    }
+
+    fn write_value(
+        &mut self,
+        writer: &mut ValueWriter<'_>,
+        layout: &NestedVariantLayout<'_>,
+        mut column: &Column,
+        row: usize,
+    ) -> std::result::Result<(), jsonb::Error> {
+        while let Column::Nullable(nullable) = column {
+            if !nullable.validity().get_bit(row) {
+                return writer.null();
             }
-            (_, Column::Boolean(col)) => {
-                self.writer.write_bool_row(col.get_bit(row));
-                Ok(())
-            }
+            column = nullable.column();
+        }
+        match (&layout.kind, column) {
+            (_, Column::Null { .. }) => writer.null(),
+            (_, Column::Boolean(col)) => writer.boolean(col.get_bit(row)),
+            (_, Column::EmptyArray { .. }) => writer.array(0, |_, _| Ok(())),
+            (_, Column::EmptyMap { .. }) => writer.object(0, |_| Ok(())),
             (_, Column::Variant(col)) => {
                 let bytes = col.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
-                if depth > 0 {
-                    check_raw_depth(bytes, depth)?;
-                }
-                self.writer.extend_from_slice(bytes);
-                Ok(())
+                writer.raw(RawJsonb::new(bytes))
             }
-            (NestedVariantLayout::Object { .. }, Column::Tuple(_))
-            | (NestedVariantLayout::Dynamic, Column::Tuple(_))
-            | (NestedVariantLayout::Array(_), Column::Array(_))
-            | (NestedVariantLayout::Dynamic, Column::Array(_))
-            | (NestedVariantLayout::Map(_), Column::Map(_))
-            | (NestedVariantLayout::Dynamic, Column::Map(_)) => {
-                self.write_container(layout, column, row, depth)
-            }
-            (NestedVariantLayout::Value(_), _) => {
-                self.write_fallback_row(layout, column, row, depth)
-            }
-            _ => self.write_scalar_or_fallback_row(layout, column, row, depth),
-        }
-    }
-
-    #[inline]
-    fn write_scalar_or_fallback_row(
-        &mut self,
-        layout: &NestedVariantLayout,
-        column: &Column,
-        row: usize,
-        depth: usize,
-    ) -> std::result::Result<(), jsonb::Error> {
-        match column {
-            Column::String(_)
-            | Column::Number(_)
-            | Column::Decimal(_)
-            | Column::Binary(_)
-            | Column::Date(_)
-            | Column::Timestamp(_)
-            | Column::TimestampTz(_)
-            | Column::TimestampNtz(_)
-            | Column::Interval(_)
-            | Column::Opaque(_) => self
-                .writer
-                .write_scalar_row(|w| write_leaf_scalar_member(w, column, row)),
-            _ => self.write_fallback_row(layout, column, row, depth),
-        }
-    }
-
-    /// Writes a member of a container, returning its `JEntry`.
-    fn write_member(
-        &mut self,
-        layout: &NestedVariantLayout,
-        column: &Column,
-        row: usize,
-        depth: usize,
-    ) -> std::result::Result<u32, jsonb::Error> {
-        match (layout, column) {
-            (_, Column::Nullable(nullable)) => {
-                if nullable.validity().get_bit(row) {
-                    self.write_member(layout, nullable.column(), row, depth)
-                } else {
-                    Ok(self.writer.write_null_member())
-                }
-            }
-            (_, Column::Null { .. }) => Ok(self.writer.write_null_member()),
-            (_, Column::Boolean(col)) => Ok(self.writer.write_bool_member(col.get_bit(row))),
-            (_, Column::EmptyArray { .. }) => {
-                enter_depth(depth)?;
-                self.writer.write_empty_array_member()
-            }
-            (_, Column::EmptyMap { .. }) => {
-                enter_depth(depth)?;
-                self.writer.write_empty_object_member()
-            }
-            (_, Column::String(col)) => self.writer.write_str_member(col.value(row).as_bytes()),
-            (_, Column::Number(_))
-            | (_, Column::Decimal(_))
-            | (_, Column::Binary(_))
-            | (_, Column::Date(_))
-            | (_, Column::Timestamp(_))
-            | (_, Column::TimestampTz(_))
-            | (_, Column::TimestampNtz(_))
-            | (_, Column::Interval(_))
-            | (_, Column::Opaque(_))
-                if !matches!(layout, NestedVariantLayout::Value(_)) =>
-            {
-                write_leaf_scalar_member(&mut self.writer, column, row)
-            }
-            (_, Column::Variant(col)) => {
-                let bytes = col.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
-                self.writer.append_raw_variant_member(bytes, depth)
-            }
-            (NestedVariantLayout::Object { .. }, Column::Tuple(_))
-            | (NestedVariantLayout::Dynamic, Column::Tuple(_))
-            | (NestedVariantLayout::Array(_), Column::Array(_))
-            | (NestedVariantLayout::Dynamic, Column::Array(_))
-            | (NestedVariantLayout::Map(_), Column::Map(_))
-            | (NestedVariantLayout::Dynamic, Column::Map(_)) => {
-                let start = self.writer.len();
-                self.write_container(layout, column, row, depth)?;
-                JsonbBufWriter::finish_container_member(self.writer.len() - start)
-            }
-            _ => {
-                self.scratch.clear();
-                let mut scratch = std::mem::take(&mut self.scratch);
-                let result = self.encode_fallback_value(layout, column, row, depth, &mut scratch);
-                let entry = result.and_then(|_| self.writer.append_encoded_member(&scratch));
-                self.scratch = scratch;
-                entry
-            }
-        }
-    }
-
-    /// Writes an object, array, or map container directly in place.
-    fn write_container(
-        &mut self,
-        layout: &NestedVariantLayout,
-        column: &Column,
-        row: usize,
-        depth: usize,
-    ) -> std::result::Result<(), jsonb::Error> {
-        let next_depth = enter_depth(depth)?;
-        match (layout, column) {
             (
-                NestedVariantLayout::Object {
+                LayoutKind::Object {
                     template,
                     order,
                     fields,
                 },
                 Column::Tuple(columns),
-            ) => {
-                let mut val_jentry = self.writer.begin_templated_object(template);
-                for &i in order {
-                    let entry = self.write_member(&fields[i], &columns[i], row, next_depth)?;
-                    self.writer.set_jentry(&mut val_jentry, entry);
-                }
-                Ok(())
+            ) => writer.object_with_template(template, |i, child| {
+                let field = order[i];
+                self.write_value(child, &fields[field], &columns[field], row)
+            }),
+            (LayoutKind::Dynamic, Column::Tuple(columns)) => {
+                write_positional_tuple(writer, columns.len(), |i, child| {
+                    self.write_value(child, &NestedVariantLayout::DYNAMIC, &columns[i], row)
+                })
             }
-            (NestedVariantLayout::Dynamic, Column::Tuple(columns)) => {
-                self.write_anonymous_tuple(columns, row, next_depth)
+            (LayoutKind::Array(item), Column::Array(array)) => {
+                self.write_array_container(writer, item, array, row)
             }
-            (NestedVariantLayout::Array(item), Column::Array(array)) => {
-                self.write_array_container(item, array, row, next_depth)
+            (LayoutKind::Dynamic, Column::Array(array)) => {
+                self.write_array_container(writer, &NestedVariantLayout::DYNAMIC, array, row)
             }
-            (NestedVariantLayout::Dynamic, Column::Array(array)) => {
-                self.write_array_container(&NestedVariantLayout::Dynamic, array, row, next_depth)
+            (LayoutKind::Map(val_layout), Column::Map(map)) => {
+                self.write_map_container(writer, val_layout, map, row)
             }
-            (NestedVariantLayout::Map(val_layout), Column::Map(map)) => {
-                self.write_map_container(val_layout, map, row, next_depth)
+            (LayoutKind::Dynamic, Column::Map(map)) => {
+                self.write_map_container(writer, &NestedVariantLayout::DYNAMIC, map, row)
             }
-            (NestedVariantLayout::Dynamic, Column::Map(map)) => {
-                self.write_map_container(&NestedVariantLayout::Dynamic, map, row, next_depth)
+            (
+                _,
+                Column::String(_)
+                | Column::Number(_)
+                | Column::Decimal(_)
+                | Column::Binary(_)
+                | Column::Date(_)
+                | Column::Timestamp(_)
+                | Column::TimestampTz(_)
+                | Column::TimestampNtz(_)
+                | Column::Interval(_)
+                | Column::Opaque(_),
+            ) => write_leaf_scalar(writer, column, row),
+            _ => {
+                let scalar = column.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
+                self.write_scalar(writer, scalar, layout.table_data_type)
             }
-            _ => unreachable!("write_container is called with a matching layout"),
         }
     }
 
     fn write_array_container(
         &mut self,
-        item_layout: &NestedVariantLayout,
+        writer: &mut ValueWriter<'_>,
+        item_layout: &NestedVariantLayout<'_>,
         array: &super::array::ArrayColumn<AnyType>,
         row: usize,
-        next_depth: usize,
     ) -> std::result::Result<(), jsonb::Error> {
         let offsets = array.offsets();
         let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-        let mut index = self.writer.begin_array(end - start)?;
-        for i in start..end {
-            let entry = self.write_member(item_layout, array.values(), i, next_depth)?;
-            self.writer.set_jentry(&mut index, entry);
-        }
-        Ok(())
-    }
-
-    fn write_anonymous_tuple(
-        &mut self,
-        columns: &[Column],
-        row: usize,
-        next_depth: usize,
-    ) -> std::result::Result<(), jsonb::Error> {
-        let len = columns.len();
-        if len <= 9 {
-            // Single-digit keys "1"..="9" are already in lexicographical order.
-            let mut index = self.writer.begin_object(len)?;
-            for i in 0..len {
-                let digit = [b'1' + i as u8];
-                self.writer.write_object_key(&mut index, &digit)?;
-            }
-            for col in columns {
-                let entry =
-                    self.write_member(&NestedVariantLayout::Dynamic, col, row, next_depth)?;
-                self.writer.set_jentry(&mut index, entry);
-            }
-            return Ok(());
-        }
-        let mut keys: Vec<(String, usize)> = (0..len).map(|i| (format!("{}", i + 1), i)).collect();
-        keys.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut index = self.writer.begin_object(len)?;
-        for (key, _) in &keys {
-            self.writer.write_object_key(&mut index, key.as_bytes())?;
-        }
-        for (_, col_idx) in keys {
-            let entry = self.write_member(
-                &NestedVariantLayout::Dynamic,
-                &columns[col_idx],
-                row,
-                next_depth,
-            )?;
-            self.writer.set_jentry(&mut index, entry);
-        }
-        Ok(())
+        writer.array(end - start, |i, child| {
+            self.write_value(child, item_layout, array.values(), start + i)
+        })
     }
 
     fn write_map_container(
         &mut self,
-        val_layout: &NestedVariantLayout,
+        writer: &mut ValueWriter<'_>,
+        val_layout: &NestedVariantLayout<'_>,
         map: &super::array::ArrayColumn<AnyType>,
         row: usize,
-        next_depth: usize,
     ) -> std::result::Result<(), jsonb::Error> {
         let offsets = map.offsets();
-        let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-        if start == end {
-            self.writer.write_empty_object_row();
-            return Ok(());
-        }
-        let Column::Tuple(fields) = map.values() else {
-            return self.write_fallback_row(
-                &NestedVariantLayout::Dynamic,
-                &Column::Map(Box::new(map.clone())),
-                row,
-                next_depth - 1,
-            );
-        };
-        if fields.len() != 2 {
-            return Err(jsonb::Error::InvalidJsonb);
-        }
-        let keys_col = &fields[0];
-        let vals_col = &fields[1];
-
-        // Fast path: String (or Nullable<String>) keys — zero string formatting / heap allocs.
-        let string_keys = match keys_col {
-            Column::String(s) => Some((s, None)),
-            Column::Nullable(nullable) => match nullable.column() {
-                Column::String(s) => Some((s, Some(nullable.validity()))),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((str_col, validity)) = string_keys {
-            if let Some(validity) = validity {
-                for i in start..end {
-                    if !validity.get_bit(i) {
-                        return Err(jsonb::Error::InvalidCast);
-                    }
-                }
-            }
-            let base = self.map_indices.len();
-            self.map_indices.extend(start..end);
-            let res = (|| -> std::result::Result<(), jsonb::Error> {
-                self.map_indices[base..].sort_unstable_by(|&a, &b| {
-                    str_col
-                        .value(a)
-                        .cmp(str_col.value(b))
-                        .then_with(|| a.cmp(&b))
-                });
-                let mut write_pos = base;
-                let total_end = self.map_indices.len();
-                for read_pos in base..total_end {
-                    let idx = self.map_indices[read_pos];
-                    if write_pos > base
-                        && str_col.value(self.map_indices[write_pos - 1]) == str_col.value(idx)
-                    {
-                        let shadowed = self.map_indices[write_pos - 1];
-                        self.map_indices[write_pos - 1] = idx;
-                        // Validate shadowed entry as a standalone row (matching scalar path's
-                        // `write_variant_with_depth` before `kvs.insert`, where raw `Variant`
-                        // bytes are only validated when embedded for the surviving key).
-                        let mark = self.writer.len();
-                        self.write_row(val_layout, vals_col, shadowed, next_depth)?;
-                        self.writer.truncate(mark);
-                    } else {
-                        self.map_indices[write_pos] = idx;
-                        write_pos += 1;
-                    }
-                }
-                self.map_indices.truncate(write_pos);
-
-                let count = write_pos - base;
-                let mut index = self.writer.begin_object(count)?;
-                for pos in base..write_pos {
-                    let entry_row = self.map_indices[pos];
-                    self.writer
-                        .write_object_key(&mut index, str_col.value(entry_row).as_bytes())?;
-                }
-                for pos in base..write_pos {
-                    let entry_row = self.map_indices[pos];
-                    let entry = self.write_member(val_layout, vals_col, entry_row, next_depth)?;
-                    self.writer.set_jentry(&mut index, entry);
-                }
-                Ok(())
-            })();
-            self.map_indices.truncate(base);
-            return res;
-        }
-
-        // General path: format non-string keys into reused stack buffers (zero per-entry allocs).
-        let buf_base = self.map_key_buf.len();
-        let span_base = self.map_key_spans.len();
-        let res = (|| -> std::result::Result<(), jsonb::Error> {
-            for i in start..end {
-                let key_start = self.map_key_buf.len();
-                let scalar = keys_col.index(i).ok_or(jsonb::Error::InvalidJsonb)?;
-                match scalar {
-                    ScalarRef::String(v) => {
-                        self.map_key_buf.extend_from_slice(v.as_bytes());
-                    }
-                    ScalarRef::Number(v) => {
-                        let _ = write!(&mut self.map_key_buf, "{v}");
-                    }
-                    ScalarRef::Decimal(v) => {
-                        let _ = write!(&mut self.map_key_buf, "{v}");
-                    }
-                    ScalarRef::Boolean(v) => {
-                        let _ = write!(&mut self.map_key_buf, "{v}");
-                    }
-                    ScalarRef::Timestamp(v) => {
-                        let _ =
-                            write!(&mut self.map_key_buf, "{}", timestamp_to_string(v, self.tz));
-                    }
-                    ScalarRef::Date(v) => {
-                        self.map_key_buf
-                            .extend_from_slice(date_to_string(v).as_bytes());
-                    }
-                    _ => return Err(jsonb::Error::InvalidCast),
-                }
-                let key_end = self.map_key_buf.len();
-                self.map_key_spans.push((key_start, key_end, i));
-            }
-            let key_buf = &self.map_key_buf;
-            self.map_key_spans[span_base..].sort_unstable_by(|a, b| {
-                key_buf[a.0..a.1]
-                    .cmp(&key_buf[b.0..b.1])
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-            let mut write_pos = span_base;
-            let total_end = self.map_key_spans.len();
-            for read_pos in span_base..total_end {
-                let cur = self.map_key_spans[read_pos];
-                if write_pos > span_base {
-                    let prev = self.map_key_spans[write_pos - 1];
-                    if self.map_key_buf[prev.0..prev.1] == self.map_key_buf[cur.0..cur.1] {
-                        self.map_key_spans[write_pos - 1] = cur;
-                        // Validate shadowed entry as a standalone row (matching scalar path's
-                        // `write_variant_with_depth` before `kvs.insert`, where raw `Variant`
-                        // bytes are only validated when embedded for the surviving key).
-                        let mark = self.writer.len();
-                        self.write_row(val_layout, vals_col, prev.2, next_depth)?;
-                        self.writer.truncate(mark);
-                        continue;
-                    }
-                }
-                self.map_key_spans[write_pos] = cur;
-                write_pos += 1;
-            }
-            self.map_key_spans.truncate(write_pos);
-
-            let count = write_pos - span_base;
-            let mut index = self.writer.begin_object(count)?;
-            for pos in span_base..write_pos {
-                let (ks, ke, _) = self.map_key_spans[pos];
-                self.writer
-                    .write_object_key(&mut index, &self.map_key_buf[ks..ke])?;
-            }
-            for pos in span_base..write_pos {
-                let (_, _, entry_row) = self.map_key_spans[pos];
-                let entry = self.write_member(val_layout, vals_col, entry_row, next_depth)?;
-                self.writer.set_jentry(&mut index, entry);
-            }
-            Ok(())
-        })();
-        self.map_key_buf.truncate(buf_base);
-        self.map_key_spans.truncate(span_base);
-        res
+        let rows = offsets[row] as usize..offsets[row + 1] as usize;
+        self.write_map_entries(writer, map.values(), rows, |this, child, values, i| {
+            this.write_value(child, val_layout, values, i)
+        })
     }
 
-    /// Fallback for rare types (`Geometry`, `Geography`, `Bitmap`, `Vector`, `Encoded`) or
-    /// `NestedVariantLayout::Value`.
-    fn write_fallback_row(
+    fn write_map_entries(
         &mut self,
-        layout: &NestedVariantLayout,
-        column: &Column,
-        row: usize,
-        depth: usize,
+        writer: &mut ValueWriter<'_>,
+        entries: &Column,
+        rows: Range<usize>,
+        mut write: impl FnMut(
+            &mut Self,
+            &mut ValueWriter<'_>,
+            &Column,
+            usize,
+        ) -> std::result::Result<(), jsonb::Error>,
     ) -> std::result::Result<(), jsonb::Error> {
-        let mut buf = std::mem::take(self.writer.buf_mut());
-        let result = self.encode_fallback_value(layout, column, row, depth, &mut buf);
-        *self.writer.buf_mut() = buf;
-        result
-    }
-
-    fn encode_fallback_value(
-        &self,
-        layout: &NestedVariantLayout,
-        column: &Column,
-        row: usize,
-        depth: usize,
-        buf: &mut Vec<u8>,
-    ) -> std::result::Result<(), jsonb::Error> {
-        let table_data_type = match layout {
-            NestedVariantLayout::Value(table_data_type) => Some(table_data_type),
-            _ => None,
+        if rows.is_empty() {
+            return writer.object(0, |_| Ok(()));
+        }
+        let Column::Tuple(fields) = entries else {
+            return Err(jsonb::Error::InvalidJsonb);
         };
-        let scalar = column.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
-        write_variant_with_depth(scalar, self.tz, buf, table_data_type, depth)
+        let [keys_col, values] = fields.as_slice() else {
+            return Err(jsonb::Error::InvalidJsonb);
+        };
+
+        let mut scratch = self.map_keys.pop().unwrap_or_default();
+        let result = (|| {
+            let start = rows.start;
+            scratch.rows.extend(rows.clone());
+            let string_keys = match keys_col {
+                Column::String(col) => Some((col, None)),
+                Column::Nullable(nullable) => match nullable.column() {
+                    Column::String(col) => Some((col, Some(nullable.validity()))),
+                    _ => None,
+                },
+                _ => None,
+            };
+            // Break ties by input row so KeepLast follows the original MAP order.
+            // The writer reads keys through the sorted rows, without collecting them.
+            if let Some((col, validity)) = string_keys {
+                if let Some(validity) = validity {
+                    for i in rows {
+                        if !validity.get_bit(i) {
+                            return Err(jsonb::Error::InvalidCast);
+                        }
+                    }
+                }
+                scratch.rows.sort_unstable_by(|&a, &b| {
+                    col.value(a).cmp(col.value(b)).then_with(|| a.cmp(&b))
+                });
+                writer.object_from_sorted_keys(
+                    scratch.rows.iter().map(|&i| col.value(i)),
+                    DuplicateKeyPolicy::KeepLast,
+                    |i, child| write(self, child, values, scratch.rows[i]),
+                )
+            } else {
+                scratch.formatted.clear();
+                scratch.spans.clear();
+                for i in rows {
+                    let key_start = scratch.formatted.len();
+                    let key = keys_col.index(i).ok_or(jsonb::Error::InvalidJsonb)?;
+                    format_map_key(&mut scratch.formatted, key, self.tz)?;
+                    scratch.spans.push(key_start..scratch.formatted.len());
+                }
+                let formatted = &scratch.formatted;
+                let spans = &scratch.spans;
+                let key_at = |i: usize| &formatted[spans[i - start].clone()];
+                scratch
+                    .rows
+                    .sort_unstable_by(|&a, &b| key_at(a).cmp(key_at(b)).then_with(|| a.cmp(&b)));
+                writer.object_from_sorted_keys(
+                    scratch.rows.iter().map(|&i| key_at(i)),
+                    DuplicateKeyPolicy::KeepLast,
+                    |i, child| write(self, child, values, scratch.rows[i]),
+                )
+            }
+        })();
+        scratch.rows.clear();
+        self.map_keys.push(scratch);
+        result
     }
 }
 
-/// Encodes a leaf scalar column element directly into `writer` as a container member
-/// (payload only, returning its `JEntry`), avoiding `ScalarRef` boxing and scratch copies.
+fn format_map_key(
+    buf: &mut String,
+    key: ScalarRef<'_>,
+    tz: &Tz,
+) -> std::result::Result<(), jsonb::Error> {
+    let result = match key {
+        ScalarRef::String(v) => {
+            buf.push_str(v);
+            Ok(())
+        }
+        ScalarRef::Number(v) => write!(buf, "{v}"),
+        ScalarRef::Decimal(v) => write!(buf, "{v}"),
+        ScalarRef::Boolean(v) => write!(buf, "{v}"),
+        ScalarRef::Timestamp(v) => write!(buf, "{}", timestamp_to_string(v, tz)),
+        ScalarRef::Date(v) => {
+            buf.push_str(&date_to_string(v));
+            Ok(())
+        }
+        _ => return Err(jsonb::Error::InvalidCast),
+    };
+    result.map_err(|_| jsonb::Error::InvalidCast)
+}
+
+fn write_positional_tuple(
+    writer: &mut ValueWriter<'_>,
+    len: usize,
+    mut write: impl FnMut(usize, &mut ValueWriter<'_>) -> std::result::Result<(), jsonb::Error>,
+) -> std::result::Result<(), jsonb::Error> {
+    const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    if len <= DIGITS.len() {
+        return writer.object_from_sorted_keys(
+            DIGITS[..len].iter().copied(),
+            DuplicateKeyPolicy::Reject,
+            write,
+        );
+    }
+    let mut keys: Vec<_> = (0..len).map(|i| ((i + 1).to_string(), i)).collect();
+    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    writer.object(len, |object| {
+        for (key, _) in &keys {
+            object.key(key)?;
+        }
+        for (_, i) in keys {
+            object.value(|child| write(i, child))?;
+        }
+        Ok(())
+    })
+}
+
+/// Encodes a leaf directly from its typed column, without a `ScalarRef` or scratch copy.
 #[inline]
-fn write_leaf_scalar_member(
-    writer: &mut JsonbBufWriter,
+fn write_leaf_scalar(
+    writer: &mut ValueWriter<'_>,
     column: &Column,
     row: usize,
-) -> std::result::Result<u32, jsonb::Error> {
+) -> std::result::Result<(), jsonb::Error> {
     match column {
-        Column::String(col) => writer.write_str_member(col.value(row).as_bytes()),
+        Column::String(col) => writer.string(col.value(row)),
         Column::Number(col) => match col {
-            NumberColumn::Int8(b) => writer.write_i64_member(b[row] as i64),
-            NumberColumn::Int16(b) => writer.write_i64_member(b[row] as i64),
-            NumberColumn::Int32(b) => writer.write_i64_member(b[row] as i64),
-            NumberColumn::Int64(b) => writer.write_i64_member(b[row]),
-            NumberColumn::UInt8(b) => writer.write_u64_member(b[row] as u64),
-            NumberColumn::UInt16(b) => writer.write_u64_member(b[row] as u64),
-            NumberColumn::UInt32(b) => writer.write_u64_member(b[row] as u64),
-            NumberColumn::UInt64(b) => writer.write_u64_member(b[row]),
-            NumberColumn::Float32(b) => writer.write_f64_member(b[row].0 as f64),
-            NumberColumn::Float64(b) => writer.write_f64_member(b[row].0),
+            NumberColumn::Int8(b) => writer.int64(i64::from(b[row])),
+            NumberColumn::Int16(b) => writer.int64(i64::from(b[row])),
+            NumberColumn::Int32(b) => writer.int64(i64::from(b[row])),
+            NumberColumn::Int64(b) => writer.int64(b[row]),
+            NumberColumn::UInt8(b) => writer.uint64(u64::from(b[row])),
+            NumberColumn::UInt16(b) => writer.uint64(u64::from(b[row])),
+            NumberColumn::UInt32(b) => writer.uint64(u64::from(b[row])),
+            NumberColumn::UInt64(b) => writer.uint64(b[row]),
+            NumberColumn::Float32(b) => writer.float64(f64::from(b[row].0)),
+            NumberColumn::Float64(b) => writer.float64(b[row].0),
         },
         Column::Decimal(col) => match col {
-            DecimalColumn::Decimal64(b, size) => {
-                writer.write_decimal64_member(size.scale(), b[row])
-            }
-            DecimalColumn::Decimal128(b, size) => {
-                writer.write_decimal128_member(size.scale(), b[row])
-            }
-            DecimalColumn::Decimal256(b, size) => {
-                writer.write_decimal256_member(size.scale(), b[row].0)
-            }
+            DecimalColumn::Decimal64(b, size) => writer.decimal64(size.scale(), b[row]),
+            DecimalColumn::Decimal128(b, size) => writer.decimal128(size.scale(), b[row]),
+            DecimalColumn::Decimal256(b, size) => writer.decimal256(size.scale(), b[row].0),
         },
         Column::Binary(col) => {
             let bytes = col.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
-            writer.write_binary_member(bytes)
+            writer.binary(bytes)
         }
-        Column::Date(col) => writer.write_date_member(col[row]),
-        Column::Timestamp(col) => writer.write_timestamp_member(col[row]),
+        Column::Date(col) => writer.date(col[row]),
+        Column::Timestamp(col) => writer.timestamp(col[row]),
         Column::TimestampTz(col) => {
             let ts = col[row];
-            writer.write_timestamp_tz_member(ts.timestamp(), ts.seconds_offset())
+            writer.timestamp_tz(ts.timestamp(), ts.seconds_offset())
         }
-        Column::TimestampNtz(col) => writer.write_timestamp_ntz_member(col[row]),
+        Column::TimestampNtz(col) => writer.timestamp_ntz(col[row]),
         Column::Interval(col) => {
             let iv = col[row];
-            writer.write_interval_member(iv.months(), iv.days(), iv.microseconds())
+            writer.interval(iv.months(), iv.days(), iv.microseconds())
         }
         Column::Opaque(col) => {
             let o = col.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
-            let bytes = o.to_le_bytes();
-            writer.write_binary_member(&bytes)
+            writer.binary(&o.to_le_bytes())
         }
-        _ => unreachable!("write_leaf_scalar_member called on non-leaf column"),
+        _ => unreachable!("write_leaf_scalar called on non-leaf column"),
     }
 }
 
 fn encode_column_with_layout(
     column: &Column,
-    layout: &NestedVariantLayout,
+    layout: &NestedVariantLayout<'_>,
     tz: &Tz,
     mut on_error: impl FnMut(usize, ErrorCode),
 ) -> BinaryColumn {
-    let mut writer = NestedVariantWriter::with_capacity(tz, 0);
+    let mut writer = NestedVariantWriter::new(tz);
+    let mut data = Vec::new();
     let mut offsets = Vec::with_capacity(column.len() + 1);
     offsets.push(0u64);
     for row in 0..column.len() {
-        let start = writer.writer.len();
-        if let Err(err) = writer.write_row(layout, column, row, 0) {
-            writer.writer.truncate(start);
-            writer.writer.write_null_row();
+        // A failed row leaves `data` unchanged.
+        if let Err(err) = writer.write_row(&mut data, layout, column, row) {
+            data.extend_from_slice(JSONB_NULL);
             on_error(row, jsonb_encode_error(err));
         }
-        offsets.push(writer.writer.len() as u64);
+        offsets.push(data.len() as u64);
     }
-    let mut data = writer.writer.into_vec();
     if data.capacity().saturating_sub(data.len()) >= 64 * 1024
         && data.capacity() > data.len() + data.len() / 8
     {
@@ -1184,8 +894,9 @@ fn encode_column_with_layout(
 /// Encodes each row of a nested column (STRUCT, ARRAY, MAP, their nullable forms and anything they
 /// contain) as JSONB, naming STRUCT members after `table_data_type`.
 ///
-/// The bytes equal [`try_cast_scalar_to_variant`] with `Some(table_data_type)` row by row,
-/// and a NULL row is the JSONB `null`.
+/// For valid values, the bytes equal [`try_cast_scalar_to_variant`] with
+/// `Some(table_data_type)` row by row. A NULL row is the JSONB `null`. Embedded
+/// VARIANT values are checked by the streaming writer before they are copied.
 pub fn try_cast_nested_column_to_variants(
     column: &Column,
     table_data_type: &TableDataType,
@@ -1197,7 +908,9 @@ pub fn try_cast_nested_column_to_variants(
 }
 
 /// Encodes each row of any column (ARRAY, MAP, anonymous Tuple, or scalar) directly as JSONB
-/// into a single buffer, matching [`try_cast_scalar_to_variant`] with `None` row by row.
+/// into a single buffer, matching [`try_cast_scalar_to_variant`] with `None`
+/// row by row for valid values. Embedded VARIANT values are checked by the
+/// streaming writer; a top-level VARIANT column is reused unchanged.
 pub fn try_cast_column_to_variants(
     column: &Column,
     tz: &Tz,
@@ -1206,7 +919,7 @@ pub fn try_cast_column_to_variants(
     if let Column::Variant(col) = column {
         return col.clone();
     }
-    encode_column_with_layout(column, &NestedVariantLayout::Dynamic, tz, on_error)
+    encode_column_with_layout(column, &NestedVariantLayout::DYNAMIC, tz, on_error)
 }
 
 #[cfg(test)]
@@ -1646,7 +1359,7 @@ mod tests {
         )));
         assert_matches_scalar_path(&ni_map, None);
 
-        // Nested Map<String, Map<String, Int64>> (verifies stack-style map_indices recursion safety).
+        // Nested Map<String, Map<String, Int64>> exercises scratch reuse across recursion.
         let inner_str_map = Column::Map(Box::new(ArrayColumn::new(
             Column::Tuple(vec![
                 Column::String(StringColumn::from_slice(["b", "a", "c", "a"])),
@@ -1683,8 +1396,7 @@ mod tests {
         )));
         assert_matches_scalar_path(&outer_int_map, None);
 
-        // Duplicate MAP key where the earlier (shadowed) value is invalid (non-empty Map<Binary, Int64>)
-        // and the later value is valid (empty Map<Binary, Int64>): both column and scalar paths must fail.
+        // The earlier value has an unsupported inner MAP key, but KeepLast never reads it.
         let inner_bin_map = Column::Map(Box::new(ArrayColumn::new(
             Column::Tuple(vec![
                 Column::Binary(BinaryColumn::new(
@@ -1703,8 +1415,6 @@ mod tests {
             ]),
             Buffer::from(vec![0u64, 2]),
         )));
-        assert_matches_scalar_path(&dup_shadow_str_map, None);
-
         let dup_shadow_int_map = Column::Map(Box::new(ArrayColumn::new(
             Column::Tuple(vec![
                 Column::Number(NumberColumn::Int64(Buffer::from(vec![9, 9]))),
@@ -1712,30 +1422,33 @@ mod tests {
             ]),
             Buffer::from(vec![0u64, 2]),
         )));
-        assert_matches_scalar_path(&dup_shadow_int_map, None);
+        for (column, expected) in [
+            (dup_shadow_str_map, br#"{"same":{}}"#.as_slice()),
+            (dup_shadow_int_map, br#"{"9":{}}"#.as_slice()),
+        ] {
+            assert_matches_scalar_path(&column, None);
+            let out = try_cast_column_to_variants(&column, &UTC, |_, e| panic!("{e}"));
+            let expected = jsonb::parse_owned_jsonb(expected).unwrap();
+            assert_eq!(out.index(0), Some(expected.as_ref()));
+        }
 
-        // Duplicate MAP(K, Variant): truncated VARIANT on the discarded entry must NOT fail
-        // (matching scalar path's last-key-wins), while truncated VARIANT on the surviving
-        // entry MUST fail on both paths.
-        let mut valid_one = Vec::new();
-        jsonb::Value::Number(jsonb::Number::Int64(1))
-            .write_to_vec(&mut valid_one)
-            .unwrap();
+        // A truncated VARIANT only fails when it is the value that survives.
+        let valid_one = jsonb::parse_owned_jsonb(b"1").unwrap();
         let mut vb_discard_bad = BinaryColumnBuilder::with_capacity(2, 16);
         vb_discard_bad.put_slice(&[0xFF]); // truncated/corrupt (discarded)
         vb_discard_bad.commit_row();
-        vb_discard_bad.put_slice(&valid_one); // valid (surviving)
+        vb_discard_bad.put_slice(valid_one.as_ref()); // valid (surviving)
         vb_discard_bad.commit_row();
         let discard_bad_col = Column::Variant(vb_discard_bad.build());
 
         let mut vb_survive_bad = BinaryColumnBuilder::with_capacity(2, 16);
-        vb_survive_bad.put_slice(&valid_one); // valid (discarded)
+        vb_survive_bad.put_slice(valid_one.as_ref()); // valid (discarded)
         vb_survive_bad.commit_row();
         vb_survive_bad.put_slice(&[0xFF]); // truncated/corrupt (surviving)
         vb_survive_bad.commit_row();
         let survive_bad_col = Column::Variant(vb_survive_bad.build());
 
-        for vals in [discard_bad_col, survive_bad_col] {
+        for (vals, should_fail) in [(discard_bad_col, false), (survive_bad_col, true)] {
             let str_dup_var_map = Column::Map(Box::new(ArrayColumn::new(
                 Column::Tuple(vec![
                     Column::String(StringColumn::from_slice(["k", "k"])),
@@ -1743,8 +1456,6 @@ mod tests {
                 ]),
                 Buffer::from(vec![0u64, 2]),
             )));
-            assert_matches_scalar_path(&str_dup_var_map, None);
-
             let int_dup_var_map = Column::Map(Box::new(ArrayColumn::new(
                 Column::Tuple(vec![
                     Column::Number(NumberColumn::Int64(Buffer::from(vec![7, 7]))),
@@ -1752,7 +1463,22 @@ mod tests {
                 ]),
                 Buffer::from(vec![0u64, 2]),
             )));
-            assert_matches_scalar_path(&int_dup_var_map, None);
+            for (column, expected) in [
+                (str_dup_var_map, br#"{"k":1}"#.as_slice()),
+                (int_dup_var_map, br#"{"7":1}"#.as_slice()),
+            ] {
+                assert_matches_scalar_path(&column, None);
+                let mut errors = Vec::new();
+                let out = try_cast_column_to_variants(&column, &UTC, |row, _| errors.push(row));
+                if should_fail {
+                    assert_eq!(errors, [0]);
+                    assert_eq!(out.index(0), Some(JSONB_NULL));
+                } else {
+                    assert!(errors.is_empty());
+                    let expected = jsonb::parse_owned_jsonb(expected).unwrap();
+                    assert_eq!(out.index(0), Some(expected.as_ref()));
+                }
+            }
         }
     }
 
@@ -1802,6 +1528,32 @@ mod tests {
             ],
         };
         assert_matches_scalar_path(&struct_with_variant, Some(&ty));
+    }
+
+    #[test]
+    fn test_streaming_writer_rejects_truncated_embedded_payload() {
+        // Array of one string whose JEntry claims a byte that is missing.
+        let truncated = [0x80, 0, 0, 1, 0x10, 0, 0, 1];
+        let mut builder = BinaryColumnBuilder::with_capacity(3, 0);
+        for value in [JSONB_NULL, truncated.as_slice(), JSONB_NULL] {
+            builder.put_slice(value);
+            builder.commit_row();
+        }
+        let column = Column::Variant(builder.build());
+        let top_level = try_cast_column_to_variants(&column, &UTC, |_, e| panic!("{e}"));
+        assert_eq!(top_level.index(1), Some(truncated.as_slice()));
+
+        let array = Column::Array(Box::new(ArrayColumn::new(
+            column,
+            Buffer::from(vec![0u64, 1, 2, 3]),
+        )));
+        let mut errors = Vec::new();
+        let values = try_cast_column_to_variants(&array, &UTC, |row, _| errors.push(row));
+        let expected = jsonb::parse_owned_jsonb(b"[null]").unwrap();
+        assert_eq!(errors, [1]);
+        assert_eq!(values.index(0), Some(expected.as_ref()));
+        assert_eq!(values.index(1), Some(JSONB_NULL));
+        assert_eq!(values.index(2), Some(expected.as_ref()));
     }
 
     #[test]
@@ -1953,13 +1705,13 @@ mod tests {
                 assert_eq!(emb_errs.len(), 1);
                 assert!(emb_errs[0].1.contains("512"));
 
-                // Discarded MAP empty container at depth 512 (511 enclosing arrays + MAP + EmptyArray)
-                // must fail identically on both scalar and column paths for string and numeric keys.
+                // The discarded empty array would be at depth 513. Only the surviving null
+                // is written, so both string and numeric MAP keys fit within 512 levels.
                 let map_vals = Column::Nullable(Box::new(NullableColumn::new(
                     Column::EmptyArray { len: 2 },
                     Bitmap::from([true, false]),
                 )));
-                let str_map_513 = wrap_arrays(
+                let str_map = wrap_arrays(
                     Column::Map(Box::new(ArrayColumn::new(
                         Column::Tuple(vec![
                             Column::String(StringColumn::from_slice(["k", "k"])),
@@ -1969,15 +1721,7 @@ mod tests {
                     ))),
                     511,
                 );
-                assert_matches_scalar_path(&str_map_513, None);
-                let mut map_errs = Vec::new();
-                let _ = try_cast_column_to_variants(&str_map_513, &UTC, |r, e| {
-                    map_errs.push((r, e.message()))
-                });
-                assert_eq!(map_errs.len(), 1);
-                assert!(map_errs[0].1.contains("512"));
-
-                let int_map_513 = wrap_arrays(
+                let int_map = wrap_arrays(
                     Column::Map(Box::new(ArrayColumn::new(
                         Column::Tuple(vec![
                             Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 1]))),
@@ -1987,7 +1731,13 @@ mod tests {
                     ))),
                     511,
                 );
-                assert_matches_scalar_path(&int_map_513, None);
+                for map in [str_map, int_map] {
+                    assert_matches_scalar_path(&map, None);
+                    let result = try_cast_column_to_variants(&map, &UTC, |_, e| {
+                        panic!("discarded value should not be checked: {e}")
+                    });
+                    assert!(RawJsonb::new(result.index(0).unwrap()).to_value().is_ok());
+                }
 
                 // Spatial Point produces 2 containers (GeoJSON object + coordinates array):
                 // 510 enclosing arrays + Point = 512 succeeds & decodes; 511 + Point = 513 fails
