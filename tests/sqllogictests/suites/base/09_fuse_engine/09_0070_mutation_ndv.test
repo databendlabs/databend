@@ -123,6 +123,27 @@ SELECT column_name, distinct_count FROM fuse_statistic('test_mutation_ndv', 't_m
 b 1
 
 statement ok
+CREATE OR REPLACE TABLE t_update(a INT, b INT)
+
+statement ok
+INSERT INTO t_update SELECT number, 0 FROM numbers(1000)
+
+query I
+UPDATE t_update SET b = s.b FROM (SELECT number AS a, number + 100000 AS b FROM numbers(1000)) s WHERE t_update.a = s.a
+----
+1000
+
+query I
+SELECT count(DISTINCT b) FROM t_update
+----
+1000
+
+query TI
+SELECT column_name, distinct_count FROM fuse_statistic('test_mutation_ndv', 't_update') WHERE column_name = 'b'
+----
+b 1
+
+statement ok
 set enable_mutation_in_place_update = 0
 
 statement ok

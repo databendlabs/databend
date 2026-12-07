@@ -132,6 +132,7 @@ impl Binder {
         bind_context: &BindContext,
         mutation_type: &MutationType,
         strategy: &MutationStrategy,
+        update_from: bool,
         target_table_index: IndexType,
         row_id_index: Symbol,
         matched_evaluators: &[MatchedEvaluator],
@@ -148,7 +149,8 @@ impl Binder {
                 strategy,
                 MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched
             ),
-            MutationType::Update | MutationType::Delete => false,
+            MutationType::Update => update_from && *strategy == MutationStrategy::MatchedOnly,
+            MutationType::Delete => false,
         };
         let virtual_column = table
             .options()

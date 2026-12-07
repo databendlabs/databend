@@ -142,6 +142,10 @@ impl Binder {
             expected_ttl,
         } = mutation;
 
+        let update_from = matches!(&expression, MutationExpression::Update {
+            from: Some(_),
+            ..
+        });
         let (catalog_name, database_name, table_name, table_name_alias) = (
             target_table_identifier.catalog_name(),
             target_table_identifier.database_name(),
@@ -287,6 +291,7 @@ impl Binder {
             &bind_context,
             &mutation_type,
             &mutation_strategy,
+            update_from,
             target_table_index,
             target_table_row_id_index,
             &matched_evaluators,
