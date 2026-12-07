@@ -45,14 +45,16 @@ pub const OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ: &str = "materialized_view_
 pub const OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON: &str = "materialized_view_invalid_reason";
 /// Internal table option holding the source columns the MV reads, as JSON.
 pub const OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS: &str = "materialized_view_source_columns";
-/// Internal table option on a source table: how many materialized views read it.
+/// Internal table option on a source table: the ids of the materialized views that read it,
+/// separated by commas; empty when none does.
 ///
-/// Written by the meta API only: `0` when a FUSE table is created, the number of source bindings
-/// whenever CREATE or DROP of a materialized view changes them, and on the first metadata commit
-/// of a table created before the option existed. Absent means unknown, so readers must list the
-/// bindings. A count may exceed the bindings (garbage collection removes bindings without
-/// rewriting the source), never fall below them while every writer records it.
-pub const OPT_KEY_MATERIALIZED_VIEW_COUNT: &str = "materialized_view_count";
+/// Written by the meta API only: empty when a FUSE table is created, the ids of the source
+/// bindings whenever CREATE or DROP of a materialized view changes them, and on the first
+/// metadata commit of a table created before the option existed. Absent means unknown, so
+/// readers must list the bindings. The option may hold the id of a materialized view that no
+/// longer exists (garbage collection removes one without rewriting its source), which readers
+/// skip; it never misses a binding while every writer records it.
+pub const OPT_KEY_MATERIALIZED_VIEW_IDS: &str = "materialized_view_ids";
 /// Hidden physical column used to match source DELETE/UPDATE rows during refresh.
 pub const MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN: &str = "_mv_source_row_id";
 
@@ -171,26 +173,25 @@ impl TableMeta {
         self.materialized_view_invalid_reason().is_none()
     }
 
-    /// The number of materialized views reading this table, see
-    /// [`OPT_KEY_MATERIALIZED_VIEW_COUNT`]. `None` when it is not recorded or not a number.
-    pub fn materialized_view_count(&self) -> Option<u64> {
+    /// The ids of the materialized views reading this table, see
+    /// [`OPT_KEY_MATERIALIZED_VIEW_IDS`]. `None` when they are not recorded or not ids.
+    pub fn materialized_view_ids(&self) -> Option<BTreeSet<u64>> {
         self.options
-            .get(OPT_KEY_MATERIALIZED_VIEW_COUNT)?
-            .parse::<u64>()
-            .ok()
+            .get(OPT_KEY_MATERIALIZED_VIEW_IDS)?
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(|id| id.parse::<u64>().ok())
+            .collect()
     }
 
-    /// Whether a materialized view may read this table: `false` only when the recorded count is
-    /// 0, so a caller can skip listing the source bindings.
-    pub fn may_have_materialized_views(&self) -> bool {
-        self.materialized_view_count() != Some(0)
-    }
-
-    pub fn set_materialized_view_count(&mut self, count: u64) {
-        self.options.insert(
-            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
-            count.to_string(),
-        );
+    pub fn set_materialized_view_ids(&mut self, mv_ids: &BTreeSet<u64>) {
+        let mv_ids = mv_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        self.options
+            .insert(OPT_KEY_MATERIALIZED_VIEW_IDS.to_string(), mv_ids);
     }
 }
 
@@ -265,7 +266,9 @@ pub struct ListedMaterializedView {
 
 #[cfg(test)]
 mod tests {
-    use super::OPT_KEY_MATERIALIZED_VIEW_COUNT;
+    use std::collections::BTreeSet;
+
+    use super::OPT_KEY_MATERIALIZED_VIEW_IDS;
     use super::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
     use super::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ;
     use crate::schema::TableMeta;
@@ -309,26 +312,29 @@ mod tests {
     }
 
     #[test]
-    fn test_materialized_view_count() {
+    fn test_materialized_view_ids() {
         let mut table_meta = TableMeta::default();
 
-        // A table of an older version records no count: it may have materialized views.
-        assert_eq!(table_meta.materialized_view_count(), None);
-        assert!(table_meta.may_have_materialized_views());
+        // A table of an older version records no ids: it may have materialized views.
+        assert_eq!(table_meta.materialized_view_ids(), None);
 
-        table_meta.options.insert(
-            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
-            "invalid".to_string(),
+        for invalid in ["invalid", "1,x", "-1"] {
+            table_meta.options.insert(
+                OPT_KEY_MATERIALIZED_VIEW_IDS.to_string(),
+                invalid.to_string(),
+            );
+            assert_eq!(table_meta.materialized_view_ids(), None, "{invalid}");
+        }
+
+        table_meta.set_materialized_view_ids(&BTreeSet::new());
+        assert_eq!(table_meta.materialized_view_ids(), Some(BTreeSet::new()));
+
+        let mv_ids = BTreeSet::from([7, 42]);
+        table_meta.set_materialized_view_ids(&mv_ids);
+        assert_eq!(
+            table_meta.options[OPT_KEY_MATERIALIZED_VIEW_IDS],
+            "7,42".to_string()
         );
-        assert_eq!(table_meta.materialized_view_count(), None);
-        assert!(table_meta.may_have_materialized_views());
-
-        table_meta.set_materialized_view_count(0);
-        assert_eq!(table_meta.materialized_view_count(), Some(0));
-        assert!(!table_meta.may_have_materialized_views());
-
-        table_meta.set_materialized_view_count(2);
-        assert_eq!(table_meta.materialized_view_count(), Some(2));
-        assert!(table_meta.may_have_materialized_views());
+        assert_eq!(table_meta.materialized_view_ids(), Some(mv_ids));
     }
 }

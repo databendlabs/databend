@@ -18,7 +18,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_expression::DataBlock;
 use databend_common_meta_api::TableApi;
 use databend_common_meta_app::principal::GrantObject;
-use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
+use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_IDS;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::TableNameIdent;
@@ -220,7 +220,10 @@ async fn source_mv_count(fixture: &TestFixture, table_id: u64) -> anyhow::Result
         .get_table_meta_by_id(table_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("table {table_id} must exist"))?;
-    Ok(table_meta.data.materialized_view_count())
+    Ok(table_meta
+        .data
+        .materialized_view_ids()
+        .map(|mv_ids| mv_ids.len() as u64))
 }
 
 /// Whether the plan of `sql` reads materialized view `mv`.
@@ -238,8 +241,8 @@ async fn reads_mv(fixture: &TestFixture, sql: &str, mv: &str) -> anyhow::Result<
     Ok(explain.contains(&format!("table: default.mv_count.{mv}")))
 }
 
-/// A source table records how many MVs read it, so a query on a table without MV skips listing
-/// them, and a table of an older version, which records none, gets the count at its next commit.
+/// A source table records the MVs that read it, so a query reads them without listing them, and
+/// a table of an older version, which records none, gets them at its next commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_materialized_view_count_of_source() -> anyhow::Result<()> {
     let meta = LocalMetaService::new_testing::<DatabendRuntime>("mv-count").await?;
@@ -271,14 +274,14 @@ async fn test_materialized_view_count_of_source() -> anyhow::Result<()> {
     assert_eq!(source_mv_count(&fixture, source_id).await?, Some(1));
     assert!(reads_mv(&fixture, query, "mv").await?);
 
-    // A source of an older version records no count: its MVs are listed, and its next commit
-    // records the count.
+    // A source of an older version records no MV: its MVs are listed, and its next commit
+    // records them.
     UserApiProvider::instance()
         .get_meta_store_client()
         .upsert_table_option(UpsertTableOptionReq {
             table_id: source_id,
             seq: MatchSeq::Any,
-            options: HashMap::from([(OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(), None)]),
+            options: HashMap::from([(OPT_KEY_MATERIALIZED_VIEW_IDS.to_string(), None)]),
         })
         .await?;
     assert_eq!(source_mv_count(&fixture, source_id).await?, None);

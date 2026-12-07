@@ -119,7 +119,7 @@ pub use materialized_view::MVInfo;
 pub use materialized_view::MVSourceBinding;
 pub use materialized_view::MVSourceColumn;
 pub use materialized_view::MaterializedViewListFilter;
-pub use materialized_view::OPT_KEY_MATERIALIZED_VIEW_COUNT;
+pub use materialized_view::OPT_KEY_MATERIALIZED_VIEW_IDS;
 pub use materialized_view::OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON;
 pub use materialized_view::OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS;
 pub use materialized_view::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;

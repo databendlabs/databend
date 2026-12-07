@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -270,9 +271,10 @@ impl Catalog for SessionCatalog {
         &self,
         tenant: &Tenant,
         source_table_id: u64,
+        recorded_mv_ids: Option<&BTreeSet<u64>>,
     ) -> Result<Vec<MVInfo>> {
         self.inner
-            .list_valid_mvs_by_source_table_id(tenant, source_table_id)
+            .list_valid_mvs_by_source_table_id(tenant, source_table_id, recorded_mv_ids)
             .await
     }
 

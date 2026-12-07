@@ -21,7 +21,7 @@ use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING_BEGIN_VER;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_LEGACY_SNAPSHOT_LOC;
-use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_COUNT;
+use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_IDS;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION_FIXED_FLAG;
 
@@ -55,7 +55,7 @@ impl FuseTable {
             .remove(OPT_KEY_SNAPSHOT_LOCATION_FIXED_FLAG);
         table_meta.options.remove(OPT_KEY_CHANGE_TRACKING_BEGIN_VER);
         // The MVs of the source do not read the clone; `create_table` records that none does.
-        table_meta.options.remove(OPT_KEY_MATERIALIZED_VIEW_COUNT);
+        table_meta.options.remove(OPT_KEY_MATERIALIZED_VIEW_IDS);
         table_meta
             .options
             .insert(OPT_KEY_DATABASE_ID.to_string(), target_database_id);

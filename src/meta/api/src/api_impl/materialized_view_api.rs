@@ -28,13 +28,14 @@
 //!     -> MVSourceBinding (no state)
 //! __fd_table_by_id/<source_id>
 //!     -> TableMeta
-//!        options["materialized_view_count"] = <number of bindings of the source>
+//!        options["materialized_view_ids"] = <mv ids of the bindings of the source>
 //! ```
 //!
-//! CREATE and DROP of an MV rewrite the count of its source in the same transaction as the
-//! binding, so a query can skip listing the bindings of a source whose count is 0. A table that
-//! has no count, created by an older version, gets one at its first metadata commit; until then
-//! readers list its bindings.
+//! CREATE and DROP of an MV rewrite the ids of its source in the same transaction as the
+//! binding, so a query reads the MVs of a source by the ids its `TableMeta` records, without
+//! listing the bindings, and reads nothing when it records none. A table that records no ids,
+//! created by an older version, gets them at its first metadata commit; until then readers list
+//! its bindings. The bindings stay the source of truth: the ids are rewritten from them.
 //!
 //! Whether an MV is valid is recorded in its `TableMeta` options, on a best-effort
 //! basis. Source DDL does not touch MV metadata in its own transaction: a source
@@ -119,16 +120,26 @@ where
         self.get_pb(&ident).await
     }
 
-    /// List the valid MVs of a source table, for query rewrite.
+    /// Get the valid MVs of a source table, for query rewrite.
+    ///
+    /// `recorded_mv_ids` are the ids the `TableMeta` of the source records, see
+    /// `TableMeta::materialized_view_ids`: the MVs are read by them. `None` lists the bindings
+    /// of the source.
     #[logcall::logcall]
     #[fastrace::trace]
     async fn list_valid_mvs_by_source_table_id(
         &self,
         tenant: &Tenant,
         source_table_id: u64,
+        recorded_mv_ids: Option<&BTreeSet<u64>>,
     ) -> Result<Vec<MVInfo>, MetaError> {
-        let mut materialized_views =
-            list_mvs_by_source_table_id_impl(self, tenant, source_table_id).await?;
+        let mut materialized_views = match recorded_mv_ids {
+            Some(mv_ids) => {
+                let mv_ids = mv_ids.iter().copied().collect();
+                mvs_of_ids(self, tenant, source_table_id, mv_ids, true).await?
+            }
+            None => list_mvs_by_source_table_id_impl(self, tenant, source_table_id).await?,
+        };
         materialized_views.retain(|mv| mv.table_meta.data.is_valid_materialized_view());
         Ok(materialized_views)
     }
@@ -596,6 +607,23 @@ where
     KV: kvapi::KVApi<Error = MetaError> + ?Sized,
 {
     let mv_ids = mv_ids_of_source(kv_api, tenant, source_table_id).await?;
+    mvs_of_ids(kv_api, tenant, source_table_id, mv_ids, false).await
+}
+
+/// The MVs `mv_ids` of a source table.
+///
+/// `recorded` tells that the ids are those the source records rather than its bindings: one may
+/// be of an MV that no longer exists, which is skipped.
+async fn mvs_of_ids<KV>(
+    kv_api: &KV,
+    tenant: &Tenant,
+    source_table_id: u64,
+    mv_ids: Vec<u64>,
+    recorded: bool,
+) -> Result<Vec<MVInfo>, MetaError>
+where
+    KV: kvapi::KVApi<Error = MetaError> + ?Sized,
+{
     if mv_ids.is_empty() {
         return Ok(vec![]);
     }
@@ -626,12 +654,20 @@ where
         let (_, table_meta) = deserialize_struct_get_response::<TableId>(table_meta_response)?;
 
         let (Some(definition), Some(table_meta)) = (definition, table_meta) else {
-            warn!(
-                "source table {} references MV {} with incomplete metadata",
-                source_table_id, mv_id
-            );
+            if !recorded {
+                warn!(
+                    "source table {} references MV {} with incomplete metadata",
+                    source_table_id, mv_id
+                );
+            }
             continue;
         };
+        // DROP removes the definition with the binding, so a recorded MV that has one is bound.
+        if recorded
+            && table_meta.data.materialized_view_source_table_id().ok() != Some(source_table_id)
+        {
+            continue;
+        }
         mvs.push(MVInfo {
             mv_id: *mv_id,
             definition,
@@ -643,7 +679,7 @@ where
 }
 
 /// The materialized views a transaction adds to and removes from their source tables. The
-/// transaction rewrites the [`OPT_KEY_MATERIALIZED_VIEW_COUNT`] of each of these sources, see
+/// transaction rewrites the recorded MV ids of each of these sources, see
 /// [`put_source_table_metas`].
 #[derive(Debug, Default)]
 pub(crate) struct MVSourceChanges {
@@ -668,13 +704,13 @@ impl MVSourceChanges {
             .insert(mv_id);
     }
 
-    /// The number of MVs of `source_table_id` once the transaction commits.
-    async fn count_after<KV>(
+    /// The MVs of `source_table_id` once the transaction commits.
+    async fn mv_ids_after<KV>(
         &self,
         kv_api: &KV,
         tenant: &Tenant,
         source_table_id: u64,
-    ) -> Result<u64, MetaError>
+    ) -> Result<BTreeSet<u64>, MetaError>
     where
         KV: kvapi::KVApi<Error = MetaError> + ?Sized,
     {
@@ -686,24 +722,24 @@ impl MVSourceChanges {
             mv_ids.extend(added);
             mv_ids.retain(|mv_id| !removed.contains(mv_id));
         }
-        Ok(mv_ids.len() as u64)
+        Ok(mv_ids)
     }
 }
 
-/// Whether a table records [`OPT_KEY_MATERIALIZED_VIEW_COUNT`]: only a FUSE table can be the
-/// source of a materialized view.
-pub(crate) fn records_materialized_view_count(table_meta: &TableMeta) -> bool {
+/// Whether a table records the ids of its materialized views, see
+/// `TableMeta::materialized_view_ids`: only a FUSE table can be the source of one.
+pub(crate) fn records_materialized_view_ids(table_meta: &TableMeta) -> bool {
     table_meta.engine.eq_ignore_ascii_case("FUSE")
 }
 
-/// The materialized-view count of a table whose metadata is replaced by `new_table_meta`.
+/// Sets the materialized-view ids of a table whose metadata is replaced by `new_table_meta`.
 ///
-/// The count is owned by the meta API: it is carried over from `old_table_meta`, whatever the
-/// caller wrote, so that a caller holding a stale copy cannot lose it. A table that has no count
-/// yet, created before the count existed, gets the number of its bindings; the caller's
+/// The ids are owned by the meta API: they are carried over from `old_table_meta`, whatever the
+/// caller wrote, so that a caller holding a stale copy cannot lose them. A table that records
+/// none yet, created before they were recorded, gets the ids of its bindings; the caller's
 /// transaction must be guarded by the sequence of `old_table_meta`, which every materialized-view
 /// CREATE and DROP of the table also changes.
-pub(crate) async fn carry_materialized_view_count<KV>(
+pub(crate) async fn carry_materialized_view_ids<KV>(
     kv_api: &KV,
     tenant: &Tenant,
     table_id: u64,
@@ -713,24 +749,24 @@ pub(crate) async fn carry_materialized_view_count<KV>(
 where
     KV: kvapi::KVApi<Error = MetaError> + ?Sized,
 {
-    if !records_materialized_view_count(new_table_meta) {
+    if !records_materialized_view_ids(new_table_meta) {
         return Ok(());
     }
-    let count = match old_table_meta.materialized_view_count() {
-        Some(count) => count,
+    let mv_ids = match old_table_meta.materialized_view_ids() {
+        Some(mv_ids) => mv_ids,
         None => {
             MVSourceChanges::default()
-                .count_after(kv_api, tenant, table_id)
+                .mv_ids_after(kv_api, tenant, table_id)
                 .await?
         }
     };
-    new_table_meta.set_materialized_view_count(count);
+    new_table_meta.set_materialized_view_ids(&mv_ids);
     Ok(())
 }
 
 /// Puts in `txn` the metadata of each source table whose options `option_update` changes or
 /// whose materialized views `mv_changes` changes, guarded by the sequence it is read at, with
-/// its [`OPT_KEY_MATERIALIZED_VIEW_COUNT`] set to the number of its MVs after `txn`.
+/// its recorded MV ids set to its MVs after `txn`.
 ///
 /// Returns the source metadata as read. A source of `mv_changes` that does not exist is left out,
 /// for the caller to report; the target of `option_update` must exist.
@@ -783,11 +819,11 @@ where
             new_metas.insert(source_table_id, source_meta.data.clone());
             source_metas.insert(source_table_id, source_meta);
         }
-        let count = mv_changes
-            .count_after(kv_api, tenant, source_table_id)
+        let mv_ids = mv_changes
+            .mv_ids_after(kv_api, tenant, source_table_id)
             .await?;
         if let Some(new_meta) = new_metas.get_mut(&source_table_id) {
-            new_meta.set_materialized_view_count(count);
+            new_meta.set_materialized_view_ids(&mv_ids);
         }
     }
 

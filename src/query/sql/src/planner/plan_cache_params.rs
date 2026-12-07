@@ -251,33 +251,67 @@ fn is_comparison(op: &BinaryOperator) -> bool {
     )
 }
 
-/// The positions of the parameters among the children of `expr`, and whether each is a query
-/// vector.
-fn params_of(expr: &Expr) -> Vec<(usize, bool)> {
+/// The child of an expression that is a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamSlot {
+    /// An operand of a comparison with a column.
+    ComparisonLeft,
+    ComparisonRight,
+    /// A bound of `BETWEEN` on a column.
+    BetweenLow,
+    BetweenHigh,
+    /// The query vector of a distance function on a column.
+    QueryVectorFirstArg,
+    QueryVectorSecondArg,
+}
+
+impl ParamSlot {
+    fn is_query_vector(self) -> bool {
+        matches!(self, Self::QueryVectorFirstArg | Self::QueryVectorSecondArg)
+    }
+
+    /// The child of `expr` in this slot.
+    fn child_mut(self, expr: &mut Expr) -> Option<&mut Expr> {
+        match (self, expr) {
+            (Self::ComparisonLeft, Expr::BinaryOp { left, .. }) => Some(left),
+            (Self::ComparisonRight, Expr::BinaryOp { right, .. }) => Some(right),
+            (Self::BetweenLow, Expr::Between { low, .. }) => Some(low),
+            (Self::BetweenHigh, Expr::Between { high, .. }) => Some(high),
+            (Self::QueryVectorFirstArg, Expr::FunctionCall { func, .. }) => func.args.first_mut(),
+            (Self::QueryVectorSecondArg, Expr::FunctionCall { func, .. }) => func.args.get_mut(1),
+            _ => None,
+        }
+    }
+}
+
+/// The parameters among the children of `expr`.
+fn params_of(expr: &Expr) -> Vec<ParamSlot> {
     match expr {
         Expr::BinaryOp {
             op, left, right, ..
         } if is_comparison(op) => match (left.as_ref(), right.as_ref()) {
-            (left, right) if is_column(left) && is_scalar_literal(right) => vec![(1, false)],
-            (left, right) if is_scalar_literal(left) && is_column(right) => vec![(0, false)],
+            (left, right) if is_column(left) && is_scalar_literal(right) => {
+                vec![ParamSlot::ComparisonRight]
+            }
+            (left, right) if is_scalar_literal(left) && is_column(right) => {
+                vec![ParamSlot::ComparisonLeft]
+            }
             _ => vec![],
         },
         Expr::Between {
             expr, low, high, ..
-        } if is_column(expr) => [(low, 1), (high, 2)]
+        } if is_column(expr) => [(low, ParamSlot::BetweenLow), (high, ParamSlot::BetweenHigh)]
             .into_iter()
             .filter(|(bound, _)| is_scalar_literal(bound))
-            .map(|(_, position)| (position, false))
+            .map(|(_, slot)| slot)
             .collect(),
-        Expr::FunctionCall { func, .. } => query_vector_of(func)
-            .map(|position| vec![(position, true)])
-            .unwrap_or_default(),
+        Expr::FunctionCall { func, .. } => query_vector_of(func).into_iter().collect(),
         _ => vec![],
     }
 }
 
 /// The query vector argument of a distance function whose other argument is a column.
-fn query_vector_of(func: &FunctionCall) -> Option<usize> {
+fn query_vector_of(func: &FunctionCall) -> Option<ParamSlot> {
     if !is_vector_distance_function(&func.name.name)
         || func.distinct
         || !func.params.is_empty()
@@ -289,23 +323,12 @@ fn query_vector_of(func: &FunctionCall) -> Option<usize> {
         return None;
     }
     match func.args.as_slice() {
-        [left, vector] if is_column(left) && is_vector_literal(vector) => Some(1),
-        [vector, right] if is_vector_literal(vector) && is_column(right) => Some(0),
-        _ => None,
-    }
-}
-
-fn child_mut(expr: &mut Expr, position: usize) -> Option<&mut Expr> {
-    match expr {
-        Expr::BinaryOp { left, right, .. } => match position {
-            0 => Some(left),
-            _ => Some(right),
-        },
-        Expr::Between { low, high, .. } => match position {
-            1 => Some(low),
-            _ => Some(high),
-        },
-        Expr::FunctionCall { func, .. } => func.args.get_mut(position),
+        [left, vector] if is_column(left) && is_vector_literal(vector) => {
+            Some(ParamSlot::QueryVectorSecondArg)
+        }
+        [vector, right] if is_vector_literal(vector) && is_column(right) => {
+            Some(ParamSlot::QueryVectorFirstArg)
+        }
         _ => None,
     }
 }
@@ -354,8 +377,8 @@ impl ParamExtractor {
         if self.select_targets > 0 {
             return;
         }
-        for (position, is_query_vector) in params_of(expr) {
-            let Some(param) = child_mut(expr, position) else {
+        for slot in params_of(expr) {
+            let Some(param) = slot.child_mut(expr) else {
                 continue;
             };
             let span = param.span();
@@ -363,7 +386,7 @@ impl ParamExtractor {
                 span,
                 name: PARAM_HOLE.to_string(),
             });
-            self.exprs.push((param, is_query_vector));
+            self.exprs.push((param, slot.is_query_vector()));
         }
     }
 }

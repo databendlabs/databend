@@ -207,12 +207,10 @@ impl Binder {
             if source_table.get_table_info().meta.has_security_policy() {
                 continue;
             }
-            // Most tables have no MV: skip listing the bindings of a source that records none.
-            if !source_table
-                .get_table_info()
-                .meta
-                .may_have_materialized_views()
-            {
+            // Most tables have no MV: read nothing for a source that records none. A source
+            // that records its MVs has them read by id; any other has them listed.
+            let recorded_mv_ids = source_table.get_table_info().meta.materialized_view_ids();
+            if recorded_mv_ids.as_ref().is_some_and(BTreeSet::is_empty) {
                 continue;
             }
 
@@ -225,7 +223,11 @@ impl Binder {
                 None => {
                     let materialized_views = Arc::new(
                         catalog
-                            .list_valid_mvs_by_source_table_id(&tenant, source_table_id)
+                            .list_valid_mvs_by_source_table_id(
+                                &tenant,
+                                source_table_id,
+                                recorded_mv_ids.as_ref(),
+                            )
                             .await?,
                     );
                     self.pre_resolved_mv_bindings
