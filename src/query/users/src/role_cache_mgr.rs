@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 use crate::BUILTIN_ROLE_PUBLIC;
 use crate::UserApiProvider;
 use crate::role_util::find_all_related_roles;
+use crate::role_util::split_related_roles;
 
 struct CachedRoles {
     roles: HashMap<String, RoleInfo>,
@@ -133,19 +134,63 @@ impl RoleCacheManager {
         tenant: &Tenant,
         roles: &[String],
     ) -> Result<Vec<RoleInfo>> {
-        if self.need_reload(tenant) {
-            return self.load_cache_and_find_related_roles(tenant, roles).await;
-        }
+        self.with_roles(tenant, |cached| find_all_related_roles(cached, roles))
+            .await
+    }
 
-        {
-            let cached = self.cache.read();
-            if let Some(cached_roles) = cached.get(tenant) {
-                return Ok(find_all_related_roles(&cached_roles.roles, roles));
+    /// Returns the role named `name` if `find_related_roles(tenant, roles)` would return it,
+    /// otherwise the sorted names of the roles it would return, from the same snapshot.
+    #[async_backtrace::framed]
+    pub async fn find_related_role(
+        &self,
+        tenant: &Tenant,
+        roles: &[String],
+        name: &str,
+    ) -> Result<std::result::Result<RoleInfo, Vec<String>>> {
+        self.with_roles(tenant, |cached| {
+            let (related, _) = split_related_roles(cached, roles, vec![name.to_string()]);
+            if let Some(role) = related.first().and_then(|name| cached.get(name)) {
+                return Ok(role.clone());
             }
-        }
+            let mut names: Vec<String> = find_all_related_roles(cached, roles)
+                .into_iter()
+                .map(|role| role.name)
+                .collect();
+            names.sort();
+            Err(names)
+        })
+        .await
+    }
 
-        // The tenant cache may be invalidated after need_reload() returns false.
-        self.load_cache_and_find_related_roles(tenant, roles).await
+    /// Splits `names` into the roles `find_related_roles(tenant, roles)` would return and the others.
+    #[async_backtrace::framed]
+    pub async fn split_related_roles(
+        &self,
+        tenant: &Tenant,
+        roles: &[String],
+        names: Vec<String>,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        self.with_roles(tenant, |cached| split_related_roles(cached, roles, names))
+            .await
+    }
+
+    /// Returns the roles related to `enabled` and to the `requested` roles that
+    /// `find_related_roles(tenant, available)` would return, along with the requested roles it
+    /// would not. One snapshot of the roles serves both, and only the returned roles are cloned.
+    #[async_backtrace::framed]
+    pub async fn find_enabled_related_roles(
+        &self,
+        tenant: &Tenant,
+        available: &[String],
+        mut enabled: Vec<String>,
+        requested: Vec<String>,
+    ) -> Result<(Vec<RoleInfo>, Vec<String>)> {
+        self.with_roles(tenant, |cached| {
+            let (related, unrelated) = split_related_roles(cached, available, requested);
+            enabled.extend(related);
+            (find_all_related_roles(cached, &enabled), unrelated)
+        })
+        .await
     }
 
     #[async_backtrace::framed]
@@ -155,16 +200,24 @@ impl RoleCacheManager {
         Ok(())
     }
 
-    #[async_backtrace::framed]
-    async fn load_cache_and_find_related_roles(
+    /// Runs `f` on the cached roles of `tenant`, loading them first if needed.
+    async fn with_roles<R>(
         &self,
         tenant: &Tenant,
-        roles: &[String],
-    ) -> Result<Vec<RoleInfo>> {
+        f: impl FnOnce(&HashMap<String, RoleInfo>) -> R,
+    ) -> Result<R> {
+        if !self.need_reload(tenant) {
+            let cached = self.cache.read();
+            if let Some(cached_roles) = cached.get(tenant) {
+                return Ok(f(&cached_roles.roles));
+            }
+        }
+
+        // The tenant cache may be invalidated after need_reload() returns false.
         let data = load_roles_data(&self.user_manager, tenant).await?;
-        let related_roles = find_all_related_roles(&data.roles, roles);
+        let result = f(&data.roles);
         self.cache_roles_data(tenant, data);
-        Ok(related_roles)
+        Ok(result)
     }
 
     fn cache_roles_data(&self, tenant: &Tenant, data: CachedRoles) {
