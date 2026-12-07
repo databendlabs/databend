@@ -32,6 +32,7 @@ use super::super::inbound::exchange_queue::QueueItem;
 use super::super::wire_format::make_ipc_options;
 use super::super::wire_format::serialize_block_for_thread;
 use super::exchange_send_buffer::ExchangeSendBuffer;
+use crate::servers::flight::SendOutcome;
 
 /// Deliver a block to a destination, locally or over the network.
 ///
@@ -43,7 +44,7 @@ use super::exchange_send_buffer::ExchangeSendBuffer;
 pub trait BlockSender: Send + Sync {
     fn is_closed(&self) -> bool;
 
-    async fn send_block(&self, block: DataBlock) -> Result<()>;
+    async fn send_block(&self, block: DataBlock) -> Result<SendOutcome>;
 }
 
 pub struct LocalBlockSender {
@@ -58,7 +59,7 @@ impl BlockSender for LocalBlockSender {
         self.sender.is_closed()
     }
 
-    async fn send_block(&self, block: DataBlock) -> Result<()> {
+    async fn send_block(&self, block: DataBlock) -> Result<SendOutcome> {
         let size = block_owned_bytes(&block).min(self.max_bytes_local_channel);
         let permit = self
             .semaphore
@@ -69,7 +70,8 @@ impl BlockSender for LocalBlockSender {
 
         let item = QueueItem::LocalData(LocalQueueItem::new(block, permit));
         match self.sender.try_send(item) {
-            Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
+            Ok(()) => Ok(SendOutcome::Accepted),
+            Err(TrySendError::Closed(_)) => Ok(SendOutcome::ReceiverClosed),
             Err(TrySendError::Full(_)) => unreachable!("local receive queue is unbounded"),
         }
     }
@@ -134,10 +136,10 @@ impl RemoteBlockSender {
 #[async_trait::async_trait]
 impl BlockSender for RemoteBlockSender {
     fn is_closed(&self) -> bool {
-        self.buffer.is_closed(self.dest_idx)
+        self.buffer.receiver_closed(self.dest_idx)
     }
 
-    async fn send_block(&self, block: DataBlock) -> Result<()> {
+    async fn send_block(&self, block: DataBlock) -> Result<SendOutcome> {
         Profile::record_usize_profile(ProfileStatisticsName::ExchangeRows, block.num_rows());
         let items = serialize_block_for_thread(block, self.thread_id, &self.ipc_options)?;
         self.buffer.enqueue_items(self.dest_idx, items).await
@@ -165,13 +167,19 @@ impl BlockSender for RoundRobinBlockSender {
         self.senders.iter().all(|ch| ch.is_closed())
     }
 
-    async fn send_block(&self, block: DataBlock) -> Result<()> {
+    async fn send_block(&self, block: DataBlock) -> Result<SendOutcome> {
         if self.senders.is_empty() {
-            return Ok(());
+            return Ok(SendOutcome::ReceiverClosed);
         }
 
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.senders.len();
-        self.senders[idx].send_block(block).await
+        let outcome = self.senders[idx].send_block(block).await?;
+        // A local thread can finish independently. Keep the group until every
+        // receiver closes. Remote threads share a single transport.
+        if outcome == SendOutcome::ReceiverClosed && !self.is_closed() {
+            return Ok(SendOutcome::Accepted);
+        }
+        Ok(outcome)
     }
 }
 
@@ -295,9 +303,9 @@ mod tests {
             false
         }
 
-        async fn send_block(&self, _block: DataBlock) -> Result<()> {
+        async fn send_block(&self, _block: DataBlock) -> Result<SendOutcome> {
             self.count.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(SendOutcome::Accepted)
         }
     }
 
@@ -323,6 +331,32 @@ mod tests {
         for sender in senders {
             assert_eq!(sender.count.load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn test_round_robin_does_not_close_when_one_local_receiver_finishes() {
+        let queues = ExchangeReceiveChannels::new(2);
+        let sender = RoundRobinBlockSender::create(
+            create_local_block_senders(&queues)
+                .into_iter()
+                .map(|sender| sender as Arc<dyn BlockSender>)
+                .collect(),
+        );
+
+        queues.receivers[0].close();
+        assert!(!sender.is_closed());
+        assert_eq!(
+            sender.send_block(make_block(1)).await.unwrap(),
+            SendOutcome::Accepted
+        );
+        sender.send_block(make_block(2)).await.unwrap();
+        assert!(queues.receivers[1].try_recv().is_ok());
+
+        queues.receivers[1].close();
+        assert_eq!(
+            sender.send_block(make_block(3)).await.unwrap(),
+            SendOutcome::ReceiverClosed
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

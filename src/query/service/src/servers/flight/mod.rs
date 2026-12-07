@@ -26,3 +26,10 @@ pub use flight_client::FlightReceiver;
 pub use flight_client::FlightSender;
 pub(crate) use flight_client::add_flight_error_context;
 pub use flight_service::FlightService;
+
+/// Local result of offering data to an exchange, not a delivery acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SendOutcome {
+    Accepted,
+    ReceiverClosed,
+}

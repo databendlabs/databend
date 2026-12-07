@@ -80,7 +80,7 @@ impl Processor for HashSendTransform {
             self.writer.stop_sending_partition(self.local_pos);
         }
 
-        if self.writer.all_closed() {
+        if self.writer.all_closed()? {
             self.input.finish();
             self.output.finish();
             self.writer.stop_sending_all();

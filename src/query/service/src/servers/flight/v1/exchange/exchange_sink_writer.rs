@@ -30,6 +30,7 @@ use databend_common_pipeline::sinks::Sink;
 use databend_common_pipeline::sinks::Sinker;
 
 use crate::servers::flight::FlightSender;
+use crate::servers::flight::SendOutcome;
 use crate::servers::flight::v1::exchange::serde::ExchangeSerializeMeta;
 
 pub struct ExchangeWriterSink {
@@ -66,12 +67,8 @@ impl AsyncSink for ExchangeWriterSink {
         let mut bytes = 0;
         for packet in serialize_meta.packet {
             bytes += packet.bytes_size();
-            if let Err(error) = self.flight_sender.send(packet).await {
-                if error.code() == ErrorCode::ABORTED_QUERY {
-                    return Ok(true);
-                }
-
-                return Err(error);
+            if self.flight_sender.send(packet).await? == SendOutcome::ReceiverClosed {
+                return Ok(true);
             }
         }
 
