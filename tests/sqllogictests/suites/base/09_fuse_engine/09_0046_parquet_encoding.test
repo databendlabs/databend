@@ -123,4 +123,30 @@ with
 statement error 1001
 ALTER TABLE tbl SET OPTIONS (enable_parquet_dictionary = 'invalid');
 
+# Round-trip nested VARIANT columns on a dictionary-enabled Fuse table
+statement ok
+create or replace table t_variant_dict (
+    id int,
+    v variant,
+    arr_v array(variant),
+    map_v map(string, variant)
+) storage_format = 'parquet' enable_parquet_dictionary = 'true';
+
+statement ok
+insert into t_variant_dict values
+    (1, parse_json('{"a":1}'), [parse_json('{"k":"x"}'), parse_json('[1,2]')], {'m': parse_json('true')}),
+    (2, parse_json('{"a":1}'), [parse_json('{"k":"x"}'), null], {'m': parse_json('null')}),
+    (3, null, [], {});
+
+query ITTT
+select id, v, arr_v, map_v from t_variant_dict order by id;
+----
+1 {"a":1} [{"k":"x"},[1,2]] {"m":true}
+2 {"a":1} [{"k":"x"},NULL] {"m":null}
+3 NULL [] {}
+
+statement ok
+drop table t_variant_dict;
+
+
 

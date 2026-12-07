@@ -935,9 +935,11 @@ impl<'a> NestedVariantWriter<'a> {
                     {
                         let shadowed = self.map_indices[write_pos - 1];
                         self.map_indices[write_pos - 1] = idx;
-                        // Validate shadowed entry to match scalar path error semantics.
+                        // Validate shadowed entry as a standalone row (matching scalar path's
+                        // `write_variant_with_depth` before `kvs.insert`, where raw `Variant`
+                        // bytes are only validated when embedded for the surviving key).
                         let mark = self.writer.len();
-                        self.write_member(val_layout, vals_col, shadowed, next_depth)?;
+                        self.write_row(val_layout, vals_col, shadowed, next_depth)?;
                         self.writer.truncate(mark);
                     } else {
                         self.map_indices[write_pos] = idx;
@@ -1011,9 +1013,11 @@ impl<'a> NestedVariantWriter<'a> {
                     let prev = self.map_key_spans[write_pos - 1];
                     if self.map_key_buf[prev.0..prev.1] == self.map_key_buf[cur.0..cur.1] {
                         self.map_key_spans[write_pos - 1] = cur;
-                        // Validate shadowed entry to match scalar path error semantics.
+                        // Validate shadowed entry as a standalone row (matching scalar path's
+                        // `write_variant_with_depth` before `kvs.insert`, where raw `Variant`
+                        // bytes are only validated when embedded for the surviving key).
                         let mark = self.writer.len();
-                        self.write_member(val_layout, vals_col, prev.2, next_depth)?;
+                        self.write_row(val_layout, vals_col, prev.2, next_depth)?;
                         self.writer.truncate(mark);
                         continue;
                     }
@@ -1690,6 +1694,47 @@ mod tests {
             Buffer::from(vec![0u64, 2]),
         )));
         assert_matches_scalar_path(&dup_shadow_int_map, None);
+
+        // Duplicate MAP(K, Variant): truncated VARIANT on the discarded entry must NOT fail
+        // (matching scalar path's last-key-wins), while truncated VARIANT on the surviving
+        // entry MUST fail on both paths.
+        let mut valid_one = Vec::new();
+        jsonb::Value::Number(jsonb::Number::Int64(1))
+            .write_to_vec(&mut valid_one)
+            .unwrap();
+        let mut vb_discard_bad = BinaryColumnBuilder::with_capacity(2, 16);
+        vb_discard_bad.put_slice(&[0xFF]); // truncated/corrupt (discarded)
+        vb_discard_bad.commit_row();
+        vb_discard_bad.put_slice(&valid_one); // valid (surviving)
+        vb_discard_bad.commit_row();
+        let discard_bad_col = Column::Variant(vb_discard_bad.build());
+
+        let mut vb_survive_bad = BinaryColumnBuilder::with_capacity(2, 16);
+        vb_survive_bad.put_slice(&valid_one); // valid (discarded)
+        vb_survive_bad.commit_row();
+        vb_survive_bad.put_slice(&[0xFF]); // truncated/corrupt (surviving)
+        vb_survive_bad.commit_row();
+        let survive_bad_col = Column::Variant(vb_survive_bad.build());
+
+        for vals in [discard_bad_col, survive_bad_col] {
+            let str_dup_var_map = Column::Map(Box::new(ArrayColumn::new(
+                Column::Tuple(vec![
+                    Column::String(StringColumn::from_slice(["k", "k"])),
+                    vals.clone(),
+                ]),
+                Buffer::from(vec![0u64, 2]),
+            )));
+            assert_matches_scalar_path(&str_dup_var_map, None);
+
+            let int_dup_var_map = Column::Map(Box::new(ArrayColumn::new(
+                Column::Tuple(vec![
+                    Column::Number(NumberColumn::Int64(Buffer::from(vec![7, 7]))),
+                    vals,
+                ]),
+                Buffer::from(vec![0u64, 2]),
+            )));
+            assert_matches_scalar_path(&int_dup_var_map, None);
+        }
     }
 
     #[test]
