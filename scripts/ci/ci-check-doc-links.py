@@ -127,7 +127,11 @@ def main(repo_root: Path | None = None) -> int:
         if not (root / rel).is_file():
             continue
         problems.extend(check_relative_links(root, rel))
-        if rel == "AGENTS.md" or rel.endswith("/AGENTS.md") or rel.startswith("agents/"):
+        if (
+            rel in ("AGENTS.md", "AI_POLICY.md")
+            or rel.endswith("/AGENTS.md")
+            or rel.startswith("agents/")
+        ):
             problems.extend(check_backticked_repo_paths(root, rel))
 
     problems.extend(check_licensing_paths(root))
