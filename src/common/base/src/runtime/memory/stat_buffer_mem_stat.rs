@@ -45,15 +45,15 @@ enum BufferState {
 /// Thread-local cache of the active query's `Arc<MemStat>` and recycled raw strong
 /// references (`Arc::into_raw`) returned by same-thread deallocations.
 ///
-/// Grouping `id`, `ptr`, `stat`, and `cached_refs` into one RAII owner keeps all
+/// Grouping `ptr`, `stat`, and `cached_refs` into one RAII owner keeps all
 /// invariants coupled:
-/// - `ptr == Arc::as_ptr(&stat) as usize` and `id == stat.id`.
+/// - `ptr == Arc::as_ptr(&stat) as usize` uniquely identifies the cached `MemStat`
+///   for as long as `self.stat` pins its allocation.
 /// - `cached_refs` is the exact count of extra raw strong references to `stat`
 ///   owned by this cache (in addition to `self.stat`).
 /// - `Drop` always drains `cached_refs` while `self.stat` still holds a strong
 ///   reference, so draining can never drop `MemStat` mid-loop.
 struct CachedStat {
-    id: usize,
     ptr: usize,
     stat: Arc<MemStat>,
     cached_refs: usize,
@@ -62,7 +62,6 @@ struct CachedStat {
 impl CachedStat {
     fn new(stat: &Arc<MemStat>) -> Self {
         Self {
-            id: stat.id,
             ptr: Arc::as_ptr(stat) as usize,
             stat: stat.clone(),
             cached_refs: 0,
@@ -111,12 +110,6 @@ enum DeallocSwitch {
     DirectDestroyed,
     DirectUnique,
     Flush(FlushWork),
-}
-
-enum DeallocFlush {
-    None,
-    Usage(UsageWork),
-    Full(FlushWork),
 }
 
 fn run_flush_work<const FALLBACK: bool>(work: FlushWork, alloc: i64) -> Result<(), OutOfLimit> {
@@ -199,8 +192,9 @@ impl MemStatBuffer {
     }
 
     #[inline(always)]
-    fn is_cached(&self, id: usize) -> bool {
-        self.cached.as_ref().is_some_and(|c| c.id == id)
+    fn is_cached(&self, mem_stat: &Arc<MemStat>) -> bool {
+        let ptr = Arc::as_ptr(mem_stat) as usize;
+        self.cached.as_ref().is_some_and(|c| c.ptr == ptr)
     }
 
     fn take_flush_work(&mut self) -> FlushWork {
@@ -358,7 +352,7 @@ impl MemStatBuffer {
         loop {
             let pending = unsafe {
                 let b = &mut *buf;
-                if b.is_cached(mem_stat.id) {
+                if b.is_cached(mem_stat) {
                     None
                 } else if b.state != BufferState::Active {
                     let used = mem_stat.used.fetch_add(usage, Ordering::Relaxed);
@@ -441,7 +435,7 @@ impl MemStatBuffer {
         loop {
             let pending = unsafe {
                 let b = &mut *buf;
-                if b.is_cached(mem_stat.id) {
+                if b.is_cached(mem_stat) {
                     None
                 } else if b.state != BufferState::Active {
                     let used = mem_stat.used.fetch_add(memory_usage, Ordering::Relaxed);
@@ -510,7 +504,7 @@ impl MemStatBuffer {
         loop {
             let step = unsafe {
                 let b = &mut *buf;
-                if b.is_cached(mem_stat.id) {
+                if b.is_cached(mem_stat) {
                     DeallocSwitch::Ready
                 } else if b.state != BufferState::Active {
                     DeallocSwitch::DirectDestroyed
@@ -540,28 +534,17 @@ impl MemStatBuffer {
             }
         }
 
-        let flush_step = unsafe {
+        let usage_work = unsafe {
             let b = &mut *buf;
             if b.incr(memory_usage) <= -MEM_STAT_BUFFER_SIZE {
-                match b.take_usage_work() {
-                    Some(work) => DeallocFlush::Usage(work),
-                    None => DeallocFlush::None,
-                }
-            } else if Arc::strong_count(mem_stat) == 1 {
-                DeallocFlush::Full(b.take_flush_work())
+                b.take_usage_work()
             } else {
-                DeallocFlush::None
+                None
             }
         };
 
-        match flush_step {
-            DeallocFlush::None => {}
-            DeallocFlush::Usage(work) => {
-                let _ = run_usage_work::<false>(work, memory_usage);
-            }
-            DeallocFlush::Full(work) => {
-                let _ = run_flush_work::<false>(work, memory_usage);
-            }
+        if let Some(work) = usage_work {
+            let _ = run_usage_work::<false>(work, memory_usage);
         }
 
         // NOTE: De-allocation does not panic
