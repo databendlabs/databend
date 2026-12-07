@@ -28,14 +28,15 @@ use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
+use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
+use databend_common_expression::types::Int32Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::VectorDataType;
 use databend_common_sql::parse_to_filters;
@@ -46,9 +47,11 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::MetaWriter;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
+use databend_common_storages_fuse::operations::ReclusterCandidateWindow;
 use databend_common_storages_fuse::operations::ReclusterFinalCarry;
 use databend_common_storages_fuse::operations::ReclusterMode;
 use databend_common_storages_fuse::operations::ReclusterMutator;
+use databend_common_storages_fuse::operations::ReclusterTaskBudget;
 use databend_common_storages_fuse::operations::SelectedReclusterSegment;
 use databend_common_storages_fuse::pruning::SegmentLocation;
 use databend_common_storages_fuse::pruning::create_segment_location_vector;
@@ -128,7 +131,7 @@ async fn segment_pruning(
     ctx: &Arc<dyn TableContext>,
     schema: TableSchemaRef,
     data_accessor: opendal::Operator,
-    segment_locations: Vec<SegmentLocation>,
+    locations: Vec<meta::Location>,
 ) -> anyhow::Result<Vec<(SegmentLocation, Arc<CompactSegmentInfo>)>> {
     let (pruning_ctx, segment_pruner, max_concurrency) =
         FuseTable::create_recluster_segment_pruner(
@@ -142,7 +145,7 @@ async fn segment_pruning(
         pruning_ctx,
         segment_pruner,
         max_concurrency,
-        segment_locations,
+        create_segment_location_vector(locations, None),
     )
     .await?)
 }
@@ -212,114 +215,47 @@ async fn write_recluster_segment(
     Ok((segment_location, SegmentInfo::VERSION))
 }
 
-async fn gen_recluster_segments(
+/// Writes one segment per entry of `segments`: level-0 blocks of `rows` rows and
+/// `bytes` bytes over the given ranges of cluster key 0.
+async fn write_segments(
     data_accessor: &opendal::Operator,
-    location_generator: &TableMetaLocationGenerator,
-    num_segments: usize,
-    blocks_per_segment: usize,
-    row_count: u64,
-    block_size: u64,
-    file_size: u64,
+    segments: &[Vec<(i32, i32)>],
+    rows: u64,
+    bytes: u64,
     thresholds: BlockThresholds,
-    cluster_key_id: u32,
 ) -> anyhow::Result<Vec<meta::Location>> {
-    let mut segment_locations = Vec::with_capacity(num_segments);
-    for _ in 0..num_segments {
-        let blocks = (0..blocks_per_segment)
-            .map(|_| {
-                make_recluster_block(cluster_key_id, 1, 100, 0, row_count, block_size, file_size)
-            })
-            .collect::<Vec<_>>();
-        segment_locations.push(
-            write_recluster_segment(
-                data_accessor,
-                location_generator,
-                blocks,
-                thresholds,
-                cluster_key_id,
-            )
-            .await?,
-        );
-    }
-    Ok(segment_locations)
-}
-
-async fn gen_recluster_segments_by_level(
-    data_accessor: &opendal::Operator,
-    location_generator: &TableMetaLocationGenerator,
-    level_counts: &[(i32, usize)],
-    row_count: u64,
-    block_size: u64,
-    file_size: u64,
-    thresholds: BlockThresholds,
-    cluster_key_id: u32,
-) -> anyhow::Result<Vec<meta::Location>> {
-    let total_segments = level_counts.iter().map(|(_, count)| *count).sum();
-    let mut segment_locations = Vec::with_capacity(total_segments);
-    for &(level, count) in level_counts {
-        for _ in 0..count {
-            let block = make_recluster_block(
-                cluster_key_id,
-                1,
-                100,
-                level,
-                row_count,
-                block_size,
-                file_size,
-            );
-            segment_locations.push(
-                write_recluster_segment(
-                    data_accessor,
-                    location_generator,
-                    vec![block],
-                    thresholds,
-                    cluster_key_id,
-                )
-                .await?,
-            );
-        }
-    }
-    Ok(segment_locations)
-}
-
-async fn gen_recluster_segments_by_ranges(
-    data_accessor: &opendal::Operator,
-    location_generator: &TableMetaLocationGenerator,
-    ranges_by_segment: &[Vec<(i32, i32)>],
-    row_count: u64,
-    block_size: u64,
-    file_size: u64,
-    thresholds: BlockThresholds,
-    cluster_key_id: u32,
-) -> anyhow::Result<Vec<meta::Location>> {
-    let mut segment_locations = Vec::with_capacity(ranges_by_segment.len());
-    for ranges in ranges_by_segment {
+    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
+    let mut locations = Vec::with_capacity(segments.len());
+    for ranges in segments {
         let blocks = ranges
             .iter()
-            .map(|&(min, max)| {
-                make_recluster_block(
-                    cluster_key_id,
-                    min,
-                    max,
-                    0,
-                    row_count,
-                    block_size,
-                    file_size,
-                )
-            })
-            .collect::<Vec<_>>();
-        segment_locations.push(
-            write_recluster_segment(
-                data_accessor,
-                location_generator,
-                blocks,
-                thresholds,
-                cluster_key_id,
-            )
-            .await?,
+            .map(|&(min, max)| make_recluster_block(0, min, max, 0, rows, bytes, bytes))
+            .collect();
+        locations.push(
+            write_recluster_segment(data_accessor, &location_generator, blocks, thresholds, 0)
+                .await?,
         );
     }
-    Ok(segment_locations)
+    Ok(locations)
+}
+
+/// `write_segments` with blocks of 1000 rows and 100 bytes.
+async fn write_ranges(
+    data_accessor: &opendal::Operator,
+    segments: &[Vec<(i32, i32)>],
+    thresholds: BlockThresholds,
+) -> anyhow::Result<Vec<meta::Location>> {
+    write_segments(data_accessor, segments, 1000, 100, thresholds).await
+}
+
+async fn prune_ranges(
+    ctx: &Arc<dyn TableContext>,
+    data_accessor: &opendal::Operator,
+    segments: &[Vec<(i32, i32)>],
+    thresholds: BlockThresholds,
+) -> anyhow::Result<Vec<(SegmentLocation, Arc<CompactSegmentInfo>)>> {
+    let locations = write_ranges(data_accessor, segments, thresholds).await?;
+    segment_pruning(ctx, test_cluster_schema(), data_accessor.clone(), locations).await
 }
 
 fn test_vector_cluster_key_expr() -> Expr<usize> {
@@ -361,30 +297,30 @@ fn vector_recluster_schema() -> TableSchemaRef {
 type VectorBlockStatsSpec = (i32, i32, [f32; 2], f32);
 type VectorSegmentStatsSpec = Vec<VectorBlockStatsSpec>;
 
+/// Writes one segment per entry: blocks of 1000 rows and 100 bytes at `level` under
+/// cluster key 0, with tenant column stats and an L2 sphere on the embedding.
 async fn gen_recluster_segments_by_vector_stats(
     data_accessor: &opendal::Operator,
-    location_generator: &TableMetaLocationGenerator,
     blocks_by_segment: &[VectorSegmentStatsSpec],
     partitions: Option<&[i32]>,
     scalar_cluster_stats: bool,
-    row_count: u64,
-    block_size: u64,
-    file_size: u64,
     thresholds: BlockThresholds,
-    cluster_key_id: u32,
     level: i32,
 ) -> anyhow::Result<Vec<meta::Location>> {
     if let Some(partitions) = partitions {
         assert_eq!(partitions.len(), blocks_by_segment.len());
     }
+    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let mut segment_locations = Vec::with_capacity(blocks_by_segment.len());
     for (segment_index, blocks_spec) in blocks_by_segment.iter().enumerate() {
         let mut blocks = Vec::with_capacity(blocks_spec.len());
         for &(tenant_min, tenant_max, centroid, radius) in blocks_spec {
-            let block_id = Uuid::new_v4().simple().to_string();
-            let location = (block_id, DataBlock::VERSION);
-            let mut col_stats = HashMap::new();
-            col_stats.insert(
+            let mut block = make_recluster_block(0, tenant_min, tenant_max, level, 1000, 100, 100);
+            let meta = Arc::make_mut(&mut block);
+            if !scalar_cluster_stats {
+                meta.cluster_stats = Some(ClusterStatistics::new(0, vec![], vec![], level));
+            }
+            meta.col_stats.insert(
                 0,
                 ColumnStatistics::new(
                     Scalar::from(tenant_min),
@@ -394,72 +330,77 @@ async fn gen_recluster_segments_by_vector_stats(
                     Some(1),
                 ),
             );
-
-            let mut vector_stats = HashMap::new();
-            vector_stats.insert(
+            meta.vector_stats = Some(HashMap::from([(
                 (1, VectorDistanceType::L2),
                 vector_column_stats(centroid, radius),
-            );
-
-            let mut block = BlockMeta::new(
-                row_count,
-                block_size,
-                file_size,
-                col_stats,
-                HashMap::default(),
-                Some(ClusterStatistics::new(
-                    cluster_key_id,
-                    if scalar_cluster_stats {
-                        vec![Scalar::from(tenant_min)]
-                    } else {
-                        vec![]
-                    },
-                    if scalar_cluster_stats {
-                        vec![Scalar::from(tenant_max)]
-                    } else {
-                        vec![]
-                    },
-                    level,
-                )),
-                location,
-                None,
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                meta::Compression::Lz4Raw,
-                Some(Utc::now()),
-            );
-            block.vector_stats = Some(vector_stats);
-            let block = Arc::new(block);
-            blocks.push(if let Some(partitions) = partitions {
-                with_partition(block, partitions[segment_index])
-            } else {
-                block
+            )]));
+            blocks.push(match partitions {
+                Some(partitions) => with_partition(block, partitions[segment_index]),
+                None => block,
             });
         }
-
         segment_locations.push(
-            write_recluster_segment(
-                data_accessor,
-                location_generator,
-                blocks,
-                thresholds,
-                cluster_key_id,
-            )
-            .await?,
+            write_recluster_segment(data_accessor, &location_generator, blocks, thresholds, 0)
+                .await?,
         );
     }
     Ok(segment_locations)
 }
 
+/// A mutator over the embedding of `vector_recluster_schema`, keyed after the tenant
+/// when `with_scalar_key`.
+fn new_vector_mutator(
+    ctx: Arc<dyn TableContext>,
+    data_accessor: opendal::Operator,
+    thresholds: BlockThresholds,
+    cluster_key_id: u32,
+    partition_key_count: usize,
+    mode: ReclusterMode,
+    with_scalar_key: bool,
+) -> ReclusterMutator {
+    let mut exprs = Vec::new();
+    if with_scalar_key {
+        exprs.push(test_cluster_key_expr());
+    }
+    exprs.push(test_vector_cluster_key_expr());
+    ReclusterMutator::new(
+        ctx,
+        data_accessor,
+        vector_recluster_schema(),
+        exprs,
+        1.0,
+        thresholds,
+        ClusterKeyInfo::new((cluster_key_id, "(c0)".to_string()), ClusterType::Linear),
+        partition_key_count,
+        1,
+        mode,
+        Some(VectorClusterInfo {
+            key_index: usize::from(with_scalar_key),
+            column_id: 1,
+            column_name: "embedding".to_string(),
+            dimension: 2,
+            distance_type: VectorDistanceType::L2,
+        }),
+    )
+}
+
+/// Plans single-block segments of `(level, count)` blocks of 100 bytes each.
 async fn materialize_segments_by_level_with_mode(
     level_counts: &[(i32, usize)],
+    thresholds: BlockThresholds,
+    max_tasks: usize,
+    mode: ReclusterMode,
+) -> anyhow::Result<(u64, ReclusterParts)> {
+    let level_sizes = level_counts
+        .iter()
+        .flat_map(|&(level, count)| std::iter::repeat_n((level, 100), count))
+        .collect::<Vec<_>>();
+    materialize_segments_by_level_and_size(&level_sizes, thresholds, max_tasks, mode).await
+}
+
+/// Plans one single-block segment of 1000 rows per `(level, block_size)`.
+async fn materialize_segments_by_level_and_size(
+    level_sizes: &[(i32, u64)],
     thresholds: BlockThresholds,
     max_tasks: usize,
     mode: ReclusterMode,
@@ -467,81 +408,31 @@ async fn materialize_segments_by_level_with_mode(
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
     ctx.get_settings().set_recluster_block_size(1000)?;
-
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
     let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
-    let cluster_key_id = 0;
-    let segment_locations = gen_recluster_segments_by_level(
-        &data_accessor,
-        &location_generator,
-        level_counts,
-        1000,
-        100,
-        100,
-        thresholds,
-        cluster_key_id,
-    )
-    .await?;
-
-    let ctx: Arc<dyn TableContext> = ctx.clone();
-    let (_, block_num, parts) = materialize_segment_locations_with_mode(
-        ctx,
-        data_accessor,
-        segment_locations,
-        thresholds,
-        cluster_key_id,
-        max_tasks,
-        1000,
-        mode,
-    )
-    .await?;
-    Ok((block_num, parts))
-}
-
-async fn materialize_segments_by_level_and_size(
-    level_sizes: &[(i32, u64)],
-    thresholds: BlockThresholds,
-) -> anyhow::Result<(u64, ReclusterParts)> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings().set_recluster_block_size(1000)?;
-
-    let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
-    let cluster_key_id = 0;
     let mut segment_locations = Vec::with_capacity(level_sizes.len());
     for &(level, block_size) in level_sizes {
-        let block = make_recluster_block(
-            cluster_key_id,
-            1,
-            100,
-            level,
-            1000,
-            block_size,
-            block_size / 2,
-        );
+        let block = make_recluster_block(0, 1, 100, level, 1000, block_size, block_size / 2);
         segment_locations.push(
             write_recluster_segment(
                 &data_accessor,
                 &location_generator,
                 vec![block],
                 thresholds,
-                cluster_key_id,
+                0,
             )
             .await?,
         );
     }
-
-    let ctx: Arc<dyn TableContext> = ctx;
     let (_, block_num, parts) = materialize_segment_locations_with_mode(
         ctx,
         data_accessor,
         segment_locations,
         thresholds,
-        cluster_key_id,
-        1,
+        0,
+        max_tasks,
         1000,
-        ReclusterMode::Aggressive,
+        mode,
     )
     .await?;
     Ok((block_num, parts))
@@ -558,7 +449,6 @@ async fn materialize_segment_locations_with_mode(
     mode: ReclusterMode,
 ) -> anyhow::Result<(usize, u64, ReclusterParts)> {
     let schema = test_cluster_schema();
-    let segment_locations = create_segment_location_vector(segment_locations, None);
     let compact_segments = segment_pruning(
         &ctx,
         schema.clone(),
@@ -594,6 +484,18 @@ async fn materialize_segment_locations_with_mode(
     Ok((selected_segments, block_num, parts))
 }
 
+async fn probe(
+    mutator: &ReclusterMutator,
+    selected_segs: Vec<SelectedReclusterSegment>,
+    task_budget: usize,
+) -> anyhow::Result<ReclusterCandidateWindow> {
+    let decode_runtime = Arc::new(Runtime::with_worker_threads(2, None)?);
+    let decode_semaphore = Arc::new(Semaphore::new(4));
+    Ok(mutator
+        .probe_candidate_window(selected_segs, task_budget, decode_runtime, decode_semaphore)
+        .await?)
+}
+
 async fn materialize_candidate_window(
     mutator: &ReclusterMutator,
     selected_segs: Vec<SelectedReclusterSegment>,
@@ -603,14 +505,7 @@ async fn materialize_candidate_window(
         .iter()
         .map(|segment| (segment.loc.location.clone(), segment.loc.segment_idx))
         .collect::<HashMap<_, _>>();
-    let decode_runtime = Arc::new(Runtime::with_worker_threads(
-        2,
-        Some("recluster-block-meta-test-worker".to_owned()),
-    )?);
-    let decode_semaphore = Arc::new(Semaphore::new(4));
-    let window = mutator
-        .probe_candidate_window(selected_segs, task_budget, decode_runtime, decode_semaphore)
-        .await?;
+    let window = probe(mutator, selected_segs, task_budget).await?;
     if window.task_count() == 0 {
         return Ok((0, ReclusterParts::default()));
     }
@@ -712,29 +607,38 @@ async fn test_recluster_does_not_fall_back_after_non_positive_gain() -> anyhow::
     ctx.get_settings().set_recluster_block_size(200)?;
     let operator = ctx.get_application_level_data_operator()?.operator();
     let locations = TableMetaLocationGenerator::new("_no_gain".to_owned());
-    // A chain of three ranges has avg depth 2. Only one pair fits in a task,
-    // and merging either pair leaves its output overlapping the third block:
-    // avg depth is still 2. Do not fall back to packing a zero-gain pair.
+    // A chain of three ranges has avg depth 2, and only one pair fits in a task.
+    // - 500 rows: a pair is written back as one block that still overlaps the third:
+    //   avg depth stays 2. Do not fall back to packing a zero-gain pair.
+    // - 1000 rows: a pair is written back as two sorted blocks and only the upper one
+    //   overlaps the third, so merging a pair lowers the depth. Each output block is
+    //   charged its own share of the range, not the depth of the whole pair range.
     let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-    let blocks = [(1, 10), (5, 15), (14, 20)]
-        .into_iter()
-        .map(|(min, max)| make_recluster_block(0, min, max, 0, 1000, 100, 50))
-        .collect();
-    let location = write_recluster_segment(&operator, &locations, blocks, thresholds, 0).await?;
-    for mode in [ReclusterMode::Aggressive, ReclusterMode::Conservative] {
-        let (_, count, parts) = materialize_segment_locations_with_mode(
-            ctx.clone(),
-            operator.clone(),
-            vec![location.clone()],
-            thresholds,
-            0,
-            1,
-            8,
-            mode,
-        )
-        .await?;
-        assert_eq!(count, 0);
-        assert!(parts.is_empty());
+    for (rows, expected) in [(500, vec![]), (1000, vec![2])] {
+        let blocks = [(1, 10), (5, 15), (14, 20)]
+            .into_iter()
+            .map(|(min, max)| make_recluster_block(0, min, max, 0, rows, 100, 50))
+            .collect();
+        let location =
+            write_recluster_segment(&operator, &locations, blocks, thresholds, 0).await?;
+        for mode in [ReclusterMode::Aggressive, ReclusterMode::Conservative] {
+            let (_, _, parts) = materialize_segment_locations_with_mode(
+                ctx.clone(),
+                operator.clone(),
+                vec![location.clone()],
+                thresholds,
+                0,
+                1,
+                8,
+                mode,
+            )
+            .await?;
+            assert_eq!(
+                task_part_counts(&parts),
+                expected,
+                "rows={rows}, mode={mode:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -846,29 +750,90 @@ async fn test_recluster_limit_skips_empty_range() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_recluster_window_grows_over_interleaved_hotspots() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    // One lane keeps the appended blocks in order, two to a segment.
+    fixture
+        .default_session()
+        .get_settings()
+        .set_max_threads(1)?;
+    let name = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    fixture
+        .execute_command(&format!(
+            "CREATE TABLE {name}(k INT NOT NULL) CLUSTER BY (k) \
+             ROW_PER_BLOCK = 10 BLOCK_PER_SEGMENT = 2 RECLUSTER_DEPTH = 10"
+        ))
+        .await?;
+
+    // Segment s: a single-key block at s, which only sets the segment min, then a block
+    // in hotspot s % 4. Sorted by min, the segments interleave the hotspots: a fixed
+    // window of 32 holds 8 blocks per hotspot, within the depth threshold of 10; one
+    // window of all 64 holds 16.
+    let block = |keys: Vec<i32>| DataBlock::new_from_columns(vec![Int32Type::from_data(keys)]);
+    let blocks = (0..64)
+        .flat_map(|s| {
+            let hotspot = 1_000_000 * (1 + s % 4);
+            [
+                block(vec![s; 10]),
+                block((10..20).map(|i| hotspot + i).collect()),
+            ]
+        })
+        .collect();
+    let table = fixture.latest_default_table().await?;
+    fixture
+        .append_commit_blocks(table, blocks, false, true)
+        .await?;
+    let table = fixture.latest_default_table().await?;
+    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+    let snapshot = fuse_table.read_table_snapshot().await?.unwrap();
+    assert_eq!(snapshot.segments.len(), 64);
+    assert_eq!(snapshot.summary.block_count, 128);
+
+    let ctx = fixture.new_query_ctx().await?;
+    let (parts, _) = fuse_table
+        .do_recluster(
+            ctx,
+            None,
+            None,
+            ReclusterMode::Aggressive,
+            &mut ReclusterFinalCarry::default(),
+            &HashSet::new(),
+        )
+        .await?
+        .expect("the first round should plan work");
+    assert!(!parts.tasks.is_empty());
+    assert!(
+        parts
+            .tasks
+            .iter()
+            .all(|task| task.kind == ReclusterTaskKind::MergeBlocks)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_removed_segments_match_selected_blocks() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
     ctx.get_settings().set_recluster_block_size(1000)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 10);
 
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_ranges(
         &data_accessor,
-        &location_generator,
         &[
             vec![(1, 10), (2, 9), (12, 13)],
             vec![(20, 21), (22, 23)],
             vec![(30, 31), (32, 33)],
         ],
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
     )
     .await?;
 
@@ -899,21 +864,17 @@ async fn test_removed_segments_match_selected_blocks() -> anyhow::Result<()> {
 async fn test_compacts_small_overlaps() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
 
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::default();
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_segments(
         &data_accessor,
-        &location_generator,
         &[vec![(1, 3)], vec![(2, 4)], vec![(4, 5)]],
         1,
         1,
-        1,
         thresholds,
-        cluster_key_id,
     )
     .await?;
 
@@ -1065,40 +1026,6 @@ async fn test_recluster_task_kinds() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_recluster_after_cluster_key_change() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture.create_default_database().await?;
-    for mode in [0, 1] {
-        let table = format!("{}.cluster_key_change_{mode}", fixture.default_db_name());
-        for sql in [
-            format!(
-                "CREATE TABLE {table}(a INT, b INT) CLUSTER BY (a) ROW_PER_BLOCK=2 BLOCK_PER_SEGMENT=2 AGGRESSIVE_RECLUSTER={mode}"
-            ),
-            format!("INSERT INTO {table} SELECT number, 31-number FROM numbers(32)"),
-            format!("ALTER TABLE {table} RECLUSTER FINAL"),
-            format!("ALTER TABLE {table} CLUSTER BY (b, a)"),
-            format!("INSERT INTO {table} SELECT number, number FROM numbers(8)"),
-            format!("ALTER TABLE {table} RECLUSTER FINAL"),
-        ] {
-            fixture.execute_command(&sql).await?;
-        }
-        let blocks: Vec<DataBlock> = fixture
-            .execute_query(&format!(
-                "SELECT count()=40 AND sum(a)=524 AND sum(b)=524 FROM {table}"
-            ))
-            .await?
-            .try_collect()
-            .await?;
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(
-            blocks[0].get_by_offset(0).index(0),
-            Some(ScalarRef::Boolean(true))
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_sort_blocks_single_round_and_final() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     fixture.create_default_database().await?;
@@ -1233,80 +1160,34 @@ async fn test_sort_blocks_single_round_and_final() -> anyhow::Result<()> {
 async fn test_repack_window_without_rewrite() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings().set_max_threads(2)?;
-
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
-
-    let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-    let segment_locations = gen_recluster_segments_by_ranges(
-        &data_accessor,
-        &location_generator,
-        &[vec![(1, 2)], vec![(3, 4)], vec![(5, 6)]],
-        1000,
-        100,
-        100,
-        thresholds,
-        cluster_key_id,
-    )
-    .await?;
-
-    let schema = test_cluster_schema();
-    let ctx: Arc<dyn TableContext> = ctx.clone();
-    let compact_segments = segment_pruning(
-        &ctx,
-        schema.clone(),
-        data_accessor.clone(),
-        create_segment_location_vector(segment_locations.clone(), None),
-    )
-    .await?;
-    let mutator = new_test_mutator(
-        ctx.clone(),
-        data_accessor.clone(),
-        schema.clone(),
-        thresholds,
-        cluster_key_id,
-        1,
-        ReclusterMode::Conservative,
-    );
-    let selected_segs = mutator
-        .select_segments(&compact_segments, 8)?
-        .into_iter()
-        .next()
-        .expect("repack-only window should be selected");
-    let decode_runtime = Arc::new(Runtime::with_worker_threads(
-        2,
-        Some("recluster-block-meta-test-worker".to_owned()),
-    )?);
-    let decode_semaphore = Arc::new(Semaphore::new(4));
-    let window = mutator
-        .probe_candidate_window(selected_segs, 1, decode_runtime, decode_semaphore)
+    let ctx: Arc<dyn TableContext> = ctx;
+    // Disjoint blocks need no rewrite; nested ones do, but no pair fits in 150 bytes.
+    // Either way the window is only repacked.
+    for (case, ranges, task_bytes, max_tasks) in [
+        ("disjoint", [(1, 2), (3, 4), (5, 6)], 1000, 1),
+        ("no_pair_fits", [(1, 10), (2, 9), (3, 8)], 150, 2),
+    ] {
+        ctx.get_settings().set_recluster_block_size(task_bytes)?;
+        let segments = ranges.map(|range| vec![range]);
+        let segment_locations = write_ranges(&data_accessor, &segments, thresholds).await?;
+        let (_, block_num, parts) = materialize_segment_locations_with_mode(
+            ctx.clone(),
+            data_accessor.clone(),
+            segment_locations,
+            thresholds,
+            0,
+            max_tasks,
+            8,
+            ReclusterMode::Conservative,
+        )
         .await?;
-    assert_eq!(window.task_count(), 1);
-    let score = window.task_score(0);
-    assert_eq!(score.selected_total_bytes, 0);
-    assert_eq!(score.max_depth, 0);
-    assert_eq!(score.average_depth, 0.0);
-
-    let ctx: Arc<dyn TableContext> = ctx.clone();
-    let (_, block_num, parts) = materialize_segment_locations_with_mode(
-        ctx,
-        data_accessor,
-        segment_locations,
-        thresholds,
-        cluster_key_id,
-        1,
-        8,
-        ReclusterMode::Conservative,
-    )
-    .await?;
-
-    assert_eq!(block_num, 3);
-    assert!(parts.tasks.is_empty());
-    assert_eq!(parts.remained_blocks.len(), 3);
-    assert_eq!(parts.removed_segment_indexes.len(), 3);
-
+        assert_eq!(block_num, 3, "{case}");
+        assert!(parts.tasks.is_empty(), "{case}");
+        assert_eq!(parts.remained_blocks.len(), 3, "{case}");
+        assert_eq!(parts.removed_segment_indexes.len(), 3, "{case}");
+    }
     Ok(())
 }
 
@@ -1317,20 +1198,10 @@ async fn test_conservative_repack_unordered_window_without_rewrite() -> anyhow::
     ctx.get_settings().set_recluster_block_size(1000)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 2);
-    let segment_locations = gen_recluster_segments_by_ranges(
-        &data_accessor,
-        &location_generator,
-        &[vec![(3, 4), (1, 2)]],
-        1000,
-        100,
-        100,
-        thresholds,
-        cluster_key_id,
-    )
-    .await?;
+    let segment_locations =
+        write_ranges(&data_accessor, &[vec![(3, 4), (1, 2)]], thresholds).await?;
 
     let schema = test_cluster_schema();
     let ctx: Arc<dyn TableContext> = ctx.clone();
@@ -1338,7 +1209,7 @@ async fn test_conservative_repack_unordered_window_without_rewrite() -> anyhow::
         &ctx,
         schema.clone(),
         data_accessor.clone(),
-        create_segment_location_vector(segment_locations.clone(), None),
+        segment_locations.clone(),
     )
     .await?;
 
@@ -1366,24 +1237,10 @@ async fn test_conservative_repack_unordered_window_without_rewrite() -> anyhow::
         .into_iter()
         .next()
         .expect("unordered single-segment window should be selected");
-    let decode_runtime = Arc::new(Runtime::with_worker_threads(
-        2,
-        Some("recluster-block-meta-test-worker".to_owned()),
-    )?);
-    let decode_semaphore = Arc::new(Semaphore::new(4));
-    let aggressive_window = aggressive_mutator
-        .probe_candidate_window(
-            selected_segs.clone(),
-            1,
-            decode_runtime.clone(),
-            decode_semaphore.clone(),
-        )
-        .await?;
+    let aggressive_window = probe(&aggressive_mutator, selected_segs.clone(), 1).await?;
     assert_eq!(aggressive_window.task_count(), 0);
 
-    let conservative_window = conservative_mutator
-        .probe_candidate_window(selected_segs, 1, decode_runtime, decode_semaphore)
-        .await?;
+    let conservative_window = probe(&conservative_mutator, selected_segs, 1).await?;
     assert_eq!(conservative_window.task_count(), 1);
     let score = conservative_window.task_score(0);
     assert_eq!(score.selected_total_bytes, 0);
@@ -1417,13 +1274,11 @@ async fn test_select_segments_covers_candidates() -> anyhow::Result<()> {
     ctx.get_settings().set_max_threads(2)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 2);
 
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_ranges(
         &data_accessor,
-        &location_generator,
         &[
             vec![(1, 10)],
             vec![(2, 9)],
@@ -1433,17 +1288,12 @@ async fn test_select_segments_covers_candidates() -> anyhow::Result<()> {
             vec![(50, 51)],
             vec![(60, 61)],
         ],
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
     )
     .await?;
 
     let schema = test_cluster_schema();
     let ctx: Arc<dyn TableContext> = ctx.clone();
-    let segment_locations = create_segment_location_vector(segment_locations, None);
     let compact_segments = segment_pruning(
         &ctx,
         schema.clone(),
@@ -1519,9 +1369,8 @@ async fn test_select_segments_covers_candidates() -> anyhow::Result<()> {
     }
 
     let thresholds = BlockThresholds::new(1000, 100, 100, 1);
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_ranges(
         &data_accessor,
-        &location_generator,
         &[
             vec![(1, 10)],
             vec![(2, 9)],
@@ -1529,14 +1378,9 @@ async fn test_select_segments_covers_candidates() -> anyhow::Result<()> {
             vec![(4, 7)],
             vec![(5, 6)],
         ],
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
     )
     .await?;
-    let segment_locations = create_segment_location_vector(segment_locations, None);
     let compact_segments = segment_pruning(
         &ctx,
         schema.clone(),
@@ -1570,18 +1414,12 @@ async fn test_select_segments_covers_candidates() -> anyhow::Result<()> {
     // Four segments sharing the identical range [1, 2] start at the same sweep
     // point, so they are never split and stay in one window even with a cap of 2.
     let thresholds = BlockThresholds::new(1000, 100, 100, 2);
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_ranges(
         &data_accessor,
-        &location_generator,
         &[vec![(1, 2)], vec![(1, 2)], vec![(1, 2)], vec![(1, 2)]],
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
     )
     .await?;
-    let segment_locations = create_segment_location_vector(segment_locations, None);
     let compact_segments = segment_pruning(
         &ctx,
         schema.clone(),
@@ -1638,7 +1476,7 @@ async fn test_scalar_segment_selection_does_not_cross_partitions() -> anyhow::Re
         &ctx,
         schema.clone(),
         data_accessor.clone(),
-        create_segment_location_vector(segment_locations, None),
+        segment_locations,
     )
     .await?;
     let mutator = ReclusterMutator::new(
@@ -1670,13 +1508,11 @@ async fn test_select_segments_normal_conservative() -> anyhow::Result<()> {
     ctx.get_settings().set_max_threads(2)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 2);
 
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_ranges(
         &data_accessor,
-        &location_generator,
         &[
             vec![(1, 2)],
             vec![(1, 2)],
@@ -1689,11 +1525,7 @@ async fn test_select_segments_normal_conservative() -> anyhow::Result<()> {
             vec![(20, 21)],
             vec![(30, 31)],
         ],
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
     )
     .await?;
 
@@ -1703,7 +1535,7 @@ async fn test_select_segments_normal_conservative() -> anyhow::Result<()> {
         &ctx,
         schema.clone(),
         data_accessor.clone(),
-        create_segment_location_vector(segment_locations, None),
+        segment_locations,
     )
     .await?;
 
@@ -1743,25 +1575,14 @@ async fn test_select_segments_normal_conservative() -> anyhow::Result<()> {
         vec![4]
     );
 
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_ranges(
         &data_accessor,
-        &TableMetaLocationGenerator::new("_prefix_disjoint".to_owned()),
         &[vec![(1, 2)], vec![(3, 4)], vec![(5, 6)]],
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
     )
     .await?;
 
-    let compact_segments = segment_pruning(
-        &ctx,
-        schema,
-        data_accessor,
-        create_segment_location_vector(segment_locations, None),
-    )
-    .await?;
+    let compact_segments = segment_pruning(&ctx, schema, data_accessor, segment_locations).await?;
     let conservative_windows = conservative_mutator.select_segments(&compact_segments, 2)?;
     assert_eq!(conservative_windows.len(), 1);
     assert_eq!(conservative_windows[0].len(), 3);
@@ -1777,13 +1598,11 @@ async fn test_recluster_mutator_vector_mixed_key_overlap_selection() -> anyhow::
     ctx.get_settings().set_recluster_block_size(1000)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 1);
 
     let segment_locations = gen_recluster_segments_by_vector_stats(
         &data_accessor,
-        &location_generator,
         &[
             vec![(1, 1, [0.0, 0.0], 1.0)],
             vec![(1, 1, [0.5, 0.0], 1.0)],
@@ -1794,11 +1613,7 @@ async fn test_recluster_mutator_vector_mixed_key_overlap_selection() -> anyhow::
         ],
         None,
         true,
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
         0,
     )
     .await?;
@@ -1809,7 +1624,7 @@ async fn test_recluster_mutator_vector_mixed_key_overlap_selection() -> anyhow::
         &ctx,
         schema.clone(),
         data_accessor.clone(),
-        create_segment_location_vector(segment_locations, None),
+        segment_locations,
     )
     .await?;
 
@@ -1831,7 +1646,6 @@ async fn test_recluster_mutator_vector_mixed_key_overlap_selection() -> anyhow::
             // Scalar joint-gain selection must not bypass the vector strategy.
             let locations = gen_recluster_segments_by_vector_stats(
                 &data_accessor,
-                &location_generator,
                 &[vec![
                     (1, 1, [0.0, 0.0], 1.0),
                     (1, 1, [10.0, 0.0], 1.0),
@@ -1839,47 +1653,27 @@ async fn test_recluster_mutator_vector_mixed_key_overlap_selection() -> anyhow::
                 ]],
                 None,
                 true,
-                1000,
-                100,
-                100,
                 thresholds,
-                cluster_key_id,
                 0,
             )
             .await?;
-            segment_pruning(
-                &ctx,
-                schema.clone(),
-                data_accessor.clone(),
-                create_segment_location_vector(locations, None),
-            )
-            .await?
+            segment_pruning(&ctx, schema.clone(), data_accessor.clone(), locations).await?
         } else {
             compact_segments.clone()
         };
-        let vector_cluster_info = VectorClusterInfo {
-            key_index: 1,
-            column_id: 1,
-            column_name: "embedding".to_string(),
-            dimension: 2,
-            distance_type: VectorDistanceType::L2,
+        let mode = if disjoint {
+            ReclusterMode::Aggressive
+        } else {
+            ReclusterMode::Conservative
         };
-        let mutator = ReclusterMutator::new(
+        let mutator = new_vector_mutator(
             ctx.clone(),
             data_accessor.clone(),
-            schema.clone(),
-            vec![test_cluster_key_expr(), test_vector_cluster_key_expr()],
-            1.0,
             thresholds,
-            ClusterKeyInfo::new((current_key_id, "(c0)".to_string()), ClusterType::Linear),
+            current_key_id,
             0,
-            1,
-            if disjoint {
-                ReclusterMode::Aggressive
-            } else {
-                ReclusterMode::Conservative
-            },
-            Some(vector_cluster_info),
+            mode,
+            true,
         );
 
         let segment_windows = mutator.select_segments(&case_segments, 8)?;
@@ -1920,7 +1714,6 @@ async fn test_recluster_mutator_vector_only_overlap_selection() -> anyhow::Resul
     ctx.get_settings().set_recluster_block_size(1000)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 1);
 
@@ -1928,7 +1721,6 @@ async fn test_recluster_mutator_vector_only_overlap_selection() -> anyhow::Resul
     for (level, full_pass) in [(0, false), (1, false), (2, false), (1, true), (2, true)] {
         let segment_locations = gen_recluster_segments_by_vector_stats(
             &data_accessor,
-            &location_generator,
             &[
                 vec![(1, 1, [0.0, 0.0], 1.0)],
                 vec![(2, 2, [0.5, 0.0], 1.0)],
@@ -1936,11 +1728,7 @@ async fn test_recluster_mutator_vector_only_overlap_selection() -> anyhow::Resul
             ],
             None,
             false,
-            1000,
-            100,
-            100,
             thresholds,
-            cluster_key_id,
             level,
         )
         .await?;
@@ -1951,7 +1739,7 @@ async fn test_recluster_mutator_vector_only_overlap_selection() -> anyhow::Resul
             &query_ctx,
             schema.clone(),
             data_accessor.clone(),
-            create_segment_location_vector(segment_locations, None),
+            segment_locations,
         )
         .await?;
 
@@ -1966,25 +1754,14 @@ async fn test_recluster_mutator_vector_only_overlap_selection() -> anyhow::Resul
             (thresholds, ReclusterMode::Aggressive),
             (large, ReclusterMode::Aggressive),
         ] {
-            let vector_cluster_info = VectorClusterInfo {
-                key_index: 0,
-                column_id: 1,
-                column_name: "embedding".to_string(),
-                dimension: 2,
-                distance_type: VectorDistanceType::L2,
-            };
-            let mutator = ReclusterMutator::new(
+            let mutator = new_vector_mutator(
                 query_ctx.clone(),
                 data_accessor.clone(),
-                schema.clone(),
-                vec![test_vector_cluster_key_expr()],
-                1.0,
                 mutator_thresholds,
-                ClusterKeyInfo::new((cluster_key_id, "(c0)".to_string()), ClusterType::Linear),
+                cluster_key_id,
                 0,
-                1,
                 mode,
-                Some(vector_cluster_info),
+                false,
             );
             let mutator = if full_pass {
                 let mut blocks = HashSet::new();
@@ -2044,12 +1821,10 @@ async fn test_vector_segment_selection_does_not_cross_partitions() -> anyhow::Re
     ctx.get_settings().set_recluster_block_size(1000)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 1);
     let segment_locations = gen_recluster_segments_by_vector_stats(
         &data_accessor,
-        &location_generator,
         &[
             vec![(1, 1, [0.0, 0.0], 1.0)],
             vec![(1, 1, [0.5, 0.0], 1.0)],
@@ -2061,11 +1836,7 @@ async fn test_vector_segment_selection_does_not_cross_partitions() -> anyhow::Re
         ],
         Some(&[1, 1, 2, 1, 2]),
         false,
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
         0,
     )
     .await?;
@@ -2076,28 +1847,17 @@ async fn test_vector_segment_selection_does_not_cross_partitions() -> anyhow::Re
         &ctx,
         schema.clone(),
         data_accessor.clone(),
-        create_segment_location_vector(segment_locations, None),
+        segment_locations,
     )
     .await?;
-    let vector_cluster_info = VectorClusterInfo {
-        key_index: 0,
-        column_id: 1,
-        column_name: "embedding".to_string(),
-        dimension: 2,
-        distance_type: VectorDistanceType::L2,
-    };
-    let mutator = ReclusterMutator::new(
+    let mutator = new_vector_mutator(
         ctx,
         data_accessor,
-        schema,
-        vec![test_vector_cluster_key_expr()],
-        1.0,
         thresholds,
-        ClusterKeyInfo::new((cluster_key_id, "(c0)".to_string()), ClusterType::Linear),
-        1,
+        cluster_key_id,
         1,
         ReclusterMode::Aggressive,
-        Some(vector_cluster_info),
+        false,
     );
 
     let windows = mutator.select_segments(&compact_segments, 8)?;
@@ -2113,15 +1873,13 @@ async fn test_builds_multiple_peaks_in_one_window() -> anyhow::Result<()> {
     ctx.get_settings().set_recluster_block_size(1000)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 1);
 
     // Peak A is the deepest. Select its three blocks and the two at independent
     // Peak C without expanding into Peak B just to fill the byte budget.
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_ranges(
         &data_accessor,
-        &location_generator,
         &[
             vec![(1, 39)],
             vec![(2, 10)],
@@ -2130,17 +1888,12 @@ async fn test_builds_multiple_peaks_in_one_window() -> anyhow::Result<()> {
             vec![(50, 60)],
             vec![(51, 59)],
         ],
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
     )
     .await?;
 
     let schema = test_cluster_schema();
     let ctx: Arc<dyn TableContext> = ctx.clone();
-    let segment_locations = create_segment_location_vector(segment_locations, None);
     let compact_segments = segment_pruning(
         &ctx,
         schema.clone(),
@@ -2192,15 +1945,13 @@ async fn test_task_overlap_depth_of_a_chain() -> anyhow::Result<()> {
     ctx.get_settings().set_recluster_block_size(1000)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 1);
 
     // Each block overlaps only its neighbours, so no key is covered by more than two
     // blocks, however many blocks the task selects.
-    let segment_locations = gen_recluster_segments_by_ranges(
+    let segment_locations = write_ranges(
         &data_accessor,
-        &location_generator,
         &[
             vec![(0, 11)],
             vec![(10, 21)],
@@ -2209,11 +1960,7 @@ async fn test_task_overlap_depth_of_a_chain() -> anyhow::Result<()> {
             vec![(40, 51)],
             vec![(50, 61)],
         ],
-        1000,
-        100,
-        100,
         thresholds,
-        cluster_key_id,
     )
     .await?;
 
@@ -2223,7 +1970,7 @@ async fn test_task_overlap_depth_of_a_chain() -> anyhow::Result<()> {
         &ctx,
         schema.clone(),
         data_accessor.clone(),
-        create_segment_location_vector(segment_locations, None),
+        segment_locations,
     )
     .await?;
     let mutator = new_test_mutator(
@@ -2256,23 +2003,18 @@ async fn test_splits_hotspot_by_memory() -> anyhow::Result<()> {
     ctx.get_settings().set_recluster_block_size(1000)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 10, 10, 1000);
 
     // 300 small blocks are 3000 bytes total. With a 1000-byte task memory
     // threshold they should be packed into three full hotspot tasks, even when
     // four workers are available.
-    let segment_locations = gen_recluster_segments(
+    let segment_locations = write_segments(
         &data_accessor,
-        &location_generator,
-        30,
-        10,
+        &vec![vec![(1, 100); 10]; 30],
         1000,
         10,
-        10,
         thresholds,
-        cluster_key_id,
     )
     .await?;
 
@@ -2297,57 +2039,12 @@ async fn test_splits_hotspot_by_memory() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_repacks_when_min_task_over_memory() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings().set_recluster_block_size(150)?;
-
-    let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
-    let cluster_key_id = 0;
-    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-
-    let segment_locations = gen_recluster_segments_by_ranges(
-        &data_accessor,
-        &location_generator,
-        &[vec![(1, 10)], vec![(2, 9)], vec![(3, 8)]],
-        1000,
-        100,
-        100,
-        thresholds,
-        cluster_key_id,
-    )
-    .await?;
-
-    let ctx: Arc<dyn TableContext> = ctx.clone();
-    let (_, block_num, parts) = materialize_segment_locations_with_mode(
-        ctx,
-        data_accessor,
-        segment_locations,
-        thresholds,
-        cluster_key_id,
-        2,
-        1000,
-        ReclusterMode::Conservative,
-    )
-    .await?;
-
-    assert_eq!(block_num, 3);
-    assert!(parts.tasks.is_empty());
-    assert_eq!(parts.remained_blocks.len(), 3);
-    assert_eq!(parts.removed_segment_indexes.len(), 3);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_skips_singleton_over_memory() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
     ctx.get_settings().set_recluster_block_size(100)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 100, 100, 10);
 
@@ -2356,17 +2053,7 @@ async fn test_skips_singleton_over_memory() -> anyhow::Result<()> {
     let mut segment_locations = Vec::new();
     for (range, block_size) in [((1, 10), 40), ((2, 9), 40), ((3, 8), 90), ((4, 7), 20)] {
         segment_locations.extend(
-            gen_recluster_segments_by_ranges(
-                &data_accessor,
-                &location_generator,
-                &[vec![range]],
-                1000,
-                block_size,
-                100,
-                thresholds,
-                cluster_key_id,
-            )
-            .await?,
+            write_segments(&data_accessor, &[vec![range]], 1000, block_size, thresholds).await?,
         );
     }
 
@@ -2392,78 +2079,43 @@ async fn test_skips_singleton_over_memory() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_prefers_hotspot_without_side_expansion() -> anyhow::Result<()> {
+async fn test_hotspot_tasks_skip_side_blocks() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
     ctx.get_settings().set_recluster_block_size(100)?;
-
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
-    let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 10, 100, 1000);
+    let ctx: Arc<dyn TableContext> = ctx;
 
-    let mut segment_locations = Vec::new();
-    segment_locations.extend(
-        gen_recluster_segments_by_ranges(
-            &data_accessor,
-            &location_generator,
-            &[vec![(1, 39)], vec![(2, 39)]],
-            1000,
-            15,
-            15,
+    // A hotspot of 20-byte blocks at [40, 60] between two pairs of 15-byte side
+    // blocks. Pulling a side block in to fill a task widens its output range and
+    // loses on gain:
+    // - 4 hotspot blocks: one 80-byte task leaves 20 bytes unused.
+    // - 11 hotspot blocks: two full runs leave the last block and a task slot.
+    for (hotspot_blocks, max_tasks, expected) in [(4, 2, vec![4]), (11, 3, vec![5, 5])] {
+        let mut segments = vec![vec![(1, 39)], vec![(2, 39)]];
+        segments.extend([vec![(61, 90)], vec![(61, 89)]]);
+        let mut segment_locations =
+            write_segments(&data_accessor, &segments, 1000, 15, thresholds).await?;
+        let hotspot = vec![vec![(40, 60)]; hotspot_blocks];
+        segment_locations
+            .extend(write_segments(&data_accessor, &hotspot, 1000, 20, thresholds).await?);
+        let (_, _, parts) = materialize_segment_locations_with_mode(
+            ctx.clone(),
+            data_accessor.clone(),
+            segment_locations,
             thresholds,
-            cluster_key_id,
-        )
-        .await?,
-    );
-    let hotspot_ranges = vec![vec![(40, 60)]; 4];
-    segment_locations.extend(
-        gen_recluster_segments_by_ranges(
-            &data_accessor,
-            &location_generator,
-            &hotspot_ranges,
+            0,
+            max_tasks,
             1000,
-            20,
-            20,
-            thresholds,
-            cluster_key_id,
+            ReclusterMode::Conservative,
         )
-        .await?,
-    );
-    segment_locations.extend(
-        gen_recluster_segments_by_ranges(
-            &data_accessor,
-            &location_generator,
-            &[vec![(61, 90)], vec![(61, 89)]],
-            1000,
-            15,
-            15,
-            thresholds,
-            cluster_key_id,
-        )
-        .await?,
-    );
-
-    let ctx: Arc<dyn TableContext> = ctx.clone();
-    let (_, block_num, parts) = materialize_segment_locations_with_mode(
-        ctx,
-        data_accessor,
-        segment_locations,
-        thresholds,
-        cluster_key_id,
-        2,
-        1000,
-        ReclusterMode::Conservative,
-    )
-    .await?;
-
-    // The four central blocks offer more gain per byte than pulling a side
-    // block into the output range just to fill the remaining 20 bytes.
-    assert_eq!(block_num, 4);
-    assert_eq!(parts.tasks.len(), 1);
-    assert_eq!(task_part_counts(&parts), vec![4]);
-    assert_eq!(parts.tasks[0].total_bytes, 80);
-
+        .await?;
+        assert_eq!(task_part_counts(&parts), expected, "{hotspot_blocks}");
+        for task in &parts.tasks {
+            assert_eq!(task.total_bytes, 20 * task.parts.len());
+        }
+    }
     Ok(())
 }
 
@@ -2474,7 +2126,6 @@ async fn test_keeps_hotspot_plateau() -> anyhow::Result<()> {
     ctx.get_settings().set_recluster_block_size(100)?;
 
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
     let cluster_key_id = 0;
     let thresholds = BlockThresholds::new(1000, 10, 100, 1000);
 
@@ -2489,17 +2140,7 @@ async fn test_keeps_hotspot_plateau() -> anyhow::Result<()> {
         ((30, 50), 10),
     ] {
         segment_locations.extend(
-            gen_recluster_segments_by_ranges(
-                &data_accessor,
-                &location_generator,
-                &[vec![range]],
-                1000,
-                block_size,
-                block_size,
-                thresholds,
-                cluster_key_id,
-            )
-            .await?,
+            write_segments(&data_accessor, &[vec![range]], 1000, block_size, thresholds).await?,
         );
     }
 
@@ -2525,147 +2166,118 @@ async fn test_keeps_hotspot_plateau() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_joint_gain_can_leave_hotspot_tail_for_later() -> anyhow::Result<()> {
+async fn test_hotspot_plateau_ignores_run_contacts() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings().set_recluster_block_size(100)?;
-
+    ctx.get_settings().set_recluster_block_size(1000)?;
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
-    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
-    let cluster_key_id = 0;
-    let thresholds = BlockThresholds::new(1000, 10, 100, 1000);
+    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
 
-    let mut segment_locations = Vec::new();
-    segment_locations.extend(
-        gen_recluster_segments_by_ranges(
-            &data_accessor,
-            &location_generator,
-            &[vec![(1, 39)], vec![(2, 39)]],
-            1000,
-            15,
-            15,
-            thresholds,
-            cluster_key_id,
-        )
-        .await?,
-    );
-    let hotspot_ranges = vec![vec![(40, 60)]; 11];
-    segment_locations.extend(
-        gen_recluster_segments_by_ranges(
-            &data_accessor,
-            &location_generator,
-            &hotspot_ranges,
-            1000,
-            20,
-            20,
-            thresholds,
-            cluster_key_id,
-        )
-        .await?,
-    );
-    segment_locations.extend(
-        gen_recluster_segments_by_ranges(
-            &data_accessor,
-            &location_generator,
-            &[vec![(61, 90)], vec![(61, 89)]],
-            1000,
-            15,
-            15,
-            thresholds,
-            cluster_key_id,
-        )
-        .await?,
-    );
-
-    let ctx: Arc<dyn TableContext> = ctx.clone();
+    // (10, 20) and (20, 40) are one sorted run sharing key 20, so 20 is one block
+    // deeper than its neighbors. Taking that single key as the plateau would leave
+    // (25, 40) out; without the contact the plateau spans [10, 40].
+    let segment_locations = write_ranges(
+        &data_accessor,
+        &[vec![(0, 20)], vec![(10, 20)], vec![(20, 40)], vec![(
+            25, 40,
+        )]],
+        thresholds,
+    )
+    .await?;
     let (_, block_num, parts) = materialize_segment_locations_with_mode(
         ctx,
         data_accessor,
         segment_locations,
         thresholds,
-        cluster_key_id,
-        3,
+        0,
+        1,
         1000,
         ReclusterMode::Conservative,
     )
     .await?;
-
-    // Two full runs win on joint gain. Selecting the remaining hotspot block
-    // together with its sides would enlarge the output range without winning
-    // the gain comparison; an available task slot need not be filled.
-    assert_eq!(block_num, 10);
-    assert_eq!(parts.tasks.len(), 2);
-    assert_eq!(task_part_counts(&parts), vec![5, 5]);
-    assert!(parts.tasks.iter().all(|task| task.total_bytes == 100));
-
+    assert_eq!(block_num, 4);
+    assert_eq!(task_part_counts(&parts), vec![4]);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_defers_after_empty_group() -> anyhow::Result<()> {
-    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-    let (block_num, parts) = materialize_segments_by_level_with_mode(
-        &[(0, 1), (1, 3), (2, 10)],
-        thresholds,
-        1,
-        ReclusterMode::Conservative,
-    )
-    .await?;
-
-    // Empty groups must not consume the single defer slot. The first real small
-    // group is deferred, so a later larger group can use the only task slot.
-    assert_eq!(block_num, 10);
-    assert_eq!(parts.tasks.len(), 1);
-    assert_eq!(parts.tasks[0].level, 2);
-    assert_eq!(task_part_counts(&parts), vec![10]);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_fills_budget_with_next_task() -> anyhow::Result<()> {
-    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-    let (block_num, parts) = materialize_segments_by_level_with_mode(
-        &[(1, 3), (2, 4)],
-        thresholds,
-        2,
-        ReclusterMode::Conservative,
-    )
-    .await?;
-
-    assert_eq!(block_num, 7);
-    assert_eq!(parts.tasks.len(), 2);
-    assert_eq!(
-        parts
+async fn test_level_groups() -> anyhow::Result<()> {
+    use ReclusterMode::Aggressive;
+    use ReclusterMode::Conservative;
+    // (case, (level, blocks) inputs, max tasks, mode, (output level, blocks) per task).
+    // A case without tasks repacks every block.
+    for (case, level_counts, max_tasks, mode, expected) in [
+        // The first real small group takes the single defer slot, not the empty level-0
+        // group, so the larger level-2 group gets the only task.
+        (
+            "defer_skips_empty_group",
+            vec![(0, 1), (1, 3), (2, 10)],
+            1,
+            Conservative,
+            vec![(3, 10)],
+        ),
+        (
+            "next_task_fills_budget",
+            vec![(1, 3), (2, 4)],
+            2,
+            Conservative,
+            vec![(2, 3), (3, 4)],
+        ),
+        // Levels 1 and 2 share the low-maturity group, level 0 stays alone. Level 2 owns
+        // half of the bytes, so the output is level 3.
+        (
+            "final_low_maturity_group",
+            vec![(0, 1), (1, 1), (2, 1)],
+            1,
+            Aggressive,
+            vec![(3, 2)],
+        ),
+        (
+            "final_low_maturity_first",
+            vec![(1, 8), (4, 8)],
+            1,
+            Aggressive,
+            vec![(2, 8)],
+        ),
+        (
+            "final_two_mature_blocks_stop",
+            vec![(2, 2)],
+            1,
+            Aggressive,
+            vec![],
+        ),
+        (
+            "final_high_levels_3_4",
+            vec![(3, 3), (4, 3)],
+            2,
+            Aggressive,
+            vec![(4, 3), (5, 3)],
+        ),
+        (
+            "final_high_levels_4_8",
+            vec![(4, 3), (8, 3)],
+            2,
+            Aggressive,
+            vec![(5, 3), (9, 3)],
+        ),
+        ("max_level_repacks", vec![(32, 3)], 1, Aggressive, vec![]),
+    ] {
+        let thresholds = BlockThresholds::new(1000, 100, 100, 10);
+        let (_, parts) =
+            materialize_segments_by_level_with_mode(&level_counts, thresholds, max_tasks, mode)
+                .await?;
+        let mut tasks = parts
             .tasks
             .iter()
-            .map(|task| task.level)
-            .collect::<Vec<_>>(),
-        vec![2, 1]
-    );
-    assert_eq!(task_part_counts(&parts), vec![4, 3]);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_final_groups_only_low_maturity_levels() -> anyhow::Result<()> {
-    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-    // Levels 1 and 2 share the low-maturity group; level 0 stays isolated.
-    let (block_num, parts) = materialize_segments_by_level_with_mode(
-        &[(0, 1), (1, 1), (2, 1)],
-        thresholds,
-        1,
-        ReclusterMode::Aggressive,
-    )
-    .await?;
-
-    assert_eq!(block_num, 2);
-    assert_eq!(parts.tasks.len(), 1);
-    // Level 2 owns exactly half of the logical bytes, so the actual output is level 3.
-    assert_eq!(parts.tasks[0].level + 1, 3);
-    assert_eq!(task_part_counts(&parts), vec![2]);
-
+            .map(|task| (task.level + 1, task.parts.len()))
+            .collect::<Vec<_>>();
+        tasks.sort_unstable();
+        assert_eq!(tasks, expected, "{case}");
+        if expected.is_empty() {
+            let blocks = level_counts.iter().map(|(_, count)| count).sum::<usize>();
+            assert_eq!(parts.remained_blocks.len(), blocks, "{case}");
+        }
+    }
     Ok(())
 }
 
@@ -2680,8 +2292,13 @@ async fn test_final_low_maturity_level_uses_block_size_ratio() -> anyhow::Result
         ([(1, 100), (1, 100), (3, 199)], 3),
         ([(1, 100), (1, 100), (3, 200)], 4),
     ] {
-        let (block_num, parts) =
-            materialize_segments_by_level_and_size(&level_sizes, thresholds).await?;
+        let (block_num, parts) = materialize_segments_by_level_and_size(
+            &level_sizes,
+            thresholds,
+            1,
+            ReclusterMode::Aggressive,
+        )
+        .await?;
         assert_eq!(block_num, 3);
         assert_eq!(parts.tasks.len(), 1);
         assert_eq!(
@@ -2714,77 +2331,6 @@ async fn test_final_low_maturity_level_uses_block_size_ratio() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_final_low_maturity_gets_candidate_budget_before_high_levels() -> anyhow::Result<()> {
-    let (_, parts) = materialize_segments_by_level_with_mode(
-        &[(1, 8), (4, 8)],
-        BlockThresholds::new(1000, 100, 100, 10),
-        1,
-        ReclusterMode::Aggressive,
-    )
-    .await?;
-    assert_eq!(parts.tasks.len(), 1);
-    assert_eq!(parts.tasks[0].level + 1, 2);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_final_two_mature_blocks_still_stop() -> anyhow::Result<()> {
-    let (_, parts) = materialize_segments_by_level_with_mode(
-        &[(2, 2)],
-        BlockThresholds::new(1000, 100, 100, 10),
-        1,
-        ReclusterMode::Aggressive,
-    )
-    .await?;
-    assert!(parts.tasks.is_empty());
-    assert_eq!(parts.remained_blocks.len(), 2);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_final_high_level_boundaries() -> anyhow::Result<()> {
-    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-    for levels in [[3, 4], [4, 8]] {
-        let (block_num, parts) = materialize_segments_by_level_with_mode(
-            &[(levels[0], 3), (levels[1], 3)],
-            thresholds,
-            2,
-            ReclusterMode::Aggressive,
-        )
-        .await?;
-        assert_eq!(block_num, 6);
-        assert_eq!(parts.tasks.len(), 2);
-        let mut output_levels = parts
-            .tasks
-            .iter()
-            .map(|task| task.level + 1)
-            .collect::<Vec<_>>();
-        output_levels.sort_unstable();
-        assert_eq!(output_levels, levels.map(|level| level + 1));
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_repacks_max_level_without_rewrite() -> anyhow::Result<()> {
-    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-    let (block_num, parts) = materialize_segments_by_level_with_mode(
-        &[(32, 3)],
-        thresholds,
-        1,
-        ReclusterMode::Aggressive,
-    )
-    .await?;
-
-    assert_eq!(block_num, 3);
-    assert!(parts.tasks.is_empty());
-    assert_eq!(parts.remained_blocks.len(), 3);
-    assert_eq!(parts.removed_segment_indexes.len(), 3);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_safety_for_recluster() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
@@ -2801,9 +2347,7 @@ async fn test_safety_for_recluster() -> anyhow::Result<()> {
     let schema = test_cluster_schema();
     let mut rand = StdRng::seed_from_u64(0x5eed);
 
-    // for r in 1..100 { // <- use this at home
-    for r in 1..10 {
-        eprintln!("round {}", r);
+    for _ in 1..10 {
         let number_of_segments: usize = rand.gen_range(1..10);
         let max_tasks: usize = rand.gen_range(1..5);
 
@@ -2817,13 +2361,8 @@ async fn test_safety_for_recluster() -> anyhow::Result<()> {
 
         let number_of_blocks: usize = block_number_of_segments.iter().sum();
         if number_of_blocks < 2 {
-            eprintln!("number_of_blocks must large than 1");
             continue;
         }
-        eprintln!(
-            "generating segments number of segments {},  number of blocks {}",
-            number_of_segments, number_of_blocks,
-        );
 
         let unclustered: bool = rand.r#gen();
         let (locations, _, segment_infos) = CompactSegmentTestFixture::gen_segments(
@@ -2836,10 +2375,8 @@ async fn test_safety_for_recluster() -> anyhow::Result<()> {
         )
         .await?;
 
-        eprintln!("data ready");
-
         let ctx: Arc<dyn TableContext> = ctx.clone();
-        let segment_locations = create_segment_location_vector(locations.clone(), None);
+        let segment_locations = locations.clone();
         let compact_segments = segment_pruning(
             &ctx,
             schema.clone(),
@@ -2897,7 +2434,6 @@ async fn test_safety_for_recluster() -> anyhow::Result<()> {
         }
 
         if !parts.is_empty() {
-            eprintln!("need_recluster");
             let ReclusterParts {
                 tasks,
                 remained_blocks,
@@ -2905,7 +2441,6 @@ async fn test_safety_for_recluster() -> anyhow::Result<()> {
                 ..
             } = parts;
             assert!(tasks.len() <= max_tasks);
-            eprintln!("tasks_num: {}, max_tasks: {}", tasks.len(), max_tasks);
             let mut blocks = Vec::new();
             for task in tasks.into_iter() {
                 let parts = task.parts.partitions;
@@ -2916,12 +2451,6 @@ async fn test_safety_for_recluster() -> anyhow::Result<()> {
                 }
             }
 
-            eprintln!(
-                "selected segments number {}, selected blocks number {}, remained blocks number {}",
-                removed_segment_indexes.len(),
-                blocks.len(),
-                remained_blocks.len()
-            );
             for remain in remained_blocks {
                 blocks.push(remain.block_meta.location.0.clone());
             }
@@ -2938,5 +2467,154 @@ async fn test_safety_for_recluster() -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Probes the only window of `segments` under a shared budget of `nodes` nodes, and
+/// returns the input bytes of each planned task and the scored nested prefixes.
+async fn probe_shared_window(
+    ctx: &Arc<dyn TableContext>,
+    data_accessor: &opendal::Operator,
+    segments: &[(SegmentLocation, Arc<CompactSegmentInfo>)],
+    thresholds: BlockThresholds,
+    nodes: usize,
+    bytes_per_node: usize,
+) -> anyhow::Result<(Vec<usize>, Vec<usize>)> {
+    let mutator = new_test_mutator(
+        ctx.clone(),
+        data_accessor.clone(),
+        test_cluster_schema(),
+        thresholds,
+        0,
+        nodes,
+        ReclusterMode::Aggressive,
+    )
+    .with_task_budget(ReclusterTaskBudget {
+        nodes,
+        tasks_per_node: ReclusterTaskBudget::MAX_TASKS_PER_NODE,
+        bytes_per_node,
+    });
+    let mut windows = mutator.select_segments(segments, 1000)?;
+    assert_eq!(windows.len(), 1);
+    let window = probe(
+        &mutator,
+        windows.remove(0),
+        ReclusterTaskBudget::MAX_TASKS_PER_NODE,
+    )
+    .await?;
+    let sizes = (0..window.task_count())
+        .map(|task_idx| window.task_score(task_idx).selected_total_bytes)
+        .collect();
+    Ok((sizes, window.batch_prefixes().to_vec()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_shared_budget_window_chains_disjoint_hotspots() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings().set_recluster_block_size(10_000)?;
+    let ctx: Arc<dyn TableContext> = ctx;
+    let data_accessor = ctx.get_application_level_data_operator()?.operator();
+    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
+
+    // Six disjoint hotspots of three overlapping blocks. A lone block between two
+    // hotspots keeps them separate peaks.
+    let ranges = (0..6)
+        .flat_map(|hotspot| {
+            (0..3)
+                .map(move |_| vec![(100 * hotspot, 100 * hotspot + 9)])
+                .chain([vec![(100 * hotspot + 50, 100 * hotspot + 60)]])
+        })
+        .collect::<Vec<_>>();
+    let segments = prune_ranges(&ctx, &data_accessor, &ranges, thresholds).await?;
+
+    for (bytes_per_node, expected_tasks) in [(10_000, 6), (600, 2)] {
+        let (sizes, prefixes) = probe_shared_window(
+            &ctx,
+            &data_accessor,
+            &segments,
+            thresholds,
+            1,
+            bytes_per_node,
+        )
+        .await?;
+        // Each task is one whole hotspot, and each prefix was scored as a batch.
+        assert_eq!(sizes, vec![300; expected_tasks], "{bytes_per_node}");
+        let expected_prefixes = (1..=expected_tasks).collect::<Vec<_>>();
+        assert_eq!(prefixes, expected_prefixes, "{bytes_per_node}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_shared_budget_window_finishes_hotspot_across_nodes() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings().set_recluster_block_size(450)?;
+    let ctx: Arc<dyn TableContext> = ctx;
+    let data_accessor = ctx.get_application_level_data_operator()?.operator();
+    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
+
+    // Four disjoint hotspots of twelve overlapping blocks; a task holds four, so a
+    // hotspot needs all three nodes. Taking four blocks from each of three hotspots
+    // gains about as much, but leaves their base-level blocks overlapping the
+    // rewritten ones, which the per-level depth gate never returns to.
+    let ranges = (0..4)
+        .flat_map(|hotspot| {
+            (0..12)
+                .map(move |i| vec![(1000 * hotspot + i, 1000 * hotspot + 500 + i)])
+                .chain([vec![(1000 * hotspot + 800, 1000 * hotspot + 900)]])
+        })
+        .collect::<Vec<_>>();
+    let segments = prune_ranges(&ctx, &data_accessor, &ranges, thresholds).await?;
+    let (sizes, prefixes) =
+        probe_shared_window(&ctx, &data_accessor, &segments, thresholds, 3, 450).await?;
+    // One hotspot in three tasks, taken whole: its only scored prefix is all of it.
+    assert_eq!(sizes, vec![400; 3]);
+    assert_eq!(prefixes, [3]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_adaptive_windows_keep_deep_overlap_together() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+    let data_accessor = ctx.get_application_level_data_operator()?.operator();
+    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
+    let mutator = || {
+        new_test_mutator(
+            ctx.clone(),
+            data_accessor.clone(),
+            test_cluster_schema(),
+            thresholds,
+            0,
+            1,
+            ReclusterMode::Aggressive,
+        )
+    };
+    let window_sizes = |windows: Vec<Vec<SelectedReclusterSegment>>| {
+        let mut sizes = windows.iter().map(Vec::len).collect::<Vec<_>>();
+        sizes.sort_unstable();
+        sizes
+    };
+
+    // Every segment covers [i, 1000 + i]: one deep overlap that fixed windows of 8 split.
+    // An adaptive window grows to its cap while too many segments stay open, and a
+    // trailing window does not fold into a full one.
+    let wide = (0..40).map(|i| vec![(i, 1000 + i)]).collect::<Vec<_>>();
+    let wide = prune_ranges(&ctx, &data_accessor, &wide, thresholds).await?;
+    let adaptive = mutator().with_adaptive_windows(16);
+    let capped = adaptive.select_segments(&wide, 8)?;
+    assert_eq!(window_sizes(capped), vec![8, 16, 16]);
+
+    // Disjoint segments leave nothing open at each cut: adaptive windows keep the
+    // minimum length, as fixed ones do.
+    let narrow = (0..40)
+        .map(|i| vec![(10 * i, 10 * i + 5)])
+        .collect::<Vec<_>>();
+    let narrow = prune_ranges(&ctx, &data_accessor, &narrow, thresholds).await?;
+    let adaptive = mutator().with_adaptive_windows(128);
+    let windows = adaptive.select_segments(&narrow, 8)?;
+    assert_eq!(window_sizes(windows), vec![8, 8, 8, 8, 8]);
     Ok(())
 }

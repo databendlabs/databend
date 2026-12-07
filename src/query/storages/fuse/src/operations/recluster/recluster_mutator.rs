@@ -73,6 +73,7 @@ use crate::operations::recluster::ReclusterTaskBudget;
 use crate::operations::recluster::ReclusterTaskCandidate;
 use crate::operations::recluster::SelectedReclusterSegment;
 use crate::operations::recluster::VECTOR_LEVEL_MIXED;
+use crate::operations::recluster::linear_recluster::HotspotPeak;
 use crate::operations::recluster::task_candidate;
 use crate::statistics::VectorClusterInfo;
 use crate::statistics::partition_values;
@@ -95,6 +96,14 @@ const SMALL_TABLE_RECLUSTER_BLOCK_COUNT: u64 = 1000;
 const MULTI_PEAK_LIMIT: usize = 4;
 /// Bound scoring across singleton, full-run and shared-resource competitors.
 const MAX_BATCH_GAIN_CALLS: usize = 11;
+/// Peaks a window under a shared node budget proposes tasks from: as many as one node
+/// runs, so a window can fill a node with disjoint hotspots.
+const SHARED_PEAK_LIMIT: usize = ReclusterTaskBudget::MAX_TASKS_PER_NODE;
+/// The deepest peaks that also propose a run that does not finish their plateau.
+const SHARED_RUN_PEAKS: usize = 2;
+/// Gains a window under a shared node budget scores at most. Units and runs are
+/// scored first, and the batch spends the rest on the units it tries to add.
+const SHARED_GAIN_CALLS: usize = SHARED_PEAK_LIMIT + SHARED_RUN_PEAKS + SHARED_PEAK_LIMIT - 1;
 
 #[derive(Clone)]
 struct PlannedLinearTask {
@@ -142,78 +151,28 @@ fn push_unique_batch(
     true
 }
 
-/// Rank resource-feasible, non-overlapping prefixes of the singleton seeds.
-/// Estimated gains order proposals only; callers must score their actual joint gain.
-fn shared_task_combinations(
-    seeds: &[(PlannedLinearTask, i64)],
-    budget: ReclusterTaskBudget,
-    task_limit: usize,
-) -> Vec<Vec<usize>> {
-    let mut order = (0..seeds.len()).collect::<Vec<_>>();
-    order.sort_by(|&left, &right| {
-        seeds[right]
-            .1
-            .cmp(&seeds[left].1)
-            .then_with(|| seeds[left].0.bytes.cmp(&seeds[right].0.bytes))
-            .then_with(|| left.cmp(&right))
-    });
-    let mut combinations = Vec::new();
-    let mut seen = HashSet::new();
-    for start in 0..order.len() {
-        let mut selected = Vec::new();
-        let mut used = HashSet::new();
-        for &idx in order.iter().cycle().skip(start).take(order.len()) {
-            let task = &seeds[idx].0;
-            if selected.len() >= task_limit {
-                break;
-            }
-            if task.blocks.iter().any(|idx| used.contains(idx)) {
-                continue;
-            }
-            selected.push(idx);
-            if budget
-                .assign(
-                    selected
-                        .iter()
-                        .map(|&idx| (seeds[idx].0.bytes, ReclusterTaskKind::MergeBlocks)),
-                )
-                .is_none()
-            {
-                selected.pop();
-                continue;
-            }
-            used.extend(task.blocks.iter().copied());
-            if selected.len() < 2 {
-                continue;
-            }
-            let mut indices = selected.clone();
-            indices.sort_unstable();
-            if !seen.insert(indices.clone()) {
-                continue;
-            }
-            let Some(bytes) = indices
-                .iter()
-                .try_fold(0usize, |bytes, &idx| bytes.checked_add(seeds[idx].0.bytes))
-            else {
-                continue;
-            };
-            let estimate = indices
-                .iter()
-                .fold(0i64, |gain, &idx| gain.saturating_add(seeds[idx].1));
-            combinations.push((estimate, bytes, indices));
-        }
-    }
-    combinations.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| left.1.cmp(&right.1))
-            .then_with(|| left.2.len().cmp(&right.2.len()))
-            .then_with(|| left.2.cmp(&right.2))
-    });
-    combinations
+/// Physical candidate metadata of a scalar Linear winner.
+fn planned_task_candidates(
+    blocks: &[&ReclusterBlock],
+    planned: Vec<PlannedLinearTask>,
+) -> Vec<ReclusterTaskCandidate> {
+    planned
         .into_iter()
-        .map(|(_, _, indices)| indices)
+        .map(|task| {
+            task_candidate(
+                // Both callers use scalar Linear strategies, which support ordered merge.
+                // task_candidate still requires Original stats to produce MergeBlocks.
+                true,
+                task.group,
+                CandidateScore {
+                    selected_total_bytes: task.bytes,
+                    max_depth: task.max_depth.min(task.blocks.len()),
+                    average_depth: task.average_depth,
+                },
+                &task.blocks,
+                blocks,
+            )
+        })
         .collect()
 }
 
@@ -225,6 +184,9 @@ pub struct ReclusterCandidateWindow {
     pub(crate) tasks: Vec<ReclusterTaskCandidate>,
     // The tasks are one joint-gain winner and must be selected as a batch.
     pub(crate) atomic_tasks: bool,
+    // Lengths of the nested prefixes of an atomic winner a round may take instead of
+    // all of it, ascending; each was scored as a batch. Empty takes it whole.
+    pub(crate) batch_prefixes: Vec<usize>,
 }
 
 impl ReclusterCandidateWindow {
@@ -241,6 +203,11 @@ impl ReclusterCandidateWindow {
     /// Score of one task candidate by index.
     pub fn task_score(&self, task_idx: usize) -> CandidateScore {
         self.tasks[task_idx].score
+    }
+
+    /// Lengths of the scored nested prefixes of an atomic winner, ascending.
+    pub fn batch_prefixes(&self) -> &[usize] {
+        &self.batch_prefixes
     }
 
     /// Unique segment paths removed when the task is materialized.
@@ -454,6 +421,20 @@ impl ReclusterMutator {
         self
     }
 
+    /// Lets scalar windows grow past their minimum length, up to `max_window_segments`,
+    /// until they no longer split deep overlap; see `select_scalar_segments`.
+    pub fn with_adaptive_windows(mut self, max_window_segments: usize) -> Self {
+        self.properties.max_window_segments = Some(max_window_segments);
+        self
+    }
+
+    /// Sets the shared node budget that `try_create` derives for scalar Linear tables;
+    /// for mutators built with `new`.
+    pub fn with_task_budget(mut self, budget: ReclusterTaskBudget) -> Self {
+        self.task_budget = Some(budget);
+        self
+    }
+
     /// Build a recluster mutator directly for tests.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -535,6 +516,7 @@ impl ReclusterMutator {
             segments: window_segments,
             tasks: Vec::new(),
             atomic_tasks: false,
+            batch_prefixes: Vec::new(),
         };
         let mut selected_window_positions = vec![false; window_segment_infos.len()];
 
@@ -544,7 +526,10 @@ impl ReclusterMutator {
             && self.strategy.supports_ordered_merge();
         let tasks = if scalar_linear {
             match self.build_linear_window_tasks(&blocks, task_limit)? {
-                Some(tasks) => tasks,
+                Some((tasks, prefixes)) => {
+                    candidate_window.batch_prefixes = prefixes;
+                    tasks
+                }
                 None => self.build_tasks(
                     &blocks,
                     self.task_budget
@@ -677,7 +662,7 @@ impl ReclusterMutator {
         &self,
         blocks: &[&ReclusterBlock],
         task_limit: usize,
-    ) -> Result<Option<Vec<ReclusterTaskCandidate>>> {
+    ) -> Result<Option<(Vec<ReclusterTaskCandidate>, Vec<usize>)>> {
         if blocks.iter().any(|block| {
             matches!(block.stats, ReclusterBlockStats::Normalized(_))
                 || block.stats().min().len() != self.properties.scalar_cluster_key_types.len()
@@ -724,13 +709,16 @@ impl ReclusterMutator {
 
     /// The sole scalar overlap selector, shared by whole windows and prepared groups.
     /// Preparation may split unordered inputs or compact small blocks before reaching here.
+    ///
+    /// Returns the winning tasks and, under a shared node budget, the lengths of their
+    /// nested prefixes a round may take instead; see `plan_shared_batch`.
     pub(super) fn plan_linear_tasks(
         properties: &ReclusterProperties,
         blocks: &[&ReclusterBlock],
         block_groups: impl IntoIterator<Item = (ReclusterGroup, Vec<usize>)>,
         task_budget: Option<ReclusterTaskBudget>,
         task_limit: usize,
-    ) -> Result<Vec<ReclusterTaskCandidate>> {
+    ) -> Result<(Vec<ReclusterTaskCandidate>, Vec<usize>)> {
         let mut groups = Vec::new();
         let mut peaks = Vec::new();
         for (group, indices) in block_groups {
@@ -748,32 +736,27 @@ impl ReclusterMutator {
                 continue;
             };
             let group_idx = groups.len();
-            for &(peak, height, width) in &scan.peaks {
-                peaks.push((group_idx, peak, height, width));
-            }
+            peaks.extend(scan.peaks.iter().map(|&peak| (group_idx, peak)));
             groups.push((group, indices, scan));
         }
-        peaks.sort_by(|left, right| {
+        peaks.sort_by(|(left_group, left), (right_group, right)| {
             right
-                .2
-                .cmp(&left.2)
-                .then_with(|| right.3.cmp(&left.3))
+                .depth
+                .cmp(&left.depth)
+                .then_with(|| right.width.cmp(&left.width))
                 .then_with(|| {
-                    let left_group = groups[left.0].0;
-                    let right_group = groups[right.0].0;
-                    (left_group, left.1).cmp(&(right_group, right.1))
+                    (groups[*left_group].0, left.pos).cmp(&(groups[*right_group].0, right.pos))
                 })
         });
         let selected_peaks = &peaks[..peaks.len().min(MULTI_PEAK_LIMIT)];
         let make_tasks = |group_idx: usize,
-                          peak: usize,
-                          height: usize,
+                          peak: HotspotPeak,
                           centered: bool,
                           contiguous: bool,
                           limit: usize| {
             let (group, indices, scan) = &groups[group_idx];
             scan.peak_packs(
-                peak,
+                peak.pos,
                 centered,
                 contiguous,
                 limit,
@@ -786,37 +769,42 @@ impl ReclusterMutator {
                 group: *group,
                 blocks: selected,
                 bytes,
-                max_depth: height,
+                max_depth: peak.depth,
                 average_depth: scan.average_depth,
             })
             .collect::<Vec<_>>()
         };
 
+        if let Some(budget) = task_budget {
+            let stats = super::linear_recluster::ReclusterDepthStats::create(
+                blocks,
+                &properties.scalar_cluster_key_types,
+            )?;
+            let score = |batch: &[PlannedLinearTask]| {
+                stats.gain(batch.iter().map(|task| task.blocks.as_slice()), properties)
+            };
+            let (best, prefixes) =
+                Self::plan_shared_batch(&peaks, &make_tasks, score, budget, task_limit)?;
+            return Ok((planned_task_candidates(blocks, best), prefixes));
+        }
+
         let mut spread = Vec::with_capacity(MULTI_PEAK_LIMIT);
-        for (rank, &(group_idx, peak, height, _)) in peaks.iter().enumerate() {
+        for (rank, &(group_idx, peak)) in peaks.iter().enumerate() {
             let quota =
                 MULTI_PEAK_LIMIT / peaks.len() + usize::from(rank < MULTI_PEAK_LIMIT % peaks.len());
             if quota == 0 {
                 break;
             }
-            spread.extend(make_tasks(
-                group_idx,
-                peak,
-                height,
-                true,
-                false,
-                quota.div_ceil(2),
-            ));
-            spread.extend(make_tasks(group_idx, peak, height, false, false, quota / 2));
+            spread.extend(make_tasks(group_idx, peak, true, false, quota.div_ceil(2)));
+            spread.extend(make_tasks(group_idx, peak, false, false, quota / 2));
         }
 
         let mut batches: Vec<Vec<PlannedLinearTask>> = Vec::new();
         let mut identities = HashSet::new();
 
-        // Shared-node exploration retains singleton seeds. Strategies without
-        // shared placement (for example MV aggregation) compare complete runs.
-        let focus_limit = if task_budget.is_some() { 1 } else { task_limit };
-        let spread_task_count = focus_limit.min(spread.len());
+        // Without a shared node budget (for example MV aggregation), complete runs
+        // compete with spread singletons and their combinations.
+        let spread_task_count = task_limit.min(spread.len());
         let mut full_spread = false;
         for mask in 1usize..(1usize << spread.len()) {
             if mask.count_ones() as usize != spread_task_count {
@@ -834,7 +822,7 @@ impl ReclusterMutator {
                 task_limit,
             );
         }
-        if !full_spread && task_budget.is_none() {
+        if !full_spread {
             for task in &spread {
                 push_unique_batch(
                     &mut batches,
@@ -846,39 +834,18 @@ impl ReclusterMutator {
         }
 
         // Vertical focus: one complete original-order contiguous run per
-        // leading peak, plus one centered run at the main peak. Packing is
-        // prefix-stable: shared-budget planning reuses each run's first task
-        // as its singleton.
-        let run_limit = task_budget.map_or(task_limit, |budget| task_limit.min(budget.nodes));
-        let mut focus_runs = Vec::new();
+        // leading peak, plus one centered run at the main peak.
         let mut first_groups = Vec::new();
-        for &(group_idx, peak, height, _) in selected_peaks {
-            let tasks = make_tasks(group_idx, peak, height, false, true, run_limit);
-            if task_budget.is_none()
-                && let Some(first) = tasks.first()
-            {
+        for &(group_idx, peak) in selected_peaks {
+            let tasks = make_tasks(group_idx, peak, false, true, task_limit);
+            if let Some(first) = tasks.first() {
                 first_groups.push(first.clone());
             }
-            focus_runs.push(tasks);
+            push_unique_batch(&mut batches, &mut identities, tasks, task_limit);
         }
-        if let Some(&(group_idx, peak, height, _)) = selected_peaks.first() {
-            focus_runs.push(make_tasks(group_idx, peak, height, true, false, run_limit));
-        }
-        if task_budget.is_some() {
-            for tasks in &focus_runs {
-                if let Some(first) = tasks.first() {
-                    push_unique_batch(
-                        &mut batches,
-                        &mut identities,
-                        vec![first.clone()],
-                        task_limit,
-                    );
-                }
-            }
-        } else {
-            for tasks in focus_runs.drain(..) {
-                push_unique_batch(&mut batches, &mut identities, tasks, task_limit);
-            }
+        if let Some(&(group_idx, peak)) = selected_peaks.first() {
+            let tasks = make_tasks(group_idx, peak, true, false, task_limit);
+            push_unique_batch(&mut batches, &mut identities, tasks, task_limit);
         }
 
         // Mixed focus/exploration fills only the remaining bounded score slots.
@@ -903,45 +870,6 @@ impl ReclusterMutator {
                 }
             }
         }
-        let mut extra_singletons = Vec::new();
-        if let Some(budget) = task_budget {
-            // Reserve scores for every feasible full-run competitor as well as
-            // shared-resource proposals before choosing the singleton seeds.
-            let mut unique_runs = Vec::new();
-            // Register full-run identities only after all singleton identities,
-            // preserving the original deduplication and scoring order.
-            for tasks in focus_runs {
-                push_unique_batch(&mut unique_runs, &mut identities, tasks, task_limit);
-            }
-            unique_runs.retain(|batch| {
-                batch.len() > 1
-                    && budget
-                        .assign(
-                            batch
-                                .iter()
-                                .map(|task| (task.bytes, ReclusterTaskKind::MergeBlocks)),
-                        )
-                        .is_some()
-            });
-            batches.retain(|batch| {
-                budget
-                    .assign(
-                        batch
-                            .iter()
-                            .map(|task| (task.bytes, ReclusterTaskKind::MergeBlocks)),
-                    )
-                    .is_some()
-            });
-            // Up to five full runs leave at least the four spread singletons
-            // and two joint-gain probes within the existing eleven-score cap.
-            let shared_scores = if task_limit >= 2 { 2 } else { 0 };
-            let singleton_scores =
-                MAX_BATCH_GAIN_CALLS.saturating_sub(unique_runs.len() + shared_scores);
-            if batches.len() > singleton_scores {
-                extra_singletons = batches.split_off(singleton_scores);
-            }
-            batches.extend(unique_runs);
-        }
         batches.truncate(MAX_BATCH_GAIN_CALLS);
 
         let stats = super::linear_recluster::ReclusterDepthStats::create(
@@ -951,19 +879,9 @@ impl ReclusterMutator {
         let mut best_gain = 0i64;
         let mut best_bytes = usize::MAX;
         let mut best = Vec::new();
-        let mut gain_calls = batches.len();
-        // Candidate deduplication is complete. Deferred batches must not be
-        // treated as scored, so reuse the set only after clearing its entries.
-        let mut scored_batches = identities;
-        scored_batches.clear();
-        let mut seeds = Vec::new();
+        let gain_calls = batches.len();
         for batch in batches {
             let gain = stats.gain(batch.iter().map(|task| task.blocks.as_slice()), properties)?;
-            scored_batches.insert(batch_identity(&batch));
-            // Non-positive singletons may still improve a batch's joint gain.
-            if task_budget.is_some() && batch.len() == 1 {
-                seeds.push((batch[0].clone(), gain));
-            }
             let bytes = batch.iter().map(|task| task.bytes).sum();
             if gain > best_gain
                 || gain == best_gain
@@ -976,80 +894,183 @@ impl ReclusterMutator {
             }
         }
 
-        if let Some(budget) = task_budget.filter(|_| task_limit >= 2) {
-            let combinations = shared_task_combinations(&seeds, budget, task_limit);
-            // Full runs have already been scored. Try shared-resource proposals
-            // first, then recover singleton scores if no unique combinations remain.
-            let proposals = combinations
-                .into_iter()
-                .map(|indices| {
-                    indices
-                        .into_iter()
-                        .map(|idx| seeds[idx].0.clone())
-                        .collect::<Vec<_>>()
-                })
-                .chain(extra_singletons);
-            for batch in proposals {
-                if gain_calls >= MAX_BATCH_GAIN_CALLS {
-                    break;
-                }
-                let Some(bytes) = batch
-                    .iter()
-                    .try_fold(0usize, |bytes, task| bytes.checked_add(task.bytes))
-                else {
-                    continue;
-                };
-                if !scored_batches.insert(batch_identity(&batch)) {
-                    continue;
-                }
-                let gain =
-                    stats.gain(batch.iter().map(|task| task.blocks.as_slice()), properties)?;
-                gain_calls += 1;
-                if gain <= 0 {
-                    continue;
-                }
-                if gain > best_gain
-                    || gain == best_gain
-                        && (bytes < best_bytes || bytes == best_bytes && batch.len() < best.len())
-                {
-                    best_gain = gain;
-                    best_bytes = bytes;
-                    best = batch;
-                }
-            }
-        }
-
         // Construct physical candidate metadata only for the winning batch.
         let selected_bytes = if best.is_empty() { 0 } else { best_bytes };
-        let tasks = best
-            .into_iter()
-            .map(|task| {
-                task_candidate(
-                    // Both callers use scalar Linear strategies, which support ordered merge.
-                    // task_candidate still requires Original stats to produce MergeBlocks.
-                    true,
-                    task.group,
-                    CandidateScore {
-                        selected_total_bytes: task.bytes,
-                        max_depth: task.max_depth.min(task.blocks.len()),
-                        average_depth: task.average_depth,
-                    },
-                    &task.blocks,
-                    blocks,
-                )
-            })
-            .collect::<Vec<_>>();
+        let tasks = planned_task_candidates(blocks, best);
         debug!(
             event = "recluster.dynamic_linear_planned",
             peaks = peaks.len(),
             gain_calls = gain_calls,
-            task_budget :? = task_budget,
             batch_gain = best_gain,
             tasks = tasks.len(),
             bytes = selected_bytes;
             "Dynamic linear window planned"
         );
-        Ok(tasks)
+        Ok((tasks, Vec::new()))
+    }
+
+    /// Selection under a shared node budget. Each of the deepest `SHARED_PEAK_LIMIT`
+    /// peaks proposes a unit: its contiguous run when the round can rewrite every block
+    /// over the peak's plateau that way across nodes, otherwise its single-task packs.
+    /// The deepest `SHARED_RUN_PEAKS` peaks also propose a run that does not finish it.
+    /// Starting from the best unit, the next best disjoint unit that still fits is
+    /// added while it raises the joint gain, so each accepted step is a scored, nested
+    /// batch. At most `SHARED_GAIN_CALLS` gains are scored.
+    ///
+    /// Returns the winner and the lengths of its nested batches.
+    fn plan_shared_batch(
+        peaks: &[(usize, HotspotPeak)],
+        make_tasks: &impl Fn(usize, HotspotPeak, bool, bool, usize) -> Vec<PlannedLinearTask>,
+        score: impl Fn(&[PlannedLinearTask]) -> Result<i64>,
+        budget: ReclusterTaskBudget,
+        task_limit: usize,
+    ) -> Result<(Vec<PlannedLinearTask>, Vec<usize>)> {
+        let selected_peaks = &peaks[..peaks.len().min(SHARED_PEAK_LIMIT)];
+        // Each worker runs one contiguous run task; a run of several needs several nodes.
+        let run_limit = task_limit.min(budget.nodes);
+        let mut units = Vec::new();
+        let mut runs = Vec::new();
+        for (rank, &(group_idx, peak)) in selected_peaks.iter().enumerate() {
+            // A plateau that `run_limit` tasks finish is one unit. Taken in parts, it keeps
+            // base-level blocks overlapping the rewritten ones, which the depth gate does
+            // not see, as it judges each level group alone.
+            let mut run = make_tasks(group_idx, peak, false, true, run_limit + 1);
+            if (2..=run_limit).contains(&run.len()) {
+                units.push(run);
+                continue;
+            }
+            let quota = SHARED_PEAK_LIMIT / selected_peaks.len()
+                + usize::from(rank < SHARED_PEAK_LIMIT % selected_peaks.len());
+            let singles = make_tasks(group_idx, peak, true, false, quota.div_ceil(2));
+            units.extend(singles.into_iter().map(|task| vec![task]));
+            if quota >= 2 {
+                let singles = make_tasks(group_idx, peak, false, false, quota / 2);
+                units.extend(singles.into_iter().map(|task| vec![task]));
+            }
+            if rank < SHARED_RUN_PEAKS {
+                run.truncate(run_limit);
+                if let Some(first) = run.first() {
+                    units.push(vec![first.clone()]);
+                }
+                if run.len() > 1 {
+                    runs.push(run);
+                }
+            }
+        }
+
+        let fits = |batch: &[PlannedLinearTask]| {
+            batch.len() <= task_limit
+                && budget
+                    .assign(
+                        batch
+                            .iter()
+                            .map(|task| (task.bytes, ReclusterTaskKind::MergeBlocks)),
+                    )
+                    .is_some()
+        };
+        let bytes =
+            |batch: &[PlannedLinearTask]| batch.iter().map(|task| task.bytes).sum::<usize>();
+        let mut identities = HashSet::new();
+        units.retain(|unit| fits(unit) && identities.insert(batch_identity(unit)));
+        runs.retain(|run| fits(run) && identities.insert(batch_identity(run)));
+
+        let mut calls = 0usize;
+        let mut scored = Vec::with_capacity(units.len());
+        for unit in units.into_iter().take(SHARED_GAIN_CALLS) {
+            calls += 1;
+            let gain = score(&unit)?;
+            scored.push((unit, gain));
+        }
+        let mut best_run: Option<(Vec<PlannedLinearTask>, i64, usize)> = None;
+        for run in runs {
+            if calls >= SHARED_GAIN_CALLS {
+                break;
+            }
+            calls += 1;
+            let gain = score(&run)?;
+            let run_bytes = bytes(&run);
+            if best_run.as_ref().is_none_or(|(_, best_gain, best_bytes)| {
+                gain > *best_gain || gain == *best_gain && run_bytes < *best_bytes
+            }) {
+                best_run = Some((run, gain, run_bytes));
+            }
+        }
+
+        // Non-positive units may still raise a batch's joint gain, so they stay
+        // candidates to add, after the positive ones.
+        scored.sort_by(|(left, left_gain), (right, right_gain)| {
+            right_gain
+                .cmp(left_gain)
+                .then_with(|| bytes(left).cmp(&bytes(right)))
+        });
+        let mut batch = Vec::new();
+        let mut batch_gain = i64::MIN;
+        let mut prefixes = Vec::new();
+        let mut used_blocks = HashSet::new();
+        for (unit, unit_gain) in scored {
+            if (!batch.is_empty() && calls >= SHARED_GAIN_CALLS) || batch.len() >= task_limit {
+                break;
+            }
+            if unit
+                .iter()
+                .any(|task| task.blocks.iter().any(|idx| used_blocks.contains(idx)))
+            {
+                continue;
+            }
+            let len = batch.len();
+            batch.extend(unit);
+            if !fits(&batch) {
+                batch.truncate(len);
+                continue;
+            }
+            // The first unit reuses its own score; later ones score the grown batch.
+            let gain = if len == 0 {
+                unit_gain
+            } else {
+                calls += 1;
+                score(&batch)?
+            };
+            if gain > batch_gain {
+                used_blocks.extend(
+                    batch[len..]
+                        .iter()
+                        .flat_map(|task| task.blocks.iter().copied()),
+                );
+                batch_gain = gain;
+                // A round may take a prefix alone, so only batches that gain are
+                // prefixes. The joint gain only rises along the chain.
+                if gain > 0 {
+                    prefixes.push(batch.len());
+                }
+            } else {
+                batch.truncate(len);
+            }
+        }
+
+        let batch_bytes = bytes(&batch);
+        let (best, best_gain, prefixes) = match best_run {
+            Some((run, gain, bytes))
+                if gain > batch_gain || gain == batch_gain && bytes < batch_bytes =>
+            {
+                (run, gain, Vec::new())
+            }
+            _ => (batch, batch_gain, prefixes),
+        };
+        let (best, prefixes) = if best_gain > 0 {
+            (best, prefixes)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        debug!(
+            event = "recluster.shared_linear_planned",
+            peaks = peaks.len(),
+            gain_calls = calls,
+            batch_gain = best_gain.max(0),
+            tasks = best.len(),
+            prefixes :? = prefixes;
+            "Shared-budget linear window planned"
+        );
+        Ok((best, prefixes))
     }
 
     /// Bin block indices into recluster groups and build rewrite-task

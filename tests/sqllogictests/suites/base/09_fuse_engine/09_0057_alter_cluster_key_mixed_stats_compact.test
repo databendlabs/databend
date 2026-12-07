@@ -111,6 +111,54 @@ SELECT cluster_key FROM clustering_information('db_09_0057', 't')
 ----
 (b)
 
+# RECLUSTER FINAL after a key change, in both recluster modes: blocks written under
+# the old key are rewritten without losing or duplicating rows.
+statement ok
+CREATE TABLE key_change_0(a INT, b INT) CLUSTER BY (a) ROW_PER_BLOCK=2 BLOCK_PER_SEGMENT=2 AGGRESSIVE_RECLUSTER=0
+
+statement ok
+CREATE TABLE key_change_1(a INT, b INT) CLUSTER BY (a) ROW_PER_BLOCK=2 BLOCK_PER_SEGMENT=2 AGGRESSIVE_RECLUSTER=1
+
+statement ok
+INSERT INTO key_change_0 SELECT number, 31 - number FROM numbers(32)
+
+statement ok
+INSERT INTO key_change_1 SELECT number, 31 - number FROM numbers(32)
+
+statement ok
+ALTER TABLE key_change_0 RECLUSTER FINAL
+
+statement ok
+ALTER TABLE key_change_1 RECLUSTER FINAL
+
+statement ok
+ALTER TABLE key_change_0 CLUSTER BY (b, a)
+
+statement ok
+ALTER TABLE key_change_1 CLUSTER BY (b, a)
+
+statement ok
+INSERT INTO key_change_0 SELECT number, number FROM numbers(8)
+
+statement ok
+INSERT INTO key_change_1 SELECT number, number FROM numbers(8)
+
+statement ok
+ALTER TABLE key_change_0 RECLUSTER FINAL
+
+statement ok
+ALTER TABLE key_change_1 RECLUSTER FINAL
+
+query III
+SELECT count(), sum(a), sum(b) FROM key_change_0
+----
+40 524 524
+
+query III
+SELECT count(), sum(a), sum(b) FROM key_change_1
+----
+40 524 524
+
 statement ok
 SET enable_compact_after_write = 1
 

@@ -140,7 +140,8 @@ fn select_task_candidates(
 }
 
 /// Select complete joint-gain winners only when their union has a resource-feasible
-/// executor placement. Never split a winner merely to fill the remaining capacity.
+/// executor placement. A winner is taken whole, or as its largest scored nested prefix
+/// that still fits; it is never split into tasks that were not scored together.
 fn select_batched_task_candidates(
     windows: &[ReclusterCandidateWindow],
     ranked: &[RankedTaskCandidate],
@@ -155,41 +156,48 @@ fn select_batched_task_candidates(
         if window.atomic_tasks && !selected[window_idx].is_empty() {
             continue;
         }
-        let indices = if window.atomic_tasks {
-            (0..window.tasks.len()).collect::<Vec<_>>()
+        // Largest first: the whole winner, or its scored nested prefixes.
+        let candidates: Vec<Vec<usize>> = if !window.atomic_tasks {
+            vec![vec![task_idx]]
+        } else if window.batch_prefixes.is_empty() {
+            vec![(0..window.tasks.len()).collect()]
         } else {
-            vec![task_idx]
+            let prefixes = window.batch_prefixes.iter().rev();
+            prefixes.map(|&len| (0..len).collect()).collect()
         };
-        let repack = indices
-            .iter()
-            .any(|&idx| window.tasks[idx].is_repack_only());
-        if repack && selected_repack {
-            continue;
-        }
-        let placement = budget.assign(
-            tasks
+        for indices in candidates {
+            let repack = indices
                 .iter()
-                .copied()
-                .chain(indices.iter().map(|&idx| &window.tasks[idx]))
-                .filter(|task| !task.is_repack_only())
-                .map(|task| (task.score.selected_total_bytes, task.kind)),
-        );
-        if placement.is_none() {
-            continue;
+                .any(|&idx| window.tasks[idx].is_repack_only());
+            if repack && selected_repack {
+                continue;
+            }
+            let placement = budget.assign(
+                tasks
+                    .iter()
+                    .copied()
+                    .chain(indices.iter().map(|&idx| &window.tasks[idx]))
+                    .filter(|task| !task.is_repack_only())
+                    .map(|task| (task.score.selected_total_bytes, task.kind)),
+            );
+            if placement.is_none() {
+                continue;
+            }
+            let task_segments = indices
+                .iter()
+                .flat_map(|&idx| window.task_segment_locations(idx))
+                .collect::<HashSet<_>>();
+            if segments.len() + task_segments.difference(&segments).count()
+                > MAX_SEGMENT_LOCATIONS_PER_CLAIM
+            {
+                continue;
+            }
+            segments.extend(task_segments);
+            selected_repack |= repack;
+            tasks.extend(indices.iter().map(|&idx| &window.tasks[idx]));
+            selected[window_idx].extend(indices);
+            break;
         }
-        let task_segments = indices
-            .iter()
-            .flat_map(|&idx| window.task_segment_locations(idx))
-            .collect::<HashSet<_>>();
-        if segments.len() + task_segments.difference(&segments).count()
-            > MAX_SEGMENT_LOCATIONS_PER_CLAIM
-        {
-            continue;
-        }
-        segments.extend(task_segments);
-        selected_repack |= repack;
-        tasks.extend(indices.iter().map(|&idx| &window.tasks[idx]));
-        selected[window_idx].extend(indices);
     }
     selected
 }
@@ -328,10 +336,25 @@ impl FuseTable {
             return Ok(None);
         };
 
-        let mutator = Arc::new(
-            ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
-                .with_vector_full_pass(carry.vector_full_pass.clone()),
-        );
+        let max_threads = ctx.get_settings().get_max_threads()? as usize;
+        let segment_limit = limit.unwrap_or(DEFAULT_RECLUSTER_SEGMENT_LIMIT);
+        // LIMIT is applied to scan/window sizing, not task selection. It is a
+        // soft scan bound because recluster still keeps a minimum candidate window.
+        let chunk_size = segment_limit.max(max_threads * 4);
+        // LIMIT also caps one candidate window; select_segments treats this as
+        // a soft upper bound when hotspot blocks are inseparable.
+        let max_seg_num =
+            segment_limit.min((max_threads * 2).max(DEFAULT_MIN_RECLUSTER_SEGMENT_WINDOW));
+
+        let mut mutator = ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
+            .with_vector_full_pass(carry.vector_full_pass.clone());
+        // Windows grow only under a shared node budget, and only when LIMIT leaves
+        // room above the minimum window; otherwise they stay fixed.
+        let max_window_segments = segment_limit.min(MAX_SEGMENT_LOCATIONS_PER_CLAIM);
+        if mutator.task_budget.is_some() && max_window_segments > max_seg_num {
+            mutator = mutator.with_adaptive_windows(max_window_segments);
+        }
+        let mutator = Arc::new(mutator);
 
         // Carry is tied to the current cluster key because cached block metas
         // may be normalized during candidate probing.
@@ -348,16 +371,6 @@ impl FuseTable {
             carry.pending.clear();
         }
         carry.cluster_key_id = mutator.properties.cluster_key_info.cluster_key_id();
-
-        let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let segment_limit = limit.unwrap_or(DEFAULT_RECLUSTER_SEGMENT_LIMIT);
-        // LIMIT is applied to scan/window sizing, not task selection. It is a
-        // soft scan bound because recluster still keeps a minimum candidate window.
-        let chunk_size = segment_limit.max(max_threads * 4);
-        // LIMIT also caps one candidate window; select_segments treats this as
-        // a soft upper bound when hotspot blocks are inseparable.
-        let max_seg_num =
-            segment_limit.min((max_threads * 2).max(DEFAULT_MIN_RECLUSTER_SEGMENT_WINDOW));
 
         // Snapshot index for carry validation and task materialization.
         let live_segments = snapshot
@@ -377,9 +390,19 @@ impl FuseTable {
             let valid_carry = std::mem::take(&mut carry.pending)
                 .into_iter()
                 .filter(|window| {
+                    // A carried window stays while its smallest scored batch fits; a
+                    // round may take that instead of the whole winner.
                     let within_budget = mutator.task_budget.is_none_or(|budget| {
-                        budget.assign(window.tasks.iter().filter(|task| !task.is_repack_only())
-                            .map(|task| (task.score.selected_total_bytes, task.kind))).is_some()
+                        let smallest = window.batch_prefixes.first().copied();
+                        let tasks = &window.tasks[..smallest.unwrap_or(window.tasks.len())];
+                        budget
+                            .assign(
+                                tasks
+                                    .iter()
+                                    .filter(|task| !task.is_repack_only())
+                                    .map(|task| (task.score.selected_total_bytes, task.kind)),
+                            )
+                            .is_some()
                     });
                     let valid = within_budget
                         && window.segments.iter().all(|(location, _)| {
@@ -521,11 +544,14 @@ impl FuseTable {
                     let mut probe_windows = 0usize;
                     let mut probe_tasks = 0usize;
                     let probe_parallelism = (max_threads / 4).clamp(1, 8);
+                    // A probe batch decodes at most twice the segments of fixed windows,
+                    // but always takes at least one window, up to the 128 one round claims.
+                    let probe_segments_limit = probe_parallelism * max_seg_num * 2;
                     let decode_runtime = carry.decode_runtime(max_threads)?;
                     let decode_semaphore = decode_semaphore
                         .get_or_insert_with(|| Arc::new(Semaphore::new(max_threads * 2)))
                         .clone();
-                    let mut segment_windows = segment_windows.into_iter();
+                    let mut segment_windows = segment_windows.into_iter().peekable();
                     while early_accept_count < mutator.max_tasks {
                         // Early accepts are competitors, not resource reservations.
                         // Each window may propose a complete executor-feasible batch.
@@ -534,10 +560,16 @@ impl FuseTable {
                             |budget| budget.max_tasks(),
                         );
 
-                        let batch = segment_windows
-                            .by_ref()
-                            .take(probe_parallelism)
-                            .collect::<Vec<_>>();
+                        let mut batch = Vec::with_capacity(probe_parallelism);
+                        let mut batch_segments = 0;
+                        while let Some(window) = segment_windows.next_if(|window| {
+                            batch.is_empty()
+                                || batch.len() < probe_parallelism
+                                    && batch_segments + window.len() <= probe_segments_limit
+                        }) {
+                            batch_segments += window.len();
+                            batch.push(window);
+                        }
                         if batch.is_empty() {
                             break;
                         }
@@ -879,6 +911,7 @@ mod tests {
                 .collect(),
             tasks: vec![candidate(0..segment_count)],
             atomic_tasks: false,
+            batch_prefixes: Vec::new(),
         }
     }
 
@@ -1045,5 +1078,43 @@ mod tests {
                 "tasks={task_count}, tasks_per_node={tasks_per_node}, bytes={bytes}"
             );
         }
+    }
+
+    #[test]
+    fn test_batched_selection_takes_largest_fitting_prefix() {
+        let windows = || {
+            let mut joint = window("joint", 4);
+            joint.atomic_tasks = true;
+            joint.batch_prefixes = vec![1, 2, 4];
+            joint.tasks = (0..4)
+                .map(|index| {
+                    let mut task = candidate([index]);
+                    task.kind = ReclusterTaskKind::MergeBlocks;
+                    task.score.selected_total_bytes = 25;
+                    task
+                })
+                .collect();
+            let mut other = window("other", 1);
+            other.tasks[0].kind = ReclusterTaskKind::MergeBlocks;
+            other.tasks[0].score.selected_total_bytes = 25;
+            vec![joint, other]
+        };
+        let ranked = vec![(0, 0, score(2), false), (1, 0, score(1), false)];
+        let budget = |bytes_per_node| ReclusterTaskBudget {
+            nodes: 1,
+            tasks_per_node: 8,
+            bytes_per_node,
+        };
+        // Everything fits: the whole winner, then the other window.
+        assert_eq!(
+            select_batched_task_candidates(&windows(), &ranked, budget(125)),
+            vec![vec![0, 1, 2, 3], vec![0]]
+        );
+        // The whole winner fits but leaves no room; a smaller budget takes the largest
+        // scored prefix, not an unscored split.
+        assert_eq!(
+            select_batched_task_candidates(&windows(), &ranked, budget(75)),
+            vec![vec![0, 1], vec![0]]
+        );
     }
 }
