@@ -193,7 +193,7 @@ pub fn build_parquet_writer_properties(
             .set_dictionary_enabled(true)
             .set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT);
         let arrow_schema: arrow_schema::Schema = table_schema.into();
-        if let Ok(pq_schema) = parquet::arrow::arrow_to_parquet_schema(&arrow_schema) {
+        if let Ok(pq_schema) = parquet::arrow::ArrowSchemaConverter::new().convert(&arrow_schema) {
             let leaf_fields = table_schema.leaf_fields();
             debug_assert_eq!(leaf_fields.len(), pq_schema.num_columns());
             for (field, col_desc) in leaf_fields.into_iter().zip(pq_schema.columns()) {
@@ -454,13 +454,9 @@ mod tests {
 
     #[test]
     fn test_array_variant_disables_dictionary_in_written_parquet() {
-        use databend_common_column::buffer::Buffer;
         use databend_common_expression::Column;
-        use databend_common_expression::DataType;
-        use databend_common_expression::Value;
-        use databend_common_expression::types::AnyType;
         use databend_common_expression::types::ArrayColumn;
-        use databend_common_expression::types::BinaryColumnBuilder;
+        use databend_common_expression::types::VariantType;
         use databend_common_expression::types::variant::JSONB_NULL;
 
         let schema = TableSchema::new(vec![
@@ -472,28 +468,14 @@ mod tests {
         ]);
 
         let rows = 128usize;
-        let mut vb = BinaryColumnBuilder::with_capacity(rows, rows * JSONB_NULL.len());
-        let mut offsets = Vec::with_capacity(rows + 1);
-        offsets.push(0u64);
-        for i in 0..rows {
-            vb.put_slice(JSONB_NULL);
-            vb.commit_row();
-            offsets.push((i + 1) as u64);
-        }
-        let arr_col = Column::Array(Box::new(ArrayColumn::<AnyType>::new(
-            Column::Variant(vb.build()),
-            Buffer::from(offsets),
+        let arr_col = Column::Array(Box::new(ArrayColumn::new(
+            VariantType::from_data(vec![JSONB_NULL.to_vec(); rows]),
+            (0..=rows as u64).collect::<Vec<_>>().into(),
         )));
         let ctrl_col = StringType::from_data(vec!["repeated"; rows]);
 
         let block = DataBlock::new(
-            vec![
-                BlockEntry {
-                    data_type: DataType::Array(Box::new(DataType::Variant)),
-                    value: Value::Column(arr_col),
-                },
-                BlockEntry::from(ctrl_col),
-            ],
+            vec![BlockEntry::Column(arr_col), BlockEntry::from(ctrl_col)],
             rows,
         );
 

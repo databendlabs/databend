@@ -842,6 +842,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn test_dealloc_only_plain_thread_does_not_retain_mem_stat() {
         static TEST_GLOBAL: MemStat = MemStat::global(&GLOBAL_QUERIES_MANAGER);
 
