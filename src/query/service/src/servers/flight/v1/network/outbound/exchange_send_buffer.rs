@@ -538,8 +538,17 @@ impl ExchangeSendBuffer {
         self.state.flush_remote(dest_idx, false);
     }
 
-    // Only clean EOF allows callers to skip sending. Failures must be observed
-    // by the next send rather than silently dropping the destination.
+    /// Check the cached state even when there are no items to send.
+    /// A closed request is not final until the response supplies EOF or an error.
+    pub(super) fn check_receiver_closed(&self, dest_idx: usize) -> Result<bool> {
+        match &self.state.remotes[dest_idx].state.lock().remote {
+            RemoteState::Open | RemoteState::RequestClosed => Ok(false),
+            RemoteState::ReceiverClosed => Ok(true),
+            RemoteState::Failed(error) => Err(error.clone()),
+        }
+    }
+
+    // Only clean EOF allows callers to skip sending.
     pub(super) fn receiver_closed(&self, dest_idx: usize) -> bool {
         matches!(
             self.state.remotes[dest_idx].state.lock().remote,
@@ -1233,7 +1242,7 @@ mod tests {
             drop(send_rx);
             let mut send = Box::pin(buffer.enqueue_items(0, vec![make_flight_data(1)]));
             assert!(futures::poll!(send.as_mut()).is_pending());
-            assert!(!buffer.receiver_closed(0));
+            assert!(!buffer.check_receiver_closed(0).unwrap());
 
             if let Some(status) = status {
                 pong_tx.send(Err(status)).await.unwrap();
@@ -1253,10 +1262,12 @@ mod tests {
                 );
                 let later = buffer.enqueue_items(0, vec![make_flight_data(2)]).await;
                 assert_eq!(later.unwrap_err().message(), error.message());
-                assert!(!buffer.receiver_closed(0));
+                let cached = buffer.check_receiver_closed(0).unwrap_err();
+                assert_eq!(cached.code(), error.code());
+                assert_eq!(cached.message(), error.message());
             } else {
                 assert_eq!(outcome.unwrap(), SendOutcome::ReceiverClosed);
-                assert!(buffer.receiver_closed(0));
+                assert!(buffer.check_receiver_closed(0).unwrap());
             }
         }
     }

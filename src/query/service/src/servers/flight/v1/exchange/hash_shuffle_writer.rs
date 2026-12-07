@@ -148,6 +148,7 @@ impl HashShuffleWriter {
     /// `input` into the next round until that round reaches the budget too. The
     /// sends wake the sender when they complete.
     pub fn buffer_while_sending(&mut self, input: &InputPort) -> Result<Event> {
+        self.all_closed()?;
         if !self.budget_reached() && input.has_data() {
             let data_block = input.pull_data().unwrap()?;
             self.add_block(data_block)?;
@@ -224,6 +225,7 @@ impl HashShuffleWriter {
         debug_assert!(self.handle.is_none());
 
         if self.buffered_rows == 0 && self.routed_blocks == 0 {
+            self.all_closed()?;
             return Ok((None, false));
         }
         self.buffered_rows = 0;
@@ -311,9 +313,14 @@ impl HashShuffleWriter {
         }
     }
 
-    /// True when no destination can accept data any more.
-    pub fn all_closed(&self) -> bool {
-        self.nodes.iter().all(|node| node.dispatcher.is_closed())
+    /// True when every destination is closed. An open destination must not
+    /// hide an error from a later one.
+    pub fn all_closed(&self) -> Result<bool> {
+        let mut all_closed = true;
+        for node in &self.nodes {
+            all_closed &= node.dispatcher.check_closed()?;
+        }
+        Ok(all_closed)
     }
 
     pub fn details_status(&self) -> String {
@@ -715,9 +722,9 @@ mod tests {
             assert_eq!(rows, 25);
         }
 
-        assert!(!writer.all_closed());
+        assert!(!writer.all_closed()?);
         writer.stop_sending_all();
-        assert!(writer.all_closed());
+        assert!(writer.all_closed()?);
         Ok(())
     }
 
@@ -752,7 +759,7 @@ mod tests {
         let mut writer = writer(nodes, usize::MAX);
 
         writer.stop_sending_partition(1);
-        assert!(!writer.all_closed());
+        assert!(!writer.all_closed()?);
         for (partition, receiver) in receivers.iter().enumerate() {
             assert_eq!(receiver.is_closed(), partition == 1);
         }
@@ -769,7 +776,7 @@ mod tests {
         // Closing a partition again must not affect the other threads.
         writer.stop_sending_partition(1);
         writer.stop_sending_all();
-        assert!(writer.all_closed());
+        assert!(writer.all_closed()?);
         assert!(receivers.iter().all(|x| x.is_closed()));
         Ok(())
     }
@@ -781,8 +788,8 @@ mod tests {
         let mut second = writer(nodes, usize::MAX);
 
         first.stop_sending_all();
-        assert!(first.all_closed());
-        assert!(!second.all_closed());
+        assert!(first.all_closed()?);
+        assert!(!second.all_closed()?);
         assert!(receivers.iter().all(|receiver| !receiver.is_closed()));
 
         second.add_block(make_block(0..100))?;
@@ -922,9 +929,9 @@ mod tests {
             }
             assert_eq!(total, 400);
 
-            assert!(!writer.all_closed());
+            assert!(!writer.all_closed()?);
             writer.stop_sending_all();
-            assert!(writer.all_closed());
+            assert!(writer.all_closed()?);
             assert!(
                 weak_buffer.upgrade().is_none(),
                 "stopped dispatcher must release its send buffer"

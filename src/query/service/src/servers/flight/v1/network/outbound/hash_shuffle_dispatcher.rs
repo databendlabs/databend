@@ -116,7 +116,7 @@ impl HashShuffleDispatcher {
                 let Some(buffer) = buffer else {
                     return Ok(());
                 };
-                if buffer.receiver_closed(*dest_idx) {
+                if buffer.check_receiver_closed(*dest_idx)? {
                     return Ok(());
                 }
 
@@ -171,16 +171,17 @@ impl HashShuffleDispatcher {
         }
     }
 
-    pub fn is_closed(&self) -> bool {
+    pub fn check_closed(&self) -> Result<bool> {
         match self {
-            Self::Local { senders } => senders
+            Self::Local { senders } => Ok(senders
                 .iter()
-                .all(|x| x.as_ref().is_none_or(|x| x.is_closed())),
+                .all(|x| x.as_ref().is_none_or(|x| x.is_closed()))),
             Self::Remote {
                 dest_idx, buffer, ..
-            } => buffer
-                .as_ref()
-                .is_none_or(|buffer| buffer.receiver_closed(*dest_idx)),
+            } => match buffer {
+                Some(buffer) => buffer.check_receiver_closed(*dest_idx),
+                None => Ok(true),
+            },
         }
     }
 
