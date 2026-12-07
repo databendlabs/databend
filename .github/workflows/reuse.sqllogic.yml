@@ -213,8 +213,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup_minio
-      # The sqllogictest HTTP client connects directly to one Query node.
-      # Client compatibility jobs still exercise the cluster behind Nginx.
+      # Temp-table, transaction, and RESULT_SCAN cases run against one Query node,
+      # without Nginx round-robin. The stateful cluster test_forward.py suite
+      # still checks cross-node sticky forwarding.
       - uses: ./.github/actions/test_sqllogic_cluster_linux
         with:
           dirs: http_handler

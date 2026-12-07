@@ -97,8 +97,18 @@ pub async fn main() -> Result<()> {
     );
     let args = SqlLogicTestArgs::parse();
     let handlers = match &args.handlers {
-        Some(hs) => hs.iter().map(|s| s.as_str()).collect(),
-        None => vec![HANDLER_MYSQL, HANDLER_HTTP],
+        Some(handlers) => handlers
+            .iter()
+            .map(|handler| match handler.as_str() {
+                HANDLER_MYSQL => Ok((HANDLER_MYSQL, ClientType::MySQL)),
+                HANDLER_HTTP => Ok((HANDLER_HTTP, ClientType::Http)),
+                _ => Err(format!("Unknown test handler: {handler}").into()),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => vec![
+            (HANDLER_MYSQL, ClientType::MySQL),
+            (HANDLER_HTTP, ClientType::Http),
+        ],
     };
     let files = collect_test_files(&args)?;
     let hooks = Hooks::discover(Path::new(&args.suites), &files)?;
@@ -120,12 +130,7 @@ pub async fn main() -> Result<()> {
     // aggregated and reported together at the end.
     let test_result = async {
         let mut failures: Vec<(String, DSqlLogicTestError)> = vec![];
-        for handler in handlers {
-            let client_type = match handler {
-                HANDLER_MYSQL => ClientType::MySQL,
-                HANDLER_HTTP => ClientType::Http,
-                _ => return Err(format!("Unknown test handler: {handler}").into()),
-            };
+        for (handler, client_type) in handlers {
             println!("{client_type} client starts to run with: {args:?}");
             if let Err(e) = run_suits(args.clone(), &files, client_type).await {
                 println!("Handler {handler} failed: {e}");
