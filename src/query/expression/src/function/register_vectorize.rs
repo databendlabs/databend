@@ -590,9 +590,26 @@ pub fn vectorize_3_arg<I1: AccessType, I2: AccessType, I3: AccessType, O: Return
     + Send
     + Sync,
 ) -> impl VectorizedFn3<I1, I2, I3, O> {
-    vectorize_with_builder_3_arg(move |arg1, arg2, arg3, builder, ctx| {
-        O::push_item(builder, O::to_scalar_ref(&func(arg1, arg2, arg3, ctx)))
-    })
+    move |arg1, arg2, arg3, ctx| {
+        let generics = ctx.generics;
+
+        let input_all_scalars =
+            arg1.as_scalar().is_some() && arg2.as_scalar().is_some() && arg3.as_scalar().is_some();
+        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
+
+        let iter = (0..process_rows).map(|index| {
+            let arg1 = unsafe { arg1.index_unchecked(index) };
+            let arg2 = unsafe { arg2.index_unchecked(index) };
+            let arg3 = unsafe { arg3.index_unchecked(index) };
+            func(arg1, arg2, arg3, ctx)
+        });
+        let col = O::column_from_iter(iter, generics);
+        if input_all_scalars {
+            Value::Scalar(unsafe { O::index_column_unchecked_scalar(&col, 0) })
+        } else {
+            Value::Column(col)
+        }
+    }
 }
 
 pub fn vectorize_4_arg<
@@ -613,12 +630,29 @@ pub fn vectorize_4_arg<
     + Send
     + Sync,
 ) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
-    vectorize_with_builder_4_arg(move |arg1, arg2, arg3, arg4, builder, ctx| {
-        O::push_item(
-            builder,
-            O::to_scalar_ref(&func(arg1, arg2, arg3, arg4, ctx)),
-        )
-    })
+    move |arg1, arg2, arg3, arg4, ctx| {
+        let generics = ctx.generics;
+
+        let input_all_scalars = arg1.as_scalar().is_some()
+            && arg2.as_scalar().is_some()
+            && arg3.as_scalar().is_some()
+            && arg4.as_scalar().is_some();
+        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
+
+        let iter = (0..process_rows).map(|index| {
+            let arg1 = unsafe { arg1.index_unchecked(index) };
+            let arg2 = unsafe { arg2.index_unchecked(index) };
+            let arg3 = unsafe { arg3.index_unchecked(index) };
+            let arg4 = unsafe { arg4.index_unchecked(index) };
+            func(arg1, arg2, arg3, arg4, ctx)
+        });
+        let col = O::column_from_iter(iter, generics);
+        if input_all_scalars {
+            Value::Scalar(unsafe { O::index_column_unchecked_scalar(&col, 0) })
+        } else {
+            Value::Column(col)
+        }
+    }
 }
 
 /// A call on scalars runs once, if any row is active.
