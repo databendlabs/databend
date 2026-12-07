@@ -1105,7 +1105,7 @@ impl DefaultSettings {
                 }),
                 ("enable_recluster_compact_window_segments", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
-                    desc: "When a recluster task rewrites blocks of a candidate window whose blocks fit in fewer segments, also repack the window's untouched segments in the same commit, as far as the segment claim limit allows.",
+                    desc: "Makes each recluster round also repack, in the same commit, every candidate window of the scan range whose blocks fit in fewer segments, whether a task of it is selected or not, claiming its segments in several segment claims. Has no effect on partitioned tables.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),

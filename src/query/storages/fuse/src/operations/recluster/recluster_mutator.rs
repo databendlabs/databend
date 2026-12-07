@@ -294,13 +294,6 @@ impl ReclusterCandidateWindow {
                 .collect()
         }
     }
-
-    /// Every segment path of the window.
-    pub(crate) fn segment_locations(&self) -> impl Iterator<Item = &str> {
-        self.segments
-            .iter()
-            .map(|(location, _)| location.0.as_str())
-    }
 }
 
 /// Carry-over state reused across rounds of one `RECLUSTER FINAL` statement.
@@ -363,8 +356,22 @@ pub struct ReclusterMutator {
     pub(crate) properties: ReclusterProperties,
     strategy: Arc<dyn ReclusterStrategy>,
     virtual_column_layout_policy: VirtualColumnLayoutPolicy,
-    // `enable_recluster_compact_window_segments`.
+    // `enable_recluster_compact_window_segments`, off for partitioned tables: the commit
+    // groups the repacked blocks by partition after sorting them by the cluster key, so
+    // the blocks of several partitions could make more segments, not fewer.
     compact_window_segments: bool,
+}
+
+/// Whether `block_count` blocks in `segment_count` segments fit in fewer segments of
+/// `block_per_segment` blocks.
+pub(crate) fn fits_in_fewer_segments(
+    block_count: usize,
+    segment_count: usize,
+    block_per_segment: usize,
+) -> bool {
+    block_count > 0
+        && segment_count > 1
+        && block_count.div_ceil(block_per_segment.max(1)) < segment_count
 }
 
 /// Caps the selected block bytes of one recluster task.
@@ -480,7 +487,8 @@ impl ReclusterMutator {
         };
         let compact_window_segments = ctx
             .get_settings()
-            .get_enable_recluster_compact_window_segments()?;
+            .get_enable_recluster_compact_window_segments()?
+            && properties.partition_key_count == 0;
 
         Ok(Self {
             ctx,
@@ -500,6 +508,61 @@ impl ReclusterMutator {
     pub fn with_vector_full_pass(mut self, blocks: Option<Arc<HashSet<String>>>) -> Self {
         self.properties.vector_full_pass = blocks;
         self
+    }
+
+    /// Whether windows whose blocks fit in fewer segments are repacked as a whole
+    /// (`enable_recluster_compact_window_segments`).
+    pub(crate) fn compacts_window_segments(&self) -> bool {
+        self.compact_window_segments
+    }
+
+    /// A window this round did not probe, as a window to repack if its blocks fit in fewer
+    /// segments: its segment metas come from the summaries and block metas already read,
+    /// without probing for tasks.
+    pub(crate) fn compaction_window(
+        &self,
+        segments: Vec<SelectedReclusterSegment>,
+    ) -> Result<Option<ReclusterCandidateWindow>> {
+        let block_count = segments
+            .iter()
+            .map(|segment| segment.info.summary.block_count as usize)
+            .sum();
+        if !self.compact_window_segments
+            || !fits_in_fewer_segments(
+                block_count,
+                segments.len(),
+                self.properties.block_thresholds.block_per_segment,
+            )
+        {
+            return Ok(None);
+        }
+        let segment_cache = FuseCaches::instance()
+            .segments
+            .with_policy(self.ctx.cache_policy());
+        let segments = segments
+            .into_iter()
+            .map(|segment| {
+                let location = segment.loc.location;
+                let blocks =
+                    segment_cache.block_metas(&location.0, || segment.info.block_metas())?;
+                let info = SegmentInfo {
+                    format_version: segment.info.format_version,
+                    blocks: blocks.as_ref().clone(),
+                    summary: segment.info.summary.clone(),
+                };
+                Ok((location, Some(Arc::new(info))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(ReclusterCandidateWindow {
+            segments,
+            tasks: Vec::new(),
+            selection_stats: ReclusterSelectionStats {
+                scanned_blocks: block_count,
+                ..Default::default()
+            },
+            atomic_tasks: false,
+            compact_segments: true,
+        }))
     }
 
     /// Build a recluster mutator directly for tests.
@@ -536,7 +599,8 @@ impl ReclusterMutator {
         let compact_window_segments = ctx
             .get_settings()
             .get_enable_recluster_compact_window_segments()
-            .expect("get enable_recluster_compact_window_segments setting for recluster mutator");
+            .expect("get enable_recluster_compact_window_segments setting for recluster mutator")
+            && properties.partition_key_count == 0;
         Self {
             ctx,
             operator,
@@ -621,12 +685,15 @@ impl ReclusterMutator {
         candidate_window.tasks = tasks;
 
         let selected_segment_count = window_segment_infos.len();
-        let target_segment_count =
-            total_block_count.div_ceil(self.properties.block_thresholds.block_per_segment);
-        let compactable = total_block_count > 0
-            && selected_segment_count > 1
-            && target_segment_count < selected_segment_count;
-        if candidate_window.tasks.is_empty() {
+        let compactable = fits_in_fewer_segments(
+            total_block_count,
+            selected_segment_count,
+            self.properties.block_thresholds.block_per_segment,
+        );
+        // Repacked as a whole window, whether a task of it is selected or not, instead of
+        // as a repack-only candidate, which takes a task slot.
+        let compact = compactable && self.compact_window_segments;
+        if candidate_window.tasks.is_empty() && !compact {
             let all_original_stats = blocks
                 .iter()
                 .all(|block| matches!(block.stats, ReclusterBlockStats::Original));
@@ -660,9 +727,9 @@ impl ReclusterMutator {
             } else {
                 return Ok(candidate_window);
             }
-        } else if compactable && self.compact_window_segments {
-            // The rewrite tasks touch part of the window only. Cache every segment so that
-            // a selected task can repack the untouched ones in the same commit.
+        }
+        if compact {
+            // Cache every segment so that the window can be repacked in a later commit.
             selected_window_positions.fill(true);
             candidate_window.compact_segments = true;
         }

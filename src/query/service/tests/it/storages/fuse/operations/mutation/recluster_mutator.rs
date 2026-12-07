@@ -1002,6 +1002,125 @@ async fn test_compact_window_segments_repacks_untouched_segments() -> anyhow::Re
     Ok(())
 }
 
+/// Makes the default table, clustered by `a`, of `segments` segments of one block of two
+/// rows each, then sets `block_per_segment` to 100: the blocks fit in a few segments.
+async fn create_underfull_segments(fixture: &TestFixture, segments: usize) -> anyhow::Result<()> {
+    fixture.create_default_database().await?;
+    // Each segment stays as written.
+    fixture
+        .default_session()
+        .get_settings()
+        .set_setting("enable_compact_after_write".to_string(), "0".to_string())?;
+    let table = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    for sql in [
+        format!(
+            "create table {table}(a int) cluster by (a) row_per_block = 2 block_per_segment = 1 \
+             aggressive_recluster = 1"
+        ),
+        format!(
+            "insert into {table} select number from numbers({})",
+            segments * 2
+        ),
+        format!("alter table {table} set options(block_per_segment = 100)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+    let table = fixture.latest_default_table().await?;
+    let snapshot = FuseTable::try_from_table(table.as_ref())?
+        .read_table_snapshot()
+        .await?
+        .unwrap();
+    assert_eq!(snapshot.segments.len(), segments);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_compact_window_segments_repacks_every_window_of_the_range() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    create_underfull_segments(&fixture, 300).await?;
+    let table = fixture.latest_default_table().await?;
+    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+
+    // The blocks do not overlap and are full, so there is no rewrite task. Without the
+    // setting, one window is repacked as a repack-only candidate; with it, every window
+    // of the scan range is, beyond the segments of one claim.
+    for (setting, all_removed) in [("0", false), ("1", true)] {
+        let ctx = fixture.new_query_ctx().await?;
+        ctx.get_settings().set_setting(
+            "enable_recluster_compact_window_segments".into(),
+            setting.into(),
+        )?;
+        let ctx: Arc<dyn TableContext> = ctx;
+        let (parts, _) = fuse_table
+            .do_recluster(
+                ctx,
+                None,
+                None,
+                ReclusterMode::Aggressive,
+                &mut ReclusterFinalCarry::default(),
+                &HashSet::new(),
+            )
+            .await?
+            .expect("the table has a snapshot");
+        assert!(parts.tasks.is_empty(), "setting={setting}");
+        let removed = parts.removed_segment_indexes.len();
+        assert_eq!(
+            removed == 300,
+            all_removed,
+            "setting={setting} removed={removed}"
+        );
+        assert!(
+            all_removed || removed <= 128,
+            "setting={setting} removed={removed}"
+        );
+        assert_eq!(parts.remained_blocks.len(), removed, "setting={setting}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_compact_window_segments_final_claims_more_than_one_claim() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    create_underfull_segments(&fixture, 300).await?;
+    fixture.default_session().get_settings().set_setting(
+        "enable_recluster_compact_window_segments".to_string(),
+        "1".to_string(),
+    )?;
+    let table = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    // The first round repacks all 300 segments: three segment claims.
+    fixture
+        .execute_command(&format!("alter table {table} recluster final"))
+        .await?;
+
+    let blocks: Vec<DataBlock> = fixture
+        .execute_query(&format!(
+            "select count(*) = 600 and sum(a) = 179700 from {table}"
+        ))
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(
+        blocks[0].get_by_offset(0).index(0),
+        Some(ScalarRef::Boolean(true))
+    );
+    let table = fixture.latest_default_table().await?;
+    let snapshot = FuseTable::try_from_table(table.as_ref())?
+        .read_table_snapshot()
+        .await?
+        .unwrap();
+    assert_eq!(snapshot.summary.block_count, 300);
+    assert_eq!(snapshot.segments.len(), 3);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_compacts_small_overlaps() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
