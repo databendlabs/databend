@@ -710,7 +710,14 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
                         .await?,
                 )?;
                 if state["state"] == "Failed" {
-                    assert_eq!(state["error"]["code"], ErrorCode::ABORTED_QUERY);
+                    assert_eq!(state["error"]["code"], ErrorCode::QUERY_KILLED);
+                    let error = state["error"].as_object().unwrap();
+                    assert!(error["message"].is_string());
+                    assert!(
+                        error
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "code" | "message" | "detail"))
+                    );
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -721,12 +728,12 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
         assert_eq!(queue.length(), 0);
 
         // SQL KILL leaves the HTTP result lifecycle intact: page/final return a
-        // normal HTTP 200 envelope with Failed/AbortedQuery, not HTTP /kill's 400.
+        // normal HTTP 200 envelope with Failed/QueryKilled.
         let (status, page) = get_uri_checked(&ep, started.next_uri.as_ref().unwrap()).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(page.state, ExecuteStateKind::Failed);
         let error = page.error.unwrap();
-        assert_eq!(error.code, ErrorCode::ABORTED_QUERY);
+        assert_eq!(error.code, ErrorCode::QUERY_KILLED);
         assert!(
             error.message.contains("Query canceled by KILL"),
             "{error:?}"
@@ -734,7 +741,7 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
         let (status, finalized) = get_uri_checked(&ep, started.final_uri.as_ref().unwrap()).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(finalized.state, ExecuteStateKind::Failed);
-        assert_eq!(finalized.error.unwrap().code, ErrorCode::ABORTED_QUERY);
+        assert_eq!(finalized.error.unwrap().code, ErrorCode::QUERY_KILLED);
 
         // Finalized records are retained briefly, then HttpQueryManager removes them.
         tokio::time::timeout(Duration::from_secs(15), async {

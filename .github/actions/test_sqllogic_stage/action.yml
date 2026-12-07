@@ -6,7 +6,7 @@ inputs:
     required: true
     default: ""
   handlers:
-    description: "logic test handlers, choices: hybrid,http"
+    description: "logic test handlers, choices: mysql,http"
     required: true
     default: ""
   storage:

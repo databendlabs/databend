@@ -59,7 +59,7 @@ fn error_fields<C>(
         None => (log_type, 0, "".to_string(), "".to_string()),
         Some(e) => {
             let log_type = match e.code() {
-                ErrorCode::ABORTED_QUERY => LogType::Aborted,
+                _ if e.is_abort() => LogType::Aborted,
                 ErrorCode::CLOSED_QUERY => LogType::Closed,
                 _ => LogType::Error,
             };
@@ -517,13 +517,24 @@ mod tests {
     }
 
     #[test]
-    fn killed_query_is_logged_as_aborted() {
-        let err = ErrorCode::AbortedQuery("Query canceled by KILL");
-        let (log_type, code, message, _) =
-            error_fields(LogType::Finish, Some(err), &SqlSecrets::default());
-        assert!(matches!(log_type, LogType::Aborted));
-        assert_eq!(code, i32::from(ErrorCode::ABORTED_QUERY));
-        assert!(message.contains("Query canceled by KILL"));
+    fn query_stop_reasons_are_logged_with_their_original_code() {
+        for (err, is_aborted) in [
+            (ErrorCode::aborting(), true),
+            (ErrorCode::AbortedSession("session killed"), true),
+            (ErrorCode::QueryKilled("Query canceled by KILL"), true),
+            (ErrorCode::QueryTimeout("execution limit"), true),
+            (ErrorCode::QueryCanceledByClient("client cancel"), true),
+            (ErrorCode::QueryResultTimeout("result expired"), true),
+            (ErrorCode::QueryKilledForMemory("memory contention"), true),
+            (ErrorCode::ServerShutdown("shutting down"), true),
+            (ErrorCode::MemoryExceedsLimit("query memory limit"), false),
+        ] {
+            let (log_type, code, message, _) =
+                error_fields(LogType::Finish, Some(err.clone()), &SqlSecrets::default());
+            assert_eq!(matches!(log_type, LogType::Aborted), is_aborted);
+            assert_eq!(code, i32::from(err.code()));
+            assert!(message.contains(&err.message()));
+        }
     }
 
     #[test]

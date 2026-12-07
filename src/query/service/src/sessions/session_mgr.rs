@@ -300,7 +300,9 @@ impl SessionManager {
             let active_sessions = active_sessions.read().values().cloned().collect::<Vec<_>>();
             for weak_ptr in &active_sessions {
                 if let Some(active_session) = weak_ptr.upgrade() {
-                    active_session.force_kill_session();
+                    active_session.force_kill_session(ErrorCode::ServerShutdown(
+                        "Query interrupted because the server is shutting down",
+                    ));
                 }
             }
         }
@@ -533,7 +535,7 @@ impl SessionManager {
             };
 
             if query_id == &session_query_id {
-                session.force_kill_query(ErrorCode::AbortedQuery(
+                session.force_kill_query(ErrorCode::QueryKilledForMemory(
                     "Query interrupted due to memory contention.",
                 ));
                 return true;

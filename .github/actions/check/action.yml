@@ -44,6 +44,16 @@ runs:
       shell: bash
       run: ./scripts/ci/ci-check-tls-backend.sh
 
+    - name: Check repo conventions & doc links
+      shell: bash
+      run: |
+        python3 ./scripts/ci/ci-check-test-module-layout.py
+        python3 ./scripts/ci/ci-check-column-id-casts.py
+        python3 ./scripts/ci/ci-check-stateless-naming.py
+        python3 ./scripts/ci/ci-check-optimizer-rule-patterns.py
+        python3 ./scripts/ci/ci-check-doc-links.py
+        python3 ./scripts/ci/test_ci_linters.py
+
     - name: Clippy
       shell: bash
       run: cargo clippy --workspace --all-targets --all-features -- -D warnings

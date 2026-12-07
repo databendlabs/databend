@@ -212,7 +212,6 @@ bincode = { version = "2.0.0-rc.3", features = ["serde", "std", "alloc"] }
 bincode_v1 = { package = "bincode", version = "1.3.3" }
 bitvec = "1.0.1"
 blake3 = "1.3.1"
-bollard = { version = "0.17" }
 borsh = { version = "1.2.1", features = ["derive"] }
 bstr = "1"
 buf-list = "1.0.3"
@@ -465,7 +464,6 @@ temp-env = "0.3.0"
 tempfile = "3.4.0"
 terminal_size = "0.4.2"
 test-harness = "0.3.0"
-testcontainers = "0.23"
 thiserror = { version = "1" }
 tikv-jemalloc-ctl = { version = "0.6.0", features = ["use_std", "stats"] }
 tikv-jemalloc-sys = "0.6.0"

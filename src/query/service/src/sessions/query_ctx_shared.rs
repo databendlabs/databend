@@ -359,7 +359,12 @@ impl QueryContextShared {
         let err = err.with_context("query context error");
 
         let mut guard = self.error.lock();
-        *guard = Some(err);
+        if guard
+            .as_ref()
+            .is_none_or(|previous| previous.is_abort_propagation() && !err.is_abort_propagation())
+        {
+            *guard = Some(err);
+        }
     }
 
     pub fn get_error(&self) -> Option<ErrorCode<ContextError>> {
@@ -1124,5 +1129,41 @@ impl Drop for QueryContextShared {
                 .session_ctx
                 .update_query_ids_results(self.init_query_id.read().clone(), None)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_catalog::session_type::SessionType;
+    use databend_common_version::BUILD_INFO;
+
+    use super::ErrorCode;
+    use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_kill_preserves_first_concrete_cause() -> anyhow::Result<()> {
+        let fixture = TestFixture::setup().await?;
+        let session = fixture.new_session_with_type(SessionType::MySQL).await?;
+        let _ctx = session.create_query_context(&BUILD_INFO).await?;
+        let shared = session.session_ctx.get_query_context_shared().unwrap();
+
+        shared.kill(ErrorCode::aborting());
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::ABORTED_QUERY,
+        );
+
+        shared.kill(ErrorCode::QueryKilled("KILL QUERY"));
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::QUERY_KILLED,
+        );
+
+        shared.kill(ErrorCode::Internal("later failure"));
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::QUERY_KILLED,
+        );
+        Ok(())
     }
 }

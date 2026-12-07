@@ -18,7 +18,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Parser;
-use client::TTCClient;
 use futures_util::StreamExt;
 use futures_util::stream;
 use rand::Rng;
@@ -30,16 +29,12 @@ use sqllogictest::Record;
 use sqllogictest::Runner;
 use sqllogictest::default_validator;
 use sqllogictest::parse_file;
-use testcontainers::ContainerAsync;
-use testcontainers::GenericImage;
-use testcontainers::Image;
 
 use crate::arg::SqlLogicTestArgs;
 use crate::client::Client;
 use crate::client::ClientType;
 use crate::client::HttpClient;
 use crate::client::MySQLClient;
-use crate::client::QueryResultFormat;
 use crate::diagnostics::capture_failure_diagnostics;
 use crate::error::DSqlLogicTestError;
 use crate::error::Result;
@@ -50,7 +45,6 @@ use crate::settings_matrix::SettingsGroup;
 use crate::settings_matrix::collect_settings_passes;
 use crate::util::ColumnType;
 use crate::util::collect_test_files;
-use crate::util::run_ttc_container;
 
 mod arg;
 mod client;
@@ -63,33 +57,6 @@ mod util;
 
 const HANDLER_MYSQL: &str = "mysql";
 const HANDLER_HTTP: &str = "http";
-const HANDLER_HYBRID: &str = "hybrid";
-const TTC_PORT_START: u16 = 9902;
-
-use std::sync::LazyLock;
-
-static HYBRID_CONFIGS: LazyLock<Vec<(Box<ClientType>, usize)>> = LazyLock::new(|| {
-    vec![
-        (Box::new(ClientType::MySQL), 3),
-        // disable for now due to client change
-        // (
-        //     Box::new(ClientType::Ttc {
-        //         image: "ghcr.io/databendlabs/ttc-rust:latest".to_string(),
-        //         port: TTC_PORT_START,
-        //         query_result_format: QueryResultFormat::Arrow,
-        //     }),
-        //     5,
-        // ),
-        (
-            Box::new(ClientType::Ttc {
-                image: "ghcr.io/databendlabs/ttc-rust:latest".to_string(),
-                port: TTC_PORT_START + 1,
-                query_result_format: QueryResultFormat::Json,
-            }),
-            5,
-        ),
-    ]
-});
 
 pub struct Databend {
     client: Client,
@@ -130,8 +97,18 @@ pub async fn main() -> Result<()> {
     );
     let args = SqlLogicTestArgs::parse();
     let handlers = match &args.handlers {
-        Some(hs) => hs.iter().map(|s| s.as_str()).collect(),
-        None => vec![HANDLER_MYSQL, HANDLER_HTTP],
+        Some(handlers) => handlers
+            .iter()
+            .map(|handler| match handler.as_str() {
+                HANDLER_MYSQL => Ok((HANDLER_MYSQL, ClientType::MySQL)),
+                HANDLER_HTTP => Ok((HANDLER_HTTP, ClientType::Http)),
+                _ => Err(format!("Unknown test handler: {handler}").into()),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => vec![
+            (HANDLER_MYSQL, ClientType::MySQL),
+            (HANDLER_HTTP, ClientType::Http),
+        ],
     };
     let files = collect_test_files(&args)?;
     let hooks = Hooks::discover(Path::new(&args.suites), &files)?;
@@ -149,48 +126,13 @@ pub async fn main() -> Result<()> {
         hooks.prepare(&hook_env)?
     };
 
-    // Run every requested handler even if an earlier one fails, so a failure in
-    // `http` does not hide the `hybrid` result when several handlers share one
-    // job. Errors are aggregated and reported together at the end.
+    // Run every requested handler even if an earlier one fails. Errors are
+    // aggregated and reported together at the end.
     let test_result = async {
-        let mut containers = vec![];
         let mut failures: Vec<(String, DSqlLogicTestError)> = vec![];
-        for handler in handlers.iter() {
-            let result = match *handler {
-                HANDLER_MYSQL => run_mysql_client(args.clone(), &files).await,
-                HANDLER_HTTP => run_http_client(args.clone(), &files).await,
-                HANDLER_HYBRID => run_hybrid_client(args.clone(), &files, &mut containers).await,
-                handler if handler.starts_with("ttc") => {
-                    let image_result = if handler != "ttc_dev" {
-                        let image = format!("ghcr.io/databendlabs/{handler}:latest");
-                        run_ttc_container(
-                            &image,
-                            TTC_PORT_START,
-                            args.port,
-                            &mut containers,
-                            QueryResultFormat::Json,
-                        )
-                        .await
-                    } else {
-                        Ok(())
-                    };
-                    match image_result {
-                        Ok(()) => {
-                            run_ttc_client(args.clone(), &files, ClientType::Ttc {
-                                image: handler.to_string(),
-                                port: TTC_PORT_START,
-                                query_result_format: QueryResultFormat::Json,
-                            })
-                            .await
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => {
-                    return Err(format!("Unknown test handler: {handler}").into());
-                }
-            };
-            if let Err(e) = result {
+        for (handler, client_type) in handlers {
+            println!("{client_type} client starts to run with: {args:?}");
+            if let Err(e) = run_suits(args.clone(), &files, client_type).await {
                 println!("Handler {handler} failed: {e}");
                 failures.push((handler.to_string(), e));
             }
@@ -222,64 +164,6 @@ pub async fn main() -> Result<()> {
     }
 }
 
-async fn run_mysql_client(args: SqlLogicTestArgs, files: &[PathBuf]) -> Result<()> {
-    println!("MySQL client starts to run with: {:?}", args);
-    run_suits(args, files, ClientType::MySQL).await?;
-    Ok(())
-}
-
-async fn run_http_client(args: SqlLogicTestArgs, files: &[PathBuf]) -> Result<()> {
-    println!("Http client starts to run with: {:?}", args);
-    run_suits(args, files, ClientType::Http).await?;
-    Ok(())
-}
-async fn run_ttc_client(
-    args: SqlLogicTestArgs,
-    files: &[PathBuf],
-    client_type: ClientType,
-) -> Result<()> {
-    println!("Http client starts to run with: {:?}", args);
-    run_suits(args, files, client_type).await?;
-    Ok(())
-}
-
-async fn run_hybrid_client(
-    args: SqlLogicTestArgs,
-    files: &[PathBuf],
-    cs: &mut Vec<ContainerAsync<GenericImage>>,
-) -> Result<()> {
-    println!("Hybird client starts to run with: {:?}", args);
-
-    for (c, _) in HYBRID_CONFIGS.iter() {
-        match c.as_ref() {
-            ClientType::MySQL | ClientType::Http => {}
-            ClientType::Ttc {
-                image,
-                port,
-                query_result_format,
-            } => {
-                run_ttc_container(image, *port, args.port, cs, *query_result_format).await?;
-            }
-            ClientType::Hybird => panic!("Can't run hybrid client in hybrid client"),
-        }
-    }
-
-    if let Err(e) = run_suits(args, files, ClientType::Hybird).await {
-        for c in cs {
-            println!("{}", c.id());
-            println!("{}", c.image().name());
-            if let Ok(log) = c.stderr_to_vec().await {
-                println!("stderr: {}", String::from_utf8_lossy(&log));
-            }
-            if let Ok(log) = c.stdout_to_vec().await {
-                println!("stdout: {}", String::from_utf8_lossy(&log));
-            }
-        }
-        Err(e)?
-    }
-    Ok(())
-}
-
 // Allocate once per file execution, not per connection or derived from its path.
 // Re-running the same file in another CI job also gets an independent random name.
 fn new_sandbox_name(enabled: bool) -> Option<String> {
@@ -293,7 +177,6 @@ fn new_sandbox_name(enabled: bool) -> Option<String> {
 }
 
 // Create new databend with client type
-#[async_recursion::async_recursion(#[recursive::recursive])]
 async fn create_databend(
     client_type: &ClientType,
     filename: &str,
@@ -312,31 +195,6 @@ async fn create_databend(
         }
         ClientType::Http => {
             client = Client::Http(HttpClient::create(args.port).await?);
-        }
-
-        ClientType::Ttc {
-            image,
-            port,
-            query_result_format: _,
-        } => {
-            let conn = format!("127.0.0.1:{port}");
-            client = Client::Ttc(TTCClient::create(image, &conn).await?);
-        }
-
-        ClientType::Hybird => {
-            let ts = &HYBRID_CONFIGS;
-            let totals: usize = ts.iter().map(|t| t.1).sum();
-            let r = rand::thread_rng().gen_range(0..totals);
-
-            let mut acc = 0;
-            for (t, s) in ts.iter() {
-                acc += s;
-
-                if acc >= r {
-                    return create_databend(t.as_ref(), filename, sandbox_name, settings).await;
-                }
-            }
-            unreachable!()
         }
     }
     if let Some(sandbox_name) = sandbox_name {
