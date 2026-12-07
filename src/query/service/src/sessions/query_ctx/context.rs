@@ -269,6 +269,12 @@ impl TableContextTelemetry for QueryContext {
 }
 
 impl TableContextQueryState for QueryContext {
+    fn commit_tracker(
+        &self,
+    ) -> Option<Arc<databend_common_catalog::table_context::commit::CommitTracker>> {
+        Some(self.shared.commit_tracker.clone())
+    }
+
     fn check_aborting(&self) -> Result<(), ContextError> {
         self.shared.check_aborting()
     }

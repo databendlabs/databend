@@ -120,9 +120,10 @@ impl Join for AntiLeftHashJoin {
                 let probe_data = ProbeData::new(keys, valids, probe_hash_statistics);
                 table.probe(probe_data)
             }
-            HashJoinHashTable::Null => Err(ErrorCode::AbortedQuery(
-                "Aborted query, because the hash table is uninitialized.",
-            )),
+            HashJoinHashTable::Null => {
+                check_interrupt()?;
+                Err(ErrorCode::Internal("Hash join table is uninitialized"))
+            }
         })?;
 
         match &mut self.performance_context.filter_executor {

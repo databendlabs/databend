@@ -133,6 +133,21 @@ pub struct StorageDescription {
     pub support_cluster_key: bool,
 }
 
+pub fn require_table_meta_update(
+    result: UpdateMultiTableMetaResult,
+) -> Result<UpdateTableMetaReply> {
+    result.map_err(|failed_tables| {
+        info!(
+            "Due to concurrent transactions, transaction commit failed. Conflicting tables: {:?}",
+            failed_tables
+        );
+        ErrorCode::TableVersionMismatched(format!(
+            "Due to concurrent transactions, transaction commit failed. Conflicting table IDs: {:?}",
+            failed_tables.iter().map(|(tid, _, _)| tid).collect::<Vec<_>>()
+        ))
+    })
+}
+
 pub trait CatalogCreator: Send + Sync + Debug {
     fn try_create(&self, info: Arc<CatalogInfo>) -> Result<Arc<dyn Catalog>>;
 }
@@ -472,23 +487,7 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
         req: UpdateMultiTableMetaReq,
     ) -> Result<UpdateTableMetaReply> {
         let result = self.retryable_update_multi_table_meta(tenant, req).await?;
-        match result {
-            Ok(reply) => Ok(reply),
-            Err(failed_tables) => {
-                let err_msg = format!(
-                    "Due to concurrent transactions, transaction commit failed. Conflicting table IDs: {:?}",
-                    failed_tables
-                        .iter()
-                        .map(|(tid, _, _)| tid)
-                        .collect::<Vec<_>>()
-                );
-                info!(
-                    "Due to concurrent transactions, transaction commit failed. Conflicting tables: {:?}",
-                    failed_tables
-                );
-                Err(ErrorCode::TableVersionMismatched(err_msg))
-            }
-        }
+        require_table_meta_update(result)
     }
 
     // update stream metas, currently used by "copy into location form stream"

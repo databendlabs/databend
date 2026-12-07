@@ -35,6 +35,7 @@ use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReport;
+use databend_common_catalog::session_type::SessionType;
 use databend_common_catalog::statistics::data_cache_statistics::DataCacheMetrics;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_args::TableArgs;
@@ -42,6 +43,9 @@ use databend_common_catalog::table_context::ContextError;
 use databend_common_catalog::table_context::FilteredCopyFiles;
 use databend_common_catalog::table_context::ProcessInfo;
 use databend_common_catalog::table_context::StageAttachment;
+use databend_common_catalog::table_context::commit::CommitTracker;
+use databend_common_catalog::table_context::commit::Publication;
+use databend_common_catalog::table_context::commit::publish_table_meta;
 use databend_common_catalog::table_context::prelude::*;
 use databend_common_catalog::table_function::TableFunction;
 use databend_common_exception::ErrorCode;
@@ -118,13 +122,19 @@ use databend_common_meta_app::schema::UndropDatabaseReq;
 use databend_common_meta_app::schema::UndropTableReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
+use databend_common_meta_app::schema::UpdateTempTableReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::LockGuard;
+use databend_common_pipeline::core::Pipe;
+use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::PlanProfile;
+use databend_common_pipeline::core::Processor;
+use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_settings::Settings;
 use databend_common_storage::DataOperator;
 use databend_common_storage::FileStatus;
@@ -136,6 +146,9 @@ use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
+use databend_query::interpreters::Interpreter;
+use databend_query::interpreters::QueryFinishHooks;
+use databend_query::pipelines::PipelineBuildResult;
 use databend_query::sessions::BuildInfoRef;
 use databend_query::sessions::QueryContext;
 use databend_query::test_kits::*;
@@ -147,6 +160,8 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
 use futures::TryStreamExt;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 use walkdir::WalkDir;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -280,6 +295,7 @@ async fn test_commit_to_meta_server() -> anyhow::Result<()> {
             let faked_catalog = FakedCatalog {
                 cat: catalog,
                 error_injection: self.update_meta_error.clone(),
+                paused_commit: None,
             };
             let ctx = Arc::new(CtxDelegation::new(ctx, faked_catalog));
             let r = fuse_table
@@ -362,6 +378,260 @@ async fn test_commit_to_meta_server() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Hold the metadata reply across KILL and optionally discard it to simulate
+// a connection failure after Meta has made the update visible.
+#[derive(Debug, Default)]
+struct PausedCommit {
+    reply_ready: Notify,
+    release_reply: Notify,
+    lose_reply: bool,
+}
+
+async fn setup_with_temp_tables() -> Result<TestFixture> {
+    TestFixture::setup_with_custom_and_session_type(
+        OSSSetup {
+            config: ConfigBuilder::create().config(),
+        },
+        SessionType::MySQL,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_kill_waits_for_in_flight_metadata_commit() -> anyhow::Result<()> {
+    let fixture = setup_with_temp_tables().await?;
+    fixture.create_default_database().await?;
+    fixture.create_default_table().await?;
+
+    let db = fixture.default_db_name();
+    execute_command(
+        fixture.new_query_ctx().await?,
+        &format!("CREATE TEMP TABLE {db}.commit_temp (a UInt64) ENGINE=FUSE"),
+    )
+    .await?;
+
+    for (reject, lose_reply, top_level, expected_error) in [
+        (true, false, true, Some(ErrorCode::QUERY_KILLED)),
+        (false, false, true, None),
+        (false, true, true, Some(ErrorCode::COMMIT_OUTCOME_UNKNOWN)),
+        (false, false, false, Some(ErrorCode::QUERY_KILLED)),
+    ] {
+        let ctx = fixture.new_query_ctx().await?;
+        let table = fixture.latest_default_table().await?;
+        let table_info = table.get_table_info();
+        let mut new_table_meta = table_info.meta.clone();
+        let marker = format!("commit_outcome_{reject}_{lose_reply}_{top_level}");
+        new_table_meta
+            .options
+            .insert(marker.clone(), "1".to_string());
+        let temp_table = ctx.get_table("default", &db, "commit_temp").await?;
+        let temp_info = temp_table.get_table_info();
+        let mut new_temp_meta = temp_info.meta.clone();
+        new_temp_meta.options.insert(marker.clone(), "1".into());
+        let req = UpdateMultiTableMetaReq {
+            update_table_metas: vec![(
+                databend_common_meta_app::schema::UpdateTableMetaReq {
+                    table_id: table_info.ident.table_id,
+                    seq: databend_meta_client::types::MatchSeq::Exact(
+                        table_info.ident.seq + u64::from(reject),
+                    ),
+                    new_table_meta,
+                    base_snapshot_location: None,
+                    lvt_check: None,
+                },
+                table_info.clone(),
+            )],
+            update_temp_tables: vec![UpdateTempTableReq {
+                table_id: temp_info.ident.table_id,
+                desc: temp_info.desc.clone(),
+                new_table_meta: new_temp_meta,
+                copied_files: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let paused_commit = Arc::new(PausedCommit {
+            lose_reply,
+            ..Default::default()
+        });
+        let catalog = Arc::new(FakedCatalog {
+            cat: ctx.get_default_catalog()?,
+            error_injection: None,
+            paused_commit: Some(paused_commit.clone()),
+        });
+        let interpreter = PublishMetaInterpreter {
+            ctx: ctx.clone(),
+            catalog,
+            req,
+        };
+        let mut execute = Box::pin(async {
+            let hooks = if top_level {
+                QueryFinishHooks::top_level()
+            } else {
+                QueryFinishHooks::nested()
+            };
+            interpreter.execute_with_hooks(ctx.clone(), hooks).await
+        });
+        tokio::select! {
+            _ = &mut execute => panic!("metadata update did not pause"),
+            result = timeout(Duration::from_secs(10), paused_commit.reply_ready.notified()) => result?,
+        }
+        ctx.get_current_session()
+            .force_kill_query(ErrorCode::QueryKilled("test KILL QUERY"));
+        // A task that drops the future or returns the cancellation immediately
+        // fails here without releasing the metadata reply.
+        assert!(
+            timeout(Duration::from_millis(100), &mut execute)
+                .await
+                .is_err()
+        );
+        paused_commit.release_reply.notify_one();
+        let result = timeout(Duration::from_secs(10), execute).await?;
+        match (result, expected_error) {
+            (Ok(_), None) => {}
+            (Err(error), Some(code)) => {
+                assert_eq!(error.code(), code);
+                if lose_reply {
+                    assert!(error.message().contains("test lost metadata reply"));
+                }
+                if !top_level {
+                    assert!(error.message().contains("Do not retry blindly"));
+                }
+            }
+            _ => panic!("unexpected statement outcome for {marker}"),
+        }
+        let read_ctx = fixture.new_query_ctx().await?;
+        for table in [
+            fixture.latest_default_table().await?,
+            read_ctx.get_table("default", &db, "commit_temp").await?,
+        ] {
+            assert_eq!(
+                table
+                    .get_table_info()
+                    .meta
+                    .options
+                    .get(&marker)
+                    .map(String::as_str),
+                (!reject).then_some("1"),
+                "{}: {marker}",
+                table.name(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_mixed_insert_all_publishes_both_tables() -> anyhow::Result<()> {
+    let fixture = setup_with_temp_tables().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    fixture
+        .execute_command(&format!("CREATE TABLE {db}.mixed_persistent (a UInt64)"))
+        .await?;
+    fixture
+        .execute_command(&format!("CREATE TEMP TABLE {db}.mixed_temp (a UInt64)"))
+        .await?;
+
+    let insert = format!(
+        "INSERT ALL INTO {db}.mixed_temp INTO {db}.mixed_persistent SELECT number FROM numbers(3)"
+    );
+    for (transaction_end, expected_rows) in [("ROLLBACK", 0), ("COMMIT", 3)] {
+        fixture.execute_command("BEGIN").await?;
+        fixture.execute_command(&insert).await?;
+        fixture.execute_command(transaction_end).await?;
+        for name in ["mixed_temp", "mixed_persistent"] {
+            let ctx = fixture.new_query_ctx().await?;
+            let table = ctx.get_table("default", &db, name).await?;
+            let fuse = FuseTable::try_from_table(table.as_ref())?;
+            let rows = fuse
+                .read_table_snapshot()
+                .await?
+                .map_or(0, |s| s.summary.row_count);
+            assert_eq!(rows, expected_rows, "{transaction_end}: {name}");
+        }
+    }
+    Ok(())
+}
+
+struct PublishMetaInterpreter {
+    ctx: Arc<QueryContext>,
+    catalog: Arc<FakedCatalog>,
+    req: UpdateMultiTableMetaReq,
+}
+
+#[async_trait::async_trait]
+impl Interpreter for PublishMetaInterpreter {
+    fn name(&self) -> &str {
+        "PublishMetaInterpreter"
+    }
+
+    fn is_ddl(&self) -> bool {
+        false
+    }
+
+    fn has_final_commit_pipeline(&self) -> bool {
+        true
+    }
+
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            let mut pipeline = PipelineBuildResult::create();
+            pipeline
+                .main_pipeline
+                .add_pipe(Pipe::create(0, 0, vec![PipeItem::create(
+                    ProcessorPtr::create(Box::new(PublishMetaProcessor {
+                        ctx: self.ctx.clone(),
+                        catalog: self.catalog.clone(),
+                        req: Some(self.req.clone()),
+                    })),
+                    vec![],
+                    vec![],
+                )]));
+            Ok(pipeline)
+        })
+    }
+}
+
+struct PublishMetaProcessor {
+    ctx: Arc<QueryContext>,
+    catalog: Arc<FakedCatalog>,
+    req: Option<UpdateMultiTableMetaReq>,
+}
+
+#[async_trait::async_trait]
+impl Processor for PublishMetaProcessor {
+    fn name(&self) -> String {
+        "PublishMetaProcessor".to_string()
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn event(&mut self) -> Result<Event> {
+        Ok(if self.req.is_some() {
+            Event::Async
+        } else {
+            Event::Finished
+        })
+    }
+
+    async fn async_process(&mut self) -> Result<()> {
+        let req = self.req.take().unwrap();
+        let tenant = self.ctx.get_tenant();
+        let result = publish_table_meta(
+            self.ctx.as_ref(),
+            self.catalog.as_ref(),
+            &tenant,
+            req,
+            Publication::PipelineCommit,
+        )
+        .await?;
+        databend_common_catalog::catalog::require_table_meta_update(result)?;
+        Ok(())
+    }
+}
+
 struct CtxDelegation {
     ctx: Arc<dyn TableContext>,
     catalog: Arc<FakedCatalog>,
@@ -413,7 +683,11 @@ impl TableContext for CtxDelegation {
 
 impl TableContextQueryState for CtxDelegation {
     fn check_aborting(&self) -> Result<(), ContextError> {
-        todo!()
+        self.ctx.check_aborting()
+    }
+
+    fn commit_tracker(&self) -> Option<Arc<CommitTracker>> {
+        self.ctx.commit_tracker()
     }
 
     fn get_abort_notify(&self) -> Arc<WatchNotify> {
@@ -956,6 +1230,7 @@ impl TableContextVariables for CtxDelegation {
 struct FakedCatalog {
     cat: Arc<dyn Catalog>,
     error_injection: Option<ErrorCode>,
+    paused_commit: Option<Arc<PausedCommit>>,
 }
 
 #[async_trait::async_trait]
@@ -1225,12 +1500,20 @@ impl Catalog for FakedCatalog {
         req: UpdateMultiTableMetaReq,
     ) -> Result<UpdateMultiTableMetaResult> {
         if let Some(e) = &self.error_injection {
-            Err(e.clone())
-        } else {
-            self.cat
-                .retryable_update_multi_table_meta(tenant, req)
-                .await
+            return Err(e.clone());
         }
+        let reply = self
+            .cat
+            .retryable_update_multi_table_meta(tenant, req)
+            .await?;
+        if let Some(pause) = &self.paused_commit {
+            pause.reply_ready.notify_one();
+            pause.release_reply.notified().await;
+            if pause.lose_reply {
+                return Err(ErrorCode::MetaServiceError("test lost metadata reply"));
+            }
+        }
+        Ok(reply)
     }
 
     async fn create_dictionary(&self, _req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {

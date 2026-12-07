@@ -160,14 +160,15 @@ def test_sql_kill_privileges(users, kind, id_type, killer, remote):
                 break
             time.sleep(0.1)
         assert state["state"] == "Failed", state
-        assert state["error"]["code"] == 1043, state  # AbortedQuery
+        expected_code = 1042 if kind == "CONNECTION" else 1150
+        assert state["error"]["code"] == expected_code, state
         if by_query_id:
             assert next_uri is not None
             page_response = requests.get(BASE_URL + next_uri, auth=owner, timeout=30)
             page_response.raise_for_status()
             page = page_response.json()
             assert page["state"] == "Failed", page
-            assert page["error"]["code"] == 1043, page
+            assert page["error"]["code"] == 1150, page
             assert "canceled" in page["error"]["message"], page
     finally:
         if session_id is not None:

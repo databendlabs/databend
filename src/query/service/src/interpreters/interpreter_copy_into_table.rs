@@ -956,6 +956,10 @@ impl Interpreter for CopyIntoTableInterpreter {
         "CopyIntoTableInterpreterV2"
     }
 
+    fn has_final_commit_pipeline(&self) -> bool {
+        true
+    }
+
     fn is_ddl(&self) -> bool {
         false
     }

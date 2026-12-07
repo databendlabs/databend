@@ -341,7 +341,7 @@ def test_query_lifecycle_canceled():
     status_code, resp_state = get_query_state(query_id, node_id)
     assert status_code == 200
     assert resp_state.get("state") == "Failed"
-    assert resp_state.get("error") is None
+    assert resp_state.get("error") == {"code": 1151, "message": "canceled by client"}
 
     assert do_hb([resp]) == (200, {"queries_to_remove": [query_id]})
 

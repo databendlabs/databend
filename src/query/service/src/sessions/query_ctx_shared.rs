@@ -49,6 +49,7 @@ use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::statistics::data_cache_statistics::DataCacheMetrics;
 use databend_common_catalog::table_context::ContextError;
 use databend_common_catalog::table_context::StageAttachment;
+use databend_common_catalog::table_context::commit::CommitTracker;
 use databend_common_component::BroadcastRegistry;
 use databend_common_component::CopyState;
 use databend_common_component::MutationState;
@@ -140,6 +141,7 @@ pub struct QueryContextShared {
     pub(super) remote_audit_role: OnceLock<Option<String>>,
     aborting: Arc<AtomicBool>,
     pub(super) abort_notify: Arc<WatchNotify>,
+    pub(super) commit_tracker: Arc<CommitTracker>,
     pub(super) tables_refs: Arc<Mutex<HashMap<DatabaseAndTable, Arc<dyn Table>>>>,
     /// The ids of the databases this query read its tables from, by catalog and database name:
     /// the privilege checks reuse them instead of reading the databases again.
@@ -286,6 +288,7 @@ impl QueryContextShared {
             pending_lineage_logs: Arc::new(RwLock::new(Vec::new())),
             aborting: Arc::new(AtomicBool::new(false)),
             abort_notify: Arc::new(WatchNotify::new()),
+            commit_tracker: Arc::new(CommitTracker::default()),
             tables_refs: Arc::new(Mutex::new(HashMap::new())),
             database_ids: Default::default(),
             streams_refs: Default::default(),
@@ -359,7 +362,12 @@ impl QueryContextShared {
         let err = err.with_context("query context error");
 
         let mut guard = self.error.lock();
-        *guard = Some(err);
+        if guard
+            .as_ref()
+            .is_none_or(|previous| previous.is_abort_propagation() && !err.is_abort_propagation())
+        {
+            *guard = Some(err);
+        }
     }
 
     pub fn get_error(&self) -> Option<ErrorCode<ContextError>> {
@@ -385,14 +393,17 @@ impl QueryContextShared {
             workers.finish();
         }
         self.set_error(cause.clone());
+        self.commit_tracker
+            .stop(cause.clone().with_context("query interrupted"));
+        // Publish the abort before inspecting the executor; set_executor checks
+        // the same flag while installing a new executor.
+        self.aborting.store(true, Ordering::Release);
 
         if let Some(executor) = self.executor.read().upgrade() {
             executor.finish(Some(cause));
         }
 
-        self.aborting.store(true, Ordering::Release);
         self.abort_notify.notify_waiters();
-        // TODO: Wait for the query to be processed (write out the last error)
     }
 
     pub fn set_cluster(&self, cluster: Arc<Cluster>) {

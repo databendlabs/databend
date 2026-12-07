@@ -20,6 +20,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use databend_common_ast::parser::format_sql_for_log;
+use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_base::runtime::IoStats;
@@ -654,8 +655,8 @@ impl ClientStateClosed {
     pub(crate) fn error_code(&self, timeout: u64) -> ErrorCode {
         match self.reason {
             CloseReason::Finalized => ErrorCode::ClosedQuery("closed by client"),
-            CloseReason::Canceled => ErrorCode::AbortedQuery("canceled by client"),
-            CloseReason::TimedOut => ErrorCode::AbortedQuery(format!(
+            CloseReason::Canceled => ErrorCode::QueryCanceledByClient("canceled by client"),
+            CloseReason::TimedOut => ErrorCode::QueryResultTimeout(format!(
                 "timed out after {timeout} secs, drained = {}",
                 self.is_drained
             )),
@@ -690,6 +691,7 @@ pub struct HttpQuery {
 
     // client states
     client_state: Arc<Mutex<ClientState>>,
+    pub(crate) close_finished: WatchNotify,
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
     /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
     saved_result_cache_key: Mutex<String>,
@@ -767,6 +769,7 @@ impl HttpQuery {
         let (page_manager, sender) = PageManager::create(&req.pagination);
         let executor = Arc::new(Mutex::new(Executor {
             query_id: query_id.clone(),
+            finished: Arc::new(WatchNotify::new()),
             state: ExecuteState::Starting(ExecuteStarting {
                 ctx: ctx.clone(),
                 sender: Some(sender),
@@ -790,6 +793,7 @@ impl HttpQuery {
             execute_state: executor,
             page_manager: Arc::new(TokioMutex::new(page_manager)),
             result_timeout_secs,
+            close_finished: WatchNotify::new(),
 
             client_state: Arc::new(Mutex::new(ClientState::LastAccess {
                 ts: Instant::now(),
@@ -968,8 +972,6 @@ impl HttpQuery {
             )
         };
 
-        let query_session = query_context.get_current_session();
-
         let query_state = self.execute_state.clone();
         let mut tracking_payload = ThreadTracker::new_tracking_payload();
         tracking_payload.warehouse_id = query_context.get_cluster().get_warehouse_id().ok();
@@ -984,7 +986,6 @@ impl HttpQuery {
                         query_state.clone(),
                         sql,
                         params,
-                        query_session,
                         query_context.clone(),
                         arrow_result_version,
                         arrow_features,
@@ -1031,9 +1032,14 @@ impl HttpQuery {
 
     #[async_backtrace::framed]
     pub async fn kill(&self, reason: ErrorCode) {
-        // stop execution first to avoid page_handler get wrong EOF
-        Executor::stop(&self.execute_state, Err(reason));
+        // Resolve the commit race before discarding pages. If the statement
+        // committed, close the receiver before waiting for normal completion so
+        // an abandoned result cannot keep the producer blocked on backpressure.
+        let finished = Executor::cancel(&self.execute_state, reason).await;
         self.page_manager.lock().await.close().await;
+        if let Some(finished) = finished {
+            finished.notified().await;
+        }
     }
 
     #[async_backtrace::framed]
@@ -1093,6 +1099,9 @@ impl HttpQuery {
                 }
             }
             ClientState::Closed(st) => {
+                if !self.close_finished.has_notified() {
+                    return TimeoutResult::Sleep(Duration::from_secs(1));
+                }
                 let to = match st.reason {
                     CloseReason::Finalized => self.result_timeout_secs.min(30),
                     _ => self.result_timeout_secs,

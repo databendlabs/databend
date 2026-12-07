@@ -119,9 +119,8 @@ impl Join for InnerHashJoin {
                 )
             }
             HashJoinHashTable::Null => {
-                return Err(ErrorCode::AbortedQuery(
-                    "Aborted query, because the hash table is uninitialized.",
-                ));
+                check_interrupt()?;
+                return Err(ErrorCode::Internal("Hash join table is uninitialized"));
             }
         });
 
