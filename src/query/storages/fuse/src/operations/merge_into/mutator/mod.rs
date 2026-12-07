@@ -33,6 +33,8 @@ pub use matched_mutator::MatchedAggregator;
 pub use matched_mutator::MatchedAggregatorConfig;
 pub(crate) use matched_mutator::MatchedBlockMutationTask;
 pub(crate) use matched_mutator::PreparedMatchedMutation;
+pub(crate) use matched_mutator::serialize_rewritten_block;
+pub(crate) use matched_mutator::write_rewritten_block;
 pub(crate) use matched_ops::MatchedOps;
 pub(crate) use matched_ops::MatchedOpsResult;
 pub(crate) use matched_row_grouper::GrouperIo;
