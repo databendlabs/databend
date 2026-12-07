@@ -47,6 +47,7 @@ use super::date::date_to_string;
 use super::domain_type_error;
 use super::jsonb_writer::JsonbBufWriter;
 use super::jsonb_writer::ObjectTemplate;
+use super::jsonb_writer::check_raw_depth;
 use super::jsonb_writer::enter_depth;
 use super::map::KvPair;
 use super::number::NumberScalar;
@@ -429,6 +430,9 @@ fn write_variant_with_depth(
             return Ok(());
         }
         ScalarRef::Variant(bytes) => {
+            if depth > 0 {
+                check_raw_depth(bytes, depth)?;
+            }
             buf.extend_from_slice(bytes);
             return Ok(());
         }
@@ -652,10 +656,12 @@ impl<'a> NestedVariantWriter<'a> {
                 Ok(())
             }
             (_, Column::EmptyArray { .. }) => {
+                enter_depth(depth)?;
                 self.writer.write_empty_array_row();
                 Ok(())
             }
             (_, Column::EmptyMap { .. }) => {
+                enter_depth(depth)?;
                 self.writer.write_empty_object_row();
                 Ok(())
             }
@@ -665,6 +671,9 @@ impl<'a> NestedVariantWriter<'a> {
             }
             (_, Column::Variant(col)) => {
                 let bytes = col.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
+                if depth > 0 {
+                    check_raw_depth(bytes, depth)?;
+                }
                 self.writer.extend_from_slice(bytes);
                 Ok(())
             }
@@ -750,7 +759,7 @@ impl<'a> NestedVariantWriter<'a> {
             }
             (_, Column::Variant(col)) => {
                 let bytes = col.index(row).ok_or(jsonb::Error::InvalidJsonb)?;
-                self.writer.append_raw_variant_member(bytes)
+                self.writer.append_raw_variant_member(bytes, depth)
             }
             (NestedVariantLayout::Object { .. }, Column::Tuple(_))
             | (NestedVariantLayout::Dynamic, Column::Tuple(_))
@@ -1867,33 +1876,112 @@ mod tests {
 
     #[test]
     fn test_recursion_limit_512_and_513() {
-        fn make_nested_arrays(depth: usize) -> Column {
-            let mut col = Column::Number(NumberColumn::Int64(Buffer::from(vec![7])));
-            for _ in 0..depth {
-                col = Column::Array(Box::new(ArrayColumn::new(col, Buffer::from(vec![0u64, 1]))));
-            }
-            col
-        }
+        // Run on a 32 MiB stack so debug builds do not overflow the default 2 MiB test-thread
+        // stack inside `RawJsonb::to_value()` at depth 512 when `RUST_MIN_STACK` is unset.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                fn wrap_arrays(mut col: Column, depth: usize) -> Column {
+                    for _ in 0..depth {
+                        col = Column::Array(Box::new(ArrayColumn::new(
+                            col,
+                            Buffer::from(vec![0u64, 1]),
+                        )));
+                    }
+                    col
+                }
 
-        // Depth 512 succeeds identically on both column and scalar paths, and decodes cleanly.
-        let ok_col = make_nested_arrays(512);
-        assert_matches_scalar_path(&ok_col, None);
-        let ok_res = try_cast_column_to_variants(&ok_col, &UTC, |_, e| panic!("unexpected: {e}"));
-        assert!(RawJsonb::new(ok_res.index(0).unwrap()).to_value().is_ok());
+                fn make_nested_arrays(depth: usize) -> Column {
+                    wrap_arrays(
+                        Column::Number(NumberColumn::Int64(Buffer::from(vec![7]))),
+                        depth,
+                    )
+                }
 
-        // Depth 513 exceeds MAX_NESTING_DEPTH and fails identically on both column and scalar paths.
-        let bad_col = make_nested_arrays(513);
-        assert_matches_scalar_path(&bad_col, None);
-        let mut bad_errs = Vec::new();
-        let bad_res =
-            try_cast_column_to_variants(&bad_col, &UTC, |r, e| bad_errs.push((r, e.message())));
-        assert_eq!(bad_errs.len(), 1);
-        assert!(
-            bad_errs[0].1.contains("512"),
-            "unexpected err: {:?}",
-            bad_errs
-        );
-        assert_eq!(bad_res.index(0), Some(JSONB_NULL));
+                // Depth 512 succeeds identically on both column and scalar paths, and decodes cleanly.
+                let ok_col = make_nested_arrays(512);
+                assert_matches_scalar_path(&ok_col, None);
+                let ok_res =
+                    try_cast_column_to_variants(&ok_col, &UTC, |_, e| panic!("unexpected: {e}"));
+                assert!(RawJsonb::new(ok_res.index(0).unwrap()).to_value().is_ok());
+
+                // Depth 513 exceeds MAX_NESTING_DEPTH and fails identically on both column and scalar paths.
+                let bad_col = make_nested_arrays(513);
+                assert_matches_scalar_path(&bad_col, None);
+                let mut bad_errs = Vec::new();
+                let bad_res = try_cast_column_to_variants(&bad_col, &UTC, |r, e| {
+                    bad_errs.push((r, e.message()))
+                });
+                assert_eq!(bad_errs.len(), 1);
+                assert!(
+                    bad_errs[0].1.contains("512"),
+                    "unexpected err: {:?}",
+                    bad_errs
+                );
+                assert_eq!(bad_res.index(0), Some(JSONB_NULL));
+
+                // Embedded raw VARIANT inside 1 typed ARRAY: 511 + 1 = 512 succeeds & decodes;
+                // 512 + 1 = 513 fails on both scalar and column paths.
+                let raw_511 =
+                    try_cast_column_to_variants(&make_nested_arrays(511), &UTC, |_, e| {
+                        panic!("unexpected: {e}")
+                    });
+                let embedded_512 = wrap_arrays(Column::Variant(raw_511), 1);
+                assert_matches_scalar_path(&embedded_512, None);
+                let emb_ok = try_cast_column_to_variants(&embedded_512, &UTC, |_, e| {
+                    panic!("unexpected: {e}")
+                });
+                assert!(RawJsonb::new(emb_ok.index(0).unwrap()).to_value().is_ok());
+
+                let raw_512 = ok_res;
+                let embedded_513 = wrap_arrays(Column::Variant(raw_512), 1);
+                assert_matches_scalar_path(&embedded_513, None);
+                let mut emb_errs = Vec::new();
+                let _ = try_cast_column_to_variants(&embedded_513, &UTC, |r, e| {
+                    emb_errs.push((r, e.message()))
+                });
+                assert_eq!(emb_errs.len(), 1);
+                assert!(emb_errs[0].1.contains("512"));
+
+                // Discarded MAP empty container at depth 512 (511 enclosing arrays + MAP + EmptyArray)
+                // must fail identically on both scalar and column paths for string and numeric keys.
+                let map_vals = Column::Nullable(Box::new(NullableColumn::new(
+                    Column::EmptyArray { len: 2 },
+                    Bitmap::from([true, false]),
+                )));
+                let str_map_513 = wrap_arrays(
+                    Column::Map(Box::new(ArrayColumn::new(
+                        Column::Tuple(vec![
+                            Column::String(StringColumn::from_slice(["k", "k"])),
+                            map_vals.clone(),
+                        ]),
+                        Buffer::from(vec![0u64, 2]),
+                    ))),
+                    511,
+                );
+                assert_matches_scalar_path(&str_map_513, None);
+                let mut map_errs = Vec::new();
+                let _ = try_cast_column_to_variants(&str_map_513, &UTC, |r, e| {
+                    map_errs.push((r, e.message()))
+                });
+                assert_eq!(map_errs.len(), 1);
+                assert!(map_errs[0].1.contains("512"));
+
+                let int_map_513 = wrap_arrays(
+                    Column::Map(Box::new(ArrayColumn::new(
+                        Column::Tuple(vec![
+                            Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 1]))),
+                            map_vals,
+                        ]),
+                        Buffer::from(vec![0u64, 2]),
+                    ))),
+                    511,
+                );
+                assert_matches_scalar_path(&int_map_513, None);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

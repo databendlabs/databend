@@ -44,6 +44,8 @@ const FALSE_JENTRY: u32 = 0x3000_0000;
 const TRUE_JENTRY: u32 = 0x4000_0000;
 const CONTAINER_TAG: u32 = 0x5000_0000;
 const EXTENSION_TAG: u32 = 0x6000_0000;
+const JENTRY_IS_OFF_FLAG: u32 = 0x8000_0000;
+const JENTRY_TYPE_MASK: u32 = 0x7000_0000;
 const JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
 
 // Number payload type tags (matching jsonb::core::databend::constants).
@@ -134,6 +136,71 @@ pub fn enter_depth(depth: usize) -> Result<usize, Error> {
     } else {
         Ok(depth + 1)
     }
+}
+
+/// Verifies that an already-encoded JSONB container does not exceed `MAX_NESTING_DEPTH`
+/// when embedded at `depth` enclosing containers.
+///
+/// Only checks container nesting depth: scalar headers return in O(1), and truncated or
+/// malformed inputs return `Ok(())` so structural validation remains with the container
+/// builder / surviving-entry check.
+pub fn check_raw_depth(raw: &[u8], depth: usize) -> Result<(), Error> {
+    let Some(header_bytes) = raw.get(0..4) else {
+        return Ok(());
+    };
+    let header = u32::from_be_bytes(header_bytes.try_into().unwrap());
+    let tag = header & CONTAINER_HEADER_TYPE_MASK;
+    let len = (header & CONTAINER_HEADER_LEN_MASK) as usize;
+    let (val_jentry_start, payload_start) = match tag {
+        ARRAY_CONTAINER_TAG => (4usize, 4usize.saturating_add(4usize.saturating_mul(len))),
+        OBJECT_CONTAINER_TAG => (
+            4usize.saturating_add(4usize.saturating_mul(len)),
+            4usize.saturating_add(8usize.saturating_mul(len)),
+        ),
+        _ => return Ok(()),
+    };
+    let next_depth = enter_depth(depth)?;
+    if payload_start > raw.len() {
+        return Ok(());
+    }
+
+    let mut offset = payload_start;
+    if tag == OBJECT_CONTAINER_TAG {
+        for i in 0..len {
+            let jpos = 4 + 4 * i;
+            let entry = u32::from_be_bytes(raw[jpos..jpos + 4].try_into().unwrap());
+            if entry & JENTRY_IS_OFF_FLAG != 0 {
+                return Ok(());
+            }
+            let Some(next_off) = offset.checked_add((entry & JENTRY_LEN_MASK) as usize) else {
+                return Ok(());
+            };
+            offset = next_off;
+        }
+        if offset > raw.len() {
+            return Ok(());
+        }
+    }
+
+    for i in 0..len {
+        let jpos = val_jentry_start + 4 * i;
+        let entry = u32::from_be_bytes(raw[jpos..jpos + 4].try_into().unwrap());
+        if entry & JENTRY_IS_OFF_FLAG != 0 {
+            return Ok(());
+        }
+        let elen = (entry & JENTRY_LEN_MASK) as usize;
+        let Some(end) = offset.checked_add(elen) else {
+            return Ok(());
+        };
+        if end > raw.len() {
+            return Ok(());
+        }
+        if entry & JENTRY_TYPE_MASK == CONTAINER_TAG {
+            check_raw_depth(&raw[offset..end], next_depth)?;
+        }
+        offset = end;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -470,10 +537,12 @@ impl JsonbBufWriter {
         Ok(entry)
     }
 
-    /// Appends untrusted JSONB bytes as a container member, validating via `jsonb`.
+    /// Appends untrusted JSONB bytes as a container member, validating via `jsonb`
+    /// and enforcing the remaining nesting depth budget at `depth` enclosing containers.
     #[inline]
-    pub fn append_raw_variant_member(&mut self, raw: &[u8]) -> Result<u32, Error> {
+    pub fn append_raw_variant_member(&mut self, raw: &[u8], depth: usize) -> Result<u32, Error> {
         let array = OwnedJsonb::build_array([RawJsonb::new(raw)])?;
+        check_raw_depth(raw, depth)?;
         let array = array.as_ref();
         let entry = u32::from_be_bytes(array[4..8].try_into().unwrap());
         self.buf.extend_from_slice(&array[8..]);
@@ -758,7 +827,7 @@ mod tests {
             w.set_jentry(&mut j, e0);
             let e1 = w.append_encoded_member(&obj_raw)?;
             w.set_jentry(&mut j, e1);
-            let e2 = w.append_raw_variant_member(&obj_raw)?;
+            let e2 = w.append_raw_variant_member(&obj_raw, 1)?;
             w.set_jentry(&mut j, e2);
             Ok(())
         });
@@ -773,7 +842,18 @@ mod tests {
         // Truncated/corrupt bytes must error.
         let mut w = JsonbBufWriter::with_capacity(0);
         assert!(w.append_encoded_member(&[0x20]).is_err());
-        assert!(w.append_raw_variant_member(&[0xFF, 0xFF]).is_err());
+        assert!(w.append_raw_variant_member(&[0xFF, 0xFF], 1).is_err());
+
+        // Embedded depth budget: 1-level object at depth 511 succeeds (total 512), at 512 fails (513).
+        assert!(check_raw_depth(&obj_raw, MAX_NESTING_DEPTH - 1).is_ok());
+        assert_eq!(
+            check_raw_depth(&obj_raw, MAX_NESTING_DEPTH),
+            Err(Error::RecursionLimitExceeded)
+        );
+        assert_eq!(
+            w.append_raw_variant_member(&obj_raw, MAX_NESTING_DEPTH),
+            Err(Error::RecursionLimitExceeded)
+        );
     }
 
     #[test]
