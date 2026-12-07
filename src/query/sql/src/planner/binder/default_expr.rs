@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use chrono_tz::Tz;
 use databend_common_ast::ast::Expr as AExpr;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
@@ -258,23 +257,6 @@ impl DefaultExprBinder {
                 result
             ))),
         }
-    }
-
-    /// The default of `field`, if it is the same value in every session time zone. A
-    /// default stored as text can be read in the zone of the session that reads it, such as
-    /// a timestamp stored without an offset, so it is evaluated again in a zone far from
-    /// the session's and kept only if both agree.
-    pub fn get_scalar_in_any_time_zone(&mut self, field: &TableField) -> Result<Option<Scalar>> {
-        let value = self.get_scalar(field)?;
-        let session_tz = self.func_ctx.tz;
-        self.func_ctx.tz = if session_tz == Tz::Pacific__Kiritimati {
-            Tz::Etc__GMTPlus12
-        } else {
-            Tz::Pacific__Kiritimati
-        };
-        let other = self.get_scalar(field);
-        self.func_ctx.tz = session_tz;
-        Ok((other? == value).then_some(value))
     }
 
     pub fn get_expr(

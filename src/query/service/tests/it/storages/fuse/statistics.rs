@@ -1093,6 +1093,56 @@ async fn test_column_statistics_complete_with_defaults() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_column_statistics_complete_with_literal_defaults() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+    let timestamp = TableDataType::Timestamp;
+    let timestamp_tz = TableDataType::TimestampTz;
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let pair = TableDataType::Tuple {
+        fields_name: vec!["ts".to_string(), "n".to_string()],
+        fields_type: vec![timestamp.clone(), int.clone()],
+    };
+    for (data_type, default, complete) in [
+        (timestamp.clone(), "'2024-01-01 00:00:00'", false),
+        (timestamp.clone(), "'2024-01-01 00:00:00'::TIMESTAMP", false),
+        (
+            timestamp.clone(),
+            "to_timestamp('2024-01-01 00:00:00')",
+            false,
+        ),
+        (timestamp.clone(), "'2024-01-01 00:00:00+00:00'", true),
+        (timestamp.clone(), "'2024-02-30 00:00:00+00:00'", false),
+        (timestamp.wrap_nullable(), "NULL", true),
+        (timestamp_tz.clone(), "'2024-01-01T08:00:00+0800'", true),
+        (timestamp_tz, "'2024-01-01 08:00:00'", false),
+        (TableDataType::Date, "'2024-01-01'", true),
+        (int.clone(), "-5", true),
+        (int.clone(), "1.9", false),
+        (
+            int,
+            "to_minute(to_timestamp('2024-01-01 00:00:00+00:00'))",
+            false,
+        ),
+        (pair.clone(), "('2024-01-01T00:00:00Z', -5)", true),
+        (pair, "('2024-01-01 00:00:00', -5)", false),
+    ] {
+        let field = TableField::new("a", data_type).with_default_expr(Some(default.to_string()));
+        let schema = TableSchema::new(vec![field]);
+        let defaults = ColumnDefaults::of_fields(ctx.clone(), &schema, |_| true);
+        let mut summary = Statistics {
+            row_count: 2,
+            ..Default::default()
+        };
+        defaults.complete_new_columns(&mut summary);
+        for id in schema.field(0).leaf_column_ids() {
+            assert_eq!(summary.col_stats.contains_key(&id), complete, "{default}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn test_encode_column_hll() -> anyhow::Result<()> {
     let schema = Arc::new(TableSchema::new(vec![

@@ -19,14 +19,22 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use chrono::NaiveDate;
+use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::Literal;
+use databend_common_ast::ast::UnaryOperator;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_expression::ColumnId;
-use databend_common_expression::DataField;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::timestamp::string_to_timestamp;
+use databend_common_expression::types::timestamp_tz::string_to_timestamp_tz;
+use databend_common_io::datetime::check_input_year;
+use databend_common_io::datetime::parse_date_prefix;
+use databend_common_io::datetime::parse_standard_timestamp;
 use databend_common_sql::DefaultExprBinder;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
@@ -36,6 +44,68 @@ use log::warn;
 
 use crate::statistics::reducers::reduce_column_statistics;
 use crate::statistics::scalar_min_max;
+
+// Inspect the stored SQL before binding can fold an expression using session settings.
+// DDL normally stores folded defaults as literals; leave other forms unknown rather
+// than trying to prove that an arbitrary expression is session-independent.
+fn is_stable_default_literal(expr: &Expr, data_type: &DataType) -> bool {
+    let data_type = data_type.remove_nullable_ref();
+    match (expr, data_type) {
+        (Expr::Literal { value, .. }, _) => is_stable_literal(value, data_type),
+        (
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+                ..
+            },
+            DataType::Number(_) | DataType::Decimal(_),
+        ) => matches!(&**expr, Expr::Literal { value, .. } if is_stable_literal(value, data_type)),
+        (Expr::Tuple { exprs, .. }, DataType::Tuple(types)) => {
+            exprs.len() == types.len()
+                && exprs
+                    .iter()
+                    .zip(types)
+                    .all(|(expr, ty)| is_stable_default_literal(expr, ty))
+        }
+        _ => false,
+    }
+}
+
+fn is_stable_literal(value: &Literal, data_type: &DataType) -> bool {
+    match (value, data_type) {
+        (Literal::Null, _) => true,
+        (Literal::UInt64(_), DataType::Number(_) | DataType::Decimal(_)) => true,
+        (Literal::Float64(_), DataType::Number(ty)) => ty.is_float(),
+        (Literal::Decimal256 { scale, .. }, DataType::Number(ty)) => ty.is_float() || *scale == 0,
+        (Literal::Decimal256 { scale, .. }, DataType::Decimal(ty)) => *scale <= ty.scale(),
+        (Literal::String(_), DataType::String | DataType::TimestampNtz) => true,
+        (Literal::String(text), DataType::Date) => {
+            parse_date_prefix(text.as_bytes()).is_some_and(|(year, month, day, len)| {
+                len == 10
+                    && len == text.len()
+                    && check_input_year(year).is_ok()
+                    && NaiveDate::from_ymd_opt(year, month.into(), day.into()).is_some()
+            })
+        }
+        (Literal::String(text), DataType::Timestamp | DataType::TimestampTz) => {
+            let bytes = text.as_bytes();
+            if !parse_standard_timestamp(bytes)
+                .is_some_and(|result| result.is_ok_and(|ts| ts.provided_offset.is_some()))
+            {
+                return false;
+            }
+            // Require the standard conversion to succeed so evaluation cannot fall back
+            // to a session-configurable parser. The explicit offset overrides this zone.
+            let tz = Default::default();
+            if matches!(data_type, DataType::Timestamp) {
+                string_to_timestamp(bytes, &tz).is_ok()
+            } else {
+                string_to_timestamp_tz(bytes, || &tz).is_ok()
+            }
+        }
+        _ => false,
+    }
+}
 
 /// The default values of the leaf columns of a table schema, which give the column
 /// statistics of the rows that do not store a column: a block written before ADD COLUMN
@@ -49,12 +119,10 @@ use crate::statistics::scalar_min_max;
 /// and ADD COLUMN completes the snapshot summary once, when it creates the column.
 ///
 /// Holds the leaf columns of a stored field whose type has statistics and whose default
-/// is deterministic: changing the default rewrites the data (`do_set_data_type` in
-/// `interpreter_table_modify_column.rs`), so the default stays what the rows that do not
-/// store the column read. A default that is not the same value in every session time zone
-/// is left out, such as a timestamp stored without an offset before #21319: a reader
-/// evaluates it in the zone of its session, so statistics written by one session would
-/// not hold in another.
+/// is a known session-independent literal. Changing the default rewrites the data
+/// (`do_set_data_type` in `interpreter_table_modify_column.rs`). A timestamp stored
+/// without an offset before #21319 is read in the reader's session time zone, so it
+/// cannot contribute to shared statistics.
 #[derive(Default)]
 pub struct ColumnDefaults {
     /// The leaf columns of the stored fields whose type has statistics: the columns a
@@ -121,18 +189,19 @@ impl ColumnDefaults {
         for field in schema.fields() {
             let value = if !wanted(field) || field.computed_expr().is_some() {
                 None
-            } else if field.default_expr().is_none() {
-                Some(Scalar::default_value(&DataType::from(field.data_type())))
-            } else {
+            } else if let Some(default_expr) = field.default_expr() {
                 match binder.get_or_insert_with(|| DefaultExprBinder::try_new(ctx.clone())) {
                     Ok(binder) => binder
-                        .parse_and_bind(&DataField::from(field))
-                        .is_ok_and(|expr| expr.is_deterministic())
-                        .then(|| binder.get_scalar_in_any_time_zone(field).ok())
-                        .flatten()
-                        .flatten(),
+                        .parse(default_expr)
+                        .ok()
+                        .filter(|expr| {
+                            is_stable_default_literal(expr, &DataType::from(field.data_type()))
+                        })
+                        .and_then(|_| binder.get_scalar(field).ok()),
                     Err(_) => None,
                 }
+            } else {
+                Some(Scalar::default_value(&DataType::from(field.data_type())))
             };
             field_defaults.push(value.unwrap_or_else(|| {
                 skipped.extend(field.leaf_column_ids());
