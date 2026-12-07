@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Display;
 use std::hash::DefaultHasher;
@@ -87,7 +88,10 @@ use serde::Serialize;
 
 use super::index_common::index_columns_from_parquet_meta;
 use crate::Index;
+use crate::eliminate_cast::MAX_CONTAINS_CAST_REWRITE_LEN;
 use crate::eliminate_cast::cast_const;
+use crate::eliminate_cast::extract_contains_cast_like;
+use crate::eliminate_cast::reverse_cast_contains_scalars;
 use crate::filters::BinaryFuse32Builder;
 use crate::filters::BlockBloomFilterIndexVersion;
 use crate::filters::BlockFilter;
@@ -1228,11 +1232,11 @@ fn eq_bloom_scalar_for_column(
     scalar_type: &DataType,
     column_type: &DataType,
 ) -> Option<Scalar> {
-    if scalar_type == column_type {
-        return Some(scalar.clone());
-    }
     if scalar.is_null() || !Xor8Filter::supported_type(column_type) {
         return None;
+    }
+    if scalar_type.remove_nullable() == column_type.remove_nullable() {
+        return Some(scalar.clone());
     }
 
     // Keep the rewrite one-way: integer column = string constant. The reverse
@@ -1282,12 +1286,104 @@ where T: EqVisitor
             ..
         } = expr;
 
-        if id.name() != "eq" && id.name() != "like" {
+        if id.name() != "eq" && id.name() != "like" && id.name() != "contains" {
             return Self::visit_function_call(expr, self);
         }
         let mut result = ControlFlow::Continue(None);
 
-        if id.name() == "like" {
+        if id.name() == "contains" {
+            let const_array = match args.as_slice() {
+                [
+                    Expr::Constant(Constant {
+                        scalar: Scalar::Array(array_col),
+                        data_type: array_type,
+                        ..
+                    }),
+                    rhs,
+                ] => Some((array_col, array_type, rhs)),
+                [
+                    Expr::Cast(Cast {
+                        is_try: false,
+                        expr:
+                            deref!(Expr::Constant(Constant {
+                                scalar: Scalar::Array(array_col),
+                                data_type: array_type,
+                                ..
+                            })),
+                        dest_type,
+                        ..
+                    }),
+                    rhs,
+                ] if array_type.remove_nullable() == dest_type.remove_nullable() => {
+                    Some((array_col, array_type, rhs))
+                }
+                _ => None,
+            };
+            if let Some((array_col, array_type, rhs)) = const_array
+                && array_col.len() <= MAX_CONTAINS_CAST_REWRITE_LEN
+                && !matches!(array_col, Column::Nullable(nullable) if nullable.validity().null_count() > 0)
+            {
+                if let Expr::ColumnRef(ColumnRef {
+                    id: col_name,
+                    data_type: column_type,
+                    ..
+                }) = rhs
+                {
+                    if let DataType::Array(elem_ty) = array_type.remove_nullable()
+                        && Xor8Filter::supported_type(column_type)
+                    {
+                        let mut seen = HashSet::with_capacity(array_col.len());
+                        let mut scalars = Vec::with_capacity(array_col.len());
+                        let mut all_valid = true;
+                        for scalar_ref in array_col.iter() {
+                            if scalar_ref.is_null() {
+                                all_valid = false;
+                                break;
+                            }
+                            let elem_scalar = scalar_ref.to_owned();
+                            let Some(converted) =
+                                eq_bloom_scalar_for_column(&elem_scalar, &elem_ty, column_type)
+                            else {
+                                all_valid = false;
+                                break;
+                            };
+                            if seen.insert(converted.clone()) {
+                                scalars.push(converted);
+                            }
+                        }
+                        if all_valid {
+                            result = self.0.enter_contains_targets(
+                                *span,
+                                col_name,
+                                &scalars,
+                                column_type,
+                                return_type,
+                            )?;
+                        }
+                    }
+                } else if let Some((
+                    cast_expr,
+                    Expr::ColumnRef(ColumnRef {
+                        id: col_name,
+                        data_type: src_type,
+                        ..
+                    }),
+                    dest_type,
+                )) = extract_contains_cast_like(rhs)
+                {
+                    result = self.0.enter_contains_cast(
+                        *span,
+                        &cast_expr,
+                        col_name,
+                        src_type,
+                        dest_type,
+                        array_col,
+                        array_type,
+                        return_type,
+                    )?;
+                }
+            }
+        } else if id.name() == "like" {
             // patterns like `Column like <constant>`
             if let [
                 Expr::ColumnRef(ColumnRef {
@@ -1563,6 +1659,32 @@ trait EqVisitor {
     fn enter_cast(&mut self, _cast: &Expr<String>, _constant: &Constant, _: bool) -> ResultRewrite {
         Ok(ControlFlow::Continue(None))
     }
+
+    fn enter_contains_targets(
+        &mut self,
+        _span: Span,
+        _col_name: &str,
+        _scalars: &[Scalar],
+        _ty: &DataType,
+        _return_type: &DataType,
+    ) -> ResultRewrite {
+        Ok(ControlFlow::Continue(None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enter_contains_cast(
+        &mut self,
+        _span: Span,
+        _cast: &Cast<String>,
+        _col_name: &str,
+        _src_type: &DataType,
+        _dest_type: &DataType,
+        _array_col: &Column,
+        _array_type: &DataType,
+        _return_type: &DataType,
+    ) -> ResultRewrite {
+        Ok(ControlFlow::Continue(None))
+    }
 }
 
 struct RewriteVisitor<'a> {
@@ -1574,6 +1696,53 @@ struct RewriteVisitor<'a> {
     ngram_args: &'a [NgramArgs],
     column_stats: &'a StatisticsOfColumns,
     domains: &'a mut HashMap<String, Domain>,
+}
+
+impl RewriteVisitor<'_> {
+    fn rewrite_must_false_column(
+        &mut self,
+        span: Span,
+        col_name: &str,
+        is_map: bool,
+        return_type: &DataType,
+    ) -> ResultRewrite {
+        let new_col_name = format!("__bloom_column_{}_{}", col_name, self.new_col_id);
+        self.new_col_id += 1;
+
+        let bool_domain = Domain::Boolean(BooleanDomain {
+            has_false: true,
+            has_true: false,
+        });
+        let new_domain = if return_type.is_nullable() {
+            // generate `has_null` based on the `null_count` in column statistics. The value of
+            // a key of a map is also null in the maps without the key, which no statistics
+            // count.
+            let has_null = match self.data_schema.column_id_of(col_name) {
+                Ok(col_id) if !is_map => match self.column_stats.get(&col_id) {
+                    Some(stat) => stat.null_count > 0,
+                    None => true,
+                },
+                _ => true,
+            };
+            Domain::Nullable(NullableDomain {
+                has_null,
+                value: Some(Box::new(bool_domain)),
+            })
+        } else {
+            bool_domain
+        };
+        self.domains.insert(new_col_name.clone(), new_domain);
+
+        Ok(ControlFlow::Break(Some(
+            ColumnRef {
+                span,
+                id: new_col_name.clone(),
+                data_type: return_type.clone(),
+                display_name: new_col_name,
+            }
+            .into(),
+        )))
+    }
 }
 
 impl EqVisitor for RewriteVisitor<'_> {
@@ -1608,46 +1777,91 @@ impl EqVisitor for RewriteVisitor<'_> {
         if result != FilterEvalResult::MustFalse {
             return Ok(ControlFlow::Continue(None));
         }
-        let new_col_name = format!("__bloom_column_{}_{}", col_name, self.new_col_id);
-        self.new_col_id += 1;
+        let is_map = matches!(
+            table_field.data_type().remove_nullable(),
+            TableDataType::Map(_)
+        );
+        self.rewrite_must_false_column(span, col_name, is_map, return_type)
+    }
 
-        let bool_domain = Domain::Boolean(BooleanDomain {
-            has_false: true,
-            has_true: false,
-        });
-        let new_domain = if return_type.is_nullable() {
-            // generate `has_null` based on the `null_count` in column statistics. The value of
-            // a key of a map is also null in the maps without the key, which no statistics
-            // count.
-            let is_map = matches!(
-                table_field.data_type().remove_nullable(),
-                TableDataType::Map(_)
-            );
-            let has_null = match self.data_schema.column_id_of(col_name) {
-                Ok(col_id) if !is_map => match self.column_stats.get(&col_id) {
-                    Some(stat) => stat.null_count > 0,
-                    None => true,
-                },
-                _ => true,
-            };
-            Domain::Nullable(NullableDomain {
-                has_null,
-                value: Some(Box::new(bool_domain)),
-            })
-        } else {
-            bool_domain
-        };
-        self.domains.insert(new_col_name.clone(), new_domain);
-
-        Ok(ControlFlow::Break(Some(
-            ColumnRef {
-                span,
-                id: new_col_name.clone(),
-                data_type: return_type.clone(),
-                display_name: new_col_name,
+    fn enter_contains_targets(
+        &mut self,
+        span: Span,
+        col_name: &str,
+        scalars: &[Scalar],
+        ty: &DataType,
+        return_type: &DataType,
+    ) -> ResultRewrite {
+        let table_field = self.data_schema.field_with_name(col_name)?;
+        for scalar in scalars {
+            let mut result = FilterEvalResult::Uncertain;
+            for index in self.indexes {
+                result = index.find(
+                    table_field,
+                    scalar,
+                    ty,
+                    self.eq_scalar_map,
+                    self.like_scalar_map,
+                    self.ngram_args,
+                    false,
+                )?;
+                if result == FilterEvalResult::MustFalse {
+                    break;
+                }
             }
-            .into(),
-        )))
+            if result != FilterEvalResult::MustFalse {
+                return Ok(ControlFlow::Continue(None));
+            }
+        }
+        let is_map = matches!(
+            table_field.data_type().remove_nullable(),
+            TableDataType::Map(_)
+        );
+        self.rewrite_must_false_column(span, col_name, is_map, return_type)
+    }
+
+    fn enter_contains_cast(
+        &mut self,
+        span: Span,
+        cast: &Cast<String>,
+        col_name: &str,
+        src_type: &DataType,
+        dest_type: &DataType,
+        array_col: &Column,
+        array_type: &DataType,
+        return_type: &DataType,
+    ) -> ResultRewrite {
+        if !Xor8Filter::supported_type(src_type)
+            || !classify_conversion(src_type, dest_type).is_lossless_injective()
+        {
+            return Ok(ControlFlow::Break(None));
+        }
+
+        // Check domain for possible overflow/throw on cast.
+        if ConstantFolder::<String>::fold_with_domain(
+            Cow::Owned(Expr::Cast(cast.clone())),
+            self.domains,
+            &FunctionContext::default(),
+            &BUILTIN_FUNCTIONS,
+        )
+        .1
+        .is_none()
+        {
+            return Ok(ControlFlow::Break(None));
+        }
+
+        let Some(scalars) = reverse_cast_contains_scalars(
+            &FunctionContext::default(),
+            &BUILTIN_FUNCTIONS,
+            array_col,
+            array_type,
+            src_type,
+            dest_type,
+        ) else {
+            return Ok(ControlFlow::Break(None));
+        };
+
+        self.enter_contains_targets(span, col_name, &scalars, src_type, return_type)
     }
 
     fn enter_cast(
@@ -1826,12 +2040,80 @@ impl EqVisitor for ShortListVisitor {
             };
 
             if !s.is_null() {
-                self.bloom_founds.push(field.to_owned());
+                if !self
+                    .bloom_founds
+                    .iter()
+                    .any(|f| f.column_id() == field.column_id())
+                {
+                    self.bloom_founds.push(field.to_owned());
+                }
                 self.bloom_scalars.push((i, s, src_type.to_owned()));
             }
         }
 
         Ok(ControlFlow::Break(None))
+    }
+
+    fn enter_contains_targets(
+        &mut self,
+        _: Span,
+        col_name: &str,
+        scalars: &[Scalar],
+        ty: &DataType,
+        _: &DataType,
+    ) -> ResultRewrite {
+        if scalars.is_empty() || !Xor8Filter::supported_type(ty) {
+            return Ok(ControlFlow::Break(None));
+        }
+        if let Some((i, v)) = Self::found_field(&self.bloom_fields, col_name) {
+            let mut added = false;
+            for scalar in scalars {
+                if !scalar.is_null() {
+                    self.bloom_scalars
+                        .push((i, scalar.clone(), ty.remove_nullable()));
+                    added = true;
+                }
+            }
+            if added
+                && !self
+                    .bloom_founds
+                    .iter()
+                    .any(|f| f.column_id() == v.column_id())
+            {
+                self.bloom_founds.push(v.clone());
+            }
+        }
+        Ok(ControlFlow::Break(None))
+    }
+
+    fn enter_contains_cast(
+        &mut self,
+        span: Span,
+        _cast: &Cast<String>,
+        col_name: &str,
+        src_type: &DataType,
+        dest_type: &DataType,
+        array_col: &Column,
+        array_type: &DataType,
+        return_type: &DataType,
+    ) -> ResultRewrite {
+        if !Xor8Filter::supported_type(src_type)
+            || !classify_conversion(src_type, dest_type).is_lossless_injective()
+            || Self::found_field(&self.bloom_fields, col_name).is_none()
+        {
+            return Ok(ControlFlow::Break(None));
+        }
+        let Some(scalars) = reverse_cast_contains_scalars(
+            &FunctionContext::default(),
+            &BUILTIN_FUNCTIONS,
+            array_col,
+            array_type,
+            src_type,
+            dest_type,
+        ) else {
+            return Ok(ControlFlow::Break(None));
+        };
+        self.enter_contains_targets(span, col_name, &scalars, src_type, return_type)
     }
 }
 

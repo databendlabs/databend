@@ -34,6 +34,7 @@ use crate::optimizer::optimizers::operator::filter::check_float_range;
 use crate::optimizer::optimizers::operator::filter::check_int_range;
 use crate::optimizer::optimizers::operator::filter::check_uint_range;
 use crate::optimizer::optimizers::operator::filter::remove_trivial_type_cast;
+use crate::optimizer::optimizers::operator::filter::rewrite_contains_cast_in_expr;
 use crate::plans::ComparisonOp;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
@@ -73,8 +74,9 @@ impl<'a> InferFilterOptimizer<'a> {
 
     pub fn optimize(&mut self, predicates: Vec<ScalarExpr>) -> Result<Vec<ScalarExpr>> {
         let mut predicates = predicates;
-        // Remove trivial type cast.
+        // Remove trivial type cast and lossless casts inside `contains(const_array, CAST(expr))`.
         for predicate in predicates.iter_mut() {
+            rewrite_contains_cast_in_expr(predicate)?;
             if let ScalarExpr::FunctionCall(func) = predicate {
                 if ComparisonOp::try_from_func_name(&func.func_name).is_some() {
                     let (left, right) = remove_trivial_type_cast(
@@ -1729,5 +1731,166 @@ mod tests {
         let mut constraints = ExprConstraints::default();
         assert!(constraints.add(predicate(ComparisonOp::Equal, five)));
         assert!(!constraints.add(predicate(ComparisonOp::NotEqual, five_different_scale)));
+    }
+
+    #[test]
+    fn test_infer_filter_rewrites_contains_cast_to_native_type() {
+        use databend_common_expression::FromData;
+        use databend_common_expression::types::StringType;
+
+        let make_str_arr = |vals: Vec<&str>| -> ScalarExpr {
+            ScalarExpr::TypedConstantExpr(
+                ConstantExpr {
+                    span: None,
+                    value: Scalar::Array(StringType::from_data(vals)),
+                },
+                DataType::Array(Box::new(DataType::String)),
+            )
+        };
+
+        let make_contains = |arr: ScalarExpr, rhs: ScalarExpr| -> ScalarExpr {
+            let ret_ty = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&arr, &rhs]);
+            FunctionCall {
+                span: None,
+                params: vec![],
+                arguments: vec![arr, rhs],
+                func_name: "contains".to_string(),
+                return_type: Box::new(ret_ty),
+            }
+            .into()
+        };
+
+        // 1. Int64 CAST AS STRING with mixed valid + invalid/non-canonical strings.
+        let int_col = column(0, DataType::Number(NumberDataType::Int64));
+        let cast_int: ScalarExpr = CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(int_col.clone()),
+            target_type: Box::new(DataType::String),
+        }
+        .into();
+        let pred = make_contains(
+            make_str_arr(vec![
+                "3000000001",
+                "2000000002",
+                "abc",
+                "0123",
+                "2000000002",
+            ]),
+            cast_int,
+        );
+
+        let optimized = InferFilterOptimizer::new(None)
+            .optimize(vec![pred])
+            .unwrap();
+        assert_eq!(optimized.len(), 1);
+        match &optimized[0] {
+            ScalarExpr::FunctionCall(call) => {
+                assert_eq!(call.func_name, "contains");
+                assert_eq!(call.arguments[1], int_col);
+                match &call.arguments[0] {
+                    ScalarExpr::TypedConstantExpr(
+                        ConstantExpr {
+                            value: Scalar::Array(arr),
+                            ..
+                        },
+                        ty,
+                    ) => {
+                        assert_eq!(
+                            ty,
+                            &DataType::Array(Box::new(DataType::Number(NumberDataType::Int64)))
+                        );
+                        assert_eq!(arr.len(), 2);
+                    }
+                    other => panic!("expected typed Int64 array constant, got {other:?}"),
+                }
+            }
+            other => panic!("expected contains FunctionCall, got {other:?}"),
+        }
+
+        // 2. Non-nullable Int64 with all invalid strings -> folds directly to Constant(false).
+        let cast_int2: ScalarExpr = CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(int_col),
+            target_type: Box::new(DataType::String),
+        }
+        .into();
+        let pred_impossible = make_contains(make_str_arr(vec!["abc", "0123"]), cast_int2);
+        let optimized = InferFilterOptimizer::new(None)
+            .optimize(vec![pred_impossible])
+            .unwrap();
+        assert_eq!(optimized.len(), 1);
+        assert!(matches!(
+            &optimized[0],
+            ScalarExpr::ConstantExpr(ConstantExpr {
+                value: Scalar::Boolean(false),
+                ..
+            })
+        ));
+
+        // 3. Decimal(38, 0) CAST AS STRING -> rewritten to native Decimal(38, 0) array.
+        let dec_ty = DataType::Decimal(DecimalSize::new(38, 0).unwrap());
+        let dec_col = column(1, dec_ty.clone());
+        let cast_dec: ScalarExpr = CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(dec_col.clone()),
+            target_type: Box::new(DataType::String),
+        }
+        .into();
+        let pred_dec = make_contains(make_str_arr(vec!["3000000001", "2000000002"]), cast_dec);
+        let optimized = InferFilterOptimizer::new(None)
+            .optimize(vec![pred_dec])
+            .unwrap();
+        assert_eq!(optimized.len(), 1);
+        match &optimized[0] {
+            ScalarExpr::FunctionCall(call) => {
+                assert_eq!(call.func_name, "contains");
+                assert_eq!(call.arguments[1], dec_col);
+                match &call.arguments[0] {
+                    ScalarExpr::TypedConstantExpr(
+                        ConstantExpr {
+                            value: Scalar::Array(arr),
+                            ..
+                        },
+                        ty,
+                    ) => {
+                        assert_eq!(ty, &DataType::Array(Box::new(dec_ty)));
+                        assert_eq!(arr.len(), 2);
+                    }
+                    other => panic!("expected typed Decimal array constant, got {other:?}"),
+                }
+            }
+            other => panic!("expected contains FunctionCall, got {other:?}"),
+        }
+
+        // 4. Array with NULL element must NOT be rewritten (preserves contains([..., NULL], NULL) = true).
+        let int_null_col = column(2, DataType::Number(NumberDataType::Int64).wrap_nullable());
+        let cast_int_null: ScalarExpr = CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(int_null_col),
+            target_type: Box::new(DataType::String.wrap_nullable()),
+        }
+        .into();
+        let arr_with_null = ScalarExpr::TypedConstantExpr(
+            ConstantExpr {
+                span: None,
+                value: Scalar::Array(StringType::from_opt_data(vec![Some("100"), None])),
+            },
+            DataType::Array(Box::new(DataType::String.wrap_nullable())),
+        );
+        let pred_null_elem = make_contains(arr_with_null, cast_int_null.clone());
+        let optimized = InferFilterOptimizer::new(None)
+            .optimize(vec![pred_null_elem])
+            .unwrap();
+        assert_eq!(optimized.len(), 1);
+        match &optimized[0] {
+            ScalarExpr::FunctionCall(call) => {
+                assert_eq!(call.arguments[1], cast_int_null);
+            }
+            other => panic!("expected untouched contains call, got {other:?}"),
+        }
     }
 }

@@ -1193,3 +1193,543 @@ fn ngram_args(schema: &TableSchema, cols: &[FieldIndex]) -> Vec<NgramArgs> {
     }
     ngram_args
 }
+
+fn eval_bloom_expr_result(
+    block: &DataBlock,
+    schema: Arc<TableSchema>,
+    expr: Expr<String>,
+) -> FilterEvalResult {
+    let func_ctx = FunctionContext::default();
+    let cols: Vec<usize> = (0..schema.num_fields()).collect();
+    let bloom_columns = bloom_columns_map(&schema, &cols);
+
+    let result =
+        BloomIndex::filter_index_field(&expr, bloom_columns.values().cloned().collect(), vec![])
+            .unwrap();
+    let mut eq_scalar_map = HashMap::<Scalar, u64>::new();
+    for (_, scalar, ty) in result.bloom_scalars.into_iter() {
+        eq_scalar_map.entry(scalar).or_insert_with_key(|scalar| {
+            BloomIndex::calculate_scalar_digest(&func_ctx, scalar, &ty).unwrap()
+        });
+    }
+
+    let mut builder = BloomIndexBuilder::create(
+        func_ctx.clone(),
+        BloomIndexType::default(),
+        bloom_columns.clone(),
+        &[],
+    )
+    .unwrap();
+    builder.add_block(block).unwrap();
+    let index = builder.finalize().unwrap().unwrap();
+
+    let column_stats = block
+        .columns()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            let field = bloom_columns.get(&i)?;
+            let column = entry.as_column().unwrap();
+            let (min, max) = column.domain().to_minmax();
+            let null_count = match column {
+                databend_common_expression::Column::Nullable(n) => n.validity().null_count() as u64,
+                _ => 0,
+            };
+            Some((field.column_id, ColumnStatistics {
+                min,
+                max,
+                null_count,
+                in_memory_size: 0,
+                distinct_of_values: None,
+            }))
+        })
+        .collect();
+
+    index
+        .apply(
+            expr,
+            &eq_scalar_map,
+            &HashMap::new(),
+            &[],
+            &column_stats,
+            schema,
+        )
+        .unwrap()
+}
+
+#[test]
+fn test_bloom_filter_contains_direct_column() {
+    use databend_common_expression::types::Int64Type;
+
+    let schema = Arc::new(TableSchema::new(vec![
+        TableField::new("region", TableDataType::String),
+        TableField::new("cust_id", TableDataType::Number(NumberDataType::Int64)),
+    ]));
+    let block = DataBlock::new_from_columns(vec![
+        StringType::from_data(vec!["US", "EU", "US"]),
+        Int64Type::from_data(vec![100_i64, 200, 300]),
+    ]);
+
+    let make_contains = |ids: Vec<i64>| {
+        let arr = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Array(Int64Type::from_data(ids)),
+            data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
+        });
+        let col = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "cust_id".to_string(),
+            data_type: DataType::Number(NumberDataType::Int64),
+            display_name: "cust_id".to_string(),
+        });
+        check_function(None, "contains", &[], vec![arr, col], &BUILTIN_FUNCTIONS).unwrap()
+    };
+
+    // ShortListVisitor deduplicates bloom_fields and collects all distinct target scalars.
+    let miss_expr = make_contains(vec![1001, 2002, 3003, 2002]);
+    let shortlist =
+        BloomIndex::filter_index_field(&miss_expr, schema.fields().to_vec(), vec![]).unwrap();
+    assert_eq!(shortlist.bloom_fields.len(), 1);
+    assert_eq!(shortlist.bloom_fields[0].name(), "cust_id");
+    assert_eq!(shortlist.bloom_scalars.len(), 3);
+
+    // All values absent -> MustFalse.
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema.clone(), miss_expr),
+        FilterEvalResult::MustFalse
+    );
+    // One value present (200) -> Uncertain (must keep block).
+    let hit_expr = make_contains(vec![1001, 200, 3003]);
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema.clone(), hit_expr),
+        FilterEvalResult::Uncertain
+    );
+
+    // Combined with `region = 'US' AND contains(...)`: still prunes when cust_id misses.
+    let region_eq = check_function(
+        None,
+        "eq",
+        &[],
+        vec![
+            Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: "region".to_string(),
+                data_type: DataType::String,
+                display_name: "region".to_string(),
+            }),
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::String("US".to_string()),
+                data_type: DataType::String,
+            }),
+        ],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    let and_miss = check_function(
+        None,
+        "and_filters",
+        &[],
+        vec![region_eq, make_contains(vec![9999, 8888])],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema, and_miss),
+        FilterEvalResult::MustFalse
+    );
+}
+
+#[test]
+fn test_bloom_filter_contains_cast_int64_to_string() {
+    use databend_common_expression::expr::Cast;
+    use databend_common_expression::types::Int64Type;
+
+    let func_ctx = FunctionContext::default();
+    let schema = Arc::new(TableSchema::new(vec![
+        TableField::new("cust_id", TableDataType::Number(NumberDataType::Int64)),
+        TableField::new(
+            "cust_id_null",
+            TableDataType::Number(NumberDataType::Int64).wrap_nullable(),
+        ),
+    ]));
+    let block = DataBlock::new_from_columns(vec![
+        Int64Type::from_data(vec![111_i64, 2000000002, 333]),
+        Int64Type::from_data_with_validity(vec![111_i64, 2000000002, 0], vec![true, true, false]),
+    ]);
+
+    // Build `contains(split(csv, ','), CAST(col AS STRING))` and constant-fold `split`.
+    let make_csv_contains = |csv: &str, col_name: &str, nullable: bool, use_to_string: bool| {
+        let split = check_function(
+            None,
+            "split",
+            &[],
+            vec![
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::String(csv.to_string()),
+                    data_type: DataType::String,
+                }),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::String(",".to_string()),
+                    data_type: DataType::String,
+                }),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let col_ty = if nullable {
+            DataType::Number(NumberDataType::Int64).wrap_nullable()
+        } else {
+            DataType::Number(NumberDataType::Int64)
+        };
+        let col = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: col_name.to_string(),
+            data_type: col_ty,
+            display_name: col_name.to_string(),
+        });
+        let rhs = if use_to_string {
+            check_function(None, "to_string", &[], vec![col], &BUILTIN_FUNCTIONS).unwrap()
+        } else {
+            let dest_ty = if nullable {
+                DataType::String.wrap_nullable()
+            } else {
+                DataType::String
+            };
+            Expr::Cast(Cast {
+                span: None,
+                is_try: false,
+                expr: Box::new(col),
+                dest_type: dest_ty,
+            })
+        };
+        let contains =
+            check_function(None, "contains", &[], vec![split, rhs], &BUILTIN_FUNCTIONS).unwrap();
+        let expr = if nullable {
+            check_function(None, "is_true", &[], vec![contains], &BUILTIN_FUNCTIONS).unwrap()
+        } else {
+            contains
+        };
+        ConstantFolder::fold(std::borrow::Cow::Owned(expr), &func_ctx, &BUILTIN_FUNCTIONS)
+            .0
+            .into_owned()
+    };
+
+    for (col_name, nullable) in [("cust_id", false), ("cust_id_null", true)] {
+        for use_to_string in [false, true] {
+            let miss = make_csv_contains(
+                "3000000001,2500000003,999999999",
+                col_name,
+                nullable,
+                use_to_string,
+            );
+            assert_eq!(
+                eval_bloom_expr_result(&block, schema.clone(), miss),
+                FilterEvalResult::MustFalse,
+                "expected MustFalse for col={col_name}, to_string={use_to_string}"
+            );
+
+            let hit = make_csv_contains(
+                "3000000001,2000000002,2500000003",
+                col_name,
+                nullable,
+                use_to_string,
+            );
+            assert_eq!(
+                eval_bloom_expr_result(&block, schema.clone(), hit),
+                FilterEvalResult::Uncertain,
+                "expected Uncertain for col={col_name}, to_string={use_to_string}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_bloom_filter_contains_edge_cases() {
+    use databend_common_expression::expr::Cast;
+    use databend_common_expression::types::Int64Type;
+
+    let schema = Arc::new(TableSchema::new(vec![
+        TableField::new("cust_id", TableDataType::Number(NumberDataType::Int64)),
+        TableField::new(
+            "cust_id_null",
+            TableDataType::Number(NumberDataType::Int64).wrap_nullable(),
+        ),
+    ]));
+    let block = DataBlock::new_from_columns(vec![
+        Int64Type::from_data(vec![123_i64, 456, 789]),
+        Int64Type::from_data_with_validity(vec![123_i64, 456, 0], vec![true, true, false]),
+    ]);
+
+    let col = Expr::ColumnRef(ColumnRef {
+        span: None,
+        id: "cust_id".to_string(),
+        data_type: DataType::Number(NumberDataType::Int64),
+        display_name: "cust_id".to_string(),
+    });
+    let cast_col = Expr::Cast(Cast {
+        span: None,
+        is_try: false,
+        expr: Box::new(col.clone()),
+        dest_type: DataType::String,
+    });
+
+    // Non-numeric / non-canonical strings ('0123' != '123', '+456' != '456', 'abc') cannot match any Int64.
+    let impossible_arr = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(StringType::from_data(vec![
+            "abc",
+            "0123",
+            "+456",
+            "999999999999999999999",
+        ])),
+        data_type: DataType::Array(Box::new(DataType::String)),
+    });
+    let impossible = check_function(
+        None,
+        "contains",
+        &[],
+        vec![impossible_arr, cast_col.clone()],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema.clone(), impossible),
+        FilterEvalResult::MustFalse
+    );
+
+    // Mixed invalid + valid absent string -> MustFalse.
+    let mixed_miss_arr = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(StringType::from_data(vec!["abc", "0123", "9999"])),
+        data_type: DataType::Array(Box::new(DataType::String)),
+    });
+    let mixed_miss = check_function(
+        None,
+        "contains",
+        &[],
+        vec![mixed_miss_arr, cast_col.clone()],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema.clone(), mixed_miss),
+        FilterEvalResult::MustFalse
+    );
+
+    // Mixed invalid + valid present string ('456') -> Uncertain.
+    let mixed_hit_arr = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(StringType::from_data(vec!["abc", "0123", "456"])),
+        data_type: DataType::Array(Box::new(DataType::String)),
+    });
+    let mixed_hit = check_function(
+        None,
+        "contains",
+        &[],
+        vec![mixed_hit_arr, cast_col],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema.clone(), mixed_hit),
+        FilterEvalResult::Uncertain
+    );
+
+    // Empty array -> MustFalse.
+    let empty_arr = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(Int64Type::from_data(Vec::<i64>::new())),
+        data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
+    });
+    let empty_expr = check_function(
+        None,
+        "contains",
+        &[],
+        vec![empty_arr, col.clone()],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema.clone(), empty_expr),
+        FilterEvalResult::MustFalse
+    );
+
+    // Array containing NULL element with nullable column MUST NOT prune (contains([999, NULL], NULL) is true).
+    let arr_with_null = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(Int64Type::from_data_with_validity(vec![999_i64, 0], vec![
+            true, false,
+        ])),
+        data_type: DataType::Array(Box::new(
+            DataType::Number(NumberDataType::Int64).wrap_nullable(),
+        )),
+    });
+    let col_null = Expr::ColumnRef(ColumnRef {
+        span: None,
+        id: "cust_id_null".to_string(),
+        data_type: DataType::Number(NumberDataType::Int64).wrap_nullable(),
+        display_name: "cust_id_null".to_string(),
+    });
+    let contains_null = check_function(
+        None,
+        "contains",
+        &[],
+        vec![arr_with_null, col_null],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema.clone(), contains_null),
+        FilterEvalResult::Uncertain
+    );
+
+    // Negated `NOT contains([999, 888], cust_id)` on block [123, 456, 789] MUST NOT prune (evaluates to true!).
+    let miss_arr = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(Int64Type::from_data(vec![999_i64, 888])),
+        data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
+    });
+    let contains_miss = check_function(
+        None,
+        "contains",
+        &[],
+        vec![miss_arr, col],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    let not_contains =
+        check_function(None, "not", &[], vec![contains_miss], &BUILTIN_FUNCTIONS).unwrap();
+    assert_eq!(
+        eval_bloom_expr_result(&block, schema, not_contains),
+        FilterEvalResult::Uncertain
+    );
+}
+
+#[test]
+fn test_bloom_filter_contains_nullable_column_with_non_null_array() {
+    use databend_common_expression::types::Int64Type;
+
+    let func_ctx = FunctionContext::default();
+    let schema = Arc::new(TableSchema::new(vec![
+        TableField::new("region", TableDataType::String.wrap_nullable()),
+        TableField::new(
+            "cust_id",
+            TableDataType::Number(NumberDataType::Int64).wrap_nullable(),
+        ),
+    ]));
+
+    // Test both blocks with NULLs and blocks with 0 NULLs (real SQL nullable columns).
+    let block_with_nulls = DataBlock::new_from_columns(vec![
+        StringType::from_opt_data(vec![Some("US"), Some("EU"), None]),
+        Int64Type::from_data_with_validity(vec![100_i64, 200, 0], vec![true, true, false]),
+    ]);
+    let block_no_nulls = DataBlock::new_from_columns(vec![
+        StringType::from_opt_data(vec![Some("US"), Some("EU"), Some("US")]),
+        Int64Type::from_data_with_validity(vec![100_i64, 200, 300], vec![true, true, true]),
+    ]);
+
+    let make_expr = |ids: Vec<i64>| {
+        // Non-nullable Array(Int64) constant vs Nullable(Int64) column, folded just like SQL scan filters.
+        let arr = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Array(Int64Type::from_data(ids)),
+            data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
+        });
+        let col = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "cust_id".to_string(),
+            data_type: DataType::Number(NumberDataType::Int64).wrap_nullable(),
+            display_name: "cust_id".to_string(),
+        });
+        let contains =
+            check_function(None, "contains", &[], vec![arr, col], &BUILTIN_FUNCTIONS).unwrap();
+        let region_eq = check_function(
+            None,
+            "eq",
+            &[],
+            vec![
+                Expr::ColumnRef(ColumnRef {
+                    span: None,
+                    id: "region".to_string(),
+                    data_type: DataType::String.wrap_nullable(),
+                    display_name: "region".to_string(),
+                }),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::String("US".to_string()),
+                    data_type: DataType::String,
+                }),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let and_expr = check_function(
+            None,
+            "and_filters",
+            &[],
+            vec![region_eq, contains],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        ConstantFolder::fold(
+            std::borrow::Cow::Owned(and_expr),
+            &func_ctx,
+            &BUILTIN_FUNCTIONS,
+        )
+        .0
+        .into_owned()
+    };
+
+    let miss_expr = make_expr(vec![1008883, 2009994, 3001115]);
+    // Verify ShortListVisitor finds BOTH `region` and `cust_id` (deduplicated) and all 3 Int64 scalars!
+    let shortlist =
+        BloomIndex::filter_index_field(&miss_expr, schema.fields().to_vec(), vec![]).unwrap();
+    assert_eq!(shortlist.bloom_fields.len(), 2);
+    assert!(shortlist.bloom_fields.iter().any(|f| f.name() == "cust_id"));
+    assert_eq!(shortlist.bloom_scalars.len(), 4); // "US" + 3 Int64 IDs
+
+    for block in [&block_with_nulls, &block_no_nulls] {
+        assert_eq!(
+            eval_bloom_expr_result(block, schema.clone(), miss_expr.clone()),
+            FilterEvalResult::MustFalse
+        );
+        let hit_expr = make_expr(vec![1008883, 200, 3001115]);
+        assert_eq!(
+            eval_bloom_expr_result(block, schema.clone(), hit_expr),
+            FilterEvalResult::Uncertain
+        );
+    }
+
+    // Standalone `is_true(contains([1008883, 2009994], cust_id))` (no `and_filters`).
+    let standalone_miss = {
+        let arr = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Array(Int64Type::from_data(vec![1008883_i64, 2009994])),
+            data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
+        });
+        let col = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "cust_id".to_string(),
+            data_type: DataType::Number(NumberDataType::Int64).wrap_nullable(),
+            display_name: "cust_id".to_string(),
+        });
+        let contains =
+            check_function(None, "contains", &[], vec![arr, col], &BUILTIN_FUNCTIONS).unwrap();
+        let expr =
+            check_function(None, "is_true", &[], vec![contains], &BUILTIN_FUNCTIONS).unwrap();
+        ConstantFolder::fold(std::borrow::Cow::Owned(expr), &func_ctx, &BUILTIN_FUNCTIONS)
+            .0
+            .into_owned()
+    };
+    assert_eq!(
+        eval_bloom_expr_result(&block_with_nulls, schema.clone(), standalone_miss.clone()),
+        FilterEvalResult::MustFalse
+    );
+    assert_eq!(
+        eval_bloom_expr_result(&block_no_nulls, schema, standalone_miss),
+        FilterEvalResult::MustFalse
+    );
+}

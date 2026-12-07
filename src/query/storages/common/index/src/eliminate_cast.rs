@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use databend_common_ast::Span;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ConstantFolder;
 use databend_common_expression::Domain;
 use databend_common_expression::ExprVisitor;
@@ -144,6 +146,12 @@ impl ExprVisitor<String> for RewriteVisitor<'_> {
             if result.is_some() {
                 return Ok(result);
             }
+        } else if call.id.name() == "contains" {
+            if let [Expr::Constant(array_const), rhs] = call.args.as_slice() {
+                if let Some(rewritten) = self.try_rewrite_contains(call, array_const, rhs)? {
+                    return Ok(Some(rewritten));
+                }
+            }
         }
         match Self::visit_function_call(call, self)? {
             Some(Expr::FunctionCall(func)) => {
@@ -221,27 +229,80 @@ impl RewriteVisitor<'_> {
         }
     }
 
-    /// Whether `CAST(value AS dest_type) = constant` holds.
-    fn cast_equals(&self, dest_type: &DataType, value: &Constant, constant: &Constant) -> bool {
-        let cast = Cast {
-            span: None,
-            is_try: false,
-            expr: Box::new(value.clone().into()),
-            dest_type: dest_type.clone(),
+    fn try_rewrite_contains(
+        &self,
+        call: &FunctionCall<String>,
+        array_const: &Constant,
+        rhs: &Expr<String>,
+    ) -> RewriteResult {
+        let Scalar::Array(array_col) = &array_const.scalar else {
+            return Ok(None);
         };
-        let Ok(eq) = check_function::<String>(
-            None,
-            "eq",
+        let Some((cast_expr, inner_expr, dest_type)) = extract_contains_cast_like(rhs) else {
+            return Ok(None);
+        };
+        if !self.check_no_throw(&cast_expr) {
+            return Ok(None);
+        }
+        let src_type = inner_expr.data_type();
+        let Some(scalars) = reverse_cast_contains_scalars(
+            self.func_ctx,
+            self.fn_registry,
+            array_col,
+            &array_const.data_type,
+            src_type,
+            dest_type,
+        ) else {
+            return Ok(None);
+        };
+
+        let src_elem_ty = src_type.remove_nullable();
+        let mut builder = ColumnBuilder::with_capacity(&src_elem_ty, scalars.len());
+        for scalar in &scalars {
+            builder.push(scalar.as_ref());
+        }
+        let new_array = Constant {
+            span: array_const.span,
+            scalar: Scalar::Array(builder.build()),
+            data_type: DataType::Array(Box::new(src_elem_ty)),
+        };
+
+        let Ok(func_expr) = check_function(
+            call.span,
+            "contains",
             &[],
-            vec![cast.into(), constant.clone().into()],
+            vec![new_array.into(), inner_expr.clone()],
             self.fn_registry,
         ) else {
-            return false;
+            return Ok(None);
         };
-        matches!(
-            FoldRules::eval_constant(self.func_ctx, self.fn_registry, &eq),
-            Some(Scalar::Boolean(true))
-        )
+        if func_expr.data_type() != &call.return_type {
+            return Ok(None);
+        }
+
+        // If inner_expr is itself a nested cast, try eliminating it as well.
+        if let Expr::FunctionCall(ref inner_call) = func_expr
+            && let [Expr::Constant(inner_arr), inner_rhs] = inner_call.args.as_slice()
+            && let Some(nested) = self.try_rewrite_contains(inner_call, inner_arr, inner_rhs)?
+        {
+            return Ok(Some(nested));
+        }
+
+        Ok(Some(
+            ConstantFolder::fold_with_domain(
+                Cow::Owned(func_expr),
+                &self.input_domains,
+                self.func_ctx,
+                self.fn_registry,
+            )
+            .0
+            .into_owned(),
+        ))
+    }
+
+    /// Whether `CAST(value AS dest_type) = constant` holds.
+    fn cast_equals(&self, dest_type: &DataType, value: &Constant, constant: &Constant) -> bool {
+        cast_equals_with_ctx(self.func_ctx, self.fn_registry, dest_type, value, constant)
     }
 
     fn try_rewrite_integer_column_string_constant(
@@ -363,7 +424,9 @@ pub(super) fn has_rewrite_candidates(func_ctx: &FunctionContext, expr: &Expr<Str
     while let Some(expr) = stack.pop() {
         match expr {
             Expr::FunctionCall(call) => {
-                if call.id.name() == "eq" && is_rewrite_candidate_eq(func_ctx, call) {
+                if (call.id.name() == "eq" && is_rewrite_candidate_eq(func_ctx, call))
+                    || (call.id.name() == "contains" && is_rewrite_candidate_contains(call))
+                {
                     return true;
                 }
                 stack.extend(call.args.iter());
@@ -449,4 +512,161 @@ pub fn eliminate_cast(
     };
 
     visit_expr(expr, &mut visitor).unwrap()
+}
+
+pub(super) const MAX_CONTAINS_CAST_REWRITE_LEN: usize = 4096;
+
+pub(super) fn cast_equals_with_ctx(
+    func_ctx: &FunctionContext,
+    fn_registry: &FunctionRegistry,
+    dest_type: &DataType,
+    value: &Constant,
+    constant: &Constant,
+) -> bool {
+    let cast = Cast {
+        span: None,
+        is_try: false,
+        expr: Box::new(value.clone().into()),
+        dest_type: dest_type.clone(),
+    };
+    let Ok(eq) = check_function::<String>(
+        None,
+        "eq",
+        &[],
+        vec![cast.into(), constant.clone().into()],
+        fn_registry,
+    ) else {
+        return false;
+    };
+    matches!(
+        FoldRules::eval_constant(func_ctx, fn_registry, &eq),
+        Some(Scalar::Boolean(true))
+    )
+}
+
+pub(super) fn extract_contains_cast_like(
+    expr: &Expr<String>,
+) -> Option<(Cast<String>, &Expr<String>, &DataType)> {
+    match expr {
+        Expr::Cast(cast) if !cast.is_try => Some((cast.clone(), &cast.expr, &cast.dest_type)),
+        Expr::FunctionCall(func)
+            if func.id.name().starts_with("to_")
+                && func.args.len() == 1
+                && expr.contains_column_ref() =>
+        {
+            let cast = Cast {
+                span: func.span,
+                is_try: false,
+                expr: Box::new(func.args[0].clone()),
+                dest_type: func.return_type.clone(),
+            };
+            Some((cast, &func.args[0], &func.return_type))
+        }
+        _ => None,
+    }
+}
+
+fn is_rewrite_candidate_contains(call: &FunctionCall<String>) -> bool {
+    let [
+        Expr::Constant(Constant {
+            scalar: Scalar::Array(array_col),
+            data_type: array_type,
+            ..
+        }),
+        rhs,
+    ] = call.args.as_slice()
+    else {
+        return false;
+    };
+    if array_col.len() > MAX_CONTAINS_CAST_REWRITE_LEN {
+        return false;
+    }
+    if !matches!(array_type.remove_nullable(), DataType::Array(_)) {
+        return false;
+    }
+    let Some((_, inner_expr, dest_type)) = extract_contains_cast_like(rhs) else {
+        return false;
+    };
+    let src_type = inner_expr.data_type();
+    src_type.remove_nullable() != dest_type.remove_nullable()
+        && !matches!(src_type.remove_nullable(), DataType::Number(n) if n.is_float())
+        && classify_conversion(src_type, dest_type).is_lossless_injective()
+}
+
+/// Reverse-cast every element of a constant array in `contains(const_array, CAST(expr AS dest_type))`
+/// back to `src_type.remove_nullable()`, keeping only elements that round-trip cleanly.
+///
+/// Returns `None` if the rewrite is not applicable or not provably sound (e.g. array contains NULL,
+/// array exceeds size cap, conversion is not lossless-injective, or source is float where `-0.0`/NaN
+/// string representations diverge from numeric equality).
+pub(super) fn reverse_cast_contains_scalars(
+    func_ctx: &FunctionContext,
+    fn_registry: &FunctionRegistry,
+    array_col: &Column,
+    array_type: &DataType,
+    src_type: &DataType,
+    dest_type: &DataType,
+) -> Option<Vec<Scalar>> {
+    if array_col.len() > MAX_CONTAINS_CAST_REWRITE_LEN {
+        return None;
+    }
+    let src_inner = src_type.remove_nullable();
+    let dest_inner = dest_type.remove_nullable();
+    if src_inner == dest_inner {
+        return None;
+    }
+    // Exclude floats: `-0.0::String == "-0"` while `-0.0 == 0.0`, and `NaN` string equality
+    // differs from float equality.
+    if matches!(src_inner, DataType::Number(n) if n.is_float()) {
+        return None;
+    }
+    if !classify_conversion(src_type, dest_type).is_lossless_injective() {
+        return None;
+    }
+    let DataType::Array(elem_ty) = array_type.remove_nullable() else {
+        return None;
+    };
+    if elem_ty.remove_nullable() != dest_inner {
+        return None;
+    }
+    if let Column::Nullable(nullable) = array_col
+        && nullable.validity().null_count() > 0
+    {
+        return None;
+    }
+
+    let mut seen = HashSet::with_capacity(array_col.len());
+    let mut scalars = Vec::with_capacity(array_col.len());
+    for scalar_ref in array_col.iter() {
+        if scalar_ref.is_null() {
+            return None;
+        }
+        let elem_const = Constant {
+            span: None,
+            scalar: scalar_ref.to_owned(),
+            data_type: dest_inner.clone(),
+        };
+        let Some(converted) = cast_const(func_ctx, src_inner.clone(), elem_const.clone()) else {
+            continue;
+        };
+        if converted.is_null() {
+            continue;
+        }
+        let converted_const = Constant {
+            span: None,
+            scalar: converted.clone(),
+            data_type: src_inner.clone(),
+        };
+        if cast_equals_with_ctx(
+            func_ctx,
+            fn_registry,
+            &dest_inner,
+            &converted_const,
+            &elem_const,
+        ) && seen.insert(converted.clone())
+        {
+            scalars.push(converted);
+        }
+    }
+    Some(scalars)
 }
