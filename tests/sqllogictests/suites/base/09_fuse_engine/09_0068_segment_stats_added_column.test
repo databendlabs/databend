@@ -1,0 +1,244 @@
+# A block written before ADD COLUMN does not store the column and reads it as
+# its default value. A segment summary counts the default only where the blocks
+# prove the column not stored: a writer of a segment does so for its summary, and
+# ANALYZE for the snapshot summary without changing segments shared by a clone.
+# https://github.com/databendlabs/databend/issues/21244
+
+statement ok
+create or replace database db_09_0068
+
+statement ok
+use db_09_0068
+
+statement ok
+set enable_compact_after_write = 0
+
+# COMPACT SEGMENT merges the segment written before ADD COLUMN with those after,
+# and completes the merged summary from the blocks.
+statement ok
+CREATE TABLE t_segment (id INT) ROW_PER_BLOCK = 1
+
+statement ok
+INSERT INTO t_segment VALUES (1)
+
+statement ok
+ALTER TABLE t_segment ADD COLUMN expires TIMESTAMP NULL DEFAULT NULL
+
+statement ok
+INSERT INTO t_segment VALUES (2, '2000-01-01 00:00:00')
+
+statement ok
+INSERT INTO t_segment VALUES (3, '2000-01-01 00:00:00')
+
+statement ok
+OPTIMIZE TABLE t_segment COMPACT SEGMENT
+
+query II
+SELECT count(*), sum(block_count) FROM fuse_segment('db_09_0068', 't_segment')
+----
+1 3
+
+query I
+SELECT id FROM t_segment WHERE expires IS NULL
+----
+1
+
+query T
+EXPLAIN SELECT id FROM t_segment WHERE expires > '2050-01-01 00:00:00'
+----
+<slt:ignore>range pruning: 1 to 0<slt:ignore>
+
+# A DELETE that rewrites the segment completes the new summary too.
+statement ok
+DELETE FROM t_segment WHERE id = 3
+
+query T
+EXPLAIN SELECT id FROM t_segment WHERE expires > '2050-01-01 00:00:00'
+----
+<slt:ignore>range pruning: 1 to 0<slt:ignore>
+
+# The completed statistics count the NULL default: DELETE does not take the
+# segment as fully matched.
+statement ok
+DELETE FROM t_segment WHERE expires < '2050-01-01'
+
+query I
+SELECT id FROM t_segment
+----
+1
+
+# COMPACT SEGMENT also rewrites a segment it leaves as it is, once, if the
+# blocks complete its summary.
+statement ok
+CREATE TABLE t_full (id INT) ROW_PER_BLOCK = 1
+
+statement ok
+INSERT INTO t_full VALUES (1), (2), (3), (4)
+
+statement ok
+ALTER TABLE t_full ADD COLUMN c INT DEFAULT 5
+
+statement ok
+ALTER TABLE t_full SET OPTIONS(block_per_segment = 2)
+
+statement ok
+OPTIMIZE TABLE t_full COMPACT SEGMENT
+
+query T
+EXPLAIN SELECT id FROM t_full WHERE c = 9
+----
+<slt:ignore>range pruning: 1 to 0<slt:ignore>
+
+query I
+SELECT count(*) FROM fuse_snapshot('db_09_0068', 't_full')
+----
+3
+
+statement ok
+OPTIMIZE TABLE t_full COMPACT SEGMENT
+
+query I
+SELECT count(*) FROM fuse_snapshot('db_09_0068', 't_full')
+----
+3
+
+# A changed default rewrites the data, so the completed statistics still hold.
+statement ok
+CREATE TABLE t_redefault (id INT) ROW_PER_BLOCK = 1
+
+statement ok
+INSERT INTO t_redefault VALUES (1)
+
+statement ok
+ALTER TABLE t_redefault ADD COLUMN c INT DEFAULT 5
+
+statement ok
+INSERT INTO t_redefault VALUES (2, 10)
+
+statement ok
+OPTIMIZE TABLE t_redefault COMPACT SEGMENT
+
+statement ok
+ALTER TABLE t_redefault MODIFY COLUMN c INT DEFAULT 6
+
+query II
+SELECT min(c), max(c) FROM t_redefault
+----
+5 10
+
+query I
+SELECT id FROM t_redefault WHERE c = 5
+----
+1
+
+# A timestamp default is stored with its offset and is the same instant in every
+# time zone: COMPACT SEGMENT in one zone completes statistics that hold in another.
+statement ok
+CREATE TABLE t_tz (id INT) ROW_PER_BLOCK = 1
+
+statement ok
+INSERT INTO t_tz VALUES (1), (2)
+
+statement ok
+ALTER TABLE t_tz ADD COLUMN ts TIMESTAMP DEFAULT '2024-01-01 00:00:00'
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+OPTIMIZE TABLE t_tz COMPACT SEGMENT
+
+statement ok
+UNSET timezone
+
+query I
+SELECT id FROM t_tz WHERE ts = '2024-01-01 00:00:00' ORDER BY id
+----
+1
+2
+
+query T
+EXPLAIN SELECT id FROM t_tz WHERE ts = '2030-01-01 00:00:00'
+----
+<slt:ignore>range pruning: 1 to 0<slt:ignore>
+
+# ADD COLUMN with a non-deterministic default rewrites every row by UPDATE: the
+# snapshot takes the statistics of the rewritten rows.
+statement ok
+CREATE TABLE t_rewrite (id INT) ENABLE_AUTO_ANALYZE = 0
+
+statement ok
+INSERT INTO t_rewrite VALUES (1), (2)
+
+statement ok
+ALTER TABLE t_rewrite ADD COLUMN c STRING DEFAULT uuid()
+
+query I
+SELECT count(*) FROM fuse_statistic('db_09_0068', 't_rewrite') WHERE column_name = 'c'
+----
+1
+
+# Without a filter, min/max come from the metadata only if every segment has them.
+statement ok
+CREATE TABLE t_minmax (id INT)
+
+statement ok
+INSERT INTO t_minmax VALUES (1)
+
+statement ok
+ALTER TABLE t_minmax ADD COLUMN c INT DEFAULT 5
+
+statement ok
+INSERT INTO t_minmax VALUES (2, 10)
+
+query II
+SELECT min(c), max(c) FROM t_minmax
+----
+5 10
+
+# Without statistics of a column, rebuilding the table checks its values.
+statement ok
+CREATE TABLE t_unknown (id INT, b BOOLEAN NULL)
+
+statement ok
+INSERT INTO t_unknown VALUES (1, NULL)
+
+statement error unable to cast type `NULL` to type `Boolean`
+ALTER TABLE t_unknown MODIFY COLUMN b BOOLEAN NOT NULL
+
+statement ok
+UPDATE t_unknown SET b = true
+
+statement ok
+ALTER TABLE t_unknown MODIFY COLUMN b BOOLEAN NOT NULL
+
+# A clone shares the segment but gives the new column another default: ANALYZE of
+# src must not change the statistics that fork reads.
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE src (id INT)
+
+statement ok
+INSERT INTO src VALUES (1)
+
+statement ok
+CREATE TABLE fork CLONE src
+
+statement ok
+ALTER TABLE src ADD COLUMN c INT DEFAULT 5
+
+statement ok
+ALTER TABLE fork ADD COLUMN c INT DEFAULT 9
+
+statement ok
+ANALYZE TABLE src NOSCAN
+
+query I
+SELECT id FROM fork WHERE c = 9
+----
+1
+
+statement ok
+drop database db_09_0068

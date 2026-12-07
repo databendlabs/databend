@@ -75,7 +75,6 @@ use databend_common_expression::types::nullable::NullableColumnBuilder;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::types::number::*;
 use databend_common_expression::types::string::StringColumnBuilder;
-use databend_common_expression::types::timestamp::MICROS_PER_SEC;
 use databend_common_expression::types::timestamp::check_timestamp;
 use databend_common_expression::types::timestamp::clamp_timestamp;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
@@ -3621,15 +3620,13 @@ fn cast_to_timestamp_tz(
             Ok(Some(timestamp_tz::new(ts.value, ts.offset)))
         }
         JsonbValue::Timestamp(ts) => {
+            // A VARIANT timestamp holds the UTC instant, as TIMESTAMP does, so the cast keeps
+            // it and only takes the offset of the session time zone at that instant.
             let mut value = ts.value;
             clamp_timestamp(&mut value);
-            let components = components_from_timestamp(value, tz);
-            let offset = components.offset_seconds;
-            Ok(Some(timestamp_tz::new(
-                check_timestamp(value - i64::from(offset) * MICROS_PER_SEC)
-                    .map_err(jsonb::Error::Message)?,
-                offset,
-            )))
+            let value = check_timestamp(value).map_err(jsonb::Error::Message)?;
+            let offset = components_from_timestamp(value, tz).offset_seconds;
+            Ok(Some(timestamp_tz::new(value, offset)))
         }
         JsonbValue::String(s) => {
             parse_timestamp_tz_with_auto(&s, tz, enable_auto_detect_datetime_format)

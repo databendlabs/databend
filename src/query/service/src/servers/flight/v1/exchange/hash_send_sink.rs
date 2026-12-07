@@ -69,7 +69,7 @@ impl Processor for HashSendSink {
             return self.writer.buffer_while_sending(&self.input);
         }
 
-        if self.writer.all_closed() {
+        if self.writer.all_closed()? {
             self.input.finish();
             self.writer.stop_sending_all();
             return Ok(Event::Finished);

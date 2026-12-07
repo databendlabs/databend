@@ -46,6 +46,7 @@ use databend_common_storages_fuse::operations::ConflictResolveContext;
 use databend_common_storages_fuse::operations::SegmentCompactMutator;
 use databend_common_storages_fuse::operations::SegmentCompactionState;
 use databend_common_storages_fuse::operations::SegmentCompactor;
+use databend_common_storages_fuse::statistics::ColumnDefaults;
 use databend_common_storages_fuse::statistics::RowOrientedSegmentBuilder;
 use databend_common_storages_fuse::statistics::gen_columns_statistics;
 use databend_common_storages_fuse::statistics::reducers::merge_statistics_mut;
@@ -389,6 +390,53 @@ async fn test_compact_segment_skips_incomplete_stats() -> anyhow::Result<()> {
     Ok(())
 }
 
+// The blocks of a segment that store a column without statistics cannot complete its
+// summary: compaction leaves the segment as it is instead of rewriting it every time.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_compact_segment_keeps_uncompletable_summary() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let dal = ctx.get_application_level_data_operator()?.operator();
+    let thresholds = BlockThresholds {
+        block_per_segment: 10,
+        ..Default::default()
+    };
+    let (locations, _, mut segments) = CompactSegmentTestFixture::gen_segments(
+        ctx.clone(),
+        vec![2],
+        vec![1],
+        thresholds,
+        None,
+        false,
+    )
+    .await?;
+    let segment = &mut segments[0];
+    segment.summary.col_stats.clear();
+    for block in &mut segment.blocks {
+        Arc::make_mut(block).col_stats.clear();
+    }
+    segment.write_meta(&dal, &locations[0].0).await?;
+
+    let schema = TestFixture::default_table_schema();
+    let location_gen = TableMetaLocationGenerator::new("test/".to_owned());
+    let compactor = SegmentCompactor::new(
+        thresholds.block_per_segment as u64,
+        None,
+        4,
+        4,
+        schema.clone(),
+        &dal,
+        &location_gen,
+        TestFixture::default_table_meta_timestamps(),
+        CachePolicy::DEFAULT,
+        Default::default(),
+        Arc::new(ColumnDefaults::new(ctx.clone(), schema)),
+    );
+    let state = compactor.compact(&locations, None, |_| {}).await?;
+    assert!(state.new_segment_paths.is_empty());
+    Ok(())
+}
+
 // Reconstruct the snapshot exactly as the production commit path does, rather
 // than maintaining a second full segment list during compaction selection.
 fn output_locations(base: &[Location], state: &SegmentCompactionState) -> Vec<Location> {
@@ -420,6 +468,7 @@ async fn compact_segments(
         &location_gen,
         TestFixture::default_table_meta_timestamps(),
         CachePolicy::DEFAULT,
+        Default::default(),
         Default::default(),
     )
     .compact(segments, limit, |_| {})
@@ -1130,6 +1179,7 @@ impl CompactSegmentTestFixture {
             TestFixture::default_table_meta_timestamps(),
             CachePolicy::DEFAULT,
             Default::default(),
+            Default::default(),
         );
 
         let rows_per_block = vec![1; num_block_of_segments.len()];
@@ -1501,6 +1551,7 @@ async fn test_compact_segment_with_cluster() -> anyhow::Result<()> {
             &location_gen,
             TestFixture::default_table_meta_timestamps(),
             CachePolicy::DEFAULT,
+            Default::default(),
             Default::default(),
         );
         let snapshot_segments = locations.into_iter().rev().collect::<Vec<_>>();

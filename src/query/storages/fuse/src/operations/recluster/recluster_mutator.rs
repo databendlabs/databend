@@ -75,6 +75,7 @@ use crate::operations::recluster::ReclusterTaskCandidate;
 use crate::operations::recluster::SelectedReclusterSegment;
 use crate::operations::recluster::VECTOR_LEVEL_MIXED;
 use crate::operations::recluster::task_candidate;
+use crate::statistics::ColumnDefaults;
 use crate::statistics::VectorClusterInfo;
 use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
@@ -356,6 +357,8 @@ pub struct ReclusterMutator {
     pub(crate) properties: ReclusterProperties,
     strategy: Arc<dyn ReclusterStrategy>,
     virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    /// Completes the summaries of the removed segments from their blocks.
+    column_defaults: Arc<ColumnDefaults>,
     // `enable_recluster_compact_window_segments`, off for partitioned tables: the commit
     // groups the repacked blocks by partition after sorting them by the cluster key, so
     // the blocks of several partitions could make more segments, not fewer.
@@ -490,6 +493,7 @@ impl ReclusterMutator {
             .get_enable_recluster_compact_window_segments()?
             && properties.partition_key_count == 0;
 
+        let column_defaults = Arc::new(ColumnDefaults::new(ctx.clone(), table.schema()));
         Ok(Self {
             ctx,
             operator: table.get_operator(),
@@ -500,6 +504,7 @@ impl ReclusterMutator {
             strategy,
             virtual_column_layout_policy: table.virtual_column_layout_policy(),
             compact_window_segments,
+            column_defaults,
         })
     }
 
@@ -611,6 +616,7 @@ impl ReclusterMutator {
             strategy,
             virtual_column_layout_policy: Default::default(),
             compact_window_segments,
+            column_defaults: Default::default(),
         }
     }
 
@@ -1415,7 +1421,9 @@ impl ReclusterMutator {
             // Summary still comes from SegmentInfo, not normalized cached blocks.
             merge_statistics_mut(
                 &mut removed_segment_summary,
-                &segment_info.summary,
+                &self
+                    .column_defaults
+                    .segment_summary(&segment_info.summary, &segment_info.blocks),
                 cluster_key_info,
             );
         }

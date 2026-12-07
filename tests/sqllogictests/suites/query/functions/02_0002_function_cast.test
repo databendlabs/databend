@@ -235,7 +235,7 @@ set timezone='Asia/Shanghai'
 query T
 select to_timestamp_tz(to_timestamp('2021-12-20 17:01:01.000000'))::STRING
 ----
-2021-12-20 09:01:01.000000 +0800
+2021-12-20 17:01:01.000000 +0800
 
 query ?
 select to_timestamp(to_timestamp_tz('2021-12-20 17:01:01.000000 +0000'))
