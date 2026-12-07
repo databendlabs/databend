@@ -21,10 +21,29 @@ lint:
 	taplo fmt --config .config/taplo.toml
 	# Keep OpenSSL / aws-lc out of the dependency graph
 	./scripts/ci/ci-check-tls-backend.sh
+	# Enforce Rust test module layout, ColumnId casts, stateless naming, optimizer rule patterns, and doc links
+	python3 ./scripts/ci/ci-check-test-module-layout.py
+	python3 ./scripts/ci/ci-check-column-id-casts.py
+	python3 ./scripts/ci/ci-check-stateless-naming.py
+	python3 ./scripts/ci/ci-check-optimizer-rule-patterns.py
+	python3 ./scripts/ci/ci-check-doc-links.py
 	# Python file formatter(make setup to install)
 	# ruff format tests/
 	# Bash file formatter(make setup to install)
 	shfmt -l -w scripts/*
+
+lint-fast:
+	cargo fmt --all -- --check
+	typos --config .config/typos.toml
+	taplo fmt --config .config/taplo.toml --check
+	./scripts/ci/ci-check-tls-backend.sh
+	python3 ./scripts/ci/ci-check-test-module-layout.py
+	python3 ./scripts/ci/ci-check-column-id-casts.py
+	python3 ./scripts/ci/ci-check-stateless-naming.py
+	python3 ./scripts/ci/ci-check-optimizer-rule-patterns.py
+	python3 ./scripts/ci/ci-check-doc-links.py
+	python3 ./scripts/ci/test_ci_linters.py
+	python3 ./.github/scripts/test_check_pr_quality.py
 
 lint-yaml:
 	yamllint -c .config/yamllint.yml -f auto .
@@ -120,4 +139,4 @@ genproto:
 	python  -m grpc_tools.protoc -Isrc/common/cloud_control/proto/ --python_out=tests/cloud_control_server/ --grpc_python_out=tests/cloud_control_server/ src/common/cloud_control/proto/notification.proto
 	python  -m grpc_tools.protoc -Isrc/common/cloud_control/proto/ --python_out=tests/cloud_control_server/ --grpc_python_out=tests/cloud_control_server/ src/common/cloud_control/proto/timestamp.proto
 
-.PHONY: setup test run build fmt lint clean docs heaptrack-meta heaptrack-query
+.PHONY: setup test run build fmt lint lint-fast clean docs heaptrack-meta heaptrack-query
