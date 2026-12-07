@@ -878,35 +878,22 @@ impl AggregateInfo {
         )
     }
 
-    /// Rewrite `grouping()` over bound arguments, each the output of a key,
-    /// to `grouping_of_keys`, in place. A call with parameters is already
-    /// that form, as the type checker binds a valid call, see
-    /// `TypeChecker::resolve_grouping`, and is left as it is; the other calls
-    /// are bound where `grouping()` is not valid, and are rejected here unless
-    /// their arguments are key outputs.
-    pub(crate) fn replace_grouping(&self, function: &mut FunctionCall) -> Result<()> {
+    /// Check a `grouping()` call in an expression after the aggregate. A call
+    /// with parameters is the form over the grouping id that the type checker
+    /// binds a valid call to, see `TypeChecker::resolve_grouping`; it is never
+    /// written, see `CoreExprArena::lower_scalar_function`. A call without
+    /// them was bound where `grouping()` is not valid, with its arguments as
+    /// they are, and is rejected.
+    pub(crate) fn check_grouping(&self, function: &FunctionCall) -> Result<()> {
         if !function.params.is_empty() {
             return Ok(());
         }
-        let positions = function
-            .arguments
-            .iter()
-            .map(|arg| match arg {
-                ScalarExpr::BoundColumnRef(column_ref)
-                    if self.is_grouping_key_output(column_ref.column.index) =>
-                {
-                    self.group_items
-                        .iter()
-                        .position(|item| item.index == column_ref.column.index)
-                }
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(positions) = positions else {
-            return Err(self.grouping_argument_error());
-        };
-        *function = self.grouping_of_keys(function.span, &positions)?;
-        Ok(())
+        if function.arguments.is_empty() {
+            return Err(ErrorCode::BadArguments(
+                "grouping requires at least one argument",
+            ));
+        }
+        Err(self.grouping_argument_error())
     }
 }
 
@@ -995,7 +982,7 @@ impl<'a> VisitorMut<'a> for ExistingAggregateRewriter<'a> {
 
     fn visit_function_call(&mut self, func: &'a mut FunctionCall) -> Result<()> {
         if func.func_name.eq_ignore_ascii_case("grouping") {
-            return self.aggregate_info.replace_grouping(func);
+            return self.aggregate_info.check_grouping(func);
         }
 
         for expr in &mut func.arguments {
@@ -1039,7 +1026,7 @@ impl<'a> VisitorMut<'a> for AggregateRewriter<'a> {
 
     fn visit_function_call(&mut self, func: &'a mut FunctionCall) -> Result<()> {
         if func.func_name.eq_ignore_ascii_case("grouping") {
-            return self.aggregate_info.replace_grouping(func);
+            return self.aggregate_info.check_grouping(func);
         }
 
         for expr in &mut func.arguments {
