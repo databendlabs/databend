@@ -502,8 +502,12 @@ impl TableRefVisitor {
                         return;
                     }
                     // Its materialized views are read once the whole statement is known to be
-                    // cacheable: see `read_mv_source_bindings`.
-                    self.mv_sources.push((catalog_name, table.get_id()));
+                    // cacheable: see `read_mv_source_bindings`. A table that records no MV has
+                    // none to read; one created later rewrites its metadata, which changes the
+                    // table snapshot of the cached plan.
+                    if table.get_table_info().meta.may_have_materialized_views() {
+                        self.mv_sources.push((catalog_name, table.get_id()));
+                    }
                     if let Some(snapshot) = TableSnapshot::from_resolved_table(table.as_ref()) {
                         self.has_security_policy |= snapshot.has_security_policy();
                         self.table_snapshots.push(snapshot);

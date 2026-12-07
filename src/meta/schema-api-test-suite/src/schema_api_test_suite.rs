@@ -133,6 +133,7 @@ use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::MarkedDeletedIndexType;
 use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
+use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::RenameDictionaryReq;
@@ -2460,9 +2461,12 @@ impl SchemaApiTestSuite {
                 source_table_id,
                 source_before_create.ident.seq,
             ));
+            // A new FUSE table records that no MV reads it.
+            assert_eq!(source_before_create.meta.materialized_view_count(), Some(0));
             let created = mt.create_table(req).await?;
             let source_after_create = util.get_table().await?;
             assert!(source_after_create.ident.seq > source_before_create.ident.seq);
+            assert_eq!(source_after_create.meta.materialized_view_count(), Some(1));
             assert_eq!(
                 source_after_create.meta.options.get("change_tracking"),
                 Some(&"true".to_string())
@@ -2627,6 +2631,7 @@ impl SchemaApiTestSuite {
                 .await?;
             assert!(updated_source.meta.schema.has_field("added"));
             assert_eq!(updated_source.meta.comment, "ordinary metadata update");
+            assert_eq!(updated_source.meta.materialized_view_count(), Some(1));
             assert_eq!(
                 updated_source
                     .meta
@@ -2637,6 +2642,11 @@ impl SchemaApiTestSuite {
             );
         }
 
+        let source_mv_count = |table_id| async move {
+            let table_meta = mt.get_pb(&TableId::new(table_id)).await?;
+            anyhow::Ok(table_meta.unwrap().data.materialized_view_count())
+        };
+
         let current_mv = mt
             .create_table(new_mv_req(
                 "mv_current_source_binding",
@@ -2645,6 +2655,56 @@ impl SchemaApiTestSuite {
                 &definition,
             ))
             .await?;
+        // A source that already tracks changes is still updated, with its MV count.
+        assert_eq!(source_mv_count(source_table_id).await?, Some(2));
+
+        // The meta API owns the count: a metadata commit keeps it whatever the caller writes, and
+        // a table without one, as created by an older version, gets the number of its bindings.
+        for (caller_count, stored_count) in [(Some("7"), Some("2")), (None, None)] {
+            let source_table = util.get_table().await?;
+            if stored_count.is_none() {
+                let reply = mt
+                    .upsert_table_option(UpsertTableOptionReq {
+                        table_id: source_table_id,
+                        seq: MatchSeq::Exact(source_table.ident.seq),
+                        options: HashMap::from([(
+                            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+                            None,
+                        )]),
+                    })
+                    .await;
+                assert!(reply.is_ok());
+                assert_eq!(source_mv_count(source_table_id).await?, None);
+            }
+            let source_table = util.get_table().await?;
+            let mut new_source_meta = source_table.meta.clone();
+            match caller_count {
+                Some(count) => new_source_meta.options.insert(
+                    OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+                    count.to_string(),
+                ),
+                None => new_source_meta
+                    .options
+                    .remove(OPT_KEY_MATERIALIZED_VIEW_COUNT),
+            };
+            let result = mt
+                .update_multi_table_meta(&tenant, UpdateMultiTableMetaReq {
+                    update_table_metas: vec![(
+                        UpdateTableMetaReq {
+                            table_id: source_table_id,
+                            seq: MatchSeq::Exact(source_table.ident.seq),
+                            new_table_meta: new_source_meta,
+                            base_snapshot_location: None,
+                            lvt_check: None,
+                        },
+                        source_table.as_ref().clone(),
+                    )],
+                    ..Default::default()
+                })
+                .await?;
+            assert!(result.is_ok());
+            assert_eq!(source_mv_count(source_table_id).await?, Some(2));
+        }
 
         // Dropping an MV removes its definition and source relationship.
         let current_relationship_ident = source_mv_ident(source_table_id, current_mv.table_id);
@@ -2665,6 +2725,37 @@ impl SchemaApiTestSuite {
                 .is_none()
         );
         assert!(mt.get_pb(&current_relationship_ident).await?.is_none());
+        assert_eq!(source_mv_count(source_table_id).await?, Some(1));
+
+        // An existing MV kept by IF NOT EXISTS, or replaced by one of the same source, keeps the
+        // count.
+        let mv_id = {
+            let kept = mt
+                .create_table(new_mv_req(
+                    mv_name,
+                    CreateOption::CreateIfNotExists,
+                    source_table_id,
+                    &definition,
+                ))
+                .await?;
+            assert_eq!(kept.table_id, mv_id);
+            assert_eq!(source_mv_count(source_table_id).await?, Some(1));
+            let replaced = mt
+                .create_table(new_mv_req(
+                    mv_name,
+                    CreateOption::CreateOrReplace,
+                    source_table_id,
+                    &definition,
+                ))
+                .await?;
+            assert_ne!(replaced.table_id, mv_id);
+            assert_eq!(source_mv_count(source_table_id).await?, Some(1));
+            let mvs = mt
+                .list_mvs_by_source_table_id(&tenant, source_table_id)
+                .await?;
+            assert_eq!(mvs.len(), 1);
+            replaced.table_id
+        };
 
         // Replacing with another source removes the old definition and moves the source index.
         let replacement = {
@@ -2692,6 +2783,9 @@ impl SchemaApiTestSuite {
             };
             assert_eq!(mv.mv_id, replacement.table_id);
             assert_eq!(mv.definition.data, replacement_definition);
+            // REPLACE moves the MV, and its count, from one source to the other.
+            assert_eq!(source_mv_count(source_table_id).await?, Some(0));
+            assert_eq!(source_mv_count(replacement_source_table_id).await?, Some(1));
             replacement
         };
 

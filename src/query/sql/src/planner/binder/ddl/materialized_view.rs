@@ -207,6 +207,14 @@ impl Binder {
             if source_table.get_table_info().meta.has_security_policy() {
                 continue;
             }
+            // Most tables have no MV: skip listing the bindings of a source that records none.
+            if !source_table
+                .get_table_info()
+                .meta
+                .may_have_materialized_views()
+            {
+                continue;
+            }
 
             let source_table_id = source_table.get_id();
             let catalog = self.ctx.get_catalog(source_entry.catalog()).await?;

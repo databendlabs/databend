@@ -145,6 +145,10 @@ use super::database_util::get_db_or_err;
 use super::garbage_collection_api::HistoryTablesForGc;
 use super::garbage_collection_api::ORPHAN_POSTFIX;
 use super::garbage_collection_api::get_history_tables_for_gc;
+use super::materialized_view_api::MVSourceChanges;
+use super::materialized_view_api::carry_materialized_view_count;
+use super::materialized_view_api::put_source_table_metas;
+use super::materialized_view_api::records_materialized_view_count;
 use super::schema_api::VersionedTable;
 use super::schema_api::construct_drop_table_txn_operations;
 use super::schema_api::get_db_by_id_or_err;
@@ -549,6 +553,12 @@ where
 
         validate_index_columns(&req.table_meta)?;
 
+        // A new table has no materialized view yet.
+        let mut table_meta = req.table_meta.clone();
+        if records_materialized_view_count(&table_meta) {
+            table_meta.set_materialized_view_count(0);
+        }
+
         let mut trials = txn_backoff(None, func_name!());
 
         loop {
@@ -579,6 +589,7 @@ where
             };
 
             let mut txn = TxnRequest::default();
+            let mut mv_changes = MVSourceChanges::default();
 
             let seq_table_id = {
                 let d = data.remove(0);
@@ -643,6 +654,7 @@ where
                                     true,
                                     false,
                                     &mut txn,
+                                    &mut mv_changes,
                                 )
                                 .await?;
                                 SeqV::new(seq, id)
@@ -716,81 +728,58 @@ where
                     // Changing a table in a db has to update the seq of db_meta,
                     // to block the batch-delete-tables when deleting a db.
                     txn_put_pb(&key_dbid, &db_meta.data), /* (db_id) -> db_meta */
-                    txn_put_pb(key_table_id, &req.table_meta), /* (tenant, db_id, tb_id) -> tb_meta */
+                    txn_put_pb(key_table_id, &table_meta), /* (tenant, db_id, tb_id) -> tb_meta */
                     txn_put_pb(&save_key_table_id_list, &tb_id_list), /* _fd_table_id_list/db_id/table_name -> tb_id_list */
                     // This record does not need to assert `table_id_to_name_key == 0`,
                     // Because this is a reverse index for db_id/table_name -> table_id, and it is unique.
                     txn_put_pb(&key_table_id_to_name, &key_dbid_tbname), /* __fd_table_id_to_name/db_id/table_name -> DBIdTableName */
                 ]);
 
-                // Reuse this attempt's source-option read when validating the MV source.
-                let mut source_drop_status = None;
-                if let Some(source_update) = &req.source_table_option {
-                    let source_id = TableId::new(source_update.table_id);
-                    let source_meta = self.get_pb(&source_id).await?.ok_or_else(|| {
-                        KVAppError::AppError(AppError::UnknownTableId(UnknownTableId::new(
-                            source_update.table_id,
-                            "create_table source option update",
-                        )))
-                    })?;
-                    if source_update.seq.match_seq(&source_meta).is_err() {
-                        return Err(KVAppError::AppError(AppError::from(
-                            TableVersionMismatched::new(
-                                source_update.table_id,
-                                source_update.seq,
-                                source_meta.seq,
-                                "create_table source option update",
-                            ),
-                        )));
-                    }
-
-                    source_drop_status =
-                        Some((source_update.table_id, source_meta.drop_on.is_some()));
-                    let source_seq = source_meta.seq;
-                    let mut updated_source_meta = source_meta.data;
-                    for (key, value) in &source_update.options {
-                        match value {
-                            Some(value) => {
-                                updated_source_meta
-                                    .options
-                                    .insert(key.clone(), value.clone());
-                            }
-                            None => {
-                                updated_source_meta.options.remove(key);
-                            }
-                        }
-                    }
-                    txn.condition.push(txn_cond_seq(&source_id, Eq, source_seq));
-                    txn.if_then
-                        .push(txn_put_pb(&source_id, &updated_source_meta));
-                }
-
-                if let Some(clone) = &req.clone {
-                    build_create_table_clone_txn(self, &req, clone, table_id, &mut txn).await?;
-                }
-
                 if let Some(ref mv) = req.materialized_view {
                     let def_ident = MVDefinitionIdent::new(req.tenant(), table_id);
                     txn.if_then.push(txn_put_pb(&def_ident, &mv.definition));
 
                     let source_table_id = req.table_meta.materialized_view_source_table_id()?;
-                    let source_is_dropped = match source_drop_status {
-                        Some((id, is_dropped)) if id == source_table_id => is_dropped,
-                        _ => {
-                            let source_table_ident = TableId::new(source_table_id);
-                            let source_table_meta =
-                                self.get_pb(&source_table_ident).await?.ok_or_else(|| {
-                                    KVAppError::AppError(
-                                        InvalidMaterializedView::new(format!(
-                                            "source table id {} does not exist",
-                                            source_table_id
-                                        ))
-                                        .into(),
-                                    )
-                                })?;
-                            source_table_meta.drop_on.is_some()
-                        }
-                    };
+                    txn.if_then.push(txn_put_pb(
+                        &SourceTableMVIdent::new_generic(
+                            req.tenant(),
+                            SourceTableMV::new(source_table_id, table_id),
+                        ),
+                        &MVSourceBinding::default(),
+                    ));
+                    mv_changes.add(source_table_id, table_id);
+                }
+
+                // Write the source option update and the MV count of each source whose MVs
+                // change in one put per source, each guarded by the sequence it is read at.
+                let source_metas = put_source_table_metas(
+                    self,
+                    req.tenant(),
+                    req.source_table_option.as_ref(),
+                    &mv_changes,
+                    &mut txn,
+                )
+                .await?;
+
+                if let Some(clone) = &req.clone {
+                    build_create_table_clone_txn(self, &req, clone, table_id, &mut txn).await?;
+                }
+
+                if req.materialized_view.is_some() {
+                    let source_table_id = req.table_meta.materialized_view_source_table_id()?;
+                    let source_is_dropped = source_metas
+                        .get(&source_table_id)
+                        .ok_or_else(|| {
+                            KVAppError::AppError(
+                                InvalidMaterializedView::new(format!(
+                                    "source table id {} does not exist",
+                                    source_table_id
+                                ))
+                                .into(),
+                            )
+                        })?
+                        .drop_on
+                        .is_some();
                     if source_is_dropped {
                         return Err(KVAppError::AppError(
                             InvalidMaterializedView::new(format!(
@@ -800,13 +789,6 @@ where
                             .into(),
                         ));
                     }
-                    txn.if_then.push(txn_put_pb(
-                        &SourceTableMVIdent::new_generic(
-                            req.tenant(),
-                            SourceTableMV::new(source_table_id, table_id),
-                        ),
-                        &MVSourceBinding::default(),
-                    ));
                 }
 
                 // Keep counter writes before the staged-table Get below: staged callers read its
@@ -903,6 +885,7 @@ where
                 id: tbid,
                 meta: table_meta,
             };
+            let mut mv_changes = MVSourceChanges::default();
             let opt = construct_drop_table_txn_operations(
                 self,
                 req.table_name.clone(),
@@ -913,6 +896,7 @@ where
                 req.if_exists,
                 true,
                 &mut txn,
+                &mut mv_changes,
             )
             .await?;
             // seq == 0 means that req.if_exists == true and cannot find table meta,
@@ -920,6 +904,8 @@ where
             if opt.1 == 0 {
                 return Ok(DropTableReply {});
             }
+            // Dropping an MV rewrites the MV count of its source, if the source still exists.
+            put_source_table_metas(self, tenant, None, &mv_changes, &mut txn).await?;
 
             let (succ, _responses) = send_txn(self, txn).await?;
 
@@ -1616,12 +1602,21 @@ where
                 table_id: req.table_id,
             };
 
-            let new_table_meta = req.new_table_meta.clone();
-            old_table_meta.as_ref().ok_or_else(|| {
+            let mut new_table_meta = req.new_table_meta.clone();
+            let old_table_meta = old_table_meta.as_ref().ok_or_else(|| {
                 KVAppError::AppError(AppError::UnknownTableId(
                     tbid.unknown_error("update_multi_table_meta"),
                 ))
             })?;
+            // Guarded by the `tb_meta_seq` condition below.
+            carry_materialized_view_count(
+                self,
+                tenant,
+                req.table_id,
+                old_table_meta,
+                &mut new_table_meta,
+            )
+            .await?;
 
             tbl_seqs.insert(req.table_id, *tb_meta_seq);
             txn.condition.push(txn_cond_seq(&tbid, Eq, *tb_meta_seq));
