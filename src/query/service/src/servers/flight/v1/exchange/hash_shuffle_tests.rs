@@ -570,9 +570,7 @@ async fn test_hash_senders_report_failed_remote_without_rows_for_it() -> Result<
             upstream.finish();
 
             let result = unsafe { item.processor.event(EventCause::Input(0)) };
-            let error = result
-                .err()
-                .expect("sender must surface the remote failure");
+            let error = result.expect_err("sender must surface the remote failure");
             assert_eq!(error.code(), code);
             assert!(error.message().contains(message));
             assert_eq!(item.inputs_port[0].has_data(), has_input);
