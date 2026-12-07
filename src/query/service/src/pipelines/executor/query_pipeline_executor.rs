@@ -263,10 +263,11 @@ impl QueryPipelineExecutor {
         {
             let mut finished_error = self.finished_error.lock();
             if let Some(cause) = cause {
-                // We only save the cause of the first error. It must be saved before
-                // interrupting the graph, otherwise a sibling worker may observe the
-                // interruption and save ABORTED_QUERY first.
-                if finished_error.is_none() {
+                // Save the first concrete cause before interrupting sibling processors.
+                // A generic interruption can race a concrete cause from another node.
+                if finished_error.as_ref().is_none_or(|previous| {
+                    previous.is_abort_propagation() && !cause.is_abort_propagation()
+                }) {
                     if !self.graph.is_should_finish()
                         && cause.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT
                     {
@@ -397,7 +398,7 @@ impl QueryPipelineExecutor {
                 let max_execute_future = Box::pin(tokio::time::sleep(max_execute_time_in_seconds));
                 if let Either::Left(_) = select(max_execute_future, finished_future).await {
                     if let Some(executor) = this.upgrade() {
-                        executor.finish(Some(ErrorCode::AbortedQuery(
+                        executor.finish(Some(ErrorCode::QueryTimeout(
                             "Query aborted due to execution time exceeding maximum limit",
                         )));
                     }
@@ -622,6 +623,23 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_finish_preserves_first_concrete_cause() -> anyhow::Result<()> {
+        let _fixture = TestFixture::setup().await?;
+        let executor = create_test_executor("test-finish-preserves-first-concrete-cause", true)?;
+        let finished_code = || executor.finished_error.lock().as_ref().unwrap().code();
+
+        executor.finish(Some(ErrorCode::aborting()));
+        assert_eq!(finished_code(), ErrorCode::ABORTED_QUERY);
+
+        executor.finish(Some(ErrorCode::QueryKilled("KILL QUERY")));
+        assert_eq!(finished_code(), ErrorCode::QUERY_KILLED);
+
+        executor.finish(Some(ErrorCode::Internal("later failure")));
+        assert_eq!(finished_code(), ErrorCode::QUERY_KILLED);
         Ok(())
     }
 

@@ -133,9 +133,11 @@ build_exceptions! {
 build_exceptions! {
     /// Too many connections for user
     TooManyUserConnections(1041),
-    /// Session was aborted
+    /// The session was terminated, for example by SQL `KILL CONNECTION`.
+    /// MySQL reports `1152/08S01`.
     AbortedSession(1042),
-    /// Query was aborted
+    /// Legacy fallback when propagating an interruption without its original cause.
+    /// Prefer the specific cause when it is available.
     AbortedQuery(1043),
     /// Query was closed
     ClosedQuery(1044),
@@ -143,6 +145,30 @@ build_exceptions! {
     UnknownSession(1053),
     /// Query not found
     UnknownQuery(1127),
+}
+
+// External Query Stops [1150-1169]
+// is_abort() uses this range and also recognizes the legacy 1042 and 1043.
+// Stop codes identify who stopped the query or which deadline expired. Do not
+// allocate execution, transport, or commit-outcome errors here.
+build_exceptions! {
+    /// Stopped by SQL `KILL QUERY`, including while queued. The session stays open.
+    /// MySQL reports `1317/70100`.
+    QueryKilled(1150),
+    /// Canceled by a client through the HTTP `/v1/query/{id}/kill` API.
+    /// The endpoint acknowledges cancellation; this code is the query error.
+    QueryCanceledByClient(1151),
+    /// The execution pipeline exceeded `max_execute_time_in_seconds`.
+    /// MySQL uses `1105/HY000` because opensrv-mysql does not expose errno `3024`.
+    QueryTimeout(1152),
+    /// The HTTP query's result expired under `http_handler_result_timeout_secs`.
+    /// This deadline is based on result access, not pipeline execution time.
+    QueryResultTimeout(1153),
+    /// The server chose this query to stop under memory contention.
+    /// A query exceeding its own memory limit reports `MemoryExceedsLimit` instead.
+    QueryKilledForMemory(1154),
+    /// The server stopped the query during shutdown. MySQL reports `1053/08S01`.
+    ServerShutdown(1155),
 }
 
 // Internal System Errors [1000-1100, 1104, 1122-1123]
@@ -463,7 +489,7 @@ build_exceptions! {
     ReqwestError(1910),
 }
 
-// Meta Service Core Errors [2001-2005, 2009, 2011-2016]
+// Meta Service Core Errors [2001-2005, 2012-2016]
 build_exceptions! {
     /// Meta service error
     MetaServiceError(2001),
@@ -475,10 +501,6 @@ build_exceptions! {
     InvalidArgument(2004),
     /// Invalid reply
     InvalidReply(2005),
-    /// Table version mismatched
-    TableVersionMismatched(2009),
-    /// OCC retry failure
-    OCCRetryFailure(2011),
     /// Table not writable
     TableNotWritable(2012),
     /// Table historical data not found
@@ -529,7 +551,7 @@ build_exceptions! {
     IllegalUser(2218),
 }
 
-// Database and Catalog Management Errors [2301-2317, 2321-2329]
+// Database and Catalog Management Errors [2301-2317, 2321, 2323-2330]
 build_exceptions! {
     /// Database already exists
     DatabaseAlreadyExists(2301),
@@ -551,26 +573,24 @@ build_exceptions! {
     UndropDbHasNoHistory(2312),
     /// Undrop table with no drop time
     UndropTableWithNoDropTime(2313),
-    /// Undrop table blocked by vacuum retention guard
-    UndropTableRetentionGuard(2326),
     /// Drop table with drop time
     DropTableWithDropTime(2314),
     /// Drop database with drop time
     DropDbWithDropTime(2315),
     /// Undrop database with no drop time
     UndropDbWithNoDropTime(2316),
-    /// Transaction retry max times
+    /// Metadata transaction retry limit reached
     TxnRetryMaxTimes(2317),
     /// Datamask already exists
     DatamaskAlreadyExists(2321),
-    /// Commit table meta error
-    CommitTableMetaError(2322),
     /// Create as drop table without drop time
     CreateAsDropTableWithoutDropTime(2323),
     /// Row Policy already exists
     RowAccessPolicyAlreadyExists(2324),
     /// General failures met while garbage collecting database meta
     GeneralDbGcFailure(2325),
+    /// Undrop table blocked by vacuum retention guard
+    UndropTableRetentionGuard(2326),
     /// Table snapshot expired
     TableSnapshotExpired(2327),
     /// Invalid materialized view metadata or state
@@ -601,7 +621,7 @@ build_exceptions! {
     ConnectionAlreadyExists(2512),
 }
 
-// Stream and Dynamic Table Errors [2730-2735, 2740]
+// Stream and Dynamic Table Errors [2730-2733, 2735, 2740]
 build_exceptions! {
     /// Unknown stream
     UnknownStream(2730),
@@ -611,8 +631,6 @@ build_exceptions! {
     StreamAlreadyExists(2732),
     /// Illegal stream
     IllegalStream(2733),
-    /// Stream version mismatched
-    StreamVersionMismatched(2734),
     /// With option invalid
     WithOptionInvalid(2735),
     /// Illegal dynamic table
@@ -698,21 +716,37 @@ build_exceptions! {
     UnknownWorkloadQuotas(3144),
 }
 
-// Table Write and Commit Conflicts [4001, 4022]
-// Start new allocations at 4022 to leave the legacy gap intact. Do not reuse
-// 4004 (InvalidSessionState), 4011 (NoNeedToRecluster), 4013 (UnsupportedClusterType),
-// or 4021 (RefreshTableInfoFailure). Reserve 4023-4049 for this group.
-build_exceptions! {
-    /// Unresolvable conflict
-    UnresolvableConflict(4001),
-    /// A write cannot be published safely past the snapshot timestamp boundary
-    SnapshotTimestampConflict(4022),
-}
-
 // Table Maintenance Errors [4012]
 build_exceptions! {
     /// No need to compact
     NoNeedToCompact(4012),
+}
+
+// Table Write and Commit Errors [4022-4049]
+// Numeric codes are version-dependent: 4022 used to mean SnapshotTimestampConflict.
+// Do not reuse the retired codes 2009, 2011, 2322, 2734, and 4001, or the
+// legacy codes 4004 (InvalidSessionState), 4011
+// (NoNeedToRecluster), 4013 (UnsupportedClusterType), and 4021 (RefreshTableInfoFailure).
+
+// Metadata publication errors [4022-4023]; 4023 is unassigned.
+build_exceptions! {
+    /// Meta rejected publication of a new table because its table ID history did not match.
+    /// Previously 2322.
+    CommitTableMetaError(4022),
+}
+
+// Write conflicts and exhausted conflict retries [4024-4028]
+build_exceptions! {
+    /// Optimistic concurrency retries were exhausted. Previously 2011.
+    OCCRetryFailure(4024),
+    /// The table metadata version no longer matches. Previously 2009.
+    TableVersionMismatched(4025),
+    /// The stream metadata version no longer matches. Previously 2734.
+    StreamVersionMismatched(4026),
+    /// The concurrent writes cannot be reconciled. Previously 4001.
+    UnresolvableConflict(4027),
+    /// The snapshot timestamp guard rejected publication. Previously 4022.
+    SnapshotTimestampConflict(4028),
 }
 
 // SQL Transaction State Errors [4050-4051]
@@ -781,6 +815,19 @@ mod tests {
             }
         }
 
+        // New uses of the reserved range should be reviewed as query-stop reasons.
+        let mut assigned_abort_codes: Vec<_> = map
+            .keys()
+            .copied()
+            .filter(|code| (1150..=1169).contains(code))
+            .collect();
+        assigned_abort_codes.sort_unstable();
+        assert_eq!(assigned_abort_codes, [1150, 1151, 1152, 1153, 1154, 1155]);
+
+        for retired in [2009, 2011, 2322, 2734, 4001] {
+            assert!(!map.contains_key(&retired), "retired error code {retired}");
+        }
+
         let dups: Vec<_> = map.iter().filter(|(_, names)| names.len() > 1).collect();
         if !dups.is_empty() {
             for (code, names) in &dups {
@@ -788,6 +835,40 @@ mod tests {
             }
             panic!("Found duplicate error codes!");
         }
+    }
+
+    #[test]
+    fn test_abort_classification() {
+        for error in [
+            ErrorCode::AbortedSession(""),
+            ErrorCode::aborting(),
+            ErrorCode::QueryKilled(""),
+            ErrorCode::QueryCanceledByClient(""),
+            ErrorCode::QueryTimeout(""),
+            ErrorCode::QueryResultTimeout(""),
+            ErrorCode::QueryKilledForMemory(""),
+            ErrorCode::ServerShutdown(""),
+        ] {
+            assert!(error.is_abort(), "{error}");
+            assert_eq!(error.is_abort_propagation(), error.code() == 1043);
+        }
+        for error in [
+            ErrorCode::Internal(""),
+            ErrorCode::CannotConnectNode(""),
+            ErrorCode::MemoryExceedsLimit(""),
+        ] {
+            assert!(!error.is_abort(), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_write_and_commit_error_codes() {
+        assert_eq!(ErrorCode::COMMIT_TABLE_META_ERROR, 4022);
+        assert_eq!(ErrorCode::OCCRetryFailure("").code(), 4024);
+        assert_eq!(ErrorCode::TABLE_VERSION_MISMATCHED, 4025);
+        assert_eq!(ErrorCode::STREAM_VERSION_MISMATCHED, 4026);
+        assert_eq!(ErrorCode::UNRESOLVABLE_CONFLICT, 4027);
+        assert_eq!(ErrorCode::SNAPSHOT_TIMESTAMP_CONFLICT, 4028);
     }
 
     #[test]
