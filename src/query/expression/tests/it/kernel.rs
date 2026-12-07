@@ -1382,7 +1382,7 @@ fn test_take_by_runs_copies_strings() -> databend_common_exception::Result<()> {
 
 /// A non-strict decimal inside a tuple (e.g. `Decimal(10, 2)` carried by
 /// `Decimal128`) is converted to the strict width by the row-by-row take; the
-/// range takes keep that result.
+/// range takes and the filter keep that result.
 #[test]
 fn test_take_ranges_non_strict_nested_decimal() -> databend_common_exception::Result<()> {
     use databend_common_expression::types::DecimalColumn;
@@ -1397,7 +1397,7 @@ fn test_take_ranges_non_strict_nested_decimal() -> databend_common_exception::Re
         .clone()
         .wrap_nullable(Some(Bitmap::from_iter((0..len).map(|row| row % 3 != 0))));
     let block = DataBlock::new_from_columns(vec![tuple, nullable_tuple]);
-    let ranges = [10..100, 150..190];
+    let ranges = [10..140, 150..190];
     let indices = ranges.iter().cloned().flatten().collect::<Vec<u32>>();
 
     let expected = block.take(indices.as_slice())?;
@@ -1412,6 +1412,11 @@ fn test_take_ranges_non_strict_nested_decimal() -> databend_common_exception::Re
     assert_same_columns(&by_ranges, &expected, "take_ranges");
     let by_runs = block.take_with_optimize_size_by_runs(&indices)?;
     assert_same_columns(&by_runs, &expected, "take_with_optimize_size_by_runs");
+    // Rows 64..128 fill a whole mask word, which the filter copies as a run.
+    let mask =
+        Bitmap::from_iter((0..len as u32).map(|row| ranges.iter().any(|r| r.contains(&row))));
+    let by_filter = block.filter_with_bitmap(&mask)?;
+    assert_same_columns(&by_filter, &expected, "filter_with_bitmap");
     Ok(())
 }
 
