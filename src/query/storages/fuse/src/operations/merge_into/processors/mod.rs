@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod block_id_partition_exchange;
+mod direct_update;
 mod processor_merge_into_matched_and_split;
 mod processor_merge_into_not_matched;
 mod processor_merge_into_split;

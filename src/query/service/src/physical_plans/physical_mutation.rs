@@ -29,7 +29,6 @@ use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
-use databend_common_expression::FunctionContext;
 use databend_common_expression::PREDICATE_COLUMN_NAME;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
@@ -37,7 +36,6 @@ use databend_common_expression::Scalar;
 use databend_common_expression::TableSchema;
 use databend_common_expression::expr::*;
 use databend_common_expression::type_check::check_cast;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -60,7 +58,6 @@ use databend_common_sql::Visibility;
 use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::binder::MutationType;
 use databend_common_sql::binder::wrap_cast;
-use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::optimizer::ir::PExpr;
@@ -81,6 +78,7 @@ use itertools::Itertools;
 
 use super::ColumnMutation;
 use super::CommitType;
+use super::physical_mutation_guard;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::Filter;
@@ -472,43 +470,15 @@ impl PhysicalPlanBuilder {
         let udf_col_num = required_udf_ids.len();
         required.extend(required_udf_ids);
 
-        // Guard-Before-RowFetch: when every WHEN MATCHED clause has a guard condition referencing
-        // only a small number of target columns (e.g. `S.aud_transaction_id >= P.aud_transaction_id`),
-        // scan those narrow target guard columns eagerly so stale matched rows can be dropped
-        // before RowFetch fetches wide target blocks.
-        const MAX_EAGER_GUARD_TARGET_COLS: usize = 8;
-        let all_matched_guarded = matches!(
-            strategy,
-            MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched
-        ) && !matched_evaluators.is_empty()
-            && matched_evaluators.iter().all(|e| e.condition.is_some());
+        let all_matched_guarded =
+            physical_mutation_guard::all_matched_clauses_guarded(strategy, matched_evaluators);
         if all_matched_guarded {
-            let mut guard_cols = BTreeSet::new();
-            for evaluator in matched_evaluators {
-                if let Some(cond) = &evaluator.condition {
-                    cond.collect_used_columns(&mut guard_cols);
-                }
-            }
-            let (extra_target_cols, all_compact) = {
-                let meta_guard = self.metadata.read();
-                let mut count = 0usize;
-                let mut compact = true;
-                for col in &guard_cols {
-                    if !required.contains(col)
-                        && let ColumnEntry::BaseTableColumn(c) = meta_guard.column(*col)
-                        && c.table_index == *target_table_index
-                    {
-                        count += 1;
-                        if !is_compact_guard_type(&DataType::from(&c.data_type)) {
-                            compact = false;
-                        }
-                    }
-                }
-                (count, compact)
-            };
-            if all_compact && extra_target_cols <= MAX_EAGER_GUARD_TARGET_COLS {
-                required.extend(guard_cols);
-            }
+            physical_mutation_guard::extend_required_eager_guard_columns(
+                &self.metadata,
+                *target_table_index,
+                matched_evaluators,
+                &mut required,
+            );
         }
 
         let mut plan = self.build(s_expr.child(0)?, required).await?;
@@ -655,7 +625,7 @@ impl PhysicalPlanBuilder {
         // Try building a combined matched guard predicate on `mutation_input_schema` (before
         // both distributed block_id shuffle for MatchedOnly and RowFetch).
         let pre_row_fetch_guard: Option<RemoteExpr> = if all_matched_guarded {
-            build_matched_pre_filter(
+            physical_mutation_guard::build_matched_pre_filter(
                 &self.ctx.get_function_context()?,
                 matched_evaluators,
                 mutation_input_schema.as_ref(),
@@ -697,32 +667,19 @@ impl PhysicalPlanBuilder {
         let direct_update_without_predicate =
             single_matched_pre_filtered && matched_evaluators[0].update.is_some();
 
-        // Prune lazy target columns to ONLY those actually needed after pre-filtering:
-        // - columns in matched conditions (only if not already pre-filtered before RowFetch)
-        // - columns referenced by matched UPDATE RHS expressions
-        // - preserved target columns in `field_index_map` that are NOT unconditionally overwritten
-        // For full-overwrite MERGE UPDATE (e.g. all columns assigned from S) or DELETE-only MERGE,
-        // `lazy_columns` shrinks to empty and RowFetch is eliminated completely.
         let raw_lazy_columns = self
             .metadata
             .read()
             .get_table_lazy_columns(target_table_index)
             .filter(|cols| !cols.is_empty());
-        let lazy_columns = raw_lazy_columns.and_then(|cols| {
-            let needed = collect_needed_lazy_columns(
-                matched_evaluators,
-                field_index_map,
-                pre_row_fetch_guard.is_some(),
-                direct_update_without_predicate,
-            );
-            let filtered: ColumnSet = cols
-                .into_iter()
-                .filter(|idx| {
-                    needed.contains(idx) && !mutation_input_schema.has_field(&idx.to_string())
-                })
-                .collect();
-            (!filtered.is_empty()).then_some(filtered)
-        });
+        let lazy_columns = physical_mutation_guard::prune_lazy_columns(
+            raw_lazy_columns,
+            matched_evaluators,
+            field_index_map,
+            mutation_input_schema.as_ref(),
+            pre_row_fetch_guard.is_some(),
+            direct_update_without_predicate,
+        );
 
         // For MixedMatched, MutationSplit splits matched vs unmatched first and evaluates any
         // pre-RowFetch matched guard ONLY on matched rows (preserving SQL semantics on NULLs
@@ -1372,284 +1329,5 @@ mod mutation_worker_tests {
             assert_eq!(pipeline.output_len(), worker_width);
         }
         Ok(())
-    }
-}
-
-fn is_compact_guard_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type.remove_nullable(),
-        DataType::Boolean
-            | DataType::Number(_)
-            | DataType::Date
-            | DataType::Timestamp
-            | DataType::Decimal(_)
-    )
-}
-
-fn build_matched_pre_filter(
-    func_ctx: &FunctionContext,
-    matched_evaluators: &[databend_common_sql::plans::MatchedEvaluator],
-    input_schema: &DataSchema,
-) -> Result<Option<RemoteExpr>> {
-    if matched_evaluators.is_empty() || matched_evaluators.iter().any(|e| e.condition.is_none()) {
-        return Ok(None);
-    }
-    // When multiple WHEN MATCHED clauses exist, the pre-filter evaluates their disjunction
-    // before RowFetch and MatchedSplitProcessor evaluates each clause condition again after
-    // RowFetch. Require deterministic conditions so repeated evaluation is semantically exact,
-    // and combine guards with short-circuiting `or_filters` so later guards never evaluate rows
-    // already handled by an earlier WHEN MATCHED clause.
-    let multi_clause = matched_evaluators.len() > 1;
-    let mut cond_exprs = Vec::with_capacity(matched_evaluators.len());
-    for evaluator in matched_evaluators {
-        let cond = evaluator.condition.as_ref().unwrap();
-        if multi_clause && !cond.is_deterministic() {
-            return Ok(None);
-        }
-        let mut used = BTreeSet::new();
-        cond.collect_used_columns(&mut used);
-        if used
-            .iter()
-            .any(|col| !input_schema.has_field(&col.to_string()))
-        {
-            return Ok(None);
-        }
-        let expr = cond.type_check_in(input_schema)?;
-        cond_exprs.push(cast_expr_to_non_null_boolean(expr)?);
-    }
-    let combined = match cond_exprs.len() {
-        0 => return Ok(None),
-        1 => cond_exprs.into_iter().next().unwrap(),
-        _ => check_function(None, "or_filters", &[], cond_exprs, &BUILTIN_FUNCTIONS)?,
-    };
-    let (folded, _) = ConstantFolder::fold(Cow::Owned(combined), func_ctx, &BUILTIN_FUNCTIONS);
-    Ok(Some(folded.as_remote_expr()))
-}
-
-fn collect_needed_lazy_columns(
-    matched_evaluators: &[databend_common_sql::plans::MatchedEvaluator],
-    field_index_map: &HashMap<FieldIndex, String>,
-    has_pre_row_fetch_guard: bool,
-    direct_update_without_predicate: bool,
-) -> ColumnSet {
-    let mut needed = BTreeSet::new();
-    for evaluator in matched_evaluators {
-        if !has_pre_row_fetch_guard && let Some(cond) = &evaluator.condition {
-            cond.collect_used_columns(&mut needed);
-        }
-        if let Some(update_list) = &evaluator.update {
-            for rhs in update_list.values() {
-                rhs.collect_used_columns(&mut needed);
-            }
-        }
-    }
-    if matched_evaluators.iter().any(|e| e.update.is_some()) {
-        let direct_overwritten = if direct_update_without_predicate {
-            matched_evaluators[0].update.as_ref()
-        } else {
-            None
-        };
-        for (field_idx, col_name) in field_index_map {
-            if direct_overwritten.is_some_and(|updates| updates.contains_key(field_idx)) {
-                continue;
-            }
-            if let Ok(sym_id) = col_name.parse::<usize>() {
-                needed.insert(Symbol::new(sym_id));
-            }
-        }
-    }
-    needed
-}
-
-#[cfg(test)]
-mod merge_split_payload_tests {
-    use databend_common_sql::plans::MatchedEvaluator;
-
-    use super::*;
-
-    fn col_ref(sym: usize, ty: DataType) -> ScalarExpr {
-        ScalarExpr::BoundColumnRef(BoundColumnRef {
-            span: None,
-            column: ColumnBindingBuilder::new(
-                format!("c{sym}"),
-                Symbol::new(sym),
-                Box::new(ty),
-                Visibility::Visible,
-            )
-            .build(),
-        })
-    }
-
-    #[test]
-    fn test_collect_needed_lazy_columns_cases() {
-        let field_index_map = HashMap::from([
-            (0, "10".to_string()),
-            (1, "11".to_string()),
-            (2, "12".to_string()),
-        ]);
-
-        // All target fields unconditionally overwritten -> none needed lazily.
-        let full_overwrite = vec![MatchedEvaluator {
-            condition: Some(col_ref(10, DataType::Boolean)),
-            update: Some(HashMap::from([
-                (0, col_ref(1, DataType::Number(NumberDataType::Int64))),
-                (1, col_ref(2, DataType::String)),
-                (2, col_ref(3, DataType::Variant)),
-            ])),
-        }];
-        let needed = collect_needed_lazy_columns(&full_overwrite, &field_index_map, true, true);
-        assert!(
-            [10, 11, 12]
-                .iter()
-                .all(|&id| !needed.contains(&Symbol::new(id)))
-        );
-
-        // Overwrite 0 from source, self-reference 1, preserve 2 -> keep 11 and 12 only.
-        let partial = vec![MatchedEvaluator {
-            condition: None,
-            update: Some(HashMap::from([
-                (0, col_ref(1, DataType::String)),
-                (1, col_ref(11, DataType::Number(NumberDataType::Int64))),
-            ])),
-        }];
-        let needed = collect_needed_lazy_columns(&partial, &field_index_map, false, true);
-        assert!(!needed.contains(&Symbol::new(10)));
-        assert!(needed.contains(&Symbol::new(11)));
-        assert!(needed.contains(&Symbol::new(12)));
-
-        // Delete-only prunes everything.
-        let delete_only = vec![MatchedEvaluator {
-            condition: Some(col_ref(10, DataType::Boolean)),
-            update: None,
-        }];
-        assert!(
-            collect_needed_lazy_columns(&delete_only, &field_index_map, true, false).is_empty()
-        );
-
-        // Multi-clause cannot use direct_update_without_predicate -> keep all target fields.
-        let multi = vec![
-            MatchedEvaluator {
-                condition: Some(col_ref(10, DataType::Boolean)),
-                update: None,
-            },
-            MatchedEvaluator {
-                condition: Some(col_ref(10, DataType::Boolean)),
-                update: Some(HashMap::from([
-                    (0, col_ref(1, DataType::Number(NumberDataType::Int64))),
-                    (1, col_ref(2, DataType::String)),
-                ])),
-            },
-        ];
-        let needed = collect_needed_lazy_columns(&multi, &field_index_map, true, false);
-        assert!(needed.contains(&Symbol::new(10)) && needed.contains(&Symbol::new(11)));
-    }
-
-    #[test]
-    fn test_build_matched_pre_filter_non_zero_symbol_ids() {
-        // Regression test: type_check_in already resolves Symbol names to positional offsets.
-        let input_schema = DataSchema::new(vec![
-            DataField::new("10", DataType::Boolean),
-            DataField::new("20", DataType::Number(NumberDataType::Int64)),
-        ]);
-        let evaluators = vec![MatchedEvaluator {
-            condition: Some(col_ref(10, DataType::Boolean)),
-            update: None,
-        }];
-        let pre = build_matched_pre_filter(&FunctionContext::default(), &evaluators, &input_schema)
-            .unwrap();
-        assert!(pre.is_some());
-    }
-
-    #[test]
-    fn test_is_compact_guard_type_accepts_scalars_rejects_wide_types() {
-        assert!(is_compact_guard_type(&DataType::Boolean));
-        assert!(is_compact_guard_type(&DataType::Number(
-            NumberDataType::Int64
-        )));
-        assert!(is_compact_guard_type(&DataType::Nullable(Box::new(
-            DataType::Timestamp
-        ))));
-        assert!(is_compact_guard_type(&DataType::Date));
-        assert!(!is_compact_guard_type(&DataType::Variant));
-        assert!(!is_compact_guard_type(&DataType::String));
-        assert!(!is_compact_guard_type(&DataType::Nullable(Box::new(
-            DataType::Variant
-        ))));
-    }
-
-    #[test]
-    fn test_build_matched_pre_filter_short_circuits_throwing_later_guard() {
-        use databend_common_column::bitmap::Bitmap;
-        use databend_common_expression::BlockEntry;
-        use databend_common_expression::Column;
-        use databend_common_expression::DataBlock;
-        use databend_common_expression::Evaluator;
-        use databend_common_expression::FromData;
-        use databend_common_expression::Value;
-        use databend_common_expression::types::Int64Type;
-        use databend_common_expression::types::NumberScalar;
-
-        let i64_t = DataType::Number(NumberDataType::Int64);
-        let input_schema = DataSchema::new(vec![DataField::new("10", i64_t.clone())]);
-
-        let lit_i64 = |v: i64| {
-            ScalarExpr::ConstantExpr(ConstantExpr {
-                span: None,
-                value: Scalar::Number(NumberScalar::Int64(v)),
-            })
-        };
-        let fn_call = |name: &str, args: Vec<ScalarExpr>, ret: DataType| {
-            ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: name.to_string(),
-                params: vec![],
-                arguments: args,
-                return_type: Box::new(ret),
-            })
-        };
-
-        // Clause 1: s.x = 0; Clause 2: 10 DIV s.x > 1 (throws division by zero if evaluated on s.x = 0).
-        let cond1 = fn_call(
-            "eq",
-            vec![col_ref(10, i64_t.clone()), lit_i64(0)],
-            DataType::Boolean,
-        );
-        let div_expr = fn_call(
-            "div",
-            vec![lit_i64(10), col_ref(10, i64_t.clone())],
-            i64_t.clone(),
-        );
-        let cond2 = fn_call("gt", vec![div_expr, lit_i64(1)], DataType::Boolean);
-
-        let evaluators = vec![
-            MatchedEvaluator {
-                condition: Some(cond1),
-                update: None,
-            },
-            MatchedEvaluator {
-                condition: Some(cond2),
-                update: None,
-            },
-        ];
-
-        let fctx = FunctionContext::default();
-        let pre = build_matched_pre_filter(&fctx, &evaluators, &input_schema)
-            .unwrap()
-            .expect("expected combined pre-filter");
-        let expr = pre.as_expr(&BUILTIN_FUNCTIONS);
-
-        // Rows: x = 0 (clause 1 matches -> must short-circuit clause 2),
-        //       x = 2 (10 DIV 2 = 5 > 1 -> true),
-        //       x = 10 (10 DIV 10 = 1 > 1 -> false).
-        let block = DataBlock::new(
-            vec![BlockEntry::Column(Int64Type::from_data(vec![0, 2, 10]))],
-            3,
-        );
-        let evaluator = Evaluator::new(&block, &fctx, &BUILTIN_FUNCTIONS);
-        let val = evaluator.run(&expr).unwrap();
-        let Value::Column(Column::Boolean(bm)) = val else {
-            panic!("expected Boolean column, got {val:?}");
-        };
-        assert_eq!(bm, Bitmap::from([true, true, false]));
     }
 }

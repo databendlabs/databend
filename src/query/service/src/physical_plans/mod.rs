@@ -45,6 +45,7 @@ mod physical_join;
 mod physical_limit;
 mod physical_multi_table_insert;
 mod physical_mutation;
+mod physical_mutation_guard;
 mod physical_mutation_into_organize;
 mod physical_mutation_into_split;
 mod physical_mutation_manipulate;
