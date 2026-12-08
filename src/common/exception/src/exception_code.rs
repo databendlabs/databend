@@ -368,10 +368,11 @@ build_exceptions! {
     WrongSequenceCount(1125, "42000"),
     /// Unknown sequence
     UnknownSequence(1126, "42704"),
+    // TODO(#21296): Split sequence lookup, range, and storage errors before reclassifying.
     /// Sequence error
-    SequenceError(3101),
+    SequenceError(3101, "XX000"),
     /// AutoIncrement error
-    AutoIncrementError(3102),
+    AutoIncrementError(3102, "22003"),
 
     // Virtual Column Errors [1128-1129]
     /// Virtual column ID out of bound
@@ -406,12 +407,13 @@ build_exceptions! {
     // License Errors [1401-1404]
     /// License key parse error
     LicenseKeyParseError(1401),
+    // TODO(#21296): Separate invalid license metadata from missing feature entitlement.
     /// License key is invalid
-    LicenseKeyInvalid(1402),
+    LicenseKeyInvalid(1402, "XX000"),
     /// Enterprise feature not enabled
     EnterpriseFeatureNotEnable(1403, "42000"),
     /// License key expired
-    LicenseKeyExpired(1404),
+    LicenseKeyExpired(1404, "42000"),
 
     // Index Errors [1503, 1601-1603, 2720-2726]
     /// Column referenced by index
