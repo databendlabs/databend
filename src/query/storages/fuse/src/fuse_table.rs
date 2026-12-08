@@ -94,6 +94,7 @@ use databend_common_storage::StorageMetrics;
 use databend_common_storage::StorageMetricsLayer;
 use databend_common_storage::init_operator;
 use databend_common_storage::init_operator_with_policy_scope;
+use databend_common_storage::is_history_log_table;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_index::BloomIndexType;
@@ -321,18 +322,18 @@ impl FuseTable {
                 match storage_params {
                     // External or attached table.
                     Some(sp) => {
+                        // Special handling for history tables. Since history
+                        // table storage params are fully generated from server
+                        // config, we both allow the credential chain and treat
+                        // the operator as trusted (skipping the request-time
+                        // endpoint egress policy).
+                        let is_system_history = is_system_history_table(table_info, &sp);
                         let sp = apply_storage_class(
                             table_info,
                             sp,
                             storage_class_specs,
                             TableStorageKind::External,
                         )?;
-                        // Special handling for history tables. Since history
-                        // table storage params are fully generated from server
-                        // config, we both allow the credential chain and treat
-                        // the operator as trusted (skipping the request-time
-                        // endpoint egress policy).
-                        let is_system_history = is_system_history_table(table_info);
                         let sp = if is_system_history {
                             allow_credential_chain_for_s3(sp)
                         } else {
@@ -1859,15 +1860,16 @@ pub enum RetentionPolicy {
     ByNumOfSnapshotsToKeep(usize),
 }
 
-/// Returns true if `table_info` belongs to the `system_history` database.
+/// Returns true if `table_info` is a history log table in `system_history`
+/// whose `storage` still matches the configured `log.history.storage`.
 ///
-/// `system_history` storage params are fully generated from server config, so
-/// callers can treat them as trusted (e.g. allow the AWS credential chain and
-/// skip the user-SQL endpoint egress policy).
-fn is_system_history_table(table_info: &TableInfo) -> bool {
+/// Such storage params are fully generated from server config, so callers can
+/// treat them as trusted (e.g. allow the AWS credential chain and skip the
+/// user-SQL endpoint egress policy).
+fn is_system_history_table(table_info: &TableInfo, storage: &StorageParams) -> bool {
     table_info
         .database_name()
-        .is_ok_and(|db_name| db_name.eq_ignore_ascii_case("system_history"))
+        .is_ok_and(|db_name| is_history_log_table(db_name, &table_info.name, storage))
 }
 
 /// Force-enable the AWS credential chain on S3 storage params when it has not
@@ -1932,23 +1934,13 @@ mod tests {
     }
 
     #[test]
-    fn test_is_system_history_table_matches_case_insensitively() {
-        for db in &["system_history", "SYSTEM_HISTORY", "System_History"] {
+    fn test_is_system_history_table_requires_configured_history_storage() {
+        // Without `log.history.storage` on this node, no table is trusted by
+        // its database name alone.
+        for db in &["system_history", "SYSTEM_HISTORY", "user_db"] {
             let info = table_info_with_db(db);
             assert!(
-                is_system_history_table(&info),
-                "'{db}' should be treated as system_history"
-            );
-        }
-    }
-
-    #[test]
-    fn test_is_system_history_table_rejects_other_dbs() {
-        // These database names must NOT be treated as system_history.
-        for db in &["user_db", "system_history_backup", "SYSTEM", "default"] {
-            let info = table_info_with_db(db);
-            assert!(
-                !is_system_history_table(&info),
+                !is_system_history_table(&info, &StorageParams::Memory),
                 "db '{db}' must not be treated as system_history"
             );
         }

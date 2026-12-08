@@ -221,6 +221,29 @@ async fn test_create_history_stage_requires_account_admin() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_ddl_into_history_database_requires_history_user() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.execute_command("create database user_db").await?;
+
+    for sql in [
+        "create database system_history",
+        "create or replace database system_history",
+        "create database if not exists SYSTEM_HISTORY",
+        "alter database user_db rename to system_history",
+    ] {
+        let err = fixture.execute_command(sql).await.expect_err(sql);
+        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
+    }
+
+    fixture
+        .execute_command("alter database user_db rename to user_db2")
+        .await?;
+    fixture.execute_command("create database other_db").await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_user_name_must_be_a_single_path_component() -> Result<()> {
     let fixture = TestFixture::setup().await?;
 

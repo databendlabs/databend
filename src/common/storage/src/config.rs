@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::path::Path;
@@ -21,6 +22,7 @@ use std::sync::Arc;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_exception::ErrorCode;
+use databend_common_meta_app::principal::SENSITIVE_SYSTEM_RESOURCE;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::storage::StorageParams;
@@ -205,6 +207,48 @@ pub fn is_history_log_stage(stage: &StageInfo) -> bool {
         && GlobalInstance::try_get::<HistoryLogStage>().is_some_and(|s| s.matches(stage))
 }
 
+/// The node's history log tables on external storage, as resolved from
+/// `log.history.storage`, keyed by table name.
+///
+/// Reads of these tables may use the ambient credential chain and skip the
+/// endpoint egress policy, since their storage comes from server config. A
+/// table only qualifies while it is in `system_history` and its stored storage
+/// params still match the configured storage.
+#[derive(Clone, Default)]
+pub struct HistoryLogTables {
+    expected: Arc<parking_lot::RwLock<HashMap<String, StorageParams>>>,
+}
+
+impl HistoryLogTables {
+    pub fn init() -> HistoryLogTables {
+        let tables = HistoryLogTables::default();
+        GlobalInstance::set(tables.clone());
+        tables
+    }
+
+    pub fn set_expected(&self, tables: HashMap<String, StorageParams>) {
+        *self.expected.write() = tables;
+    }
+
+    pub fn matches(&self, db_name: &str, table_name: &str, storage: &StorageParams) -> bool {
+        db_name.eq_ignore_ascii_case(SENSITIVE_SYSTEM_RESOURCE)
+            && self
+                .expected
+                .read()
+                .get(table_name)
+                .is_some_and(|expected| {
+                    storage_params_eq_ignore_credential_chain(storage, expected)
+                })
+    }
+}
+
+/// Whether a table is one of the node's history log tables on the configured
+/// external storage.
+pub fn is_history_log_table(db_name: &str, table_name: &str, storage: &StorageParams) -> bool {
+    GlobalInstance::try_get::<HistoryLogTables>()
+        .is_some_and(|tables| tables.matches(db_name, table_name, storage))
+}
+
 /// Compares storage params, ignoring the runtime-only credential chain flags.
 pub fn storage_params_eq_ignore_credential_chain(lhs: &StorageParams, rhs: &StorageParams) -> bool {
     match (lhs, rhs) {
@@ -376,5 +420,70 @@ impl ShareTableConfig {
 
     pub fn instance() -> ShareTableConfig {
         GlobalInstance::get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use databend_common_meta_app::storage::StorageParams;
+    use databend_common_meta_app::storage::StorageS3Config;
+
+    use super::HistoryLogTables;
+
+    fn s3(bucket: &str, root: &str, allow_credential_chain: Option<bool>) -> StorageParams {
+        StorageParams::S3(StorageS3Config {
+            endpoint_url: "https://s3.amazonaws.com".to_string(),
+            region: "us-east-1".to_string(),
+            bucket: bucket.to_string(),
+            root: root.to_string(),
+            allow_credential_chain,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn test_history_log_tables_match_configured_storage() {
+        let tables = HistoryLogTables::default();
+        tables.set_expected(HashMap::from([(
+            "log_history".to_string(),
+            s3("history", "/logs/log_history/", Some(true)),
+        )]));
+
+        // The credential chain flag is not persisted in meta.
+        let stored = s3("history", "/logs/log_history/", None);
+        for db in ["system_history", "SYSTEM_HISTORY"] {
+            assert!(tables.matches(db, "log_history", &stored), "{db}");
+        }
+
+        for (db, table, storage) in [
+            ("user_db", "log_history", stored.clone()),
+            ("system_history_backup", "log_history", stored.clone()),
+            ("system_history", "query_history", stored.clone()),
+            (
+                "system_history",
+                "log_history",
+                s3("history", "/other/", None),
+            ),
+            (
+                "system_history",
+                "log_history",
+                s3("other", "/logs/log_history/", None),
+            ),
+            ("system_history", "log_history", StorageParams::Memory),
+        ] {
+            assert!(
+                !tables.matches(db, table, &storage),
+                "{db}.{table} {storage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_history_log_tables_match_nothing_by_default() {
+        let tables = HistoryLogTables::default();
+        let stored = s3("history", "/logs/log_history/", None);
+        assert!(!tables.matches("system_history", "log_history", &stored));
     }
 }

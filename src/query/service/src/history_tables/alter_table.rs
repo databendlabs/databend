@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_ast::ast::UriLocation;
 use databend_common_base::runtime::CaptureLogSettings;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
@@ -24,7 +23,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRef;
 use databend_common_sql::Planner;
-use databend_common_sql::binder::parse_uri_location;
 use databend_common_sql::plans::Plan;
 use databend_common_storage::storage_params_eq_ignore_credential_chain;
 use log::info;
@@ -144,15 +142,7 @@ pub async fn should_reset(
     }
 
     if let Some(c) = connection {
-        let uri = format!("{}{}/", c.uri, "log_history");
-        let mut uri_location = UriLocation::from_uri(uri, c.params.clone())?;
-        let mut payload = ThreadTracker::new_tracking_payload();
-        payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
-
-        let (new_storage_params, _) = payload
-            // History storage comes from server config.
-            .tracking(parse_uri_location(&mut uri_location, true))
-            .await?;
+        let new_storage_params = c.table_storage_params("log_history").await?;
 
         // External1 -> External2
         // return error to prevent cyclic conversion
