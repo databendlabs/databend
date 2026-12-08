@@ -129,22 +129,16 @@ fn key_type() -> impl Strategy<Value = DataType> {
         ]
     });
     // A state is a column of its own, not a field of another value. Its state type is not
-    // nullable, and not `Null`: the group hash of a constant reads such a state as a non null
-    // value.
-    let data_type = (data_type, any::<bool>(), any::<bool>()).prop_map(|(ty, state, nullable)| {
+    // nullable, and not `Null`, the server never makes such states. `Opaque` is internal, and not
+    // a group key type.
+    (data_type, any::<bool>(), any::<bool>()).prop_map(|(ty, state, nullable)| {
         let ty = match ty.remove_nullable() {
             DataType::Null => ty,
             state_type if state => aggregate_state(state_type),
             _ => ty,
         };
         if nullable { ty.wrap_nullable() } else { ty }
-    });
-    // An opaque value has no default, so it cannot be nested or nullable. `Opaque(1)` does not
-    // fit the row: its slot is 8 bytes, it is written as the 12 bytes of a serialized value.
-    prop_oneof![
-        9 => data_type,
-        1 => (2..=3_usize).prop_map(DataType::Opaque),
-    ]
+    })
 }
 
 fn shape() -> impl Strategy<Value = Shape> {
