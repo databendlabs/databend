@@ -37,7 +37,6 @@ use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_catalog::plan::VirtualColumnInfo;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ColumnId;
 use databend_common_expression::ConstantFolder;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
@@ -1045,11 +1044,7 @@ impl PhysicalPlanBuilder {
             let mut virtual_col_indices = HashSet::new();
             for index in columns {
                 let col_index = match metadata.column(*index) {
-                    ColumnEntry::BaseTableColumn(BaseTableColumn {
-                        column_name,
-                        column_id,
-                        ..
-                    }) => base_table_field_index(schema, column_name, *column_id)?,
+                    ColumnEntry::BaseTableColumn(column) => base_table_field_index(schema, column)?,
                     ColumnEntry::DerivedColumn(DerivedColumn { alias, .. }) => {
                         schema.index_of(alias)?
                     }
@@ -1086,17 +1081,12 @@ impl PhysicalPlanBuilder {
             for index in columns {
                 let column = metadata.column(*index);
                 match column {
-                    ColumnEntry::BaseTableColumn(BaseTableColumn {
-                        column_name,
-                        path_indices,
-                        column_id,
-                        ..
-                    }) => match path_indices {
+                    ColumnEntry::BaseTableColumn(base_column) => match &base_column.path_indices {
                         Some(path_indices) => {
                             col_indices.insert(column.index().as_usize(), path_indices.to_vec());
                         }
                         None => {
-                            let idx = base_table_field_index(schema, column_name, *column_id)?;
+                            let idx = base_table_field_index(schema, base_column)?;
                             col_indices.insert(column.index().as_usize(), vec![idx]);
                         }
                     },
@@ -1125,34 +1115,37 @@ impl PhysicalPlanBuilder {
     }
 }
 
-/// The index in `schema` of the table column `name` bound with `column_id`.
+/// The index in `schema` of the table column `column`.
 ///
 /// Columns are resolved by name, and the first column of that name is taken. Stream columns
 /// and internal columns are appended to the table schema, so a table column of the same name
 /// would be taken in place of the column bound by the query.
 pub(crate) fn base_table_field_index(
     schema: &TableSchema,
-    name: &str,
-    column_id: ColumnId,
+    column: &BaseTableColumn,
 ) -> Result<usize> {
-    let index = schema.index_of(name)?;
-    check_field_column_id(schema, index, column_id)?;
+    let index = schema.index_of(&column.column_name)?;
+    check_base_table_field(schema, index, column)?;
     Ok(index)
 }
 
-/// Checks that the field at `index` of `schema`, resolved by name, is the column `column_id`.
-pub(crate) fn check_field_column_id(
+/// Checks that the field at `index` of `schema`, resolved by name, has the column id and the
+/// type of the table column `column`.
+pub(crate) fn check_base_table_field(
     schema: &TableSchema,
     index: usize,
-    column_id: ColumnId,
+    column: &BaseTableColumn,
 ) -> Result<()> {
     let field = schema.field(index);
-    if field.column_id() != column_id {
+    if field.column_id() != column.column_id || field.data_type() != &column.data_type {
         return Err(ErrorCode::TableSchemaMismatch(format!(
-            "column {:?} resolves to column id {} instead of {column_id}, \
+            "column {:?} resolves to column id {} of type {} instead of column id {} of type {}, \
              the table schema has more than one column of this name",
             field.name(),
             field.column_id(),
+            field.data_type(),
+            column.column_id,
+            column.data_type,
         )));
     }
     Ok(())

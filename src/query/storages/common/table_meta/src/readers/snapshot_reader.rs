@@ -51,7 +51,7 @@ impl VersionedReader<TableSnapshot> for SnapshotVersion {
                 TableSnapshotV2::from(ts).into()
             }
         };
-        r.ensure_field_names_unique()?;
+        r.ensure_schema_columns_valid()?;
         Ok(r)
     }
 }
@@ -104,6 +104,10 @@ mod tests {
     use std::marker::PhantomData;
 
     use chrono::TimeDelta;
+    use databend_common_expression::ColumnId;
+    use databend_common_expression::FILE_LAST_MODIFIED_COLUMN_ID;
+    use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
+    use databend_common_expression::ROW_ID_COLUMN_ID;
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::types::NumberDataType;
@@ -111,15 +115,15 @@ mod tests {
     use super::*;
     use crate::meta::TableMetaTimestamps;
 
-    fn encoded_snapshot(names: &[&str]) -> Vec<u8> {
-        let fields = names
-            .iter()
-            .map(|name| TableField::new(name, TableDataType::Number(NumberDataType::Int64)))
-            .collect();
+    fn encoded_snapshot(fields: Vec<TableField>) -> Vec<u8> {
         TableSnapshot::try_new(
             None,
             None,
-            TableSchema::new(fields),
+            TableSchema {
+                fields,
+                metadata: Default::default(),
+                next_column_id: 100,
+            },
             Statistics::default(),
             vec![],
             None,
@@ -131,17 +135,72 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn test_read_snapshot_with_duplicate_column_names() {
-        let reader = SnapshotVersion::V4(PhantomData);
-        let snapshot = reader
-            .read(Cursor::new(encoded_snapshot(&["a", "b"])))
-            .unwrap();
-        assert_eq!(snapshot.schema.num_fields(), 2);
+    fn field(name: &str, data_type: TableDataType, column_id: ColumnId) -> TableField {
+        TableField::new_from_column_id(name, data_type, column_id)
+    }
 
-        let err = reader
-            .read(Cursor::new(encoded_snapshot(&["a", "b", "a"])))
-            .unwrap_err();
-        assert!(err.message().contains("duplicate column name"), "{err}");
+    #[test]
+    fn test_read_snapshot_with_invalid_columns() {
+        let int = TableDataType::Number(NumberDataType::Int64);
+        let tuple = TableDataType::Tuple {
+            fields_name: vec!["x".to_string(), "y".to_string()],
+            fields_type: vec![int.clone(), int.clone()],
+        };
+        let reader = SnapshotVersion::V4(PhantomData);
+        let read = |fields| reader.read(Cursor::new(encoded_snapshot(fields)));
+
+        // The fields of the tuple take the column ids 1 and 2.
+        let snapshot = read(vec![
+            field("a", int.clone(), 0),
+            field("t", tuple.clone(), 1),
+            field("b", int.clone(), 3),
+        ])
+        .unwrap();
+        assert_eq!(snapshot.schema.num_fields(), 3);
+
+        for (fields, reason) in [
+            (
+                vec![
+                    field("a", int.clone(), 0),
+                    field("b", int.clone(), 1),
+                    field("a", int.clone(), 2),
+                ],
+                "duplicate column name \"a\"",
+            ),
+            (
+                vec![field("a", int.clone(), 0), field("b", int.clone(), 0)],
+                "duplicate column id 0",
+            ),
+            (
+                vec![field("t", tuple.clone(), 0), field("b", int.clone(), 1)],
+                "duplicate column id 1",
+            ),
+            (
+                vec![
+                    field("a", int.clone(), 0),
+                    field(
+                        "_origin_version",
+                        TableDataType::String,
+                        ORIGIN_VERSION_COLUMN_ID,
+                    ),
+                ],
+                "reserved column id",
+            ),
+            (
+                vec![field("a", int.clone(), ROW_ID_COLUMN_ID)],
+                "reserved column id",
+            ),
+            (
+                vec![field("t", tuple.clone(), ORIGIN_VERSION_COLUMN_ID - 1)],
+                "reserved column id",
+            ),
+            (
+                vec![field("t", tuple, FILE_LAST_MODIFIED_COLUMN_ID - 1)],
+                "reserved column id",
+            ),
+        ] {
+            let err = read(fields).unwrap_err();
+            assert!(err.message().contains(reason), "{reason}: {err}");
+        }
     }
 }
