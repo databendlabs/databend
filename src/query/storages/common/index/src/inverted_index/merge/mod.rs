@@ -42,6 +42,7 @@ pub use source::MergeSourceDirectory;
 pub use source::MergeSourceReader;
 pub use source::SOURCE_OPEN_TAIL_READ_SIZE;
 pub use source::StreamHead;
+pub use source::StreamingTotals;
 pub use source::check_schema;
 pub use source::json_term_record_option;
 pub use source::merge_source_tail_range;

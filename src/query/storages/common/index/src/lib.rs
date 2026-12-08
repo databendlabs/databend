@@ -104,6 +104,7 @@ pub use inverted_index::SliceTerm;
 pub use inverted_index::StreamHead;
 pub use inverted_index::StreamingFileHandle;
 pub use inverted_index::StreamingReadStats;
+pub use inverted_index::StreamingTotals;
 pub use inverted_index::TERM_COST_CHECKPOINT_BYTES;
 pub use inverted_index::TERM_WINDOW_BYTES;
 pub use inverted_index::TermCostCheckpoint;

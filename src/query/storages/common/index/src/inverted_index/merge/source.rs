@@ -20,6 +20,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use databend_storages_common_io::OperatorRangeReader;
 use databend_storages_common_io::RangeReader;
@@ -176,6 +177,46 @@ pub fn check_schema(schema: &Schema) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Read counters of the streamed components of one or more sources, added up.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StreamingTotals {
+    pub fetches: u64,
+    pub fetched_bytes: u64,
+    pub behind_reads: u64,
+    pub peak_resident: u64,
+    pub spanning_reads: u64,
+    pub lock_wait: Duration,
+    pub fetch_time: Duration,
+    pub fetch_wait: Duration,
+    pub behind_time: Duration,
+}
+
+impl StreamingTotals {
+    pub fn add(&mut self, stats: &StreamingReadStats) {
+        self.fetches += stats.fetches();
+        self.fetched_bytes += stats.fetched_bytes();
+        self.behind_reads += stats.behind_reads();
+        self.peak_resident += stats.peak_resident();
+        self.spanning_reads += stats.spanning_reads();
+        self.lock_wait += stats.lock_wait();
+        self.fetch_time += stats.fetch_time();
+        self.fetch_wait += stats.fetch_wait();
+        self.behind_time += stats.behind_time();
+    }
+
+    pub fn merge(&mut self, other: &StreamingTotals) {
+        self.fetches += other.fetches;
+        self.fetched_bytes += other.fetched_bytes;
+        self.behind_reads += other.behind_reads;
+        self.peak_resident += other.peak_resident;
+        self.spanning_reads += other.spanning_reads;
+        self.lock_wait += other.lock_wait;
+        self.fetch_time += other.fetch_time;
+        self.fetch_wait += other.fetch_wait;
+        self.behind_time += other.behind_time;
+    }
 }
 
 /// One source bundle of a merge: its footer plus read handles over the bundle object and its
@@ -349,17 +390,13 @@ impl MergeSourceDirectory {
         &self.inner.footer
     }
 
-    /// Read counters summed over the streamed components opened so far: fetches, fetched
-    /// bytes, reads behind the stream, and the peak resident bytes of every stream added up.
-    pub fn streaming_totals(&self) -> [u64; 4] {
+    /// Read counters summed over the streamed components opened so far; the peak resident
+    /// bytes of every stream are added up.
+    pub fn streaming_totals(&self) -> StreamingTotals {
         let streams = self.inner.streams.lock().unwrap();
-        let mut totals = [0u64; 4];
+        let mut totals = StreamingTotals::default();
         for stream in streams.values() {
-            let stats = stream.stats();
-            totals[0] += stats.fetches();
-            totals[1] += stats.fetched_bytes();
-            totals[2] += stats.behind_reads();
-            totals[3] += stats.peak_resident();
+            totals.add(&stream.stats());
         }
         totals
     }

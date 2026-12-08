@@ -41,6 +41,7 @@ use databend_storages_common_index::OutputWriteContext;
 use databend_storages_common_index::OutputWriter;
 use databend_storages_common_index::RowMapping;
 use databend_storages_common_index::StreamHead;
+use databend_storages_common_index::StreamingTotals;
 use databend_storages_common_index::TermWindow;
 use databend_storages_common_index::checkpoint_bytes_for;
 use databend_storages_common_index::merge_window_with_stats;
@@ -301,11 +302,9 @@ impl Drop for InvertedIndexMerger {
     /// The merger goes away with its last partition, so this is where the read counters of
     /// its source streams are complete.
     fn drop(&mut self) {
-        let mut totals = [0u64; 4];
+        let mut streams = StreamingTotals::default();
         for source in &self.sources {
-            for (total, value) in totals.iter_mut().zip(source.directory.streaming_totals()) {
-                *total += value;
-            }
+            streams.merge(&source.directory.streaming_totals());
         }
         let stats = &self.stats;
         let total = WindowStats::duration(&stats.total_nanos);
@@ -324,7 +323,9 @@ impl Drop for InvertedIndexMerger {
              read_postings_docs={:?}, read_term_advance={term_merge:?}, \
              posting_lists={}, postings_bytes={}, positions_bytes={}, positions={}, \
              stream_fetches={}, stream_fetched_bytes={}, reads_behind_stream={}, \
-             stream_resident_peak_bytes={}, memory_mib=[{}]",
+             stream_resident_peak_bytes={}, stream_lock_wait={:?}, stream_fetch={:?}, \
+             stream_fetch_wait={:?}, stream_behind={:?}, stream_spanning_reads={}, \
+             memory_mib=[{}]",
             self.name,
             self.created.elapsed(),
             self.sources.len(),
@@ -337,10 +338,15 @@ impl Drop for InvertedIndexMerger {
             count(&stats.postings_bytes),
             count(&stats.positions_bytes),
             count(&stats.positions_count),
-            totals[0],
-            totals[1],
-            totals[2],
-            totals[3],
+            streams.fetches,
+            streams.fetched_bytes,
+            streams.behind_reads,
+            streams.peak_resident,
+            streams.lock_wait,
+            streams.fetch_time,
+            streams.fetch_wait,
+            streams.behind_time,
+            streams.spanning_reads,
             MemorySnapshot::current()
         );
     }

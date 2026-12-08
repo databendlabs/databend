@@ -61,6 +61,7 @@ pub use merge::SliceTerm;
 pub use merge::StreamHead;
 pub use merge::StreamingFileHandle;
 pub use merge::StreamingReadStats;
+pub use merge::StreamingTotals;
 pub use merge::TERM_COST_CHECKPOINT_BYTES;
 pub use merge::TERM_WINDOW_BYTES;
 pub use merge::TermCostCheckpoint;
