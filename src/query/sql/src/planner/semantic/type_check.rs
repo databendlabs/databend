@@ -433,7 +433,7 @@ pub trait UdfAdapter: Clone {
     fn fold_udf_server(
         &self,
         _name: &str,
-        _args: Vec<Scalar>,
+        _args: impl Iterator<Item = Scalar>,
         _udf_definition: UDFServer,
     ) -> Result<Scalar> {
         Err(missing_type_check_adapter_dependency("udf server folding"))
