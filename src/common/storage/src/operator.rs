@@ -934,12 +934,22 @@ impl OperatorRegistry for DataOperator {
 pub struct IcebergFileIO {
     scheme: String,
     props: std::collections::HashMap<String, String>,
+    /// Host of the table location. Azure paths name their endpoint host, so
+    /// only paths on this host are opened with the table's credentials.
+    table_host: Option<String>,
 }
 
 impl IcebergFileIO {
-    pub fn new(file_io: iceberg::io::FileIO) -> Self {
+    pub fn new(file_io: iceberg::io::FileIO, table_location: &str) -> Self {
         let (scheme, props, _extensions) = file_io.into_builder().into_parts();
-        Self { scheme, props }
+        let table_host = url::Url::parse(table_location)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string));
+        Self {
+            scheme,
+            props,
+            table_host,
+        }
     }
 
     fn validate_s3_credentials(&self) -> Result<()> {
@@ -969,6 +979,15 @@ impl IcebergFileIO {
             .map_err(|e| Error::new(ErrorKind::InvalidInput, e.to_string()))?;
 
         let scheme = url.scheme();
+        if iceberg_storage_kind(scheme) != iceberg_storage_kind(&self.scheme) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "iceberg location {location} does not match the table storage scheme `{}`",
+                    self.scheme
+                ),
+            ));
+        }
 
         // Handle file:// and memory:// URIs which don't have a host/bucket
         let is_local_scheme = matches!(scheme, "file" | "memory" | "");
@@ -1075,10 +1094,9 @@ impl IcebergFileIO {
                 "adls.client-id" => Some("client_id"),
                 "adls.client-secret" => Some("client_secret"),
                 "adls.authority-host" => Some("authority_host"),
-                _ => {
-                    opendal_config.insert(key.clone(), value.clone());
-                    None
-                }
+                // Like iceberg-rust's own FileIO, other properties are not
+                // passed on as raw OpenDAL options.
+                _ => None,
             };
 
             if let Some(opendal_key) = opendal_key {
@@ -1089,21 +1107,28 @@ impl IcebergFileIO {
         // Azdls names the container `filesystem` and needs the account endpoint; both are in
         // the location (`abfss://<filesystem>@<host>/...`), as iceberg-rust's own Azdls
         // storage reads them.
+        //
+        // The endpoint comes from the path, so the table's credentials are only
+        // sent for paths on the table location's host.
         if matches!(scheme, "abfs" | "abfss" | "wasb" | "wasbs") {
+            let host = url.host_str().unwrap_or_default();
+            let table_host = self.table_host.as_deref().unwrap_or_default();
+            if host.is_empty() || !host.eq_ignore_ascii_case(table_host) {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "iceberg location {location} is not on the table location host `{table_host}`"
+                    ),
+                ));
+            }
             if !url.username().is_empty() {
-                opendal_config
-                    .entry("filesystem".to_string())
-                    .or_insert_with(|| url.username().to_string());
+                opendal_config.insert("filesystem".to_string(), url.username().to_string());
             }
-            if let Some(host) = url.host_str() {
-                let http = match scheme {
-                    "abfs" | "wasb" => "http",
-                    _ => "https",
-                };
-                opendal_config
-                    .entry("endpoint".to_string())
-                    .or_insert_with(|| format!("{http}://{host}"));
-            }
+            let http = match scheme {
+                "abfs" | "wasb" => "http",
+                _ => "https",
+            };
+            opendal_config.insert("endpoint".to_string(), format!("{http}://{host}"));
         }
 
         let opendal_scheme = match self.scheme.as_str() {
@@ -1125,6 +1150,18 @@ impl IcebergFileIO {
             .map_err(|e| Error::other(e.to_string()))?;
 
         Ok((op, relative_path_pos))
+    }
+}
+
+/// Schemes that name the same storage service share a kind. Azure schemes
+/// differ in transport (`abfs` is plain HTTP, `abfss` is HTTPS), so each one is
+/// its own kind.
+fn iceberg_storage_kind(scheme: &str) -> &str {
+    match scheme {
+        "s3" | "s3a" => "s3",
+        "gs" | "gcs" => "gcs",
+        "file" | "" => "file",
+        other => other,
     }
 }
 
@@ -1197,6 +1234,7 @@ mod tests {
                 ("s3.access-key-id".to_string(), "s3_access".to_string()),
                 ("s3.secret-access-key".to_string(), "s3_secret".to_string()),
             ]),
+            table_host: None,
         };
 
         let res = file_io.build_operator("s3://bucket/path/to/file.parquet");
@@ -1208,15 +1246,11 @@ mod tests {
 
     #[test]
     fn iceberg_file_io_azdls_path_skips_filesystem_in_authority() {
-        let file_io = IcebergFileIO {
-            scheme: "abfss".to_string(),
-            props: HashMap::from([("adls.sas-token".to_string(), "sv=token".to_string())]),
-        };
-
         for prefix in [
             "abfss://myfs@myaccount.dfs.core.windows.net/",
             "abfss://myfs@onelake.dfs.fabric.microsoft.com/",
         ] {
+            let file_io = azdls_file_io(&format!("{prefix}lakehouse/Tables/ns/t"));
             let location = format!("{prefix}lakehouse/Tables/ns/t/data/file.parquet");
             let res = file_io.build_operator(&location);
 
@@ -1225,6 +1259,94 @@ mod tests {
             assert_eq!(path_pos, prefix.len());
             assert_eq!(op.info().name(), "myfs");
         }
+    }
+
+    fn azdls_file_io(table_location: &str) -> IcebergFileIO {
+        let file_io = iceberg::io::FileIOBuilder::new("abfss")
+            .with_prop("adls.sas-token", "sv=token")
+            .build()
+            .unwrap();
+        IcebergFileIO::new(file_io, table_location)
+    }
+
+    #[test]
+    fn iceberg_file_io_azdls_path_must_be_on_table_host() {
+        let file_io = azdls_file_io("abfss://myfs@myaccount.dfs.core.windows.net/warehouse/t");
+
+        // Another container of the same account is on the same host.
+        for location in [
+            "abfss://myfs@myaccount.dfs.core.windows.net/warehouse/t/data/a.parquet",
+            "abfss://other@MyAccount.dfs.core.windows.net/data/a.parquet",
+        ] {
+            let res = file_io.build_operator(location);
+            assert!(res.is_ok(), "{location}: {:?}", res.err());
+        }
+
+        for location in [
+            "abfss://myfs@myaccount.dfs.example.com/warehouse/t/data/a.parquet",
+            "abfss://myfs@otheraccount.dfs.core.windows.net/warehouse/t/data/a.parquet",
+        ] {
+            let err = file_io.build_operator(location).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{location}: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("is not on the table location host `myaccount.dfs.core.windows.net`"),
+                "{location}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn iceberg_file_io_location_must_use_table_scheme() {
+        for scheme in ["s3", "gs", "abfss"] {
+            let file_io = IcebergFileIO {
+                scheme: scheme.to_string(),
+                props: HashMap::new(),
+                table_host: Some("myaccount.dfs.core.windows.net".to_string()),
+            };
+            for location in [
+                "abfs://myfs@myaccount.dfs.core.windows.net/t/data/a.parquet",
+                "wasbs://myfs@myaccount.blob.core.windows.net/t/data/a.parquet",
+                "file:///t/data/a.parquet",
+                "memory:///t/data/a.parquet",
+                "oss://bucket/t/data/a.parquet",
+            ] {
+                let err = file_io.build_operator(location).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("does not match the table storage scheme"),
+                    "{scheme} {location}: {err}"
+                );
+            }
+        }
+
+        let file_io = IcebergFileIO {
+            scheme: "s3".to_string(),
+            props: HashMap::from([("s3.region".to_string(), "us-east-1".to_string())]),
+            table_host: None,
+        };
+        let res = file_io.build_operator("s3a://bucket/t/data/a.parquet");
+        assert!(res.is_ok(), "{:?}", res.err());
+    }
+
+    #[test]
+    fn iceberg_file_io_ignores_unknown_props() {
+        let file_io = IcebergFileIO {
+            scheme: "s3".to_string(),
+            props: HashMap::from([
+                ("root".to_string(), "/other".to_string()),
+                ("s3.region".to_string(), "us-east-1".to_string()),
+            ]),
+            table_host: None,
+        };
+        let (op, _) = file_io
+            .build_operator("s3://bucket/t/data/a.parquet")
+            .unwrap();
+        assert_eq!(op.info().root(), "/");
     }
 
     #[test]
@@ -1239,6 +1361,7 @@ mod tests {
                 ),
                 ("s3.access-key-id".to_string(), "s3_access".to_string()),
             ]),
+            table_host: None,
         };
 
         let err = file_io
@@ -1256,6 +1379,7 @@ mod tests {
         let file_io = IcebergFileIO {
             scheme: "s3".to_string(),
             props: HashMap::from([("s3.session-token".to_string(), "s3_token".to_string())]),
+            table_host: None,
         };
 
         let err = file_io

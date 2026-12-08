@@ -4253,6 +4253,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "typetag",
+ "url",
  "uuid",
 ]
 

@@ -97,6 +97,7 @@ use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_storage::StorageSecurityRegistry;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
@@ -110,6 +111,8 @@ use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 
 use crate::IcebergTable;
 use crate::database::IcebergDatabase;
+use crate::storage_policy::StoragePolicyCatalog;
+use crate::storage_policy::ensure_secure_file_io;
 
 pub const ICEBERG_CATALOG: &str = "iceberg";
 
@@ -189,6 +192,30 @@ fn with_s3_file_io_aliases(
     Ok(out)
 }
 
+/// Applies `storage.allow_insecure` to the warehouse and file IO options of a
+/// catalog before any of them is used.
+fn ensure_secure_catalog_option(opt: &IcebergCatalogOption, allow_insecure: bool) -> Result<()> {
+    // HMS and Glue build their file IO from the warehouse with `FileIO::from_path`;
+    // the REST catalog treats a warehouse that is not a URL as a name.
+    let from_path = |warehouse: &str| {
+        iceberg::io::FileIO::from_path(warehouse)
+            .ok()
+            .map(|builder| builder.into_parts().0)
+    };
+    let (scheme, props) = match opt {
+        IcebergCatalogOption::Hms(hms) => (from_path(&hms.warehouse), &hms.props),
+        IcebergCatalogOption::Glue(glue) => (from_path(&glue.warehouse), &glue.props),
+        IcebergCatalogOption::Rest(rest) => (
+            url::Url::parse(&rest.warehouse)
+                .ok()
+                .map(|url| url.scheme().to_string()),
+            &rest.props,
+        ),
+        IcebergCatalogOption::Storage(s) => (None, &s.props),
+    };
+    ensure_secure_file_io(scheme.as_deref(), &trim_props(props), allow_insecure)
+}
+
 /// - Instances of `Database` are created from reading subdirectories of
 ///   Iceberg table
 /// - Table metadata are saved in external Iceberg storage
@@ -212,6 +239,9 @@ impl IcebergMutableCatalog {
                 "trying to create iceberg catalog from other catalog, must be an internal bug"
             ),
         };
+
+        let allow_insecure = StorageSecurityRegistry::allow_insecure();
+        ensure_secure_catalog_option(opt, allow_insecure)?;
 
         // Trick
         //
@@ -283,6 +313,7 @@ impl IcebergMutableCatalog {
                 Arc::new(ctl)
             }
         };
+        let ctl = Arc::new(StoragePolicyCatalog::new(ctl, allow_insecure));
 
         Ok(Self { info, ctl })
     }
@@ -809,9 +840,87 @@ impl Catalog for IcebergMutableCatalog {
 mod tests {
     use std::collections::HashMap;
 
+    use databend_common_exception::ErrorCode;
     use databend_common_exception::Result;
+    use databend_common_meta_app::schema::IcebergCatalogOption;
+    use databend_common_meta_app::schema::IcebergGlueCatalogOption;
+    use databend_common_meta_app::schema::IcebergHmsCatalogOption;
+    use databend_common_meta_app::schema::IcebergRestCatalogOption;
+    use databend_common_meta_app::schema::IcebergStorageCatalogOption;
 
+    use super::ensure_secure_catalog_option;
     use super::with_s3_file_io_aliases;
+
+    fn hms(warehouse: &str, props: &[(&str, &str)]) -> IcebergCatalogOption {
+        IcebergCatalogOption::Hms(IcebergHmsCatalogOption {
+            address: "127.0.0.1:9083".to_string(),
+            warehouse: warehouse.to_string(),
+            props: props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        })
+    }
+
+    fn glue(warehouse: &str) -> IcebergCatalogOption {
+        IcebergCatalogOption::Glue(IcebergGlueCatalogOption {
+            address: "https://glue.us-east-1.amazonaws.com".to_string(),
+            warehouse: warehouse.to_string(),
+            props: HashMap::new(),
+        })
+    }
+
+    fn rest(warehouse: &str) -> IcebergCatalogOption {
+        IcebergCatalogOption::Rest(IcebergRestCatalogOption {
+            uri: "http://127.0.0.1:8181".to_string(),
+            warehouse: warehouse.to_string(),
+            props: HashMap::new(),
+        })
+    }
+
+    #[test]
+    fn catalog_options_follow_allow_insecure() {
+        let storage = IcebergCatalogOption::Storage(IcebergStorageCatalogOption {
+            address: "https://s3tables.us-east-1.amazonaws.com".to_string(),
+            table_bucket_arn: "arn:aws:s3tables:us-east-1:0:bucket/b".to_string(),
+            props: HashMap::from([(
+                "\"s3.endpoint\"".to_string(),
+                "http://127.0.0.1:9000".to_string(),
+            )]),
+        });
+        let insecure = [
+            hms("file:///tmp/warehouse", &[]),
+            hms("/tmp/warehouse", &[]),
+            hms("memory://warehouse", &[]),
+            hms("s3://bucket/warehouse", &[(
+                "\"s3.endpoint\"",
+                "http://127.0.0.1:9000",
+            )]),
+            glue("file:///tmp/warehouse"),
+            rest("file:///tmp/warehouse"),
+            rest("abfs://fs@account.dfs.core.windows.net/warehouse"),
+            storage,
+        ];
+        for opt in &insecure {
+            let err = ensure_secure_catalog_option(opt, false).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{opt:?}: {err}");
+            ensure_secure_catalog_option(opt, true).unwrap();
+        }
+
+        for opt in [
+            hms("s3://bucket/warehouse", &[(
+                "\"s3.endpoint\"",
+                "https://s3.amazonaws.com",
+            )]),
+            glue("s3://bucket/warehouse"),
+            // A REST warehouse that is not a URL is a name on the server.
+            rest("default"),
+            rest("/tmp/warehouse"),
+            rest("abfss://fs@account.dfs.core.windows.net/warehouse"),
+        ] {
+            ensure_secure_catalog_option(&opt, false).unwrap();
+        }
+    }
 
     #[test]
     fn storage_catalog_keeps_aws_keys_and_adds_missing_s3_aliases() -> Result<()> {

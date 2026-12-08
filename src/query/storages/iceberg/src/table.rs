@@ -361,7 +361,10 @@ impl IcebergTable {
         let table_schema = self.info.schema();
 
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let op: Arc<IcebergFileIO> = Arc::new(IcebergFileIO::new(self.table.file_io().clone()));
+        let op: Arc<IcebergFileIO> = Arc::new(IcebergFileIO::new(
+            self.table.file_io().clone(),
+            self.table.metadata().location(),
+        ));
         if let Some(true) = self
             .table
             .metadata()
