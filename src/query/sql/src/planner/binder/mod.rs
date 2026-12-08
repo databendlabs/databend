@@ -101,6 +101,7 @@ pub(crate) use grouped_select::SelectItemForms;
 pub(crate) use grouped_select::SelectItems;
 pub use internal_column_factory::INTERNAL_COLUMN_FACTORY;
 pub use location::get_storage_params_from_options;
+pub use location::parse_history_log_uri_location;
 pub use location::parse_storage_params_from_uri;
 pub use location::parse_uri_location;
 pub use project::SelectInfo;

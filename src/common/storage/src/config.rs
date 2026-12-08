@@ -157,8 +157,13 @@ impl StorageSecurityRegistry {
     }
 }
 
-/// Whether the current thread runs the node's own history log queries, whose
-/// storage comes from server config instead of user input.
+/// Whether the current thread runs the node's own history log queries.
+///
+/// These queries may still expand objects defined by SQL users, so the context
+/// alone does not make a storage location trusted. Storage trust is decided by
+/// comparing the resolved storage params with `log.history.storage`, see
+/// [`is_history_log_stage`], [`is_history_log_table`] and
+/// [`is_history_log_location`].
 pub fn is_history_log_context() -> bool {
     ThreadTracker::capture_log_settings().is_some_and(|settings| settings.level == LevelFilter::Off)
 }
@@ -193,11 +198,15 @@ impl HistoryLogStage {
             .is_some_and(|(name, storage)| {
                 stage.stage_type == StageType::External
                     && stage.stage_name == *name
-                    && storage_params_eq_ignore_credential_chain(
-                        &stage.stage_params.storage,
-                        storage,
-                    )
+                    && history_log_storage_matches(&stage.stage_params.storage, storage)
             })
+    }
+
+    fn matches_location(&self, location: &StorageParams) -> bool {
+        self.expected
+            .read()
+            .as_ref()
+            .is_some_and(|(_, storage)| history_log_storage_matches(location, storage))
     }
 }
 
@@ -236,9 +245,20 @@ impl HistoryLogTables {
                 .expected
                 .read()
                 .get(table_name)
-                .is_some_and(|expected| {
-                    storage_params_eq_ignore_credential_chain(storage, expected)
-                })
+                .is_some_and(|expected| history_log_storage_matches(storage, expected))
+    }
+
+    /// The storage params expected for `table_name`, if it is a history log
+    /// table and `log.history.storage` has been resolved.
+    pub fn get(&self, table_name: &str) -> Option<StorageParams> {
+        self.expected.read().get(table_name).cloned()
+    }
+
+    fn matches_location(&self, location: &StorageParams) -> bool {
+        self.expected
+            .read()
+            .values()
+            .any(|expected| history_log_storage_matches(location, expected))
     }
 }
 
@@ -249,8 +269,47 @@ pub fn is_history_log_table(db_name: &str, table_name: &str, storage: &StoragePa
         .is_some_and(|tables| tables.matches(db_name, table_name, storage))
 }
 
+/// Whether a history log query resolved a location of the node's history log
+/// stage or tables, e.g. in the CREATE STAGE and CREATE TABLE statements built
+/// from `log.history.storage`.
+///
+/// `location` is checked before region detection, see
+/// [`history_log_storage_matches`].
+pub fn is_history_log_location(location: &StorageParams) -> bool {
+    is_history_log_context()
+        && (GlobalInstance::try_get::<HistoryLogStage>()
+            .is_some_and(|stage| stage.matches_location(location))
+            || GlobalInstance::try_get::<HistoryLogTables>()
+                .is_some_and(|tables| tables.matches_location(location)))
+}
+
+/// Whether `actual` storage params are on the history log storage `expected`.
+///
+/// The credential chain flags are runtime-only and ignored. The S3 region is
+/// detected from the bucket when not configured, and the detection may fail or
+/// not have run yet (e.g. for a location before it is resolved), so an empty
+/// region on either side matches any region. Everything else, including the
+/// bucket, endpoint, root and credentials, must be equal.
+pub fn history_log_storage_matches(actual: &StorageParams, expected: &StorageParams) -> bool {
+    match (actual, expected) {
+        (StorageParams::S3(actual), StorageParams::S3(expected))
+            if actual.region.is_empty() || expected.region.is_empty() =>
+        {
+            let mut actual = actual.clone();
+            let mut expected = expected.clone();
+            actual.region = String::new();
+            expected.region = String::new();
+            storage_params_eq_ignore_credential_chain(
+                &StorageParams::S3(actual),
+                &StorageParams::S3(expected),
+            )
+        }
+        _ => storage_params_eq_ignore_credential_chain(actual, expected),
+    }
+}
+
 /// Compares storage params, ignoring the runtime-only credential chain flags.
-pub fn storage_params_eq_ignore_credential_chain(lhs: &StorageParams, rhs: &StorageParams) -> bool {
+fn storage_params_eq_ignore_credential_chain(lhs: &StorageParams, rhs: &StorageParams) -> bool {
     match (lhs, rhs) {
         (StorageParams::S3(left), StorageParams::S3(right)) => {
             let mut left = left.clone();
@@ -431,6 +490,7 @@ mod tests {
     use databend_common_meta_app::storage::StorageS3Config;
 
     use super::HistoryLogTables;
+    use super::history_log_storage_matches;
 
     fn s3(bucket: &str, root: &str, allow_credential_chain: Option<bool>) -> StorageParams {
         StorageParams::S3(StorageS3Config {
@@ -485,5 +545,51 @@ mod tests {
         let tables = HistoryLogTables::default();
         let stored = s3("history", "/logs/log_history/", None);
         assert!(!tables.matches("system_history", "log_history", &stored));
+    }
+
+    #[test]
+    fn test_history_log_storage_matches_ignores_undetected_region() {
+        let with_region = |region: &str| match s3("history", "/logs/", Some(true)) {
+            StorageParams::S3(mut cfg) => {
+                cfg.region = region.to_string();
+                StorageParams::S3(cfg)
+            }
+            _ => unreachable!(),
+        };
+        let expected = with_region("us-west-2");
+
+        for actual in [with_region("us-west-2"), with_region("")] {
+            assert!(
+                history_log_storage_matches(&actual, &expected),
+                "{actual:?}"
+            );
+            assert!(
+                history_log_storage_matches(&expected, &actual),
+                "{actual:?}"
+            );
+        }
+        assert!(!history_log_storage_matches(
+            &with_region("us-east-1"),
+            &expected
+        ));
+
+        // Only the region is relaxed.
+        let other_key = match with_region("") {
+            StorageParams::S3(mut cfg) => {
+                cfg.access_key_id = "other".to_string();
+                StorageParams::S3(cfg)
+            }
+            _ => unreachable!(),
+        };
+        for actual in [
+            other_key,
+            s3("other", "/logs/", None),
+            s3("history", "/other/", None),
+        ] {
+            assert!(
+                !history_log_storage_matches(&actual, &expected),
+                "{actual:?}"
+            );
+        }
     }
 }

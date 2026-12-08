@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -26,6 +25,7 @@ use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
 use databend_common_base::runtime::spawn;
+use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
@@ -164,7 +164,15 @@ impl GlobalHistoryLog {
                 e
             );
         }
-        match async { should_reset(self.create_context().await?, &self.connection).await }.await {
+        match async {
+            should_reset(
+                self.create_context().await?,
+                self.expected_log_table()?.as_ref(),
+            )
+            .await
+        }
+        .await
+        {
             // Preserve startup rejection of incompatible storage configurations.
             Err(e) if log_only || e.code() == ErrorCode::INVALID_CONFIG => return Err(e),
             Err(e) => warn!(
@@ -272,7 +280,8 @@ impl GlobalHistoryLog {
         let _guard = self.meta_handle.acquire(&prepare_key, 0).await?;
 
         self.set_expected_storage().await?;
-        if should_reset(self.create_context().await?, &self.connection).await? {
+        let expected_log_table = self.expected_log_table()?;
+        if should_reset(self.create_context().await?, expected_log_table.as_ref()).await? {
             self.reset().await?;
         }
 
@@ -302,6 +311,61 @@ impl GlobalHistoryLog {
                 info!("executing alter table: {}", alter_sql);
                 self.execute_sql(&alter_sql).await?;
             }
+
+            // CREATE TABLE IF NOT EXISTS keeps an existing table as is.
+            if !self.is_history_table(&table.name).await? {
+                warn!(
+                    "system_history.{} does not match log.history.storage, its log transform will not run",
+                    table.name
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The storage params of `log_history` expected from `log.history.storage`,
+    /// `None` without external storage.
+    fn expected_log_table(&self) -> Result<Option<StorageParams>> {
+        if self.connection.is_none() {
+            return Ok(None);
+        }
+        let expected = self
+            .expected_tables
+            .get("log_history")
+            .ok_or_else(|| ErrorCode::Internal("log.history.storage has not been resolved yet"))?;
+        Ok(Some(expected))
+    }
+
+    /// Whether `system_history.<table_name>` is a history log table this node
+    /// maintains: a fuse table, and on `log.history.storage` if configured.
+    async fn is_history_table(&self, table_name: &str) -> Result<bool> {
+        let context = self.create_context().await?;
+        let mut payload = ThreadTracker::new_tracking_payload();
+        payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
+        let table = payload
+            .tracking(context.get_table(CATALOG_DEFAULT, SENSITIVE_SYSTEM_RESOURCE, table_name))
+            .await?;
+        let info = table.get_table_info();
+        if info.engine() != "FUSE" {
+            return Ok(false);
+        }
+        if self.connection.is_none() {
+            return Ok(true);
+        }
+        Ok(info.meta.storage_params.as_ref().is_some_and(|params| {
+            self.expected_tables
+                .matches(SENSITIVE_SYSTEM_RESOURCE, table_name, params)
+        }))
+    }
+
+    /// Checks the tables a transform of `table_name` writes and reads.
+    async fn check_transform_tables(&self, table_name: &str) -> Result<()> {
+        for name in [table_name, "log_history"] {
+            if !self.is_history_table(name).await? {
+                return Err(ErrorCode::Internal(format!(
+                    "system_history.{name} is not a history log table on the configured storage, skip the log transform"
+                )));
+            }
         }
         Ok(())
     }
@@ -312,16 +376,13 @@ impl GlobalHistoryLog {
         let Some(connection) = &self.connection else {
             return Ok(());
         };
-        let stage = connection.stage_storage_params(&self.stage_name).await?;
         // All predefined tables, including ones this node does not maintain.
-        let mut tables = HashMap::new();
-        for name in get_all_history_table_names() {
-            let storage = connection.table_storage_params(&name).await?;
-            tables.insert(name, storage);
-        }
+        let expected = connection
+            .resolve_storage_params(&self.stage_name, get_all_history_table_names())
+            .await?;
         self.expected_stage
-            .set_expected(self.stage_name.clone(), stage);
-        self.expected_tables.set_expected(tables);
+            .set_expected(self.stage_name.clone(), expected.stage);
+        self.expected_tables.set_expected(expected.tables);
         Ok(())
     }
 
@@ -372,6 +433,8 @@ impl GlobalHistoryLog {
     }
 
     pub async fn transform(&self, table: &HistoryTable, meta_key: &str) -> Result<()> {
+        self.check_transform_tables(&table.name).await?;
+
         // stage operator need to update when the params changed
         // this will happen when another node has updated the configuration
         if table.name == "log_history" {
@@ -639,14 +702,17 @@ mod tests {
 
     use databend_common_base::runtime::Runtime;
     use databend_common_config::GlobalConfig;
+    use databend_common_exception::ErrorCode;
     use databend_common_exception::Result;
     use databend_common_meta_app::principal::StageInfo;
     use databend_common_meta_app::storage::StorageFsConfig;
     use databend_common_meta_app::storage::StorageParams;
+    use databend_common_meta_app::tenant::Tenant;
     use databend_common_meta_store::MetaStore;
     use databend_common_storage::HistoryLogStage;
     use databend_common_storage::HistoryLogTables;
     use databend_common_storage::is_history_log_table;
+    use databend_common_tracing::HistoryTableConfig;
     use databend_common_tracing::init_history_tables;
     use databend_common_users::UserApiProvider;
     use databend_common_version::BUILD_INFO;
@@ -664,6 +730,94 @@ mod tests {
         StorageParams::Fs(StorageFsConfig {
             root: format!("{}/", dir.path().display()),
         })
+    }
+
+    async fn history_log(
+        tenant: &Tenant,
+        stage_name: &str,
+        storage: StorageParams,
+    ) -> Result<(GlobalHistoryLog, MetaStore)> {
+        let store = MetaStore::new_local_testing::<DatabendRuntime>().await;
+        // log_history and a table transformed from it.
+        let mut history_config = GlobalConfig::instance().log.history.clone();
+        history_config.on = true;
+        history_config.log_only = false;
+        if !history_config
+            .tables
+            .iter()
+            .any(|t| t.table_name == "query_history")
+        {
+            history_config.tables.push(HistoryTableConfig {
+                table_name: "query_history".to_string(),
+                retention: None,
+                invisible: false,
+            });
+        }
+        let history_log = GlobalHistoryLog {
+            meta_handle: HistoryMetaHandle::new(store.inner().clone(), "node".to_string()),
+            interval: 1,
+            tenant_id: tenant.tenant_name().to_string(),
+            stage_name: stage_name.to_string(),
+            initialized: AtomicBool::new(true),
+            retention_interval: 1,
+            tables: init_history_tables(&history_config)?,
+            connection: Some(get_external_storage_connection(&storage)),
+            expected_stage: HistoryLogStage::init(),
+            expected_tables: HistoryLogTables::init(),
+            current_params: Mutex::new(None),
+            version: &BUILD_INFO,
+            _runtime: Arc::new(Runtime::with_worker_threads(1, None)?),
+        };
+        Ok((history_log, store))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_transform_requires_history_tables_on_configured_storage() -> Result<()> {
+        let mut config = ConfigBuilder::create().config();
+        config.storage.allow_insecure = false;
+        let fixture = TestFixture::setup_with_config(&config).await?;
+        let tenant = fixture.default_tenant();
+        let history_dir = tempfile::tempdir()?;
+        let (history_log, _store) =
+            history_log(&tenant, "history_stage", fs_storage(&history_dir)).await?;
+        history_log.prepare().await?;
+        assert!(history_log.tables.len() > 1);
+        for table in history_log.tables.iter() {
+            history_log.check_transform_tables(&table.name).await?;
+        }
+
+        // Other users can not create objects in system_history.
+        for sql in [
+            "create view system_history.v as select 1",
+            "create or replace view system_history.query_history as select 1",
+        ] {
+            let err = fixture.execute_command(sql).await.expect_err(sql);
+            assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
+        }
+
+        // log_history replaced by a view, or by a table on other storage.
+        for (drop, create) in [
+            (
+                "DROP TABLE system_history.log_history",
+                "CREATE VIEW system_history.log_history AS SELECT 1 AS a",
+            ),
+            (
+                "DROP VIEW system_history.log_history",
+                "CREATE TABLE system_history.log_history (a INT)",
+            ),
+        ] {
+            history_log.execute_sql(drop).await?;
+            history_log.execute_sql(create).await?;
+            // Every transform reads or writes log_history.
+            for table in history_log.tables.iter() {
+                let err = history_log
+                    .check_transform_tables(&table.name)
+                    .await
+                    .expect_err(create);
+                assert!(err.message().contains("log_history"), "{create}: {err}");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -684,22 +838,8 @@ mod tests {
             .add_stage(&tenant, other_stage, false, None)
             .await?;
 
-        let store = MetaStore::new_local_testing::<DatabendRuntime>().await;
-        let history_log = GlobalHistoryLog {
-            meta_handle: HistoryMetaHandle::new(store.inner().clone(), "node".to_string()),
-            interval: 1,
-            tenant_id: tenant.tenant_name().to_string(),
-            stage_name: stage_name.to_string(),
-            initialized: AtomicBool::new(true),
-            retention_interval: 1,
-            tables: init_history_tables(&GlobalConfig::instance().log.history)?,
-            connection: Some(get_external_storage_connection(&fs_storage(&history_dir))),
-            expected_stage: HistoryLogStage::init(),
-            expected_tables: HistoryLogTables::init(),
-            current_params: Mutex::new(None),
-            version: &BUILD_INFO,
-            _runtime: Arc::new(Runtime::with_worker_threads(1, None)?),
-        };
+        let (history_log, _store) =
+            history_log(&tenant, stage_name, fs_storage(&history_dir)).await?;
         history_log.prepare().await?;
 
         let stage = UserApiProvider::instance()
