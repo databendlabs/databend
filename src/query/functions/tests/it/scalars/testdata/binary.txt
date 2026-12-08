@@ -69,14 +69,14 @@ ast            : to_base64(a)
 raw expr       : to_base64(a::String)
 checked expr   : to_base64<Binary>(CAST<String>(a AS Binary))
 evaluation:
-+--------+-----------------+--------+
-|        | a               | Output |
-+--------+-----------------+--------+
-| Type   | String          | String |
-| Domain | {"123"..="Abc"} | {""..} |
-| Row 0  | 'Abc'           | 'QWJj' |
-| Row 1  | '123'           | 'MTIz' |
-+--------+-----------------+--------+
++--------+-----------------+---------+
+|        | a               | Output  |
++--------+-----------------+---------+
+| Type   | String          | String  |
+| Domain | {"123"..="Abc"} | Unknown |
+| Row 0  | 'Abc'           | 'QWJj'  |
+| Row 1  | '123'           | 'MTIz'  |
++--------+-----------------+---------+
 evaluation (internal):
 +--------+--------------------------------+
 | Column | Data                           |
@@ -112,7 +112,7 @@ evaluation:
 |        | a               | Output             |
 +--------+-----------------+--------------------+
 | Type   | String          | String             |
-| Domain | {"abc"..="def"} | {""..}             |
+| Domain | {"abc"..="def"} | Unknown            |
 | Row 0  | 'abc'           | '616263'           |
 | Row 1  | 'def'           | '646566'           |
 | Row 2  | 'databend'      | '6461746162656e64' |

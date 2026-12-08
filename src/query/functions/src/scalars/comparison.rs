@@ -1948,7 +1948,7 @@ fn register_like(registry: &mut FunctionRegistry) {
             };
             Some(Arc::new(Function::with_passthrough_nullable(
                 signature,
-                FunctionDomain::Full,
+                FunctionDomain::MayThrow,
                 like_any_fn,
                 None,
                 is_nullable,
@@ -1991,7 +1991,7 @@ fn register_like(registry: &mut FunctionRegistry) {
             };
             Some(Arc::new(Function::with_passthrough_nullable(
                 signature,
-                FunctionDomain::Full,
+                FunctionDomain::MayThrow,
                 ilike_any_fn,
                 None,
                 is_nullable,
@@ -2047,7 +2047,7 @@ fn register_like(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<StringType, StringType, BooleanType, _, _>(
         "regexp",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         vectorize_regexp(
             PartialEvalPolicy::SkipInactiveRows,
             |str, pat, builder, _, map, _| {
@@ -2600,7 +2600,7 @@ fn vectorize_regexp<E: std::fmt::Display>(
 fn register_bitmap_cmp(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "eq",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
             |lhs, rhs, builder, _| {
                 let equals = compare_bitmap_bytes(lhs, rhs);
@@ -2611,7 +2611,7 @@ fn register_bitmap_cmp(registry: &mut FunctionRegistry) {
     );
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "noteq",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
             |lhs, rhs, builder, _| {
                 let equals = compare_bitmap_bytes(lhs, rhs);

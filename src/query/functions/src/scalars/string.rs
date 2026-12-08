@@ -1014,7 +1014,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry
         .register_passthrough_nullable_2_arg::<StringType, StringType, ArrayType<StringType>, _, _>(
             "regexp_split_to_array",
-            |_, _, _| FunctionDomain::Full,
+            |_, _, _| FunctionDomain::MayThrow,
             try_vectorize_with_row_builder_2_arg::<StringType, StringType, ArrayType<StringType>, _>(PartialEvalPolicy::EvaluateAll, |s, sep, output, _| {
                 let res = srfs::string::regexp_split_to_vec(s, sep, None);
                 for v in res.iter().flatten() {
@@ -1027,7 +1027,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry
         .register_passthrough_nullable_3_arg::<StringType, StringType, StringType, ArrayType<StringType>, _, _>(
             "regexp_split_to_array",
-            |_, _, _, _| FunctionDomain::Full,
+            |_, _, _, _| FunctionDomain::MayThrow,
             try_vectorize_with_row_builder_3_arg::<StringType, StringType, StringType, ArrayType<StringType>, _>(PartialEvalPolicy::EvaluateAll,
                 |s, sep, flag, output, _| {
                     let res = srfs::string::regexp_split_to_vec(s, sep, Some(flag));

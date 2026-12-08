@@ -167,6 +167,10 @@ pub enum FunctionDomain<T: AccessType> {
     MayThrowDomain(T::Domain),
     /// The function must not return error, and the return value can be
     /// any valid value the type can represent.
+    ///
+    /// The nullable variant of the function is then NULL only where an argument is, so that
+    /// `f(x) IS NULL` may fold to FALSE without evaluating `f`. A function that may fail returns
+    /// `MayThrow` instead.
     Full,
     /// The function must not return error, and have further information
     /// about the range of the output value.

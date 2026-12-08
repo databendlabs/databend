@@ -547,7 +547,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
         Some(Arc::new(Function::with_passthrough_nullable(
             signature,
-            FunctionDomain::Full,
+            FunctionDomain::MayThrow,
             char_fn,
             None,
             has_null,
