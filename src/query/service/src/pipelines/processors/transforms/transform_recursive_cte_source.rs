@@ -26,6 +26,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
@@ -438,6 +439,9 @@ impl TransformRecursiveCteSource {
         }
         match prepare_cached_replay_action_for_tables(&self.cte_scan_tables).await {
             CachedReplayAction::Replay(replay_blocks) => {
+                for block in replay_blocks.iter() {
+                    check_replay_block_schema(block, &self.union_plan.schema)?;
+                }
                 self.replay_blocks = Some(replay_blocks);
                 Ok(true)
             }
@@ -751,6 +755,23 @@ fn check_type(
             "The data type on both sides of the union does not match",
         ))
     }
+}
+
+/// Cached output is shared by every source of the same recursive CTE, so a replayed
+/// block must have the columns and types this source's plan outputs.
+fn check_replay_block_schema(block: &DataBlock, schema: &DataSchema) -> Result<()> {
+    let matches = block.num_columns() == schema.num_fields()
+        && block
+            .columns()
+            .iter()
+            .zip(schema.fields())
+            .all(|(entry, field)| entry.data_type() == *field.data_type());
+    if matches {
+        return Ok(());
+    }
+    Err(ErrorCode::Internal(format!(
+        "cached recursive CTE output does not match the plan output schema {schema:?}"
+    )))
 }
 
 #[cfg(test)]

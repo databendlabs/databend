@@ -21,18 +21,21 @@ use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::FromData;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::block_debug::pretty_format_blocks;
 use databend_common_expression::infer_schema_type;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::StringType;
 use databend_common_expression::types::number::NumberDataType;
 use databend_common_expression::types::number::NumberScalar;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::plans::CreateTablePlan;
 use databend_common_sql::plans::DropTablePlan;
+use databend_common_storages_basic::RecursiveCteMemoryTable;
 use databend_query::interpreters::CreateTableInterpreter;
 use databend_query::interpreters::DropTableInterpreter;
 use databend_query::interpreters::Interpreter;
@@ -681,6 +684,60 @@ fn recursive_cte_reuse_in_correlated_subquery_regression() -> anyhow::Result<()>
         }
 
         Ok::<(), ErrorCode>(())
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn recursive_cte_cached_replay_checks_plan_types() -> anyhow::Result<()> {
+    let outer_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    outer_rt.block_on(async {
+        let fixture = Arc::new(TestFixture::setup().await?);
+        let db = fixture.default_db_name();
+        fixture
+            .execute_command(&format!("create database if not exists {db}"))
+            .await?;
+
+        let ctx = fixture.new_query_ctx().await?;
+        ctx.set_current_database(db.clone()).await?;
+
+        // The recursive CTE of the query below gets logical id 0, so its source looks up
+        // this internal table. Seal it with cached output of another type.
+        let runtime_id = ctx.get_or_create_logical_recursive_cte_runtime_id(0);
+        let table_name = format!("__rcte_{}_{runtime_id}_0_t", ctx.get_id());
+        create_internal_recursive_cte_memory_table(ctx.clone(), &db, &table_name).await?;
+        let table = ctx.get_table(CATALOG_DEFAULT, &db, &table_name).await?;
+        let memory_table = table
+            .as_any()
+            .downcast_ref::<RecursiveCteMemoryTable>()
+            .expect("recursive CTE memory table");
+        assert!(memory_table.begin_cache_population());
+        memory_table.cache_output_block(DataBlock::new_from_columns(vec![StringType::from_data(
+            vec!["a", "b", "c"],
+        )]));
+        memory_table.finish_cache_population(true);
+
+        let sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) \
+                   SELECT sum(n) FROM t";
+        match run_query_blocks(ctx, sql).await {
+            Ok(blocks) => Err(ErrorCode::Internal(format!(
+                "expected cached output of another type to be rejected, got {}",
+                pretty_format_blocks(&blocks)?
+            ))),
+            Err(err)
+                if err
+                    .message()
+                    .contains("does not match the plan output schema") =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     })?;
 
     Ok(())
