@@ -23,7 +23,6 @@ use std::io::Result;
 use anyhow::anyhow;
 use databend_common_ast::ast::Connection;
 use databend_common_ast::ast::UriLocation;
-use databend_common_base::runtime::ThreadTracker;
 use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::UserDefinedConnection;
 use databend_common_meta_app::storage::S3StorageClass;
@@ -48,7 +47,6 @@ use databend_common_storage::auto_detect_storage_params;
 use databend_common_storage::check_storage_params_endpoints;
 use databend_common_storage::ensure_secure_storage_params;
 use databend_common_storage::is_history_log_context;
-use log::LevelFilter;
 use log::info;
 use opendal::Scheme;
 use opendal::raw::normalize_path;
@@ -68,12 +66,10 @@ fn secure_omission(endpoint: String) -> String {
 /// History table locations come from the server config, so they may use the
 /// ambient credential chain.
 fn history_credential_chain() -> Option<bool> {
-    ThreadTracker::capture_log_settings()
-        .is_some_and(|settings| settings.level == LevelFilter::Off)
-        .then(|| {
-            info!("Allow credential chain for history tables");
-            true
-        })
+    is_history_log_context().then(|| {
+        info!("Allow credential chain for history tables");
+        true
+    })
 }
 
 fn parse_azure_params(l: &mut UriLocation, root: String) -> Result<StorageParams> {
