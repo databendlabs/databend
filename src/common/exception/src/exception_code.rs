@@ -847,7 +847,7 @@ mod tests {
             .filter_map(|&(code, state)| state.starts_with("08").then_some(code))
             .collect();
         connection_codes.sort_unstable();
-        assert_eq!(connection_codes, [1042, 5110, 5111, 5113]);
+        assert_eq!(connection_codes, [1042, 1136, 5110, 5111, 5113]);
     }
 
     #[test]
