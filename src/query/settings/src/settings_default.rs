@@ -1117,6 +1117,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1_000_000)),
                 }),
+                ("enable_recluster_probe_uncarried_segments", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Makes each RECLUSTER FINAL round also probe the segments of its scan range that the windows carried from earlier rounds do not cover, such as the segments a round rewrote, even when the carried candidates are enough, so that their candidates compete with the carried ones.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),
                     desc: "Sets the seconds that recluster final will be timeout.",

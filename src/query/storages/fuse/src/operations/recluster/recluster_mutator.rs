@@ -379,6 +379,8 @@ pub struct ReclusterMutator {
     // groups the repacked blocks by partition after sorting them by the cluster key, so
     // the blocks of several partitions could make more segments, not fewer.
     compact_window_segments: bool,
+    // `enable_recluster_probe_uncarried_segments`.
+    probe_uncarried_segments: bool,
 }
 
 /// `recluster_small_blocks_first_max_blocks`, in effect only when the windows are repacked:
@@ -522,6 +524,9 @@ impl ReclusterMutator {
             .get_enable_recluster_compact_window_segments()?
             && properties.partition_key_count == 0;
         properties.small_blocks_first = small_blocks_first(ctx.as_ref(), compact_window_segments)?;
+        let probe_uncarried_segments = ctx
+            .get_settings()
+            .get_enable_recluster_probe_uncarried_segments()?;
 
         let column_defaults = Arc::new(ColumnDefaults::new(ctx.clone(), table.schema()));
         Ok(Self {
@@ -534,6 +539,7 @@ impl ReclusterMutator {
             strategy,
             virtual_column_layout_policy: table.virtual_column_layout_policy(),
             compact_window_segments,
+            probe_uncarried_segments,
             column_defaults,
         })
     }
@@ -549,6 +555,12 @@ impl ReclusterMutator {
     /// (`enable_recluster_compact_window_segments`).
     pub(crate) fn compacts_window_segments(&self) -> bool {
         self.compact_window_segments
+    }
+
+    /// Whether each round also probes the segments the carried windows do not cover
+    /// (`enable_recluster_probe_uncarried_segments`).
+    pub(crate) fn probes_uncarried_segments(&self) -> bool {
+        self.probe_uncarried_segments
     }
 
     /// A window this round did not probe, as a window to repack if its blocks fit in fewer
@@ -638,6 +650,10 @@ impl ReclusterMutator {
             && properties.partition_key_count == 0;
         properties.small_blocks_first = small_blocks_first(ctx.as_ref(), compact_window_segments)
             .expect("get recluster_small_blocks_first_max_blocks setting for recluster mutator");
+        let probe_uncarried_segments = ctx
+            .get_settings()
+            .get_enable_recluster_probe_uncarried_segments()
+            .expect("get enable_recluster_probe_uncarried_segments setting for recluster mutator");
         Self {
             ctx,
             operator,
@@ -648,6 +664,7 @@ impl ReclusterMutator {
             strategy,
             virtual_column_layout_policy: Default::default(),
             compact_window_segments,
+            probe_uncarried_segments,
             column_defaults: Default::default(),
         }
     }
