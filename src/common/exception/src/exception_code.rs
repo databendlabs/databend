@@ -282,8 +282,10 @@ build_exceptions! {
     IllegalFileFormat(2508, "22000"),
     /// File format already exists
     FileFormatAlreadyExists(2509, "42000"),
+    // TODO(#21296): Review the generic Jiff error conversion and classify invalid input
+    // at the call site instead of assigning a data SQLSTATE to every Jiff error.
     /// Jiff error
-    JiffError(2513),
+    JiffError(2513, "XX000"),
 
     // Cluster and Resource Management Errors [1035, 1045, 1082, 1101, 2401-2411]
     /// Cluster node not found
@@ -460,8 +462,9 @@ build_exceptions! {
     CloudControlNotificationRejected(1704, "58000"),
 
     // UDF and Extension Errors [1810, 2601-2607]
+    // TODO(#21296): Split user UDF/UDAF execution errors from runtime and worker failures.
     /// UDF runtime error
-    UDFRuntimeError(1810),
+    UDFRuntimeError(1810, "XX000"),
     /// Illegal UDF format
     IllegalUDFFormat(2601, "42000"),
     /// Unknown UDF
@@ -660,8 +663,9 @@ build_exceptions! {
     // Script and Procedure Errors [3128-3132]
     /// Script semantic error
     ScriptSemanticError(3128, "42000"),
+    // TODO(#21296): Split script THROW and step-limit errors from executor invariant failures.
     /// Script execution error
-    ScriptExecutionError(3129),
+    ScriptExecutionError(3129, "XX000"),
     /// Unknown procedure
     UnknownProcedure(3130, "42883"),
     /// Procedure already exists
