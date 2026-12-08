@@ -21,8 +21,12 @@ use databend_common_expression::FromData;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::arrow::deserialize_column;
+use databend_common_expression::arrow::gc_column;
 use databend_common_expression::arrow::serialize_column;
+use databend_common_expression::types::AnyType;
+use databend_common_expression::types::ArrayColumn;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::Int32Type;
 use databend_common_expression::types::StringType;
 use databend_common_io::prelude::bincode_deserialize_from_slice;
 use databend_common_io::prelude::bincode_serialize_into_buf;
@@ -84,6 +88,75 @@ fn test_serde_bin_column() -> anyhow::Result<()> {
         assert_eq!(col, &t);
     }
     Ok(())
+}
+
+/// A column that shares the string buffers of a larger one, as a filtered or sliced column does,
+/// is serialized without the strings of the rows it left out.
+#[test]
+fn test_serialize_column_drops_unreferenced_strings() -> anyhow::Result<()> {
+    // Longer than a view inlines, so the bytes are in the data buffers.
+    let kept = "kept row, longer than an inlined view";
+    let dropped = "dropped row, longer than an inlined view";
+    let strings = StringType::from_data(vec![kept, dropped]);
+    let nullable = strings.clone().wrap_nullable(None);
+    let array = Column::Array(Box::new(ArrayColumn::<AnyType>::new(
+        strings.clone(),
+        vec![0u64, 1, 2].into(),
+    )));
+    let tuple = Column::Tuple(vec![strings.clone(), nullable.clone()]);
+
+    fn string_buffers(col: &Column, out: &mut Vec<Vec<u8>>) {
+        match col {
+            Column::String(col) => out.extend(col.data_buffers().iter().map(|b| b.to_vec())),
+            Column::Nullable(col) => string_buffers(col.column(), out),
+            Column::Array(col) | Column::Map(col) => string_buffers(col.values(), out),
+            Column::Tuple(fields) => fields.iter().for_each(|f| string_buffers(f, out)),
+            _ => {}
+        }
+    }
+
+    for col in [strings, nullable, array, tuple] {
+        let sliced = col.slice(0..1);
+        let read = deserialize_column(&serialize_column(&sliced))?;
+        assert_eq!(read, sliced);
+        let mut buffers = vec![];
+        string_buffers(&read, &mut buffers);
+        assert!(!buffers.is_empty());
+        for buffer in buffers {
+            assert!(
+                !buffer
+                    .windows(dropped.len())
+                    .any(|bytes| bytes == dropped.as_bytes()),
+                "{:?} is serialized with a row it left out",
+                sliced.data_type()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The value under a NULL row is replaced by the default value of its type.
+#[test]
+fn test_gc_column_resets_null_values() {
+    let validity = vec![true, false];
+    let hidden = "hidden, longer than an inlined view";
+    for (col, expected) in [
+        (
+            Int32Type::from_data_with_validity(vec![1, 2], validity.clone()),
+            Int32Type::from_data(vec![1, 0]),
+        ),
+        (
+            StringType::from_data_with_validity(vec!["shown", hidden], validity.clone()),
+            StringType::from_data(vec!["shown", ""]),
+        ),
+    ] {
+        let shown = gc_column(col);
+        let values = shown.as_nullable().unwrap().column();
+        assert_eq!(values, &expected);
+        if let Column::String(values) = values {
+            assert_eq!(values.total_buffer_len(), 0);
+        }
+    }
 }
 
 #[test]
