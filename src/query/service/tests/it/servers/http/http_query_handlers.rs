@@ -1242,6 +1242,171 @@ async fn test_user_apis() -> anyhow::Result<()> {
     assert_eq!(body.users[0].hostname, "%");
     assert_eq!(body.users[0].auth_type, "double_sha1_password");
     assert_eq!(body.users[0].disabled, false);
+
+    // Like `system.users`, the list is limited to the caller unless it
+    // holds a global GRANT privilege.
+    let req = CreateUserRequest {
+        name: "plain_user".to_string(),
+        hostname: Some("%".to_string()),
+        auth_type: Some("double_sha1_password".to_string()),
+        auth_string: Some("plain_password".to_string()),
+        default_role: None,
+        default_warehouse: None,
+        roles: None,
+        grant_all: None,
+    };
+    let response = post_uri(
+        &ep,
+        "/v1/users",
+        &serde_json::to_value(req).unwrap(),
+        HeaderMap::default(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    for (user, password, visible) in [
+        ("plain_user", "plain_password", "plain_user"),
+        ("test_user", "test_password", "plain_user,test_user"),
+    ] {
+        let response = ep
+            .call(
+                Request::builder()
+                    .uri("/v1/users".parse().unwrap())
+                    .method(Method::GET)
+                    .typed_header(headers::Authorization::basic(user, password))
+                    .finish(),
+            )
+            .await
+            .unwrap_or_else(|err| err.into_response());
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().into_string().await.unwrap();
+        let body: ListUsersResponse = serde_json::from_str(&body).unwrap();
+        let mut names: Vec<_> = body.users.iter().map(|user| user.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names.join(","), visible, "as {user}");
+    }
+    Ok(())
+}
+
+async fn post_create_user(
+    ep: &EndpointType,
+    req: &CreateUserRequest,
+    auth: impl Header,
+) -> Result<StatusCode> {
+    let response = ep
+        .call(
+            Request::builder()
+                .uri("/v1/users".parse().unwrap())
+                .method(Method::POST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .typed_header(auth)
+                .body(serde_json::to_vec(req)?),
+        )
+        .await
+        .unwrap_or_else(|err| err.into_response());
+    Ok(response.status())
+}
+
+// POST /v1/users must check the session like `CREATE USER` does, not only the roles granted
+// to the authenticated user.
+#[tokio::test(flavor = "current_thread")]
+async fn test_create_user_api_checks_session() -> anyhow::Result<()> {
+    let kid = "test_kid";
+    let key_pair = RS256KeyPair::generate(2048)?.with_key_id(kid);
+    let rsa_components = key_pair.public_key().to_components();
+    let e = general_purpose::URL_SAFE_NO_PAD.encode(rsa_components.e);
+    let n = general_purpose::URL_SAFE_NO_PAD.encode(rsa_components.n);
+    let j =
+        serde_json::json!({"keys": [ {"kty": "RSA", "kid": kid, "e": e, "n": n, } ] }).to_string();
+
+    let server = MockServer::start().await;
+    let json_path = "/jwks.json";
+    let template = ResponseTemplate::new(200).set_body_raw(j, "application/json");
+    Mock::given(method("GET"))
+        .and(path(json_path))
+        .respond_with(template)
+        .expect(1..)
+        .mount(&server)
+        .await;
+
+    let config = ConfigBuilder::create()
+        .jwt_key_file(format!("http://{}{}", server.address(), json_path))
+        .build();
+    let _fixture = TestFixture::setup_with_config(&config).await?;
+
+    let ep = create_endpoint()?;
+
+    // Both users are granted account_admin.
+    for sql in [
+        "create role reporting",
+        "create user jwt_admin identified with jwt",
+        "grant role account_admin to user jwt_admin",
+        "grant role reporting to user jwt_admin",
+        "create user temp_admin identified by 'temp_password' with must_change_password = true",
+        "grant role account_admin to user temp_admin",
+    ] {
+        let (status, result) = post_sql_to_endpoint(&ep, sql, 1).await?;
+        assert_eq!(status, StatusCode::OK, "{sql}: {result:?}");
+        assert!(result.error.is_none(), "{sql}: {result:?}");
+    }
+
+    let sign = |role: Option<&str>| -> anyhow::Result<String> {
+        let now = Clock::now_since_epoch();
+        let claims = JWTClaims {
+            issued_at: Some(now),
+            expires_at: Some(now + jwt_simple::prelude::Duration::from_secs(10)),
+            invalid_before: Some(now),
+            audiences: None,
+            issuer: None,
+            jwt_id: None,
+            subject: Some("jwt_admin".to_string()),
+            nonce: None,
+            custom: CustomClaims {
+                tenant_id: None,
+                role: role.map(|role| role.to_string()),
+                ensure_user: None,
+            },
+        };
+        let token = key_pair.sign(claims)?;
+        Ok(token)
+    };
+    let new_admin = |name: &str| CreateUserRequest {
+        name: name.to_string(),
+        hostname: None,
+        auth_type: Some("sha256_password".to_string()),
+        auth_string: Some("test_password".to_string()),
+        default_role: Some(BUILTIN_ROLE_ACCOUNT_ADMIN.to_string()),
+        default_warehouse: None,
+        roles: Some(vec![BUILTIN_ROLE_ACCOUNT_ADMIN.to_string()]),
+        grant_all: None,
+    };
+
+    // The `role` claim of a JWT restricts the session to that role.
+    let bearer = headers::Authorization::bearer(&sign(Some("reporting"))?).unwrap();
+    let status = post_create_user(&ep, &new_admin("by_restricted_jwt"), bearer).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A user that must change the password can not do anything else before that.
+    let basic = headers::Authorization::basic("temp_admin", "temp_password");
+    let status = post_create_user(&ep, &new_admin("by_temp_password"), basic).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Without the `role` claim the granted account_admin is in effect.
+    let bearer = headers::Authorization::bearer(&sign(None)?).unwrap();
+    let status = post_create_user(&ep, &new_admin("by_admin_jwt"), bearer).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let response = get_uri(&ep, "/v1/users").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().into_string().await.unwrap();
+    let body: ListUsersResponse = serde_json::from_str(&body).unwrap();
+    let mut names = body
+        .users
+        .iter()
+        .map(|user| user.name.as_str())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, vec!["by_admin_jwt", "jwt_admin", "temp_admin"]);
     Ok(())
 }
 
