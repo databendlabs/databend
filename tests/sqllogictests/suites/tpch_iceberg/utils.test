@@ -47,7 +47,7 @@ create table default.tpch.lineitem(id int);
 statement ok
 insert into default.tpch.lineitem values(1);
 
-query T
+query I
 select * from default.tpch.lineitem;
 ----
 1
@@ -70,7 +70,7 @@ use tpch
 statement ok
 use tpch
 
-query III
+query BBB
 select access > 0, hit > 0, miss > 0 from default.system.caches where name = 'memory_cache_iceberg_table'
 ----
 1 1 1
@@ -130,7 +130,7 @@ create or replace table abc.t1(c1 datetime, c2 string) partition by (c1, c2);
 statement ok
 create or replace table abc.t1(c1 date, c2 string) partition by (c2) properties ("read.split.target-size"='134217728', "read.split.metadata-target-size"='33554432');
 
-query T
+query TTTTT
 desc abc.t1;
 ----
 c1 DATE YES NULL (empty)
@@ -142,7 +142,7 @@ show tables from abc;
 t
 t1
 
-query T
+query TTTTTT
 show columns from abc.t1;
 ----
 c1 date YES (empty) NULL NULL

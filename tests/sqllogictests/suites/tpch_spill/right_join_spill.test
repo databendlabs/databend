@@ -10,7 +10,7 @@ set force_join_data_spill = 1;
 statement ok
 set disable_join_reorder = 1;
 
-query I
+query II
 select
     c_custkey, count(o_orderkey) as c_count
 from
@@ -112,7 +112,7 @@ set disable_join_reorder = 0;
 
 # tpch queries
 # Q13
-query I
+query II
 select
     c_count,
     count(*) as custdist
@@ -181,7 +181,7 @@ order by
 39 2
 
 # Q16
-query I
+query TTII
 select
     p_brand,
     p_type,
@@ -236,7 +236,7 @@ Brand#42 ECONOMY PLATED BRASS 3 24
 Brand#42 STANDARD POLISHED TIN 49 24
 
 # Q20
-query I
+query TT
 select
     s_name,
     s_address
@@ -463,7 +463,7 @@ Supplier#000009899 U3NBqk s Zz06al2m
 Supplier#000009974 Uvh0hWngOu96WgB,OafBQOqwpWqzwg8
 
 # Q21
-query I
+query TR
 select
     s_name,
     truncate(count(*),4) as numwait
@@ -917,7 +917,7 @@ Supplier#000007656 3.0
 Supplier#000008136 3.0
 
 # Q22
-query I
+query TIR
 select
     cntrycode,
     count(*) as numcust,

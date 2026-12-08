@@ -217,7 +217,7 @@ CREATE TABLE raw_parquet_copy (k BIGINT, d DECIMAL(15,2) NULL);
 statement ok
 COPY INTO raw_parquet_copy FROM @raw_parquet_rich FORCE=TRUE;
 
-query IT rowsort
+query IR rowsort
 SELECT k, d FROM raw_parquet_copy;
 ----
 1 123.45

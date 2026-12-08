@@ -11,7 +11,7 @@ file_format = (type = TEXT field_delimiter = '' record_delimiter = '\n')
 ----
 csv/raw_logs.csv 3 0 NULL NULL
 
-query T
+query TTT
 -- Parse logs later with string functions
 SELECT line, regexp_extract(line, '\\[([^\\]]+)\\]', 1) as timestamp, regexp_extract(line, 'ERROR|WARN|INFO') as level FROM raw_logs;
 ----
