@@ -35,6 +35,11 @@ pub fn read_all(
     read_plan: &Option<BatchReadPlan>,
     num_rows: usize,
 ) -> Result<DataBlock> {
+    // The row selection may skip every row of the row group, e.g. when deletes remove all of
+    // them. The caller then sees an empty block and drops the row group.
+    if num_rows == 0 {
+        return Ok(DataBlock::empty_with_schema(data_schema));
+    }
     let mut reader =
         ParquetRecordBatchReader::try_new_with_row_groups(field_levels, rg, num_rows, selection)?;
     let Some(batch) = reader.next().transpose()? else {
