@@ -38,6 +38,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_expression::DataSchema;
 use databend_common_management::WorkloadGroupResourceManager;
 use databend_common_metrics::http::metrics_incr_http_response_errors_count;
+use databend_storages_common_session::TxnState;
 use fastrace::prelude::*;
 use headers::Header;
 use headers::HeaderMapExt;
@@ -67,6 +68,7 @@ use poem::web::Json;
 use poem::web::Path;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use super::query::CloseReason;
@@ -74,6 +76,7 @@ use super::query::ExecuteStateKind;
 use super::query::HttpQuery;
 use super::query::HttpQueryRequest;
 use super::query::HttpQueryResponseInternal;
+use super::query::PageManager;
 use super::query::QueryStart;
 use super::query::ResponseState;
 use super::query::execute_state::ARROW_FEATURE_NEGOTIATION_VERSION;
@@ -694,9 +697,10 @@ async fn query_page_handler(
 async fn get_initial_query_response(
     ctx: &HttpQueryContext,
     query: &Arc<HttpQuery>,
+    page_manager: OwnedMutexGuard<PageManager>,
     sql: &str,
 ) -> PoemResult<HttpQueryResponseInternal> {
-    match query.get_response_page(0).await {
+    match query.get_initial_response(page_manager).await {
         Ok(response) => Ok(response),
         Err(err) => {
             // Bind cleanup to the query we just registered, not a replacement
@@ -778,6 +782,20 @@ pub(crate) async fn query_handler(
         // A retry that finds no retained submission runs only a statement
         // without side effects: the original may have run elsewhere.
         let require_read_only = attempt.is_retry();
+        // Refuse before `try_create` takes the stored transaction, so the
+        // session can continue it with its next statement.
+        if require_read_only
+            && req
+                .session
+                .as_ref()
+                .is_some_and(|s| s.txn_state == Some(TxnState::Active))
+        {
+            return Ok(submission_outcome_unknown(
+                ctx,
+                attempt,
+                "no retained submission in an active transaction",
+            ));
+        }
         let sql = req.sql.clone();
 
         let arrow_result_version =
@@ -799,7 +817,7 @@ pub(crate) async fn query_handler(
                     req.params.take(),
                     require_read_only,
                 ) {
-                    Ok(query) => query,
+                    Ok(started) => started,
                     Err(err) => {
                         let err = err.display_with_sql(&sql);
                         log_start_query_error(&err, &sql);
@@ -807,7 +825,8 @@ pub(crate) async fn query_handler(
                         return Ok(req.fail_to_start_sql(err).into_response());
                     }
                 };
-                let resp = get_initial_query_response(ctx, &query, &sql).await?;
+                let (query, page_manager) = query;
+                let resp = get_initial_query_response(ctx, &query, page_manager, &sql).await?;
                 if is_outcome_unknown(&resp) {
                     return Ok(submission_outcome_unknown(
                         ctx,
@@ -1596,10 +1615,15 @@ mod tests {
         // This deterministically exercises the initial-read error cleanup
         // without a production failpoint or a mock page reader.
         query.get_response_page(1).await?;
-        let error = get_initial_query_response(&ctx, &query, "SELECT number FROM numbers(3)")
-            .await
-            .err()
-            .unwrap();
+        let error = get_initial_query_response(
+            &ctx,
+            &query,
+            query.page_manager.clone().lock_owned().await,
+            "SELECT number FROM numbers(3)",
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(error.status(), StatusCode::NOT_FOUND);
         assert!(error.to_string().contains("Invalid page number"));
         assert!(query.check_closed().is_some());
@@ -1623,9 +1647,14 @@ mod tests {
         assert_eq!(manager.status().0, 1);
         // Repeated cleanup must not decrement another query's active count.
         assert!(
-            get_initial_query_response(&ctx, &query, "SELECT 1")
-                .await
-                .is_err()
+            get_initial_query_response(
+                &ctx,
+                &query,
+                query.page_manager.clone().lock_owned().await,
+                "SELECT 1"
+            )
+            .await
+            .is_err()
         );
         assert_eq!(manager.status().0, 1);
         assert!(other.check_closed().is_none());
@@ -1764,10 +1793,15 @@ mod tests {
         assert!(!Arc::ptr_eq(&old_query, &current));
 
         // An old initial-page failure must not cancel a same-ID replacement.
-        let error = get_initial_query_response(&basic, &old_query, "SELECT 1")
-            .await
-            .err()
-            .unwrap();
+        let error = get_initial_query_response(
+            &basic,
+            &old_query,
+            old_query.page_manager.clone().lock_owned().await,
+            "SELECT 1",
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(error.status(), StatusCode::NOT_FOUND);
         assert!(current.check_closed().is_none());
         assert_eq!(manager.status().0, 1);

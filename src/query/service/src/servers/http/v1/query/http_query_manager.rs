@@ -31,6 +31,7 @@ use databend_common_exception::Result;
 use databend_storages_common_session::TxnManagerRef;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
+use tokio::sync::OwnedMutexGuard;
 use tokio::time::sleep;
 
 use crate::servers::http::v1::HttpQueryContext;
@@ -38,6 +39,7 @@ use crate::servers::http::v1::query::http_query::ClientStateClosed;
 use crate::servers::http::v1::query::http_query::HttpQuery;
 use crate::servers::http::v1::query::http_query::ServerInfo;
 use crate::servers::http::v1::query::http_query::TimeoutResult;
+use crate::servers::http::v1::query::page_manager::PageManager;
 
 #[derive(Clone, Debug, Copy, Eq, PartialEq)]
 pub enum CloseReason {
@@ -70,20 +72,28 @@ pub(crate) enum QueryStart {
 pub(crate) struct QueryReservation {
     manager: Arc<HttpQueryManager>,
     query_id: String,
-    registered: Option<Arc<HttpQuery>>,
+    registered: bool,
 }
 
 impl QueryReservation {
+    /// Starts and publishes the query. The returned page manager guard is
+    /// taken before publishing, so a retried submission cannot read or
+    /// advance pages until the caller has read page 0.
     pub(crate) fn start(
         &mut self,
         mut query: HttpQuery,
         sql: String,
         params: Option<serde_json::Value>,
         require_read_only: bool,
-    ) -> Result<Arc<HttpQuery>> {
+    ) -> Result<(Arc<HttpQuery>, OwnedMutexGuard<PageManager>)> {
+        // Nobody else can hold the lock of an unpublished query.
+        let page_manager =
+            query.page_manager.clone().try_lock_owned().map_err(|_| {
+                ErrorCode::Internal("page manager of an unpublished query is locked")
+            })?;
         // No await between spawning execution and publishing the query.
         query.start_query(sql, params, require_read_only)?;
-        Ok(self.register(query))
+        Ok((self.register(query), page_manager))
     }
 
     fn register(&mut self, query: HttpQuery) -> Arc<HttpQuery> {
@@ -96,7 +106,7 @@ impl QueryReservation {
             *entry = QueryEntry::Registered(query.clone());
             queries.num_active_queries += 1;
         }
-        self.registered = Some(query.clone());
+        self.registered = true;
         self.manager.schedule_query_expiration(&query);
         query
     }
@@ -104,11 +114,7 @@ impl QueryReservation {
 
 impl Drop for QueryReservation {
     fn drop(&mut self) {
-        if let Some(query) = &self.registered {
-            // Don't let a retry advance pagination while the first handler is
-            // still collecting page 0. Cancellation must also release this gate.
-            query.finish_initial_response();
-        } else {
+        if !self.registered {
             // Preparation failed or the request was canceled before execution was spawned.
             let entry = self.manager.queries.write().entries.remove(&self.query_id);
             debug_assert!(matches!(entry, Some(QueryEntry::Preparing)));
@@ -208,9 +214,6 @@ impl HttpQueryManager {
         let mut queries = self.queries.write();
         match queries.entries.get(query_id) {
             Some(QueryEntry::Preparing) => QueryStart::Preparing,
-            Some(QueryEntry::Registered(query)) if query.initial_response_pending() => {
-                QueryStart::Preparing
-            }
             Some(QueryEntry::Registered(query)) => QueryStart::Existing(query.clone()),
             None => {
                 queries
@@ -219,7 +222,7 @@ impl HttpQueryManager {
                 QueryStart::Reserved(QueryReservation {
                     manager: self.clone(),
                     query_id: query_id.to_owned(),
-                    registered: None,
+                    registered: false,
                 })
             }
         }

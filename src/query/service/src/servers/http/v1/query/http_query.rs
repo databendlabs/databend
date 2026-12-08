@@ -16,8 +16,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -56,6 +54,7 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::OwnedMutexGuard;
 
 use super::CloseReason;
 use super::CredentialBinding;
@@ -679,9 +678,6 @@ pub struct HttpQuery {
     // client states
     client_state: Arc<Mutex<ClientState>>,
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
-    /// Set until the handler that started the query has built page 0, so a
-    /// retried submission cannot advance pagination underneath it.
-    initial_response_pending: AtomicBool,
     /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
     saved_result_cache_key: Mutex<String>,
 }
@@ -790,7 +786,6 @@ impl HttpQuery {
             temp_tbl_mgr: session.temp_tbl_mgr(),
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
-            initial_response_pending: AtomicBool::new(true),
             saved_result_cache_key: Default::default(),
         })
     }
@@ -798,28 +793,35 @@ impl HttpQuery {
     #[async_backtrace::framed]
     #[fastrace::trace(name = "HttpQuery::get_response_page",properties = {"page_no": "{page_no}"})]
     pub async fn get_response_page(&self, page_no: usize) -> Result<HttpQueryResponseInternal> {
-        self.get_response_page_inner(page_no, false).await
+        let page_manager = self.page_manager.clone().lock_owned().await;
+        self.get_response_page_inner(page_manager, page_no, false)
+            .await
     }
 
-    pub(super) fn initial_response_pending(&self) -> bool {
-        self.initial_response_pending.load(Ordering::Acquire)
+    /// Page 0 for the handler that started the query, with the page manager
+    /// it locked before the query was published. A retried submission waits
+    /// on that lock, then reads the same page 0.
+    pub(crate) async fn get_initial_response(
+        &self,
+        page_manager: OwnedMutexGuard<PageManager>,
+    ) -> Result<HttpQueryResponseInternal> {
+        self.get_response_page_inner(page_manager, 0, false).await
     }
 
-    pub(super) fn finish_initial_response(&self) {
-        self.initial_response_pending
-            .store(false, Ordering::Release);
-    }
-
+    /// Page 0 again for a retried submission, with the session state even
+    /// if the lost response was the one that first carried it.
     pub(crate) async fn recover_initial_response(&self) -> Result<HttpQueryResponseInternal> {
-        self.get_response_page_inner(0, true).await
+        let page_manager = self.page_manager.clone().lock_owned().await;
+        self.get_response_page_inner(page_manager, 0, true).await
     }
 
     async fn get_response_page_inner(
         &self,
+        page_manager: OwnedMutexGuard<PageManager>,
         page_no: usize,
         include_session: bool,
     ) -> Result<HttpQueryResponseInternal> {
-        let data = Some(self.get_page(page_no).await?);
+        let data = Some(self.get_page(page_manager, page_no).await?);
         let state = self.get_state();
         let session = self.get_response_session(include_session).await?;
 
@@ -949,8 +951,11 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_page(&self, page_no: usize) -> Result<ResponseData> {
-        let mut page_manager = self.page_manager.lock().await;
+    async fn get_page(
+        &self,
+        mut page_manager: OwnedMutexGuard<PageManager>,
+        page_no: usize,
+    ) -> Result<ResponseData> {
         let page = page_manager
             .get_a_page(page_no, &self.pagination.get_wait_type())
             .await?;

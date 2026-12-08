@@ -3309,6 +3309,46 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_query_retry_waits_for_initial_page() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let query_id = "retry-during-initial-page";
+    let request = |attempt: Option<&str>| -> anyhow::Result<TestHttpQueryRequest> {
+        let mut request = TestHttpQueryRequest::new(serde_json::json!({
+            "sql": "SELECT sleep(1)",
+            "pagination": {"wait_time_secs": 5},
+        }));
+        request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
+        if let Some(attempt) = attempt {
+            request
+                .headers
+                .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
+        }
+        Ok(request)
+    };
+    let (first, legacy, marked) = (request(None)?, request(None)?, request(Some("1"))?);
+    let (first, legacy, marked) = tokio::join!(
+        first.do_request_raw(Method::POST, "/v1/query"),
+        // Retries arrive while the first handler is still waiting for page 0.
+        async {
+            sleep(Duration::from_millis(300)).await;
+            legacy.do_request_raw(Method::POST, "/v1/query").await
+        },
+        async {
+            sleep(Duration::from_millis(300)).await;
+            marked.do_request_raw(Method::POST, "/v1/query").await
+        },
+    );
+    for response in [first?, legacy?, marked?] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: TestQueryResponse = response.into_body().into_json().await?;
+        assert_eq!(body.id, query_id);
+        assert_eq!(body.state, ExecuteStateKind::Succeeded, "{body:?}");
+        assert_eq!(body.data.len(), 1, "{body:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_query_attempt_rejects_invalid_start_metadata() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
     let mut request = TestHttpQueryRequest::new(serde_json::json!({"sql": "SELECT 1"}));
