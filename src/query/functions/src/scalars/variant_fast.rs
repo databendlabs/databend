@@ -24,6 +24,7 @@ use databend_common_expression::types::nullable::NullableColumnBuilder;
 use databend_common_expression::types::string::StringColumn;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::types::variant::try_cast_scalar_to_variant;
+use databend_common_expression::types::variant::try_cast_scalar_to_variant_with_depth;
 use databend_common_expression::types::*;
 use databend_common_expression::*;
 use jsonb::RawJsonb;
@@ -38,14 +39,15 @@ const MAX_INLINE_ARRAY_DEPTH: usize = 64;
 enum FieldSource<'a> {
     AlwaysNull,
     Const(u32, Vec<u8>),
-    Variant(&'a BinaryColumn),
+    Variant(&'a BinaryColumn, usize),
     String(&'a StringColumn),
     Boolean(&'a Bitmap),
     Number(&'a NumberColumn),
     Array(&'a [u64], Box<ColumnEncoder<'a>>),
     /// Rare types (`Decimal`, `Date`, `Timestamp*`, `Interval`, `Binary`, `Map`, `Tuple`,
-    /// `Opaque`, `Encoded`, `EmptyArray`, `EmptyMap`, geo/bitmap/vector, deep arrays).
-    Fallback(&'a Column),
+    /// `Opaque`, `Encoded`, `EmptyArray`, `EmptyMap`, geo/bitmap/vector, deep arrays),
+    /// paired with the enclosing container depth so the 512-level JSONB limit is preserved.
+    Fallback(&'a Column, usize),
 }
 
 struct ColumnEncoder<'a> {
@@ -73,7 +75,7 @@ impl<'a> ColumnEncoder<'a> {
         }
         let source = match inner {
             Column::Null { .. } => FieldSource::AlwaysNull,
-            Column::Variant(c) => FieldSource::Variant(c),
+            Column::Variant(c) => FieldSource::Variant(c, depth),
             Column::String(c) => FieldSource::String(c),
             Column::Boolean(b) => FieldSource::Boolean(b),
             Column::Number(c) => FieldSource::Number(c),
@@ -81,7 +83,7 @@ impl<'a> ColumnEncoder<'a> {
                 a.offsets(),
                 Box::new(Self::from_column(a.values(), depth + 1)),
             ),
-            other => FieldSource::Fallback(other),
+            other => FieldSource::Fallback(other, depth),
         };
         Self { validity, source }
     }
@@ -90,7 +92,7 @@ impl<'a> ColumnEncoder<'a> {
     fn is_null_at(&self, row: usize) -> bool {
         self.validity.is_some_and(|bm| !bm.get_bit(row))
             || matches!(self.source, FieldSource::AlwaysNull)
-            || matches!(self.source, FieldSource::Fallback(c @ Column::Encoded(_)) if matches!(c.index(row), Some(ScalarRef::Null)))
+            || matches!(self.source, FieldSource::Fallback(c @ Column::Encoded(_), _) if matches!(c.index(row), Some(ScalarRef::Null)))
     }
 
     #[inline]
@@ -111,7 +113,13 @@ impl<'a> ColumnEncoder<'a> {
                 writer.extend_from_slice(payload);
                 Some(*jentry)
             }
-            FieldSource::Variant(c) => writer.append_raw_member(unsafe { c.index_unchecked(row) }),
+            FieldSource::Variant(c, depth) => {
+                let raw = unsafe { c.index_unchecked(row) };
+                if *depth > 0 && check_raw_depth(raw, *depth).is_err() {
+                    return None;
+                }
+                writer.append_raw_member(raw)
+            }
             FieldSource::String(c) => writer
                 .write_str_member(unsafe { c.value_unchecked(row) }.as_bytes())
                 .ok(),
@@ -139,10 +147,16 @@ impl<'a> ColumnEncoder<'a> {
                 }
                 JsonbBufWriter::finish_container_member(writer.len() - arr_start).ok()
             }
-            FieldSource::Fallback(col) => {
+            FieldSource::Fallback(col, depth) => {
                 scratch.clear();
-                try_cast_scalar_to_variant(unsafe { col.index_unchecked(row) }, tz, scratch, None)
-                    .ok()?;
+                try_cast_scalar_to_variant_with_depth(
+                    unsafe { col.index_unchecked(row) },
+                    tz,
+                    scratch,
+                    None,
+                    *depth,
+                )
+                .ok()?;
                 writer.append_encoded_member(scratch).ok()
             }
         }
@@ -251,7 +265,7 @@ pub(super) fn try_object_construct_fast(
             e.validity.is_none()
                 && !matches!(
                     e.source,
-                    FieldSource::AlwaysNull | FieldSource::Fallback(Column::Encoded(_))
+                    FieldSource::AlwaysNull | FieldSource::Fallback(Column::Encoded(_), _)
                 )
         });
     let mut present = Vec::with_capacity(fields.len());
@@ -899,5 +913,193 @@ mod tests {
             panic!()
         };
         assert_eq!(m.offsets().as_slice(), &[0, 0, 2, 2]);
+    }
+
+    #[test]
+    fn test_object_construct_deep_array_nesting_depth_parity() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let wrap_arrays = |mut col: Column, levels: usize| -> Column {
+                    for _ in 0..levels {
+                        col = Column::Array(Box::new(ArrayColumn::new(
+                            col,
+                            Buffer::from(vec![0u64, 1]),
+                        )));
+                    }
+                    col
+                };
+                let fctx = FunctionContext::default();
+                let leaf = Column::Number(NumberColumn::Int32(Buffer::from(vec![1])));
+
+                // 511 nested arrays (+ enclosing object = 512): decodable and equal to legacy.
+                let arr_511 = wrap_arrays(leaf.clone(), 511);
+                let g_511 = [DataType::String, arr_511.data_type()];
+                let args_511 = vec![
+                    Value::Scalar(Scalar::String("k".into())),
+                    Value::Column(arr_511),
+                ];
+                let (mut fc, mut lc) = (ctx(&g_511, 1, None, &fctx), ctx(&g_511, 1, None, &fctx));
+                let fast_511 = try_object_construct_fast(&args_511, &mut fc, false).unwrap();
+                let legacy_511 = object_construct_impl_legacy(&args_511, &mut lc, false);
+                assert!(fc.errors.is_none() && lc.errors.is_none());
+                assert_eq!(fast_511, legacy_511);
+
+                // 512 nested arrays: fast path succeeds with bit-identical JSONB bytes to legacy.
+                let arr_512 = wrap_arrays(leaf.clone(), 512);
+                let g_512 = [DataType::String, arr_512.data_type()];
+                let args_512 = vec![
+                    Value::Scalar(Scalar::String("k".into())),
+                    Value::Column(arr_512),
+                ];
+                let (mut fc, mut lc) = (ctx(&g_512, 1, None, &fctx), ctx(&g_512, 1, None, &fctx));
+                let fast_512 = try_object_construct_fast(&args_512, &mut fc, false).unwrap();
+                let legacy_512 = object_construct_impl_legacy(&args_512, &mut lc, false);
+                assert!(fc.errors.is_none() && lc.errors.is_none());
+                assert_eq!(
+                    fast_512.as_column().unwrap().as_variant().unwrap().index(0),
+                    legacy_512
+                        .as_column()
+                        .unwrap()
+                        .as_variant()
+                        .unwrap()
+                        .index(0),
+                );
+
+                // 513 nested arrays: fast path carries enclosing depth into fallback and matches
+                // legacy's 512-level recursion limit error.
+                let arr_513 = wrap_arrays(leaf, 513);
+                let g_513 = [DataType::String, arr_513.data_type()];
+                let args_513 = vec![
+                    Value::Scalar(Scalar::String("k".into())),
+                    Value::Column(arr_513),
+                ];
+                let (mut fc, mut lc) = (ctx(&g_513, 1, None, &fctx), ctx(&g_513, 1, None, &fctx));
+                let _ = try_object_construct_fast(&args_513, &mut fc, false).unwrap();
+                let _ = object_construct_impl_legacy(&args_513, &mut lc, false);
+                let f_err = fc
+                    .errors
+                    .expect("expected 512-level depth error on fast path");
+                let l_err = lc
+                    .errors
+                    .expect("expected 512-level depth error on legacy path");
+                assert_eq!(f_err.into_message(), l_err.into_message());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_lambda_running_difference_and_wide_variant_capture_fallback() {
+        let fctx = FunctionContext::default();
+        let cref = |id, data_type| RawExpr::ColumnRef {
+            span: None,
+            id,
+            data_type,
+            display_name: String::new(),
+        };
+
+        // 1. Row-dependent lambda (`running_difference`) must evaluate per array row, not
+        // across flattened array boundaries: (1, [10,20]), (5, [30,40]) -> [1,11], [5,15].
+        let i64_t = DataType::Number(NumberDataType::Int64);
+        let arr_i64_t = DataType::Array(Box::new(i64_t.clone()));
+        let k_col = Column::Number(NumberColumn::Int64(Buffer::from(vec![1, 5])));
+        let a_col = Column::Array(Box::new(ArrayColumn::new(
+            Column::Number(NumberColumn::Int64(Buffer::from(vec![10, 20, 30, 40]))),
+            Buffer::from(vec![0u64, 2, 4]),
+        )));
+        let body_raw = RawExpr::FunctionCall {
+            span: None,
+            name: "plus".into(),
+            params: vec![],
+            args: vec![
+                RawExpr::FunctionCall {
+                    span: None,
+                    name: "running_difference".into(),
+                    params: vec![],
+                    args: vec![cref(1, i64_t.clone())],
+                },
+                cref(0, i64_t.clone()),
+            ],
+        };
+        let body = type_check::check(body_raw, &BUILTIN_FUNCTIONS).unwrap();
+        let blk = DataBlock::empty_with_rows(2);
+        let ev = Evaluator::new(&blk, &fctx, &BUILTIN_FUNCTIONS);
+        let res = ev
+            .run_lambda(
+                "array_transform",
+                vec![Value::Column(k_col), Value::Column(a_col)],
+                vec![i64_t, arr_i64_t.clone()],
+                &body,
+                &arr_i64_t,
+                None,
+            )
+            .unwrap();
+        let Value::Column(Column::Array(out)) = res else {
+            panic!("expected Array column");
+        };
+        assert_eq!(out.offsets().as_slice(), &[0, 2, 4]);
+        let Column::Number(NumberColumn::Int64(vals)) = out.values() else {
+            panic!("expected Int64 values");
+        };
+        assert_eq!(vals.as_slice(), &[1, 11, 5, 15]);
+
+        // 2. Wide captured VARIANT column whose expanded byte size exceeds the 64 MiB cap
+        // (2 rows * ~1 MiB doc * 40 elements = ~80 MiB) falls back to per-row evaluation
+        // without multiplying the payload bytes.
+        let big_str = "x".repeat(1024 * 1024);
+        let doc0 = format!(r#"{{"a":"{big_str}","0":10,"1":20}}"#);
+        let doc1 = format!(r#"{{"a":"{big_str}","0":30,"1":40}}"#);
+        let vcol = Column::Variant(mk_variants(&[&doc0, &doc1]));
+        let mut elem_vals = Vec::with_capacity(80);
+        for i in 0..80i32 {
+            elem_vals.push(i % 2);
+        }
+        let arr_col = Column::Array(Box::new(ArrayColumn::new(
+            Column::Number(NumberColumn::Int32(Buffer::from(elem_vals))),
+            Buffer::from(vec![0u64, 40, 80]),
+        )));
+        let i32_t = DataType::Number(NumberDataType::Int32);
+        let arr_i32_t = DataType::Array(Box::new(i32_t.clone()));
+        let ret_t = DataType::Array(Box::new(DataType::Nullable(Box::new(DataType::Variant))));
+        let get_raw = RawExpr::FunctionCall {
+            span: None,
+            name: "get".into(),
+            params: vec![],
+            args: vec![cref(0, DataType::Variant), RawExpr::Cast {
+                span: None,
+                is_try: false,
+                expr: Box::new(cref(1, i32_t)),
+                dest_type: DataType::String,
+            }],
+        };
+        let get_expr = type_check::check(get_raw, &BUILTIN_FUNCTIONS).unwrap();
+        let res = ev
+            .run_lambda(
+                "array_transform",
+                vec![Value::Column(vcol), Value::Column(arr_col)],
+                vec![DataType::Variant, arr_i32_t],
+                &get_expr,
+                &ret_t,
+                None,
+            )
+            .unwrap();
+        let Value::Column(Column::Array(out)) = res else {
+            panic!("expected Array column");
+        };
+        assert_eq!(out.offsets().as_slice(), &[0, 40, 80]);
+        assert_eq!(
+            out.values().index(0),
+            Some(ScalarRef::Variant(
+                parse_owned_jsonb(b"10").unwrap().as_ref()
+            ))
+        );
+        assert_eq!(
+            out.values().index(41),
+            Some(ScalarRef::Variant(
+                parse_owned_jsonb(b"40").unwrap().as_ref()
+            ))
+        );
     }
 }

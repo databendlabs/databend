@@ -1396,9 +1396,11 @@ fn build_matched_pre_filter(
     }
     // When multiple WHEN MATCHED clauses exist, the pre-filter evaluates their disjunction
     // before RowFetch and MatchedSplitProcessor evaluates each clause condition again after
-    // RowFetch. Require deterministic conditions so repeated evaluation is semantically exact.
+    // RowFetch. Require deterministic conditions so repeated evaluation is semantically exact,
+    // and combine guards with short-circuiting `or_filters` so later guards never evaluate rows
+    // already handled by an earlier WHEN MATCHED clause.
     let multi_clause = matched_evaluators.len() > 1;
-    let mut combined: Option<Expr> = None;
+    let mut cond_exprs = Vec::with_capacity(matched_evaluators.len());
     for evaluator in matched_evaluators {
         let cond = evaluator.condition.as_ref().unwrap();
         if multi_clause && !cond.is_deterministic() {
@@ -1413,22 +1415,14 @@ fn build_matched_pre_filter(
             return Ok(None);
         }
         let expr = cond.type_check_in(input_schema)?;
-        let non_null_bool = cast_expr_to_non_null_boolean(expr)?;
-        combined = Some(match combined {
-            None => non_null_bool,
-            Some(prev) => check_function(
-                None,
-                "or",
-                &[],
-                vec![prev, non_null_bool],
-                &BUILTIN_FUNCTIONS,
-            )?,
-        });
+        cond_exprs.push(cast_expr_to_non_null_boolean(expr)?);
     }
-    let Some(expr) = combined else {
-        return Ok(None);
+    let combined = match cond_exprs.len() {
+        0 => return Ok(None),
+        1 => cond_exprs.into_iter().next().unwrap(),
+        _ => check_function(None, "or_filters", &[], cond_exprs, &BUILTIN_FUNCTIONS)?,
     };
-    let (folded, _) = ConstantFolder::fold(Cow::Owned(expr), func_ctx, &BUILTIN_FUNCTIONS);
+    let (folded, _) = ConstantFolder::fold(Cow::Owned(combined), func_ctx, &BUILTIN_FUNCTIONS);
     Ok(Some(folded.as_remote_expr()))
 }
 
@@ -1581,5 +1575,81 @@ mod merge_split_payload_tests {
         assert!(!is_compact_guard_type(&DataType::Nullable(Box::new(
             DataType::Variant
         ))));
+    }
+
+    #[test]
+    fn test_build_matched_pre_filter_short_circuits_throwing_later_guard() {
+        use databend_common_column::bitmap::Bitmap;
+        use databend_common_expression::BlockEntry;
+        use databend_common_expression::Column;
+        use databend_common_expression::DataBlock;
+        use databend_common_expression::Evaluator;
+        use databend_common_expression::FromData;
+        use databend_common_expression::Value;
+        use databend_common_expression::types::Int64Type;
+        use databend_common_expression::types::NumberScalar;
+
+        let i64_t = DataType::Number(NumberDataType::Int64);
+        let input_schema = DataSchema::new(vec![DataField::new("10", i64_t.clone())]);
+
+        let lit_i64 = |v: i64| {
+            ScalarExpr::ConstantExpr(ConstantExpr {
+                span: None,
+                value: Scalar::Number(NumberScalar::Int64(v)),
+            })
+        };
+        let fn_call = |name: &str, args: Vec<ScalarExpr>, ret: DataType| {
+            ScalarExpr::FunctionCall(FunctionCall {
+                span: None,
+                func_name: name.to_string(),
+                params: vec![],
+                arguments: args,
+                return_type: Box::new(ret),
+            })
+        };
+
+        // Clause 1: s.x = 0; Clause 2: 10 DIV s.x > 1 (throws division by zero if evaluated on s.x = 0).
+        let cond1 = fn_call(
+            "eq",
+            vec![col_ref(10, i64_t.clone()), lit_i64(0)],
+            DataType::Boolean,
+        );
+        let div_expr = fn_call(
+            "div",
+            vec![lit_i64(10), col_ref(10, i64_t.clone())],
+            i64_t.clone(),
+        );
+        let cond2 = fn_call("gt", vec![div_expr, lit_i64(1)], DataType::Boolean);
+
+        let evaluators = vec![
+            MatchedEvaluator {
+                condition: Some(cond1),
+                update: None,
+            },
+            MatchedEvaluator {
+                condition: Some(cond2),
+                update: None,
+            },
+        ];
+
+        let fctx = FunctionContext::default();
+        let pre = build_matched_pre_filter(&fctx, &evaluators, &input_schema)
+            .unwrap()
+            .expect("expected combined pre-filter");
+        let expr = pre.as_expr(&BUILTIN_FUNCTIONS);
+
+        // Rows: x = 0 (clause 1 matches -> must short-circuit clause 2),
+        //       x = 2 (10 DIV 2 = 5 > 1 -> true),
+        //       x = 10 (10 DIV 10 = 1 > 1 -> false).
+        let block = DataBlock::new(
+            vec![BlockEntry::Column(Int64Type::from_data(vec![0, 2, 10]))],
+            3,
+        );
+        let evaluator = Evaluator::new(&block, &fctx, &BUILTIN_FUNCTIONS);
+        let val = evaluator.run(&expr).unwrap();
+        let Value::Column(Column::Boolean(bm)) = val else {
+            panic!("expected Boolean column, got {val:?}");
+        };
+        assert_eq!(bm, Bitmap::from([true, true, false]));
     }
 }

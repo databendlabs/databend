@@ -217,6 +217,10 @@ fn merge_eval_errors(target: &mut Option<EvalErrors>, source: Option<EvalErrors>
 
 type VectorizedLambda = (Column, Buffer<u64>, Option<Bitmap>, Vec<BlockEntry>);
 
+/// Cap total expanded bytes for captured non-constant outer columns in vectorized lambdas;
+/// larger expansions fall back to the per-row path, which keeps each capture zero-copy.
+const MAX_VECTORIZED_LAMBDA_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+
 pub struct Evaluator<'a> {
     data_block: &'a DataBlock,
     func_ctx: &'a FunctionContext,
@@ -2212,11 +2216,121 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[recursive::recursive]
+    fn expr_depends_on_other_rows(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Constant(_) | Expr::ColumnRef(_) => false,
+            Expr::Cast(cast) => self.expr_depends_on_other_rows(&cast.expr),
+            Expr::FunctionCall(call) => {
+                self.fn_registry
+                    .get_property(&call.function.signature.name)
+                    .is_some_and(|prop| prop.depends_on_other_rows)
+                    || call
+                        .args
+                        .iter()
+                        .any(|arg| self.expr_depends_on_other_rows(arg))
+            }
+            Expr::LambdaFunctionCall(call) => {
+                call.args
+                    .iter()
+                    .any(|arg| self.expr_depends_on_other_rows(arg))
+                    || self.expr_depends_on_other_rows(&call.lambda_expr)
+            }
+        }
+    }
+
+    fn estimate_expanded_binary_bytes(
+        offsets: &Buffer<u64>,
+        repeat_indices: &[RepeatIndex],
+        inner_len: usize,
+    ) -> usize {
+        repeat_indices.iter().fold(
+            inner_len.saturating_mul(std::mem::size_of::<u64>()),
+            |acc, r| {
+                let i = r.row as usize;
+                let row_bytes = (offsets[i + 1] - offsets[i]) as usize;
+                acc.saturating_add(row_bytes.saturating_mul(r.count as usize))
+            },
+        )
+    }
+
+    fn estimate_expanded_column_bytes(
+        col: &Column,
+        repeat_indices: &[RepeatIndex],
+        inner_len: usize,
+        max_count: usize,
+    ) -> usize {
+        match col {
+            Column::Nullable(nc) => {
+                inner_len
+                    .div_ceil(8)
+                    .saturating_add(Self::estimate_expanded_column_bytes(
+                        nc.column(),
+                        repeat_indices,
+                        inner_len,
+                        max_count,
+                    ))
+            }
+            Column::String(_) => inner_len.saturating_mul(16),
+            Column::Variant(c) | Column::Binary(c) | Column::Bitmap(c) | Column::Geometry(c) => {
+                Self::estimate_expanded_binary_bytes(c.offsets(), repeat_indices, inner_len)
+            }
+            Column::Geography(c) => {
+                Self::estimate_expanded_binary_bytes(c.0.offsets(), repeat_indices, inner_len)
+            }
+            Column::Tuple(fields) => fields.iter().fold(0usize, |acc, f| {
+                acc.saturating_add(Self::estimate_expanded_column_bytes(
+                    f,
+                    repeat_indices,
+                    inner_len,
+                    max_count,
+                ))
+            }),
+            Column::Array(_) | Column::Map(_) | Column::Vector(_) | Column::Encoded(_) => {
+                col.memory_size(false).saturating_mul(max_count)
+            }
+            Column::Boolean(_) => inner_len.div_ceil(8),
+            Column::Null { .. } | Column::EmptyArray { .. } | Column::EmptyMap { .. } => 0,
+            Column::Number(n) => {
+                let width = match n {
+                    crate::types::NumberColumn::Int8(_) | crate::types::NumberColumn::UInt8(_) => 1,
+                    crate::types::NumberColumn::Int16(_)
+                    | crate::types::NumberColumn::UInt16(_) => 2,
+                    crate::types::NumberColumn::Int32(_)
+                    | crate::types::NumberColumn::UInt32(_)
+                    | crate::types::NumberColumn::Float32(_) => 4,
+                    crate::types::NumberColumn::Int64(_)
+                    | crate::types::NumberColumn::UInt64(_)
+                    | crate::types::NumberColumn::Float64(_) => 8,
+                };
+                inner_len.saturating_mul(width)
+            }
+            Column::Decimal(d) => {
+                let width = match d {
+                    DecimalColumn::Decimal64(_, _) => 8,
+                    DecimalColumn::Decimal128(_, _) => 16,
+                    DecimalColumn::Decimal256(_, _) => 32,
+                };
+                inner_len.saturating_mul(width)
+            }
+            Column::Date(_) => inner_len.saturating_mul(4),
+            Column::Timestamp(_) | Column::TimestampNtz(_) => inner_len.saturating_mul(8),
+            Column::TimestampTz(_) | Column::Interval(_) | Column::Opaque(_) => {
+                inner_len.saturating_mul(16)
+            }
+        }
+    }
+
     fn try_prepare_vectorized_lambda(
+        &self,
         args: &[Value<AnyType>],
         data_types: &[DataType],
         lambda_idx: usize,
+        expr: &Expr,
     ) -> Result<Option<VectorizedLambda>> {
+        if self.expr_depends_on_other_rows(expr) {
+            return Ok(None);
+        }
         let unpack = |c: &Column| match c {
             Column::Array(deref!(a)) => Some((a.underlying_column(), a.underlying_offsets())),
             Column::Map(deref!(m)) => Some((m.underlying_column(), m.underlying_offsets())),
@@ -2274,16 +2388,33 @@ impl<'a> Evaluator<'a> {
                 .collect()
         } else if u32::try_from(outer_len).is_ok() {
             let mut repeat_indices = Vec::with_capacity(outer_len);
+            let mut max_count = 0usize;
             for (row, w) in offsets.as_slice().windows(2).enumerate() {
                 let count = w[1] - w[0];
                 if count > 0 {
                     let Ok(count) = u32::try_from(count) else {
                         return Ok(None);
                     };
+                    max_count = max_count.max(count as usize);
                     repeat_indices.push(RepeatIndex {
                         row: row as u32,
                         count,
                     });
+                }
+            }
+            let mut total_expanded_bytes = 0usize;
+            for arg in &args[..lambda_idx] {
+                if let Value::Column(col) = arg {
+                    total_expanded_bytes =
+                        total_expanded_bytes.saturating_add(Self::estimate_expanded_column_bytes(
+                            col,
+                            &repeat_indices,
+                            inner_col.len(),
+                            max_count,
+                        ));
+                    if total_expanded_bytes > MAX_VECTORIZED_LAMBDA_CAPTURE_BYTES {
+                        return Ok(None);
+                    }
                 }
             }
             let raw_outer: Vec<BlockEntry> = (0..lambda_idx)
@@ -2351,7 +2482,7 @@ impl<'a> Evaluator<'a> {
         // any captured outer columns via offsets (`RepeatIndex`).
         let lambda_idx = args.len() - 1;
         if let Some((inner_col, offsets, outer_validity, mut entries)) =
-            Self::try_prepare_vectorized_lambda(&args, &data_types, lambda_idx)?
+            self.try_prepare_vectorized_lambda(&args, &data_types, lambda_idx, expr)?
         {
             if matches!(
                 func_name,

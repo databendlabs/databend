@@ -499,8 +499,20 @@ pub fn try_cast_scalar_to_variant(
     buf: &mut Vec<u8>,
     table_data_type: Option<&TableDataType>,
 ) -> Result<()> {
+    try_cast_scalar_to_variant_with_depth(scalar, tz, buf, table_data_type, 0)
+}
+
+/// Appends the JSONB encoding of `scalar` to `buf`, starting at `depth` enclosing
+/// JSONB containers so the 512-level nesting limit is enforced across container boundaries.
+pub fn try_cast_scalar_to_variant_with_depth(
+    scalar: ScalarRef,
+    tz: &Tz,
+    buf: &mut Vec<u8>,
+    table_data_type: Option<&TableDataType>,
+    depth: usize,
+) -> Result<()> {
     let start = buf.len();
-    write_variant(scalar, tz, buf, table_data_type).map_err(|err| {
+    write_variant_with_depth(scalar, tz, buf, table_data_type, depth).map_err(|err| {
         buf.truncate(start);
         jsonb_encode_error(err)
     })
