@@ -30,6 +30,7 @@ mod filter;
 mod insert;
 mod insert_multi_table;
 mod join;
+mod join_broadcast;
 mod kill;
 mod limit;
 mod maintenance;

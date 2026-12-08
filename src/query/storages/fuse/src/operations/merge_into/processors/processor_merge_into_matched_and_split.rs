@@ -135,6 +135,7 @@ impl MatchedSplitProcessor {
         update_projections: &mut Vec<usize>,
         matched: MatchExpr,
         field_index_of_input_schema: HashMap<FieldIndex, usize>,
+        output_field_indices: &[FieldIndex],
     ) -> bool {
         assert_eq!(matched.len(), 1);
         let item = &matched[0];
@@ -168,8 +169,7 @@ impl MatchedSplitProcessor {
             }
         }
 
-        // `field_index_of_input_schema` contains all columns of target_table
-        for field_index in 0..field_index_of_input_schema.len() {
+        for &field_index in output_field_indices {
             if update_field_indexes.contains_key(&field_index) {
                 update_projections.push(*update_field_indexes.get(&field_index).unwrap());
             } else {
@@ -215,7 +215,23 @@ impl MatchedSplitProcessor {
         can_try_update_column_only: bool,
         direct_update_without_predicate: bool,
     ) -> Result<Self> {
-        let mut update_projections = Vec::with_capacity(target_table_schema.num_fields());
+        // Emit only non-computed target columns; `TransformAddComputedColumns` recomputes
+        // all `STORED` generated columns downstream so `RowFetch` never needs to fetch them.
+        let output_field_indices: Vec<FieldIndex> = target_table_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.computed_expr().is_none())
+            .map(|(idx, _)| idx)
+            .collect();
+        let output_target_schema = Arc::new(databend_common_expression::DataSchema::new(
+            output_field_indices
+                .iter()
+                .map(|&idx| target_table_schema.field(idx).clone())
+                .collect(),
+        ));
+
+        let mut update_projections = Vec::with_capacity(output_field_indices.len());
         let mut ops = Vec::<MutationKind>::new();
         let mut enable_update_column_only = false;
         let mut direct_update = None;
@@ -224,7 +240,7 @@ impl MatchedSplitProcessor {
             let plan = DirectUpdatePlan::build(
                 &matched,
                 &field_index_of_input_schema,
-                target_table_schema.num_fields(),
+                &output_field_indices,
             )?;
             if let Some(projections) = plan.try_into_input_projections() {
                 update_projections = projections;
@@ -238,6 +254,7 @@ impl MatchedSplitProcessor {
                     &mut update_projections,
                     matched.clone(),
                     field_index_of_input_schema.clone(),
+                    &output_field_indices,
                 );
             }
 
@@ -274,8 +291,7 @@ impl MatchedSplitProcessor {
                     }
                 }
 
-                // `field_index_of_input_schema` contains all columns of target_table
-                for field_index in 0..field_index_of_input_schema.len() {
+                for &field_index in &output_field_indices {
                     update_projections
                         .push(*field_index_of_input_schema.get(&field_index).unwrap());
                 }
@@ -297,7 +313,7 @@ impl MatchedSplitProcessor {
             row_id_idx,
             update_projections,
             direct_update,
-            target_table_schema,
+            target_table_schema: output_target_schema,
             target_build_optimization,
             enable_update_column_only,
         })

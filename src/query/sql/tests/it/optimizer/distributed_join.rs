@@ -154,3 +154,114 @@ ON b.k = s.k",
 
 const BIG_TABLE: &str = "CREATE TABLE big_table (k BIGINT)";
 const SMALL_TABLE: &str = "CREATE TABLE small_table (k BIGINT)";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_non_equi_serial_scalar_subquery_broadcasts_without_merge() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(4);
+    ctx.set_table_warehouse_distribution(true);
+    let settings = ctx.get_settings();
+    settings.set_setting("enable_cbo".to_string(), "0".to_string())?;
+    settings.set_setting("disable_join_reorder".to_string(), "1".to_string())?;
+    ctx.register_table_sql_with_stats(
+        BIG_TABLE,
+        Some(table_statistics(500_000_000)),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+    ctx.register_table_sql_with_stats(
+        SMALL_TABLE,
+        Some(table_statistics(100)),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+
+    let sql = "SELECT b.k FROM big_table AS b WHERE b.k >= (SELECT min(k) FROM small_table)";
+    let raw_plan = ctx.bind_sql(sql).await?;
+    let optimized_plan = ctx.optimize_plan(raw_plan).await?;
+    let formatted = optimized_plan.format_indent(Default::default(), &ctx.stat_context()?)?;
+    // The 1-row Serial scalar aggregate build side must be broadcast rather than merging
+    // the distributed 500M-row probe table.
+    assert!(
+        formatted.contains("Exchange(Broadcast)"),
+        "expected Broadcast exchange for small Serial non-equi scalar subquery, got:\n{formatted}"
+    );
+    let merge_count = formatted.matches("Exchange(Merge)").count();
+    assert!(
+        merge_count <= 2,
+        "expected no Merge exchange inserted on the big probe table, got {merge_count} merges:\n{formatted}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_right_outer_broadcast_byte_budget_guard() -> Result<()> {
+    use databend_common_catalog::table::TableStatistics;
+
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(4);
+    ctx.set_table_warehouse_distribution(true);
+    let settings = ctx.get_settings();
+    settings.set_setting("disable_join_reorder".to_string(), "1".to_string())?;
+    settings.set_setting("enable_experimental_new_join".to_string(), "1".to_string())?;
+
+    ctx.register_table_sql_with_stats(
+        "CREATE TABLE probe_big (k BIGINT, v VARCHAR)",
+        Some(TableStatistics {
+            num_rows: Some(2_000_000_000),
+            data_size: Some(2_000_000_000_u64 * 64),
+            ..Default::default()
+        }),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+    ctx.register_table_sql_with_stats(
+        "CREATE TABLE build_huge_wide (k BIGINT, payload VARIANT)",
+        Some(TableStatistics {
+            num_rows: Some(17_000_000),
+            data_size: Some(17_000_000_u64 * 16_384),
+            ..Default::default()
+        }),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+    ctx.register_table_sql_with_stats(
+        "CREATE TABLE build_medium (k BIGINT, v VARCHAR)",
+        Some(TableStatistics {
+            num_rows: Some(164_000),
+            data_size: Some(164_000_u64 * 256),
+            ..Default::default()
+        }),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+
+    // Huge wide build (17M x 16 KiB = ~278 GiB) in non-spillable RIGHT OUTER must use Hash shuffle.
+    let huge_sql = "SELECT p.k, b.payload FROM probe_big AS p RIGHT OUTER JOIN build_huge_wide AS b ON p.k = b.k";
+    let huge_plan = ctx.optimize_plan(ctx.bind_sql(huge_sql).await?).await?;
+    let huge_fmt = huge_plan.format_indent(Default::default(), &ctx.stat_context()?)?;
+    assert!(
+        !huge_fmt.contains("Exchange(Broadcast)"),
+        "17M x 16 KiB VARIANT RIGHT OUTER build must NOT use non-spillable Broadcast:\n{huge_fmt}"
+    );
+    assert!(
+        huge_fmt.contains("Exchange(Hash)"),
+        "17M x 16 KiB VARIANT RIGHT OUTER build must fall back to Hash shuffle:\n{huge_fmt}"
+    );
+
+    // Medium build (164K x 256 B = ~42 MiB) in RIGHT OUTER must still choose Broadcast.
+    let med_sql =
+        "SELECT p.k, b.v FROM probe_big AS p RIGHT OUTER JOIN build_medium AS b ON p.k = b.k";
+    let med_plan = ctx.optimize_plan(ctx.bind_sql(med_sql).await?).await?;
+    let med_fmt = med_plan.format_indent(Default::default(), &ctx.stat_context()?)?;
+    assert!(
+        med_fmt.contains("Exchange(Broadcast)"),
+        "164K medium RIGHT OUTER build must still choose Broadcast:\n{med_fmt}"
+    );
+    Ok(())
+}

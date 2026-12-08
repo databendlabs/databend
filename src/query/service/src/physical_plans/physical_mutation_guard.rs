@@ -22,6 +22,7 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::RemoteExpr;
+use databend_common_expression::TableSchema;
 use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -135,9 +136,26 @@ pub(super) fn build_matched_pre_filter(
     Ok(Some(folded.as_remote_expr()))
 }
 
+/// Returns target field indices for all computed columns (`STORED` and `VIRTUAL`).
+///
+/// In `MERGE INTO`, `MatchedSplitProcessor` emits only non-computed target columns and
+/// `TransformAddComputedColumns` unconditionally recomputes every `STORED` generated column
+/// from the updated non-computed row. Therefore computed columns do not need to be fetched
+/// by `RowFetch` unless explicitly referenced by a `WHEN MATCHED` condition or `UPDATE` RHS.
+pub(super) fn computed_field_indices(table_schema: &TableSchema) -> BTreeSet<FieldIndex> {
+    table_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.computed_expr().is_some())
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
 pub(super) fn collect_needed_lazy_columns(
     matched_evaluators: &[MatchedEvaluator],
     field_index_map: &HashMap<FieldIndex, String>,
+    computed_fields: &BTreeSet<FieldIndex>,
     has_pre_row_fetch_guard: bool,
     direct_update_without_predicate: bool,
 ) -> ColumnSet {
@@ -159,6 +177,11 @@ pub(super) fn collect_needed_lazy_columns(
             None
         };
         for (field_idx, col_name) in field_index_map {
+            // STORED/VIRTUAL generated columns are recomputed downstream by
+            // `TransformAddComputedColumns`, so skip them unless explicitly referenced above.
+            if computed_fields.contains(field_idx) {
+                continue;
+            }
             if direct_overwritten.is_some_and(|updates| updates.contains_key(field_idx)) {
                 continue;
             }
@@ -173,14 +196,16 @@ pub(super) fn collect_needed_lazy_columns(
 /// Prunes lazy target columns to ONLY those actually needed after pre-filtering:
 /// - columns in matched conditions (only if not already pre-filtered before RowFetch)
 /// - columns referenced by matched UPDATE RHS expressions
-/// - preserved target columns in `field_index_map` that are NOT unconditionally overwritten
+/// - preserved non-computed target columns in `field_index_map` that are NOT unconditionally
+///   overwritten (computed `STORED`/`VIRTUAL` columns are recomputed downstream)
 ///
-/// For full-overwrite MERGE UPDATE (e.g. all columns assigned from source) or DELETE-only MERGE,
-/// the returned set shrinks to `None` and `RowFetch` is eliminated completely.
+/// For full-overwrite MERGE UPDATE (e.g. all non-computed columns assigned from source) or
+/// DELETE-only MERGE, the returned set shrinks to `None` and `RowFetch` is eliminated completely.
 pub(super) fn prune_lazy_columns(
     raw_lazy_columns: Option<ColumnSet>,
     matched_evaluators: &[MatchedEvaluator],
     field_index_map: &HashMap<FieldIndex, String>,
+    computed_fields: &BTreeSet<FieldIndex>,
     mutation_input_schema: &DataSchema,
     has_pre_row_fetch_guard: bool,
     direct_update_without_predicate: bool,
@@ -189,6 +214,7 @@ pub(super) fn prune_lazy_columns(
         let needed = collect_needed_lazy_columns(
             matched_evaluators,
             field_index_map,
+            computed_fields,
             has_pre_row_fetch_guard,
             direct_update_without_predicate,
         );
@@ -294,7 +320,13 @@ mod tests {
                 (2, col_ref(3, DataType::Variant)),
             ])),
         }];
-        let needed = collect_needed_lazy_columns(&full_overwrite, &field_index_map, true, true);
+        let needed = collect_needed_lazy_columns(
+            &full_overwrite,
+            &field_index_map,
+            &BTreeSet::new(),
+            true,
+            true,
+        );
         assert!(
             [10, 11, 12]
                 .iter()
@@ -309,7 +341,8 @@ mod tests {
                 (1, col_ref(11, DataType::Number(NumberDataType::Int64))),
             ])),
         }];
-        let needed = collect_needed_lazy_columns(&partial, &field_index_map, false, true);
+        let needed =
+            collect_needed_lazy_columns(&partial, &field_index_map, &BTreeSet::new(), false, true);
         assert!(!needed.contains(&Symbol::new(10)));
         assert!(needed.contains(&Symbol::new(11)));
         assert!(needed.contains(&Symbol::new(12)));
@@ -320,7 +353,14 @@ mod tests {
             update: None,
         }];
         assert!(
-            collect_needed_lazy_columns(&delete_only, &field_index_map, true, false).is_empty()
+            collect_needed_lazy_columns(
+                &delete_only,
+                &field_index_map,
+                &BTreeSet::new(),
+                true,
+                false
+            )
+            .is_empty()
         );
 
         // Multi-clause cannot use direct_update_without_predicate -> keep all target fields.
@@ -337,7 +377,8 @@ mod tests {
                 ])),
             },
         ];
-        let needed = collect_needed_lazy_columns(&multi, &field_index_map, true, false);
+        let needed =
+            collect_needed_lazy_columns(&multi, &field_index_map, &BTreeSet::new(), true, false);
         assert!(needed.contains(&Symbol::new(10)) && needed.contains(&Symbol::new(11)));
     }
 
@@ -364,6 +405,7 @@ mod tests {
             raw_lazy.clone(),
             &partial,
             &field_index_map,
+            &BTreeSet::new(),
             &input_schema,
             false,
             true,
@@ -379,6 +421,7 @@ mod tests {
             raw_lazy,
             &delete_only,
             &field_index_map,
+            &BTreeSet::new(),
             &input_schema,
             true,
             false,
@@ -505,5 +548,98 @@ mod tests {
             panic!("expected Boolean column, got {val:?}");
         };
         assert_eq!(bm, Bitmap::from([true, true, false]));
+    }
+
+    #[test]
+    fn test_prune_lazy_columns_excludes_unreferenced_stored_generated_columns() {
+        use databend_common_expression::ComputedExpr;
+        use databend_common_expression::TableDataType;
+        use databend_common_expression::TableField;
+
+        let table_schema = TableSchema::new(vec![
+            TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
+            TableField::new("payload", TableDataType::String),
+            TableField::new("preserved", TableDataType::String),
+            TableField::new("gen_upper", TableDataType::String)
+                .with_computed_expr(Some(ComputedExpr::Stored("upper(payload)".to_string()))),
+            TableField::new("gen_len", TableDataType::Number(NumberDataType::Int64))
+                .with_computed_expr(Some(ComputedExpr::Stored("length(payload)".to_string()))),
+        ]);
+        let computed = computed_field_indices(&table_schema);
+        assert_eq!(computed, BTreeSet::from([3, 4]));
+
+        let field_index_map = HashMap::from([
+            (0, "10".to_string()),
+            (1, "11".to_string()),
+            (2, "12".to_string()),
+            (3, "13".to_string()),
+            (4, "14".to_string()),
+        ]);
+        let input_schema = DataSchema::new(vec![DataField::new(
+            "10",
+            DataType::Number(NumberDataType::Int64),
+        )]);
+        let raw_lazy = Some(BTreeSet::from([
+            Symbol::new(11),
+            Symbol::new(12),
+            Symbol::new(13),
+            Symbol::new(14),
+        ]));
+
+        // Case 1: Overwrite field 1 from source, preserve field 2; STORED fields 3 and 4 are
+        // recomputed downstream -> RowFetch only needs preserved field 2 (Symbol 12).
+        let partial_update = vec![MatchedEvaluator {
+            condition: Some(col_ref(10, DataType::Boolean)),
+            update: Some(HashMap::from([(1, col_ref(1, DataType::String))])),
+        }];
+        let pruned = prune_lazy_columns(
+            raw_lazy.clone(),
+            &partial_update,
+            &field_index_map,
+            &computed,
+            &input_schema,
+            true,
+            true,
+        );
+        assert_eq!(pruned, Some(BTreeSet::from([Symbol::new(12)])));
+
+        // Case 2: Overwrite all non-computed fields (0, 1, 2) -> RowFetch eliminated completely.
+        let full_non_computed = vec![MatchedEvaluator {
+            condition: Some(col_ref(10, DataType::Boolean)),
+            update: Some(HashMap::from([
+                (0, col_ref(1, DataType::Number(NumberDataType::Int64))),
+                (1, col_ref(2, DataType::String)),
+                (2, col_ref(3, DataType::String)),
+            ])),
+        }];
+        let pruned_none = prune_lazy_columns(
+            raw_lazy.clone(),
+            &full_non_computed,
+            &field_index_map,
+            &computed,
+            &input_schema,
+            true,
+            true,
+        );
+        assert!(pruned_none.is_none());
+
+        // Case 3: UPDATE RHS explicitly references STORED column 3 (Symbol 13) -> must still fetch 13.
+        let rhs_refs_stored = vec![MatchedEvaluator {
+            condition: Some(col_ref(10, DataType::Boolean)),
+            update: Some(HashMap::from([
+                (1, col_ref(2, DataType::String)),
+                (2, col_ref(13, DataType::String)),
+            ])),
+        }];
+        let pruned_with_ref = prune_lazy_columns(
+            raw_lazy,
+            &rhs_refs_stored,
+            &field_index_map,
+            &computed,
+            &input_schema,
+            true,
+            true,
+        );
+        assert_eq!(pruned_with_ref, Some(BTreeSet::from([Symbol::new(13)])));
     }
 }

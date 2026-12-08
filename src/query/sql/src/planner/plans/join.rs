@@ -44,6 +44,7 @@ use crate::plans::ScalarExpr;
 use crate::plans::SpatialJoinCandidate;
 use crate::plans::has_spatial_join_preconditions;
 use crate::plans::is_spatial_join_shape;
+use crate::plans::join_broadcast::evaluate_broadcast_build;
 use crate::plans::spatial_join_gate;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -515,15 +516,26 @@ impl Join {
         Ok(true)
     }
 
-    fn broadcast_build_is_preferred(ctx: &dyn TableContext, rel_expr: &RelExpr) -> Result<bool> {
+    fn broadcast_build_is_preferred(
+        &self,
+        ctx: &dyn TableContext,
+        rel_expr: &RelExpr,
+    ) -> Result<bool> {
         let settings = ctx.get_settings();
         if settings.get_enforce_shuffle_join()? {
+            return Ok(false);
+        }
+        if settings.get_enforce_broadcast_join()? {
+            return Ok(true);
+        }
+
+        let decision = evaluate_broadcast_build(ctx, rel_expr, self.join_type)?;
+        if !decision.allowed_by_budget {
             return Ok(false);
         }
 
         let stat_ctx = StatContext::new(ctx.get_function_context()?, &settings);
         let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
-        let right_cardinality = rel_expr.derive_cardinality_child(1, &stat_ctx)?.cardinality;
         let broadcast_join_threshold = if settings.get_prefer_broadcast_join()? {
             ctx.get_cluster().nodes.len().saturating_sub(1) as f64
         } else {
@@ -531,10 +543,7 @@ impl Join {
             1000.0
         };
 
-        Ok(
-            right_cardinality * broadcast_join_threshold < left_cardinality
-                || settings.get_enforce_broadcast_join()?,
-        )
+        Ok(decision.effective_build_rows * broadcast_join_threshold < left_cardinality)
     }
 }
 
@@ -716,12 +725,20 @@ impl PhysicalOperator for Join {
         // keeps the probe distributed instead of propagating Serial to both sides.
         let has_only_non_equi_conditions =
             self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty();
+        let non_equi_supports_broadcast = matches!(
+            self.join_type,
+            JoinType::Inner
+                | JoinType::Left
+                | JoinType::Cross
+                | JoinType::LeftSemi
+                | JoinType::LeftAnti
+        );
         if ctx.get_cluster().nodes.len() > 1
             && build_physical_prop.distribution == Distribution::Serial
             && probe_physical_prop.distribution != Distribution::Serial
-            && !has_only_non_equi_conditions
+            && (!has_only_non_equi_conditions || non_equi_supports_broadcast)
             && self.supports_broadcast_build(&ctx.get_settings())?
-            && Self::broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
+            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
         {
             required.distribution = if child_index == 1 {
                 Distribution::Broadcast
@@ -754,7 +771,7 @@ impl PhysicalOperator for Join {
         // Try to use broadcast join
         if (self.supports_broadcast_build(&ctx.get_settings())?
             || self.join_type == JoinType::RightSingle)
-            && Self::broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
+            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
         {
             required.distribution = if child_index == 1 {
                 Distribution::Broadcast
@@ -774,7 +791,7 @@ impl PhysicalOperator for Join {
     fn compute_required_prop_children(
         &self,
         ctx: Arc<dyn TableContext>,
-        _rel_expr: &RelExpr,
+        rel_expr: &RelExpr,
         _required: &RequiredProperty,
     ) -> Result<Vec<Vec<RequiredProperty>>> {
         let mut children_required = vec![];
@@ -847,7 +864,12 @@ impl PhysicalOperator for Join {
             }
         }
 
-        if self.supports_broadcast_build(&settings)? && !settings.get_enforce_shuffle_join()? {
+        if self.supports_broadcast_build(&settings)?
+            && !settings.get_enforce_shuffle_join()?
+            && (settings.get_enforce_broadcast_join()?
+                || evaluate_broadcast_build(ctx.as_ref(), rel_expr, self.join_type)?
+                    .allowed_by_budget)
+        {
             // (Any, Broadcast)
             let left_distribution = Distribution::Any;
             let right_distribution = Distribution::Broadcast;

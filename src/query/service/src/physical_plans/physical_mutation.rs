@@ -672,10 +672,13 @@ impl PhysicalPlanBuilder {
             .read()
             .get_table_lazy_columns(target_table_index)
             .filter(|cols| !cols.is_empty());
+        let computed_fields =
+            physical_mutation_guard::computed_field_indices(&table.schema_with_stream());
         let lazy_columns = physical_mutation_guard::prune_lazy_columns(
             raw_lazy_columns,
             matched_evaluators,
             field_index_map,
+            &computed_fields,
             mutation_input_schema.as_ref(),
             pre_row_fetch_guard.is_some(),
             direct_update_without_predicate,

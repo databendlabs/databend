@@ -50,6 +50,7 @@ pub struct TransformResortAddOnWithoutSourceSchema {
     // if target_table has computed expr, we need this.
     computed_expression_transform: CompoundBlockOperator,
     target_table_schema_with_computed: DataSchemaRef,
+    output_num_fields: usize,
 }
 
 pub fn build_expression_transform(
@@ -127,6 +128,7 @@ where Self: Transform
         trigger_non_null_errors: Vec<Option<ErrorCode>>,
     ) -> Result<Self> {
         // computed_expression_transform will hold entire schema, so this won't get non-null constraint
+        let output_num_fields = output_schema.num_fields();
         let computed_expression_transform = build_expression_transform(
             target_table_schema_with_computed.clone(),
             output_schema,
@@ -139,6 +141,7 @@ where Self: Transform
             trigger_non_null_errors,
             computed_expression_transform,
             target_table_schema_with_computed,
+            output_num_fields,
         })
     }
 }
@@ -149,6 +152,12 @@ impl Transform for TransformResortAddOnWithoutSourceSchema {
     fn transform(&mut self, mut block: DataBlock) -> Result<DataBlock> {
         // see the comment details of `TransformResortAddOnWithoutSourceSchema`.
         if block.get_meta().is_none() {
+            // Matched blocks emitted by MatchedSplitProcessor already contain only the
+            // non-computed target columns matching `output_schema`, ready for
+            // `TransformAddComputedColumns` to recompute any `STORED` generated columns.
+            if block.num_columns() == self.output_num_fields {
+                return Ok(block);
+            }
             block = self.computed_expression_transform.transform(block)?;
             let columns =
                 block.columns()[self.target_table_schema_with_computed.num_fields()..].to_owned();

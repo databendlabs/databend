@@ -24,6 +24,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::stat_distribution::StatCardinality;
+use databend_common_expression::types::DataType;
 use databend_common_statistics::Histogram;
 use databend_storages_common_table_meta::meta::ColumnCountMinSketch;
 use databend_storages_common_table_meta::meta::ColumnTopN;
@@ -82,6 +83,10 @@ pub struct Statistics {
     /// rows they summarize. Only a hint for heuristics, see
     /// `ColumnStatisticsProvider::approx_top_n`.
     pub approx_top_n: HashMap<Symbol, (ColumnTopN, u64)>,
+    /// Logical data types of base table columns for row-width estimation in CBO.
+    pub column_data_types: HashMap<Symbol, DataType>,
+    /// Total number of base table columns before projection pruning.
+    pub total_table_columns: usize,
 }
 
 impl Statistics {
@@ -169,6 +174,13 @@ impl Scan {
             .filter(|(col, _)| columns.contains(*col))
             .map(|(col, top_n)| (*col, top_n.clone()))
             .collect();
+        let column_data_types = self
+            .statistics
+            .column_data_types
+            .iter()
+            .filter(|(col, _)| columns.contains(*col))
+            .map(|(col, data_type)| (*col, data_type.clone()))
+            .collect();
 
         Scan {
             table_index: self.table_index,
@@ -184,6 +196,8 @@ impl Scan {
                 top_n,
                 count_min_sketch,
                 approx_top_n,
+                column_data_types,
+                total_table_columns: self.statistics.total_table_columns,
             }),
             prewhere,
             change_type: self.change_type.clone(),

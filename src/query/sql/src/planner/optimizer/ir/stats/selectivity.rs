@@ -113,7 +113,31 @@ impl FilterAndStrategy {
                     });
                     groups.push((group_n, group));
                 }
-                groups.iter().map(|(n, _)| *n).product()
+                if groups.len() <= 1 {
+                    return groups.iter().map(|(n, _)| *n).product();
+                }
+                let mut selectivities: Vec<f64> = groups.iter().map(|(n, _)| *n).collect();
+                if selectivities.iter().any(|&s| s <= 0.0) {
+                    return 0.0;
+                }
+                let product: f64 = selectivities.iter().copied().product();
+                // Moderate independent products (e.g. 0.1 * 0.01 * 0.1 = 1e-4) keep the exact
+                // independence assumption. When compounding very selective predicates across
+                // distinct columns (such as correlated timestamp windows) drops below 1e-4, apply
+                // textbook exponential backoff (s_0 * s_1^(1/2) * s_2^(1/4) * ...) so correlated
+                // range filters do not collapse a non-empty table estimate to 0.00.
+                const COMPOUND_BACKOFF_THRESHOLD: f64 = 1e-4;
+                if product < COMPOUND_BACKOFF_THRESHOLD {
+                    selectivities.sort_by(f64::total_cmp);
+                    let mut backed_off = selectivities[0];
+                    let mut exponent = 0.5_f64;
+                    for &s in &selectivities[1..] {
+                        backed_off *= s.powf(exponent);
+                        exponent *= 0.5;
+                    }
+                    return backed_off.clamp(product, selectivities[0]);
+                }
+                product
             }
         }
     }
@@ -341,7 +365,15 @@ impl SelectivityEstimator {
             return 0.0;
         }
 
-        let estimated_cardinality = input_cardinality * selectivity;
+        let mut estimated_cardinality = input_cardinality * selectivity;
+        // Prevent strictly positive selectivities on non-empty inputs from underflowing below
+        // 1 row (which formats as 0.00 and can mislead join ordering / broadcast selection).
+        // Keep exact fractional estimates for tiny inputs using DEFAULT_SELECTIVITY or higher.
+        let floor_to_one =
+            input_cardinality >= 1.0 && selectivity > 0.0 && selectivity < DEFAULT_SELECTIVITY;
+        if floor_to_one && estimated_cardinality < 1.0 {
+            estimated_cardinality = 1.0;
+        }
         let mut final_cardinality = estimated_cardinality;
         for (index, column_stat) in &self.column_stats {
             if let Some(override_stat) = self.overrides.get_mut(index) {
@@ -481,6 +513,9 @@ impl SelectivityEstimator {
             self.overrides.insert(*index, column_stat);
         }
 
+        if floor_to_one && final_cardinality > 0.0 && final_cardinality < 1.0 {
+            final_cardinality = 1.0;
+        }
         final_cardinality
     }
 }
@@ -1566,4 +1601,130 @@ fn boolean_comparison_selectivity(op: ComparisonOp, constant: bool) -> Selectivi
         (ComparisonOp::GTE, false) | (ComparisonOp::LTE, true) => MAX_SELECTIVITY,
     };
     Selectivity::N(selectivity)
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::Scalar;
+    use databend_common_expression::types::NumberScalar;
+
+    use super::*;
+    use crate::ColumnBindingBuilder;
+    use crate::Visibility;
+    use crate::plans::BoundColumnRef;
+    use crate::plans::ConstantExpr;
+
+    fn col_expr(name: &str, sym: usize, ty: DataType) -> ScalarExpr {
+        ScalarExpr::BoundColumnRef(BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                name.to_string(),
+                Symbol::new(sym),
+                Box::new(ty),
+                Visibility::Visible,
+            )
+            .build(),
+        })
+    }
+
+    fn cmp_ts(col: ScalarExpr, op: &str, micros: i64) -> ScalarExpr {
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, op.to_string(), vec![], vec![
+                col,
+                ScalarExpr::ConstantExpr(ConstantExpr {
+                    span: None,
+                    value: Scalar::Timestamp(micros),
+                }),
+            ])
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_multi_range_predicates_do_not_underflow_to_zero() -> Result<()> {
+        let mut stats = ColumnStatSet::new();
+        // Two correlated timestamp columns spanning ~10 years on a 508M-row table.
+        let min_ts: i64 = 1_500_000_000_000_000;
+        let max_ts: i64 = 1_815_360_000_000_000;
+        let window_start: i64 = 1_780_000_000_000_000;
+        let window_end: i64 = window_start + 3_600_000_000; // 1 hour window
+
+        for sym in [0usize, 1usize] {
+            stats.insert(Symbol::new(sym), ColumnStat::Int {
+                min: min_ts,
+                max: max_ts,
+                ndv: NdvEstimate::exact(508_000_000.0),
+                null_count: StatCount::exact(0),
+                histogram: None,
+            });
+        }
+
+        let c0 = col_expr("ts_a", 0, DataType::Timestamp);
+        let c1 = col_expr("ts_b", 1, DataType::Timestamp);
+        let predicates = vec![
+            cmp_ts(c0.clone(), "gte", window_start),
+            cmp_ts(c0, "lt", window_end),
+            cmp_ts(c1.clone(), "gte", window_start),
+            cmp_ts(c1, "lt", window_end),
+        ];
+
+        let mut estimator = SelectivityEstimator::new(stats, StatCardinality::exact(508_000_000));
+        let est = estimator.apply(&predicates, &FunctionContext::default())?;
+        assert!(
+            est >= 1.0,
+            "multi-predicate range filter on non-empty table must not underflow to < 1 row, got {est}"
+        );
+        assert!(!estimator.is_proven_empty());
+
+        // Even an ultra-narrow 1-second window across both columns must floor at >= 1.0.
+        let mut tiny_stats = ColumnStatSet::new();
+        for sym in [0usize, 1usize] {
+            tiny_stats.insert(Symbol::new(sym), ColumnStat::Int {
+                min: 0,
+                max: max_ts,
+                ndv: NdvEstimate::exact(508_000_000.0),
+                null_count: StatCount::exact(0),
+                histogram: None,
+            });
+        }
+        let c0 = col_expr("ts_a", 0, DataType::Timestamp);
+        let c1 = col_expr("ts_b", 1, DataType::Timestamp);
+        let ultra_narrow = vec![
+            cmp_ts(c0.clone(), "gte", window_start),
+            cmp_ts(c0, "lt", window_start + 1_000_000),
+            cmp_ts(c1.clone(), "gte", window_start),
+            cmp_ts(c1, "lt", window_start + 1_000_000),
+        ];
+        let mut estimator =
+            SelectivityEstimator::new(tiny_stats, StatCardinality::exact(508_000_000));
+        let est = estimator.apply(&ultra_narrow, &FunctionContext::default())?;
+        assert!(est >= 1.0, "expected >= 1.0 row floor, got {est}");
+        assert!(!estimator.is_proven_empty());
+
+        // Provably false predicates still yield 0.0 and proven_empty = true.
+        let c_int = col_expr(
+            "k",
+            2,
+            DataType::Number(databend_common_expression::types::NumberDataType::Int64),
+        );
+        let five = ScalarExpr::ConstantExpr(ConstantExpr {
+            span: None,
+            value: Scalar::Number(NumberScalar::Int64(5)),
+        });
+        let false_preds = vec![
+            ScalarExpr::FunctionCall(FunctionCall::new(None, "eq".to_string(), vec![], vec![
+                c_int.clone(),
+                five.clone(),
+            ])?),
+            ScalarExpr::FunctionCall(FunctionCall::new(None, "noteq".to_string(), vec![], vec![
+                c_int, five,
+            ])?),
+        ];
+        let mut estimator =
+            SelectivityEstimator::new(ColumnStatSet::new(), StatCardinality::exact(1_000_000));
+        let est = estimator.apply(&false_preds, &FunctionContext::default())?;
+        assert_eq!(est, 0.0);
+        assert!(estimator.is_proven_empty());
+        Ok(())
+    }
 }

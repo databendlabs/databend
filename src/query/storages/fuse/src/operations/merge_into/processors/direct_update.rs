@@ -42,7 +42,7 @@ impl DirectUpdatePlan {
     pub(super) fn build(
         matched: &MatchExpr,
         field_index_of_input_schema: &HashMap<FieldIndex, usize>,
-        target_num_fields: usize,
+        output_field_indices: &[FieldIndex],
     ) -> Result<Self> {
         if matched.len() != 1 || matched[0].0.is_some() || matched[0].1.is_none() {
             return Err(ErrorCode::Internal(
@@ -62,8 +62,8 @@ impl DirectUpdatePlan {
                 updated_map.insert(*field_index, DirectColumnSource::Evaluated(eval_pos));
             }
         }
-        let mut output_sources = Vec::with_capacity(target_num_fields);
-        for field_index in 0..target_num_fields {
+        let mut output_sources = Vec::with_capacity(output_field_indices.len());
+        for &field_index in output_field_indices {
             if let Some(src) = updated_map.remove(&field_index) {
                 output_sources.push(src);
             } else {
@@ -210,7 +210,7 @@ mod tests {
                 (1, col(3, DataType::String)),
             ]),
         )];
-        let plan = DirectUpdatePlan::build(&matched, &HashMap::new(), 2)?;
+        let plan = DirectUpdatePlan::build(&matched, &HashMap::new(), &[0, 1])?;
         assert_eq!(plan.try_into_input_projections(), Some(vec![2, 3]));
 
         // Partial update with cast expr + preserved col 0 at input 0.
@@ -224,7 +224,7 @@ mod tests {
             None,
             Some(vec![(1, col(1, DataType::String)), (2, cast_expr)]),
         )];
-        let plan = DirectUpdatePlan::build(&matched, &HashMap::from([(0, 0)]), 3)?;
+        let plan = DirectUpdatePlan::build(&matched, &HashMap::from([(0, 0)]), &[0, 1, 2])?;
         assert!(plan.try_into_input_projections().is_none());
         assert_eq!(plan.update_exprs.len(), 1);
         assert!(matches!(
@@ -264,16 +264,22 @@ mod tests {
 
         // Reject invalid clause shapes & missing preserved column.
         let delete_only: MatchExpr = vec![(None, None)];
-        assert!(DirectUpdatePlan::build(&delete_only, &HashMap::new(), 1).is_err());
+        assert!(DirectUpdatePlan::build(&delete_only, &HashMap::new(), &[0]).is_err());
 
         let guarded: MatchExpr = vec![(
             Some(col(0, DataType::Boolean)),
             Some(vec![(0, col(1, i64_ty.clone()))]),
         )];
-        assert!(DirectUpdatePlan::build(&guarded, &HashMap::new(), 1).is_err());
+        assert!(DirectUpdatePlan::build(&guarded, &HashMap::new(), &[0]).is_err());
 
         let missing_preserved: MatchExpr = vec![(None, Some(vec![(1, col(1, i64_ty))]))];
-        assert!(DirectUpdatePlan::build(&missing_preserved, &HashMap::new(), 2).is_err());
+        assert!(DirectUpdatePlan::build(&missing_preserved, &HashMap::new(), &[0, 1]).is_err());
+
+        // Skipping computed field index 1 (absent from field_index_of_input_schema) succeeds
+        // and emits only non-computed fields [0, 2] in order.
+        let with_computed: MatchExpr = vec![(None, Some(vec![(2, col(1, DataType::String))]))];
+        let plan = DirectUpdatePlan::build(&with_computed, &HashMap::from([(0, 0)]), &[0, 2])?;
+        assert_eq!(plan.try_into_input_projections(), Some(vec![0, 1]));
         Ok(())
     }
 
