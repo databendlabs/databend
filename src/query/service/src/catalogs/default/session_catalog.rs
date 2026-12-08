@@ -113,6 +113,7 @@ use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::Change;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
+use databend_storages_common_session::ResolvedTempTables;
 use databend_storages_common_session::SessionState;
 use databend_storages_common_session::TempTblMgrRef;
 use databend_storages_common_session::TxnManagerRef;
@@ -130,6 +131,7 @@ pub struct SessionCatalog {
     inner: MutableCatalog,
     txn_mgr: TxnManagerRef,
     temp_tbl_mgr: TempTblMgrRef,
+    resolved_temp_tables: ResolvedTempTables,
 }
 
 impl SessionCatalog {
@@ -137,12 +139,14 @@ impl SessionCatalog {
         let SessionState {
             txn_mgr,
             temp_tbl_mgr,
+            resolved_temp_tables,
             ..
         } = session_state;
         SessionCatalog {
             inner,
             txn_mgr,
             temp_tbl_mgr,
+            resolved_temp_tables,
         }
     }
 }
@@ -357,21 +361,24 @@ impl Catalog for SessionCatalog {
                 (None, false)
             }
         };
-        if let Some(table) = table_in_txn {
-            return Ok((table?, None));
-        }
-        if let Some(table) = self.temp_tbl_mgr.lock().get_table(db_name, table_name)? {
-            return Ok((self.get_table_by_info(&table)?, None));
-        }
-        let (table, db_id) = self
-            .inner
-            .get_table_with_db_id(tenant, db_name, table_name)
-            .await?;
-        if table.is_stream() && is_active {
-            self.txn_mgr
-                .lock()
-                .upsert_table_desc_to_id(table.get_table_info().clone());
-        }
+        let (table, db_id) = if let Some(table) = table_in_txn {
+            (table?, None)
+        } else if let Some(table) = self.temp_tbl_mgr.lock().get_table(db_name, table_name)? {
+            (self.get_table_by_info(&table)?, None)
+        } else {
+            let (table, db_id) = self
+                .inner
+                .get_table_with_db_id(tenant, db_name, table_name)
+                .await?;
+            if table.is_stream() && is_active {
+                self.txn_mgr
+                    .lock()
+                    .upsert_table_desc_to_id(table.get_table_info().clone());
+            }
+            (table, db_id)
+        };
+        self.resolved_temp_tables
+            .resolve(db_name, table_name, table.is_temp())?;
         Ok((table, db_id))
     }
 
@@ -436,9 +443,12 @@ impl Catalog for SessionCatalog {
 
         let mut result = Vec::with_capacity(table_names.len());
         for table_name in table_names {
-            if let Some(table) = temp_tables.get(table_name) {
-                result.push(table.clone());
-            } else if let Some(table) = non_temp_map.get(table_name) {
+            if let Some(table) = temp_tables
+                .get(table_name)
+                .or_else(|| non_temp_map.get(table_name))
+            {
+                self.resolved_temp_tables
+                    .resolve(db_name, table_name, table.is_temp())?;
                 result.push(table.clone());
             }
         }
@@ -532,7 +542,14 @@ impl Catalog for SessionCatalog {
         let reply = self.temp_tbl_mgr.lock().rename_table(&req)?;
         match reply {
             Some(r) => Ok(r),
-            None => self.inner.rename_table(req).await,
+            None => {
+                // The catalog renames by name: not the permanent table under a name this query
+                // resolved to a temporary table.
+                let name = &req.name_ident;
+                self.resolved_temp_tables
+                    .resolve(&name.db_name, &name.table_name, false)?;
+                self.inner.rename_table(req).await
+            }
         }
     }
 

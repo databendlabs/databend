@@ -21,11 +21,13 @@ use std::sync::OnceLock;
 use databend_common_catalog::session_type::SessionType;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::DataBlock;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::RoleIdent;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::TenantOwnershipObjectIdent;
+use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::CreateOption;
@@ -39,6 +41,7 @@ use databend_meta_client::kvapi::StructKey;
 use databend_meta_client::types::UpsertKV;
 use databend_query::interpreters::InterpreterFactory;
 use databend_query::sessions::QueryContext;
+use databend_query::sessions::Session;
 use databend_query::sessions::TableContextAuthorization;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::sql::Planner;
@@ -48,6 +51,7 @@ use fastrace::collector::SpanContext;
 use fastrace::collector::SpanRecord;
 use fastrace::collector::TestReporter;
 use fastrace::future::FutureExt;
+use futures::TryStreamExt;
 use parking_lot::Mutex;
 
 async fn user_context(
@@ -881,5 +885,86 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
         "SELECT * FROM select_access.t",
     )
     .await?;
+    Ok(())
+}
+
+/// Runs `sql` as a new query of `session`.
+async fn execute_in_session(session: &Arc<Session>, sql: &str) -> Result<()> {
+    let ctx = session.create_query_context(&BUILD_INFO).await?;
+    TestFixture::execute_query_with_ctx(ctx, sql)
+        .await?
+        .try_collect::<Vec<DataBlock>>()
+        .await?;
+    Ok(())
+}
+
+/// The queries of a session share its temporary tables. Only a temporary table the statement
+/// itself resolved is exempt from the privilege check: one created under the name of the
+/// permanent table a statement bound does not exempt that table, and once the exempted
+/// temporary table is dropped, the statement does not go on with the permanent table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_temp_table_exemption_follows_resolved_table() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup_table(&fixture).await?;
+    fixture
+        .execute_command("CREATE USER temp_user IDENTIFIED BY 'temp_user'")
+        .await?;
+    // Temporary tables need a client session. The user holds no grants.
+    let session = fixture.new_session_with_type(SessionType::MySQL).await?;
+    let user = UserApiProvider::instance()
+        .get_user(
+            &fixture.default_tenant(),
+            UserIdentity::new("temp_user", "%"),
+        )
+        .await?;
+    session.set_authed_user(user, None).await?;
+
+    for sql in [
+        "SELECT * FROM select_access.t",
+        "INSERT INTO select_access.t SELECT 1",
+        "UPDATE select_access.t SET a = 1",
+        "DELETE FROM select_access.t",
+    ] {
+        // Bound to the permanent table before the temporary one exists.
+        let ctx = session.create_query_context(&BUILD_INFO).await?;
+        let (plan, _) = Planner::new(ctx.clone()).plan_sql(sql).await?;
+        execute_in_session(&session, "CREATE TEMP TABLE select_access.t(a INT)").await?;
+        let error = InterpreterFactory::get(ctx, &plan).await.err().expect(sql);
+        assert_eq!(error.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {error}");
+
+        // Bound to the temporary table, the same statement needs no privilege.
+        check_access(session.create_query_context(&BUILD_INFO).await?, sql).await?;
+        execute_in_session(&session, "DROP TABLE select_access.t").await?;
+    }
+
+    for sql in [
+        "DROP TABLE select_access.t",
+        "TRUNCATE TABLE select_access.t",
+        "ALTER TABLE select_access.t RENAME TO renamed",
+        "ALTER TABLE select_access.t COMMENT = 'c'",
+        "OPTIMIZE TABLE select_access.t COMPACT",
+    ] {
+        // Exempted as the temporary table, which is gone when the statement runs.
+        execute_in_session(&session, "CREATE TEMP TABLE select_access.t(a INT)").await?;
+        let ctx = session.create_query_context(&BUILD_INFO).await?;
+        let (plan, _) = Planner::new(ctx.clone()).plan_sql(sql).await?;
+        let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
+        execute_in_session(&session, "DROP TABLE select_access.t").await?;
+        let result = async {
+            let stream = interpreter.execute(ctx).await?;
+            stream.try_collect::<Vec<DataBlock>>().await
+        };
+        let error = result.await.expect_err(sql);
+        assert_eq!(error.code(), ErrorCode::UNKNOWN_TABLE, "{sql}: {error}");
+        assert!(
+            error.message().contains("was dropped or renamed"),
+            "{sql}: {error}"
+        );
+    }
+
+    // The permanent table is still there, under its name.
+    fixture
+        .execute_command("SELECT a FROM select_access.t")
+        .await?;
     Ok(())
 }

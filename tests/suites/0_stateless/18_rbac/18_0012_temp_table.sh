@@ -39,3 +39,13 @@ echo "create temp table test.t1(a int);
 
 # unknown table
 echo "select * from test.t2;" | $MYSQL_CLIENT_CONNECT || true   
+
+# a temporary table exempts only itself, not a permanent table of the same name
+stmt "create table test.t3(a int)"
+stmt "insert into test.t3 values(100)"
+echo "create temp table test.t3(a int);
+            insert into test.t3 values(1);
+            select * from test.t3;
+            drop table test.t3;
+            select * from test.t3;
+            " | $MYSQL_CLIENT_CONNECT --unbuffered || true

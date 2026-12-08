@@ -27,3 +27,10 @@ ERROR 1105 (HY000) at line 1: UnknownTable. Code: 1025, Text = error:
   |               ^^^^^^^ Unknown table "default"."test".t2 .
 
 .
+>>>> create table test.t3(a int)
+>>>> insert into test.t3 values(100)
+1
+mysql: [Warning] Using a password on the command line interface can be insecure.
+1
+1
+ERROR 1105 (HY000) at line 5: PermissionDenied. Code: 1063, Text = Permission denied: privilege [Select] is required on 'default'.'test'.'t3' for user 'owner'@'%' with roles [public,role1].
