@@ -159,13 +159,13 @@ impl IPhysicalPlan for CompactSource {
 
         let block_reader = table.create_block_reader(
             builder.ctx.clone(),
-            Projection::Columns(table.all_column_indices()?),
+            Projection::Columns(table.all_column_indices()),
             CachePolicy::READ_ONLY,
         )?;
         let stream_ctx = if table.change_tracking_enabled() {
             Some(StreamContext::try_create(
                 builder.ctx.get_function_context()?,
-                table.schema_with_stream()?,
+                table.schema_with_stream(),
                 table.get_table_info().ident.seq,
                 false,
                 false,

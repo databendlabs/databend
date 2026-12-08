@@ -338,7 +338,7 @@ async fn read_block_location(
         )));
     }
 
-    let physical_schema = Arc::new(table.schema_with_stream()?.remove_virtual_computed_fields());
+    let physical_schema = Arc::new(table.schema_with_stream().remove_virtual_computed_fields());
     let column_metas = column_parquet_metas(&parquet_meta, &physical_schema)?;
     let row_group = &parquet_meta.row_groups()[0];
     let compression = row_group

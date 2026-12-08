@@ -294,7 +294,7 @@ impl Recluster {
                 .iter()
                 .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))));
         let block_thresholds = table.get_block_thresholds();
-        let schema = table.schema_with_stream()?;
+        let schema = table.schema_with_stream();
         let mut cluster_stats_gen = table.get_cluster_stats_gen(
             builder.ctx.clone(),
             task.level + 1,

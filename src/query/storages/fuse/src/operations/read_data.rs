@@ -47,7 +47,7 @@ impl FuseTable {
         projection: Projection,
         policy: CachePolicy,
     ) -> Result<Arc<BlockReader>> {
-        let table_schema = self.schema_with_stream()?;
+        let table_schema = self.schema_with_stream();
         BlockReader::create(
             ctx,
             self.file_owner(),
@@ -68,7 +68,7 @@ impl FuseTable {
         let block_reader = self.create_block_reader(
             ctx,
             PushDownInfo::projection_of_push_downs(
-                self.schema_with_stream()?.as_ref(),
+                &self.schema_with_stream(),
                 plan.push_downs.as_ref(),
             ),
             policy,
@@ -166,7 +166,7 @@ impl FuseTable {
         build_fuse_read_transform_pipeline(
             ctx,
             self.storage_format,
-            self.schema_with_stream()?,
+            self.schema_with_stream(),
             pipeline,
             block_reader,
             max_threads,
@@ -226,7 +226,7 @@ impl FuseTable {
         let rx = if !enable_prune_pipeline && !lazy_init_segments.is_empty() {
             // If the prune pipeline is disabled and is lazy init segments, we need to fallback
             let table = self.clone();
-            let table_schema = self.schema_with_stream()?;
+            let table_schema = self.schema_with_stream();
             let push_downs = plan.push_downs.clone();
             let ctx = ctx.clone();
             let (tx, rx) = async_channel::bounded(max_io_requests);
@@ -277,7 +277,7 @@ impl FuseTable {
             self.pruned_result_receiver.lock().take()
         };
 
-        let table_schema = self.schema_with_stream()?;
+        let table_schema = self.schema_with_stream();
         build_fuse_source_pipeline(
             ctx.clone(),
             self.storage_format,

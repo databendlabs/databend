@@ -160,7 +160,7 @@ async fn block_files(fixture: &TestFixture, name: &str) -> Result<Vec<Vec<BTreeS
     let ctx = fixture.new_query_ctx().await?;
     let table = latest_table(&ctx, name).await?;
     let snapshot = table.read_table_snapshot().await?.unwrap();
-    let schema = table.schema_with_stream()?;
+    let schema = table.schema_with_stream();
     let field_of = |column_id: &ColumnId| {
         schema
             .fields()
@@ -241,7 +241,7 @@ async fn dual_write_blocks(fixture: &TestFixture) -> Result<usize> {
     let ctx = fixture.new_query_ctx().await?;
     let table = latest_table(&ctx, "t").await?;
     let snapshot = table.read_table_snapshot().await?.unwrap();
-    let schema = table.schema_with_stream()?;
+    let schema = table.schema_with_stream();
     let reader = table.create_block_reader(
         ctx.clone(),
         Projection::Columns((0..schema.num_fields()).collect()),

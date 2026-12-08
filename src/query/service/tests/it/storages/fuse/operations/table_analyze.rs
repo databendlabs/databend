@@ -996,7 +996,7 @@ async fn test_analyze_does_not_publish_virtual_column_statistics() -> anyhow::Re
     let table = latest_fuse_table(&ctx, name).await?;
     let snapshot = table.read_table_snapshot().await?.unwrap();
     assert_eq!(snapshot.segments.len(), 2);
-    let segment_reader = SegmentInfoReader::new(table.get_operator(), table.schema_with_stream()?);
+    let segment_reader = SegmentInfoReader::new(table.get_operator(), table.schema_with_stream());
     let mut segment_virtual_ids = Vec::new();
     let mut segment_paths = Vec::new();
     for (location, ver) in snapshot.segments.iter() {

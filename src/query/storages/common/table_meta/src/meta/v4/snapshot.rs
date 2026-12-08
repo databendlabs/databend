@@ -24,6 +24,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::TableSchema;
+use databend_common_expression::is_internal_column;
 use databend_common_expression::is_internal_column_id;
 use databend_common_expression::is_stream_column_id;
 use databend_common_frozen_api::FrozenAPI;
@@ -347,8 +348,9 @@ impl TableSnapshot {
 
     /// Columns of a table are bound and projected by name, and read from blocks by column id,
     /// so a schema loaded from storage must not repeat a column name or a column id. Stream
-    /// columns and internal columns are told apart from table columns by their column ids,
-    /// which are never allocated to table columns.
+    /// columns and internal columns are appended to the table schema and looked up by name,
+    /// and told apart from table columns by their column ids, so a table column must not take
+    /// their names or column ids. DDL applies the same rules to the columns it creates.
     pub fn ensure_schema_columns_valid(&self) -> Result<()> {
         let fields = self.schema.fields();
         let mut names = HashSet::with_capacity(fields.len());
@@ -358,6 +360,9 @@ impl TableSnapshot {
                 return Err(
                     self.invalid_schema(format!("duplicate column name {:?}", field.name()))
                 );
+            }
+            if is_internal_column(field.name()) {
+                return Err(self.invalid_schema(format!("reserved column name {:?}", field.name())));
             }
             // A field takes the column ids from its own up to one per leaf column.
             let num_leaf_columns = field.data_type().num_leaf_columns();

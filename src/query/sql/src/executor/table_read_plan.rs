@@ -26,7 +26,6 @@ use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::StreamTablePart;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::RemoteExpr;
@@ -57,24 +56,9 @@ impl ToReadDataSourcePlan for dyn Table {
     ) -> Result<DataSourcePlan> {
         let start = std::time::Instant::now();
 
-        // Internal columns are appended to the table schema and looked up by name.
-        if let Some(internal_columns) = &internal_columns {
-            let schema = self.schema();
-            for internal_column in internal_columns.values() {
-                let name = internal_column.column_name();
-                if schema.fields().iter().any(|field| field.name() == name) {
-                    return Err(ErrorCode::TableSchemaMismatch(format!(
-                        "table {} has a column named {name:?}, which is reserved for an \
-                         internal column",
-                        self.name(),
-                    )));
-                }
-            }
-        }
-
         if let (Some(push_downs), Some(internal_columns)) = (&mut push_downs, &internal_columns) {
             push_downs.add_internal_column_dependencies(
-                self.schema_with_stream()?.as_ref(),
+                &self.schema_with_stream(),
                 internal_columns.values(),
             )?;
         }
@@ -130,7 +114,7 @@ impl ToReadDataSourcePlan for dyn Table {
         let description = statistics.get_description(&source_info.desc());
         let mut output_schema = match (self.support_column_projection(), &push_downs) {
             (true, Some(push_downs)) => {
-                let schema = &self.schema_with_stream()?;
+                let schema = &self.schema_with_stream();
                 match &push_downs.prewhere {
                     Some(prewhere) => Arc::new(prewhere.output_columns.project_schema(schema)),
                     _ => {

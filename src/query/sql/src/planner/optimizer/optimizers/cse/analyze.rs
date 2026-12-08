@@ -211,17 +211,15 @@ mod tests {
     }
 
     fn add_table(metadata: &mut Metadata, table: Arc<dyn Table>) -> usize {
-        metadata
-            .add_table(
-                "default".to_string(),
-                "default".to_string(),
-                table,
-                None,
-                false,
-                false,
-                None,
-            )
-            .unwrap()
+        metadata.add_table(
+            "default".to_string(),
+            "default".to_string(),
+            table,
+            None,
+            false,
+            false,
+            None,
+        )
     }
 
     fn scan_expr(metadata: &Metadata, table_index: usize) -> SExpr {

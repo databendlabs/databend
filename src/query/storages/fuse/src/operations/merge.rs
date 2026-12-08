@@ -87,7 +87,7 @@ impl FuseTable {
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<PipeItem> {
         let new_schema: TableSchemaRef = self
-            .schema_with_stream()?
+            .schema_with_stream()
             .remove_virtual_computed_fields()
             .into();
         let bloom_columns_map = self

@@ -685,7 +685,7 @@ impl ReclusterMergeFactory {
         lineage: bool,
     ) -> Result<Self> {
         let settings = ctx.get_settings();
-        let schema = table.schema_with_stream()?;
+        let schema = table.schema_with_stream();
         if lineage
             && schema
                 .fields()

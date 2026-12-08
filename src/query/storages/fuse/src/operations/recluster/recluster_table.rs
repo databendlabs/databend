@@ -467,7 +467,7 @@ impl FuseTable {
                     recluster_segment_pruner = Some(Self::create_recluster_segment_pruner(
                         &ctx,
                         self.file_owner(),
-                        self.schema_with_stream()?,
+                        self.schema_with_stream(),
                         self.get_operator(),
                         &push_downs,
                     )?);

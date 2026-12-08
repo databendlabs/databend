@@ -187,6 +187,18 @@ mod tests {
                 vec![field("t", tuple.clone(), 0), field("b", int.clone(), 1)],
                 "duplicate column id 1",
             ),
+            // Names of stream columns and internal columns.
+            (
+                vec![
+                    field("a", int.clone(), 0),
+                    field("_origin_version", TableDataType::String, 1),
+                ],
+                "reserved column name \"_origin_version\"",
+            ),
+            (
+                vec![field("_row_id", int.clone(), 0)],
+                "reserved column name \"_row_id\"",
+            ),
             (
                 vec![
                     field("a", int.clone(), 0),
@@ -195,6 +207,13 @@ mod tests {
                         TableDataType::String,
                         ORIGIN_VERSION_COLUMN_ID,
                     ),
+                ],
+                "reserved column name",
+            ),
+            (
+                vec![
+                    field("a", int.clone(), 0),
+                    field("v", TableDataType::String, ORIGIN_VERSION_COLUMN_ID),
                 ],
                 "reserved column id",
             ),

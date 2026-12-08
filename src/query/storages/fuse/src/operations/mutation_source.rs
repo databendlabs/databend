@@ -77,10 +77,7 @@ impl FuseTable {
         mutation_action: MutationAction,
         partition_receiver: Option<Receiver<Result<PartInfoPtr>>>,
     ) -> Result<()> {
-        let all_column_indices = match read_columns {
-            Some(read_columns) => read_columns,
-            None => self.all_column_indices()?,
-        };
+        let all_column_indices = read_columns.unwrap_or_else(|| self.all_column_indices());
         let col_indices =
             if matches!(mutation_action, MutationAction::Deletion) || !col_indices.is_empty() {
                 col_indices
@@ -99,7 +96,7 @@ impl FuseTable {
                 .unwrap()
         }));
 
-        let num_column_indices = self.schema_with_stream()?.fields().len();
+        let num_column_indices = self.schema_with_stream().fields().len();
         let remain_column_indices: Vec<usize> = all_column_indices
             .into_iter()
             .filter(|index| !col_indices.contains(index))
@@ -237,7 +234,7 @@ impl FuseTable {
             .collect::<Vec<_>>();
 
         let (statistics, inner_parts) = self.read_partitions_with_metas(
-            self.schema_with_stream()?,
+            self.schema_with_stream(),
             None,
             &range_block_metas,
             block_count.unwrap_or_default(),
@@ -311,7 +308,7 @@ impl FuseTable {
             &ctx,
             self.file_owner(),
             self.operator.clone(),
-            self.schema_with_stream()?,
+            self.schema_with_stream(),
             &push_down,
             self.partition_pruning_info(ctx.clone()),
             self.bloom_index_cols(),
@@ -408,7 +405,7 @@ impl FuseTable {
             })?;
         }
 
-        let schema = self.schema_with_stream()?;
+        let schema = self.schema_with_stream();
         prune_pipeline.add_transform(|input, output| {
             MutationBlockPruneTransform::create(
                 input,

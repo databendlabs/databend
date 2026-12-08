@@ -146,7 +146,7 @@ impl FuseTable {
         transform_len: usize,
         need_match: bool,
     ) -> Result<ClusterStatsGenerator> {
-        let input_schema = DataSchema::from(self.schema_with_stream()?).into();
+        let input_schema = DataSchema::from(self.schema_with_stream()).into();
         let cluster_stats_gen =
             self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, input_schema)?;
 
@@ -261,10 +261,8 @@ impl FuseTable {
         modified_schema: Option<Arc<DataSchema>>,
         rewrite_replaced_block: bool,
     ) -> Result<ClusterStatsGenerator> {
-        let input_schema = match modified_schema {
-            Some(schema) => schema,
-            None => DataSchema::from(self.schema_with_stream()?).into(),
-        };
+        let input_schema =
+            modified_schema.unwrap_or(DataSchema::from(self.schema_with_stream()).into());
         let cluster_stats_gen =
             self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, input_schema)?;
 

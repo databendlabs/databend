@@ -92,7 +92,7 @@ impl ReclusterIndexMergeInputs {
             .map(|(&num_rows, indexes)| BlockIndexMergeSource { num_rows, indexes })
             .collect::<Vec<_>>();
         let mut indexes = Vec::new();
-        for spec in create_block_index_specs(table, table.schema_with_stream()?)? {
+        for spec in create_block_index_specs(table, table.schema_with_stream())? {
             if let Some(index) = spec.prepare_merge(&sources)? {
                 indexes.push(index);
             }

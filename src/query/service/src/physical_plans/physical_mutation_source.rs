@@ -255,14 +255,14 @@ impl IPhysicalPlan for MutationSource {
             let stream_ctx = match &self.read_columns {
                 Some(read_columns) => StreamContext::try_create_with_input_schema(
                     func_ctx,
-                    &table.schema_with_stream()?.project(read_columns),
+                    &table.schema_with_stream().project(read_columns),
                     table_version,
                     is_delete,
                     update_mutation_with_filter,
                 )?,
                 None => StreamContext::try_create(
                     func_ctx,
-                    table.schema_with_stream()?,
+                    table.schema_with_stream(),
                     table_version,
                     is_delete,
                     update_mutation_with_filter,
@@ -315,7 +315,7 @@ impl PhysicalPlanBuilder {
         let table_schema = metadata
             .table(mutation_source.table_index)
             .table()
-            .schema_with_stream()?;
+            .schema_with_stream();
         let stored_fields = table_schema
             .fields()
             .iter()
