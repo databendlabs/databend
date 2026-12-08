@@ -1722,9 +1722,10 @@ impl Table for FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         limits: CompactionLimits,
+        push_downs: Option<PushDownInfo>,
     ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
         self.check_format_supported()?;
-        self.do_compact_blocks(ctx, limits).await
+        self.do_compact_blocks(ctx, limits, push_downs).await
     }
 
     #[async_backtrace::framed]

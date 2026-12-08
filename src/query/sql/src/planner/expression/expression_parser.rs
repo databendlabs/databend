@@ -332,6 +332,36 @@ pub fn parse_to_filters(
     }
 }
 
+/// Binds the `WHERE` of a maintenance statement on `table_meta`, such as `COMPACT WHERE`,
+/// to filters that prune the segments of the table.
+pub fn bind_selection_to_filters(
+    ctx: Arc<dyn TableContext>,
+    table_meta: Arc<dyn Table>,
+    selection: &AExpr,
+) -> Result<Filters> {
+    let schema = table_meta.schema();
+    let names = NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
+    let adapter = FullTypeCheckAdapter::new(ctx)?;
+    let mut exprs =
+        parse_ast_exprs_with_adapter(adapter, table_meta, vec![selection.clone()], &names)?;
+    let Some(expr) = exprs.pop() else {
+        return Err(ErrorCode::Internal("the selection binds no expression"));
+    };
+    let filter =
+        crate::executor::cast_expr_to_non_null_boolean(expr.project_column_ref(|binding| {
+            Ok(schema
+                .field(binding.index.as_field_index())
+                .name()
+                .to_string())
+        })?)?;
+    let inverted_filter =
+        check_function(None, "not", &[], vec![filter.clone()], &BUILTIN_FUNCTIONS)?;
+    Ok(Filters {
+        filter: filter.as_remote_expr(),
+        inverted_filter: inverted_filter.as_remote_expr(),
+    })
+}
+
 pub fn parse_computed_expr(
     ctx: Arc<dyn TableContext>,
     schema: DataSchemaRef,

@@ -3323,7 +3323,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ABORT | ROLLBACK => rule!(#abort).parse(i),
         TRUNCATE => rule!(#truncate_table : "`TRUNCATE TABLE [<database>.]<table>`"
             ).parse(i),
-        OPTIMIZE => rule!(#optimize_table : "`OPTIMIZE TABLE <table> (PURGE | (COMPACT [SEGMENT] | RECLUSTER [FINAL] [WHERE <expr>]) [LIMIT <n>])`"
+        OPTIMIZE => rule!(#optimize_table : "`OPTIMIZE TABLE <table> (PURGE | (COMPACT [SEGMENT] [WHERE <expr>] | RECLUSTER [FINAL] [WHERE <expr>]) [LIMIT <n>])`"
             ).parse(i),
         VACUUM => rule!(
             #vacuum_all : "`VACUUM ALL`"
@@ -5737,11 +5737,13 @@ fn recluster_clause(i: Input) -> IResult<(bool, Option<Expr>)> {
 
 pub fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
     alt((
-        map(rule! { COMPACT ~ SEGMENT? }, |(_, opt_segment)| {
-            OptimizeTableAction::Compact {
+        map(
+            rule! { COMPACT ~ SEGMENT? ~ ( WHERE ~ ^#expr )? },
+            |(_, opt_segment, selection)| OptimizeTableAction::Compact {
                 target: opt_segment.map_or(CompactTarget::Block, |_| CompactTarget::Segment),
-            }
-        }),
+                selection: selection.map(|(_, expr)| Box::new(expr)),
+            },
+        ),
         map(recluster_clause, |(is_final, selection)| {
             OptimizeTableAction::Recluster {
                 is_final,

@@ -509,7 +509,7 @@ fn remote_expr_requires_index_match(expr: &RemoteExpr<String>) -> bool {
     false
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Filters {
     pub filter: RemoteExpr<String>,
     pub inverted_filter: RemoteExpr<String>,
