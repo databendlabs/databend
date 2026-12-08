@@ -974,8 +974,25 @@ impl IcebergFileIO {
         Ok(())
     }
 
-    /// Maps the iceberg file IO properties to OpenDAL options.
+    /// Maps the iceberg file IO properties of the table's storage service to
+    /// OpenDAL options. As in iceberg-rust's own FileIO, the properties of
+    /// other storage services are ignored, so an `s3.endpoint` never becomes
+    /// the endpoint of a GCS table.
     fn insert_opendal_props(
+        &self,
+        opendal_config: &mut std::collections::HashMap<String, String>,
+    ) -> Result<()> {
+        match iceberg_storage_kind(&self.scheme) {
+            "s3" => self.insert_s3_props(opendal_config)?,
+            "gcs" => self.insert_gcs_props(opendal_config),
+            "oss" => self.insert_oss_props(opendal_config),
+            "abfs" | "abfss" | "wasb" | "wasbs" => self.insert_azure_props(opendal_config),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn insert_s3_props(
         &self,
         opendal_config: &mut std::collections::HashMap<String, String>,
     ) -> Result<()> {
@@ -1055,15 +1072,6 @@ impl IcebergFileIO {
                     }
                     None
                 }
-                "gcs.credentials" => Some("credential"),
-                "gcs.project-id" => Some("project_id"),
-                "adls.account-name" | "azure.account-name" => Some("account_name"),
-                "adls.account-key" | "azure.account-key" => Some("account_key"),
-                "adls.sas-token" | "azure.sas-token" => Some("sas_token"),
-                "adls.tenant-id" => Some("tenant_id"),
-                "adls.client-id" => Some("client_id"),
-                "adls.client-secret" => Some("client_secret"),
-                "adls.authority-host" => Some("authority_host"),
                 // Like iceberg-rust's own FileIO, other properties are not
                 // passed on as raw OpenDAL options.
                 _ => None,
@@ -1074,6 +1082,74 @@ impl IcebergFileIO {
             }
         }
         Ok(())
+    }
+
+    /// The GCS options iceberg-rust's FileIO reads, plus Databend's
+    /// `gcs.credentials` and `gcs.project-id`.
+    fn insert_gcs_props(&self, opendal_config: &mut std::collections::HashMap<String, String>) {
+        let enabled = |key: &str| self.props.get(key).is_some_and(|v| is_truthy(v));
+        let credential = self
+            .props
+            .get("gcs.credentials-json")
+            .or_else(|| self.props.get("gcs.credentials"));
+        if let Some(credential) = credential {
+            opendal_config.insert("credential".to_string(), credential.clone());
+        }
+        for (key, opendal_key) in [
+            ("gcs.token", "token"),
+            ("gcs.service.path", "endpoint"),
+            ("gcs.project-id", "project_id"),
+        ] {
+            if let Some(value) = self.props.get(key) {
+                opendal_config.insert(opendal_key.to_string(), value.clone());
+            }
+        }
+        let no_auth = self.props.contains_key("gcs.no-auth");
+        for (enabled, opendal_key) in [
+            (no_auth || enabled("gcs.allow-anonymous"), "allow_anonymous"),
+            (
+                no_auth || enabled("gcs.disable-vm-metadata"),
+                "disable_vm_metadata",
+            ),
+            (
+                no_auth || enabled("gcs.disable-config-load"),
+                "disable_config_load",
+            ),
+        ] {
+            if enabled {
+                opendal_config.insert(opendal_key.to_string(), "true".to_string());
+            }
+        }
+    }
+
+    /// The OSS options iceberg-rust's FileIO reads.
+    fn insert_oss_props(&self, opendal_config: &mut std::collections::HashMap<String, String>) {
+        for (key, opendal_key) in [
+            ("oss.endpoint", "endpoint"),
+            ("oss.access-key-id", "access_key_id"),
+            ("oss.access-key-secret", "access_key_secret"),
+        ] {
+            if let Some(value) = self.props.get(key) {
+                opendal_config.insert(opendal_key.to_string(), value.clone());
+            }
+        }
+    }
+
+    /// The Azure credential options. The endpoint comes from the location.
+    fn insert_azure_props(&self, opendal_config: &mut std::collections::HashMap<String, String>) {
+        for (key, value) in &self.props {
+            let opendal_key = match key.as_str() {
+                "adls.account-name" | "azure.account-name" => "account_name",
+                "adls.account-key" | "azure.account-key" => "account_key",
+                "adls.sas-token" | "azure.sas-token" => "sas_token",
+                "adls.tenant-id" => "tenant_id",
+                "adls.client-id" => "client_id",
+                "adls.client-secret" => "client_secret",
+                "adls.authority-host" => "authority_host",
+                _ => continue,
+            };
+            opendal_config.insert(opendal_key.to_string(), value.clone());
+        }
     }
 
     fn build_operator(&self, location: &str) -> Result<(Operator, usize)> {
@@ -1184,6 +1260,11 @@ fn iceberg_storage_kind(scheme: &str) -> &str {
         "file" | "" => "file",
         other => other,
     }
+}
+
+/// Same values as iceberg-rust accepts for boolean file IO properties.
+fn is_truthy(value: &str) -> bool {
+    ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str())
 }
 
 impl OperatorRegistry for IcebergFileIO {
@@ -1398,6 +1479,112 @@ mod tests {
         file_io
             .build_operator("s3://bucket/t/data/a.parquet")
             .unwrap();
+    }
+
+    fn opendal_config(scheme: &str, props: &[(&str, &str)]) -> HashMap<String, String> {
+        let file_io = IcebergFileIO {
+            scheme: scheme.to_string(),
+            props: props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            table_host: None,
+        };
+        let mut config = HashMap::new();
+        file_io.insert_opendal_props(&mut config).unwrap();
+        config
+    }
+
+    #[test]
+    fn iceberg_file_io_ignores_props_of_other_storage_services() {
+        let s3_props = [
+            ("s3.endpoint", "https://s3.example.com"),
+            ("s3.access-key-id", "ak"),
+            ("s3.secret-access-key", "sk"),
+            ("s3.region", "us-east-1"),
+            ("s3.disable-ec2-metadata", "true"),
+            ("aws_access_key_id", "ak"),
+            ("token", "token"),
+        ];
+        for scheme in ["gs", "gcs", "oss", "abfss"] {
+            let config = opendal_config(scheme, &s3_props);
+            assert!(config.is_empty(), "{scheme}: {config:?}");
+        }
+
+        let other_props = [
+            ("gcs.service.path", "https://gcs.example.com"),
+            ("gcs.token", "token"),
+            ("oss.endpoint", "https://oss.example.com"),
+            ("adls.sas-token", "sv=token"),
+            ("adls.authority-host", "https://login.example.com"),
+        ];
+        let config = opendal_config("s3", &other_props);
+        assert!(config.is_empty(), "{config:?}");
+
+        // The GCS operator of a `gs://` table keeps the official endpoint.
+        let file_io = IcebergFileIO {
+            scheme: "gs".to_string(),
+            props: s3_props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            table_host: None,
+        };
+        let (op, _) = file_io
+            .build_operator("gs://bucket/t/data/a.parquet")
+            .unwrap();
+        assert_eq!(op.info().scheme(), "gcs");
+    }
+
+    #[test]
+    fn iceberg_file_io_forwards_gcs_auth_props() {
+        let config = opendal_config("gs", &[
+            ("gcs.credentials-json", "json"),
+            ("gcs.credentials", "databend"),
+            ("gcs.token", "token"),
+            ("gcs.service.path", "https://storage.googleapis.com"),
+            ("gcs.disable-vm-metadata", "On"),
+            ("gcs.disable-config-load", "1"),
+        ]);
+        let expected = HashMap::from([
+            ("credential", "json"),
+            ("token", "token"),
+            ("endpoint", "https://storage.googleapis.com"),
+            ("disable_vm_metadata", "true"),
+            ("disable_config_load", "true"),
+        ]);
+        let config: HashMap<&str, &str> = config
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(config, expected);
+
+        for (props, expected) in [
+            (
+                &[("gcs.no-auth", "")][..],
+                &[
+                    "allow_anonymous",
+                    "disable_vm_metadata",
+                    "disable_config_load",
+                ][..],
+            ),
+            (&[("gcs.allow-anonymous", "true")], &["allow_anonymous"]),
+            (&[("gcs.disable-vm-metadata", "false")], &[]),
+        ] {
+            let config = opendal_config("gcs", props);
+            let mut keys: Vec<&str> = config.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(keys, expected, "{props:?}");
+            assert!(config.values().all(|v| v == "true"), "{props:?}");
+        }
+
+        let config = opendal_config("gs", &[("gcs.credentials", "databend")]);
+        assert_eq!(
+            config.get("credential").map(String::as_str),
+            Some("databend")
+        );
     }
 
     #[test]
