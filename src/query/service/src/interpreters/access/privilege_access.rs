@@ -2755,6 +2755,8 @@ impl AccessChecker for PrivilegeAccess {
                 }
             }
             Plan::CreateView(plan) => {
+                // Also covers CREATE OR REPLACE VIEW.
+                self.access_system_history(Some(&plan.catalog), Some(&plan.database), None, UserPrivilegeType::Create)?;
                 let mut planner = Planner::new(self.ctx.clone()).with_definition_scope(DefinitionScope::in_namespace(
                     plan.catalog.clone(),
                     plan.database.clone(),
