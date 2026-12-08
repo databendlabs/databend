@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod broadcast_right_sync;
 mod common;
 mod grace;
 mod hash_join_factory;
@@ -23,6 +24,7 @@ mod performance;
 mod runtime_filter;
 mod transform_hash_join;
 
+pub use broadcast_right_sync::BroadcastRightSyncDesc;
 pub use grace::GraceHashJoin;
 pub use grace::GraceMemoryJoin;
 pub use hash_join_factory::HashJoinFactory;

@@ -47,6 +47,7 @@ use tokio::sync::Barrier;
 
 use super::PhysicalPlanCast;
 use super::runtime_filter::PhysicalRuntimeFilters;
+use crate::physical_plans::AttachBroadcastRowId;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::explain::PlanStatsInfo;
@@ -61,6 +62,7 @@ use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::HashJoinBuildState;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::HashJoinState;
+use crate::pipelines::processors::transforms::BroadcastRightSyncDesc;
 use crate::pipelines::processors::transforms::HashJoinFactory;
 use crate::pipelines::processors::transforms::HashJoinProbeState;
 use crate::pipelines::processors::transforms::RuntimeFiltersDesc;
@@ -129,6 +131,10 @@ pub struct HashJoin {
 
     pub runtime_filter: PhysicalRuntimeFilters,
     pub broadcast_id: Option<u32>,
+    #[serde(default)]
+    pub broadcast_right_sync_id: Option<u32>,
+    #[serde(default)]
+    pub broadcast_row_id_offset: Option<usize>,
 }
 
 #[typetag::serde]
@@ -249,6 +255,8 @@ impl IPhysicalPlan for HashJoin {
             build_side_cache_info: self.build_side_cache_info.clone(),
             runtime_filter: self.runtime_filter.clone(),
             broadcast_id: self.broadcast_id,
+            broadcast_right_sync_id: self.broadcast_right_sync_id,
+            broadcast_row_id_offset: self.broadcast_row_id_offset,
         })
     }
 
@@ -450,6 +458,13 @@ impl HashJoin {
 
         debug_assert_eq!(build_sinks.len(), probe_sinks.len());
 
+        let broadcast_right_sync = self.broadcast_right_sync_id.map(|sync_id| {
+            (
+                BroadcastRightSyncDesc::create(builder.ctx.clone(), sync_id, self.join_type),
+                level_states.basic.clone(),
+            )
+        });
+
         let barrier = databend_common_base::base::Barrier::new(output_len);
         let stage_sync_barrier = Arc::new(barrier);
         let mut join_sinks = Vec::with_capacity(output_len * 2);
@@ -470,6 +485,7 @@ impl HashJoin {
                 stage_sync_barrier.clone(),
                 self.projections.clone(),
                 rf_desc.clone(),
+                broadcast_right_sync.clone(),
             )?;
 
             join_pipe_items.push(PipeItem::create(
@@ -1206,6 +1222,36 @@ impl PhysicalPlanBuilder {
         } else {
             None
         };
+
+        // For distributed broadcast RIGHT OUTER / RIGHT ANTI / RIGHT SEMI joins, tag each
+        // build-side row with a globally unique `__broadcast_row_id` before `Exchange(Broadcast)`
+        // and allocate a `broadcast_registry` sync channel to reconcile global match state across
+        // all executors so every unmatched (or semi-matched) build row is emitted exactly once.
+        let mut build_side = build_side;
+        let mut broadcast_right_sync_id = None;
+        let mut broadcast_row_id_offset = None;
+        if matches!(
+            join.join_type,
+            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
+        ) && matches!(
+            build_side_data_distribution,
+            Some(databend_common_sql::plans::Exchange::Broadcast)
+        ) {
+            let Some(build_exchange) = Exchange::from_mut_physical_plan(&mut build_side) else {
+                return Err(ErrorCode::Internal(
+                    "broadcast right join build side must be an Exchange node",
+                ));
+            };
+            let orig_num_fields = build_exchange.output_schema()?.num_fields();
+            let inner = build_exchange.input.clone();
+            build_exchange.input = PhysicalPlan::new(AttachBroadcastRowId {
+                meta: PhysicalPlanMeta::new("AttachBroadcastRowId"),
+                input: inner,
+            });
+            broadcast_right_sync_id = Some(self.ctx.broadcast_registry().next_broadcast_id());
+            broadcast_row_id_offset = Some(orig_num_fields);
+        }
+
         let mut hash_join = HashJoin {
             projections,
             build_projections,
@@ -1227,6 +1273,8 @@ impl PhysicalPlanBuilder {
             build_side_cache_info,
             runtime_filter,
             broadcast_id,
+            broadcast_right_sync_id,
+            broadcast_row_id_offset,
         };
         hash_join.build_zero_column_side();
         Ok(PhysicalPlan::new(hash_join))
@@ -1280,6 +1328,8 @@ mod tests {
             build_side_cache_info: None,
             runtime_filter: Default::default(),
             broadcast_id: None,
+            broadcast_right_sync_id: None,
+            broadcast_row_id_offset: None,
         }
     }
 

@@ -20,6 +20,7 @@ mod physical_aggregate_final;
 mod physical_aggregate_partial;
 mod physical_async_func;
 #[allow(dead_code)]
+mod physical_attach_broadcast_row_id;
 mod physical_broadcast;
 mod physical_cache_scan;
 mod physical_column_mutation;
@@ -75,6 +76,8 @@ pub use physical_aggregate_expand::AggregateExpand;
 pub use physical_aggregate_final::AggregateFinal;
 pub use physical_aggregate_partial::AggregatePartial;
 pub use physical_async_func::AsyncFunction;
+pub use physical_attach_broadcast_row_id::AttachBroadcastRowId;
+pub use physical_attach_broadcast_row_id::compute_local_node_rank_and_count;
 pub use physical_broadcast::BroadcastSink;
 pub use physical_broadcast::*;
 pub use physical_cache_scan::CacheScan;

@@ -68,6 +68,8 @@ pub struct HashJoinDesc {
     pub(crate) probe_to_build: Vec<(usize, (bool, bool))>,
     pub(crate) build_schema: DataSchemaRef,
     pub(crate) probe_schema: DataSchemaRef,
+    pub(crate) broadcast_row_id_offset: Option<usize>,
+    pub(crate) broadcast_right_sync_id: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +173,8 @@ impl HashJoinDesc {
             probe_projection: join.probe_projections.clone(),
             build_schema: join.build.output_schema()?,
             probe_schema: join.probe.output_schema()?,
+            broadcast_row_id_offset: join.broadcast_row_id_offset,
+            broadcast_right_sync_id: join.broadcast_right_sync_id,
         })
     }
 

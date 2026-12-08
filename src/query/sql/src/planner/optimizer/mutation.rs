@@ -125,12 +125,18 @@ pub(super) async fn optimize_mutation(
                 let is_broadcast = broadcast_to_shuffle.matcher.matches(&planned_input)
                     && broadcast_to_shuffle.is_broadcast(&planned_input)?;
 
-                // If the mutation strategy is matched only, the join type is inner join, if it is a broadcast
-                // join and the target table on the probe side, we can avoid row id shuffle after the join.
+                // When the join uses a broadcast build side with the target table on the probe
+                // side, each node scans a disjoint subset of target blocks locally (and for
+                // MixedMatched RightOuter, globally unmatched source rows are emitted once per
+                // owner node), so no two nodes ever mutate the same target block and we can skip
+                // the post-join block_id shuffle completely.
                 let target_probe = target_probe(&planned_input, mutation.target_table_index)?;
                 if is_broadcast
                     && target_probe
-                    && mutation.strategy == MutationStrategy::MatchedOnly
+                    && matches!(
+                        mutation.strategy,
+                        MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched
+                    )
                 {
                     mutation.row_id_shuffle = false;
                 }

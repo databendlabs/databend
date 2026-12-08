@@ -104,6 +104,7 @@ impl HybridHashJoin {
         self.basic_state.build_queue.as_mut().clear();
         self.basic_state.scan_map.as_mut().clear();
         self.basic_state.scan_queue.as_mut().clear();
+        self.basic_state.broadcast_row_ids.as_mut().clear();
 
         // Move chunks to transition_queue
         for memory_block in std::mem::take(self.basic_state.chunks.as_mut()) {
@@ -196,6 +197,7 @@ impl Join for HybridHashJoin {
                 // partition, so spilling cannot shrink the working set and would only round-trip
                 // both sides (possibly blocks without any columns) through storage.
                 if self.state.can_next_layer_join()
+                    && self.desc.broadcast_right_sync_id.is_none()
                     && !self.desc.build_keys.is_empty()
                     && (self.memory_settings.check_spill() || self.state.check_spilled())
                 {

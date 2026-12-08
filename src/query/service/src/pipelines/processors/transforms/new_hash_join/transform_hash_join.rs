@@ -30,7 +30,9 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use log::info;
 
+use crate::pipelines::processors::transforms::BasicHashJoinState;
 use crate::pipelines::processors::transforms::RuntimeFilterLocalBuilder;
+use crate::pipelines::processors::transforms::new_hash_join::BroadcastRightSyncDesc;
 use crate::pipelines::processors::transforms::new_hash_join::join::FinishedJoin;
 use crate::pipelines::processors::transforms::new_hash_join::join::Join;
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
@@ -47,12 +49,14 @@ pub struct TransformHashJoin {
     stage_sync_barrier: Arc<Barrier>,
     projection: BTreeSet<usize>,
     rf_desc: Arc<RuntimeFiltersDesc>,
+    broadcast_right_sync: Option<(Arc<BroadcastRightSyncDesc>, Arc<BasicHashJoinState>)>,
     runtime_filter_builder: Option<RuntimeFilterLocalBuilder>,
     instant: Instant,
     _p: PhantomPinned,
 }
 
 impl TransformHashJoin {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         build_port: Arc<InputPort>,
         probe_port: Arc<InputPort>,
@@ -61,6 +65,7 @@ impl TransformHashJoin {
         stage_sync_barrier: Arc<Barrier>,
         projection: BTreeSet<usize>,
         rf_desc: Arc<RuntimeFiltersDesc>,
+        broadcast_right_sync: Option<(Arc<BroadcastRightSyncDesc>, Arc<BasicHashJoinState>)>,
     ) -> Result<ProcessorPtr> {
         let runtime_filter_builder = rf_desc.create_local_builder()?;
 
@@ -70,6 +75,7 @@ impl TransformHashJoin {
             joined_port,
             join,
             rf_desc,
+            broadcast_right_sync,
             projection,
             stage_sync_barrier,
             joined_data: None,
@@ -109,6 +115,9 @@ impl Processor for TransformHashJoin {
 
                 if self.stage_sync_barrier.reduce_quorum(1) {
                     self.rf_desc.close_broadcast();
+                    if let Some((sync_desc, _)) = &self.broadcast_right_sync {
+                        sync_desc.close_broadcast();
+                    }
                 }
             }
 
@@ -258,6 +267,11 @@ impl Processor for TransformHashJoin {
 
                 self.instant = Instant::now();
                 if self.rf_desc.build_side_empty() && self.join.can_skip_probe() {
+                    if wait_res.is_leader()
+                        && let Some((sync_desc, _)) = &self.broadcast_right_sync
+                    {
+                        sync_desc.close_broadcast();
+                    }
                     self.probe_port.finish();
                     self.joined_port.finish();
 
@@ -269,6 +283,12 @@ impl Processor for TransformHashJoin {
                 }
             }
             Stage::Probe(_) => {
+                if let Some((sync_desc, basic_state)) = &self.broadcast_right_sync {
+                    if wait_res.is_leader() {
+                        sync_desc.sync_scan_map(basic_state).await?;
+                    }
+                    let _ = self.stage_sync_barrier.wait().await;
+                }
                 let wait_elapsed = self.instant.elapsed() - elapsed;
                 log::info!(
                     "HashJoin probe stage, sync work elapsed: {:?}, wait elapsed: {:?}",

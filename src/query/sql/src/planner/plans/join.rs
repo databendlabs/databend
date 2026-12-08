@@ -484,6 +484,37 @@ impl Join {
             && self.spatial_join_candidate(rel_expr)?.is_some())
     }
 
+    fn supports_broadcast_build(
+        &self,
+        settings: &databend_common_settings::Settings,
+    ) -> Result<bool> {
+        let base_unsupported = matches!(
+            self.join_type,
+            JoinType::Full
+                | JoinType::LeftMark
+                | JoinType::RightSingle
+                | JoinType::InnerAny
+                | JoinType::LeftAny
+                | JoinType::RightAny
+                | JoinType::Asof
+                | JoinType::LeftAsof
+                | JoinType::RightAsof
+                | JoinType::FullAsof
+        );
+        if base_unsupported {
+            return Ok(false);
+        }
+        if matches!(
+            self.join_type,
+            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
+        ) {
+            return Ok(settings.get_enable_experimental_new_join()?
+                && !self.equi_conditions.is_empty()
+                && self.single_to_inner.is_none());
+        }
+        Ok(true)
+    }
+
     fn broadcast_build_is_preferred(ctx: &dyn TableContext, rel_expr: &RelExpr) -> Result<bool> {
         let settings = ctx.get_settings();
         if settings.get_enforce_shuffle_join()? {
@@ -689,22 +720,7 @@ impl PhysicalOperator for Join {
             && build_physical_prop.distribution == Distribution::Serial
             && probe_physical_prop.distribution != Distribution::Serial
             && !has_only_non_equi_conditions
-            && !matches!(
-                self.join_type,
-                JoinType::Right
-                    | JoinType::Full
-                    | JoinType::RightAnti
-                    | JoinType::RightSemi
-                    | JoinType::LeftMark
-                    | JoinType::RightSingle
-                    | JoinType::InnerAny
-                    | JoinType::LeftAny
-                    | JoinType::RightAny
-                    | JoinType::Asof
-                    | JoinType::LeftAsof
-                    | JoinType::RightAsof
-                    | JoinType::FullAsof
-            )
+            && self.supports_broadcast_build(&ctx.get_settings())?
             && Self::broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
         {
             required.distribution = if child_index == 1 {
@@ -736,21 +752,9 @@ impl PhysicalOperator for Join {
         }
 
         // Try to use broadcast join
-        if !matches!(
-            self.join_type,
-            JoinType::Right
-                | JoinType::Full
-                | JoinType::RightAnti
-                | JoinType::RightSemi
-                | JoinType::LeftMark
-                | JoinType::InnerAny
-                | JoinType::LeftAny
-                | JoinType::RightAny
-                | JoinType::Asof
-                | JoinType::LeftAsof
-                | JoinType::RightAsof
-                | JoinType::FullAsof
-        ) && Self::broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
+        if (self.supports_broadcast_build(&ctx.get_settings())?
+            || self.join_type == JoinType::RightSingle)
+            && Self::broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
         {
             required.distribution = if child_index == 1 {
                 Distribution::Broadcast
@@ -843,23 +847,7 @@ impl PhysicalOperator for Join {
             }
         }
 
-        if !matches!(
-            self.join_type,
-            JoinType::Right
-                | JoinType::Full
-                | JoinType::RightAnti
-                | JoinType::RightSemi
-                | JoinType::LeftMark
-                | JoinType::RightSingle
-                | JoinType::InnerAny
-                | JoinType::LeftAny
-                | JoinType::RightAny
-                | JoinType::Asof
-                | JoinType::LeftAsof
-                | JoinType::RightAsof
-                | JoinType::FullAsof
-        ) && !settings.get_enforce_shuffle_join()?
-        {
+        if self.supports_broadcast_build(&settings)? && !settings.get_enforce_shuffle_join()? {
             // (Any, Broadcast)
             let left_distribution = Distribution::Any;
             let right_distribution = Distribution::Broadcast;
