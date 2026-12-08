@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Debug;
@@ -32,7 +33,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
+use databend_common_expression::TableSchema;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_metrics::storage::*;
 use databend_common_pipeline::core::Event;
@@ -54,12 +57,19 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use crate::FuseTable;
+use crate::io::BlockBuilder;
 use crate::io::BlockReadResult;
+use crate::io::BlockSerialization;
+use crate::io::BlockWriter;
 use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
+use crate::operations::common::column_group_builder_of_columns;
+use crate::operations::common::rewritten_column_group;
 use crate::operations::merge_into::mutator::BlockPatch;
 use crate::operations::merge_into::mutator::MatchedAggregatorConfig;
+use crate::operations::merge_into::mutator::PartialUpdateMode;
 use crate::operations::merge_into::mutator::PatchSpec;
 use crate::operations::merge_into::mutator::PatchedBlock;
 use crate::operations::merge_into::mutator::serialize_resorted_block;
@@ -108,6 +118,48 @@ local_block_meta_serde!(BlockPatchTask);
 #[typetag::serde(name = "block_patch_task")]
 impl BlockMetaInfo for BlockPatchTask {}
 
+/// How the patchers write the patched blocks of a table that takes partial updates. See
+/// [`PartialUpdateMode`].
+pub(crate) struct PartialPatch {
+    pub mode: PartialUpdateMode,
+    /// The positions in the stored block of the columns read: with `ColumnGroup`, the columns
+    /// the patch reads or writes and the stream columns; with `DualWrite`, every column.
+    pub columns: BTreeSet<usize>,
+    /// The leaf columns of `columns`.
+    pub leaf_columns: HashSet<ColumnId>,
+    /// The leaf columns of the other columns, if any. A block written whole reads them after
+    /// its patch.
+    pub unread_columns: Option<HashSet<ColumnId>>,
+    pub groups: ColumnGroupWriter,
+}
+
+/// Builds the column group files of a table.
+pub(crate) struct ColumnGroupWriter {
+    pub table: FuseTable,
+    /// The block builder of the table, with no cluster statistics.
+    pub builder: BlockBuilder,
+}
+
+impl ColumnGroupWriter {
+    /// A column group file of `block`, a block of the stored schema, with its `columns`.
+    fn build(
+        &self,
+        stored_schema: &TableSchema,
+        block: DataBlock,
+        columns: &BTreeSet<usize>,
+    ) -> Result<BlockSerialization> {
+        let column_ids = columns
+            .iter()
+            .map(|position| stored_schema.field(*position).column_id())
+            .collect::<HashSet<_>>();
+        let builder =
+            column_group_builder_of_columns(self.builder.clone(), &self.table, &column_ids)?;
+        builder.build(block.project(columns), |block, generator| {
+            generator.gen_with_origin_stats(block, None)
+        })
+    }
+}
+
 /// What the patchers of a query share: the segments they read, the target blocks they patch,
 /// and the bytes of the blocks they hold.
 pub struct PatcherShared {
@@ -116,6 +168,10 @@ pub struct PatcherShared {
     segments: Mutex<AHashMap<SegmentIndex, Arc<OnceCell<Arc<SegmentInfo>>>>>,
     started_prefixes: Mutex<HashSet<u64>>,
     io_bytes: Arc<Semaphore>,
+    /// The positions in the stored block of the stream columns, which each patched block
+    /// writes anew.
+    stream_columns: Vec<usize>,
+    partial: Option<PartialPatch>,
 }
 
 impl PatcherShared {
@@ -123,6 +179,8 @@ impl PatcherShared {
         config: MatchedAggregatorConfig,
         segment_locations: Vec<(SegmentIndex, Location)>,
         num_patchers: usize,
+        stream_columns: Vec<usize>,
+        partial: Option<PartialPatch>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -130,7 +188,17 @@ impl PatcherShared {
             segments: Mutex::new(AHashMap::new()),
             started_prefixes: Mutex::new(HashSet::new()),
             io_bytes: Arc::new(Semaphore::new(IO_BYTES_PER_PATCHER * num_patchers.max(1))),
+            stream_columns,
+            partial,
         })
+    }
+
+    /// The leaf columns a patcher does not read before the patch.
+    fn unread_columns(&self) -> &Option<HashSet<ColumnId>> {
+        static NONE: Option<HashSet<ColumnId>> = None;
+        self.partial
+            .as_ref()
+            .map_or(&NONE, |partial| &partial.unread_columns)
     }
 
     /// Each segment is read once for all the patchers.
@@ -157,17 +225,21 @@ impl PatcherShared {
         let block_idx = segment.blocks.len() - reverse_block_idx as usize - 1;
         let block_meta = segment.blocks[block_idx].clone();
 
-        let permits = block_meta.file_size.clamp(1, IO_BYTES_PER_PATCHER as u64) as u32;
+        let context = &self.config.aggregation_ctx;
+        let unread = self.unread_columns();
+        let bytes = context
+            .block_reader
+            .block_files_read_size(&block_meta, unread);
+        let permits = bytes.clamp(1, IO_BYTES_PER_PATCHER as u64) as u32;
         let permit = self
             .io_bytes
             .clone()
             .acquire_many_owned(permits)
             .await
             .map_err(|_| ErrorCode::Internal("in-place update: IO budget closed"))?;
-        let context = &self.config.aggregation_ctx;
         let data = context
             .block_reader
-            .read_block_files(&context.read_settings, &block_meta)
+            .read_block_files(&context.read_settings, &block_meta, unread)
             .await?;
         Ok(ReadBlock {
             task,
@@ -188,6 +260,44 @@ struct ReadBlock {
     index: BlockMetaIndex,
     block_meta: Arc<BlockMeta>,
     data: BlockReadResult,
+    permit: OwnedSemaphorePermit,
+}
+
+/// A read whose result a patcher decodes on the pipeline thread.
+enum Ready {
+    Block(ReadBlock),
+    /// The bytes of the columns a patch did not read, of a block written whole.
+    UnreadColumns {
+        patched: Patched,
+        data: BlockReadResult,
+    },
+}
+
+/// The files a patched block is written as.
+enum PatchedFiles {
+    /// A whole block that replaces the stored block.
+    Block(BlockSerialization),
+    /// A column group file of the stored block, of its changed columns.
+    ColumnGroup(BlockSerialization),
+    /// A whole block that replaces the stored block, and its changed columns also as a column
+    /// group file of it.
+    DualWrite {
+        block: BlockSerialization,
+        group: BlockSerialization,
+    },
+}
+
+/// A patched block to write, with the rows of the stored block in their stored order.
+struct Patched {
+    index: BlockMetaIndex,
+    block_meta: Arc<BlockMeta>,
+    block: DataBlock,
+    /// The positions of the columns that hold other values than the stored block: the
+    /// changed columns and the stream columns.
+    rewritten: BTreeSet<usize>,
+    cluster_key_changed: bool,
+    updated_rows: u64,
+    deleted_rows: u64,
     permit: OwnedSemaphorePermit,
 }
 
@@ -289,7 +399,7 @@ pub struct TransformBlockPatcher {
     output: Arc<OutputPort>,
     shared: Arc<PatcherShared>,
     spec: PatchSpec,
-    io: PatcherIo<ReadBlock, DataBlock>,
+    io: PatcherIo<Ready, DataBlock>,
     output_data: VecDeque<DataBlock>,
 }
 
@@ -312,11 +422,13 @@ impl TransformBlockPatcher {
         let task = BlockPatchTask::try_from(data)?;
         start_prefix(&mut self.shared.started_prefixes.lock(), task.prefix)?;
         let shared = self.shared.clone();
-        self.io.reads.push(IoTask::spawn(shared.read(task)));
+        self.io.reads.push(IoTask::spawn(async move {
+            shared.read(task).await.map(Ready::Block)
+        }));
         Ok(())
     }
 
-    /// Decodes, patches and encodes a block, then starts its write.
+    /// Decodes and patches a block, then starts its write.
     fn patch(&mut self, read: ReadBlock) -> Result<()> {
         let ReadBlock {
             task,
@@ -360,10 +472,9 @@ impl TransformBlockPatcher {
                 deleted_rows,
             });
 
-        let origin_num_rows = block_meta.row_count as usize;
-        let Some(mut block) = block else {
+        let Some(block) = block else {
             metrics_inc_merge_into_deleted_blocks_counter(1);
-            metrics_inc_merge_into_deleted_blocks_rows_counter(origin_num_rows as u32);
+            metrics_inc_merge_into_deleted_blocks_rows_counter(block_meta.row_count as u32);
             self.output_data.push_back(mutation_logs(
                 MutationLogEntry::DeletedBlock { index },
                 updated_rows,
@@ -371,23 +482,172 @@ impl TransformBlockPatcher {
             ));
             return Ok(());
         };
-        if deleted_rows == 0 && changed_columns.is_empty() && context.stream_ctx.is_none() {
+        let mut rewritten = changed_columns;
+        rewritten.extend(self.shared.stream_columns.iter().copied());
+        if deleted_rows == 0 && rewritten.is_empty() {
             // Every updated row keeps its stored values.
             return Ok(());
         }
+        let patched = Patched {
+            index,
+            block_meta,
+            block,
+            rewritten,
+            cluster_key_changed,
+            updated_rows,
+            deleted_rows,
+            permit,
+        };
+        if self.writes_whole_block(&patched)
+            && let Some(partial) = &self.shared.partial
+            && partial.unread_columns.is_some()
+        {
+            if deleted_rows > 0 {
+                return Err(ErrorCode::Internal(
+                    "in-place update: a column group patch deleted rows",
+                ));
+            }
+            // The cluster key values changed: the block is sorted and written whole, with the
+            // columns not read yet.
+            let read = Some(partial.leaf_columns.clone());
+            let context = self.shared.config.aggregation_ctx.clone();
+            self.io.reads.push(IoTask::spawn(async move {
+                let data = context
+                    .block_reader
+                    .read_files_by_merge_io(
+                        &context.read_settings,
+                        &patched.block_meta.data_files(),
+                        &read,
+                    )
+                    .await?;
+                Ok(Ready::UnreadColumns { patched, data })
+            }));
+            return Ok(());
+        }
+        self.write(patched)
+    }
+
+    /// Whether `patched` is written as a whole block, not as a column group file of the stored
+    /// block or with one.
+    fn writes_whole_block(&self, patched: &Patched) -> bool {
+        let num_fields = self
+            .shared
+            .config
+            .aggregation_ctx
+            .block_builder
+            .source_schema
+            .num_fields();
+        self.shared.partial.is_none()
+            || patched.cluster_key_changed
+            || patched.deleted_rows > 0
+            || patched.rewritten.len() == num_fields
+    }
+
+    /// Decodes the columns `patched` did not read, from `data`, into it, then starts its write.
+    fn patch_unread_columns(&mut self, mut patched: Patched, data: BlockReadResult) -> Result<()> {
+        let context = &self.shared.config.aggregation_ctx;
+        let partial = self.shared.partial.as_ref().ok_or_else(|| {
+            ErrorCode::Internal("in-place update: unread columns of a full patch")
+        })?;
+        let num_rows = patched.block.num_rows();
+        let unread = context.block_reader.deserialize_files(
+            num_rows,
+            &patched.block_meta.data_files(),
+            data.columns_chunks()?,
+            &context.write_settings.storage_format,
+        )?;
+        let mut unread = unread.take_columns().into_iter();
+        let entries = patched
+            .block
+            .take_columns()
+            .into_iter()
+            .enumerate()
+            .map(|(position, entry)| match unread.next() {
+                Some(unread) if !partial.columns.contains(&position) => unread,
+                _ => entry,
+            })
+            .collect();
+        patched.block = DataBlock::new(entries, num_rows);
+        self.write(patched)
+    }
+
+    /// Encodes a patched block, then starts its write.
+    fn write(&mut self, patched: Patched) -> Result<()> {
+        let whole_block = self.writes_whole_block(&patched);
+        let Patched {
+            index,
+            block_meta,
+            mut block,
+            rewritten,
+            cluster_key_changed,
+            updated_rows,
+            deleted_rows,
+            permit,
+        } = patched;
+        let context = self.shared.config.aggregation_ctx.clone();
+        let origin_num_rows = block_meta.row_count as usize;
         // The stream columns keep the position of each row in the stored block.
         if let Some(stream_ctx) = &context.stream_ctx {
             let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0)?;
             block = stream_ctx.apply(block, &stream_meta)?;
         }
-        let serialized = if cluster_key_changed {
-            serialize_resorted_block(&context, block)?
-        } else {
-            serialize_rewritten_block(&context, block, block_meta.cluster_stats.clone())?
-        };
+        let stored_schema = &context.block_builder.source_schema;
+        let files =
+            match self.shared.partial.as_ref().filter(|_| !whole_block) {
+                None if cluster_key_changed => {
+                    PatchedFiles::Block(serialize_resorted_block(&context, block)?)
+                }
+                None => PatchedFiles::Block(serialize_rewritten_block(
+                    &context,
+                    block,
+                    block_meta.cluster_stats.clone(),
+                )?),
+                Some(partial) => match partial.mode {
+                    PartialUpdateMode::ColumnGroup => PatchedFiles::ColumnGroup(
+                        partial.groups.build(stored_schema, block, &rewritten)?,
+                    ),
+                    PartialUpdateMode::DualWrite => PatchedFiles::DualWrite {
+                        group: partial
+                            .groups
+                            .build(stored_schema, block.clone(), &rewritten)?,
+                        block: serialize_rewritten_block(
+                            &context,
+                            block,
+                            block_meta.cluster_stats.clone(),
+                        )?,
+                    },
+                },
+            };
         self.io.writes.push(IoTask::spawn(async move {
             let _permit = permit;
-            let entry = write_rewritten_block(&context, index, serialized, origin_num_rows).await?;
+            let operator = context.block_reader.operator();
+            let entry = match files {
+                PatchedFiles::Block(block) => {
+                    write_rewritten_block(&context, index, block, origin_num_rows).await?
+                }
+                PatchedFiles::ColumnGroup(group) => {
+                    let written = BlockWriter::write_down(&operator, group).await?;
+                    MutationLogEntry::AppendColumnGroup {
+                        index,
+                        column_group: Box::new(rewritten_column_group(written)),
+                    }
+                }
+                PatchedFiles::DualWrite { block, group } => {
+                    let (mut whole_block, group) = futures::try_join!(
+                        BlockWriter::write_down(&operator, block),
+                        BlockWriter::write_down(&operator, group),
+                    )?;
+                    whole_block.block_meta = whole_block
+                        .block_meta
+                        .into_dual_write(rewritten_column_group(group).group)?;
+                    metrics_inc_merge_into_replace_blocks_counter(1);
+                    metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
+                    MutationLogEntry::ReplacedBlock {
+                        index,
+                        block_meta: Arc::new(whole_block),
+                    }
+                }
+            };
             Ok(mutation_logs(entry, updated_rows, deleted_rows))
         }));
         Ok(())
@@ -461,7 +721,10 @@ impl Processor for TransformBlockPatcher {
             .ready
             .pop_front()
             .ok_or_else(|| ErrorCode::Internal("block patcher has no read block"))?;
-        self.patch(read)
+        match read {
+            Ready::Block(read) => self.patch(read),
+            Ready::UnreadColumns { patched, data } => self.patch_unread_columns(patched, data),
+        }
     }
 
     async fn async_process(&mut self) -> Result<()> {

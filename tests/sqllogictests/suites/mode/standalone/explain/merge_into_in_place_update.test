@@ -224,5 +224,204 @@ CommitSink
             ├── apply join filters: [#0]
             └── estimated rows: 2.00
 
+## A table with enable_partial_update gets column group files of the changed columns, or with
+## enable_partial_update_dual_write also whole blocks; a DELETE clause rewrites whole blocks.
+statement ok
+CREATE TABLE pu(id INT NOT NULL, a INT, s STRING) ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO pu VALUES (1, 1, 'a'), (2, 2, 'b')
+
+statement ok
+set enable_partial_update_dual_write = 0
+
+query T
+EXPLAIN MERGE INTO pu USING (SELECT 1 AS id) s ON pu.id = s.id WHEN MATCHED THEN UPDATE SET pu.a = 10
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.pu
+    ├── partial update: column group
+    └── HashJoin
+        ├── output columns: [pu._row_id (#4), id (#0)]
+        ├── join type: INNER
+        ├── build keys: [CAST(s.id (#0) AS Int32)]
+        ├── probe keys: [pu.id (#1)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:CAST(s.id (#0) AS Int32), probe targets:[pu.id (#1)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [id (#0)]
+        │   ├── expressions: [1]
+        │   ├── estimated rows: 1.00
+        │   └── DummyTableScan
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.pu
+            ├── scan id: 0
+            ├── output columns: [id (#1), _row_id (#4)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
+statement ok
+set enable_partial_update_dual_write = 1
+
+query T
+EXPLAIN MERGE INTO pu USING (SELECT 1 AS id) s ON pu.id = s.id WHEN MATCHED THEN UPDATE SET pu.a = 10
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.pu
+    ├── partial update: dual write
+    └── HashJoin
+        ├── output columns: [pu._row_id (#4), id (#0)]
+        ├── join type: INNER
+        ├── build keys: [CAST(s.id (#0) AS Int32)]
+        ├── probe keys: [pu.id (#1)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:CAST(s.id (#0) AS Int32), probe targets:[pu.id (#1)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [id (#0)]
+        │   ├── expressions: [1]
+        │   ├── estimated rows: 1.00
+        │   └── DummyTableScan
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.pu
+            ├── scan id: 0
+            ├── output columns: [id (#1), _row_id (#4)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
+query T
+EXPLAIN MERGE INTO pu USING (SELECT 1 AS id) s ON pu.id = s.id WHEN MATCHED AND s.id = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET pu.a = 10
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.pu
+    └── HashJoin
+        ├── output columns: [pu._row_id (#4), id (#0)]
+        ├── join type: INNER
+        ├── build keys: [CAST(s.id (#0) AS Int32)]
+        ├── probe keys: [pu.id (#1)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:CAST(s.id (#0) AS Int32), probe targets:[pu.id (#1)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [id (#0)]
+        │   ├── expressions: [1]
+        │   ├── estimated rows: 1.00
+        │   └── DummyTableScan
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.pu
+            ├── scan id: 0
+            ├── output columns: [id (#1), _row_id (#4)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
+statement ok
+set enable_partial_update_dual_write = 0
+
+## An UPDATE * and a SET of a cluster key take partial updates, too: the patchers write each
+## block whose cluster key values change whole.
+query T
+EXPLAIN MERGE INTO pu USING (SELECT 1 AS id, 10 AS a, 'x' AS s) s ON pu.id = s.id WHEN MATCHED THEN UPDATE *
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.pu
+    ├── partial update: column group
+    └── HashJoin
+        ├── output columns: [pu._row_id (#6), id (#0), a (#1), s (#2)]
+        ├── join type: INNER
+        ├── build keys: [CAST(s.id (#0) AS Int32)]
+        ├── probe keys: [pu.id (#3)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:CAST(s.id (#0) AS Int32), probe targets:[pu.id (#3)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [id (#0), a (#1), s (#2)]
+        │   ├── expressions: [1, 10, 'x']
+        │   ├── estimated rows: 1.00
+        │   └── DummyTableScan
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.pu
+            ├── scan id: 0
+            ├── output columns: [id (#3), _row_id (#6)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
+statement ok
+CREATE TABLE puc(k INT, id INT NOT NULL, a INT) CLUSTER BY (k) ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO puc VALUES (1, 1, 1), (2, 2, 2)
+
+query T
+EXPLAIN MERGE INTO puc USING (SELECT 1 AS id, 5 AS k) s ON puc.id = s.id WHEN MATCHED THEN UPDATE SET puc.k = s.k
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.puc
+    ├── partial update: column group
+    └── HashJoin
+        ├── output columns: [puc._row_id (#5), id (#0), k (#1)]
+        ├── join type: INNER
+        ├── build keys: [CAST(s.id (#0) AS Int32)]
+        ├── probe keys: [puc.id (#3)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:CAST(s.id (#0) AS Int32), probe targets:[puc.id (#3)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [id (#0), k (#1)]
+        │   ├── expressions: [1, 5]
+        │   ├── estimated rows: 1.00
+        │   └── DummyTableScan
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.puc
+            ├── scan id: 0
+            ├── output columns: [id (#3), _row_id (#5)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
 statement ok
 DROP DATABASE test_explain_in_place_update

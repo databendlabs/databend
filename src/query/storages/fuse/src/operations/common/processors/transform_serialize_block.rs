@@ -24,6 +24,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FieldIndex;
@@ -711,7 +712,7 @@ impl Processor for TransformSerializeBlock {
 /// `builder` changed to write `fields` of `table.schema_with_stream()` as a column group file,
 /// with the Bloom index of those fields and no other index.
 fn column_group_builder(
-    mut builder: BlockBuilder,
+    builder: BlockBuilder,
     table: &FuseTable,
     fields: &[FieldIndex],
 ) -> Result<BlockBuilder> {
@@ -720,6 +721,16 @@ fn column_group_builder(
         .iter()
         .map(|index| schema_with_stream.field(*index).column_id())
         .collect::<HashSet<_>>();
+    column_group_builder_of_columns(builder, table, &column_ids)
+}
+
+/// `builder` changed to write the columns `column_ids` as a column group file, with the Bloom
+/// index of those columns and no other index.
+pub(crate) fn column_group_builder_of_columns(
+    mut builder: BlockBuilder,
+    table: &FuseTable,
+    column_ids: &HashSet<ColumnId>,
+) -> Result<BlockBuilder> {
     let mut source_schema = builder.source_schema.as_ref().clone();
     source_schema
         .fields
@@ -741,7 +752,7 @@ fn column_group_builder(
 }
 
 /// The column group file that `written` describes, as a block of only the written columns.
-fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
+pub(crate) fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
     let block = written.block_meta;
     RewrittenColumnGroup {
         group: ColumnGroupFileMeta {

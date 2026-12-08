@@ -238,6 +238,89 @@ SELECT min, max FROM clustering_statistics('test_update_in_place_update', 'ck')
 ----
 [7] [8]
 
+## An UPDATE ... FROM of a table with enable_partial_update writes the changed columns of each
+## block into a column group file of the block, or with enable_partial_update_dual_write also
+## the whole block. The table keeps its blocks.
+statement ok
+CREATE OR REPLACE TABLE pu_src AS SELECT number * 3 AS id, number AS v FROM numbers(100)
+
+statement ok
+CREATE OR REPLACE TABLE pu_ref(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO pu_ref SELECT number, number, 's' || number::STRING FROM numbers(300)
+
+query I
+UPDATE pu_ref SET a = s.v + 1000 FROM pu_src AS s WHERE pu_ref.id = s.id
+----
+100
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
+statement ok
+CREATE OR REPLACE TABLE pu(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO pu SELECT number, number, 's' || number::STRING FROM numbers(300)
+
+query I
+UPDATE pu SET a = s.v + 1000 FROM pu_src AS s WHERE pu.id = s.id
+----
+100
+
+query I
+SELECT block_count FROM fuse_snapshot('test_update_in_place_update', 'pu') LIMIT 1
+----
+3
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('test_update_in_place_update', 'pu') WHERE position('/_cg/' IN block_location) > 0
+----
+a
+
+query I
+SELECT count(*) FROM (SELECT * FROM pu EXCEPT SELECT * FROM pu_ref)
+----
+0
+
+query II
+SELECT id, a FROM pu WHERE a = 1099
+----
+297 1099
+
+statement ok
+SET enable_partial_update_dual_write = 1
+
+statement ok
+CREATE OR REPLACE TABLE pd(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO pd SELECT number, number, 's' || number::STRING FROM numbers(300)
+
+query I
+UPDATE pd SET a = s.v + 1000 FROM pu_src AS s WHERE pd.id = s.id
+----
+100
+
+query B
+SELECT bool_and(position('/_b/' IN block_location) > 0) FROM fuse_block('test_update_in_place_update', 'pd')
+----
+1
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('test_update_in_place_update', 'pd') WHERE position('/_cg/' IN block_location) > 0
+----
+a
+
+query I
+SELECT count(*) FROM (SELECT * FROM pd EXCEPT SELECT * FROM pu_ref)
+----
+0
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
 statement ok
 DROP FUNCTION js_in_place_id
 

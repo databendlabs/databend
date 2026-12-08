@@ -50,6 +50,7 @@ use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
 use databend_common_storages_fuse::operations::InPlaceUpdateSpec;
 use databend_common_storages_fuse::operations::MergeIntoNotMatchedProcessor;
 use databend_common_storages_fuse::operations::MutationSplitProcessor;
+use databend_common_storages_fuse::operations::PartialUpdateMode;
 use databend_common_storages_fuse::operations::TransformMatchedGrouper;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_storages_common_table_meta::meta::Location;
@@ -523,6 +524,32 @@ impl PhysicalPlanBuilder {
             .map(|field_index| stored_position(*field_index))
             .collect::<Result<Vec<_>>>()?;
 
+        // A table that takes partial updates gets column group files of the changed columns of
+        // the blocks that keep their cluster key values, unless a clause deletes rows. The
+        // patchers maintain computed columns, and the planner keeps cluster keys of a vector
+        // index and partition keys unassigned; table indexes, virtual columns and
+        // column-oriented segments are not maintained with column groups.
+        let fuse_table = FuseTable::try_from_table(table)?;
+        let partial_update = match matched_evaluators
+            .iter()
+            .all(|evaluator| evaluator.update.is_some())
+            && !in_place.update_set.is_empty()
+            && fuse_table.enable_partial_update()
+            && fuse_table.get_table_info().meta.indexes.is_empty()
+            && !fuse_table.enable_virtual_column()
+            && !fuse_table.is_column_oriented()
+        {
+            true if self
+                .ctx
+                .get_settings()
+                .get_enable_partial_update_dual_write()? =>
+            {
+                Some(PartialUpdateMode::DualWrite)
+            }
+            true => Some(PartialUpdateMode::ColumnGroup),
+            false => None,
+        };
+
         let unmatched = unmatched_evaluators
             .iter()
             .map(|evaluator| {
@@ -570,6 +597,7 @@ impl PhysicalPlanBuilder {
                 computed_columns,
                 any_columns,
                 cluster_key_positions,
+                partial_update,
             },
             unmatched,
             unmatched_schema: mutation_input_schema,

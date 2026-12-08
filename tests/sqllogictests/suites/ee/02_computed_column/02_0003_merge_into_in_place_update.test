@@ -206,5 +206,87 @@ SELECT id, a, b, s, v, c FROM t0 ORDER BY id
 3 80 0 80 160 0
 4 0 1 1 0 10
 
+## On a table with enable_partial_update, the column group file of a block holds the changed
+## columns, the stored computed columns recomputed from them included. A block whose updated
+## rows keep their values is not written.
+statement ok
+set enable_partial_update_dual_write = 0
+
+statement ok
+CREATE OR REPLACE TABLE tp(id INT, a INT, b INT, s INT AS (a + b) STORED, v INT AS (a * 2) VIRTUAL, c INT AS (b * 10) STORED) ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO tp (id, a, b) VALUES (1, 1, 10), (2, 2, 20)
+
+statement ok
+INSERT INTO tp (id, a, b) VALUES (3, 3, 30), (4, 4, 40)
+
+query I
+MERGE INTO tp USING (SELECT 1 AS id, 100 AS a) src ON tp.id = src.id WHEN MATCHED THEN UPDATE SET tp.a = src.a
+----
+1
+
+query I
+MERGE INTO tp USING (SELECT 3 AS id, 3 AS a, 31 AS b UNION ALL SELECT 4, 4, 40) src ON tp.id = src.id WHEN MATCHED THEN UPDATE *
+----
+2
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM tp ORDER BY id
+----
+1 100 10 110 200 100
+2 2 20 22 4 200
+3 3 31 34 6 310
+4 4 40 44 8 400
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_computed_in_place_update', 'tp') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+a 1
+b 1
+c 1
+s 2
+
+statement ok
+CREATE OR REPLACE TABLE tp_blocks AS SELECT DISTINCT _block_name AS name FROM tp
+
+query I
+MERGE INTO tp USING (SELECT 2 AS id, 2 AS a, 20 AS b UNION ALL SELECT 3, 3, 31) src ON tp.id = src.id WHEN MATCHED THEN UPDATE *
+----
+2
+
+query I
+SELECT count(*) FROM tp WHERE _block_name IN (SELECT name FROM tp_blocks)
+----
+4
+
+## With enable_partial_update_dual_write, the block is also written whole.
+statement ok
+set enable_partial_update_dual_write = 1
+
+query I
+MERGE INTO tp USING (SELECT 2 AS id, 5 AS a) src ON tp.id = src.id WHEN MATCHED THEN UPDATE SET tp.a = src.a
+----
+1
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM tp ORDER BY id
+----
+1 100 10 110 200 100
+2 5 20 25 10 200
+3 3 31 34 6 310
+4 4 40 44 8 400
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_computed_in_place_update', 'tp') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+a 1
+b 1
+c 1
+s 2
+
+statement ok
+set enable_partial_update_dual_write = 0
+
 statement ok
 DROP DATABASE test_computed_in_place_update

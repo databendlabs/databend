@@ -72,38 +72,79 @@ impl BlockReader {
 }
 
 impl BlockReader {
-    /// Reads the projected columns of `block`, as [`Self::read_files_by_merge_io`] does, for a
-    /// reader of every column of the block. A block in one file whose columns no cache may hold
-    /// is read with one request for the whole file, instead of a request per merged range of
-    /// column chunks.
+    /// Reads the projected columns of `block` but `ignore_column_ids`, as
+    /// [`Self::read_files_by_merge_io`] does. A block in one file whose columns no cache may
+    /// hold, and whose columns to read hold at least half of the file, is read with one request
+    /// for the whole file, instead of a request per merged range of column chunks.
     #[async_backtrace::framed]
     pub async fn read_block_files(
         &self,
         settings: &ReadSettings,
         block: &BlockMeta,
+        ignore_column_ids: &Option<HashSet<ColumnId>>,
     ) -> Result<BlockReadResult> {
         let context = self.read_context();
-        let projected_bytes = context
+        if !self.reads_whole_file(block, ignore_column_ids) {
+            return context
+                .read_files_by_merge_io(settings, &block.data_files(), ignore_column_ids)
+                .await;
+        }
+        context
+            .read_whole_file(
+                &block.location.0,
+                block.file_size,
+                &block.col_metas,
+                ignore_column_ids,
+            )
+            .await
+    }
+
+    /// The bytes of `block` that [`Self::read_block_files`] reads.
+    pub fn block_files_read_size(
+        &self,
+        block: &BlockMeta,
+        ignore_column_ids: &Option<HashSet<ColumnId>>,
+    ) -> u64 {
+        match self.reads_whole_file(block, ignore_column_ids) {
+            true => block.file_size,
+            false => self.projected_bytes(block, ignore_column_ids),
+        }
+    }
+
+    fn projected_bytes(
+        &self,
+        block: &BlockMeta,
+        ignore_column_ids: &Option<HashSet<ColumnId>>,
+    ) -> u64 {
+        self.read_context()
             .project_indices()
             .values()
-            .filter_map(|(column_id, _, _)| block.col_metas.get(column_id))
+            .filter(|(column_id, _, _)| {
+                ignore_column_ids
+                    .as_ref()
+                    .is_none_or(|ignored| !ignored.contains(column_id))
+            })
+            .filter_map(|(column_id, _, _)| block.column_meta(column_id))
             .map(|meta| meta.offset_length().1)
-            .sum::<u64>();
+            .sum()
+    }
+
+    fn reads_whole_file(
+        &self,
+        block: &BlockMeta,
+        ignore_column_ids: &Option<HashSet<ColumnId>>,
+    ) -> bool {
+        if block.is_split() {
+            return false;
+        }
         let cached = FuseCaches::instance()
             .column_arrays
             .with_policy(self.policy)
             .is_enabled()
             || DiskCachedStorage::new(self.operator.clone())
                 .uses_disk(CacheKind::of::<column::Data>(), self.policy.disk);
-        // A file that also holds the chunks of dropped columns is read by range.
-        if block.is_split() || cached || projected_bytes * 2 < block.file_size {
-            return context
-                .read_files_by_merge_io(settings, &block.data_files(), &None)
-                .await;
-        }
-        context
-            .read_whole_file(&block.location.0, block.file_size, &block.col_metas)
-            .await
+        // A file that also holds the chunks of dropped or ignored columns is read by range.
+        !cached && self.projected_bytes(block, ignore_column_ids) * 2 >= block.file_size
     }
 }
 
@@ -114,6 +155,7 @@ impl BlockReadContext {
         location: &str,
         len: u64,
         columns_meta: &HashMap<ColumnId, ColumnMeta>,
+        ignore_column_ids: &Option<HashSet<ColumnId>>,
     ) -> Result<BlockReadResult> {
         metrics_inc_remote_io_read_parts(1);
         let start = Instant::now();
@@ -136,6 +178,12 @@ impl BlockReadContext {
 
         let mut columns_chunk_offsets = HashMap::with_capacity(columns_meta.len());
         for (column_id, _, _) in self.project_indices().values() {
+            if ignore_column_ids
+                .as_ref()
+                .is_some_and(|ignored| ignored.contains(column_id))
+            {
+                continue;
+            }
             if let Some(column_meta) = columns_meta.get(column_id) {
                 let (offset, len) = column_meta.offset_length();
                 let range = offset as usize..(offset + len) as usize;

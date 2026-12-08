@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
@@ -25,9 +26,12 @@ use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
+use super::merge_into::ColumnGroupWriter;
 use super::merge_into::InPlaceUpdateSpec;
 use super::merge_into::MatchedAggregator;
 use super::merge_into::MatchedAggregatorConfig;
+use super::merge_into::PartialPatch;
+use super::merge_into::PartialUpdateMode;
 use super::merge_into::PatchSpec;
 use super::merge_into::PatcherShared;
 use super::merge_into::TransformBlockPatcher;
@@ -168,8 +172,51 @@ impl FuseTable {
             .iter()
             .map(|field| DataType::from(field.data_type()))
             .collect::<Vec<_>>();
+        let stored_schema = block_builder.source_schema.clone();
+        let mut stream_columns = Vec::new();
+        if self.change_tracking_enabled() {
+            for column in self.stream_columns() {
+                stream_columns.push(stored_schema.index_of(column.column_name())?);
+            }
+        }
+        let partial = match spec.partial_update {
+            Some(mode) => {
+                let patch_spec = PatchSpec::try_create(spec, &stored_types, func_ctx.clone())?;
+                let mut columns = match mode {
+                    PartialUpdateMode::ColumnGroup => patch_spec.columns(),
+                    PartialUpdateMode::DualWrite => (0..stored_schema.num_fields()).collect(),
+                };
+                columns.extend(stream_columns.iter().copied());
+                let leaf_columns = |read: bool| {
+                    (0..stored_schema.num_fields())
+                        .filter(|position| columns.contains(position) == read)
+                        .flat_map(|position| stored_schema.field(position).leaf_column_ids())
+                        .collect::<HashSet<_>>()
+                };
+                let (leaf_columns, unread_columns) = (leaf_columns(true), leaf_columns(false));
+                let mut group_builder = block_builder.clone();
+                group_builder.cluster_stats_gen = ClusterStatsGenerator::default();
+                Some(PartialPatch {
+                    mode,
+                    columns,
+                    leaf_columns,
+                    unread_columns: (!unread_columns.is_empty()).then_some(unread_columns),
+                    groups: ColumnGroupWriter {
+                        table: self.clone(),
+                        builder: group_builder,
+                    },
+                })
+            }
+            None => None,
+        };
         let config = MatchedAggregatorConfig::try_create(self, block_builder)?;
-        let shared = PatcherShared::create(config, segment_locations, num_patchers);
+        let shared = PatcherShared::create(
+            config,
+            segment_locations,
+            num_patchers,
+            stream_columns,
+            partial,
+        );
         (0..num_patchers)
             .map(|_| {
                 let spec = PatchSpec::try_create(spec, &stored_types, func_ctx.clone())?;

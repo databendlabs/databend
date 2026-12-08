@@ -72,7 +72,7 @@ use crate::operations::read_block;
 pub(crate) struct AggregationContext {
     pub(crate) write_settings: WriteSettings,
     pub(crate) read_settings: ReadSettings,
-    block_builder: BlockBuilder,
+    pub(crate) block_builder: BlockBuilder,
     pub(crate) block_reader: Arc<BlockReader>,
     pub(crate) stream_ctx: Option<StreamContext>,
 }

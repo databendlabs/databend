@@ -77,6 +77,22 @@ pub struct InPlaceUpdateSpec {
     /// The positions in the stored block of the cluster key columns in `update_columns` or
     /// `computed_columns`. See [`PatchedBlock::cluster_key_changed`].
     pub cluster_key_positions: Vec<usize>,
+    /// Set for a table that takes partial updates, when no clause deletes rows: how the
+    /// patched blocks whose changed columns are only some of the columns are written.
+    pub partial_update: Option<PartialUpdateMode>,
+}
+
+/// How a mutation that updates the matched rows in place writes a patched block of a table
+/// that takes partial updates, when the block keeps its cluster key values and some of its
+/// columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PartialUpdateMode {
+    /// The changed columns, as a column group file of the stored block. Only the columns the
+    /// clauses read or write are read.
+    ColumnGroup,
+    /// The block whole, which older binaries read, and its changed columns also as a column
+    /// group file, which this binary reads. See `enable_partial_update_dual_write`.
+    DualWrite,
 }
 
 const UNTOUCHED: u8 = 0;
@@ -231,6 +247,18 @@ impl PatchSpec {
             cluster_key_positions: spec.cluster_key_positions.clone(),
             func_ctx,
         })
+    }
+
+    /// The positions in the stored block of the columns the patch reads or writes.
+    pub(crate) fn columns(&self) -> BTreeSet<usize> {
+        let mut positions = BTreeSet::new();
+        positions.extend(self.target_columns.iter().map(|(position, _)| *position));
+        positions.extend(self.update_columns.iter().map(|(_, position, _)| *position));
+        for (position, expr, _) in &self.computed_columns {
+            positions.insert(*position);
+            positions.extend(expr.column_refs().into_keys());
+        }
+        positions
     }
 }
 
@@ -679,6 +707,7 @@ mod tests {
             computed_columns,
             any_columns: None,
             cluster_key_positions,
+            partial_update: None,
         };
         PatchSpec::try_create(
             &spec,
@@ -771,6 +800,7 @@ mod tests {
             computed_columns: vec![],
             any_columns: None,
             cluster_key_positions: vec![],
+            partial_update: None,
         };
         let set_nothing = PatchSpec::try_create(
             &set_nothing,
@@ -839,6 +869,7 @@ mod tests {
             computed_columns: vec![],
             any_columns: Some(vec![1, 2]),
             cluster_key_positions: vec![],
+            partial_update: None,
         };
         let types = vec![int32(), nullable_int32.clone(), nullable_int32.clone()];
         let spec = PatchSpec::try_create(&spec, &types, FunctionContext::default()).unwrap();
@@ -941,6 +972,7 @@ mod tests {
             computed_columns: vec![],
             any_columns: None,
             cluster_key_positions: vec![],
+            partial_update: None,
         };
         PatchSpec::try_create(&spec, &[int32(), int32()], FunctionContext::default()).unwrap()
     }
@@ -1054,6 +1086,20 @@ mod tests {
                 "b = {value}"
             );
         }
+    }
+
+    #[test]
+    fn test_patch_spec_columns() {
+        // b is assigned and read; c = a + b reads a.
+        let c = check_cast(
+            function("plus", vec![column(0, int32()), column(1, int32())]),
+            &int32(),
+        );
+        assert_eq!(spec(vec![]).columns(), BTreeSet::from([1]));
+        assert_eq!(
+            spec(vec![(2, c.as_remote_expr())]).columns(),
+            BTreeSet::from([0, 1, 2])
+        );
     }
 
     #[test]

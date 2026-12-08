@@ -14,6 +14,7 @@
 
 use databend_common_ast::ast::FormatTreeNode;
 use databend_common_exception::Result;
+use databend_common_storages_fuse::operations::PartialUpdateMode;
 
 use crate::physical_plans::IPhysicalPlan;
 use crate::physical_plans::MutationInPlace;
@@ -43,6 +44,15 @@ impl<'a> PhysicalFormat for MutationInPlaceFormatter<'a> {
             "target table: {}",
             table_entry.qualified_name()
         ))];
+        match self.inner.spec.partial_update {
+            Some(PartialUpdateMode::ColumnGroup) => node_children.push(FormatTreeNode::new(
+                "partial update: column group".to_string(),
+            )),
+            Some(PartialUpdateMode::DualWrite) => node_children.push(FormatTreeNode::new(
+                "partial update: dual write".to_string(),
+            )),
+            None => {}
+        }
 
         let input_formatter = self.inner.input.formatter()?;
         node_children.push(input_formatter.dispatch(ctx)?);

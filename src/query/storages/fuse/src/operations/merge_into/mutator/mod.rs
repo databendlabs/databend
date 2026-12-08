@@ -23,6 +23,7 @@ mod update_by_expr_mutator;
 mod utils;
 pub(crate) use block_patch::BlockPatch;
 pub use block_patch::InPlaceUpdateSpec;
+pub use block_patch::PartialUpdateMode;
 pub(crate) use block_patch::PatchSpec;
 pub(crate) use block_patch::PatchedBlock;
 pub(crate) use block_patch::split_runs;

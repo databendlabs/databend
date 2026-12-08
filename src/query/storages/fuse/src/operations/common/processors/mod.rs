@@ -46,6 +46,8 @@ pub use transform_partition_by::TransformPartitionBy;
 pub use transform_reaggregate_aggregate_state::TransformReaggregateAggregateStateBlock;
 pub use transform_reaggregate_aggregate_state::add_aggregate_state_reaggregate_transform;
 pub use transform_serialize_block::TransformSerializeBlock;
+pub(crate) use transform_serialize_block::column_group_builder_of_columns;
+pub(crate) use transform_serialize_block::rewritten_column_group;
 pub use transform_serialize_segment::TransformSerializeSegment;
 pub use transform_serialize_segment::new_serialize_segment_processor;
 pub use transform_vector_cluster::TransformVectorCluster;
