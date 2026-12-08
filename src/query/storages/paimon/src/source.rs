@@ -136,7 +136,12 @@ impl PaimonTableSource {
             }
             let catalog = self.catalog.as_ref().expect("paimon catalog must exist");
             TABLE_LOAD_COUNT.fetch_add(1, Ordering::SeqCst);
-            let loaded = load_table(catalog.as_ref(), &self.descriptor.identifier).await?;
+            let loaded = load_table(
+                catalog.as_ref(),
+                &self.catalog_options,
+                &self.descriptor.identifier,
+            )
+            .await?;
             self.readable_table = Some(paimon::Table::new(
                 loaded.file_io().clone(),
                 loaded.identifier().clone(),

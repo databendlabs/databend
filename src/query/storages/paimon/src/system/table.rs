@@ -292,7 +292,12 @@ impl AsyncSource for PaimonSystemSource {
         self.finished = true;
 
         let catalog = create_catalog(&self.catalog_options).await?;
-        let loaded = load_table(catalog.as_ref(), &self.catalog_identifier).await?;
+        let loaded = load_table(
+            catalog.as_ref(),
+            &self.catalog_options,
+            &self.catalog_identifier,
+        )
+        .await?;
         let table = paimon::Table::new(
             loaded.file_io().clone(),
             self.descriptor.identifier.clone(),

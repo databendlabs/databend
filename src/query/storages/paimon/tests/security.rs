@@ -14,8 +14,11 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use common::TestWarehouse;
 use common::catalog_info;
+use common::catalog_info_with_options;
 use common::catalog_info_with_secret;
 use common::databend_table_with_catalog;
 use common::filesystem_catalog;
@@ -125,6 +128,68 @@ fn test_local_warehouse_fails_on_use_without_allow_insecure() {
         .err()
         .expect("rejected");
     assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
+
+    GlobalInstance::drop_testing(&thread_name);
+}
+
+/// Serves `GET /v1/config` of a Paimon REST catalog with `defaults`.
+fn rest_config_server(defaults: serde_json::Value) -> String {
+    use std::io::Read;
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let body = serde_json::json!({ "defaults": defaults }).to_string();
+    databend_common_base::runtime::Thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+// `try_create` blocks on the catalog server in place, which needs a
+// multi-thread runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_rest_server_defaults_fail_on_use_without_allow_insecure() {
+    let thread_name = std::thread::current().name().unwrap().to_string();
+    GlobalInstance::init_testing(&thread_name);
+    StorageSecurityRegistry::init(false);
+
+    let uri = rest_config_server(serde_json::json!({ "s3.endpoint": "http://127.0.0.1:9000" }));
+    let options = HashMap::from(
+        [
+            ("metastore", "rest"),
+            ("uri", uri.as_str()),
+            ("warehouse", "w"),
+            ("token.provider", "bear"),
+            ("token", "t"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string())),
+    );
+    // Building the catalog succeeds, so listing catalogs keeps working.
+    let catalog = PaimonCatalog::try_create(catalog_info_with_options(options)).expect("catalog");
+    let err = catalog.paimon_catalog().err().expect("rejected");
+    assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
+    assert!(
+        err.message().starts_with(
+            "paimon catalog `paimon_test`: paimon catalog server defaults: insecure storage paimon option `s3.endpoint` over http"
+        ),
+        "{err}"
+    );
 
     GlobalInstance::drop_testing(&thread_name);
 }

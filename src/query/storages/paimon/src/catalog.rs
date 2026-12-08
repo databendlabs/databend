@@ -153,18 +153,24 @@ impl PaimonCatalog {
                 ));
             }
         };
-        let ctl = match ensure_secure_catalog_options(
+        // Policy errors are returned on use; others, such as an unreachable
+        // REST catalog server, fail here as before.
+        let created = match ensure_secure_catalog_options(
             &options,
             StorageSecurityRegistry::allow_insecure(),
         ) {
-            Ok(()) => Ok(databend_common_base::runtime::block_on(create_catalog(
-                &options,
-            ))?),
-            Err(err) => Err(ErrorCode::StorageInsecure(format!(
-                "paimon catalog `{}`: {}",
-                info.name_ident.catalog_name,
-                err.message()
-            ))),
+            Ok(()) => databend_common_base::runtime::block_on(create_catalog(&options)),
+            Err(err) => Err(err),
+        };
+        let ctl = match created {
+            Err(err) if err.code() == ErrorCode::STORAGE_INSECURE => {
+                Err(ErrorCode::StorageInsecure(format!(
+                    "paimon catalog `{}`: {}",
+                    info.name_ident.catalog_name,
+                    err.message()
+                )))
+            }
+            res => Ok(res?),
         };
         Ok(Self {
             info,

@@ -244,6 +244,7 @@ impl PaimonTable {
             databend_common_base::runtime::block_on(create_catalog(&self.catalog_options))?;
         let loaded = databend_common_base::runtime::block_on(load_table(
             catalog.as_ref(),
+            &self.catalog_options,
             &self.descriptor.identifier,
         ))?;
         Ok(paimon::Table::new(

@@ -95,7 +95,12 @@ impl Database for PaimonDatabase {
             }
         };
         let identifier = Identifier::new(self.database_name.clone(), base.clone());
-        let paimon_table = load_table(&*self.catalog.paimon_catalog()?, &identifier).await?;
+        let paimon_table = load_table(
+            &*self.catalog.paimon_catalog()?,
+            self.catalog.catalog_options(),
+            &identifier,
+        )
+        .await?;
         if let Some(kind) = kind {
             let paimon_table = match branch {
                 Some(branch) => resolve_branch_table(&paimon_table, &base, &branch).await?,

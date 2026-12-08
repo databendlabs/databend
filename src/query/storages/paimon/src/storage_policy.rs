@@ -30,6 +30,7 @@ use paimon::CatalogFactory;
 use paimon::CatalogOptions;
 use paimon::catalog::Catalog;
 use paimon::catalog::Identifier;
+use paimon::catalog::RESTCatalog;
 
 use crate::error::map_paimon_result;
 use crate::table::options_from_map;
@@ -47,24 +48,98 @@ const ECS_METADATA_URL: &str = "http://100.100.100.200/latest/meta-data/Ram/secu
 /// Endpoint options other than the S3 ones.
 const ENDPOINT_OPTIONS: [&str; 2] = ["fs.oss.endpoint", "dlf.oss-endpoint"];
 
-/// Creates a Paimon catalog after checking its options.
+/// Creates a Paimon catalog after checking its options. A REST catalog also
+/// takes default options from the catalog server; they are checked before the
+/// catalog is used.
 pub(crate) async fn create_catalog(options: &HashMap<String, String>) -> Result<Arc<dyn Catalog>> {
-    ensure_secure_catalog_options(options, StorageSecurityRegistry::allow_insecure())?;
-    map_paimon_result(CatalogFactory::create(options_from_map(options)?).await)
+    create_catalog_with(options, StorageSecurityRegistry::allow_insecure()).await
+}
+
+async fn create_catalog_with(
+    options: &HashMap<String, String>,
+    allow_insecure: bool,
+) -> Result<Arc<dyn Catalog>> {
+    ensure_secure_catalog_options(options, allow_insecure)?;
+    let paimon_options = options_from_map(options)?;
+    if paimon_options
+        .get(CatalogOptions::METASTORE)
+        .map(String::as_str)
+        != Some("rest")
+    {
+        return map_paimon_result(CatalogFactory::create(paimon_options).await);
+    }
+    // What `CatalogFactory` does for `metastore=rest`. The catalog merges the
+    // server's defaults into the options, and builds table file IO from them.
+    let catalog = map_paimon_result(RESTCatalog::new(paimon_options, true).await)?;
+    ensure_secure_catalog_options(catalog.options().to_map(), allow_insecure).map_err(|err| {
+        ErrorCode::StorageInsecure(format!("paimon catalog server defaults: {}", err.message()))
+    })?;
+    Ok(Arc::new(catalog))
 }
 
 /// Loads a table and checks the location the catalog gives it.
+/// `options` are the catalog options.
 pub(crate) async fn load_table(
     catalog: &dyn Catalog,
+    options: &HashMap<String, String>,
     identifier: &Identifier,
 ) -> Result<paimon::Table> {
     let table = map_paimon_result(catalog.get_table(identifier).await)?;
-    ensure_secure_location(
-        "paimon table location scheme",
+    ensure_secure_table_location(
         table.location(),
+        options,
         StorageSecurityRegistry::allow_insecure(),
     )?;
     Ok(table)
+}
+
+/// Checks the location the catalog gives a table.
+///
+/// The file IO of a REST catalog table takes options from the server: the
+/// catalog defaults and, with data tokens, a token for each table. So a REST
+/// catalog table on S3 needs S3 credentials in the catalog options; without
+/// them, OpenDAL loads the node's default credentials for an endpoint that the
+/// server may name.
+fn ensure_secure_table_location(
+    location: &str,
+    options: &HashMap<String, String>,
+    allow_insecure: bool,
+) -> Result<()> {
+    if allow_insecure {
+        return Ok(());
+    }
+    ensure_secure_location("paimon table location scheme", location, false)?;
+    let options = trim_keys(options);
+    let get = |key: &str| options.get(key).copied().filter(|v| !v.trim().is_empty());
+    let on_s3 = url::Url::parse(location)
+        .is_ok_and(|url| ["s3", "s3a"].contains(&url.scheme().to_ascii_lowercase().as_str()));
+    if get(CatalogOptions::METASTORE) == Some("rest") && on_s3 && !has_s3_credentials(&get) {
+        return Err(ErrorCode::StorageInsecure(format!(
+            "paimon table location `{location}` of a REST catalog without explicit credentials is not allowed, set the S3 credentials in the catalog options or set storage.allow_insecure to enable it"
+        )));
+    }
+    Ok(())
+}
+
+/// Option keys may still carry the quotes of the SQL identifiers.
+fn trim_keys(options: &HashMap<String, String>) -> HashMap<&str, &str> {
+    options
+        .iter()
+        .map(|(k, v)| (k.trim_matches('"'), v.as_str()))
+        .collect()
+}
+
+/// Whether the options carry an S3 access key and secret key, under any of
+/// the prefixes paimon-rust reads.
+fn has_s3_credentials<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> bool {
+    let any = |names: &[&str]| {
+        S3_PREFIXES.iter().any(|prefix| {
+            names
+                .iter()
+                .any(|name| get(&format!("{prefix}{name}")).is_some())
+        })
+    };
+    any(&["access-key", "access.key"]) && any(&["secret-key", "secret.key"])
 }
 
 /// Rejects catalog options with storage that is not allowed for external
@@ -77,10 +152,7 @@ pub(crate) fn ensure_secure_catalog_options(
     if allow_insecure {
         return Ok(());
     }
-    let options: HashMap<&str, &str> = options
-        .iter()
-        .map(|(k, v)| (k.trim_matches('"'), v.as_str()))
-        .collect();
+    let options = trim_keys(options);
     let get = |key: &str| options.get(key).copied().filter(|v| !v.trim().is_empty());
 
     if get(CatalogOptions::METASTORE) == Some("rest") {
@@ -100,14 +172,7 @@ pub(crate) fn ensure_secure_catalog_options(
 
     // paimon-rust reads S3 credentials only from the options; without them,
     // OpenDAL loads the node's default credentials.
-    let any = |names: &[&str]| {
-        S3_PREFIXES.iter().any(|prefix| {
-            names
-                .iter()
-                .any(|name| get(&format!("{prefix}{name}")).is_some())
-        })
-    };
-    let explicit = any(&["access-key", "access.key"]) && any(&["secret-key", "secret.key"]);
+    let explicit = has_s3_credentials(&get);
     for prefix in S3_PREFIXES {
         let key = format!("{prefix}endpoint");
         if let Some(value) = get(&key) {
@@ -242,7 +307,7 @@ mod tests {
             );
             let region = format!("{prefix}region");
             assert_rejected(
-                &[S3_WAREHOUSE, (&region, "evil.com/")],
+                &[S3_WAREHOUSE, (&region, "example.com/")],
                 &format!("paimon option `{region}`"),
             );
         }
@@ -323,6 +388,135 @@ mod tests {
             ("token.provider", "dlf"),
             ("uri", "https://dlf.example.com"),
         ])
+        .unwrap();
+    }
+
+    fn options(kvs: &[(&str, &str)]) -> HashMap<String, String> {
+        kvs.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn rest_table_on_s3_needs_explicit_credentials() {
+        let rest = [("metastore", "rest"), ("warehouse", "w")];
+        for location in ["s3://bucket/db/t", "S3A://bucket/db/t"] {
+            let err = ensure_secure_table_location(location, &options(&rest), false).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{location}");
+            assert!(
+                err.message().contains(&format!(
+                    "paimon table location `{location}` of a REST catalog without explicit credentials"
+                )),
+                "{err}"
+            );
+            ensure_secure_table_location(location, &options(&rest), true).unwrap();
+
+            let mut kvs = rest.to_vec();
+            kvs.extend_from_slice(&[("\"s3.access-key\"", "ak"), ("fs.s3a.secret.key", "sk")]);
+            ensure_secure_table_location(location, &options(&kvs), false).unwrap();
+            let mut kvs = rest.to_vec();
+            kvs.push(("s3.access-key", "ak"));
+            ensure_secure_table_location(location, &options(&kvs), false).unwrap_err();
+
+            // Filesystem catalogs build table file IO from the catalog
+            // options alone, which are checked when the catalog is created.
+            ensure_secure_table_location(
+                location,
+                &options(&[("warehouse", "s3://bucket/w")]),
+                false,
+            )
+            .unwrap();
+        }
+        // paimon-rust's OSS file IO always takes keys from the options.
+        ensure_secure_table_location("oss://bucket/db/t", &options(&rest), false).unwrap();
+        let err =
+            ensure_secure_table_location("file:///tmp/db/t", &options(&rest), false).unwrap_err();
+        assert!(
+            err.message()
+                .contains("insecure storage paimon table location scheme `file`"),
+            "{err}"
+        );
+    }
+
+    /// Serves `GET /v1/config` of a Paimon REST catalog with `defaults`.
+    fn rest_config_server(defaults: serde_json::Value) -> String {
+        use std::io::Read;
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::json!({ "defaults": defaults }).to_string();
+        databend_common_base::runtime::Thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn create_rest_catalog(defaults: serde_json::Value) -> Result<Arc<dyn Catalog>> {
+        let uri = rest_config_server(defaults);
+        let options = options(&[
+            ("metastore", "rest"),
+            ("uri", &uri),
+            ("warehouse", "w"),
+            ("token.provider", "bear"),
+            ("token", "t"),
+        ]);
+        create_catalog_with(&options, false).await
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_server_defaults_are_checked() {
+        for (defaults, what) in [
+            (
+                serde_json::json!({ "s3.endpoint": "http://127.0.0.1:9000" }),
+                "paimon option `s3.endpoint` over http",
+            ),
+            (
+                serde_json::json!({ "fs.s3a.endpoint": "https://s3.example.com" }),
+                "paimon option `fs.s3a.endpoint` `https://s3.example.com` without explicit credentials",
+            ),
+            (
+                serde_json::json!({ "s3.region": "example.com/" }),
+                "paimon option `s3.region`",
+            ),
+            (
+                serde_json::json!({ "dlf.token-loader": "ecs" }),
+                "paimon option `uri` over http",
+            ),
+        ] {
+            let err = match create_rest_catalog(defaults).await {
+                Ok(_) => panic!("{what}: created"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{what}: {err}");
+            assert!(
+                err.message()
+                    .starts_with("paimon catalog server defaults: "),
+                "{what}: {err}"
+            );
+            assert!(err.message().contains(what), "{what}: {err}");
+        }
+
+        create_rest_catalog(serde_json::json!({
+            "prefix": "p",
+            "s3.endpoint": "https://s3.us-east-1.amazonaws.com",
+        }))
+        .await
         .unwrap();
     }
 }
