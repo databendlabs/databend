@@ -35,6 +35,7 @@ mod purge_drop;
 mod read_plan;
 mod replace_into;
 mod scan_progress;
+mod snapshot_column_names;
 mod snapshot_hint;
 mod table_analyze;
 mod truncate;

@@ -71,6 +71,8 @@ use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
+use crate::physical_plans::physical_table_scan::base_table_field_index;
+use crate::physical_plans::physical_table_scan::check_field_column_id;
 use crate::pipelines::PipelineBuilder;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextSettings;
@@ -339,9 +341,11 @@ impl PhysicalPlanBuilder {
                     });
                     field_index
                 }
-                ColumnEntry::BaseTableColumn(BaseTableColumn { column_name, .. }) => {
-                    table_schema.index_of(column_name)?
-                }
+                ColumnEntry::BaseTableColumn(BaseTableColumn {
+                    column_name,
+                    column_id,
+                    ..
+                }) => base_table_field_index(&table_schema, column_name, *column_id)?,
                 _ => symbol.as_field_index(),
             };
             read_partition_fields.insert(field_index);
@@ -368,6 +372,13 @@ impl PhysicalPlanBuilder {
             let column = metadata.column(*column_index);
             // Ignore virtual computed columns.
             if let Ok(column_id) = mutation_source.schema.index_of(&column.name()) {
+                if let ColumnEntry::BaseTableColumn(BaseTableColumn {
+                    column_id: bound_id,
+                    ..
+                }) = column
+                {
+                    check_field_column_id(&mutation_source.schema, column_id, *bound_id)?;
+                }
                 // A partial UPDATE reads the columns it reads or writes, and the columns of the
                 // filters, which for a field of a tuple is the whole tuple.
                 if partial_update

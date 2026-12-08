@@ -260,7 +260,7 @@ impl PhysicalPlanBuilder {
             }
 
             let mut has_inner_column = false;
-            let fetched_fields = lazy_columns
+            let fetched_fields: Vec<DataField> = lazy_columns
                 .iter()
                 .map(|index| {
                     let col = metadata.column(*index);
@@ -291,7 +291,8 @@ impl PhysicalPlanBuilder {
                 has_inner_column,
                 true,
                 true,
-            );
+            )?;
+            RowFetch::check_fetched_fields(&table_schema, &cols_to_fetch, &fetched_fields, false)?;
 
             let row_id_col_offset =
                 row_id_col_offsets

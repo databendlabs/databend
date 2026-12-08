@@ -47,6 +47,14 @@ select a, b, change$action from t_changes_lazy changes(information => default) a
 statement ok
 unset max_threads;
 
+# Stream columns are not part of the table schema the rows are fetched from by row id,
+# so ORDER BY ... LIMIT reads them in place.
+query IT
+select _origin_version, b from t_changes_lazy order by a limit 2;
+----
+NULL x
+NULL b1
+
 statement ok
 unset variable t_changes_lazy_start;
 

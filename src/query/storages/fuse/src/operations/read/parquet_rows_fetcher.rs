@@ -352,6 +352,7 @@ impl ParquetRowsFetcher {
     }
 
     fn build_metadata(&self, block_meta: &BlockMeta) -> Result<RowsFetchMetadataImpl> {
+        check_block_row_count(block_meta)?;
         let part_info = FuseTable::projection_part(
             block_meta,
             &None,
@@ -404,8 +405,19 @@ impl ParquetRowsFetcher {
     }
 }
 
-/// Checks the row offsets of a row fetch against the rows of the block they are taken from:
-/// [`DataBlock::take`] does not check them.
+/// A block that a row id points to holds at least that row. The row size estimate of
+/// [`ParquetRowsFetcher::build_metadata`] divides by the row count of the block.
+fn check_block_row_count(block_meta: &BlockMeta) -> Result<()> {
+    if block_meta.row_count == 0 {
+        return Err(ErrorCode::Internal(format!(
+            "RowID is invalid, block {} has no rows",
+            block_meta.location.0
+        )));
+    }
+    Ok(())
+}
+
+/// Validates the row offsets against the block before taking rows.
 fn check_take_indices(block: &DataBlock, take_indices: &[u32], location: &str) -> Result<()> {
     let num_rows = block.num_rows();
     match take_indices.iter().find(|idx| **idx as usize >= num_rows) {
@@ -489,6 +501,36 @@ mod tests {
         assert!(check_take_indices(&block, &[0, 2, 1], "b").is_ok());
         let err = check_take_indices(&block, &[0, 3], "b").unwrap_err();
         assert!(err.message().contains("row idx 3"), "{err}");
+    }
+
+    #[test]
+    fn test_check_block_row_count() {
+        let block_meta = |row_count| {
+            BlockMeta::new(
+                row_count,
+                0,
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                ("b".to_string(), 0),
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Compression::Lz4Raw,
+                None,
+            )
+        };
+        assert!(check_block_row_count(&block_meta(3)).is_ok());
+        let err = check_block_row_count(&block_meta(0)).unwrap_err();
+        assert!(err.message().contains("has no rows"), "{err}");
     }
 
     #[tokio::test]
