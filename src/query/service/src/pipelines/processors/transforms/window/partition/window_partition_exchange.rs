@@ -25,6 +25,7 @@ use super::WindowPartitionMeta;
 pub struct WindowPartitionExchange {
     hash_keys: Vec<usize>,
     num_partitions: usize,
+    include_hashes: bool,
 }
 
 impl WindowPartitionExchange {
@@ -32,6 +33,18 @@ impl WindowPartitionExchange {
         Arc::new(WindowPartitionExchange {
             hash_keys,
             num_partitions,
+            include_hashes: false,
+        })
+    }
+
+    pub fn create_with_hashes(
+        hash_keys: Vec<usize>,
+        num_partitions: usize,
+    ) -> Arc<WindowPartitionExchange> {
+        Arc::new(WindowPartitionExchange {
+            hash_keys,
+            num_partitions,
+            include_hashes: true,
         })
     }
 }
@@ -39,6 +52,13 @@ impl WindowPartitionExchange {
 impl Exchange for WindowPartitionExchange {
     const NAME: &'static str = "Window";
     fn partition(&self, data_block: DataBlock, n: usize) -> Result<Vec<DataBlock>> {
+        // Single-partition, single-processor passthrough: skip hashing and scatter completely.
+        if self.num_partitions == 1 && n == 1 {
+            return Ok(vec![DataBlock::empty_with_meta(
+                WindowPartitionMeta::create(vec![(0, data_block)]),
+            )]);
+        }
+
         let num_rows = data_block.num_rows();
 
         // Extract the columns used for hash computation.
@@ -59,6 +79,24 @@ impl Exchange for WindowPartitionExchange {
         let mut output_data_blocks = vec![vec![]; n];
         for (partition_id, data_block) in scatter_blocks.into_iter().enumerate() {
             output_data_blocks[partition_id % n].push((partition_id, data_block));
+        }
+
+        if self.include_hashes {
+            let mut scattered_hashes: Vec<Vec<u64>> =
+                (0..self.num_partitions).map(|_| Vec::new()).collect();
+            for (&hash, &part_idx) in hashes.iter().zip(indices.iter()) {
+                scattered_hashes[part_idx as usize].push(hash);
+            }
+            let mut output_hashes = vec![vec![]; n];
+            for (partition_id, part_hashes) in scattered_hashes.into_iter().enumerate() {
+                output_hashes[partition_id % n].push(part_hashes);
+            }
+            return Ok(output_data_blocks
+                .into_iter()
+                .zip(output_hashes)
+                .map(|(blocks, hashes)| WindowPartitionMeta::create_with_hashes(blocks, hashes))
+                .map(DataBlock::empty_with_meta)
+                .collect());
         }
 
         // Union data blocks for each processor.

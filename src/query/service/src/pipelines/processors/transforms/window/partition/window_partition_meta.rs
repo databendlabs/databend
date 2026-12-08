@@ -23,11 +23,26 @@ use databend_common_expression::local_block_meta_serde;
 pub struct WindowPartitionMeta {
     // Each element in `partitioned_data` is (partition_id, data_block).
     pub partitioned_data: Vec<(usize, DataBlock)>,
+    // Optional precomputed partition-key hashes aligned 1:1 with `partitioned_data`.
+    pub partitioned_hashes: Option<Vec<Vec<u64>>>,
 }
 
 impl WindowPartitionMeta {
     pub fn create(partitioned_data: Vec<(usize, DataBlock)>) -> BlockMetaInfoPtr {
-        Box::new(WindowPartitionMeta { partitioned_data })
+        Box::new(WindowPartitionMeta {
+            partitioned_data,
+            partitioned_hashes: None,
+        })
+    }
+
+    pub fn create_with_hashes(
+        partitioned_data: Vec<(usize, DataBlock)>,
+        partitioned_hashes: Vec<Vec<u64>>,
+    ) -> BlockMetaInfoPtr {
+        Box::new(WindowPartitionMeta {
+            partitioned_data,
+            partitioned_hashes: Some(partitioned_hashes),
+        })
     }
 }
 

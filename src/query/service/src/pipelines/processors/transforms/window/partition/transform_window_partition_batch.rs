@@ -25,6 +25,9 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 
+use super::window_top1_compare::filter_non_partition_order_by;
+use super::window_top1_compare::hash_top1_rows;
+use super::window_top1_compare::hash_top1_truncate;
 use crate::physical_plans::WindowPartitionTopNFunc;
 
 /// A block is small when, scattered into the window partitions, each piece
@@ -134,6 +137,7 @@ struct PartitionTopN {
     top: usize,
     func: WindowPartitionTopNFunc,
     sort_desc: Box<[SortColumnDescription]>,
+    top1_order_by: Box<[SortColumnDescription]>,
 }
 
 impl PartitionTopN {
@@ -144,6 +148,7 @@ impl PartitionTopN {
         func: WindowPartitionTopNFunc,
     ) -> PartitionTopN {
         assert!(top > 0);
+        let top1_order_by = filter_non_partition_order_by(&partition_indices, &order_by).into();
         // The first sort column is the hash of the partition keys, which is
         // not a column of the block, so its offset is not used.
         let sort_desc = std::iter::once(0)
@@ -162,12 +167,21 @@ impl PartitionTopN {
             top,
             func,
             sort_desc,
+            top1_order_by,
         }
+    }
+
+    #[inline]
+    fn is_row_number_top1(&self) -> bool {
+        self.top == 1 && matches!(self.func, WindowPartitionTopNFunc::RowNumber)
     }
 
     /// Keeps the rows of `block` returned by `top_n_rows`, and returns
     /// `block` itself when it keeps all of them.
     fn truncate(&self, block: DataBlock) -> Result<DataBlock> {
+        if self.is_row_number_top1() {
+            return hash_top1_truncate(block, &self.partition_indices, &self.top1_order_by);
+        }
         let rows = self.top_n_rows(&block);
         if rows.len() == block.num_rows() {
             return Ok(block);
@@ -188,6 +202,9 @@ impl PartitionTopN {
     /// so grouping them by comparison alone could drop a row that its window
     /// ranks within `top`.
     fn top_n_rows(&self, block: &DataBlock) -> Vec<u32> {
+        if self.is_row_number_top1() {
+            return hash_top1_rows(block, &self.partition_indices, &self.top1_order_by);
+        }
         let rows = block.num_rows();
         let mut sort_compare = SortCompare::with_force_equality(self.sort_desc.to_vec(), rows);
 

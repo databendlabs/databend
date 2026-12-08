@@ -267,7 +267,12 @@ where I: TakeIndex + ?Sized
 
     fn take_binary_types(&mut self, col: &BinaryColumn) -> BinaryColumn {
         let num_rows = self.indices.len();
-        let mut builder = BinaryColumnBuilder::with_capacity(num_rows, 0);
+        let offsets = col.offsets().as_slice();
+        let mut total_bytes = 0usize;
+        for index in self.indices.iter() {
+            total_bytes += (offsets[index + 1] - offsets[index]) as usize;
+        }
+        let mut builder = BinaryColumnBuilder::with_capacity(num_rows, total_bytes);
         for index in self.indices.iter() {
             unsafe {
                 builder.put_slice(col.index_unchecked(index));

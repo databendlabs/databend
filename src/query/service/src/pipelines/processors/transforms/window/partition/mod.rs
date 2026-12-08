@@ -15,12 +15,16 @@
 mod data_processor_strategy;
 mod transform_window_partition_batch;
 mod transform_window_partition_collect;
+mod transform_window_partition_top1_collect;
 mod window_partition_buffer;
 mod window_partition_exchange;
 mod window_partition_meta;
+mod window_top1_compare;
 
 pub use data_processor_strategy::*;
 pub use transform_window_partition_batch::*;
 pub use transform_window_partition_collect::*;
+pub use transform_window_partition_top1_collect::*;
 pub use window_partition_exchange::*;
 pub use window_partition_meta::*;
+pub(crate) use window_top1_compare::has_canonical_partition_hash;

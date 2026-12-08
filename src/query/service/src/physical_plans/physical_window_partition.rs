@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicUsize;
 
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::Result;
+use databend_common_expression::DataSchemaRef;
 use databend_common_expression::SortColumnDescription;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::MemorySettings;
@@ -36,7 +37,9 @@ use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::pipelines::processors::transforms::SortStrategy;
 use crate::pipelines::processors::transforms::TransformWindowPartitionBatch;
 use crate::pipelines::processors::transforms::TransformWindowPartitionCollect;
+use crate::pipelines::processors::transforms::TransformWindowPartitionTop1Collect;
 use crate::pipelines::processors::transforms::WindowPartitionExchange;
+use crate::pipelines::processors::transforms::has_canonical_partition_hash;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WindowPartition {
@@ -95,12 +98,6 @@ impl IPhysicalPlan for WindowPartition {
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         self.input.build_pipeline(builder)?;
 
-        let num_processors = builder.main_pipeline.output_len();
-
-        // Settings.
-        let settings = builder.settings.clone();
-        let num_partitions = builder.settings.get_window_num_partitions()?;
-
         let plan_schema = self.output_schema()?;
 
         let partition_by = self
@@ -122,32 +119,56 @@ impl IPhysicalPlan for WindowPartition {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let top_n = self.top_n.as_ref().filter(|top_n| top_n.top < 10000);
+        let top_n = self
+            .top_n
+            .as_ref()
+            .filter(|top_n| top_n.top < 10000)
+            .map(|top_n| (top_n.top, top_n.func));
+        build_window_partition_pipeline(builder, plan_schema, partition_by, sort_desc, top_n)
+    }
+}
+
+pub(crate) fn build_window_partition_pipeline(
+    builder: &mut PipelineBuilder,
+    plan_schema: DataSchemaRef,
+    partition_by: Vec<usize>,
+    sort_desc: Vec<SortColumnDescription>,
+    top_n: Option<(usize, WindowPartitionTopNFunc)>,
+) -> Result<()> {
+    let num_processors = builder.main_pipeline.output_len();
+    let settings = builder.settings.clone();
+    let num_partitions = builder.settings.get_window_num_partitions()?;
+
+    let use_hash_top1 = top_n.is_some_and(|(top, func)| {
+        top == 1
+            && matches!(func, WindowPartitionTopNFunc::RowNumber)
+            && !partition_by.is_empty()
+            && partition_by
+                .iter()
+                .all(|&offset| has_canonical_partition_hash(plan_schema.field(offset).data_type()))
+    });
+
+    if use_hash_top1 {
         builder.main_pipeline.add_accumulating_transformer(|| {
-            let transform = TransformWindowPartitionBatch::create(num_partitions);
-            match top_n {
-                Some(top_n) => transform.with_top_n(
-                    partition_by.clone(),
-                    sort_desc.clone(),
-                    top_n.top,
-                    top_n.func,
-                ),
-                None => transform,
-            }
+            TransformWindowPartitionBatch::create(num_partitions).with_top_n(
+                partition_by.clone(),
+                sort_desc.clone(),
+                1,
+                WindowPartitionTopNFunc::RowNumber,
+            )
         });
         builder.main_pipeline.exchange(
             num_processors,
-            WindowPartitionExchange::create(partition_by.clone(), num_partitions),
+            WindowPartitionExchange::create_with_hashes(partition_by.clone(), num_partitions),
         )?;
 
         let window_spill_settings = MemorySettings::from_window_settings(&builder.ctx)?;
-
         let processor_id = AtomicUsize::new(0);
-        builder.main_pipeline.add_transform(|input, output| {
+        return builder.main_pipeline.add_transform(|input, output| {
             let strategy =
                 SortStrategy::try_create(&settings, sort_desc.clone(), plan_schema.clone())?;
             Ok(ProcessorPtr::create(Box::new(
-                TransformWindowPartitionCollect::new(
+                TransformWindowPartitionTop1Collect::new(
                     builder.ctx.clone(),
                     input,
                     output,
@@ -155,12 +176,47 @@ impl IPhysicalPlan for WindowPartition {
                     processor_id.fetch_add(1, atomic::Ordering::AcqRel),
                     num_processors,
                     num_partitions,
+                    partition_by.clone(),
+                    sort_desc.clone(),
                     window_spill_settings.clone(),
                     strategy,
                 )?,
             )))
-        })
+        });
     }
+
+    builder.main_pipeline.add_accumulating_transformer(|| {
+        let transform = TransformWindowPartitionBatch::create(num_partitions);
+        match top_n {
+            Some((top, func)) => {
+                transform.with_top_n(partition_by.clone(), sort_desc.clone(), top, func)
+            }
+            None => transform,
+        }
+    });
+    builder.main_pipeline.exchange(
+        num_processors,
+        WindowPartitionExchange::create(partition_by.clone(), num_partitions),
+    )?;
+
+    let window_spill_settings = MemorySettings::from_window_settings(&builder.ctx)?;
+    let processor_id = AtomicUsize::new(0);
+    builder.main_pipeline.add_transform(|input, output| {
+        let strategy = SortStrategy::try_create(&settings, sort_desc.clone(), plan_schema.clone())?;
+        Ok(ProcessorPtr::create(Box::new(
+            TransformWindowPartitionCollect::new(
+                builder.ctx.clone(),
+                input,
+                output,
+                &settings,
+                processor_id.fetch_add(1, atomic::Ordering::AcqRel),
+                num_processors,
+                num_partitions,
+                window_spill_settings.clone(),
+                strategy,
+            )?,
+        )))
+    })
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

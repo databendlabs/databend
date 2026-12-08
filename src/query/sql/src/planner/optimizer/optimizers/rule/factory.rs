@@ -62,6 +62,7 @@ use crate::optimizer::optimizers::rule::RulePushDownSortEvalScalar;
 use crate::optimizer::optimizers::rule::RulePushDownSortFilterScan;
 use crate::optimizer::optimizers::rule::RulePushDownSortScan;
 use crate::optimizer::optimizers::rule::RulePushDownTopNUnionScan;
+use crate::optimizer::optimizers::rule::RulePushDownWindowTopNEvalScalar;
 use crate::optimizer::optimizers::rule::RuleSemiToInnerJoin;
 use crate::optimizer::optimizers::rule::RuleSplitGroupedCountDistinct;
 use crate::optimizer::optimizers::rule::RuleTryApplyMaterializedView;
@@ -122,6 +123,9 @@ impl RuleFactory {
             RuleID::PushDownFilterWindow => Ok(Box::new(RulePushDownFilterWindow::new())),
             RuleID::PushDownFilterWindowTopN => {
                 Ok(Box::new(RulePushDownFilterWindowTopN::new(ctx)))
+            }
+            RuleID::PushDownWindowTopNEvalScalar => {
+                Ok(Box::new(RulePushDownWindowTopNEvalScalar::new()))
             }
             RuleID::EliminateFilter => Ok(Box::new(RuleEliminateFilter::new(metadata))),
             RuleID::MergeEvalScalar => Ok(Box::new(RuleMergeEvalScalar::new())),

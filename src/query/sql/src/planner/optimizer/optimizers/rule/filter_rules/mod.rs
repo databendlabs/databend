@@ -31,6 +31,7 @@ mod rule_push_down_prewhere;
 mod rule_push_down_sort_expression;
 mod rule_push_down_sort_filter_scan;
 mod rule_push_down_sort_scan;
+mod rule_push_down_window_top_n_eval_scalar;
 
 pub use rule_eliminate_filter::RuleEliminateFilter;
 pub use rule_filter_nulls::RuleFilterNulls;
@@ -50,3 +51,4 @@ pub use rule_push_down_prewhere::RulePushDownPrewhere;
 pub use rule_push_down_sort_expression::RulePushDownSortEvalScalar;
 pub use rule_push_down_sort_filter_scan::RulePushDownSortFilterScan;
 pub use rule_push_down_sort_scan::RulePushDownSortScan;
+pub use rule_push_down_window_top_n_eval_scalar::RulePushDownWindowTopNEvalScalar;
