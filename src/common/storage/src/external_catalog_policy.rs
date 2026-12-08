@@ -35,6 +35,8 @@ pub enum CloudService {
     Gcs,
     Oss,
     Azure,
+    /// Microsoft Entra ID, which issues Azure tokens.
+    AzureAuthority,
     /// Alibaba Cloud DLF, the REST catalog service of Paimon.
     Dlf,
 }
@@ -104,6 +106,13 @@ pub fn is_official_endpoint(service: CloudService, endpoint: &str) -> bool {
             .strip_suffix(".aliyuncs.com")
             .is_some_and(|label| !label.contains('.') && label.starts_with("oss-")),
         CloudService::Azure => is_official_azure_endpoint(&host) || is_onelake_host(&host),
+        CloudService::AzureAuthority => matches!(
+            host.as_str(),
+            "login.microsoftonline.com"
+                | "login.microsoftonline.us"
+                | "login.chinacloudapi.cn"
+                | "login.partner.microsoftonline.cn"
+        ),
         CloudService::Dlf => host.strip_suffix(".aliyuncs.com").is_some_and(|rest| {
             let labels: Vec<&str> = rest.split('.').collect();
             labels.len() <= 2 && labels.iter().any(|label| label.starts_with("dlf"))

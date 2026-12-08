@@ -97,7 +97,9 @@ pub(crate) fn ensure_secure_file_io(
             ensure_catalog_https(&option(key), value)?;
         }
     }
-    for key in [S3_REGION, CLIENT_REGION] {
+    // Without an endpoint, the S3 host is built from the region. Databend's
+    // own data file reader also takes the AWS style region keys.
+    for key in [S3_REGION, CLIENT_REGION, "aws_region", "region_name"] {
         if let Some(value) = props.get(key) {
             ensure_catalog_region(&option(key), value)?;
         }
@@ -150,6 +152,15 @@ fn ensure_default_credentials(
             "iceberg location",
             CloudService::Azure,
             location.unwrap_or_default(),
+        )?;
+    }
+    // Without a client secret, the node's workload identity token is sent to
+    // the authority host to get an Azure token.
+    if let Some(value) = endpoint(ADLS_AUTHORITY_HOST).filter(|_| !azure_explicit) {
+        ensure_default_credentials_endpoint(
+            &option(ADLS_AUTHORITY_HOST),
+            CloudService::AzureAuthority,
+            value,
         )?;
     }
     Ok(())
@@ -506,6 +517,24 @@ mod tests {
         ] {
             check("abfss", custom, explicit).unwrap();
         }
+        let authority = "https://login.example.com";
+        assert_rejected(
+            check("abfss", AZURE_TABLE, &[(ADLS_AUTHORITY_HOST, authority)]),
+            "iceberg option `adls.authority-host` `https://login.example.com` without explicit credentials",
+        );
+        check("abfss", AZURE_TABLE, &[
+            (ADLS_AUTHORITY_HOST, authority),
+            (ADLS_CLIENT_ID, "id"),
+            (ADLS_CLIENT_SECRET, "secret"),
+            (ADLS_TENANT_ID, "tenant"),
+        ])
+        .unwrap();
+        check("abfss", AZURE_TABLE, &[(
+            ADLS_AUTHORITY_HOST,
+            "https://login.microsoftonline.com",
+        )])
+        .unwrap();
+
         for official in [
             AZURE_TABLE,
             "wasbs://fs@myaccount.blob.core.chinacloudapi.cn/t",
@@ -517,7 +546,7 @@ mod tests {
 
     #[test]
     fn regions_and_gcs_credentials_are_checked() {
-        for key in [S3_REGION, CLIENT_REGION] {
+        for key in [S3_REGION, CLIENT_REGION, "aws_region", "region_name"] {
             assert_rejected(
                 check("s3", AZURE_TABLE, &[(key, "evil.com/")]),
                 &format!("iceberg option `{key}`"),

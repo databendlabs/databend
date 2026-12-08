@@ -170,6 +170,16 @@ fn test_official_endpoints() {
         ),
         (CloudService::Dlf, "https://dlf.example.com", false),
         (
+            CloudService::AzureAuthority,
+            "https://login.microsoftonline.com/",
+            true,
+        ),
+        (
+            CloudService::AzureAuthority,
+            "https://login.example.com",
+            false,
+        ),
+        (
             CloudService::Dlf,
             "https://123.cn-hangzhou.fc.aliyuncs.com",
             false,
