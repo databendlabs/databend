@@ -883,3 +883,60 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
     .await?;
     Ok(())
 }
+
+/// A multi-table INSERT needs INSERT, and DELETE with OVERWRITE, on every target: those of the
+/// unconditional `INSERT ALL INTO ...` as well as those under WHEN and ELSE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_insert_multi_table_checks_every_target() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup_table(&fixture).await?;
+    fixture
+        .execute_command("CREATE TABLE select_access.allowed(a INT)")
+        .await?;
+    let mut user = UserInfo::new_no_auth("partial", "%");
+    user.grants.grant_privileges(
+        &GrantObject::Table("default".into(), "select_access".into(), "allowed".into()),
+        UserPrivilegeType::Insert.into(),
+    );
+    check_access(
+        user_context(&fixture, user.clone(), None).await?,
+        "INSERT ALL INTO select_access.allowed SELECT 1 AS a",
+    )
+    .await?;
+
+    for sql in [
+        "INSERT ALL INTO select_access.t SELECT 1 AS a",
+        "INSERT OVERWRITE ALL INTO select_access.t SELECT 1 AS a",
+        "INSERT ALL INTO select_access.allowed INTO select_access.t SELECT 1 AS a",
+        "INSERT ALL WHEN a = 1 THEN INTO select_access.allowed INTO select_access.t SELECT 1 AS a",
+        "INSERT FIRST WHEN a = 1 THEN INTO select_access.allowed ELSE INTO select_access.t SELECT 1 AS a",
+    ] {
+        let error = check_access(user_context(&fixture, user.clone(), None).await?, sql)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {error}");
+        assert!(
+            error.message().contains("privilege [Insert]"),
+            "{sql}: {error}"
+        );
+        assert!(
+            error.message().contains("'default'.'select_access'.'t'"),
+            "{sql}: {error}"
+        );
+    }
+
+    let mut user = UserInfo::new_no_auth("inserter", "%");
+    user.grants.grant_privileges(
+        &GrantObject::Table("default".into(), "select_access".into(), "t".into()),
+        UserPrivilegeType::Insert.into(),
+    );
+    let error = check_access(
+        user_context(&fixture, user, None).await?,
+        "INSERT OVERWRITE ALL INTO select_access.t SELECT 1 AS a",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::PERMISSION_DENIED);
+    assert!(error.message().contains("privilege [Delete]"), "{error}");
+    Ok(())
+}

@@ -67,6 +67,8 @@ select * from t20_0012 order by c;
 
 ## insert overwrite, but no delete privilege - expect error
 echo "insert overwrite t20_0012 values(3),(4)" | $TEST_USER_CONNECT
+## same when the source is a stage, which is planned as copy into table
+echo "insert overwrite t20_0012 from @~/t20_0012_overwrite/ file_format = (type = csv)" | $TEST_USER_CONNECT
 
 ## verify
 echo "select * from t20_0012 order by c" | $TEST_USER_CONNECT
