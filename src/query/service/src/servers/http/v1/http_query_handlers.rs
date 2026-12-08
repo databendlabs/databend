@@ -733,7 +733,7 @@ fn log_start_query_error(err: &ErrorCode, sql: &str) {
 
 #[poem::handler]
 #[async_backtrace::framed]
-async fn query_handler(
+pub(crate) async fn query_handler(
     ctx: &HttpQueryContext,
     query_result_format: QueryResultFormat,
     attempt: QueryAttempt,

@@ -122,20 +122,6 @@ impl HttpQueryRequest {
             .map(|s| s.after_failed_start(temp_tables_gone));
         Json(QueryResponse::failed_to_start(session, err))
     }
-
-    pub fn set_settings(&mut self, settings: BTreeMap<String, String>) {
-        match self.session.as_mut() {
-            None => {
-                self.session = Some(HttpSessionConf {
-                    settings: Some(settings),
-                    ..Default::default()
-                });
-            }
-            Some(session) => {
-                session.set_settings(settings);
-            }
-        }
-    }
 }
 
 impl Debug for HttpQueryRequest {
