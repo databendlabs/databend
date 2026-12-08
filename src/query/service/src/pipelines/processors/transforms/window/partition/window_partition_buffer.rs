@@ -37,18 +37,22 @@ use crate::spillers::SpillsDataWriter;
 
 /// Maximum number of row groups per file before rotating to a new file.
 const MAX_ROW_GROUPS_PER_FILE: usize = 2 << 15;
+const MAX_CONCAT_BYTES: usize = 32 * 1024 * 1024;
 
 fn concat_data_blocks(data_blocks: Vec<DataBlock>, target_size: usize) -> Result<Vec<DataBlock>> {
     let mut num_rows = 0;
+    let mut num_bytes = 0;
     let mut result = Vec::new();
     let mut current_blocks = Vec::new();
 
     for data_block in data_blocks.into_iter() {
         num_rows += data_block.num_rows();
+        num_bytes += data_block.memory_size();
         current_blocks.push(data_block);
-        if num_rows >= target_size {
+        if num_rows >= target_size || num_bytes >= MAX_CONCAT_BYTES {
             result.push(DataBlock::concat(&current_blocks)?);
             num_rows = 0;
+            num_bytes = 0;
             current_blocks.clear();
         }
     }
@@ -320,6 +324,14 @@ impl WindowPartitionBuffer {
         })
     }
 
+    pub fn num_partitions(&self) -> usize {
+        self.partitions.len()
+    }
+
+    pub fn check_spill(&mut self) -> bool {
+        self.memory_settings.check_spill()
+    }
+
     pub fn need_spill(&mut self) -> bool {
         self.can_spill && self.memory_settings.check_spill()
     }
@@ -382,6 +394,49 @@ impl WindowPartitionBuffer {
         Ok(())
     }
 
+    pub fn spill_partition_blocks(
+        &mut self,
+        index: usize,
+        blocks: Vec<DataBlock>,
+        strategy: &impl DataProcessorStrategy,
+    ) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let p = &mut self.partitions[index];
+        let spilled_size = p.spilled_size;
+        p.spilled_size += written_size(&blocks);
+        let run = strategy.sort_run(
+            concat_data_blocks(blocks, self.sort_block_size)?,
+            spilled_size,
+        )?;
+        p.spill_blocks(&self.ctx, &self.prefix, self.writer_pool_bytes, run)
+    }
+
+    pub fn restore_partition(
+        &mut self,
+        index: usize,
+        strategy: &impl DataProcessorStrategy,
+    ) -> Result<Option<SortedBlockIterator>> {
+        check_interrupt()?;
+        let p = &mut self.partitions[index];
+        let mut runs = Vec::new();
+        for reader in p.take_readers(&self.ctx)? {
+            runs.extend(reader.open_runs()?);
+        }
+        if let Some(blocks) = p.take_blocks(None)
+            && !blocks.is_empty()
+        {
+            runs.push(strategy.sort_run(
+                concat_data_blocks(blocks, self.sort_block_size)?,
+                p.spilled_size,
+            )?);
+        }
+        (!runs.is_empty())
+            .then(|| strategy.merge_runs(runs))
+            .transpose()
+    }
+
     /// Merge the next non-empty partition: its spilled runs are read page by
     /// page, so the partition is never loaded into memory as a whole.
     #[fastrace::trace(name = "WindowPartitionBuffer::restore")]
@@ -389,23 +444,11 @@ impl WindowPartitionBuffer {
         &mut self,
         strategy: &impl DataProcessorStrategy,
     ) -> Result<Option<SortedBlockIterator>> {
-        for partition in &mut self.partitions[self.next_to_restore..] {
-            check_interrupt()?;
+        while self.next_to_restore < self.partitions.len() {
+            let idx = self.next_to_restore;
             self.next_to_restore += 1;
-
-            let mut runs = Vec::new();
-            for reader in partition.take_readers(&self.ctx)? {
-                runs.extend(reader.open_runs()?);
-            }
-            if let Some(blocks) = partition.take_blocks(None)
-                && !blocks.is_empty()
-            {
-                let blocks = concat_data_blocks(blocks, self.sort_block_size)?;
-                runs.push(strategy.sort_run(blocks, partition.spilled_size)?);
-            }
-
-            if !runs.is_empty() {
-                return Ok(Some(strategy.merge_runs(runs)?));
+            if let Some(merged) = self.restore_partition(idx, strategy)? {
+                return Ok(Some(merged));
             }
         }
         Ok(None)

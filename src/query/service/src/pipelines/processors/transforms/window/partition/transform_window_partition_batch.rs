@@ -25,6 +25,7 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 
+use super::window_top1::hash_top1_kept_indices;
 use crate::physical_plans::WindowPartitionTopNFunc;
 
 /// A block is small when, scattered into the window partitions, each piece
@@ -165,9 +166,21 @@ impl PartitionTopN {
         }
     }
 
+    #[inline]
+    fn row_number_top1_order_by(&self) -> Option<&[SortColumnDescription]> {
+        (self.top == 1 && matches!(self.func, WindowPartitionTopNFunc::RowNumber))
+            .then_some(&self.sort_desc[1 + self.partition_indices.len()..])
+    }
+
     /// Keeps the rows of `block` returned by `top_n_rows`, and returns
     /// `block` itself when it keeps all of them.
     fn truncate(&self, block: DataBlock) -> Result<DataBlock> {
+        if let Some(order_by) = self.row_number_top1_order_by() {
+            return match hash_top1_kept_indices(&block, &self.partition_indices, order_by) {
+                Some(kept) => block.take(kept.as_slice()),
+                None => Ok(block),
+            };
+        }
         let rows = self.top_n_rows(&block);
         if rows.len() == block.num_rows() {
             return Ok(block);
@@ -188,6 +201,10 @@ impl PartitionTopN {
     /// so grouping them by comparison alone could drop a row that its window
     /// ranks within `top`.
     fn top_n_rows(&self, block: &DataBlock) -> Vec<u32> {
+        if let Some(order_by) = self.row_number_top1_order_by() {
+            return hash_top1_kept_indices(block, &self.partition_indices, order_by)
+                .unwrap_or_else(|| (0..block.num_rows() as u32).collect());
+        }
         let rows = block.num_rows();
         let mut sort_compare = SortCompare::with_force_equality(self.sort_desc.to_vec(), rows);
 
