@@ -729,13 +729,7 @@ fn recursive_cte_cached_replay_checks_plan_types() -> anyhow::Result<()> {
                 "expected cached output of another type to be rejected, got {}",
                 pretty_format_blocks(&blocks)?
             ))),
-            Err(err)
-                if err
-                    .message()
-                    .contains("does not match the plan output schema") =>
-            {
-                Ok(())
-            }
+            Err(err) if err.code() == ErrorCode::BAD_DATA_VALUE_TYPE => Ok(()),
             Err(err) => Err(err),
         }
     })?;
