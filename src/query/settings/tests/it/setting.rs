@@ -432,7 +432,7 @@ fn test_join_spilling_partition_bits_range() {
     unsafe { settings.unchecked_apply_changes(&changes) };
     let err = settings.get_join_spilling_partition_bits().unwrap_err();
     assert_eq!(
-        "WrongValueForVariable. Code: 2803, Text = join_spilling_partition_bits: Value 32 is not within the range [0, 16].",
+        "WrongValueForVariable. Code: 2803, Text = join_spilling_partition_bits: Value 32 is not within the range [0, 16]. Run `UNSET GLOBAL join_spilling_partition_bits` to restore the default.",
         err.to_string()
     );
 }

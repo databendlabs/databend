@@ -463,7 +463,12 @@ impl Settings {
             .and_then(|setting| setting.range.as_ref())
         {
             range.is_within_numeric_range(bits).map_err(|err| {
-                ErrorCode::WrongValueForVariable(format!("{}: {}", key, err.message()))
+                ErrorCode::WrongValueForVariable(format!(
+                    "{}: {}. Run `UNSET GLOBAL {}` to restore the default",
+                    key,
+                    err.message(),
+                    key
+                ))
             })?;
         }
         Ok(bits as usize)
