@@ -44,6 +44,7 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
@@ -469,7 +470,7 @@ impl PhysicalPlanBuilder {
             self.ctx.result_cache_state().set_cacheable(false);
         }
 
-        let mut table_schema = table.schema_with_stream();
+        let mut table_schema = table.schema_with_stream()?;
         if !project_internal_columns.is_empty() {
             let mut schema = table_schema.as_ref().clone();
             for internal_column in project_internal_columns.values() {
@@ -477,7 +478,7 @@ impl PhysicalPlanBuilder {
                     internal_column.column_name(),
                     internal_column.table_data_type(),
                     internal_column.column_id(),
-                );
+                )?;
             }
             table_schema = Arc::new(schema);
         }
@@ -1054,7 +1055,11 @@ impl PhysicalPlanBuilder {
                         if ignore_internal_column {
                             continue;
                         }
-                        schema.index_of(internal_column.column_name())?
+                        schema.index_of_field(&TableField::new_from_column_id(
+                            internal_column.column_name(),
+                            internal_column.table_data_type(),
+                            internal_column.column_id(),
+                        ))?
                     }
                     ColumnEntry::VirtualColumn(VirtualColumn {
                         source_column_name, ..
@@ -1115,18 +1120,16 @@ impl PhysicalPlanBuilder {
     }
 }
 
-/// The index in `schema` of the table column `column`.
-///
-/// Columns are resolved by name, and the first column of that name is taken. Stream columns
-/// and internal columns are appended to the table schema, so a table column of the same name
-/// would be taken in place of the column bound by the query.
+/// The index in `schema` of the table column `column`, see [`TableSchema::index_of_field`].
 pub(crate) fn base_table_field_index(
     schema: &TableSchema,
     column: &BaseTableColumn,
 ) -> Result<usize> {
-    let index = schema.index_of(&column.column_name)?;
-    check_base_table_field(schema, index, column)?;
-    Ok(index)
+    schema.index_of_field(&TableField::new_from_column_id(
+        &column.column_name,
+        column.data_type.clone(),
+        column.column_id,
+    ))
 }
 
 /// Checks that the field at `index` of `schema`, resolved by name, has the column id and the

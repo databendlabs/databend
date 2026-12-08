@@ -45,7 +45,7 @@ pub(crate) fn resolve_runtime_filter_probe_expr(
         if let ColumnEntry::BaseTableColumn(base_column) = entry {
             if base_column.path_indices.is_none() {
                 let table = metadata.table(base_column.table_index);
-                let schema = table.table().schema_with_stream();
+                let schema = table.table().schema_with_stream()?;
                 if let Ok(field) = schema.field_of_column_id(base_column.column_id) {
                     return Ok(field.name().clone());
                 }

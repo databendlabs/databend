@@ -222,13 +222,14 @@ impl FuseTable {
         }))
     }
 
-    pub fn all_column_indices(&self) -> Vec<FieldIndex> {
-        self.schema_with_stream()
+    pub fn all_column_indices(&self) -> Result<Vec<FieldIndex>> {
+        Ok(self
+            .schema_with_stream()?
             .fields()
             .iter()
             .enumerate()
             .filter(|(_, f)| !matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_))))
             .map(|(i, _)| i)
-            .collect::<Vec<FieldIndex>>()
+            .collect::<Vec<FieldIndex>>())
     }
 }

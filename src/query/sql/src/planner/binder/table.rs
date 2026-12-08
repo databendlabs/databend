@@ -158,7 +158,7 @@ impl Binder {
             false,
             true,
             None,
-        );
+        )?;
 
         let (s_expr, mut bind_context) =
             self.bind_base_table(bind_context, "system", table_index, None, &None, false)?;

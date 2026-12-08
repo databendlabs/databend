@@ -179,15 +179,33 @@ pub trait Table: Sync + Send {
         vec![]
     }
 
-    fn schema_with_stream(&self) -> Arc<TableSchema> {
-        let mut fields = self.schema().fields().clone();
+    /// The table schema with the stream columns appended.
+    ///
+    /// Stream columns are looked up by name, so a table column of the same name is an error.
+    /// DDL rejects these names.
+    fn schema_with_stream(&self) -> Result<Arc<TableSchema>> {
+        let schema = self.schema();
+        let mut fields = schema.fields().clone();
         for stream_column in self.stream_columns().iter() {
+            if let Some(field) = schema
+                .fields()
+                .iter()
+                .find(|field| field.name() == stream_column.column_name())
+            {
+                return Err(ErrorCode::TableSchemaMismatch(format!(
+                    "column {:?} of column id {} of table {} has the name of a stream column of \
+                     change tracking, rename the column or disable change tracking",
+                    field.name(),
+                    field.column_id(),
+                    self.name(),
+                )));
+            }
             fields.push(stream_column.table_field());
         }
-        Arc::new(TableSchema {
+        Ok(Arc::new(TableSchema {
             fields,
-            ..self.schema().as_ref().clone()
-        })
+            ..schema.as_ref().clone()
+        }))
     }
 
     /// Whether the table engine supports prewhere optimization.

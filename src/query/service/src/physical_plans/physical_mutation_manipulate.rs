@@ -141,7 +141,7 @@ impl IPhysicalPlan for MutationManipulate {
                     self.matched.clone(),
                     self.field_index_of_input_schema.clone(),
                     input_schema.clone(),
-                    Arc::new(DataSchema::from(tbl.schema_with_stream())),
+                    Arc::new(DataSchema::from(tbl.schema_with_stream()?)),
                     false,
                     self.can_try_update_column_only,
                 )?;

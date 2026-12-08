@@ -85,7 +85,8 @@ impl StreamContext {
         let mut new_schema_index = HashMap::with_capacity(stream_columns.len());
         let mut exprs = Vec::with_capacity(stream_columns.len());
         for stream_column in stream_columns.iter() {
-            let schema_index = input_schema.index_of(stream_column.column_name()).unwrap();
+            // A table column of the same name would be found in place of the stream column.
+            let schema_index = input_schema.index_of_field(&stream_column.table_field())?;
 
             let origin_stream_column_scalar_expr = ScalarExpr::BoundColumnRef(BoundColumnRef {
                 span: None,

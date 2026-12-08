@@ -130,7 +130,7 @@ impl IPhysicalPlan for ReplaceInto {
             self.table_meta_timestamps,
         )?;
         let mut block_builder = serialize_block_transform.get_block_builder();
-        block_builder.source_schema = table.schema_with_stream();
+        block_builder.source_schema = table.schema_with_stream()?;
 
         if !self.need_insert {
             if segment_partition_num == 0 {

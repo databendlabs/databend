@@ -325,7 +325,7 @@ impl FuseTable {
 
         let start = Instant::now();
         let before = read_info.segment_locations.len();
-        let schema = self.schema_with_stream();
+        let schema = self.schema_with_stream().ok()?;
         let segments = &read_info.segment_locations;
         let pruned = prune_segments_by_zone_map(
             &reader,
@@ -442,7 +442,7 @@ impl FuseTable {
                     ));
                 }
 
-                let table_schema = self.schema_with_stream();
+                let table_schema = self.schema_with_stream()?;
                 let summary = read_info.block_count;
                 let segments_location = read_info.into_pruning_segments();
 
@@ -474,7 +474,7 @@ impl FuseTable {
         plan_id: u32,
     ) -> Result<Option<Pipeline>> {
         let snapshot = plan.statistics.snapshot.clone();
-        let table_schema = self.schema_with_stream();
+        let table_schema = self.schema_with_stream()?;
         let internal_column_names = plan
             .internal_columns
             .as_ref()
@@ -711,7 +711,7 @@ impl FuseTable {
                 }) as ReusablePrunedMetas),
             )
         } else {
-            let schema = self.schema_with_stream();
+            let schema = self.schema_with_stream()?;
             let pruned_block_metas = Self::attach_optional_block_meta_indexes(block_metas);
             let (statistics, partitions) = self.read_partitions_with_metas(
                 schema,

@@ -630,7 +630,7 @@ impl Binder {
             !bind_context.binding_views.is_empty(),
             false,
             cte_suffix_name,
-        );
+        )?;
         let (storage_expr, storage_context) =
             self.bind_base_table(bind_context, database, table_index, None, sample, false)?;
         if storage_context.columns.len() != delta_context.columns.len() {
@@ -914,7 +914,7 @@ impl Binder {
             !bind_context.binding_views.is_empty(),
             false,
             cte_suffix_name,
-        );
+        )?;
 
         let (s_expr, physical_context) =
             self.bind_base_table(bind_context, database, table_index, None, sample, false)?;
@@ -981,7 +981,7 @@ impl Binder {
                 !bind_context.binding_views.is_empty(),
                 false,
                 cte_suffix_name.clone(),
-            );
+            )?;
         }
         let mut definition_context = bind_context.new_view_scope(view_ident)?;
         let mut result = self.bind_materialized_view_with_mode(

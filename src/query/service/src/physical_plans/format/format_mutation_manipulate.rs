@@ -41,7 +41,7 @@ impl<'a> PhysicalFormat for MutationManipulateFormatter<'a> {
     #[recursive::recursive]
     fn format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
         let table_entry = ctx.metadata.table(self.inner.target_table_index).clone();
-        let target_schema = table_entry.table().schema_with_stream();
+        let target_schema = table_entry.table().schema_with_stream()?;
 
         // Matched clauses.
         let mut matched_children = Vec::with_capacity(self.inner.matched.len());

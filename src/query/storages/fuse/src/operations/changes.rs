@@ -303,7 +303,7 @@ impl FuseTable {
             return Ok((PartStatistics::default(), Partitions::default()));
         }
 
-        let table_schema = self.schema_with_stream();
+        let table_schema = self.schema_with_stream()?;
         let bloom_index_cols = self.bloom_index_cols();
         let ngram_args =
             Self::create_ngram_index_args(&self.table_info.meta.indexes, &self.schema(), false)?;

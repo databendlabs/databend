@@ -680,7 +680,11 @@ fn merge_into_to_format_tree<I: IdHumanizer>(
     ));
     // add matched clauses
     let mut matched_children = Vec::with_capacity(merge_into.matched_evaluators.len());
-    let target_schema = table_entry.table().schema_with_stream();
+    // The plan was bound with the schema, so it is the same schema here.
+    let table = table_entry.table();
+    let target_schema = table
+        .schema_with_stream()
+        .unwrap_or_else(|_| table.schema());
     for evaluator in &merge_into.matched_evaluators {
         let condition_format = evaluator.condition.as_ref().map_or_else(
             || "condition: None".to_string(),

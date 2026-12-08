@@ -58,7 +58,7 @@ impl PipelineBuilder {
         let table = FuseTable::try_from_table(tbl.as_ref())?;
 
         // fill default columns
-        let table_default_schema = &table.schema_with_stream().remove_computed_fields();
+        let table_default_schema = &table.schema_with_stream()?.remove_computed_fields();
         let default_schema: DataSchemaRef = Arc::new(table_default_schema.into());
 
         let mut expression_transforms = Vec::with_capacity(unmatched.len());
@@ -164,7 +164,7 @@ impl PipelineBuilder {
                         self.ctx.clone(),
                         Arc::new(DataSchema::from(table_default_schema)),
                         tbl.clone(),
-                        Arc::new(DataSchema::from(table.schema_with_stream())),
+                        Arc::new(DataSchema::from(table.schema_with_stream()?)),
                         data_schemas.clone(),
                         expression_transforms.clone(),
                         trigger_non_null_errors.clone(),
@@ -178,7 +178,7 @@ impl PipelineBuilder {
         self.main_pipeline.add_pipe(builder.finalize());
 
         // fill computed columns
-        let table_computed_schema = &table.schema_with_stream().remove_virtual_computed_fields();
+        let table_computed_schema = &table.schema_with_stream()?.remove_virtual_computed_fields();
         let default_schema: DataSchemaRef = Arc::new(table_default_schema.into());
         let computed_schema: DataSchemaRef = Arc::new(table_computed_schema.into());
         if default_schema != computed_schema {
@@ -219,7 +219,7 @@ impl PipelineBuilder {
                     self.ctx.clone(),
                     data,
                     table,
-                    DataSchema::from(&table.schema_with_stream().remove_virtual_computed_fields()),
+                    DataSchema::from(&table.schema_with_stream()?.remove_virtual_computed_fields()),
                 )?;
                 data.try_resize(transform_len)
             })?;

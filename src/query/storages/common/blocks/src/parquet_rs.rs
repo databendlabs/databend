@@ -518,11 +518,13 @@ mod tests {
         use databend_common_expression::ROW_ID_COLUMN_ID;
 
         let mut schema = TableSchema::new(vec![TableField::new("a", TableDataType::String)]);
-        schema.add_internal_field(
-            ROW_ID_COL_NAME,
-            TableDataType::Number(NumberDataType::UInt64),
-            ROW_ID_COLUMN_ID,
-        );
+        schema
+            .add_internal_field(
+                ROW_ID_COL_NAME,
+                TableDataType::Number(NumberDataType::UInt64),
+                ROW_ID_COLUMN_ID,
+            )
+            .unwrap();
         schema
             .add_columns(&[
                 TableField::new("v", TableDataType::Variant),

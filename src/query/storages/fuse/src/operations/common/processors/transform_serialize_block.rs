@@ -715,7 +715,7 @@ fn column_group_builder(
     table: &FuseTable,
     fields: &[FieldIndex],
 ) -> Result<BlockBuilder> {
-    let schema_with_stream = table.schema_with_stream();
+    let schema_with_stream = table.schema_with_stream()?;
     let column_ids = fields
         .iter()
         .map(|index| schema_with_stream.field(*index).column_id())

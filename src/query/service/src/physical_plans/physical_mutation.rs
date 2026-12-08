@@ -143,12 +143,12 @@ impl PartialUpdate {
         {
             return Ok(None);
         }
-        let schema = fuse_table.schema_with_stream();
+        let schema = fuse_table.schema_with_stream()?;
         let mut fields = update_list.keys().copied().collect::<BTreeSet<_>>();
         for stream_column in fuse_table.stream_columns() {
-            fields.insert(schema.index_of(stream_column.column_name())?);
+            fields.insert(schema.index_of_field(&stream_column.table_field())?);
         }
-        if fields.len() >= fuse_table.all_column_indices().len() {
+        if fields.len() >= fuse_table.all_column_indices()?.len() {
             return Ok(None);
         }
         if let Some(cluster_keys) = fuse_table.resolve_cluster_keys() {
@@ -264,7 +264,7 @@ impl IPhysicalPlan for Mutation {
         let table = FuseTable::try_from_table(tbl.as_ref())?;
         let block_thresholds = table.get_block_thresholds();
 
-        let input_schema = DataSchema::from(table.schema_with_stream()).into();
+        let input_schema = DataSchema::from(table.schema_with_stream()?).into();
         let cluster_stats_gen =
             table.get_cluster_stats_gen(builder.ctx.clone(), 0, block_thresholds, input_schema)?;
 
@@ -516,7 +516,7 @@ impl PhysicalPlanBuilder {
                         self.ctx.clone(),
                         bind_context,
                         update_list,
-                        table.schema_with_stream().into(),
+                        table.schema_with_stream()?.into(),
                         mutation_input_schema.clone(),
                         *predicate_column_index,
                         target_database,
@@ -527,7 +527,7 @@ impl PhysicalPlanBuilder {
                         target_database,
                         &target_table_name,
                         bind_context,
-                        table.schema_with_stream(),
+                        table.schema_with_stream()?,
                         mutation_input_schema.clone(),
                         only_fields,
                         &mut field_id_to_schema_index,
@@ -719,7 +719,7 @@ impl PhysicalPlanBuilder {
                     self.ctx.clone(),
                     bind_context,
                     update_list,
-                    table.schema_with_stream().into(),
+                    table.schema_with_stream()?.into(),
                     col_indices,
                     PREDICATE_COLUMN_INDEX,
                     database,

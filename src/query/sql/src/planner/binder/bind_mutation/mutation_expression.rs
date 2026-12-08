@@ -330,7 +330,7 @@ impl MutationExpression {
 
         if result.mutation_strategy == MutationStrategy::Direct {
             let table_schema = target_table
-                .schema_with_stream()
+                .schema_with_stream()?
                 .remove_virtual_computed_fields();
             let mutation_source = MutationSource {
                 schema: table_schema,
@@ -576,7 +576,7 @@ impl Binder {
             false,
             false,
             None,
-        );
+        )?;
         let (s_expr, mut target_context) = self.bind_base_table_with_policy(
             bind_context,
             database,

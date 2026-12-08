@@ -196,7 +196,7 @@ impl Binder {
             let metadata = self.metadata.read();
             if self.has_update(&matched_clauses) {
                 // If exists update clause, we need to read all columns of target table.
-                for (idx, field) in table.schema_with_stream().fields().iter().enumerate() {
+                for (idx, field) in table.schema_with_stream()?.fields().iter().enumerate() {
                     let column_index =
                         Self::find_column_index(&metadata, target_table_index, field.name())?;
                     field_index_map.insert(idx, column_index.to_string());

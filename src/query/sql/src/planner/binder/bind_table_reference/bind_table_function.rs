@@ -316,7 +316,7 @@ impl Binder {
             false,
             false,
             None,
-        );
+        )?;
         let (s_expr, mut bind_context) =
             self.bind_base_table(bind_context, "system", table_index, None, sample, true)?;
         if let Some(alias) = alias {
@@ -380,7 +380,7 @@ impl Binder {
                 false,
                 false,
                 None,
-            );
+            )?;
 
             let (s_expr, mut bind_context) =
                 self.bind_base_table(bind_context, "system", table_index, None, &None, true)?;

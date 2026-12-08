@@ -25,6 +25,7 @@ use databend_common_ast::ast::Literal;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::InternalColumn;
 use databend_common_catalog::table::Table;
+use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 pub use databend_common_expression::Symbol;
@@ -442,7 +443,8 @@ impl Metadata {
         source_of_view: bool,
         source_of_stage: bool,
         cte_suffix_name: Option<String>,
-    ) -> IndexType {
+    ) -> Result<IndexType> {
+        let table_schema = table_meta.schema_with_stream()?;
         let table_name = table_meta.name().to_string();
         let table_name = Self::remove_cte_suffix(table_name, cte_suffix_name);
 
@@ -460,7 +462,6 @@ impl Metadata {
             stream_lineage_source: None,
         };
         self.tables.push(table_entry);
-        let table_schema = table_meta.schema_with_stream();
         let mut index = 0;
         let mut fields = VecDeque::with_capacity(table_schema.fields().len());
         for field in table_schema.fields().iter() {
@@ -539,7 +540,7 @@ impl Metadata {
             }
         }
 
-        table_index
+        Ok(table_index)
     }
 
     pub fn change_derived_column_alias(&mut self, index: Symbol, alias: String) {

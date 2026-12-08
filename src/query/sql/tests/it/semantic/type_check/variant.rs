@@ -356,7 +356,7 @@ pub(super) fn virtual_column_bind_context(metadata: Arc<RwLock<Metadata>>) -> Re
         false,
         false,
         None,
-    );
+    )?;
 
     let mut bind_context = BindContext::new();
     bind_context.allow_virtual_column = true;

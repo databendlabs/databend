@@ -126,7 +126,7 @@ fn where_uses_original_only_for_authorized_base_columns() -> Result<()> {
         false,
         false,
         None,
-    );
+    )?;
     let mut context = BindContext::new();
     context.allow_virtual_column = true;
     for column in metadata.read().columns_by_table_index(table_index) {

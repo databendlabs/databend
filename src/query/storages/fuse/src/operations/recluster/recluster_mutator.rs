@@ -370,7 +370,7 @@ impl ReclusterMutator {
         snapshot: &TableSnapshot,
         mode: ReclusterMode,
     ) -> Result<Self> {
-        let schema = table.schema_with_stream();
+        let schema = table.schema_with_stream()?;
         let cluster_key_info = table
             .cluster_key_info()
             .expect("recluster requires cluster key metadata");

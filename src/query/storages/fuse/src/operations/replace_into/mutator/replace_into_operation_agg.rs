@@ -266,7 +266,7 @@ impl ReplaceIntoMutatorParams {
     ) -> Result<Arc<AggregationContext>> {
         let ctx = self.block_builder.ctx.clone();
         let data_accessor = table.get_operator();
-        let table_schema = table.schema_with_stream();
+        let table_schema = table.schema_with_stream()?;
         let write_settings = table.get_write_settings();
 
         let segment_reader = SegmentInfoReader::new(data_accessor.clone(), table_schema.clone());

@@ -58,7 +58,7 @@ impl ToReadDataSourcePlan for dyn Table {
 
         if let (Some(push_downs), Some(internal_columns)) = (&mut push_downs, &internal_columns) {
             push_downs.add_internal_column_dependencies(
-                &self.schema_with_stream(),
+                self.schema_with_stream()?.as_ref(),
                 internal_columns.values(),
             )?;
         }
@@ -114,7 +114,7 @@ impl ToReadDataSourcePlan for dyn Table {
         let description = statistics.get_description(&source_info.desc());
         let mut output_schema = match (self.support_column_projection(), &push_downs) {
             (true, Some(push_downs)) => {
-                let schema = &self.schema_with_stream();
+                let schema = &self.schema_with_stream()?;
                 match &push_downs.prewhere {
                     Some(prewhere) => Arc::new(prewhere.output_columns.project_schema(schema)),
                     _ => {
@@ -139,7 +139,7 @@ impl ToReadDataSourcePlan for dyn Table {
                         &field.name,
                         *field.data_type.clone(),
                         field.query_column_id,
-                    );
+                    )?;
                 }
                 output_schema = Arc::new(schema);
             }
@@ -152,7 +152,7 @@ impl ToReadDataSourcePlan for dyn Table {
                     internal_column.column_name(),
                     internal_column.table_data_type(),
                     internal_column.column_id(),
-                );
+                )?;
             }
             output_schema = Arc::new(schema);
         }

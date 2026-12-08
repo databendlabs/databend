@@ -2107,15 +2107,18 @@ mod tests {
         engine: &str,
         catalog_type: CatalogType,
     ) -> usize {
-        metadata.write().add_table(
-            catalog_name(catalog_type),
-            "default".to_string(),
-            fake_table_with_catalog_type(table_id, table_name, columns, engine, catalog_type),
-            None,
-            false,
-            false,
-            None,
-        )
+        metadata
+            .write()
+            .add_table(
+                catalog_name(catalog_type),
+                "default".to_string(),
+                fake_table_with_catalog_type(table_id, table_name, columns, engine, catalog_type),
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
     }
 
     fn add_fake_stream_table(
@@ -2125,15 +2128,17 @@ mod tests {
         lineage_source: QueryLineageRelation,
     ) -> usize {
         let mut metadata = metadata.write();
-        let table_index = metadata.add_table(
-            "default".to_string(),
-            "default".to_string(),
-            fake_stream_table(table_id, table_name, lineage_source.clone()),
-            None,
-            false,
-            false,
-            None,
-        );
+        let table_index = metadata
+            .add_table(
+                "default".to_string(),
+                "default".to_string(),
+                fake_stream_table(table_id, table_name, lineage_source.clone()),
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
         metadata.set_stream_lineage_source(table_index, LineageSourceRelation {
             catalog: lineage_source.catalog,
             database: lineage_source.database,
@@ -2178,26 +2183,29 @@ mod tests {
             },
             ..Default::default()
         };
-        metadata.write().add_table(
-            "default".to_string(),
-            "system".to_string(),
-            Arc::new(FakeTable {
-                table_info,
-                stream_source_table_info: None,
-                stream_columns: vec![],
-                data_source_info: Some(DataSourceInfo::StageSource(
-                    databend_common_catalog::plan::StageTableInfo {
-                        stage_info,
-                        schema,
-                        ..Default::default()
-                    },
-                )),
-            }),
-            None,
-            false,
-            true,
-            None,
-        )
+        metadata
+            .write()
+            .add_table(
+                "default".to_string(),
+                "system".to_string(),
+                Arc::new(FakeTable {
+                    table_info,
+                    stream_source_table_info: None,
+                    stream_columns: vec![],
+                    data_source_info: Some(DataSourceInfo::StageSource(
+                        databend_common_catalog::plan::StageTableInfo {
+                            stage_info,
+                            schema,
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                None,
+                false,
+                true,
+                None,
+            )
+            .unwrap()
     }
 
     fn create_table_plan(

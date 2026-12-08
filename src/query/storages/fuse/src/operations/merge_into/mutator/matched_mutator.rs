@@ -292,7 +292,7 @@ impl MatchedAggregatorConfig {
     pub fn try_create(table: &FuseTable, block_builder: BlockBuilder) -> Result<Self> {
         let ctx = block_builder.ctx.clone();
         let target_table_schema =
-            Arc::new(table.schema_with_stream().remove_virtual_computed_fields());
+            Arc::new(table.schema_with_stream()?.remove_virtual_computed_fields());
         let data_accessor = table.get_operator();
         let write_settings = table.get_write_settings();
         let read_settings = ReadSettings::from_ctx(&ctx)?;

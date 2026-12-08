@@ -238,7 +238,7 @@ impl Binder {
                         !bind_context.binding_views.is_empty(),
                         false,
                         cte_suffix_name,
-                    );
+                    )?;
                     if let Some(stream_lineage_source) = stream_lineage_source {
                         metadata.set_stream_lineage_source(table_index, stream_lineage_source);
                     }
@@ -332,7 +332,7 @@ impl Binder {
                         false,
                         false,
                         None,
-                    );
+                    )?;
                     let previous_scope = std::mem::replace(
                         &mut self.definition_scope,
                         DefinitionScope::from_stored_options(table_meta.options()),
@@ -400,7 +400,7 @@ impl Binder {
                     !bind_context.binding_views.is_empty(),
                     false,
                     cte_suffix_name,
-                );
+                )?;
 
                 let (s_expr, mut bind_context) = self.bind_base_table(
                     bind_context,
