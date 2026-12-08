@@ -29,6 +29,8 @@ use serde::de::StdError;
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct QueryError {
     pub code: u16,
+    /// Five-character SQLSTATE, e.g. `42P01` (undefined table).
+    /// Omitted when `code` represents an HTTP status rather than a Databend error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_state: Option<String>,
     pub message: String,

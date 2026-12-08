@@ -25,7 +25,8 @@ macro_rules! build_exceptions {
 
     ($($(#[$meta:meta])* $body:ident($code:literal $(, $sql_state:literal)?)),*$(,)*) => {
         impl<C> ErrorCode<C> {
-            /// SQLSTATE for this error code. Defaults to `XX000` when unspecified or unknown.
+            /// SQLSTATE for this error code.
+            /// Defaults to `XX000` (internal error) when unspecified or unknown.
             pub fn sql_state(&self) -> &'static str {
                 #[deny(unreachable_patterns)]
                 match self.code() {
@@ -67,9 +68,43 @@ macro_rules! build_exceptions {
 }
 
 build_exceptions! {
-    // Omitting a SQLSTATE uses XX000. Otherwise use the closest class unless a subclass is needed.
-    // In particular, query-stop codes do not by themselves prove that a write did not commit.
-    // Keep the broad intervention class for those cases.
+    // Omit SQLSTATE to use XX000 (internal error). Otherwise prefer the closest
+    // class unless callers need a more specific condition.
+    //
+    // SQLSTATE names (https://www.postgresql.org/docs/current/errcodes-appendix.html):
+    // 00000  Successful completion
+    // 08000  Connection exception
+    // 08001  SQL client unable to establish SQL connection
+    // 0A000  Feature not supported
+    // 21000  Cardinality violation
+    // 22000  Data exception
+    // 22003  Numeric value out of range
+    // 22007  Invalid datetime format
+    // 23000  Integrity constraint violation
+    // 25000  Invalid transaction state
+    // 28000  Invalid authorization specification
+    // 3D000  Invalid catalog name
+    // 40000  Transaction rollback
+    // 42000  Syntax error or access rule violation
+    // 42501  Insufficient privilege
+    // 42601  Syntax error
+    // 42703  Undefined column
+    // 42704  Undefined object
+    // 42883  Undefined function
+    // 42P01  Undefined table
+    // 42P07  Duplicate table
+    // 53000  Insufficient resources
+    // 53200  Out of memory
+    // 54000  Program limit exceeded
+    // 55000  Object not in prerequisite state
+    // 57000  Operator intervention
+    // 57P01  Admin shutdown
+    // 58000  System error
+    // HV000  Foreign data wrapper error
+    // XX000  Internal error
+    //
+    // A query-stop code alone does not establish whether a write committed.
+    // Use 57000 (operator intervention) for ambiguous stops, not 57014 (query canceled).
 
     // Core System Errors [0-1000]
     /// Success code
