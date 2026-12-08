@@ -37,6 +37,7 @@ use crate::ParsedName;
 use crate::error::map_paimon_result;
 use crate::error::read_only;
 use crate::parse_system_name;
+use crate::storage_policy::load_table;
 use crate::system::PaimonSystemTable;
 use crate::table::PaimonTable;
 
@@ -94,8 +95,7 @@ impl Database for PaimonDatabase {
             }
         };
         let identifier = Identifier::new(self.database_name.clone(), base.clone());
-        let paimon_table =
-            map_paimon_result(self.catalog.paimon_catalog().get_table(&identifier).await)?;
+        let paimon_table = load_table(&*self.catalog.paimon_catalog()?, &identifier).await?;
         if let Some(kind) = kind {
             let paimon_table = match branch {
                 Some(branch) => resolve_branch_table(&paimon_table, &base, &branch).await?,
@@ -119,7 +119,7 @@ impl Database for PaimonDatabase {
     async fn list_tables_names(&self) -> Result<Vec<String>> {
         map_paimon_result(
             self.catalog
-                .paimon_catalog()
+                .paimon_catalog()?
                 .list_tables(&self.database_name)
                 .await,
         )

@@ -104,7 +104,7 @@ impl IcebergTable {
         let (table, statistics) = Self::parse_engine_options(&info.meta.engine_options)?;
         let snapshot_id = Self::parse_snapshot_id(&info.meta.engine_options)?;
         let catalog = IcebergMutableCatalog::try_create(info.catalog_info.clone())?;
-        let catalog = catalog.iceberg_catalog();
+        let catalog = catalog.iceberg_catalog()?;
         let table = with_refreshing_credentials(catalog.clone(), table)?;
 
         Ok(Box::new(Self {

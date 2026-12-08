@@ -103,7 +103,7 @@ impl Database for IcebergDatabase {
         let cache_key =
             cache::table_cache_key(self.ctl.info().catalog_name(), self.name(), table_name);
         let reader =
-            super::cache::iceberg_table_cache_reader(self.ctl.iceberg_catalog(), self.ctl.info());
+            super::cache::iceberg_table_cache_reader(self.ctl.iceberg_catalog()?, self.ctl.info());
         reader.read(&cache_key).await.map(|v| v.table())
     }
 
@@ -119,7 +119,7 @@ impl Database for IcebergDatabase {
         let cache_key =
             cache::table_cache_key(self.ctl.info().catalog_name(), self.name(), table_name);
         let reader =
-            super::cache::iceberg_table_cache_reader(self.ctl.iceberg_catalog(), self.ctl.info());
+            super::cache::iceberg_table_cache_reader(self.ctl.iceberg_catalog()?, self.ctl.info());
         reader.refresh(&cache_key).await?;
         Ok(())
     }
@@ -128,7 +128,7 @@ impl Database for IcebergDatabase {
     async fn refresh_database(&self) -> Result<()> {
         let table_names = self
             .ctl
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .list_tables(&self.ident)
             .await
             .map_err(|err| {
@@ -145,7 +145,7 @@ impl Database for IcebergDatabase {
     async fn list_tables(&self) -> Result<Vec<Arc<dyn Table>>> {
         let table_names = self
             .ctl
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .list_tables(&self.ident)
             .await
             .map_err(|err| {
@@ -176,7 +176,7 @@ impl Database for IcebergDatabase {
     async fn list_tables_names(&self) -> Result<Vec<String>> {
         let table_names = self
             .ctl
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .list_tables(&self.ident)
             .await
             .map_err(|err| {
@@ -203,7 +203,7 @@ impl Database for IcebergDatabase {
                 // is nothing to do.
                 if self
                     .ctl
-                    .iceberg_catalog()
+                    .iceberg_catalog()?
                     .load_table(&table_name)
                     .await
                     .is_ok()
@@ -253,7 +253,7 @@ impl Database for IcebergDatabase {
 
         let _ = self
             .ctl
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .create_table(&self.ident, table_create_option)
             .await
             .map_err(|err| {
@@ -280,7 +280,7 @@ impl Database for IcebergDatabase {
         let table_name = TableIdent::new(self.ident.clone(), req.table_name.to_string());
         if let Err(err) = self
             .ctl
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .drop_table(&table_name)
             .await
             .map_err(|err| {
@@ -302,7 +302,7 @@ impl Database for IcebergDatabase {
                 &req.table_name,
             );
             let reader = super::cache::iceberg_table_cache_reader(
-                self.ctl.iceberg_catalog(),
+                self.ctl.iceberg_catalog()?,
                 self.ctl.info(),
             );
 

@@ -427,7 +427,7 @@ fn check_external_azblob_credential(cfg: &StorageAzblobConfig) -> Result<()> {
 }
 
 /// `<account>.<service>.<suffix>` with a known Azure Storage suffix.
-fn is_official_azure_endpoint(endpoint: &str) -> bool {
+pub(crate) fn is_official_azure_endpoint(endpoint: &str) -> bool {
     const KNOWN_ENDPOINT_SUFFIXES: [&str; 3] = [
         "core.windows.net",
         "core.usgovcloudapi.net",
@@ -494,7 +494,7 @@ fn allow_credential_chain(explicit: Option<bool>, scope: EndpointPolicyScope) ->
 }
 
 /// Re-encode a base64 service account key with only the fields signing needs.
-fn sanitize_gcs_service_account(credential: &str) -> Result<String> {
+pub(crate) fn sanitize_gcs_service_account(credential: &str) -> Result<String> {
     let invalid = |reason: &str| {
         Error::new(
             ErrorKind::InvalidInput,
@@ -672,7 +672,7 @@ fn init_s3_operator(
 }
 
 /// Empty, or one DNS label such as `us-east-1`.
-fn is_valid_s3_region(region: &str) -> bool {
+pub(crate) fn is_valid_s3_region(region: &str) -> bool {
     let bytes = region.as_bytes();
     bytes.is_empty()
         || (bytes.len() <= 63
@@ -934,8 +934,8 @@ impl OperatorRegistry for DataOperator {
 pub struct IcebergFileIO {
     scheme: String,
     props: std::collections::HashMap<String, String>,
-    /// Host of the table location. Azure paths name their endpoint host, so
-    /// only paths on this host are opened with the table's credentials.
+    /// Host of the table location. Azure paths name their endpoint host, and
+    /// paths must be on the table location's host.
     table_host: Option<String>,
 }
 
@@ -974,53 +974,11 @@ impl IcebergFileIO {
         Ok(())
     }
 
-    fn build_operator(&self, location: &str) -> Result<(Operator, usize)> {
-        let url = url::Url::parse(location)
-            .map_err(|e| Error::new(ErrorKind::InvalidInput, e.to_string()))?;
-
-        let scheme = url.scheme();
-        if iceberg_storage_kind(scheme) != iceberg_storage_kind(&self.scheme) {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "iceberg location {location} does not match the table storage scheme `{}`",
-                    self.scheme
-                ),
-            ));
-        }
-
-        // Handle file:// and memory:// URIs which don't have a host/bucket
-        let is_local_scheme = matches!(scheme, "file" | "memory" | "");
-        let (bucket, relative_path_pos) = if is_local_scheme {
-            // For file:// URIs, the path starts after "file://"
-            let prefix_len = if location.starts_with("file://") {
-                7 // "file://".len()
-            } else if location.starts_with("memory://") {
-                9 // "memory://".len()
-            } else {
-                0
-            };
-            (None, prefix_len)
-        } else {
-            let bucket = url
-                .host_str()
-                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing bucket in URL"))?;
-            // The relative path starts after the authority, which can carry userinfo:
-            // abfss://<filesystem>@<account>.dfs.core.windows.net/<path>.
-            let authority_start = scheme.len() + 3;
-            let relative_path_pos = location[authority_start..]
-                .find('/')
-                .map_or(location.len(), |i| authority_start + i + 1);
-            (Some(bucket), relative_path_pos)
-        };
-
-        let mut opendal_config: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-
-        if let Some(bucket) = bucket {
-            opendal_config.insert("bucket".to_string(), bucket.to_string());
-        }
-
+    /// Maps the iceberg file IO properties to OpenDAL options.
+    fn insert_opendal_props(
+        &self,
+        opendal_config: &mut std::collections::HashMap<String, String>,
+    ) -> Result<()> {
         self.validate_s3_credentials()?;
 
         let has_s3_credentials = self.props.contains_key("s3.access-key-id")
@@ -1079,6 +1037,18 @@ impl IcebergFileIO {
                     );
                     None
                 }
+                // As in iceberg-rust's FileIO, these turn off loading the
+                // node's default credentials.
+                "s3.disable-ec2-metadata" | "s3.disable-config-load" => {
+                    if ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str()) {
+                        let opendal_key = match key.as_str() {
+                            "s3.disable-ec2-metadata" => "disable_ec2_metadata",
+                            _ => "disable_config_load",
+                        };
+                        opendal_config.insert(opendal_key.to_string(), "true".to_string());
+                    }
+                    None
+                }
                 "s3.allow-anonymous" => {
                     if ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str()) {
                         opendal_config.insert("allow_anonymous".to_string(), "true".to_string());
@@ -1103,13 +1073,64 @@ impl IcebergFileIO {
                 opendal_config.insert(opendal_key.to_string(), value.clone());
             }
         }
+        Ok(())
+    }
+
+    fn build_operator(&self, location: &str) -> Result<(Operator, usize)> {
+        let url = url::Url::parse(location)
+            .map_err(|e| Error::new(ErrorKind::InvalidInput, e.to_string()))?;
+
+        let scheme = url.scheme();
+        if iceberg_storage_kind(scheme) != iceberg_storage_kind(&self.scheme) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "iceberg location {location} does not match the table storage scheme `{}`",
+                    self.scheme
+                ),
+            ));
+        }
+
+        // Handle file:// and memory:// URIs which don't have a host/bucket
+        let is_local_scheme = matches!(scheme, "file" | "memory" | "");
+        let (bucket, relative_path_pos) = if is_local_scheme {
+            // For file:// URIs, the path starts after "file://"
+            let prefix_len = if location.starts_with("file://") {
+                7 // "file://".len()
+            } else if location.starts_with("memory://") {
+                9 // "memory://".len()
+            } else {
+                0
+            };
+            (None, prefix_len)
+        } else {
+            let bucket = url
+                .host_str()
+                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing bucket in URL"))?;
+            // The relative path starts after the authority, which can carry userinfo:
+            // abfss://<filesystem>@<account>.dfs.core.windows.net/<path>.
+            let authority_start = scheme.len() + 3;
+            let relative_path_pos = location[authority_start..]
+                .find('/')
+                .map_or(location.len(), |i| authority_start + i + 1);
+            (Some(bucket), relative_path_pos)
+        };
+
+        let mut opendal_config: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+
+        if let Some(bucket) = bucket {
+            opendal_config.insert("bucket".to_string(), bucket.to_string());
+        }
+
+        self.insert_opendal_props(&mut opendal_config)?;
 
         // Azdls names the container `filesystem` and needs the account endpoint; both are in
         // the location (`abfss://<filesystem>@<host>/...`), as iceberg-rust's own Azdls
         // storage reads them.
         //
-        // The endpoint comes from the path, so the table's credentials are only
-        // sent for paths on the table location's host.
+        // The endpoint comes from the path, so paths must be on the table
+        // location's host.
         if matches!(scheme, "abfs" | "abfss" | "wasb" | "wasbs") {
             let host = url.host_str().unwrap_or_default();
             let table_host = self.table_host.as_deref().unwrap_or_default();
@@ -1347,6 +1368,36 @@ mod tests {
             .build_operator("s3://bucket/t/data/a.parquet")
             .unwrap();
         assert_eq!(op.info().root(), "/");
+    }
+
+    #[test]
+    fn iceberg_file_io_keeps_default_credentials_off() {
+        let file_io = IcebergFileIO {
+            scheme: "s3".to_string(),
+            props: HashMap::from([
+                (
+                    "s3.endpoint".to_string(),
+                    "https://s3.example.com".to_string(),
+                ),
+                ("s3.region".to_string(), "us-east-1".to_string()),
+                ("s3.disable-ec2-metadata".to_string(), "true".to_string()),
+                ("s3.disable-config-load".to_string(), "On".to_string()),
+            ]),
+            table_host: None,
+        };
+        let mut config = HashMap::new();
+        file_io.insert_opendal_props(&mut config).unwrap();
+        assert_eq!(
+            config.get("disable_ec2_metadata").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            config.get("disable_config_load").map(String::as_str),
+            Some("true")
+        );
+        file_io
+            .build_operator("s3://bucket/t/data/a.parquet")
+            .unwrap();
     }
 
     #[test]

@@ -31,8 +31,6 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use futures::StreamExt;
-use paimon::CatalogFactory;
-use paimon::Options;
 use paimon::catalog::Catalog;
 use paimon::table::ArrowRecordBatchStream;
 
@@ -40,6 +38,8 @@ use crate::PaimonPartInfo;
 use crate::error::map_paimon_result;
 use crate::predicate::apply_pushdowns;
 use crate::predicate::can_push_limit;
+use crate::storage_policy::create_catalog;
+use crate::storage_policy::load_table;
 use crate::table::PaimonTableDescriptor;
 use crate::table::catalog_options_from_plan;
 use crate::table::paimon_schema_to_databend;
@@ -132,17 +132,11 @@ impl PaimonTableSource {
     async fn ensure_readable_table(&mut self) -> Result<&paimon::Table> {
         if self.readable_table.is_none() {
             if self.catalog.is_none() {
-                let mut paimon_options = Options::new();
-                for (key, value) in &self.catalog_options {
-                    paimon_options.set(key, value.clone());
-                }
-                self.catalog = Some(map_paimon_result(
-                    CatalogFactory::create(paimon_options).await,
-                )?);
+                self.catalog = Some(create_catalog(&self.catalog_options).await?);
             }
             let catalog = self.catalog.as_ref().expect("paimon catalog must exist");
             TABLE_LOAD_COUNT.fetch_add(1, Ordering::SeqCst);
-            let loaded = map_paimon_result(catalog.get_table(&self.descriptor.identifier).await)?;
+            let loaded = load_table(catalog.as_ref(), &self.descriptor.identifier).await?;
             self.readable_table = Some(paimon::Table::new(
                 loaded.file_io().clone(),
                 loaded.identifier().clone(),

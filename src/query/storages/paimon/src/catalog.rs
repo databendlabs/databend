@@ -94,19 +94,19 @@ use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_storage::StorageSecurityRegistry;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
 use educe::Educe;
-use paimon::CatalogFactory;
-use paimon::Options;
 use paimon::catalog::Catalog as PaimonInnerCatalog;
 
 use crate::ParsedName;
-use crate::error::map_paimon_error;
 use crate::error::map_paimon_result;
 use crate::error::read_only;
 use crate::parse_system_name;
+use crate::storage_policy::create_catalog;
+use crate::storage_policy::ensure_secure_catalog_options;
 use crate::system::PaimonSystemTable;
 use crate::table::PaimonTable;
 
@@ -123,8 +123,11 @@ pub struct PaimonCatalog {
     info: Arc<CatalogInfo>,
     #[educe(Debug(ignore))]
     catalog_options: HashMap<String, String>,
+    /// The Paimon catalog, or why the storage policy rejects the catalog
+    /// options. The error is returned on use, so that listing catalogs and
+    /// dropping this one keep working.
     #[educe(Debug(ignore))]
-    ctl: Arc<dyn PaimonInnerCatalog>,
+    ctl: std::result::Result<Arc<dyn PaimonInnerCatalog>, ErrorCode>,
 }
 
 /// CONNECTION option keys with dots (e.g. `s3.region`) must be written as quoted idents
@@ -150,12 +153,19 @@ impl PaimonCatalog {
                 ));
             }
         };
-        let mut paimon_options = Options::new();
-        for (key, value) in &options {
-            paimon_options.set(key, value.clone());
-        }
-        let ctl = databend_common_base::runtime::block_on(CatalogFactory::create(paimon_options))
-            .map_err(map_paimon_error)?;
+        let ctl = match ensure_secure_catalog_options(
+            &options,
+            StorageSecurityRegistry::allow_insecure(),
+        ) {
+            Ok(()) => Ok(databend_common_base::runtime::block_on(create_catalog(
+                &options,
+            ))?),
+            Err(err) => Err(ErrorCode::StorageInsecure(format!(
+                "paimon catalog `{}`: {}",
+                info.name_ident.catalog_name,
+                err.message()
+            ))),
+        };
         Ok(Self {
             info,
             catalog_options: options,
@@ -171,7 +181,7 @@ impl PaimonCatalog {
         &self.catalog_options
     }
 
-    pub fn paimon_catalog(&self) -> Arc<dyn PaimonInnerCatalog> {
+    pub fn paimon_catalog(&self) -> Result<Arc<dyn PaimonInnerCatalog>> {
         self.ctl.clone()
     }
 }
@@ -213,7 +223,7 @@ impl Catalog for PaimonCatalog {
 
     #[async_backtrace::framed]
     async fn exists_database(&self, _tenant: &Tenant, db_name: &str) -> Result<bool> {
-        let db_names = map_paimon_result(self.ctl.list_databases().await)?;
+        let db_names = map_paimon_result(self.paimon_catalog()?.list_databases().await)?;
         Ok(db_names.iter().any(|name| name == db_name))
     }
 
@@ -223,7 +233,7 @@ impl Catalog for PaimonCatalog {
 
     #[async_backtrace::framed]
     async fn list_databases(&self, _tenant: &Tenant) -> Result<Vec<Arc<dyn Database>>> {
-        let db_names = map_paimon_result(self.ctl.list_databases().await)?;
+        let db_names = map_paimon_result(self.paimon_catalog()?.list_databases().await)?;
         Ok(db_names
             .into_iter()
             .map(|db_name| {

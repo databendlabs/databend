@@ -49,5 +49,8 @@ typetag = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
+[dev-dependencies]
+base64 = { workspace = true }
+
 [lints]
 workspace = true
