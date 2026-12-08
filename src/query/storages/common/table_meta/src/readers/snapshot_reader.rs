@@ -51,6 +51,7 @@ impl VersionedReader<TableSnapshot> for SnapshotVersion {
                 TableSnapshotV2::from(ts).into()
             }
         };
+        r.ensure_field_names_unique()?;
         Ok(r)
     }
 }
@@ -94,5 +95,53 @@ impl TableSnapshotAccessor for Option<Arc<TableSnapshot>> {
     fn additional_stats_meta(&self) -> Option<AdditionalStatsMeta> {
         self.as_ref()
             .and_then(|snapshot| snapshot.summary.additional_stats_meta.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::marker::PhantomData;
+
+    use chrono::TimeDelta;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::*;
+    use crate::meta::TableMetaTimestamps;
+
+    fn encoded_snapshot(names: &[&str]) -> Vec<u8> {
+        let fields = names
+            .iter()
+            .map(|name| TableField::new(name, TableDataType::Number(NumberDataType::Int64)))
+            .collect();
+        TableSnapshot::try_new(
+            None,
+            None,
+            TableSchema::new(fields),
+            Statistics::default(),
+            vec![],
+            None,
+            None,
+            TableMetaTimestamps::new(None, TimeDelta::hours(1)),
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap()
+    }
+
+    #[test]
+    fn test_read_snapshot_with_duplicate_column_names() {
+        let reader = SnapshotVersion::V4(PhantomData);
+        let snapshot = reader
+            .read(Cursor::new(encoded_snapshot(&["a", "b"])))
+            .unwrap();
+        assert_eq!(snapshot.schema.num_fields(), 2);
+
+        let err = reader
+            .read(Cursor::new(encoded_snapshot(&["a", "b", "a"])))
+            .unwrap_err();
+        assert!(err.message().contains("duplicate column name"), "{err}");
     }
 }

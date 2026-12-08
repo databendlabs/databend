@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
@@ -36,9 +37,26 @@ pub fn read_all(
 ) -> Result<DataBlock> {
     let mut reader =
         ParquetRecordBatchReader::try_new_with_row_groups(field_levels, rg, num_rows, selection)?;
-    let batch = reader.next().transpose()?.unwrap();
+    let Some(batch) = reader.next().transpose()? else {
+        return Err(ErrorCode::ParquetFileInvalid(format!(
+            "parquet column chunks decoded to no rows, expected {num_rows}"
+        )));
+    };
+    check_num_rows(batch.num_rows(), num_rows)?;
     debug_assert!(reader.next().is_none());
     transform_record_batch(data_schema, &batch, read_plan)
+}
+
+/// Checks that a read returned the number of rows expected from the row group metadata
+/// and the row selection. A column chunk holding fewer values than its row group declares
+/// decodes to fewer rows, which must not be combined with columns of other lengths.
+pub fn check_num_rows(actual: usize, expected: usize) -> Result<()> {
+    if actual != expected {
+        return Err(ErrorCode::ParquetFileInvalid(format!(
+            "parquet column chunks decoded to {actual} rows, expected {expected}"
+        )));
+    }
+    Ok(())
 }
 
 #[inline]

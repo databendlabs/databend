@@ -156,11 +156,21 @@ impl RowsFetcher for ParquetRowsFetcher {
     }
     async fn fetch_metadata(&mut self, block_id: u64) -> Result<Self::Metadata> {
         let (segment, block) = split_prefix(block_id);
+        let snapshot = self.snapshot.clone().ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "RowID is invalid, table {} has no snapshot",
+                self.table.name()
+            ))
+        })?;
+        let location = snapshot.segments.get(segment as usize).ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "RowID is invalid, segment idx {segment}, segments len {}",
+                snapshot.segments.len()
+            ))
+        })?;
         let blocks = self
             .fetched_segments
             .get_or_load(segment, || async {
-                let snapshot = self.snapshot.as_ref().unwrap();
-                let location = &snapshot.segments[segment as usize];
                 // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
                 if let Some(blocks) = self.segment_cache.lookup_block_metas(&location.0) {
                     return Ok(blocks);
@@ -173,6 +183,12 @@ impl RowsFetcher for ParquetRowsFetcher {
                     .block_metas(&location.0, || compact_segment_info.block_metas())
             })
             .await?;
+        if block as usize >= blocks.len() {
+            return Err(ErrorCode::Internal(format!(
+                "RowID is invalid, block id {block}, blocks len {} in segment {segment}",
+                blocks.len()
+            )));
+        }
         let block_idx = block_idx_in_segment(blocks.len(), block as usize);
         Ok(Arc::new(self.build_metadata(&blocks[block_idx])?))
     }
@@ -327,11 +343,10 @@ impl ParquetRowsFetcher {
                 let chunk = reader
                     .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
                     .await?;
+                let block = Self::build_block(&reader, &metadata, chunk)?;
+                check_take_indices(&block, &take_indices, &metadata.location)?;
 
-                Ok((
-                    final_index,
-                    Self::build_block(&reader, &metadata, chunk)?.take(take_indices.as_slice())?,
-                ))
+                Ok((final_index, block.take(take_indices.as_slice())?))
             }
         }
     }
@@ -386,6 +401,18 @@ impl ParquetRowsFetcher {
             None,
             None,
         )
+    }
+}
+
+/// Checks the row offsets of a row fetch against the rows of the block they are taken from:
+/// [`DataBlock::take`] does not check them.
+fn check_take_indices(block: &DataBlock, take_indices: &[u32], location: &str) -> Result<()> {
+    let num_rows = block.num_rows();
+    match take_indices.iter().find(|idx| **idx as usize >= num_rows) {
+        Some(idx) => Err(ErrorCode::Internal(format!(
+            "RowID is invalid, row idx {idx}, block {location} has {num_rows} rows"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -451,6 +478,17 @@ mod tests {
                 let _ = sender.send(());
             }
         }
+    }
+
+    #[test]
+    fn test_check_take_indices() {
+        use databend_common_expression::FromData;
+        use databend_common_expression::types::Int32Type;
+
+        let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1, 2, 3])]);
+        assert!(check_take_indices(&block, &[0, 2, 1], "b").is_ok());
+        let err = check_take_indices(&block, &[0, 3], "b").unwrap_err();
+        assert!(err.message().contains("row idx 3"), "{err}");
     }
 
     #[tokio::test]

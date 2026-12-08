@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
@@ -33,6 +34,7 @@ use parquet::schema::types::SchemaDescriptor;
 use super::policy::ReadPolicy;
 use super::policy::ReadPolicyBuilder;
 use super::policy::ReadPolicyImpl;
+use super::utils::check_num_rows;
 use super::utils::evaluate_topk;
 use super::utils::read_all;
 use crate::parquet_reader::predicate::ParquetPredicate;
@@ -228,22 +230,140 @@ impl ReadPolicy for TopkOnlyPolicy {
     fn read_block(&mut self) -> Result<Option<DataBlock>> {
         let batch = self.reader.next().transpose()?;
         if let Some(batch) = batch {
-            debug_assert!(
-                self.prefetched.is_none() || !self.prefetched.as_ref().unwrap().is_empty()
-            );
             let mut block =
                 transform_record_batch(&self.remain_schema, &batch, &self.remain_read_plan)?;
             if let Some(q) = self.prefetched.as_mut() {
-                let prefetched = q.pop_front().unwrap();
+                let prefetched = q.pop_front().ok_or_else(|| {
+                    ErrorCode::ParquetFileInvalid(
+                        "parquet column chunks decoded to more rows than the TopK column",
+                    )
+                })?;
+                check_num_rows(block.num_rows(), prefetched.len())?;
                 block.add_entry(prefetched);
             }
             let block = block.resort(&self.src_schema, &self.dst_schema)?;
             Ok(Some(block))
         } else {
-            debug_assert!(
-                self.prefetched.is_none() || self.prefetched.as_ref().unwrap().is_empty()
-            );
+            if self.prefetched.as_ref().is_some_and(|q| !q.is_empty()) {
+                return Err(ErrorCode::ParquetFileInvalid(
+                    "parquet column chunks decoded to fewer rows than the TopK column",
+                ));
+            }
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::ArrayRef;
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use bytes::Bytes;
+    use databend_common_catalog::plan::TopK;
+    use databend_common_exception::Result;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchema;
+    use databend_common_expression::TopKSorter;
+    use databend_common_expression::types::NumberDataType;
+    use opendal::Operator;
+    use opendal::services::Memory;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::file::properties::WriterProperties;
+
+    use super::TopkOnlyPolicyBuilder;
+    use crate::parquet_reader::row_group::InMemoryRowGroup;
+    use crate::parquet_reader::topk::build_topk;
+    use crate::read_settings::ReadSettings;
+
+    const PATH: &str = "topk_only.parquet";
+
+    /// Writes columns `k` and `v` into row groups of 256 and 150 rows.
+    ///
+    /// In the first row group, the TopK of `k` (ascending, limit 2) keeps rows 0 and 1,
+    /// drops rows 2..100, and keeps rows 100..256.
+    async fn write_file(op: &Operator) -> Bytes {
+        let k = (0..406).map(|i| match i {
+            0 | 1 => 1000 + i,
+            2..100 => 5000,
+            100..256 => 1000 - i,
+            _ => 0,
+        });
+        let k: ArrayRef = Arc::new(Int64Array::from_iter_values(k));
+        let v: ArrayRef = Arc::new(Int64Array::from_iter_values(0..406));
+        let batch = RecordBatch::try_from_iter([("k", k), ("v", v)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_size(256)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let data = Bytes::from(buf);
+        op.write(PATH, data.clone()).await.unwrap();
+        data
+    }
+
+    /// Reads row group `rg` with `k` as the TopK column and returns the number of rows read.
+    async fn read_topk_only(op: &Operator, rg: &RowGroupMetaData) -> Result<usize> {
+        let field =
+            |name: &str| TableField::new(name, TableDataType::Number(NumberDataType::Int64));
+        let output_schema = TableSchema::new(vec![field("k"), field("v")]);
+        let schema_desc = rg.schema_descr();
+        let topk = TopK {
+            limit: 2,
+            field: field("k"),
+            asc: true,
+            leaf_id: 0,
+        };
+        let topk = build_topk(&topk, schema_desc, None, None)?;
+        let builder = TopkOnlyPolicyBuilder::create(
+            schema_desc,
+            None,
+            &topk,
+            &output_schema,
+            &[0, 1],
+            false,
+            None,
+        )?;
+        let row_group = InMemoryRowGroup::new(PATH, op.clone(), rg, None, ReadSettings::default());
+        let mut sorter = Some(TopKSorter::new(2, true));
+        let mut policy = builder
+            .fetch_and_build(row_group, None, &mut sorter, 64, None)
+            .await?
+            .expect("TopK keeps rows of the row group");
+        let mut num_rows = 0;
+        while let Some(block) = policy.read_block()? {
+            num_rows += block.num_rows();
+        }
+        Ok(num_rows)
+    }
+
+    #[tokio::test]
+    async fn test_short_column_chunk() -> Result<()> {
+        let op = Operator::new(Memory::default())?.finish();
+        let data = write_file(&op).await;
+        let meta = ParquetMetaDataReader::new().parse_and_finish(&data)?;
+        let (full, short) = (meta.row_group(0), meta.row_group(1));
+        assert_eq!(read_topk_only(&op, full).await?, 158);
+
+        // A row group of 256 rows whose chunk of `k` or `v` holds the 150 values of the
+        // second row group.
+        let (full_k, full_v) = (full.column(0), full.column(1));
+        let (short_k, short_v) = (short.column(0), short.column(1));
+        for (k, v) in [(full_k, short_v), (short_k, full_v)] {
+            let rg = RowGroupMetaData::builder(full.schema_descr_ptr())
+                .set_num_rows(full.num_rows())
+                .set_column_metadata(vec![k.clone(), v.clone()])
+                .build()?;
+            let err = read_topk_only(&op, &rg).await.unwrap_err();
+            assert!(err.message().contains("decoded to"), "{err}");
+        }
+        Ok(())
     }
 }

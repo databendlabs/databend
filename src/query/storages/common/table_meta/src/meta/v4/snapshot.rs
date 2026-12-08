@@ -342,6 +342,24 @@ impl TableSnapshot {
         ensure_segments_unique(&self.segments)
     }
 
+    /// Columns of a table are bound and projected by name, so a schema loaded from storage
+    /// must not repeat a column name.
+    pub fn ensure_field_names_unique(&self) -> Result<()> {
+        let fields = self.schema.fields();
+        let mut seen = HashSet::with_capacity(fields.len());
+        match fields
+            .iter()
+            .find(|field| !seen.insert(field.name().as_str()))
+        {
+            Some(field) => Err(ErrorCode::StorageOther(format!(
+                "duplicate column name {:?} in the schema of table snapshot {}",
+                field.name(),
+                self.snapshot_id
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Cumulative logical change counters, or `None` when absent or invalidated.
     ///
     /// The returned totals are only meaningful relative to another snapshot from
