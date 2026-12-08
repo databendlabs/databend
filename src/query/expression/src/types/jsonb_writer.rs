@@ -30,22 +30,55 @@ use jsonb::OwnedJsonb;
 use jsonb::RawJsonb;
 
 // Container header tags (top 3 bits).
-const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
-const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
-const SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
-const CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
-const CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
+pub const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
+pub const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+pub const SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
+pub const CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
+pub const CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
 
 // JEntry type tags (bits 28..31) and 28-bit length mask.
-const NULL_JENTRY: u32 = 0x0000_0000;
-const STRING_TAG: u32 = 0x1000_0000;
-const NUMBER_TAG: u32 = 0x2000_0000;
-const FALSE_JENTRY: u32 = 0x3000_0000;
-const TRUE_JENTRY: u32 = 0x4000_0000;
-const CONTAINER_TAG: u32 = 0x5000_0000;
-const EXTENSION_TAG: u32 = 0x6000_0000;
-const JENTRY_TYPE_MASK: u32 = 0x7000_0000;
-const JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
+pub const NULL_JENTRY: u32 = 0x0000_0000;
+pub const STRING_TAG: u32 = 0x1000_0000;
+pub const NUMBER_TAG: u32 = 0x2000_0000;
+pub const FALSE_JENTRY: u32 = 0x3000_0000;
+pub const TRUE_JENTRY: u32 = 0x4000_0000;
+pub const CONTAINER_TAG: u32 = 0x5000_0000;
+pub const EXTENSION_TAG: u32 = 0x6000_0000;
+pub const JENTRY_TYPE_MASK: u32 = 0x7000_0000;
+pub const JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
+const NO_PAYLOAD_TYPES: u32 =
+    (1 << (NULL_JENTRY >> 28)) | (1 << (FALSE_JENTRY >> 28)) | (1 << (TRUE_JENTRY >> 28));
+
+#[inline(always)]
+pub fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let s = bytes.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline(always)]
+pub fn decode_jentry(encoded: u32) -> Option<(u32, usize)> {
+    let type_code = encoded & JENTRY_TYPE_MASK;
+    let length = (encoded & JENTRY_LEN_MASK) as usize;
+    if length != 0 && ((NO_PAYLOAD_TYPES >> (type_code >> 28)) & 1) != 0 {
+        return None;
+    }
+    Some((type_code, length))
+}
+
+#[inline(always)]
+pub fn validate_header(bytes: &[u8]) -> Option<(u32, usize)> {
+    let header = read_be_u32(bytes, 0)?;
+    let header_type = header & CONTAINER_HEADER_TYPE_MASK;
+    let header_len = (header & CONTAINER_HEADER_LEN_MASK) as usize;
+    let jentries_per_item = match header_type {
+        SCALAR_CONTAINER_TAG if header_len != 0 => return None,
+        SCALAR_CONTAINER_TAG => return Some((header_type, 0)),
+        ARRAY_CONTAINER_TAG => 1,
+        OBJECT_CONTAINER_TAG => 2,
+        _ => return None,
+    };
+    (header_len <= ((bytes.len() - 4) / 4) / jentries_per_item).then_some((header_type, header_len))
+}
 
 // Number payload type tags (matching jsonb::core::databend::constants).
 const NUMBER_ZERO: u8 = 0x00;
@@ -528,6 +561,25 @@ impl JsonbBufWriter {
         let entry = word(4)?;
         self.buf.extend_from_slice(&raw[8..]);
         Ok(entry)
+    }
+
+    /// Appends raw JSONB bytes as a container member without intermediate container allocation.
+    #[inline]
+    pub fn append_raw_member(&mut self, raw: &[u8]) -> Option<u32> {
+        let (header_type, _) = validate_header(raw)?;
+        if header_type == SCALAR_CONTAINER_TAG {
+            let (type_code, length) = decode_jentry(read_be_u32(raw, 4)?)?;
+            if type_code == CONTAINER_TAG {
+                return None;
+            }
+            let payload = raw.get(8..8usize.checked_add(length)?)?;
+            self.buf.extend_from_slice(payload);
+            Some(type_code | (length as u32))
+        } else {
+            let entry = jentry(CONTAINER_TAG, raw.len()).ok()?;
+            self.buf.extend_from_slice(raw);
+            Some(entry)
+        }
     }
 
     /// Appends untrusted JSONB bytes as a container member, validating via `jsonb`
