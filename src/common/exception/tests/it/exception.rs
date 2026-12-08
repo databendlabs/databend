@@ -96,6 +96,7 @@ fn test_from_and_to_serialized_error() {
 
     let ec2 = ErrorCode::from(&se);
     assert_eq!(ec.code(), ec2.code());
+    assert_eq!(ec2.sql_state(), "3D000");
     assert_eq!(ec.message(), ec2.message());
     assert_eq!(ec.to_string(), ec2.to_string());
     assert_eq!(ec.backtrace_str(), ec2.backtrace_str());

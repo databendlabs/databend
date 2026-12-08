@@ -29,6 +29,8 @@ use serde::de::StdError;
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct QueryError {
     pub code: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_state: Option<String>,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -39,6 +41,7 @@ impl QueryError {
         // TODO(andylokandy): display error stack
         QueryError {
             code: e.code(),
+            sql_state: Some(e.sql_state().to_owned()),
             message: e.display_text(),
             detail: if e.detail().is_empty() {
                 None
