@@ -188,8 +188,8 @@ build_exceptions! {
     AbortedQuery(1043, "57000"),
     /// Query was closed
     ClosedQuery(1044, "55000"),
-    /// Session not found
-    UnknownSession(1053, "08000"),
+    /// The target of KILL was not found; the caller's session is unaffected.
+    UnknownSession(1053, "42704"),
     /// Query not found
     UnknownQuery(1127, "55000"),
 
@@ -820,6 +820,18 @@ mod tests {
     fn test_node_errors_are_system_errors() {
         assert_eq!(ErrorCode::DnsParseError("").sql_state(), "58000");
         assert_eq!(ErrorCode::CannotConnectNode("").sql_state(), "58000");
+    }
+
+    #[test]
+    fn test_connection_sqlstates() {
+        assert_eq!(ErrorCode::UnknownSession("").sql_state(), "42704");
+
+        let mut connection_codes: Vec<_> = ERROR_STATES
+            .iter()
+            .filter_map(|&(code, state)| state.starts_with("08").then_some(code))
+            .collect();
+        connection_codes.sort_unstable();
+        assert_eq!(connection_codes, [1042, 5110, 5111, 5113]);
     }
 
     #[test]
