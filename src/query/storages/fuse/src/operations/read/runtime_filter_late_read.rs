@@ -31,8 +31,8 @@ use databend_common_expression::EvaluateOptions;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
-use databend_common_expression::FilterHelpers;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::filter_helper::FilterHelpers;
 use databend_common_expression::types::Bitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
