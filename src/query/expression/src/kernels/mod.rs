@@ -19,6 +19,7 @@ mod group_by_hash;
 mod if_then_else;
 mod mask_segments;
 mod range_partition;
+mod row_selection;
 mod scatter;
 mod sort;
 mod sort_compare;
