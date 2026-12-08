@@ -212,7 +212,29 @@ fn combine_group_hash_const<const IS_FIRST: bool>(
                 combine_group_hash_const_nonnull::<IS_FIRST>(scalar, values);
             }
         }
-        _ => combine_group_hash_const_nonnull::<IS_FIRST>(scalar, values),
+        DataType::Boolean
+        | DataType::Binary
+        | DataType::String
+        | DataType::Number(_)
+        | DataType::Decimal(_)
+        | DataType::Timestamp
+        | DataType::TimestampTz
+        | DataType::TimestampNtz
+        | DataType::Date
+        | DataType::Interval
+        | DataType::Array(_)
+        | DataType::Map(_)
+        | DataType::Bitmap
+        | DataType::Tuple(_)
+        | DataType::Variant
+        | DataType::Geometry
+        | DataType::Geography
+        | DataType::Vector(_)
+        | DataType::Opaque(_)
+        | DataType::AggregateState(_) => {
+            combine_group_hash_const_nonnull::<IS_FIRST>(scalar, values)
+        }
+        DataType::Generic(_) | DataType::StageLocation => unreachable!(),
     }
 }
 
@@ -241,7 +263,15 @@ fn combine_group_hash_const_nonnull<const IS_FIRST: bool>(scalar: &Scalar, value
         Scalar::String(value) => value.as_bytes().agg_hash(),
         Scalar::Binary(value) | Scalar::Variant(value) => value.agg_hash(),
         Scalar::Geography(value) => value.0.agg_hash(),
-        _ => scalar.as_ref().agg_hash(),
+        Scalar::TimestampTz(_)
+        | Scalar::Interval(_)
+        | Scalar::Array(_)
+        | Scalar::Map(_)
+        | Scalar::Bitmap(_)
+        | Scalar::Tuple(_)
+        | Scalar::Geometry(_)
+        | Scalar::Vector(_)
+        | Scalar::Opaque(_) => scalar.as_ref().agg_hash(),
     };
     apply_const_hash::<IS_FIRST>(values, hash);
 }
