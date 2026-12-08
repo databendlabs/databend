@@ -22,11 +22,11 @@ use async_trait::async_trait;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storage::external_catalog_policy::CloudService;
-use databend_common_storage::external_catalog_policy::ensure_catalog_gcs_credential;
 use databend_common_storage::external_catalog_policy::ensure_catalog_https;
 use databend_common_storage::external_catalog_policy::ensure_catalog_region;
 use databend_common_storage::external_catalog_policy::ensure_catalog_scheme;
 use databend_common_storage::external_catalog_policy::ensure_default_credentials_endpoint;
+use databend_common_storage::external_catalog_policy::sanitize_catalog_gcs_credential;
 use iceberg::Catalog;
 use iceberg::Namespace;
 use iceberg::NamespaceIdent;
@@ -142,7 +142,7 @@ pub(crate) fn ensure_secure_file_io(
         // `gcs.credentials` is what Databend's own data file reader takes.
         for key in [GCS_CREDENTIALS_JSON, "gcs.credentials"] {
             if let Some(value) = props.get(key) {
-                ensure_catalog_gcs_credential(&option(key), value)?;
+                sanitize_catalog_gcs_credential(&option(key), value)?;
             }
         }
     }

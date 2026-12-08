@@ -223,7 +223,11 @@ fn test_official_endpoints() {
             false,
         ),
     ];
-    for (service, endpoint, official) in cases {
+    check_official_endpoints(&cases);
+}
+
+fn check_official_endpoints(cases: &[(CloudService, &str, bool)]) {
+    for &(service, endpoint, official) in cases {
         assert_eq!(
             is_official_endpoint(service, endpoint),
             official,
@@ -239,4 +243,56 @@ fn test_official_endpoints() {
             );
         }
     }
+}
+
+/// The host is the one the storage client sends requests to, after it
+/// completes the endpoint: OpenDAL's S3 service adds `https://` to an
+/// endpoint that does not start with `http`.
+#[test]
+fn test_official_endpoints_use_the_request_host() {
+    use CloudService::*;
+    check_official_endpoints(&[
+        (Aws, "x.example://s3.amazonaws.com", false),
+        (Aws, "s3x://s3.amazonaws.com", false),
+        (Aws, "httpx.example://s3.amazonaws.com", false),
+        (Aws, "HTTPS://s3.amazonaws.com", false),
+        (Aws, " https://s3.amazonaws.com", false),
+        (Aws, "https://s3.amazonaws.com@x.example", false),
+        (Aws, "https://x.example/s3.amazonaws.com", false),
+        (Aws, "https://x.example#@s3.amazonaws.com", false),
+        (Aws, "https://x.example\\@s3.amazonaws.com", false),
+        (Aws, "https://s3.amazonaws.com.", true),
+        (Aws, "https://S3.US-EAST-1.AMAZONAWS.COM", true),
+        (Aws, "http://s3.amazonaws.com", true),
+        (Aws, "s3.amazonaws.com/path", true),
+        (Gcs, "x.example://storage.googleapis.com", false),
+        (Gcs, "https://storage.googleapis.com@x.example", false),
+        (Gcs, "https://x.example/storage.googleapis.com", false),
+        (Gcs, "HTTPS://STORAGE.GOOGLEAPIS.COM", true),
+        (Gcs, "https://storage.googleapis.com.", true),
+        (Oss, "x.example://oss-cn-hangzhou.aliyuncs.com", false),
+        (Oss, "https://oss-cn-hangzhou.aliyuncs.com@x.example", false),
+        (Oss, "https://x.example/oss-cn-hangzhou.aliyuncs.com", false),
+        (Oss, "oss-cn-hangzhou.aliyuncs.com", true),
+        (Oss, "HTTPS://OSS-CN-HANGZHOU.ALIYUNCS.COM", true),
+        (Azure, "x.example://fs@acct.dfs.core.windows.net/t", false),
+        (
+            Azure,
+            "abfss://acct.dfs.core.windows.net@x.example/t",
+            false,
+        ),
+        (Azure, "ABFSS://fs@ACCT.DFS.CORE.WINDOWS.NET/t", true),
+        (
+            AzureAuthority,
+            "x.example://login.microsoftonline.com",
+            false,
+        ),
+        (
+            AzureAuthority,
+            "https://login.microsoftonline.com@x.example",
+            false,
+        ),
+        (Dlf, "x.example://cn-hangzhou.dlf.aliyuncs.com", false),
+        (Dlf, "https://x.example/cn-hangzhou.dlf.aliyuncs.com", false),
+    ]);
 }

@@ -95,11 +95,9 @@ pub(crate) async fn load_table(
 
 /// Checks the location the catalog gives a table.
 ///
-/// The file IO of a REST catalog table takes options from the server: the
-/// catalog defaults and, with data tokens, a token for each table. So a REST
-/// catalog table on S3 needs S3 credentials in the catalog options; without
-/// them, OpenDAL loads the node's default credentials for an endpoint that the
-/// server may name.
+/// The file IO of a REST catalog table also takes options from the catalog
+/// server, so a REST catalog table on S3 needs the S3 credentials in the
+/// catalog options.
 fn ensure_secure_table_location(
     location: &str,
     options: &HashMap<String, String>,
@@ -170,8 +168,9 @@ pub(crate) fn ensure_secure_catalog_options(
         }
     }
 
-    // paimon-rust reads S3 credentials only from the options; without them,
-    // OpenDAL loads the node's default credentials.
+    // paimon-rust reads S3 credentials only from the options, and has no
+    // options that turn off OpenDAL's default credentials, so a custom
+    // endpoint needs the access keys.
     let explicit = has_s3_credentials(&get);
     for prefix in S3_PREFIXES {
         let key = format!("{prefix}endpoint");
@@ -333,6 +332,32 @@ mod tests {
             ("s3.endpoint", "https://s3.us-east-1.amazonaws.com"),
         ])
         .unwrap();
+        // The endpoint is checked as OpenDAL completes it.
+        for endpoint in [
+            "x.example://s3.amazonaws.com",
+            "s3x://s3.amazonaws.com",
+            "https://s3.amazonaws.com@x.example",
+            "https://x.example/s3.amazonaws.com",
+            "HTTPS://s3.amazonaws.com",
+        ] {
+            for prefix in S3_PREFIXES {
+                let key = format!("{prefix}endpoint");
+                assert_rejected(
+                    &[S3_WAREHOUSE, (&key, endpoint)],
+                    &format!("paimon option `{key}` `{endpoint}` without explicit credentials"),
+                );
+                check(&[
+                    S3_WAREHOUSE,
+                    (&key, endpoint),
+                    ("s3.access-key", "ak"),
+                    ("s3.secret-key", "sk"),
+                ])
+                .unwrap();
+            }
+        }
+        for endpoint in ["s3.us-east-1.amazonaws.com", "https://S3.AMAZONAWS.COM."] {
+            check(&[S3_WAREHOUSE, ("s3.endpoint", endpoint)]).unwrap();
+        }
     }
 
     #[test]

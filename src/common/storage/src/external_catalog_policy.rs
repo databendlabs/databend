@@ -86,17 +86,17 @@ pub fn ensure_default_credentials_endpoint(
 }
 
 /// Rejects a GCS credential that is not a base64 encoded service account key,
-/// as stages do.
-pub fn ensure_catalog_gcs_credential(what: &str, credential: &str) -> Result<()> {
+/// as stages do, and returns the key with only the fields signing needs.
+pub fn sanitize_catalog_gcs_credential(what: &str, credential: &str) -> Result<String> {
     sanitize_gcs_service_account(credential)
-        .map(|_| ())
         .map_err(|err| ErrorCode::StorageInsecure(format!("{what}: {err}")))
 }
 
 /// Whether `endpoint`, a URL or a bare host, is an official endpoint of
-/// `service`.
+/// `service`: the host that the storage client of `service` sends requests
+/// to is one of the service's own hosts.
 pub fn is_official_endpoint(service: CloudService, endpoint: &str) -> bool {
-    let Some(host) = endpoint_host(endpoint) else {
+    let Some(host) = endpoint_host(service, endpoint) else {
         return false;
     };
     match service {
@@ -150,17 +150,53 @@ fn insecure(what: String) -> ErrorCode {
     ))
 }
 
-/// The lower-cased host of a URL, or of a bare `host[:port]`.
-fn endpoint_host(endpoint: &str) -> Option<String> {
-    let endpoint = endpoint.trim();
-    let url = if endpoint.contains("://") {
-        url::Url::parse(endpoint)
-    } else {
-        url::Url::parse(&format!("https://{endpoint}"))
-    }
-    .ok()?;
-    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+/// The lower-cased host that requests to `endpoint` go to, completing the
+/// endpoint as the storage client of `service` does. `None` if the endpoint
+/// is not an HTTP(S) URL or a bare `host[:port]`.
+fn endpoint_host(service: CloudService, endpoint: &str) -> Option<String> {
+    let host = match service {
+        // OpenDAL's S3 service keeps an endpoint that starts with `http`
+        // as is, and adds `https://` to any other.
+        CloudService::Aws => {
+            let url = if endpoint.starts_with("http") {
+                endpoint.to_string()
+            } else {
+                format!("https://{endpoint}")
+            };
+            http_url_host(&url, &[])?
+        }
+        // OpenDAL's OSS service parses the endpoint as an HTTP URI and
+        // adds `https://` without a scheme.
+        CloudService::Oss => {
+            let uri = endpoint.trim().parse::<http::Uri>().ok()?;
+            if !matches!(uri.scheme_str(), None | Some("http") | Some("https")) {
+                return None;
+            }
+            uri.host()?.to_string()
+        }
+        // Azure locations name the storage host with their own schemes.
+        CloudService::Azure => http_url_host(endpoint.trim(), &["abfs", "abfss", "wasb", "wasbs"])?,
+        CloudService::Gcs | CloudService::AzureAuthority | CloudService::Dlf => {
+            let endpoint = endpoint.trim();
+            if endpoint.contains("://") {
+                http_url_host(endpoint, &[])?
+            } else {
+                http_url_host(&format!("https://{endpoint}"), &[])?
+            }
+        }
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
     (!host.is_empty()).then_some(host)
+}
+
+/// The host of an `http`, `https` or `other_schemes` URL.
+fn http_url_host(url: &str, other_schemes: &[&str]) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" && !other_schemes.contains(&scheme) {
+        return None;
+    }
+    url.host_str().map(str::to_string)
 }
 
 /// `<service>[.dualstack][.<region>].amazonaws.com[.cn]` for S3, Glue and S3
