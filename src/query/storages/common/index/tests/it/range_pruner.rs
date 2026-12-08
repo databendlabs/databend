@@ -1444,6 +1444,9 @@ fn test_range_index_contains_gap_pruning() {
         int_stats(200, 300),
         1
     ));
+    // The generic `contains` returns false, not NULL, on NULL rows: `NOT contains` keeps them.
+    let sql = "NOT contains([CAST(1 AS BIGINT NULL)], a_null)";
+    assert!(keeps(sql, "a_null", int_stats(1, 1), 1));
     // `NOT contains` is true on a gap.
     assert_eq!(
         fold("NOT contains([100, 500], a)", "a", int_stats(200, 300), 0),

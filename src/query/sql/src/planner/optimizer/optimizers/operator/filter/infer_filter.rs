@@ -1737,6 +1737,7 @@ mod tests {
     fn test_infer_filter_rewrites_contains_cast_to_native_type() {
         use databend_common_expression::FromData;
         use databend_common_expression::types::StringType;
+        use databend_common_expression::types::TimestampType;
 
         let make_str_arr = |vals: Vec<&str>| -> ScalarExpr {
             ScalarExpr::TypedConstantExpr(
@@ -1891,6 +1892,46 @@ mod tests {
                 assert_eq!(call.arguments[1], cast_int_null);
             }
             other => panic!("expected untouched contains call, got {other:?}"),
+        }
+
+        // 5. `to_hex` is not a cast: `contains(['10'], to_hex(id))` matches `id = 16`.
+        // 6. A cast to a timestamp depends on the session timezone.
+        let date_col = column(3, DataType::Date);
+        let timestamps = ScalarExpr::TypedConstantExpr(
+            ConstantExpr {
+                span: None,
+                value: Scalar::Array(TimestampType::from_data(vec![1_704_096_000_000_000])),
+            },
+            DataType::Array(Box::new(DataType::Timestamp)),
+        );
+        let untouched = [
+            make_contains(
+                make_str_arr(vec!["10"]),
+                FunctionCall {
+                    span: None,
+                    params: vec![],
+                    arguments: vec![column(0, DataType::Number(NumberDataType::Int64))],
+                    func_name: "to_hex".to_string(),
+                    return_type: Box::new(DataType::String),
+                }
+                .into(),
+            ),
+            make_contains(
+                timestamps,
+                CastExpr {
+                    span: None,
+                    is_try: false,
+                    argument: Box::new(date_col),
+                    target_type: Box::new(DataType::Timestamp),
+                }
+                .into(),
+            ),
+        ];
+        for pred in untouched {
+            let optimized = InferFilterOptimizer::new(None)
+                .optimize(vec![pred.clone()])
+                .unwrap();
+            assert_eq!(optimized, vec![pred]);
         }
     }
 }

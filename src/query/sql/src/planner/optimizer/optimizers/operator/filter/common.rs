@@ -234,7 +234,9 @@ fn try_rewrite_contains_cast_call(expr: &mut ScalarExpr) -> Result<bool> {
         if src_inner == dest_inner || elem_ty.remove_nullable() != dest_inner {
             break;
         }
-        if !is_fast_contains_target_type(&src_inner) {
+        // Casts from or to a timestamp depend on the session timezone, which the
+        // reverse cast below does not know.
+        if !is_fast_contains_target_type(&src_inner) || matches!(dest_inner, DataType::Timestamp) {
             break;
         }
         if !classify_conversion(&src_type, &dest_type).is_lossless_injective() {
@@ -303,11 +305,7 @@ fn try_rewrite_contains_cast_call(expr: &mut ScalarExpr) -> Result<bool> {
 fn is_fast_contains_target_type(ty: &DataType) -> bool {
     match ty {
         DataType::Number(n) => !n.is_float(),
-        DataType::Decimal(_)
-        | DataType::String
-        | DataType::Date
-        | DataType::Timestamp
-        | DataType::Boolean => true,
+        DataType::Decimal(_) | DataType::String | DataType::Date | DataType::Boolean => true,
         _ => false,
     }
 }
@@ -344,11 +342,18 @@ fn extract_scalar_cast_like(expr: &ScalarExpr) -> Option<(&ScalarExpr, DataType)
             arguments,
             return_type,
             ..
-        }) if func_name.starts_with("to_") && arguments.len() == 1 => {
+        }) if arguments.len() == 1 && is_cast_function(func_name, return_type) => {
             Some((&arguments[0], (**return_type).clone()))
         }
         _ => None,
     }
+}
+
+/// Whether `func_name` is the function a `CAST` to `return_type` evaluates, such as
+/// `to_string` or `to_int64`, and not another `to_*` function such as `to_hex`.
+fn is_cast_function(func_name: &str, return_type: &DataType) -> bool {
+    let target = return_type.remove_nullable().to_string().to_lowercase();
+    func_name.strip_prefix("to_") == Some(target.as_str())
 }
 
 /// Casts each array element back to `src_inner`, keeping the ones that cast forward to

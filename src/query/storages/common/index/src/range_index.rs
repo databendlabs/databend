@@ -655,7 +655,7 @@ impl ContainsPredicate {
         let idx = self
             .values
             .partition_point(|v| v.partial_cmp(&min) == Some(Ordering::Less));
-        let domain = match self.values.get(idx).map(|v| (v, v.partial_cmp(&max))) {
+        let mut domain = match self.values.get(idx).map(|v| (v, v.partial_cmp(&max))) {
             None | Some((_, Some(Ordering::Greater))) => BooleanDomain {
                 has_false: true,
                 has_true: false,
@@ -674,7 +674,11 @@ impl ContainsPredicate {
                 has_null,
                 value: Some(Box::new(Domain::Boolean(domain))),
             }),
-            false => Domain::Boolean(domain),
+            // A non-nullable `contains` is false on NULL rows.
+            false => {
+                domain.has_false |= has_null;
+                Domain::Boolean(domain)
+            }
         }
     }
 }
