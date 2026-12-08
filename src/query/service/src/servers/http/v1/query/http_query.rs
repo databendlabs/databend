@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -691,6 +693,9 @@ pub struct HttpQuery {
     // client states
     client_state: Arc<Mutex<ClientState>>,
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
+    /// Set until the handler that started the query has built page 0, so a
+    /// retried submission cannot advance pagination underneath it.
+    initial_response_pending: AtomicBool,
     /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
     saved_result_cache_key: Mutex<String>,
 }
@@ -799,6 +804,7 @@ impl HttpQuery {
             temp_tbl_mgr: session.temp_tbl_mgr(),
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
+            initial_response_pending: AtomicBool::new(true),
             saved_result_cache_key: Default::default(),
         })
     }
@@ -806,9 +812,30 @@ impl HttpQuery {
     #[async_backtrace::framed]
     #[fastrace::trace(name = "HttpQuery::get_response_page",properties = {"page_no": "{page_no}"})]
     pub async fn get_response_page(&self, page_no: usize) -> Result<HttpQueryResponseInternal> {
+        self.get_response_page_inner(page_no, false).await
+    }
+
+    pub(super) fn initial_response_pending(&self) -> bool {
+        self.initial_response_pending.load(Ordering::Acquire)
+    }
+
+    pub(super) fn finish_initial_response(&self) {
+        self.initial_response_pending
+            .store(false, Ordering::Release);
+    }
+
+    pub(crate) async fn recover_initial_response(&self) -> Result<HttpQueryResponseInternal> {
+        self.get_response_page_inner(0, true).await
+    }
+
+    async fn get_response_page_inner(
+        &self,
+        page_no: usize,
+        include_session: bool,
+    ) -> Result<HttpQueryResponseInternal> {
         let data = Some(self.get_page(page_no).await?);
         let state = self.get_state();
-        let session = self.get_response_session().await?;
+        let session = self.get_response_session(include_session).await?;
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -841,7 +868,7 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_response_session(&self) -> Result<Option<HttpSessionConf>> {
+    async fn get_response_session(&self, include_session: bool) -> Result<Option<HttpSessionConf>> {
         // reply the updated session state, includes:
         // - current_database: updated by USE XXX;
         // - role: updated by SET ROLE;
@@ -893,7 +920,8 @@ impl HttpQuery {
 
             internal: Some(internal),
         };
-        let session = if executor.last_session_conf.as_ref() == Some(&session) {
+        // A retried submission may have lost the response that first carried this session.
+        let session = if !include_session && executor.last_session_conf.as_ref() == Some(&session) {
             None
         } else {
             executor.last_session_conf = Some(session.clone());
@@ -947,10 +975,13 @@ impl HttpQuery {
         Ok(response)
     }
 
-    pub async fn start_query(
+    /// With `require_read_only`, the statement is planned but runs only if
+    /// it is a query without side effects, see `is_replay_safe`.
+    pub(crate) fn start_query(
         &mut self,
         sql: String,
         params: Option<serde_json::Value>,
+        require_read_only: bool,
     ) -> Result<()> {
         let (block_sender, query_context, arrow_result_version, arrow_features) = {
             let state = &mut self.execute_state.lock().state;
@@ -984,6 +1015,7 @@ impl HttpQuery {
                         query_state.clone(),
                         sql,
                         params,
+                        require_read_only,
                         query_session,
                         query_context.clone(),
                         arrow_result_version,
@@ -1190,8 +1222,7 @@ mod tests {
             assert_eq!(first.state.state, ExecuteStateKind::Starting);
             assert_eq!(first.session.unwrap().txn_state, Some(TxnState::AutoCommit));
             query
-                .start_query(req.sql, None)
-                .await
+                .start_query(req.sql, None, false)
                 .map_err(HttpErrorCode::server_error)?;
             let state = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {

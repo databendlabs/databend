@@ -44,6 +44,7 @@ use serde::Serialize;
 use super::http_query::HttpSessionConf;
 use super::http_query::ResponseState;
 use super::http_query_manager::HttpQueryManager;
+use super::replay_safety::is_replay_safe;
 use super::sized_spsc::SizedChannelSender;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterFactory;
@@ -441,6 +442,7 @@ impl ExecuteState {
         executor: Arc<Mutex<Executor>>,
         sql: String,
         params: Option<serde_json::Value>,
+        require_read_only: bool,
         session: Arc<Session>,
         ctx: Arc<QueryContext>,
         arrow_result_version: Option<u64>,
@@ -457,6 +459,14 @@ impl ExecuteState {
             .await
             .map_err(|err| err.display_with_sql(&sql))
             .with_context(make_error)?;
+
+        if require_read_only && !is_replay_safe(&ctx, &plan).with_context(make_error)? {
+            return Err(ErrorCode::QuerySubmissionOutcomeUnknown(
+                "Query submission outcome unknown: no retained submission on this node, \
+                 and the statement may have side effects",
+            ))
+            .with_context(make_error);
+        }
 
         Self::apply_settings(
             &ctx,

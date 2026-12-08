@@ -24,6 +24,7 @@ mod http_query;
 mod http_query_context;
 mod http_query_manager;
 mod page_manager;
+mod replay_safety;
 mod result_cache_owner;
 pub mod sized_spsc;
 
@@ -43,6 +44,7 @@ pub use http_query::ResponseState;
 pub use http_query_context::HttpQueryContext;
 pub(crate) use http_query_manager::CloseReason;
 pub use http_query_manager::HttpQueryManager;
+pub(crate) use http_query_manager::QueryStart;
 pub use page_manager::PageManager;
 pub use page_manager::ResponseData;
 pub use sized_spsc::Wait;
