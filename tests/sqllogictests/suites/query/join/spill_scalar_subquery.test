@@ -1,0 +1,61 @@
+# A scalar subquery whose result is filtered on becomes an inner join that
+# still checks each build row matches at most once. With the outer table on
+# the build side, every spill round must start with a fresh match map.
+statement ok
+set force_join_data_spill = 1;
+
+statement ok
+set join_spilling_buffer_threshold_per_proc_mb = 1;
+
+statement ok
+set max_threads = 4;
+
+statement ok
+create or replace table spill_scalar_outer as select number as a from numbers(1000);
+
+statement ok
+create or replace table spill_scalar_inner as select number as a, number as b from numbers(10000);
+
+query II
+select count(*), sum(a) from spill_scalar_outer
+where a = (select b from spill_scalar_inner where spill_scalar_inner.a = spill_scalar_outer.a);
+----
+1000 499500
+
+statement error 2803
+set join_spilling_partition_bits = 32;
+
+statement ok
+set join_spilling_partition_bits = 16;
+
+query II
+select count(*), sum(a) from spill_scalar_outer
+where a = (select b from spill_scalar_inner where spill_scalar_inner.a = spill_scalar_outer.a);
+----
+1000 499500
+
+statement ok
+set join_spilling_partition_bits = 0;
+
+query II
+select count(*), sum(a) from spill_scalar_outer
+where a = (select b from spill_scalar_inner where spill_scalar_inner.a = spill_scalar_outer.a);
+----
+1000 499500
+
+statement ok
+unset join_spilling_partition_bits;
+
+# More than one match for an outer row is still reported.
+statement ok
+insert into spill_scalar_inner values (7, 7);
+
+statement error 1001
+select count(*) from spill_scalar_outer
+where a = (select b from spill_scalar_inner where spill_scalar_inner.a = spill_scalar_outer.a);
+
+statement ok
+drop table spill_scalar_outer;
+
+statement ok
+drop table spill_scalar_inner;
