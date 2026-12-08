@@ -29,12 +29,13 @@ use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_storages_fuse::table_functions::SimpleTableFunc;
 use databend_common_storages_fuse::table_functions::bool_literal;
 use databend_common_storages_fuse::table_functions::bool_value;
+use databend_common_storages_fuse::table_functions::get_vacuum_target;
 use databend_common_storages_fuse::table_functions::parse_db_tb_args;
 use databend_common_storages_fuse::table_functions::string_literal;
 use databend_common_storages_fuse::table_functions::string_value;
 
 use crate::sessions::TableContext;
-use crate::table_functions::fuse_vacuum2::vacuum_table;
+use crate::table_functions::fuse_vacuum2::vacuum_resolved_table;
 use crate::table_functions::fuse_vacuum2::vacuum_tables;
 
 enum Vacuum2TableArgs {
@@ -82,25 +83,26 @@ impl SimpleTableFunc for FuseVacuum2Table {
         ctx: &Arc<dyn TableContext>,
         _: &DataSourcePlan,
     ) -> Result<Option<DataBlock>> {
-        LicenseManagerSwitch::instance().check_enterprise_enabled(ctx.get_license_key(), Vacuum)?;
-
-        let catalog = ctx.get_catalog(CATALOG_DEFAULT).await?;
-        match &self.args {
+        let (target, respect_flash_back) = match &self.args {
             Vacuum2TableArgs::SingleTable {
                 arg_database_name,
                 arg_table_name,
                 respect_flash_back,
-            } => {
-                vacuum_table(
-                    ctx,
-                    catalog.as_ref(),
-                    arg_database_name,
-                    arg_table_name,
-                    respect_flash_back.unwrap_or_default(),
-                )
-                .await?
+            } => (
+                Some((arg_database_name.as_str(), arg_table_name.as_str())),
+                respect_flash_back.unwrap_or_default(),
+            ),
+            Vacuum2TableArgs::All => (None, false),
+        };
+        let table = get_vacuum_target(ctx.as_ref(), target).await?;
+        LicenseManagerSwitch::instance().check_enterprise_enabled(ctx.get_license_key(), Vacuum)?;
+
+        match table {
+            Some(table) => vacuum_resolved_table(ctx, table.as_ref(), respect_flash_back).await?,
+            None => {
+                let catalog = ctx.get_catalog(CATALOG_DEFAULT).await?;
+                vacuum_tables(ctx, catalog.as_ref(), None).await?
             }
-            Vacuum2TableArgs::All => vacuum_tables(ctx, catalog.as_ref(), None).await?,
         };
         Ok(None)
     }

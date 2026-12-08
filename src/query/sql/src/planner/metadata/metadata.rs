@@ -457,6 +457,7 @@ impl Metadata {
             alias_name: table_alias_name,
             source_of_view,
             source_of_stage,
+            source_of_table_function: false,
             stream_lineage_source: None,
         };
         self.tables.push(table_entry);
@@ -681,6 +682,11 @@ impl Metadata {
         self.tables[table_index].stream_lineage_source = Some(relation);
     }
 
+    /// Mark the table entry as the result of a built-in table function call.
+    pub fn set_source_of_table_function(&mut self, table_index: IndexType) {
+        self.tables[table_index].source_of_table_function = true;
+    }
+
     pub fn replace_all_tables(&mut self, table: Arc<dyn Table>) {
         for entry in self.tables.iter_mut() {
             entry.table = table.clone();
@@ -704,6 +710,9 @@ pub struct TableEntry {
     source_of_view: bool,
 
     source_of_stage: bool,
+    /// Whether the entry is a built-in table function call. Table functions are bound in the
+    /// `system` database, so the name alone does not tell one from a system table.
+    source_of_table_function: bool,
     /// Source relation for a transparent stream scan. Stream data columns are
     /// attributed to this relation; stream metadata columns are excluded.
     stream_lineage_source: Option<LineageSourceRelation>,
@@ -781,6 +790,11 @@ impl TableEntry {
     /// Return true if it is source from stage.
     pub fn is_source_of_stage(&self) -> bool {
         self.source_of_stage
+    }
+
+    /// Return true if it is a built-in table function call.
+    pub fn is_source_of_table_function(&self) -> bool {
+        self.source_of_table_function
     }
 
     pub(crate) fn stream_lineage_source(&self) -> Option<&LineageSourceRelation> {

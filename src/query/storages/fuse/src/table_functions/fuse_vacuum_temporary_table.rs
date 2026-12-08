@@ -37,6 +37,7 @@ use log::info;
 
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleTableFunc;
+use crate::table_functions::get_vacuum_target;
 
 fn parse_temp_table_session<'a>(
     path: &'a str,
@@ -174,6 +175,8 @@ impl SimpleTableFunc for FuseVacuumTemporaryTable {
         ctx: &Arc<dyn TableContext>,
         _plan: &DataSourcePlan,
     ) -> Result<Option<DataBlock>> {
+        // VACUUM TEMPORARY FILES needs SUPER, and so does this function.
+        get_vacuum_target(ctx.as_ref(), None).await?;
         let session_num = vacuum_inactive_temp_tables(ctx, self.limit).await?;
         let col: Vec<String> = vec![format!(
             "Ok: processed temporary tables from {} inactive sessions",
