@@ -70,6 +70,12 @@ echo "insert overwrite t20_0012 values(3),(4)" | $TEST_USER_CONNECT
 ## same when the source is a stage, which is planned as copy into table
 echo "insert overwrite t20_0012 from @~/t20_0012_overwrite/ file_format = (type = csv)" | $TEST_USER_CONNECT
 
+## multi-table insert checks every target, including INSERT ALL without WHEN - expect errors
+run_root_sql "create table db01.t20_0012_other(c int not null);"
+echo "insert all into db01.t20_0012_other select 5" | $TEST_USER_CONNECT
+echo "insert all into t20_0012 into db01.t20_0012_other select 5" | $TEST_USER_CONNECT
+echo "insert overwrite all into t20_0012 select 5" | $TEST_USER_CONNECT
+
 ## verify
 echo "select * from t20_0012 order by c" | $TEST_USER_CONNECT
 

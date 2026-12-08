@@ -11,6 +11,9 @@ Error: APIError: QueryFailed: [1063]Permission denied: privilege [Insert] is req
 2
 Error: APIError: QueryFailed: [1063]Permission denied: privilege [Delete] is required on 'default'.'default'.'t20_0012' for user 'test-user'@'%' with roles [public,test-role1,test-role2]
 Error: APIError: QueryFailed: [1063]Permission denied: privilege [Delete] is required on 'default'.'default'.'t20_0012' for user 'test-user'@'%' with roles [public,test-role1,test-role2]
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Insert] is required on 'default'.'db01'.'t20_0012_other' for user 'test-user'@'%' with roles [public,test-role1,test-role2]
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Insert] is required on 'default'.'db01'.'t20_0012_other' for user 'test-user'@'%' with roles [public,test-role1,test-role2]
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Delete] is required on 'default'.'default'.'t20_0012' for user 'test-user'@'%' with roles [public,test-role1,test-role2]
 1
 2
 test -- update
