@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use databend_common_meta_app::KeyExistsBuilder;
 use databend_common_meta_app::KeyWithTenant;
@@ -24,6 +25,7 @@ use databend_common_meta_app::schema::CreateIndexReply;
 use databend_common_meta_app::schema::CreateIndexReq;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
+use databend_common_meta_app::schema::DatabaseIdToName;
 use databend_common_meta_app::schema::DropTableIndexReq;
 use databend_common_meta_app::schema::GetIndexReply;
 use databend_common_meta_app::schema::GetMarkedDeletedIndexesReply;
@@ -32,6 +34,7 @@ use databend_common_meta_app::schema::IndexMeta;
 use databend_common_meta_app::schema::IndexNameIdentRaw;
 use databend_common_meta_app::schema::ListIndexesReq;
 use databend_common_meta_app::schema::TableId;
+use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::index_id_ident::IndexId;
 use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
@@ -254,6 +257,7 @@ where
                 .or_insert_with(Vec::new)
                 .push((index_id, index_meta));
         }
+        retain_tables_of_tenant(self, tenant, &mut table_indexes).await?;
         Ok(GetMarkedDeletedIndexesReply { table_indexes })
     }
 
@@ -490,6 +494,7 @@ where
                 .or_insert_with(Vec::new)
                 .push((index_name, index_version, index_meta));
         }
+        retain_tables_of_tenant(self, tenant, &mut table_indexes).await?;
         Ok(GetMarkedDeletedTableIndexesReply { table_indexes })
     }
 
@@ -564,4 +569,63 @@ where
     KV: Send + Sync,
     KV: kvapi::KVApi<Error = MetaError> + ?Sized,
 {
+}
+
+/// Keep only the entries whose table belongs to `tenant`.
+///
+/// Marked-deleted index keys do not contain a tenant
+/// (`__fd_marked_deleted_[table_]index/<table_id>/...`), so a listing of them returns entries of
+/// every tenant. The owner is resolved through `table_id -> (db_id, table_name)` and
+/// `db_id -> (tenant, db_name)`. Entries whose owner cannot be resolved are dropped.
+async fn retain_tables_of_tenant<KV, V>(
+    kv_api: &KV,
+    tenant: &Tenant,
+    table_indexes: &mut HashMap<u64, V>,
+) -> Result<(), MetaError>
+where
+    KV: kvapi::KVApi<Error = MetaError> + ?Sized,
+    V: Send,
+{
+    if table_indexes.is_empty() {
+        return Ok(());
+    }
+
+    let table_ids = table_indexes.keys().copied().collect::<Vec<_>>();
+    let table_names = kv_api
+        .get_pb_values_vec(table_ids.iter().map(|id| TableIdToName { table_id: *id }))
+        .await?;
+
+    let table_db_ids = table_ids
+        .into_iter()
+        .zip(table_names)
+        .filter_map(|(table_id, name)| name.map(|name| (table_id, name.data.db_id)))
+        .collect::<Vec<_>>();
+
+    let db_ids = table_db_ids
+        .iter()
+        .map(|(_, db_id)| *db_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let db_names = kv_api
+        .get_pb_values_vec(db_ids.iter().map(|db_id| DatabaseIdToName::new(*db_id)))
+        .await?;
+    let tenant_db_ids = db_ids
+        .into_iter()
+        .zip(db_names)
+        .filter(|(_, name)| {
+            name.as_ref()
+                .is_some_and(|name| name.data.tenant_name() == tenant.tenant_name())
+        })
+        .map(|(db_id, _)| db_id)
+        .collect::<HashSet<_>>();
+
+    let tenant_table_ids = table_db_ids
+        .into_iter()
+        .filter(|(_, db_id)| tenant_db_ids.contains(db_id))
+        .map(|(table_id, _)| table_id)
+        .collect::<HashSet<_>>();
+
+    table_indexes.retain(|table_id, _| tenant_table_ids.contains(table_id));
+    Ok(())
 }
