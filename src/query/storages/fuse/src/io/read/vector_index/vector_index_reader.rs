@@ -257,6 +257,7 @@ mod tests {
                 max_gap_size: 1024,
                 max_range_size: 1024 * 1024,
                 parquet_fast_read_bytes: 0,
+                remote_merge: false,
             },
             CachePolicy::DEFAULT,
             DistanceType::L2,
@@ -369,6 +370,7 @@ mod tests {
             max_gap_size: 0,
             max_range_size: 1024 * 1024,
             parquet_fast_read_bytes: 0,
+            remote_merge: false,
         };
         let mut refine =
             RefineData::open(&operator, &location, &identity, ROWS, CachePolicy::DEFAULT).await?;

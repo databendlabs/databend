@@ -384,6 +384,7 @@ mod tests {
             max_gap_size: 0,
             max_range_size: 0,
             parquet_fast_read_bytes: u64::MAX,
+            remote_merge: false,
         }
     }
 

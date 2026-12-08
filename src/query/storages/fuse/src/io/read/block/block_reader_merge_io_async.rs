@@ -30,6 +30,7 @@ use databend_storages_common_cache::TableDataCacheKey;
 use databend_storages_common_cache::UnitsRead;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_io::MergeIOReadResult;
+use databend_storages_common_io::MergeIOReader;
 use databend_storages_common_io::OwnerMemory;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockDataFile;
@@ -99,16 +100,46 @@ impl BlockReader {
             .await
     }
 
-    /// The bytes of `block` that [`Self::read_block_files`] reads.
+    /// The bytes of `block` that [`Self::read_block_files`] reads with `settings`: the merged
+    /// reads, with the bytes between the column chunks they read.
     pub fn block_files_read_size(
         &self,
+        settings: &ReadSettings,
         block: &BlockMeta,
         ignore_column_ids: &Option<HashSet<ColumnId>>,
     ) -> u64 {
-        match self.reads_whole_file(block, ignore_column_ids) {
-            true => block.file_size,
-            false => self.projected_bytes(block, ignore_column_ids),
+        if self.reads_whole_file(block, ignore_column_ids) {
+            return block.file_size;
         }
+        block
+            .data_files()
+            .iter()
+            .map(|file| {
+                let ranges = self
+                    .projected_column_metas(file.col_metas, ignore_column_ids)
+                    .map(|meta| {
+                        let (offset, len) = meta.offset_length();
+                        offset..offset + len
+                    });
+                MergeIOReader::merge_ranges(settings, &self.operator, ranges).merged_bytes()
+            })
+            .sum()
+    }
+
+    /// The chunks in `col_metas` of the projected columns but `ignore_column_ids`.
+    fn projected_column_metas<'a>(
+        &'a self,
+        col_metas: &'a HashMap<ColumnId, ColumnMeta>,
+        ignore_column_ids: &'a Option<HashSet<ColumnId>>,
+    ) -> impl Iterator<Item = &'a ColumnMeta> + 'a {
+        self.project_indices
+            .values()
+            .filter(move |(column_id, _, _)| {
+                ignore_column_ids
+                    .as_ref()
+                    .is_none_or(|ignored| !ignored.contains(column_id))
+            })
+            .filter_map(move |(column_id, _, _)| col_metas.get(column_id))
     }
 
     fn projected_bytes(

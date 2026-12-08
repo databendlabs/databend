@@ -227,9 +227,10 @@ impl PatcherShared {
 
         let context = &self.config.aggregation_ctx;
         let unread = self.unread_columns();
-        let bytes = context
-            .block_reader
-            .block_files_read_size(&block_meta, unread);
+        let bytes =
+            context
+                .block_reader
+                .block_files_read_size(&context.read_settings, &block_meta, unread);
         let permits = bytes.clamp(1, IO_BYTES_PER_PATCHER as u64) as u32;
         let permit = self
             .io_bytes

@@ -121,6 +121,8 @@ pub fn full_read_settings(settings: &ReadSettings, length: u64) -> ReadSettings 
     ReadSettings {
         max_gap_size: settings.max_gap_size.max(FULL_READ_MAX_GAP),
         max_range_size: settings.max_range_size.max(length),
+        // These bounds hold whatever the storage.
+        remote_merge: false,
         ..*settings
     }
 }

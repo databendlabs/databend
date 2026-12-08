@@ -148,6 +148,7 @@ pub(crate) mod test_util {
             max_gap_size,
             max_range_size,
             parquet_fast_read_bytes: 0,
+            remote_merge: false,
         }
     }
 }

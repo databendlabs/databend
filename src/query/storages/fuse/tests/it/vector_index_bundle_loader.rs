@@ -138,6 +138,7 @@ const UNMERGED: ReadSettings = ReadSettings {
     max_gap_size: 0,
     max_range_size: 0,
     parquet_fast_read_bytes: 0,
+    remote_merge: false,
 };
 
 async fn read(
@@ -255,6 +256,7 @@ async fn test_full_read_merges_missing_pages() -> Result<()> {
         max_gap_size: 48,
         max_range_size: 512 * 1024,
         parquet_fast_read_bytes: 0,
+        remote_merge: false,
     };
 
     let mut requests = Vec::new();
