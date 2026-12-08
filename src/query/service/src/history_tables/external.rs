@@ -14,7 +14,13 @@
 
 use std::collections::BTreeMap;
 
+use databend_common_ast::ast::UriLocation;
+use databend_common_base::runtime::CaptureLogSettings;
+use databend_common_base::runtime::ThreadTracker;
+use databend_common_base::runtime::TrackingPayloadExt;
+use databend_common_exception::Result;
 use databend_common_meta_app::storage::StorageParams;
+use databend_common_sql::binder::parse_uri_location;
 use opendal::Scheme;
 use opendal::raw::normalize_root;
 
@@ -56,13 +62,29 @@ impl ExternalStorageConnection {
         connection_params.join(" ")
     }
 
+    fn stage_uri(&self, stage_name: &str) -> String {
+        format!("{}stage/internal/{}/", self.uri, stage_name)
+    }
+
     pub fn to_create_stage_sql(&self, stage_name: &str) -> String {
-        let uri = format!("{}stage/internal/{}/", self.uri, stage_name);
+        let uri = self.stage_uri(stage_name);
         let connection_str = self.to_connection_string();
         format!(
             "CREATE STAGE IF NOT EXISTS {} URL='{}' CONNECTION = ({})",
             stage_name, uri, connection_str
         )
+    }
+
+    /// Storage params of the stage created by `to_create_stage_sql`.
+    pub async fn stage_storage_params(&self, stage_name: &str) -> Result<StorageParams> {
+        let mut location = UriLocation::from_uri(self.stage_uri(stage_name), self.params.clone())?;
+        let mut payload = ThreadTracker::new_tracking_payload();
+        payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
+        // History storage comes from server config.
+        let (params, _) = payload
+            .tracking(parse_uri_location(&mut location, true))
+            .await?;
+        Ok(params)
     }
 
     pub fn to_create_table_sql(&self, table_definition: &str, table_name: &str) -> String {
@@ -198,7 +220,12 @@ pub fn get_external_storage_connection(
 
 #[cfg(test)]
 mod tests {
+    use databend_common_meta_app::storage::StorageS3Config;
+    use databend_common_storage::HistoryLogStage;
+    use databend_common_users::UserApiProvider;
+
     use super::*;
+    use crate::test_kits::TestFixture;
 
     #[test]
     fn test_to_create_stage_sql() {
@@ -237,5 +264,35 @@ mod tests {
             result,
             "CREATE TABLE system_history.log_history (timestamp TIMESTAMP, level STRING, message STRING) 's3://test-bucket/test/log_history/' CONNECTION = (ACCESS_KEY_ID = 'test_key') CLUSTER BY (timestamp, level)"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_stage_storage_params_match_created_stage() -> Result<()> {
+        let fixture = TestFixture::setup_with_history_log().await?;
+        let connection = get_external_storage_connection(&StorageParams::S3(StorageS3Config {
+            endpoint_url: "https://127.0.0.1:9900".to_string(),
+            region: "us-east-1".to_string(),
+            bucket: "history".to_string(),
+            root: "/logs/".to_string(),
+            access_key_id: "access_key_id".to_string(),
+            secret_access_key: "secret_access_key".to_string(),
+            ..Default::default()
+        }));
+        let stage_name = "history_stage";
+        let storage = connection.stage_storage_params(stage_name).await?;
+        let expected = HistoryLogStage::init();
+        expected.set_expected(stage_name.to_string(), storage);
+
+        let mut payload = ThreadTracker::new_tracking_payload();
+        payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
+        payload
+            .tracking(fixture.execute_command(&connection.to_create_stage_sql(stage_name)))
+            .await?;
+
+        let stage = UserApiProvider::instance()
+            .get_stage(&fixture.default_tenant(), stage_name)
+            .await?;
+        assert!(expected.matches(&stage), "{stage:?}");
+        Ok(())
     }
 }

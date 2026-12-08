@@ -2269,7 +2269,8 @@ impl AccessChecker for PrivilegeAccess {
                 self.validate_drop_table_index_access(&plan.catalog, &plan.database, &plan.table)
                     .await?;
             }
-            Plan::CreateStage(_) => {
+            Plan::CreateStage(plan) => {
+                self.access_system_history(None, None, Some(&plan.stage_info.stage_name), UserPrivilegeType::Write)?;
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, true, false)
                     .await?;
             }

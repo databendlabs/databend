@@ -21,6 +21,8 @@ use std::sync::Arc;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_exception::ErrorCode;
+use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::storage::StorageParams;
 use log::LevelFilter;
 use serde::Deserialize;
@@ -159,12 +161,86 @@ pub fn is_history_log_context() -> bool {
     ThreadTracker::capture_log_settings().is_some_and(|settings| settings.level == LevelFilter::Off)
 }
 
+/// The node's history log stage on external storage, as resolved from
+/// `log.history.storage`.
+///
+/// History log queries treat their storage as server config, so they may use
+/// insecure storage and the ambient credential chain. The stage is looked up
+/// by name in meta, so this only holds while the stored stage still matches
+/// the configured storage.
+#[derive(Clone, Default)]
+pub struct HistoryLogStage {
+    expected: Arc<parking_lot::RwLock<Option<(String, StorageParams)>>>,
+}
+
+impl HistoryLogStage {
+    pub fn init() -> HistoryLogStage {
+        let stage = HistoryLogStage::default();
+        GlobalInstance::set(stage.clone());
+        stage
+    }
+
+    pub fn set_expected(&self, stage_name: String, storage: StorageParams) {
+        *self.expected.write() = Some((stage_name, storage));
+    }
+
+    pub fn matches(&self, stage: &StageInfo) -> bool {
+        self.expected
+            .read()
+            .as_ref()
+            .is_some_and(|(name, storage)| {
+                stage.stage_type == StageType::External
+                    && stage.stage_name == *name
+                    && storage_params_eq_ignore_credential_chain(
+                        &stage.stage_params.storage,
+                        storage,
+                    )
+            })
+    }
+}
+
+/// Whether a history log query is using the node's own history log stage.
+pub fn is_history_log_stage(stage: &StageInfo) -> bool {
+    is_history_log_context()
+        && GlobalInstance::try_get::<HistoryLogStage>().is_some_and(|s| s.matches(stage))
+}
+
+/// Compares storage params, ignoring the runtime-only credential chain flags.
+pub fn storage_params_eq_ignore_credential_chain(lhs: &StorageParams, rhs: &StorageParams) -> bool {
+    match (lhs, rhs) {
+        (StorageParams::S3(left), StorageParams::S3(right)) => {
+            let mut left = left.clone();
+            let mut right = right.clone();
+            left.disable_credential_loader = false;
+            right.disable_credential_loader = false;
+            left.allow_credential_chain = None;
+            right.allow_credential_chain = None;
+            left == right
+        }
+        (StorageParams::Gcs(left), StorageParams::Gcs(right)) => {
+            let mut left = left.clone();
+            let mut right = right.clone();
+            left.allow_credential_chain = None;
+            right.allow_credential_chain = None;
+            left == right
+        }
+        (StorageParams::Azblob(left), StorageParams::Azblob(right)) => {
+            let mut left = left.clone();
+            let mut right = right.clone();
+            left.allow_credential_chain = None;
+            right.allow_credential_chain = None;
+            left == right
+        }
+        _ => lhs == rhs,
+    }
+}
+
 /// Rejects insecure storage (e.g. `fs://`, plain `http://`) unless allowed.
 pub fn ensure_secure_storage_params(
     params: &StorageParams,
     allow_insecure: bool,
 ) -> databend_common_exception::Result<()> {
-    if params.is_secure() || allow_insecure || is_history_log_context() {
+    if params.is_secure() || allow_insecure {
         return Ok(());
     }
     Err(ErrorCode::StorageInsecure(format!(

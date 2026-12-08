@@ -23,10 +23,10 @@ use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRef;
-use databend_common_meta_app::storage::StorageParams;
 use databend_common_sql::Planner;
 use databend_common_sql::binder::parse_uri_location;
 use databend_common_sql::plans::Plan;
+use databend_common_storage::storage_params_eq_ignore_credential_chain;
 use log::info;
 
 use crate::history_tables::external::ExternalStorageConnection;
@@ -157,7 +157,7 @@ pub async fn should_reset(
         // External1 -> External2
         // return error to prevent cyclic conversion
         let is_same_params = current_storage_params
-            .map(|sp| storage_params_equal(sp, &new_storage_params))
+            .map(|sp| storage_params_eq_ignore_credential_chain(sp, &new_storage_params))
             .unwrap_or(false);
         if !is_same_params {
             info!(
@@ -186,35 +186,6 @@ pub async fn get_log_table(context: Arc<QueryContext>) -> Result<Option<Arc<dyn 
     }
 
     Ok(Some(table?))
-}
-
-fn storage_params_equal(lhs: &StorageParams, rhs: &StorageParams) -> bool {
-    match (lhs, rhs) {
-        (StorageParams::S3(left), StorageParams::S3(right)) => {
-            let mut left = left.clone();
-            let mut right = right.clone();
-            left.disable_credential_loader = false;
-            right.disable_credential_loader = false;
-            left.allow_credential_chain = None;
-            right.allow_credential_chain = None;
-            left == right
-        }
-        (StorageParams::Gcs(left), StorageParams::Gcs(right)) => {
-            let mut left = left.clone();
-            let mut right = right.clone();
-            left.allow_credential_chain = None;
-            right.allow_credential_chain = None;
-            left == right
-        }
-        (StorageParams::Azblob(left), StorageParams::Azblob(right)) => {
-            let mut left = left.clone();
-            let mut right = right.clone();
-            left.allow_credential_chain = None;
-            right.allow_credential_chain = None;
-            left == right
-        }
-        _ => lhs == rhs,
-    }
 }
 
 #[cfg(test)]

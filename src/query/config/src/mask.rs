@@ -19,6 +19,7 @@ use crate::config::CosStorageConfig;
 use crate::config::FsStorageConfig;
 use crate::config::GcsStorageConfig;
 use crate::config::HdfsConfig;
+use crate::config::LogConfig;
 use crate::config::MetaConfig;
 use crate::config::ObsStorageConfig;
 use crate::config::OssStorageConfig;
@@ -45,7 +46,7 @@ impl Config {
         Config {
             query: self.query.mask_display(),
             lineage: self.lineage,
-            log: self.log,
+            log: self.log.mask_display(),
             task: self.task,
             meta: self.meta.mask_display(),
             storage: self.storage.mask_display(),
@@ -68,6 +69,15 @@ impl QueryConfig {
             .as_ref()
             .map(|license| mask_sensitive_field(license));
 
+        masked_config
+    }
+}
+
+impl LogConfig {
+    fn mask_display(&self) -> Self {
+        let mut masked_config = self.clone();
+        masked_config.history.log_history_storage_params =
+            self.history.log_history_storage_params.mask_display();
         masked_config
     }
 }
@@ -378,6 +388,25 @@ mod tests {
         let masked_config = config.mask_display();
         assert_eq!(masked_config.cos_secret_id, "**********_id");
         assert_eq!(masked_config.cos_secret_key, "***********key");
+    }
+
+    #[test]
+    fn test_log_history_storage_mask_display() {
+        let mut config = Config::default();
+        config.log.history.log_history_storage_params = StorageConfig {
+            typ: "s3".to_string(),
+            s3: S3StorageConfig {
+                access_key_id: "access_key_id".to_string(),
+                secret_access_key: "secret_access_key".to_string(),
+                ..S3StorageConfig::default()
+            },
+            ..StorageConfig::default()
+        };
+
+        let masked_config = config.with_mask();
+        let s3 = &masked_config.log.history.log_history_storage_params.s3;
+        assert_eq!(s3.access_key_id, "**********_id");
+        assert_eq!(s3.secret_access_key, "*************_key");
     }
 
     #[test]

@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::FileLocation;
 use databend_common_ast::ast::UriLocation;
-use databend_common_base::runtime::ThreadTracker;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_catalog::table_context::TableContextAuthorization;
 use databend_common_exception::ErrorCode;
@@ -31,10 +30,10 @@ use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::Settings;
 use databend_common_storage::StagePathTraversalPolicy;
 use databend_common_storage::ensure_no_stage_path_traversal;
+use databend_common_storage::is_history_log_stage;
 use databend_common_storage::is_stage_path_traversal;
 use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
-use log::LevelFilter;
 use log::debug;
 
 use crate::binder::insert::LEGACY_STREAMING_LOAD_PLACEHOLDER;
@@ -384,11 +383,10 @@ impl<A> StageResolver<A> {
                 .get_stage(&self.tenant, &stage_name)
                 .await?
         };
-        if ThreadTracker::capture_log_settings()
-            .is_some_and(|settings| settings.level == LevelFilter::Off)
-        {
-            // History log transform queries use the internal history stage.
-            // Enable credential chain at runtime since the flag is not persisted in meta.
+        if is_history_log_stage(&stage) {
+            // History log transform queries use the history stage built from
+            // server config. Enable credential chain at runtime since the flag
+            // is not persisted in meta.
             stage.allow_credential_chain = true;
         }
 

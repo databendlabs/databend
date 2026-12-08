@@ -36,11 +36,13 @@ use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_sql::Planner;
 use databend_common_storage::DataOperator;
+use databend_common_storage::HistoryLogStage;
 use databend_common_storage::init_operator;
 use databend_common_tracing::GlobalLogger;
 use databend_common_tracing::HistoryTable;
 use databend_common_tracing::get_all_history_table_names;
 use databend_common_tracing::init_history_tables;
+use databend_common_users::UserApiProvider;
 use databend_meta_client::MetaGrpcClient;
 use futures_util::TryStreamExt;
 use futures_util::future::join_all;
@@ -69,6 +71,7 @@ use crate::interpreters::common::QueryFinishHooks;
 use crate::sessions::BuildInfoRef;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextTableAccess;
 
 const DEAD_IN_SECS: u64 = 60;
 
@@ -81,6 +84,7 @@ pub struct GlobalHistoryLog {
     retention_interval: usize,
     tables: Vec<Arc<HistoryTable>>,
     connection: Option<ExternalStorageConnection>,
+    expected_stage: HistoryLogStage,
     current_params: Mutex<Option<StorageParams>>,
     version: BuildInfoRef,
     _runtime: Arc<Runtime>,
@@ -112,6 +116,7 @@ impl GlobalHistoryLog {
             retention_interval: cfg.log.history.retention_interval,
             tables: init_history_tables(&cfg.log.history)?,
             connection,
+            expected_stage: HistoryLogStage::init(),
             current_params: Mutex::new(None),
             version,
             _runtime: runtime.clone(),
@@ -256,11 +261,17 @@ impl GlobalHistoryLog {
         }
 
         let create_stage = if let Some(connection) = &self.connection {
+            let storage = connection.stage_storage_params(&self.stage_name).await?;
+            self.expected_stage
+                .set_expected(self.stage_name.clone(), storage);
             connection.to_create_stage_sql(&self.stage_name)
         } else {
             format!("CREATE STAGE IF NOT EXISTS {}", self.stage_name)
         };
         self.execute_sql(&create_stage).await?;
+        if self.connection.is_some() {
+            self.check_stage_storage().await?;
+        }
 
         let create_db = "CREATE DATABASE IF NOT EXISTS system_history";
         self.execute_sql(create_db).await?;
@@ -279,6 +290,22 @@ impl GlobalHistoryLog {
                 info!("executing alter table: {}", alter_sql);
                 self.execute_sql(&alter_sql).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Warns when the stored stage no longer matches `log.history.storage`,
+    /// since history log queries then treat it like any other stage.
+    async fn check_stage_storage(&self) -> Result<()> {
+        let tenant = self.create_context().await?.get_tenant();
+        let stage = UserApiProvider::instance()
+            .get_stage(&tenant, &self.stage_name)
+            .await?;
+        if !self.expected_stage.matches(&stage) {
+            warn!(
+                "Stage {} does not match log.history.storage, drop it to let it be recreated",
+                self.stage_name
+            );
         }
         Ok(())
     }

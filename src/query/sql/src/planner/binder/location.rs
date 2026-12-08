@@ -47,6 +47,7 @@ use databend_common_storage::STDIN_FD;
 use databend_common_storage::auto_detect_storage_params;
 use databend_common_storage::check_storage_params_endpoints;
 use databend_common_storage::ensure_secure_storage_params;
+use databend_common_storage::is_history_log_context;
 use log::LevelFilter;
 use log::info;
 use opendal::Scheme;
@@ -572,7 +573,8 @@ pub async fn parse_uri_location(
     }
 
     let (sp, path) = build_uri_storage_params(l, parts)?;
-    ensure_secure_storage_params(&sp, allow_insecure)?;
+    // History log queries only parse locations built from server config.
+    ensure_secure_storage_params(&sp, allow_insecure || is_history_log_context())?;
     let sp = probe_uri_storage_params(sp).await?;
     Ok((sp, path))
 }
