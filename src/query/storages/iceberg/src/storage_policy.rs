@@ -26,6 +26,7 @@ use databend_common_storage::external_catalog_policy::ensure_catalog_https;
 use databend_common_storage::external_catalog_policy::ensure_catalog_region;
 use databend_common_storage::external_catalog_policy::ensure_catalog_scheme;
 use databend_common_storage::external_catalog_policy::ensure_default_credentials_endpoint;
+use databend_common_storage::external_catalog_policy::is_official_endpoint;
 use databend_common_storage::external_catalog_policy::sanitize_catalog_gcs_credential;
 use iceberg::Catalog;
 use iceberg::Namespace;
@@ -34,6 +35,7 @@ use iceberg::TableCommit;
 use iceberg::TableCreation;
 use iceberg::TableIdent;
 use iceberg::io::ADLS_ACCOUNT_KEY;
+use iceberg::io::ADLS_ACCOUNT_NAME;
 use iceberg::io::ADLS_AUTHORITY_HOST;
 use iceberg::io::ADLS_CLIENT_ID;
 use iceberg::io::ADLS_CLIENT_SECRET;
@@ -49,6 +51,7 @@ use iceberg::io::GCS_NO_AUTH;
 use iceberg::io::GCS_SERVICE_PATH;
 use iceberg::io::GCS_TOKEN;
 use iceberg::io::S3_ACCESS_KEY_ID;
+use iceberg::io::S3_ASSUME_ROLE_ARN;
 use iceberg::io::S3_DISABLE_CONFIG_LOAD;
 use iceberg::io::S3_DISABLE_EC2_METADATA;
 use iceberg::io::S3_ENDPOINT;
@@ -139,8 +142,7 @@ pub(crate) fn ensure_secure_file_io(
         }
     }
     if services.contains(&StorageService::Gcs) {
-        // `gcs.credentials` is what Databend's own data file reader takes.
-        for key in [GCS_CREDENTIALS_JSON, "gcs.credentials"] {
+        for key in GCS_CREDENTIAL_PROPS {
             if let Some(value) = props.get(key) {
                 sanitize_catalog_gcs_credential(&option(key), value)?;
             }
@@ -149,9 +151,74 @@ pub(crate) fn ensure_secure_file_io(
     ensure_default_credentials(services, scheme, location, props)
 }
 
-/// The node's default credentials (instance metadata, environment, config
-/// files) are only used with official endpoints: with a custom endpoint, the
-/// options must carry the credentials or turn the defaults off.
+/// GCS credential properties. `gcs.credentials` is what Databend's own data
+/// file reader takes.
+const GCS_CREDENTIAL_PROPS: [&str; 2] = [GCS_CREDENTIALS_JSON, "gcs.credentials"];
+
+/// Property values to set on top of `props`, which pass
+/// [`ensure_secure_file_io`], before they are used:
+///
+/// - GCS credentials are replaced with the checked service account key.
+/// - With an S3 endpoint or GCS service path that is not an official one,
+///   loading the node's default credentials is turned off.
+pub(crate) fn file_io_overrides(
+    scheme: Option<&str>,
+    props: &HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    let services = storage_services(scheme);
+    let mut overrides = HashMap::new();
+    let mut turn_off = |service: CloudService, endpoint_key: &str, keys: [&str; 2]| {
+        if props
+            .get(endpoint_key)
+            .is_some_and(|endpoint| !is_official_endpoint(service, endpoint))
+        {
+            for key in keys {
+                overrides.insert(key.to_string(), "true".to_string());
+            }
+        }
+    };
+    if services.contains(&StorageService::S3) {
+        turn_off(CloudService::Aws, S3_ENDPOINT, [
+            S3_DISABLE_CONFIG_LOAD,
+            S3_DISABLE_EC2_METADATA,
+        ]);
+    }
+    if services.contains(&StorageService::Gcs) {
+        turn_off(CloudService::Gcs, GCS_SERVICE_PATH, [
+            GCS_DISABLE_CONFIG_LOAD,
+            GCS_DISABLE_VM_METADATA,
+        ]);
+        for key in GCS_CREDENTIAL_PROPS {
+            if let Some(value) = props.get(key) {
+                let sanitized = sanitize_catalog_gcs_credential(&option(key), value)?;
+                overrides.insert(key.to_string(), sanitized);
+            }
+        }
+    }
+    Ok(overrides)
+}
+
+/// Checks `props` with [`ensure_secure_file_io`] and returns them with
+/// [`file_io_overrides`] applied, or unchanged with `allow_insecure`.
+pub(crate) fn secure_file_io_props(
+    scheme: Option<&str>,
+    location: Option<&str>,
+    mut props: HashMap<String, String>,
+    allow_insecure: bool,
+) -> Result<HashMap<String, String>> {
+    if allow_insecure {
+        return Ok(props);
+    }
+    ensure_secure_file_io(scheme, location, &props, false)?;
+    let overrides = file_io_overrides(scheme, &props)?;
+    props.extend(overrides);
+    Ok(props)
+}
+
+/// With an endpoint that is not an official one, the options must carry
+/// credentials that the storage client uses instead of the node's default
+/// credentials (instance metadata, environment, config files), or turn the
+/// defaults off where the client can.
 fn ensure_default_credentials(
     services: &[StorageService],
     scheme: Option<&str>,
@@ -160,11 +227,15 @@ fn ensure_default_credentials(
 ) -> Result<()> {
     let has = |key: &str| props.get(key).is_some_and(|v| !v.is_empty());
     let enabled = |key: &str| props.get(key).is_some_and(|v| is_truthy(v));
-    let endpoint = |key: &str| props.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
+    let endpoint = |key: &str| props.get(key).map(String::as_str).filter(|v| !v.is_empty());
 
     if services.contains(&StorageService::S3) {
+        // An assumed role needs the access keys: the options that turn the
+        // defaults off do not apply to its source credentials in OpenDAL.
         let s3_explicit = (has(S3_ACCESS_KEY_ID) && has(S3_SECRET_ACCESS_KEY))
-            || (enabled(S3_DISABLE_EC2_METADATA) && enabled(S3_DISABLE_CONFIG_LOAD));
+            || (enabled(S3_DISABLE_EC2_METADATA)
+                && enabled(S3_DISABLE_CONFIG_LOAD)
+                && !props.contains_key(S3_ASSUME_ROLE_ARN));
         if let Some(value) = endpoint(S3_ENDPOINT).filter(|_| !s3_explicit) {
             ensure_default_credentials_endpoint(&option(S3_ENDPOINT), CloudService::Aws, value)?;
         }
@@ -194,9 +265,19 @@ fn ensure_default_credentials(
     if !services.contains(&StorageService::Azure) {
         return Ok(());
     }
-    let azure_explicit = has(ADLS_ACCOUNT_KEY)
-        || has(ADLS_SAS_TOKEN)
-        || (has(ADLS_CLIENT_ID) && has(ADLS_CLIENT_SECRET) && has(ADLS_TENANT_ID));
+    // The Azure credentials OpenDAL uses as given: a SAS token, a shared key
+    // with its account name, or a client secret with its tenant and
+    // authority host.
+    let azure_explicit = has(ADLS_SAS_TOKEN)
+        || (has(ADLS_ACCOUNT_NAME) && has(ADLS_ACCOUNT_KEY))
+        || [
+            ADLS_CLIENT_ID,
+            ADLS_CLIENT_SECRET,
+            ADLS_TENANT_ID,
+            ADLS_AUTHORITY_HOST,
+        ]
+        .iter()
+        .all(|key| has(key));
     if scheme.is_some_and(is_azure_scheme) && !azure_explicit {
         ensure_default_credentials_endpoint(
             "iceberg location",
@@ -204,8 +285,8 @@ fn ensure_default_credentials(
             location.unwrap_or_default(),
         )?;
     }
-    // Without a client secret, the node's workload identity token is sent to
-    // the authority host to get an Azure token.
+    // A custom authority host is only allowed with the client secret it is
+    // used for.
     if let Some(value) = endpoint(ADLS_AUTHORITY_HOST).filter(|_| !azure_explicit) {
         ensure_default_credentials_endpoint(
             &option(ADLS_AUTHORITY_HOST),
@@ -248,30 +329,32 @@ pub(crate) fn azure_endpoint(location: &str) -> Option<String> {
     Some(format!("{http}://{account}.dfs.{suffix}"))
 }
 
-/// Sets `adls.endpoint` from the table location, so that iceberg-rust reads
-/// manifest lists and manifests from the table location's host instead of the
-/// host each path names.
-fn pin_azure_endpoint(table: Table) -> Result<Table> {
-    let (scheme, mut props, extensions) = table.file_io().clone().into_builder().into_parts();
-    if !is_azure_scheme(&scheme) {
-        return Ok(table);
-    }
+/// Checks the file IO of `table` and rebuilds it with
+/// [`secure_file_io_props`]. Azure tables also get `adls.endpoint` from the
+/// table location, so that iceberg-rust reads manifest lists and manifests
+/// from the table location's host instead of the host each path names.
+fn checked_table(table: Table, allow_insecure: bool) -> Result<Table> {
+    let (scheme, props, extensions) = table.file_io().clone().into_builder().into_parts();
     let location = table.metadata().location();
-    let endpoint = azure_endpoint(location).ok_or_else(|| {
-        ErrorCode::BadArguments(format!(
-            "iceberg table location {location} is not an Azure storage location"
-        ))
-    })?;
-    if props.get(ADLS_ENDPOINT) == Some(&endpoint) {
+    let mut checked =
+        secure_file_io_props(Some(&scheme), Some(location), props.clone(), allow_insecure)?;
+    if is_azure_scheme(&scheme) {
+        let endpoint = azure_endpoint(location).ok_or_else(|| {
+            ErrorCode::BadArguments(format!(
+                "iceberg table location {location} is not an Azure storage location"
+            ))
+        })?;
+        checked.insert(ADLS_ENDPOINT.to_string(), endpoint);
+    }
+    if checked == props {
         return Ok(table);
     }
-    props.insert(ADLS_ENDPOINT.to_string(), endpoint);
 
     let rebuild_error = |err: iceberg::Error| {
         ErrorCode::BadArguments(format!("Rebuild iceberg table failed: {err:?}"))
     };
     let file_io = FileIOBuilder::new(scheme)
-        .with_props(props)
+        .with_props(checked)
         .with_extensions(extensions)
         .build()
         .map_err(rebuild_error)?;
@@ -285,17 +368,6 @@ fn pin_azure_endpoint(table: Table) -> Result<Table> {
         None => builder,
     };
     builder.build().map_err(rebuild_error)
-}
-
-fn checked_table(table: Table, allow_insecure: bool) -> Result<Table> {
-    let (scheme, props, _) = table.file_io().clone().into_builder().into_parts();
-    ensure_secure_file_io(
-        Some(&scheme),
-        Some(table.metadata().location()),
-        &props,
-        allow_insecure,
-    )?;
-    pin_azure_endpoint(table)
 }
 
 /// Checks every table the inner catalog returns, so tables the catalog server
@@ -618,14 +690,30 @@ mod tests {
             check("abfss", custom, &[(ADLS_CLIENT_ID, "id")]),
             "iceberg location",
         );
+        let client = [
+            (ADLS_CLIENT_ID, "id"),
+            (ADLS_CLIENT_SECRET, "secret"),
+            (ADLS_TENANT_ID, "tenant"),
+        ];
+        // A shared key needs its account name off the official hosts, and a
+        // client secret needs its authority host.
+        for partial in [
+            &[(ADLS_ACCOUNT_KEY, "key")][..],
+            &[(ADLS_ACCOUNT_NAME, "myaccount")],
+            &[(ADLS_SAS_TOKEN, "")],
+            &client,
+        ] {
+            assert_rejected(
+                check("abfss", custom, partial),
+                "iceberg location `abfss://fs@myaccount.dfs.example.com/warehouse/t` without explicit credentials",
+            );
+        }
+        let mut client_with_authority = client.to_vec();
+        client_with_authority.push((ADLS_AUTHORITY_HOST, "https://login.microsoftonline.com"));
         for explicit in [
             &[(ADLS_SAS_TOKEN, "sv=token")][..],
-            &[(ADLS_ACCOUNT_KEY, "key")],
-            &[
-                (ADLS_CLIENT_ID, "id"),
-                (ADLS_CLIENT_SECRET, "secret"),
-                (ADLS_TENANT_ID, "tenant"),
-            ],
+            &[(ADLS_ACCOUNT_NAME, "myaccount"), (ADLS_ACCOUNT_KEY, "key")],
+            &client_with_authority,
         ] {
             check("abfss", custom, explicit).unwrap();
         }
@@ -634,13 +722,10 @@ mod tests {
             check("abfss", AZURE_TABLE, &[(ADLS_AUTHORITY_HOST, authority)]),
             "iceberg option `adls.authority-host` `https://login.example.com` without explicit credentials",
         );
-        check("abfss", AZURE_TABLE, &[
-            (ADLS_AUTHORITY_HOST, authority),
-            (ADLS_CLIENT_ID, "id"),
-            (ADLS_CLIENT_SECRET, "secret"),
-            (ADLS_TENANT_ID, "tenant"),
-        ])
-        .unwrap();
+        let mut kvs = client.to_vec();
+        kvs.push((ADLS_AUTHORITY_HOST, authority));
+        check("abfss", AZURE_TABLE, &kvs).unwrap();
+        check("abfss", custom, &kvs).unwrap();
         check("abfss", AZURE_TABLE, &[(
             ADLS_AUTHORITY_HOST,
             "https://login.microsoftonline.com",
@@ -679,6 +764,10 @@ mod tests {
     }
 
     fn azure_table(location: &str) -> Table {
+        table_on(location, "abfss", &[(ADLS_SAS_TOKEN, "sv=token")])
+    }
+
+    fn table_on(location: &str, scheme: &str, kvs: &[(&str, &str)]) -> Table {
         let schema = Schema::builder()
             .with_fields(vec![
                 NestedField::required(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
@@ -695,8 +784,8 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let file_io = FileIOBuilder::new("abfss")
-            .with_prop(ADLS_SAS_TOKEN, "sv=token")
+        let file_io = FileIOBuilder::new(scheme)
+            .with_props(props(kvs))
             .build()
             .unwrap();
         Table::builder()
@@ -706,6 +795,169 @@ mod tests {
             .file_io(file_io)
             .build()
             .unwrap()
+    }
+
+    fn file_io_props(table: &Table) -> HashMap<String, String> {
+        table.file_io().clone().into_builder().into_parts().1
+    }
+
+    fn secure_props(scheme: &str, kvs: &[(&str, &str)]) -> Result<HashMap<String, String>> {
+        secure_file_io_props(Some(scheme), Some(AZURE_TABLE), props(kvs), false)
+    }
+
+    #[test]
+    fn custom_endpoints_turn_off_default_credentials() {
+        let keys = [(S3_ACCESS_KEY_ID, "ak"), (S3_SECRET_ACCESS_KEY, "sk")];
+        let s3_flags = [S3_DISABLE_CONFIG_LOAD, S3_DISABLE_EC2_METADATA];
+        for (endpoint, off) in [
+            ("https://s3.example.com", true),
+            ("x.example://s3.amazonaws.com", true),
+            ("s3x://s3.amazonaws.com", true),
+            ("https://s3.amazonaws.com@x.example", true),
+            ("https://x.example/s3.amazonaws.com", true),
+            ("https://s3.us-east-1.amazonaws.com", false),
+            ("s3.us-east-1.amazonaws.com", false),
+        ] {
+            let mut kvs = vec![(S3_ENDPOINT, endpoint)];
+            kvs.extend_from_slice(&keys);
+            let checked = secure_props("s3", &kvs).unwrap();
+            for flag in s3_flags {
+                assert_eq!(
+                    checked.get(flag).map(String::as_str),
+                    off.then_some("true"),
+                    "{endpoint} {flag}"
+                );
+            }
+            // Without keys, only official endpoints are allowed.
+            let res = secure_props("s3", &[(S3_ENDPOINT, endpoint)]);
+            assert_eq!(res.is_ok(), !off, "{endpoint}");
+
+            let unchecked = secure_file_io_props(Some("s3"), None, props(&kvs), true).unwrap();
+            assert_eq!(unchecked, props(&kvs), "{endpoint}");
+        }
+        // Other storage services' options are left alone.
+        let checked = secure_props("gs", &[(S3_ENDPOINT, "https://s3.example.com")]).unwrap();
+        assert!(!checked.contains_key(S3_DISABLE_CONFIG_LOAD), "{checked:?}");
+
+        let gcs_flags = [GCS_DISABLE_CONFIG_LOAD, GCS_DISABLE_VM_METADATA];
+        for (endpoint, off) in [
+            ("https://gcs.example.com", true),
+            ("x.example://storage.googleapis.com", true),
+            ("https://storage.googleapis.com", false),
+        ] {
+            let checked =
+                secure_props("gs", &[(GCS_SERVICE_PATH, endpoint), (GCS_TOKEN, "t")]).unwrap();
+            for flag in gcs_flags {
+                assert_eq!(
+                    checked.get(flag).map(String::as_str),
+                    off.then_some("true"),
+                    "{endpoint} {flag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assumed_role_with_custom_s3_endpoint_needs_access_keys() {
+        let endpoint = (S3_ENDPOINT, "https://s3.example.com");
+        let role = (S3_ASSUME_ROLE_ARN, "arn:aws:iam::0:role/r");
+        assert_rejected(
+            check("s3", AZURE_TABLE, &[
+                endpoint,
+                role,
+                (S3_DISABLE_EC2_METADATA, "true"),
+                (S3_DISABLE_CONFIG_LOAD, "true"),
+            ]),
+            "iceberg option `s3.endpoint` `https://s3.example.com` without explicit credentials",
+        );
+        check("s3", AZURE_TABLE, &[
+            endpoint,
+            role,
+            (S3_ACCESS_KEY_ID, "ak"),
+            (S3_SECRET_ACCESS_KEY, "sk"),
+        ])
+        .unwrap();
+        check("s3", AZURE_TABLE, &[
+            (S3_ENDPOINT, "https://s3.us-east-1.amazonaws.com"),
+            role,
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn gcs_credentials_are_replaced_with_the_checked_key() {
+        let key = BASE64_STANDARD.encode(
+            r#"{"type":"service_account","client_email":"a@b.c","private_key":"k","token_uri":"https://token.example.com"}"#,
+        );
+        let padded = format!(" {key}\n");
+        let expected = BASE64_STANDARD
+            .encode(r#"{"type":"service_account","client_email":"a@b.c","private_key":"k"}"#);
+        // Only `gcs.credentials-json` counts for a custom service path:
+        // iceberg-rust does not read `gcs.credentials`.
+        for (option, service_path) in [
+            (GCS_CREDENTIALS_JSON, "https://gcs.example.com"),
+            ("gcs.credentials", "https://storage.googleapis.com"),
+        ] {
+            let checked =
+                secure_props("gs", &[(option, &padded), (GCS_SERVICE_PATH, service_path)]).unwrap();
+            assert_eq!(checked.get(option), Some(&expected), "{option}");
+        }
+        let checked = secure_props("gs", &[
+            (GCS_CREDENTIALS_JSON, &padded),
+            (GCS_SERVICE_PATH, "https://gcs.example.com"),
+        ])
+        .unwrap();
+        for flag in [GCS_DISABLE_VM_METADATA, GCS_DISABLE_CONFIG_LOAD] {
+            assert_eq!(checked.get(flag).map(String::as_str), Some("true"));
+        }
+        assert_rejected(
+            secure_props("gs", &[
+                ("gcs.credentials", &padded),
+                (GCS_SERVICE_PATH, "https://gcs.example.com"),
+            ])
+            .map(|_| ()),
+            "iceberg option `gcs.service.path`",
+        );
+    }
+
+    #[test]
+    fn checked_tables_get_the_file_io_overrides() {
+        let key = BASE64_STANDARD
+            .encode(r#"{"type":"service_account","client_email":"a@b.c","private_key":"k"}"#);
+        let padded = format!(" {key}");
+        let gs = [
+            (GCS_SERVICE_PATH, "https://gcs.example.com"),
+            (GCS_CREDENTIALS_JSON, padded.as_str()),
+        ];
+        let s3 = [
+            (S3_ENDPOINT, "https://s3.example.com"),
+            (S3_ACCESS_KEY_ID, "ak"),
+            (S3_SECRET_ACCESS_KEY, "sk"),
+        ];
+        for (location, scheme, kvs, overrides) in [
+            ("gs://bucket/t", "gs", &gs[..], [
+                (GCS_CREDENTIALS_JSON, key.as_str()),
+                (GCS_DISABLE_VM_METADATA, "true"),
+                (GCS_DISABLE_CONFIG_LOAD, "true"),
+            ]),
+            ("s3://bucket/t", "s3", &s3, [
+                (S3_DISABLE_EC2_METADATA, "true"),
+                (S3_DISABLE_CONFIG_LOAD, "true"),
+                (S3_ENDPOINT, "https://s3.example.com"),
+            ]),
+        ] {
+            let table = checked_table(table_on(location, scheme, kvs), false).unwrap();
+            let mut expected = props(kvs);
+            expected.extend(props(&overrides));
+            assert_eq!(file_io_props(&table), expected, "{location}");
+            assert_eq!(
+                table.metadata_location(),
+                Some(&*format!("{location}/metadata/v1.metadata.json"))
+            );
+
+            let table = checked_table(table_on(location, scheme, kvs), true).unwrap();
+            assert_eq!(file_io_props(&table), props(kvs), "{location}");
+        }
     }
 
     #[test]
