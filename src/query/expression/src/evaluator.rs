@@ -44,6 +44,7 @@ use crate::cast_plan::resolve_cast_plan;
 use crate::expr::*;
 use crate::expression::Expr;
 use crate::function::EvalContext;
+use crate::kernels::RepeatIndex;
 use crate::kernels::has_nested_decimal;
 use crate::kernels::select_if_then_else;
 use crate::type_check::format_function_argument_mismatch_hint;
@@ -1434,6 +1435,338 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Slices top-level JSONB array elements directly from raw JSONB bytes into `builder`
+    /// without deserializing nested objects/arrays into `jsonb::Value`.
+    /// Returns `Ok(())` on valid JSONB (pushing elements if `x` is an array, or 0 elements
+    /// if `x` is a valid non-array), or `Err(())` so the caller can roll back and fall back
+    /// to `jsonb::from_slice` for exact error reporting.
+    #[inline]
+    fn try_slice_jsonb_array_elements(
+        x: &[u8],
+        builder: &mut crate::types::binary::BinaryColumnBuilder,
+    ) -> std::result::Result<(), ()> {
+        const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
+        const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+        const SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
+        const CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
+        const CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
+        const NULL_TAG: u32 = 0x0000_0000;
+        const STRING_TAG: u32 = 0x1000_0000;
+        const NUMBER_TAG: u32 = 0x2000_0000;
+        const FALSE_TAG: u32 = 0x3000_0000;
+        const TRUE_TAG: u32 = 0x4000_0000;
+        const CONTAINER_TAG: u32 = 0x5000_0000;
+        const EXTENSION_TAG: u32 = 0x6000_0000;
+        const JENTRY_TYPE_MASK: u32 = 0x7000_0000;
+        const JENTRY_OFF_LEN_MASK: u32 = 0x0FFF_FFFF;
+        const NO_PAYLOAD_TYPES: u32 =
+            (1 << (NULL_TAG >> 28)) | (1 << (FALSE_TAG >> 28)) | (1 << (TRUE_TAG >> 28));
+
+        if x == crate::types::variant::JSONB_NULL {
+            return Ok(());
+        }
+        let hdr_bytes = x.get(0..4).ok_or(())?;
+        let header = u32::from_be_bytes([hdr_bytes[0], hdr_bytes[1], hdr_bytes[2], hdr_bytes[3]]);
+        let header_type = header & CONTAINER_HEADER_TYPE_MASK;
+        let length = (header & CONTAINER_HEADER_LEN_MASK) as usize;
+
+        match header_type {
+            ARRAY_CONTAINER_TAG => {
+                let available = (x.len() - 4) / 4;
+                if length > available {
+                    return Err(());
+                }
+                let mut item_offset = 4usize + 4 * length;
+                let scalar_hdr = SCALAR_CONTAINER_TAG.to_be_bytes();
+                for i in 0..length {
+                    let je_off = 4 + 4 * i;
+                    let je_bytes = &x[je_off..je_off + 4];
+                    let jentry =
+                        u32::from_be_bytes([je_bytes[0], je_bytes[1], je_bytes[2], je_bytes[3]]);
+                    let type_code = jentry & JENTRY_TYPE_MASK;
+                    let elem_len = (jentry & JENTRY_OFF_LEN_MASK) as usize;
+                    if elem_len != 0 && ((NO_PAYLOAD_TYPES >> (type_code >> 28)) & 1) != 0 {
+                        return Err(());
+                    }
+                    let elem_end = item_offset.checked_add(elem_len).ok_or(())?;
+                    let payload = x.get(item_offset..elem_end).ok_or(())?;
+                    item_offset = elem_end;
+
+                    match type_code {
+                        CONTAINER_TAG => {
+                            // Verify nested container header before slicing raw bytes verbatim.
+                            let sub_hdr = payload.get(0..4).ok_or(())?;
+                            let sub_h = u32::from_be_bytes([
+                                sub_hdr[0], sub_hdr[1], sub_hdr[2], sub_hdr[3],
+                            ]);
+                            let sub_type = sub_h & CONTAINER_HEADER_TYPE_MASK;
+                            let sub_len = (sub_h & CONTAINER_HEADER_LEN_MASK) as usize;
+                            let jpi = match sub_type {
+                                ARRAY_CONTAINER_TAG => 1,
+                                OBJECT_CONTAINER_TAG => 2,
+                                _ => return Err(()),
+                            };
+                            if sub_len > ((payload.len() - 4) / 4) / jpi {
+                                return Err(());
+                            }
+                            builder.data.extend_from_slice(payload);
+                        }
+                        NULL_TAG | FALSE_TAG | TRUE_TAG => {
+                            builder.data.extend_from_slice(&scalar_hdr);
+                            builder.data.extend_from_slice(&type_code.to_be_bytes());
+                        }
+                        STRING_TAG => {
+                            if std::str::from_utf8(payload).is_err() {
+                                return Err(());
+                            }
+                            builder.data.extend_from_slice(&scalar_hdr);
+                            builder
+                                .data
+                                .extend_from_slice(&(STRING_TAG | (elem_len as u32)).to_be_bytes());
+                            builder.data.extend_from_slice(payload);
+                        }
+                        NUMBER_TAG | EXTENSION_TAG => {
+                            builder.data.extend_from_slice(&scalar_hdr);
+                            builder
+                                .data
+                                .extend_from_slice(&(type_code | (elem_len as u32)).to_be_bytes());
+                            builder.data.extend_from_slice(payload);
+                        }
+                        _ => return Err(()),
+                    }
+                    builder.commit_row();
+                }
+                Ok(())
+            }
+            SCALAR_CONTAINER_TAG => {
+                if length != 0 {
+                    return Err(());
+                }
+                let je_bytes = x.get(4..8).ok_or(())?;
+                let jentry =
+                    u32::from_be_bytes([je_bytes[0], je_bytes[1], je_bytes[2], je_bytes[3]]);
+                let type_code = jentry & JENTRY_TYPE_MASK;
+                let elem_len = (jentry & JENTRY_OFF_LEN_MASK) as usize;
+                if elem_len != 0 && ((NO_PAYLOAD_TYPES >> (type_code >> 28)) & 1) != 0 {
+                    return Err(());
+                }
+                if type_code == CONTAINER_TAG {
+                    return Err(());
+                }
+                let payload = x
+                    .get(8..8usize.checked_add(elem_len).ok_or(())?)
+                    .ok_or(())?;
+                if type_code == STRING_TAG && std::str::from_utf8(payload).is_err() {
+                    return Err(());
+                }
+                if !matches!(
+                    type_code,
+                    NULL_TAG | FALSE_TAG | TRUE_TAG | STRING_TAG | NUMBER_TAG | EXTENSION_TAG
+                ) {
+                    return Err(());
+                }
+                Ok(())
+            }
+            OBJECT_CONTAINER_TAG => {
+                let available = (x.len() - 4) / 4;
+                if length > available / 2 {
+                    return Err(());
+                }
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// Slices top-level JSONB object entries directly from raw JSONB bytes into `key_builder`
+    /// and `value_builder` without deserializing nested objects/arrays into `jsonb::Value`.
+    #[inline]
+    fn try_slice_jsonb_object_entries(
+        x: &[u8],
+        key_builder: &mut crate::types::string::StringColumnBuilder,
+        value_builder: &mut crate::types::binary::BinaryColumnBuilder,
+    ) -> std::result::Result<(), ()> {
+        const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
+        const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+        const SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
+        const CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
+        const CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
+        const NULL_TAG: u32 = 0x0000_0000;
+        const STRING_TAG: u32 = 0x1000_0000;
+        const NUMBER_TAG: u32 = 0x2000_0000;
+        const FALSE_TAG: u32 = 0x3000_0000;
+        const TRUE_TAG: u32 = 0x4000_0000;
+        const CONTAINER_TAG: u32 = 0x5000_0000;
+        const EXTENSION_TAG: u32 = 0x6000_0000;
+        const JENTRY_TYPE_MASK: u32 = 0x7000_0000;
+        const JENTRY_OFF_LEN_MASK: u32 = 0x0FFF_FFFF;
+        const NO_PAYLOAD_TYPES: u32 =
+            (1 << (NULL_TAG >> 28)) | (1 << (FALSE_TAG >> 28)) | (1 << (TRUE_TAG >> 28));
+
+        if x == crate::types::variant::JSONB_NULL {
+            return Ok(());
+        }
+        let hdr_bytes = x.get(0..4).ok_or(())?;
+        let header = u32::from_be_bytes([hdr_bytes[0], hdr_bytes[1], hdr_bytes[2], hdr_bytes[3]]);
+        let header_type = header & CONTAINER_HEADER_TYPE_MASK;
+        let length = (header & CONTAINER_HEADER_LEN_MASK) as usize;
+
+        match header_type {
+            OBJECT_CONTAINER_TAG => {
+                let available = (x.len() - 4) / 4;
+                if length > available / 2 {
+                    return Err(());
+                }
+                // Pass 1: validate all keys & values before mutating builders (avoids rollback).
+                let mut key_offset = 4usize + 8 * length;
+                for i in 0..length {
+                    let je_off = 4 + 4 * i;
+                    let jentry = u32::from_be_bytes([
+                        x[je_off],
+                        x[je_off + 1],
+                        x[je_off + 2],
+                        x[je_off + 3],
+                    ]);
+                    if (jentry & JENTRY_TYPE_MASK) != STRING_TAG {
+                        return Err(());
+                    }
+                    let key_len = (jentry & JENTRY_OFF_LEN_MASK) as usize;
+                    let key_end = key_offset.checked_add(key_len).ok_or(())?;
+                    let key_slice = x.get(key_offset..key_end).ok_or(())?;
+                    if std::str::from_utf8(key_slice).is_err() {
+                        return Err(());
+                    }
+                    key_offset = key_end;
+                }
+                let val_data_start = key_offset;
+                let mut val_offset = val_data_start;
+                for i in 0..length {
+                    let je_off = 4 + 4 * (length + i);
+                    let jentry = u32::from_be_bytes([
+                        x[je_off],
+                        x[je_off + 1],
+                        x[je_off + 2],
+                        x[je_off + 3],
+                    ]);
+                    let type_code = jentry & JENTRY_TYPE_MASK;
+                    let val_len = (jentry & JENTRY_OFF_LEN_MASK) as usize;
+                    if val_len != 0 && ((NO_PAYLOAD_TYPES >> (type_code >> 28)) & 1) != 0 {
+                        return Err(());
+                    }
+                    let val_end = val_offset.checked_add(val_len).ok_or(())?;
+                    let payload = x.get(val_offset..val_end).ok_or(())?;
+                    val_offset = val_end;
+                    match type_code {
+                        CONTAINER_TAG => {
+                            let sub_hdr = payload.get(0..4).ok_or(())?;
+                            let sub_h = u32::from_be_bytes([
+                                sub_hdr[0], sub_hdr[1], sub_hdr[2], sub_hdr[3],
+                            ]);
+                            let sub_type = sub_h & CONTAINER_HEADER_TYPE_MASK;
+                            let sub_len = (sub_h & CONTAINER_HEADER_LEN_MASK) as usize;
+                            let jpi = match sub_type {
+                                ARRAY_CONTAINER_TAG => 1,
+                                OBJECT_CONTAINER_TAG => 2,
+                                _ => return Err(()),
+                            };
+                            if sub_len > ((payload.len() - 4) / 4) / jpi {
+                                return Err(());
+                            }
+                        }
+                        STRING_TAG => {
+                            if std::str::from_utf8(payload).is_err() {
+                                return Err(());
+                            }
+                        }
+                        NULL_TAG | FALSE_TAG | TRUE_TAG | NUMBER_TAG | EXTENSION_TAG => {}
+                        _ => return Err(()),
+                    }
+                }
+                // Pass 2: emit validated keys and values directly without allocations.
+                let mut k_off = 4usize + 8 * length;
+                let mut v_off = val_data_start;
+                let scalar_hdr = SCALAR_CONTAINER_TAG.to_be_bytes();
+                for i in 0..length {
+                    let k_je_off = 4 + 4 * i;
+                    let k_jentry = u32::from_be_bytes([
+                        x[k_je_off],
+                        x[k_je_off + 1],
+                        x[k_je_off + 2],
+                        x[k_je_off + 3],
+                    ]);
+                    let k_len = (k_jentry & JENTRY_OFF_LEN_MASK) as usize;
+                    let key_str =
+                        unsafe { std::str::from_utf8_unchecked(&x[k_off..k_off + k_len]) };
+                    k_off += k_len;
+                    key_builder.put_and_commit(key_str);
+
+                    let v_je_off = 4 + 4 * (length + i);
+                    let v_jentry = u32::from_be_bytes([
+                        x[v_je_off],
+                        x[v_je_off + 1],
+                        x[v_je_off + 2],
+                        x[v_je_off + 3],
+                    ]);
+                    let type_code = v_jentry & JENTRY_TYPE_MASK;
+                    let v_len = (v_jentry & JENTRY_OFF_LEN_MASK) as usize;
+                    let payload = &x[v_off..v_off + v_len];
+                    v_off += v_len;
+
+                    if type_code == CONTAINER_TAG {
+                        value_builder.data.extend_from_slice(payload);
+                    } else {
+                        value_builder.data.extend_from_slice(&scalar_hdr);
+                        value_builder
+                            .data
+                            .extend_from_slice(&(type_code | (v_len as u32)).to_be_bytes());
+                        if !payload.is_empty() {
+                            value_builder.data.extend_from_slice(payload);
+                        }
+                    }
+                    value_builder.commit_row();
+                }
+                Ok(())
+            }
+            SCALAR_CONTAINER_TAG => {
+                if length != 0 {
+                    return Err(());
+                }
+                let je_bytes = x.get(4..8).ok_or(())?;
+                let jentry =
+                    u32::from_be_bytes([je_bytes[0], je_bytes[1], je_bytes[2], je_bytes[3]]);
+                let type_code = jentry & JENTRY_TYPE_MASK;
+                let elem_len = (jentry & JENTRY_OFF_LEN_MASK) as usize;
+                if elem_len != 0 && ((NO_PAYLOAD_TYPES >> (type_code >> 28)) & 1) != 0 {
+                    return Err(());
+                }
+                if type_code == CONTAINER_TAG {
+                    return Err(());
+                }
+                let payload = x
+                    .get(8..8usize.checked_add(elem_len).ok_or(())?)
+                    .ok_or(())?;
+                if type_code == STRING_TAG && std::str::from_utf8(payload).is_err() {
+                    return Err(());
+                }
+                if !matches!(
+                    type_code,
+                    NULL_TAG | FALSE_TAG | TRUE_TAG | STRING_TAG | NUMBER_TAG | EXTENSION_TAG
+                ) {
+                    return Err(());
+                }
+                Ok(())
+            }
+            ARRAY_CONTAINER_TAG => {
+                let available = (x.len() - 4) / 4;
+                if length > available {
+                    return Err(());
+                }
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
     /// The elements of each JSON array in `col`, with the offsets of each row. A value that is
     /// not an array has no elements, and neither has a row outside `validity`. A value that is
     /// not valid JSON is an error, or, with `invalid_as_null`, a row without elements that is
@@ -1445,28 +1778,39 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(Column, Vec<u64>, Option<Bitmap>)> {
         let mut offsets = Vec::with_capacity(col.len() + 1);
         offsets.push(0);
-        let mut builder = VariantType::create_builder(col.len(), &[]);
+        let est_bytes = col
+            .memory_size()
+            .saturating_sub(col.len().saturating_mul(8))
+            .min(256 * 1024 * 1024);
+        let mut builder =
+            crate::types::binary::BinaryColumnBuilder::with_capacity(col.len(), est_bytes);
         let mut invalid_rows: Option<MutableBitmap> = None;
         for (idx, x) in col.iter().enumerate() {
             if validity.is_none_or(|validity| validity.get_bit(idx)) {
-                match jsonb::from_slice(x) {
-                    Ok(value) => {
-                        for v in value.as_array().into_iter().flatten() {
-                            v.write_to_vec(&mut builder.data).map_err(|e| {
-                                ErrorCode::BadArguments(format!(
-                                    "failed to encode json value: {e:?}"
-                                ))
-                            })?;
-                            builder.commit_row();
+                let saved_data = builder.data.len();
+                let saved_rows = builder.len();
+                if Self::try_slice_jsonb_array_elements(x, &mut builder).is_err() {
+                    builder.data.truncate(saved_data);
+                    builder.offsets.truncate(saved_rows + 1);
+                    match jsonb::from_slice(x) {
+                        Ok(value) => {
+                            for v in value.as_array().into_iter().flatten() {
+                                v.write_to_vec(&mut builder.data).map_err(|e| {
+                                    ErrorCode::BadArguments(format!(
+                                        "failed to encode json value: {e:?}"
+                                    ))
+                                })?;
+                                builder.commit_row();
+                            }
                         }
-                    }
-                    Err(_) if invalid_as_null => invalid_rows
-                        .get_or_insert_with(|| MutableBitmap::from_len_set(col.len()))
-                        .set(idx, false),
-                    Err(e) => {
-                        return Err(ErrorCode::BadArguments(format!(
-                            "Expect to be valid json, got err: {e:?}"
-                        )));
+                        Err(_) if invalid_as_null => invalid_rows
+                            .get_or_insert_with(|| MutableBitmap::from_len_set(col.len()))
+                            .set(idx, false),
+                        Err(e) => {
+                            return Err(ErrorCode::BadArguments(format!(
+                                "Expect to be valid json, got err: {e:?}"
+                            )));
+                        }
                     }
                 }
             }
@@ -1489,10 +1833,18 @@ impl<'a> Evaluator<'a> {
         let mut offsets = Vec::with_capacity(col.len() + 1);
         offsets.push(0);
         let mut key_builder = StringType::create_builder(col.len(), &[]);
-        let mut value_builder = VariantType::create_builder(col.len(), &[]);
+        let est_bytes = col
+            .memory_size()
+            .saturating_sub(col.len().saturating_mul(8))
+            .min(256 * 1024 * 1024);
+        let mut value_builder =
+            crate::types::binary::BinaryColumnBuilder::with_capacity(col.len(), est_bytes);
         let mut invalid_rows: Option<MutableBitmap> = None;
         for (idx, x) in col.iter().enumerate() {
-            if validity.is_none_or(|validity| validity.get_bit(idx)) {
+            if validity.is_none_or(|validity| validity.get_bit(idx))
+                && Self::try_slice_jsonb_object_entries(x, &mut key_builder, &mut value_builder)
+                    .is_err()
+            {
                 match jsonb::from_slice(x) {
                     Ok(value) => {
                         for (k, v) in value.as_object().into_iter().flatten() {
@@ -2099,92 +2451,175 @@ impl<'a> Evaluator<'a> {
             return Ok(res);
         }
 
-        // If there is only one column, we can extract the inner column and execute on all rows at once
-        if args.len() == 1 && matches!(args[0], Value::Column(_)) {
-            let keep_outer_validity = data_types[0].is_nullable_or_null();
-            let (inner_col, offsets, validity) = match &args[0] {
-                Value::Column(Column::Array(deref!(array_col))) => (
-                    array_col.underlying_column(),
-                    array_col.underlying_offsets(),
-                    None,
-                ),
-                Value::Column(Column::Map(deref!(map_col))) => (
-                    map_col.underlying_column(),
-                    map_col.underlying_offsets(),
-                    None,
-                ),
-                Value::Column(Column::Nullable(nullable_col)) => match nullable_col.column() {
-                    Column::Array(deref!(array_col)) => (
+        // Vectorized fast path: flatten the target Array/Map column once per block and
+        // expand any captured outer columns via array/map offsets (`RepeatIndex`).
+        let lambda_idx = args.len() - 1;
+        let target_parts = match &args[lambda_idx] {
+            Value::Column(Column::Array(deref!(array_col))) => Some((
+                array_col.underlying_column(),
+                array_col.underlying_offsets(),
+                None,
+                None,
+            )),
+            Value::Column(Column::Map(deref!(map_col))) => Some((
+                map_col.underlying_column(),
+                map_col.underlying_offsets(),
+                None,
+                None,
+            )),
+            Value::Column(Column::Nullable(nullable_col)) => {
+                let keep_outer_validity = data_types[lambda_idx].is_nullable_or_null();
+                match nullable_col.column() {
+                    Column::Array(deref!(array_col)) => Some((
                         array_col.underlying_column(),
                         array_col.underlying_offsets(),
                         keep_outer_validity.then(|| nullable_col.validity().clone()),
-                    ),
-                    Column::Map(deref!(map_col)) => (
+                        Some(nullable_col.validity()),
+                    )),
+                    Column::Map(deref!(map_col)) => Some((
                         map_col.underlying_column(),
                         map_col.underlying_offsets(),
                         keep_outer_validity.then(|| nullable_col.validity().clone()),
-                    ),
-                    _ => unreachable!(),
-                },
-                _ => unreachable!(),
+                        Some(nullable_col.validity()),
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((inner_col, offsets, outer_validity, raw_validity)) = target_parts {
+            let outer_len = offsets.len() - 1;
+            let outer_entries_opt = if lambda_idx == 0 {
+                Some(Vec::new())
+            } else {
+                // If any NULL outer row carries non-empty underlying elements, fall back to
+                // the per-row loop so dead elements are never evaluated. Also skip if all
+                // outer rows are NULL with zero elements (no need to evaluate the lambda).
+                let safe_nulls = match raw_validity {
+                    None => true,
+                    Some(bm) if bm.null_count() == 0 => true,
+                    Some(bm) if bm.null_count() == outer_len && inner_col.len() == 0 => false,
+                    Some(bm) => offsets
+                        .as_slice()
+                        .windows(2)
+                        .enumerate()
+                        .all(|(row, win)| bm.get_bit(row) || win[1] == win[0]),
+                };
+                if !safe_nulls {
+                    None
+                } else if args[..lambda_idx]
+                    .iter()
+                    .all(|arg| matches!(arg, Value::Scalar(_)))
+                {
+                    let inner_len = inner_col.len();
+                    let entries = (0..lambda_idx)
+                        .map(|i| {
+                            let Value::Scalar(scalar) = &args[i] else {
+                                unreachable!()
+                            };
+                            BlockEntry::new_const_column(
+                                data_types[i].clone(),
+                                scalar.clone(),
+                                inner_len,
+                            )
+                        })
+                        .collect();
+                    Some(entries)
+                } else if u32::try_from(outer_len).is_ok() {
+                    let mut repeat_indices = Vec::with_capacity(outer_len);
+                    let mut overflow = false;
+                    for (row, win) in offsets.as_slice().windows(2).enumerate() {
+                        let count = win[1] - win[0];
+                        if count > 0 {
+                            if let Ok(count_u32) = u32::try_from(count) {
+                                repeat_indices.push(RepeatIndex {
+                                    row: row as u32,
+                                    count: count_u32,
+                                });
+                            } else {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                    if overflow {
+                        None
+                    } else {
+                        let raw_outer_entries: Vec<BlockEntry> = (0..lambda_idx)
+                            .map(|i| {
+                                BlockEntry::new(args[i].clone(), || {
+                                    (data_types[i].clone(), outer_len)
+                                })
+                            })
+                            .collect();
+                        let outer_block = DataBlock::new(raw_outer_entries, outer_len);
+                        let expanded =
+                            outer_block.take_compacted_indices(&repeat_indices, inner_col.len())?;
+                        Some(expanded.take_columns())
+                    }
+                } else {
+                    None
+                }
             };
 
-            if matches!(
-                func_name,
-                "map_filter" | "map_transform_keys" | "map_transform_values"
-            ) {
-                let (key_col, value_col) = match &inner_col {
-                    Column::Tuple(t) => (t[0].clone(), t[1].clone()),
-                    _ => unreachable!(),
-                };
-                let block = DataBlock::new(
-                    vec![key_col.clone().into(), value_col.clone().into()],
-                    inner_col.len(),
-                );
-                let result_col = self.eval_lambda_block(&block, expr)?;
+            if let Some(mut entries) = outer_entries_opt {
+                if matches!(
+                    func_name,
+                    "map_filter" | "map_transform_keys" | "map_transform_values"
+                ) {
+                    let (key_col, value_col) = match &inner_col {
+                        Column::Tuple(t) => (t[0].clone(), t[1].clone()),
+                        _ => unreachable!(),
+                    };
+                    entries.push(key_col.clone().into());
+                    entries.push(value_col.clone().into());
+                    let block = DataBlock::new(entries, inner_col.len());
+                    let result_col = self.eval_lambda_block(&block, expr)?;
 
-                let map_col = match func_name {
-                    "map_filter" => {
+                    let map_col = match func_name {
+                        "map_filter" => {
+                            let result_col = result_col.remove_nullable();
+                            let bitmap = result_col.as_boolean().unwrap();
+                            let (filtered_key_col, filtered_value_col) =
+                                (key_col.filter(bitmap), value_col.filter(bitmap));
+                            let inner_column =
+                                Column::Tuple(vec![filtered_key_col, filtered_value_col]);
+                            let offsets =
+                                Self::build_filtered_offsets(offsets.as_slice(), bitmap).into();
+                            Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
+                        }
+                        "map_transform_keys" => {
+                            Self::ensure_unique_map_keys(&result_col, Some(offsets.as_slice()))?;
+                            let inner_column = Column::Tuple(vec![result_col, value_col]);
+                            Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
+                        }
+                        "map_transform_values" => {
+                            let inner_column = Column::Tuple(vec![key_col, result_col]);
+                            Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
+                        }
+                        _ => unreachable!(),
+                    };
+                    return Ok(Self::wrap_lambda_column(map_col, outer_validity));
+                } else {
+                    entries.push(inner_col.clone().into());
+                    let block = DataBlock::new(entries, inner_col.len());
+                    let result_col = self.eval_lambda_block(&block, expr)?;
+
+                    let array_col = if func_name == "array_filter" {
                         let result_col = result_col.remove_nullable();
                         let bitmap = result_col.as_boolean().unwrap();
-                        let (filtered_key_col, filtered_value_col) =
-                            (key_col.filter(bitmap), value_col.filter(bitmap));
-                        let inner_column =
-                            Column::Tuple(vec![filtered_key_col, filtered_value_col]);
-                        let offsets =
-                            Self::build_filtered_offsets(offsets.as_slice(), bitmap).into();
-                        Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
-                    }
-                    "map_transform_keys" => {
-                        Self::ensure_unique_map_keys(&result_col, Some(offsets.as_slice()))?;
-                        let inner_column = Column::Tuple(vec![result_col, value_col]);
-                        Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
-                    }
-                    "map_transform_values" => {
-                        let inner_column = Column::Tuple(vec![key_col, result_col]);
-                        Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
-                    }
-                    _ => unreachable!(),
-                };
-                return Ok(Self::wrap_lambda_column(map_col, validity));
-            } else {
-                let entry = inner_col.clone().into();
-                let block = DataBlock::new(vec![entry], inner_col.len());
-                let result_col = self.eval_lambda_block(&block, expr)?;
+                        let filtered_inner_col = inner_col.filter(bitmap);
 
-                let array_col = if func_name == "array_filter" {
-                    let result_col = result_col.remove_nullable();
-                    let bitmap = result_col.as_boolean().unwrap();
-                    let filtered_inner_col = inner_col.filter(bitmap);
-
-                    Column::Array(Box::new(ArrayColumn::new(
-                        filtered_inner_col,
-                        Self::build_filtered_offsets(offsets.as_slice(), bitmap).into(),
-                    )))
-                } else {
-                    Column::Array(Box::new(ArrayColumn::new(result_col, offsets)))
-                };
-                return Ok(Self::wrap_lambda_column(array_col, validity));
+                        Column::Array(Box::new(ArrayColumn::new(
+                            filtered_inner_col,
+                            Self::build_filtered_offsets(offsets.as_slice(), bitmap).into(),
+                        )))
+                    } else {
+                        Column::Array(Box::new(ArrayColumn::new(result_col, offsets)))
+                    };
+                    return Ok(Self::wrap_lambda_column(array_col, outer_validity));
+                }
             }
         }
 

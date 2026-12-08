@@ -38,7 +38,6 @@ use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableDataType;
 use databend_common_expression::Value;
-use databend_common_expression::display::error_value;
 use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::infer_schema_type;
@@ -347,29 +346,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<
-            VariantType,
-            StringType,
-            NullableType<VariantType>,
-            _,
-        >(
-            PartialEvalPolicy::SkipInactiveRows,
-            |val, name, output, _| {
-                match RawJsonb::new(val).get_by_name(name, false) {
-                    Ok(Some(v)) => {
-                        output.push(v.as_ref());
-                    }
-                    Ok(None) => {
-                        output.push_null();
-                    }
-                    Err(err) => {
-                        output.push_null();
-                        return Err(err.to_string());
-                    }
-                }
-                Ok(())
-            },
-        ),
+        super::variant_fast::get_by_name_fast,
     );
 
     registry.register_combine_nullable_2_arg::<VariantType, Int64Type, VariantType, _, _>(
@@ -507,49 +484,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "json_path_query_array",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<
-            VariantType,
-            StringType,
-            NullableType<VariantType>,
-            _,
-        >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
-            let result = parse_json_path(path.as_bytes())
-                .map_err(|_| format!("Invalid JSON Path '{}'", error_value(path)))
-                .and_then(|json_path| {
-                    RawJsonb::new(v)
-                        .select_array_by_path(&json_path)
-                        .map_err(|err| format!("Select json path array failed err: {}", err))
-                });
-            match &result {
-                Ok(owned_jsonb) => output.push(owned_jsonb.as_ref()),
-                Err(_) => output.push_null(),
-            }
-            result.map(|_| ())
-        }),
+        super::variant_fast::json_path_query_array_fast,
     );
 
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "json_path_query_first",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<
-            VariantType,
-            StringType,
-            NullableType<VariantType>,
-            _,
-        >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
-            let result = parse_json_path(path.as_bytes())
-                .map_err(|_| format!("Invalid JSON Path '{}'", error_value(path)))
-                .and_then(|json_path| {
-                    RawJsonb::new(v)
-                        .select_first_by_path(&json_path)
-                        .map_err(|err| format!("Select json path first failed err: {}", err))
-                });
-            match &result {
-                Ok(Some(owned_jsonb)) => output.push(owned_jsonb.as_ref()),
-                _ => output.push_null(),
-            }
-            result.map(|_| ())
-        }),
+        super::variant_fast::json_path_query_first_fast,
     );
 
     let json_path_match = FunctionFactory::Closure(Box::new(|_, args_type: &[DataType]| {
@@ -605,61 +546,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get_path",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<
-            VariantType,
-            StringType,
-            NullableType<VariantType>,
-            _,
-        >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
-            let result = parse_json_path(path.as_bytes())
-                .map_err(|_| format!("Invalid JSON Path '{}'", error_value(path)))
-                .and_then(|json_path| {
-                    RawJsonb::new(v)
-                        .select_value_by_path(&json_path)
-                        .map_err(|err| format!("Select json path failed err: {}", err))
-                });
-            match &result {
-                Ok(Some(owned_jsonb)) => output.push(owned_jsonb.as_ref()),
-                _ => output.push_null(),
-            }
-            result.map(|_| ())
-        }),
+        super::variant_fast::get_path_fast,
     );
 
     registry.register_combine_nullable_2_arg::<StringType, StringType, StringType, _, _>(
         "json_extract_path_text",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<
-            StringType,
-            StringType,
-            NullableType<StringType>,
-            String,
-        >(PartialEvalPolicy::SkipInactiveRows, |s, path, output, _| {
-            let result = parse_owned_jsonb(s.as_bytes())
-                .map_err(|err| err.to_string())
-                .and_then(|owned_jsonb| {
-                    let json_path = parse_json_path(path.as_bytes())
-                        .map_err(|_| format!("Invalid JSON Path '{}'", error_value(path)))?;
-                    owned_jsonb
-                        .as_raw()
-                        .select_value_by_path(&json_path)
-                        .map_err(|err| format!("Select json path text failed err: {}", err))
-                });
-            match &result {
-                Ok(Some(v)) => {
-                    let raw_jsonb = v.as_raw();
-                    if let Ok(Some(s)) = raw_jsonb.as_str() {
-                        output.push(&s);
-                    } else if raw_jsonb.is_null().unwrap_or_default() {
-                        output.push_null();
-                    } else {
-                        output.push(&raw_jsonb.to_string());
-                    }
-                }
-                _ => output.push_null(),
-            }
-            result.map(|_| ())
-        }),
+        super::variant_fast::json_extract_path_text_fast,
     );
 
     registry.register_combine_nullable_1_arg::<VariantType, BooleanType, _, _>(
@@ -2721,6 +2614,15 @@ fn try_cast_column_to_variants(
     tz: &Tz,
     on_error: impl FnMut(usize, ErrorCode),
 ) -> BinaryColumn {
+    super::variant_fast::try_cast_column_to_variants_fast(col, tz, on_error)
+}
+
+#[cfg(test)]
+pub(super) fn try_cast_column_to_variants_legacy(
+    col: &Column,
+    tz: &Tz,
+    on_error: impl FnMut(usize, ErrorCode),
+) -> BinaryColumn {
     databend_common_expression::types::variant::try_cast_column_to_variants(col, tz, on_error)
 }
 
@@ -2979,6 +2881,17 @@ fn object_construct_impl_fn(
     ctx: &mut EvalContext,
     keep_null: bool,
 ) -> Value<AnyType> {
+    if let Some(res) = super::variant_fast::try_object_construct_fast(args, ctx, keep_null) {
+        return res;
+    }
+    object_construct_impl_legacy(args, ctx, keep_null)
+}
+
+pub(super) fn object_construct_impl_legacy(
+    args: &[Value<AnyType>],
+    ctx: &mut EvalContext,
+    keep_null: bool,
+) -> Value<AnyType> {
     let (columns, len) = prepare_args_columns(args, ctx);
     let cap = len.unwrap_or(1);
     let mut builder = BinaryColumnBuilder::with_capacity(cap, cap * 50);
@@ -3142,6 +3055,17 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
 }
 
 fn get_by_keypath_fn(
+    args: &[Value<AnyType>],
+    ctx: &mut EvalContext,
+    string_res: bool,
+) -> Value<AnyType> {
+    if let Some(res) = super::variant_fast::try_get_by_keypath_fast(args, ctx, string_res) {
+        return res;
+    }
+    get_by_keypath_legacy(args, ctx, string_res)
+}
+
+pub(super) fn get_by_keypath_legacy(
     args: &[Value<AnyType>],
     ctx: &mut EvalContext,
     string_res: bool,
