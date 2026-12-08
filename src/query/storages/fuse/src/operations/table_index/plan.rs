@@ -111,6 +111,7 @@ pub async fn collect_refresh_plan(
     let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
     let cache = FuseCaches::instance().segments.with_policy(policy);
     let check_policy = ctx.cache_policy();
+    let vector_build_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
     let mut readers = BTreeMap::new();
     let mut blocks = VecDeque::new();
     // Locate targets only once. No other segment metadata or block data is read.
@@ -151,9 +152,16 @@ pub async fn collect_refresh_plan(
                     .await?;
                     let missing = try_join_all(specs.iter().map(|spec| async {
                         Ok::<_, ErrorCode>(
-                            needs_refresh(operator, &meta, &spec.index, &spec.schema, &existing)
-                                .await?
-                                .then(|| spec.index.name.clone()),
+                            needs_refresh(
+                                operator,
+                                &meta,
+                                &spec.index,
+                                &spec.schema,
+                                &existing,
+                                vector_build_threshold,
+                            )
+                            .await?
+                            .then(|| spec.index.name.clone()),
                         )
                     }))
                     .await?
@@ -265,13 +273,15 @@ impl ExistingIndexes {
 }
 
 /// Keep each index type's existing generated checks. Ngram refresh checks the
-/// fixed block-derived file, independently of metadata publication.
+/// fixed block-derived file, independently of metadata publication. Blocks below
+/// `vector_build_threshold` need no vector index file.
 async fn needs_refresh(
     operator: &Operator,
     block: &BlockMeta,
     index: &TableIndex,
     schema: &TableSchemaRef,
     existing: &ExistingIndexes,
+    vector_build_threshold: usize,
 ) -> Result<bool> {
     match index.index_type {
         TableIndexType::Inverted => {
@@ -305,6 +315,9 @@ async fn needs_refresh(
             }))
         }
         TableIndexType::Vector => {
+            if (block.row_count as usize) < vector_build_threshold {
+                return Ok(false);
+            }
             if let Some(meta) = block
                 .vector_index_meta(&index.name)
                 .filter(|meta| meta.index_version == index.version)

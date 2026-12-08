@@ -206,9 +206,11 @@ pub trait BlockIndexMerge: Send + Sync {
     fn apply_output(&self, block: &mut BlockMeta, output: WrittenBlockIndexOutput) -> Result<()>;
 }
 
+/// `vector_build_threshold` is the `vector_index_build_threshold` setting.
 pub fn create_block_index_specs(
     table: &FuseTable,
     schema: TableSchemaRef,
+    vector_build_threshold: usize,
 ) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
     let columns = table
         .bloom_index_cols
@@ -220,7 +222,9 @@ pub fn create_block_index_specs(
     for builder in create_inverted_index_builders(table)? {
         specs.push(Arc::new(builder.into_write_spec()));
     }
-    if let Some(builder) = VectorIndexBuilder::try_create(indexes, schema.clone(), true)? {
+    if let Some(builder) =
+        VectorIndexBuilder::try_create(indexes, schema.clone(), true, vector_build_threshold)?
+    {
         specs.push(Arc::new(builder.into_write_spec()));
     }
     if let Some(builder) = SpatialIndexBuilder::try_create(indexes, schema, true) {

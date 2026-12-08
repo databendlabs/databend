@@ -58,6 +58,7 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::encode_column_hll;
+use databend_storages_common_table_meta::meta::pack_vector_statistics;
 use opendal::Buffer;
 use opendal::Operator;
 
@@ -237,10 +238,12 @@ impl BlockBuilder {
             }
         }
 
-        let vector_stats = block_indexes
-            .vector
-            .as_mut()
-            .and_then(|vector| vector.statistics.take());
+        let (packed_vector_stats, vector_stats) = pack_vector_statistics(
+            block_indexes
+                .vector
+                .as_mut()
+                .and_then(|vector| vector.statistics.take()),
+        );
         let spatial_stats = block_indexes
             .spatial
             .as_mut()
@@ -336,6 +339,7 @@ impl BlockBuilder {
                 .map(|file| file.location.clone()),
             spatial_stats,
             vector_stats,
+            packed_vector_stats,
             compression: self.write_settings.table_compression.into(),
             inverted_index_size,
             inverted_index_metas: Some(inverted_index_metas),

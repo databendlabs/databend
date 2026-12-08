@@ -444,6 +444,8 @@ pub struct FusePruner {
     pub push_down: Option<PushDownInfo>,
     pub inverse_range_index: Option<RangeIndex>,
     pub deleted_segments: Vec<DeletedSegmentInfo>,
+    /// The vector cluster key column, whose vector TopN may use a centroid budget.
+    pub vector_cluster_column: Option<ColumnId>,
 }
 
 impl FusePruner {
@@ -527,6 +529,7 @@ impl FusePruner {
             pruning_ctx,
             inverse_range_index: None,
             deleted_segments: vec![],
+            vector_cluster_column: None,
         })
     }
 
@@ -864,6 +867,7 @@ impl FusePruner {
                 filters,
                 sort,
                 limit,
+                self.vector_cluster_column,
             )?;
 
             let pruned_metas = vector_pruner.prune(metas.clone()).await?;

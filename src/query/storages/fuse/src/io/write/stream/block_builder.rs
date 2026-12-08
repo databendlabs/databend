@@ -48,6 +48,7 @@ use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+use databend_storages_common_table_meta::meta::pack_vector_statistics;
 use opendal::Buffer;
 use opendal::Operator;
 
@@ -235,6 +236,10 @@ impl StreamBlockBuilder {
             &properties.table_indexes,
             properties.source_schema.clone(),
             true,
+            properties
+                .ctx
+                .get_settings()
+                .get_vector_index_build_threshold()? as usize,
         )?;
         let spatial_index_builder = SpatialIndexBuilder::try_create(
             &properties.table_indexes,
@@ -402,6 +407,7 @@ impl StreamBlockBuilder {
             } else {
                 (Vec::new(), None)
             };
+        let (packed_vector_stats, vector_stats) = pack_vector_statistics(vector_stats);
 
         let vector_index_size = (!vector_index_state.is_empty())
             .then(|| vector_index_state.iter().map(|(meta, _)| meta.size).sum());
@@ -459,6 +465,7 @@ impl StreamBlockBuilder {
             spatial_index_location,
             spatial_stats,
             vector_stats,
+            packed_vector_stats,
             create_on: Some(Utc::now()),
             ngram_filter_index_size: bloom_index_state
                 .as_ref()

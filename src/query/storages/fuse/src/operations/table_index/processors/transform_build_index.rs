@@ -115,11 +115,15 @@ impl Transform for BuildIndex {
                         )?,
                 ),
                 TableIndexType::Vector => {
-                    let mut builder =
-                        VectorIndexBuilder::try_create(&indexes, self.spec.schema.clone(), false)?
-                            .ok_or_else(|| {
-                                ErrorCode::RefreshIndexError("No vector index to refresh")
-                            })?;
+                    let build_threshold =
+                        self.ctx.get_settings().get_vector_index_build_threshold()? as usize;
+                    let mut builder = VectorIndexBuilder::try_create(
+                        &indexes,
+                        self.spec.schema.clone(),
+                        false,
+                        build_threshold,
+                    )?
+                    .ok_or_else(|| ErrorCode::RefreshIndexError("No vector index to refresh"))?;
                     builder.add_block(&index_block)?;
                     IndexArtifact::PendingVector(
                         builder.finalize_block(&self.locations, self.table_meta_timestamps)?,

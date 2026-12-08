@@ -169,7 +169,7 @@ impl AssembleIndexes {
         metas.retain(|meta| {
             self.active_vector_versions.get(&meta.index_name) == Some(&meta.index_version)
         });
-        let mut stats = block.vector_stats.take().unwrap_or_default();
+        let mut stats = block.all_vector_column_statistics();
         for result in results {
             for meta in result.metas {
                 metas.retain(|old| old.index_name != meta.index_name);
@@ -200,7 +200,7 @@ impl AssembleIndexes {
             + if keep_legacy { legacy_size } else { 0 };
         block.vector_index_size = (total != 0).then_some(total);
         block.vector_index_metas = Some(metas);
-        block.vector_stats = (!stats.is_empty()).then_some(stats);
+        block.set_vector_column_statistics((!stats.is_empty()).then_some(stats));
         Ok(())
     }
 

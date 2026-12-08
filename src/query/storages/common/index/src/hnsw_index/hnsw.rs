@@ -33,6 +33,8 @@ use databend_common_expression::types::VectorColumn;
 use databend_common_expression::types::VectorColumnBuilder;
 use databend_common_expression::types::VectorScalar;
 use log::error;
+use rand::Rng;
+use rand::seq::SliceRandom;
 use rand::thread_rng;
 use rayon::ThreadPool;
 use rayon::ThreadPoolBuilder;
@@ -56,6 +58,7 @@ use crate::hnsw_index::quantization::DistanceType;
 use crate::hnsw_index::quantization::EncodedVectorsU8;
 use crate::hnsw_index::quantization::VectorParameters;
 use crate::hnsw_index::quantization::encoded_vectors::EncodedVectors;
+use crate::vector::as_f32_slice;
 
 const SINGLE_THREADED_HNSW_BUILD_THRESHOLD: usize = 256;
 
@@ -449,7 +452,7 @@ impl HNSWIndex {
             graph_layers_builder.set_levels(vector_id, level);
         }
 
-        let mut ids: Vec<usize> = TrueIdxIter::new(column.len(), validity.as_ref()).collect();
+        let mut ids = insertion_order(column.len(), validity.as_ref(), &mut rng);
         let first_few_ids: Vec<usize> = ids
             .drain(..SINGLE_THREADED_HNSW_BUILD_THRESHOLD.min(ids.len()))
             .collect();
@@ -631,6 +634,15 @@ fn preprocess(distance_type: DistanceType, column: VectorColumn) -> VectorColumn
     }
 }
 
+/// Valid rows in graph insertion order, shuffled: inserting rows laid out by
+/// locality leaves later regions with few links to earlier ones. Point ids stay
+/// block rows.
+fn insertion_order(rows: usize, validity: Option<&Bitmap>, rng: &mut impl Rng) -> Vec<usize> {
+    let mut ids: Vec<usize> = TrueIdxIter::new(rows, validity).collect();
+    ids.shuffle(rng);
+    ids
+}
+
 fn is_length_zero_or_normalized(length: f32) -> bool {
     length < f32::EPSILON || (length - 1.0).abs() <= 1.0e-6
 }
@@ -649,16 +661,29 @@ fn cosine_preprocess(vector: Vec<f32>) -> Vec<f32> {
     }
 }
 
-/// `values` as plain `f32`s, without copying them.
-fn as_f32_slice(values: &[F32]) -> &[f32] {
-    // SAFETY: `F32` is `OrderedFloat<f32>`, which is `#[repr(transparent)]` over
-    // `f32` and permits every value, so both slices have the same layout.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<f32>(), values.len()) }
-}
-
 #[cfg(test)]
 mod tests {
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
     use super::*;
+
+    #[test]
+    fn test_insertion_order_shuffles_valid_rows() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let validity = Bitmap::from_iter((0..1000).map(|row| row % 10 != 0));
+        let order = insertion_order(1000, Some(&validity), &mut rng);
+        // Every valid row once, no NULL row.
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            (0..1000).filter(|row| row % 10 != 0).collect::<Vec<_>>()
+        );
+        // Not the row order: the first points do not all come from the first rows.
+        assert_ne!(order, sorted);
+        assert!(order[..256].iter().any(|&row| row >= 500));
+    }
 
     #[test]
     fn test_truncate_with_ties() {

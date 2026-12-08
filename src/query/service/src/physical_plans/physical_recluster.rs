@@ -58,12 +58,14 @@ use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_sql::StreamContext;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FUSE_OPT_KEY_RECLUSTER_DEPTH;
+use databend_common_storages_fuse::FUSE_OPT_KEY_VECTOR_BLOCK_SIZE;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::HilbertRangeExchange;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterTaskBudget;
+use databend_common_storages_fuse::operations::SharedVectorLayout;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
@@ -395,7 +397,8 @@ impl Recluster {
                     matches!(field.data_type(), TableDataType::AggregateState { .. })
                 }) =>
             {
-                ReclusterIndexMergeInputs::try_create(table, task)?
+                let vector_build_threshold = settings.get_vector_index_build_threshold()? as usize;
+                ReclusterIndexMergeInputs::try_create(table, task, vector_build_threshold)?
             }
             _ => None,
         };
@@ -472,9 +475,31 @@ impl Recluster {
         // Cut lines never drop below the table thresholds, so every output block,
         // including a constant-key one, is large enough to be judged complete.
         // The layout pipelines keep the task-scaled `rows_per_block`: Hilbert sizes
-        // its partitions and vector clustering sizes its KMeans batches with it.
+        // its partitions and vector clustering sizes its layout model with it.
+        // A vector cluster key raises the cut lines only, to the rows of
+        // `vector_block_size`: a larger model budget would give coarser leaves.
+        let vector_min_rows = match cluster_stats_gen.vector_operator() {
+            Some(vector_operator) => {
+                let dimension = vector_operator.info.dimension;
+                match table_info
+                    .options()
+                    .get(FUSE_OPT_KEY_VECTOR_BLOCK_SIZE)
+                    .and_then(|size| size.parse::<usize>().ok())
+                {
+                    Some(size) => BlockThresholds::vector_min_rows(size, dimension),
+                    None => BlockThresholds::default_vector_min_rows(dimension),
+                }
+            }
+            None => 0,
+        };
+        let (output_rows, output_bytes) = BlockThresholds::raise_recluster_targets(
+            task.total_rows,
+            task.total_bytes,
+            (rows_per_block, bytes_per_block),
+            vector_min_rows,
+        );
         let compact_thresholds =
-            block_thresholds.recluster_output_thresholds(rows_per_block, bytes_per_block);
+            block_thresholds.recluster_output_thresholds(output_rows, output_bytes);
 
         if task.kind == ReclusterTaskKind::MergeBlocks && !cluster_stats_gen.is_linear() {
             return Err(ErrorCode::Internal(
@@ -705,19 +730,16 @@ impl Recluster {
             let vector_column_input_offset = vector_operator.vector_column_input_offset;
             let dimension = vector_operator.info.dimension;
             let distance_type = vector_operator.info.distance_type;
+            let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
             builder.main_pipeline.try_resize(1)?;
             builder.main_pipeline.add_accumulating_transformer(move || {
-                TransformVectorCluster::new(
-                    vector_column_input_offset,
-                    dimension,
-                    distance_type,
-                    rows_per_block,
-                )
+                TransformVectorCluster::new(vector_column_input_offset, layout.clone())
             });
             builder.main_pipeline.try_resize(max_threads)?;
         }
 
-        // Linear and vector clustering use their regular global row-sort pipeline.
+        // Linear and vector clustering use their regular global row-sort pipeline. The
+        // shared vector layout model gives comparable keys to every batch.
         let schema = DataSchemaRefExt::create(cluster_stats_gen.out_fields.clone());
         let sort_descs = cluster_stats_gen.sort_descs();
         let sort_pipeline_builder = SortPipelineBuilder::create(

@@ -429,7 +429,7 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
             assert_eq!(block.vector_index_metas.as_ref().unwrap().len(), 2);
             // Changing the distance adds statistics without dropping the old distance.
             assert_eq!(
-                block.vector_stats.as_ref().unwrap().len(),
+                block.all_vector_column_statistics().len(),
                 if mode == RefreshBatchMode::VirtualMetadata {
                     2
                 } else {
@@ -480,8 +480,9 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
                 );
             }
             if mode != RefreshBatchMode::VirtualMetadata {
-                for (key, value) in old.vector_stats.as_ref().unwrap() {
-                    assert_eq!(block.vector_stats.as_ref().unwrap().get(key), Some(value));
+                let stats = block.all_vector_column_statistics();
+                for (key, value) in old.all_vector_column_statistics() {
+                    assert_eq!(stats.get(&key), Some(&value));
                 }
                 assert_eq!(
                     block.inverted_index_meta("inv0"),

@@ -285,7 +285,10 @@ impl TransformSerializeBlock {
         } else {
             None
         };
-        let block_index_specs = create_block_index_specs(table, source_schema.clone())?;
+        let vector_build_threshold =
+            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let block_index_specs =
+            create_block_index_specs(table, source_schema.clone(), vector_build_threshold)?;
 
         // Recluster/compact/refresh materialize virtual columns and reuse the
         // path frequencies collected by VirtualColumnBuilder. Other mutations

@@ -1,5 +1,9 @@
 # Cover Databend Cloud tutorial: webapi/tutorial/data/*/005-vector.sql
 
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 CREATE OR REPLACE DATABASE citydrive_demo
 
