@@ -4,6 +4,12 @@
 statement ok
 set force_join_data_spill = 1;
 
+# On a cluster, a broadcast join probes each block on one node only, so two
+# matches of an outer row in different blocks would be checked apart. A shuffle
+# join sends all rows of a key to the same node.
+statement ok
+set enforce_shuffle_join = 1;
+
 statement ok
 set join_spilling_buffer_threshold_per_proc_mb = 1;
 
