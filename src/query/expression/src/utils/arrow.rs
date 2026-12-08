@@ -24,6 +24,7 @@ use arrow_ipc::reader::FileReaderBuilder;
 use arrow_ipc::writer::FileWriter;
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema;
+use databend_common_column::binview::View;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
 use databend_common_column::buffer::Buffer;
@@ -32,6 +33,10 @@ use databend_common_exception::Result;
 
 use crate::Column;
 use crate::DataField;
+use crate::kernels::reset_null_values;
+use crate::types::AnyType;
+use crate::types::ArrayColumn;
+use crate::types::NullableColumn;
 
 pub fn bitmap_into_mut(bitmap: Bitmap) -> MutableBitmap {
     bitmap
@@ -83,10 +88,46 @@ pub fn write_column(
         IpcWriteOptions::default().try_with_compression(Some(CompressionType::LZ4_FRAME))?,
     )?;
 
-    let batch = RecordBatch::try_new(Arc::new(schema), vec![col.clone().into_arrow_rs()])?;
+    let col = gc_column(col.clone());
+    let batch = RecordBatch::try_new(Arc::new(schema), vec![col.into_arrow_rs()])?;
 
     writer.write(&batch)?;
     writer.finish()
+}
+
+/// Drops the data that the rows of `col` do not show: string bytes that no row references,
+/// and values under NULL rows. Arrow IPC would write both.
+pub fn gc_column(col: Column) -> Column {
+    match col {
+        Column::String(col) => {
+            // Inlined strings reference no buffer.
+            let referenced = col
+                .views()
+                .iter()
+                .filter(|view| view.length > View::MAX_INLINE_SIZE)
+                .map(|view| view.length as usize)
+                .sum::<usize>();
+            if col.total_buffer_len() > referenced {
+                Column::String(col.gc())
+            } else {
+                Column::String(col)
+            }
+        }
+        Column::Nullable(col) => {
+            let (values, validity) = col.destructure();
+            let values = gc_column(reset_null_values(values, &validity));
+            Column::Nullable(Box::new(NullableColumn::new(values, validity)))
+        }
+        Column::Array(col) => Column::Array(Box::new(gc_array(*col))),
+        Column::Map(col) => Column::Map(Box::new(gc_array(*col))),
+        Column::Tuple(fields) => Column::Tuple(fields.into_iter().map(gc_column).collect()),
+        col => col,
+    }
+}
+
+/// Keeps only the values that the offsets cover.
+fn gc_array(col: ArrayColumn<AnyType>) -> ArrayColumn<AnyType> {
+    ArrayColumn::new(gc_column(col.underlying_column()), col.underlying_offsets())
 }
 
 pub fn deserialize_column(bytes: &[u8]) -> Result<Column> {

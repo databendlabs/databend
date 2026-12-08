@@ -35,6 +35,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
+use databend_common_expression::reset_null_values;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_row_builder_1_arg;
@@ -209,6 +210,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_1_arg_core::<NullableType<GenericType<0>>, GenericType<0>, _, _>(
         "assume_not_null",
+        // The result on a NULL row is unspecified: the domain is the one of the other rows.
         |_, domain| {
             domain
                 .value
@@ -219,7 +221,12 @@ pub fn register(registry: &mut FunctionRegistry) {
         |val, ctx| match val {
             Value::Scalar(None) => Value::Scalar(Scalar::default_value(&ctx.generics[0])),
             Value::Scalar(Some(scalar)) => Value::Scalar(scalar),
-            Value::Column(column) => Value::Column(column.destructure().0),
+            Value::Column(column) => {
+                // A NULL row may still hold the value it had before it became NULL, as in the
+                // result of `if(cond, col, NULL)`: return the default value for it instead.
+                let (column, validity) = column.destructure();
+                Value::Column(reset_null_values(column, &validity))
+            }
         },
     );
 
