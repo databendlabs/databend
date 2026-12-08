@@ -27,3 +27,4 @@ pub(crate) use matched_mutator::PreparedMatchedMutation;
 pub use merge_into_split_mutator::MutationSplitMutator;
 pub use split_by_expr_mutator::SplitByExprMutator;
 pub use update_by_expr_mutator::UpdateByExprMutator;
+pub(crate) use utils::eval_predicate;

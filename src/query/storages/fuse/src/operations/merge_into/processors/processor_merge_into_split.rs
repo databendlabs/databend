@@ -19,6 +19,8 @@ use std::time::Instant;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
 use databend_common_metrics::storage::*;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
@@ -26,9 +28,11 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 
 use crate::operations::BlockMetaIndex;
 use crate::operations::merge_into::mutator::MutationSplitMutator;
+use crate::operations::merge_into::mutator::eval_predicate;
 
 // There are two kinds of usage for this processor:
 // 1. we will receive a probed datablock from join, and split it by rowid into matched block and unmatched block
@@ -44,6 +48,8 @@ pub struct MutationSplitProcessor {
     output_data_matched_data: Option<DataBlock>,
     output_data_not_matched_data: Option<DataBlock>,
     merge_into_split_mutator: MutationSplitMutator,
+    matched_guard: Option<Expr>,
+    func_ctx: Option<FunctionContext>,
 }
 
 impl MutationSplitProcessor {
@@ -60,7 +66,15 @@ impl MutationSplitProcessor {
             output_data_matched_data: None,
             output_data_not_matched_data: None,
             merge_into_split_mutator,
+            matched_guard: None,
+            func_ctx: None,
         })
+    }
+
+    pub fn with_matched_guard(mut self, guard: Expr, func_ctx: FunctionContext) -> Result<Self> {
+        self.matched_guard = Some(cast_expr_to_non_null_boolean(guard)?);
+        self.func_ctx = Some(func_ctx);
+        Ok(self)
     }
 
     pub fn into_pipe_item(self) -> PipeItem {
@@ -159,9 +173,15 @@ impl Processor for MutationSplitProcessor {
             }
 
             let start = Instant::now();
-            let (matched_block, not_matched_block) = self
+            let (mut matched_block, not_matched_block) = self
                 .merge_into_split_mutator
                 .split_data_block(&data_block)?;
+            if !matched_block.is_empty()
+                && let (Some(guard), Some(func_ctx)) = (&self.matched_guard, &self.func_ctx)
+            {
+                let pred = eval_predicate(&matched_block, guard, func_ctx)?;
+                matched_block = matched_block.filter_boolean_value(&pred)?;
+            }
             let elapsed_time = start.elapsed().as_millis() as u64;
             metrics_inc_merge_into_split_milliseconds(elapsed_time);
 
@@ -175,6 +195,83 @@ impl Processor for MutationSplitProcessor {
                 self.output_data_not_matched_data = Some(not_matched_block);
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::FromData;
+    use databend_common_expression::RawExpr;
+    use databend_common_expression::type_check::check;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::UInt64Type;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
+
+    use super::*;
+
+    fn make_gte_guard() -> Expr {
+        let ty = DataType::Nullable(Box::new(DataType::Number(NumberDataType::Int64)));
+        let arg = |id, name: &str| RawExpr::ColumnRef {
+            span: None,
+            id,
+            data_type: ty.clone(),
+            display_name: name.to_string(),
+        };
+        check(
+            RawExpr::FunctionCall {
+                span: None,
+                name: "gte".to_string(),
+                params: vec![],
+                args: vec![arg(1, "s_tx"), arg(2, "p_tx")],
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_mutation_split_matched_guard() -> Result<()> {
+        let run = |row_ids, s_tx, p_tx| -> Result<(Option<DataBlock>, Option<DataBlock>)> {
+            let mut proc = MutationSplitProcessor::create(0)?
+                .with_matched_guard(make_gte_guard(), FunctionContext::default())?;
+            proc.input_data = Some(DataBlock::new_from_columns(vec![
+                UInt64Type::from_opt_data(row_ids),
+                Int64Type::from_opt_data(s_tx),
+                Int64Type::from_opt_data(p_tx),
+            ]));
+            proc.process()?;
+            Ok((
+                proc.output_data_matched_data,
+                proc.output_data_not_matched_data,
+            ))
+        };
+
+        // Mixed: keep valid matched (10), drop stale (11) & NULL (12), preserve unmatched.
+        let (matched, unmatched) = run(
+            vec![Some(10), Some(11), Some(12), None],
+            vec![Some(20), Some(5), None, Some(1)],
+            vec![Some(10), Some(10), Some(10), None],
+        )?;
+        assert_eq!(
+            matched.unwrap().get_by_offset(0).as_column().unwrap(),
+            &UInt64Type::from_opt_data(vec![Some(10u64)])
+        );
+        assert_eq!(
+            unmatched.unwrap().get_by_offset(1).as_column().unwrap(),
+            &Int64Type::from_opt_data(vec![Some(1)])
+        );
+
+        // All stale matched rows dropped while unmatched row remains untouched.
+        let (matched, unmatched) = run(
+            vec![Some(10), Some(11), None],
+            vec![Some(1), Some(2), Some(99)],
+            vec![Some(10), Some(20), None],
+        )?;
+        assert!(matched.is_none());
+        assert_eq!(unmatched.unwrap().num_rows(), 1);
         Ok(())
     }
 }

@@ -135,9 +135,18 @@ pub(super) async fn optimize_mutation(
                     mutation.row_id_shuffle = false;
                 }
 
-                // Change broadcast join to shuffle join if the join type is left or left-anti join, because
-                // broadcast join can not deduplicate row ids.
-                if is_broadcast && matches!(join.join_type, JoinType::Left | JoinType::LeftAnti) {
+                // Change broadcast join to shuffle join for Left join (where target row_ids may
+                // match on multiple nodes) and for LeftAnti when target is on the probe side or
+                // strategy mutates target rows. For NotMatchedOnly (`WHEN NOT MATCHED THEN INSERT`)
+                // with `LeftAnti(source, broadcast(target))`, each source row lives on one node
+                // and probes the complete target copy with no row_id mutation, so keeping broadcast
+                // join is exact and avoids shuffling the source table.
+                let force_shuffle = is_broadcast
+                    && (join.join_type == JoinType::Left
+                        || (join.join_type == JoinType::LeftAnti
+                            && (mutation.strategy != MutationStrategy::NotMatchedOnly
+                                || target_probe)));
+                if force_shuffle {
                     broadcast_to_shuffle.optimize(&planned_input)?
                 } else {
                     planned_input
