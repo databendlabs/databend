@@ -35,6 +35,7 @@ use databend_common_expression::ORIGIN_BLOCK_ID_COLUMN_ID;
 use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
+use databend_common_expression::is_internal_column;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::decimal::Decimal128Type;
 use databend_common_expression::types::decimal::DecimalScalar;
@@ -152,6 +153,21 @@ impl FuseTable {
         table_desc: String,
         seq: u64,
     ) -> Result<ChangesQuery> {
+        // The generated query refers to internal columns by name, which must
+        // not resolve to table columns.
+        if let Some(field) = self
+            .schema()
+            .fields()
+            .iter()
+            .find(|field| is_internal_column(field.name()))
+        {
+            return Err(ErrorCode::TableSchemaMismatch(format!(
+                "Table {} has a column named {}, which is reserved for internal columns; rename it to read changes",
+                table_desc,
+                field.name()
+            )));
+        }
+
         let suffix = format!("{:08x}", Utc::now().timestamp());
 
         let optimized_mode = self.optimize_stream_mode(mode, base_location).await?;
