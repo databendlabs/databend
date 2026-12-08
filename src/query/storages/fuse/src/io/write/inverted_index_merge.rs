@@ -147,6 +147,7 @@ struct WindowStats {
     postings_bytes: AtomicU64,
     positions_bytes: AtomicU64,
     positions_count: AtomicU64,
+    sources_active: AtomicU64,
 }
 
 impl WindowStats {
@@ -322,6 +323,7 @@ impl Drop for InvertedIndexMerger {
              read_postings_open={postings_open:?}, read_positions={positions:?}, \
              read_postings_docs={:?}, read_term_advance={term_merge:?}, \
              posting_lists={}, postings_bytes={}, positions_bytes={}, positions={}, \
+             window_sources_active={}, \
              stream_fetches={}, stream_fetched_bytes={}, reads_behind_stream={}, \
              stream_resident_peak_bytes={}, stream_lock_wait={:?}, stream_fetch={:?}, \
              stream_fetch_wait={:?}, stream_behind={:?}, stream_spanning_reads={}, \
@@ -338,6 +340,7 @@ impl Drop for InvertedIndexMerger {
             count(&stats.postings_bytes),
             count(&stats.positions_bytes),
             count(&stats.positions_count),
+            count(&stats.sources_active),
             streams.fetches,
             streams.fetched_bytes,
             streams.behind_reads,
@@ -391,6 +394,7 @@ impl BlockIndexMerger for InvertedIndexMerger {
             (&stats.postings_bytes, window_stats.postings_bytes),
             (&stats.positions_bytes, window_stats.positions_bytes),
             (&stats.positions_count, window_stats.positions_count),
+            (&stats.sources_active, window_stats.sources_active),
         ] {
             counter.fetch_add(value, Ordering::Relaxed);
         }

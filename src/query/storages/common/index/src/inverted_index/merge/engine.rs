@@ -1022,7 +1022,11 @@ mod tests {
                 totals.postings_bytes += stats.postings_bytes;
                 totals.positions_bytes += stats.positions_bytes;
                 totals.positions_count += stats.positions_count;
+                assert!(stats.sources_active <= readers.len() as u64);
+                assert!(stats.sources_active <= stats.posting_lists);
+                totals.sources_active += stats.sources_active;
             }
+            assert!(totals.sources_active > 0);
             // Every term of a source is one posting list; terms in both sources count twice.
             assert!(totals.posting_lists >= totals.terms);
             assert!(totals.posting_lists < 2 * totals.terms);

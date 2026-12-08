@@ -121,6 +121,9 @@ pub struct WindowMergeStats {
     pub positions_bytes: u64,
     /// Positions copied into the slices.
     pub positions_count: u64,
+    /// Sources holding a term of the window. Every source's term stream is opened and merged
+    /// whether it holds one or not.
+    pub sources_active: u64,
 }
 
 /// Decodes the postings of `window` from every source and distributes them to the outputs.
@@ -194,6 +197,7 @@ pub fn merge_window_with_stats(
         .collect::<Vec<_>>();
     let mut merger = TermMerger::new(streams);
     let mut positions = Vec::new();
+    let mut active = vec![false; sources.len()];
     let mut visited = 0usize;
     stats.setup = started.elapsed();
     loop {
@@ -212,6 +216,7 @@ pub fn merge_window_with_stats(
         };
         for (source, term_info) in merger.current_segment_ords_and_term_infos() {
             stats.posting_lists += 1;
+            active[source] = true;
             stats.postings_bytes += term_info.postings_range.len() as u64;
             stats.positions_bytes += term_info.positions_range.len() as u64;
             // The field option drives decoding: Tantivy recognizes JSON terms stored without
@@ -279,6 +284,7 @@ pub fn merge_window_with_stats(
         stats.distribute += distribute_start.elapsed();
     }
     stats.docs = visited as u64;
+    stats.sources_active = active.iter().filter(|active| **active).count() as u64;
     stats.total = started.elapsed();
     Ok((
         buckets.into_iter().map(|bucket| bucket.slice).collect(),
