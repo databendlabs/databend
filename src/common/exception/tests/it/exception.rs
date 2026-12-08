@@ -159,7 +159,7 @@ fn test_grpc_status_sqlstate() {
         (
             Status::unimplemented("RPC not supported"),
             ErrorCode::UNIMPLEMENTED,
-            "0A000",
+            "42000",
         ),
     ] {
         let error = ErrorCode::from(status);

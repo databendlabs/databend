@@ -74,7 +74,6 @@ build_exceptions! {
     // SQLSTATE names (https://www.postgresql.org/docs/current/errcodes-appendix.html):
     // 00000  Successful completion
     // 08000  Connection exception
-    // 0A000  Feature not supported
     // 21000  Cardinality violation
     // 22000  Data exception
     // 22003  Numeric value out of range
@@ -102,6 +101,7 @@ build_exceptions! {
     // HV000  Foreign data wrapper error
     // XX000  Internal error
     //
+    // Use 42000 for unsupported operations: HikariCP evicts connections on 0A000.
     // A query-stop code alone does not establish whether a write committed.
     // Use 57000 (operator intervention) for ambiguous stops, not 57014 (query canceled).
 
@@ -111,7 +111,7 @@ build_exceptions! {
     /// Internal system error
     Internal(1001),
     /// Feature not implemented
-    Unimplemented(1002, "0A000"),
+    Unimplemented(1002, "42000"),
 
     // Database and Table Access Errors [1003-1004, 1020, 1025-1026, 1058, 1119-1120, 2318-2320]
     /// Database not found
@@ -131,7 +131,7 @@ build_exceptions! {
     /// Unknown catalog type
     UnknownCatalogType(1120, "42000"),
     /// Catalog not supported
-    CatalogNotSupported(2318, "0A000"),
+    CatalogNotSupported(2318, "42000"),
     /// Catalog already exists
     CatalogAlreadyExists(2319, "42000"),
     /// Catalog not found
@@ -381,7 +381,7 @@ build_exceptions! {
     /// Table option is invalid
     TableOptionInvalid(1301, "42000"),
     /// Table engine not supported
-    TableEngineNotSupported(1302, "0A000"),
+    TableEngineNotSupported(1302, "42000"),
     /// Table schema mismatch
     TableSchemaMismatch(1303, "42000"),
     /// Unknown database engine
@@ -389,7 +389,7 @@ build_exceptions! {
     /// Unknown table engine
     UnknownTableEngine(2702, "42000"),
     /// Unsupported engine params
-    UnsupportedEngineParams(2703, "0A000"),
+    UnsupportedEngineParams(2703, "42000"),
 
     // Table reference Errors [2745-2748]
     /// Unknown reference
@@ -407,7 +407,7 @@ build_exceptions! {
     /// License key is invalid
     LicenseKeyInvalid(1402),
     /// Enterprise feature not enabled
-    EnterpriseFeatureNotEnable(1403, "0A000"),
+    EnterpriseFeatureNotEnable(1403, "42000"),
     /// License key expired
     LicenseKeyExpired(1404),
 
@@ -417,7 +417,7 @@ build_exceptions! {
     /// Invalid row ID index
     InvalidRowIdIndex(1503, "42000"),
     /// Unsupported index
-    UnsupportedIndex(1601, "0A000"),
+    UnsupportedIndex(1601, "42000"),
     /// Refresh index error
     RefreshIndexError(1602),
     /// Index option invalid
@@ -453,7 +453,7 @@ build_exceptions! {
     /// Cloud control connect error
     CloudControlConnectError(1701, "58000"),
     /// Cloud control not enabled
-    CloudControlNotEnabled(1702, "0A000"),
+    CloudControlNotEnabled(1702, "42000"),
     /// Illegal cloud control message format
     IllegalCloudControlMessageFormat(1703, "58000"),
     /// Cloud control rejected a notification request
@@ -473,7 +473,7 @@ build_exceptions! {
     /// UDF schema mismatch
     UDFSchemaMismatch(2605, "42000"),
     /// Unsupported data type
-    UnsupportedDataType(2606, "0A000"),
+    UnsupportedDataType(2606, "42000"),
     /// UDF data error
     UDFDataError(2607, "22000"),
 
@@ -550,6 +550,8 @@ build_exceptions! {
     IllegalPasswordPolicy(2213, "22000"),
     /// Password policy is used by user
     PasswordPolicyIsUsedByUser(2214, "55000"),
+    // TODO(#21296): Split password-policy rejections during CREATE/ALTER USER
+    // from login lockouts before assigning them different SQLSTATE classes.
     /// Invalid password
     InvalidPassword(2215, "28000"),
     /// Role already exists
@@ -677,11 +679,11 @@ build_exceptions! {
     /// Storage unavailable
     StorageUnavailable(3901, "58000"),
     /// Storage unsupported
-    StorageUnsupported(3902, "0A000"),
+    StorageUnsupported(3902, "42000"),
     /// Storage insecure
     StorageInsecure(3903, "58000"),
     /// Deprecated index format
-    DeprecatedIndexFormat(3904, "0A000"),
+    DeprecatedIndexFormat(3904, "42000"),
     /// Invalid operation
     InvalidOperation(3905, "55000"),
     /// Storage other error
@@ -789,6 +791,10 @@ mod tests {
 
     #[test]
     fn test_sqlstates() {
+        let class_codes = [
+            "00000", "08000", "21000", "22000", "23000", "25000", "28000", "3D000", "40000",
+            "42000", "53000", "54000", "55000", "57000", "58000", "HV000", "XX000",
+        ];
         // First-version subclasses from #21298. Omit 42P06 (duplicate schema),
         // since DatabaseAlreadyExists uses the class rather than that subclass.
         let subclasses = [
@@ -804,7 +810,7 @@ mod tests {
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             );
             assert!(
-                state.ends_with("000") || subclasses.contains(&state),
+                class_codes.contains(&state) || subclasses.contains(&state),
                 "{code}: {state}"
             );
             assert_eq!(state == "00000", code == ErrorCode::OK);
