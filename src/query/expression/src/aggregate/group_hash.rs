@@ -219,7 +219,8 @@ fn combine_group_hash_const<const IS_FIRST: bool>(
 fn combine_group_hash_const_nonnull<const IS_FIRST: bool>(scalar: &Scalar, values: &mut [u64]) {
     let hash = match scalar {
         Scalar::Null => unreachable!(),
-        Scalar::EmptyArray | Scalar::EmptyMap => return,
+        // A nullable singleton constant must hash like its column, see `HashVisitor::visit_column`.
+        Scalar::EmptyArray | Scalar::EmptyMap => NULL_HASH_VAL,
         Scalar::Number(v) => with_number_type!(|NUM_TYPE| match v {
             NumberScalar::NUM_TYPE(value) => value.agg_hash(),
         }),

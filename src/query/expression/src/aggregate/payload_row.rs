@@ -628,6 +628,9 @@ impl<'s> CompareState<'s> {
     ) -> (usize, usize) {
         match scalar {
             Scalar::Null => unreachable!(),
+            // Nothing is stored in the row, see `rowformat_size`: a nullable constant only has
+            // its validity, which `match_entry` has compared.
+            Scalar::EmptyArray | Scalar::EmptyMap => counts,
             Scalar::Number(scalar) => with_number_mapped_type!(|NUM_TYPE| match scalar {
                 NumberScalar::NUM_TYPE(scalar) => {
                     self.match_scalar_type::<NumberType<NUM_TYPE>>(scalar, col_offset, counts)
@@ -872,6 +875,8 @@ pub(super) fn visit_row_type<V: RowTypeVisitor>(data_type: &DataType, visitor: V
         | DataType::Variant
         | DataType::Geometry => visitor.visit_bytes(data_type),
         DataType::Nullable(_) => unreachable!(),
+        // A state is the column of its physical type, and is stored as such, see `rowformat_size`.
+        DataType::AggregateState(state) => visit_row_type(state.physical_type(), visitor),
         _ => visitor.visit_serialized(data_type),
     }
 }
