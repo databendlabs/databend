@@ -249,7 +249,7 @@ mod tests {
     const ROWS: usize = 100;
     const COLUMN_ID: u32 = 3;
 
-    fn reader(operator: Operator) -> Result<VectorIndexReader> {
+    fn reader(operator: Operator, query: Vec<f32>) -> Result<VectorIndexReader> {
         let options = BTreeMap::from([("refine".to_owned(), "true".to_owned())]);
         Ok(VectorIndexReader::create(
             operator,
@@ -260,7 +260,7 @@ mod tests {
             },
             CachePolicy::DEFAULT,
             DistanceType::L2,
-            vec![1.0; DIM],
+            query,
             VectorIndexIdentity {
                 name: "vi".to_owned(),
                 version: "v1".to_owned(),
@@ -300,7 +300,7 @@ mod tests {
         crate::test_utils::init_test_globals()?;
         let operator = Operator::new(Memory::default())?.finish();
         let location = write_bundle(&operator, "search").await?;
-        let index = reader(operator)?;
+        let index = reader(operator, vec![1.0; DIM])?;
         let is_null = |idx: u32| idx.is_multiple_of(10);
 
         // NULL rows are neither searched nor scored.
@@ -352,6 +352,32 @@ mod tests {
             assert!((score.score - expected).abs() < 1e-2);
         }
 
+        Ok(())
+    }
+
+    /// A query of another dimension than the index is refused, also when the
+    /// index was opened for a query of its dimension before.
+    #[tokio::test]
+    async fn test_query_dimension_must_match_index() -> Result<()> {
+        crate::test_utils::init_test_globals()?;
+        let operator = Operator::new(Memory::default())?.finish();
+        let location = write_bundle(&operator, "dimension").await?;
+        let matching = reader(operator.clone(), vec![1.0; DIM])?;
+        assert_eq!(
+            matching.prune(5, false, ROWS, &location, None).await?.len(),
+            5
+        );
+        // Dimensions 4 and 8 pad to the same SQ8 code length.
+        for dim in [DIM / 2, DIM + 1, DIM * 4] {
+            let other = reader(operator.clone(), vec![1.0; dim])?;
+            assert!(other.prune(5, false, ROWS, &location, None).await.is_err());
+            assert!(other.generate_scores(ROWS, &location, None).await.is_err());
+        }
+        // The index of the matching query is still served.
+        assert_eq!(
+            matching.generate_scores(ROWS, &location, None).await?.len(),
+            90
+        );
         Ok(())
     }
 
