@@ -379,21 +379,6 @@ pub struct ReclusterMutator {
     // groups the repacked blocks by partition after sorting them by the cluster key, so
     // the blocks of several partitions could make more segments, not fewer.
     compact_window_segments: bool,
-    // `enable_recluster_probe_uncarried_segments`.
-    probe_uncarried_segments: bool,
-}
-
-/// `recluster_small_blocks_first_max_blocks`, in effect only when the windows are repacked:
-/// the smallest blocks of a window are spread over its segments, which a round then claims
-/// in several segment claims.
-fn small_blocks_first(
-    ctx: &dyn TableContext,
-    compact_window_segments: bool,
-) -> Result<Option<usize>> {
-    let max_blocks = ctx
-        .get_settings()
-        .get_recluster_small_blocks_first_max_blocks()?;
-    Ok((max_blocks > 0 && compact_window_segments).then_some(max_blocks as usize))
 }
 
 /// Whether `block_count` blocks in `segment_count` segments fit in fewer segments of
@@ -495,7 +480,7 @@ impl ReclusterMutator {
         };
         let parsed_cluster_keys =
             parse_cluster_keys(ctx.clone(), Arc::new(table.clone()), cluster_keys)?;
-        let (mut properties, strategy) = ReclusterProperties::try_create(
+        let (properties, strategy) = ReclusterProperties::try_create(
             table,
             &schema,
             parsed_cluster_keys,
@@ -523,10 +508,6 @@ impl ReclusterMutator {
             .get_settings()
             .get_enable_recluster_compact_window_segments()?
             && properties.partition_key_count == 0;
-        properties.small_blocks_first = small_blocks_first(ctx.as_ref(), compact_window_segments)?;
-        let probe_uncarried_segments = ctx
-            .get_settings()
-            .get_enable_recluster_probe_uncarried_segments()?;
 
         let column_defaults = Arc::new(ColumnDefaults::new(ctx.clone(), table.schema()));
         Ok(Self {
@@ -539,7 +520,6 @@ impl ReclusterMutator {
             strategy,
             virtual_column_layout_policy: table.virtual_column_layout_policy(),
             compact_window_segments,
-            probe_uncarried_segments,
             column_defaults,
         })
     }
@@ -555,12 +535,6 @@ impl ReclusterMutator {
     /// (`enable_recluster_compact_window_segments`).
     pub(crate) fn compacts_window_segments(&self) -> bool {
         self.compact_window_segments
-    }
-
-    /// Whether each round also probes the segments the carried windows do not cover
-    /// (`enable_recluster_probe_uncarried_segments`).
-    pub(crate) fn probes_uncarried_segments(&self) -> bool {
-        self.probe_uncarried_segments
     }
 
     /// A window this round did not probe, as a window to repack if its blocks fit in fewer
@@ -632,7 +606,7 @@ impl ReclusterMutator {
             .get_recluster_block_size()
             .expect("get recluster_block_size setting for recluster mutator")
             as usize;
-        let (mut properties, strategy) = ReclusterProperties::for_test(
+        let (properties, strategy) = ReclusterProperties::for_test(
             &schema,
             cluster_key_exprs,
             mode,
@@ -648,12 +622,6 @@ impl ReclusterMutator {
             .get_enable_recluster_compact_window_segments()
             .expect("get enable_recluster_compact_window_segments setting for recluster mutator")
             && properties.partition_key_count == 0;
-        properties.small_blocks_first = small_blocks_first(ctx.as_ref(), compact_window_segments)
-            .expect("get recluster_small_blocks_first_max_blocks setting for recluster mutator");
-        let probe_uncarried_segments = ctx
-            .get_settings()
-            .get_enable_recluster_probe_uncarried_segments()
-            .expect("get enable_recluster_probe_uncarried_segments setting for recluster mutator");
         Self {
             ctx,
             operator,
@@ -664,7 +632,6 @@ impl ReclusterMutator {
             strategy,
             virtual_column_layout_policy: Default::default(),
             compact_window_segments,
-            probe_uncarried_segments,
             column_defaults: Default::default(),
         }
     }
@@ -955,11 +922,6 @@ impl ReclusterMutator {
                           contiguous: bool,
                           limit: usize| {
             let (group, indices, scan) = &groups[group_idx];
-            // Level 0 blocks are rewritten once whatever their size: the smallest first
-            // remove the most blocks for the bytes of a round.
-            let small_first = properties
-                .small_blocks_first
-                .filter(|_| *group == ReclusterGroup::Level(0));
             scan.peak_packs(
                 peak,
                 centered,
@@ -968,7 +930,6 @@ impl ReclusterMutator {
                 indices,
                 blocks,
                 properties.memory_threshold,
-                small_first,
             )
             .into_iter()
             .map(|(selected, bytes)| PlannedLinearTask {

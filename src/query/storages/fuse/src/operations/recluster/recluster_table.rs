@@ -423,18 +423,14 @@ impl FuseTable {
 
             // Step 2: scan this fixed range, excluding still-carried windows.
             // Carried tasks count toward early accept before new probing. When they already
-            // reach it, the range is still scanned to repack its windows, without probing,
-            // unless the segments the carried windows do not cover are probed every round.
+            // reach it, the range is still scanned to repack its windows, without probing.
             let mut early_accept_count = valid_carry
                 .iter()
                 .flat_map(|window| window.tasks.iter())
                 .filter(|task| mutator.passes_early_accept(task))
                 .count();
-            let probe_uncarried = mutator.probes_uncarried_segments();
             let scan_locations = if scan_start < scan_end
-                && (early_accept_count < mutator.max_tasks
-                    || mutator.compacts_window_segments()
-                    || probe_uncarried)
+                && (early_accept_count < mutator.max_tasks || mutator.compacts_window_segments())
             {
                 let scan_range = &snapshot.segments[scan_start..scan_end];
                 let carry_locations = (!valid_carry.is_empty()).then(|| {
@@ -466,7 +462,6 @@ impl FuseTable {
             } else {
                 Vec::new()
             };
-            let carried_windows = valid_carry.len();
             let mut pending_windows = valid_carry;
             // Windows not probed this round that are repacked as a whole.
             let mut compaction_windows = Vec::new();
@@ -538,23 +533,11 @@ impl FuseTable {
                         .get_or_insert_with(|| Arc::new(Semaphore::new(max_threads * 2)))
                         .clone();
                     let mut segment_windows = segment_windows.into_iter();
-                    // The segments the carried windows do not cover, such as those the last
-                    // round rewrote, hold blocks no carried candidate has: one batch of their
-                    // deepest windows competes with the carried candidates.
-                    let mut probe_batches = 0usize;
-                    while early_accept_count < mutator.max_tasks
-                        || (probe_uncarried && probe_batches == 0)
-                    {
-                        probe_batches += 1;
+                    while early_accept_count < mutator.max_tasks {
                         // Early accepts are competitors, not resource reservations.
                         // Each window may propose a complete executor-feasible batch.
-                        // A probe of the uncarried segments after the early accept target is
-                        // reached proposes as many tasks as a round may select.
                         let window_task_limit = mutator.task_budget.map_or_else(
-                            || match mutator.max_tasks.saturating_sub(early_accept_count) {
-                                0 => mutator.max_tasks,
-                                remaining => remaining,
-                            },
+                            || mutator.max_tasks.saturating_sub(early_accept_count),
                             |budget| budget.max_tasks(),
                         );
 
@@ -611,10 +594,9 @@ impl FuseTable {
                             compaction_windows.extend(mutator.compaction_window(segments)?);
                         }
                     }
-                    info!(
+                    debug!(
                         event = "recluster.probed",
                         table_id = self.get_id(),
-                        carried_windows = carried_windows,
                         candidate_windows = windows_num,
                         probed_windows = probe_windows,
                         probe_tasks = probe_tasks,

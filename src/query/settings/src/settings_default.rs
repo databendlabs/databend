@@ -1110,20 +1110,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("recluster_small_blocks_first_max_blocks", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "When greater than 0, a linear recluster task of level 0 blocks takes the smallest blocks around its overlap peak first, at most this many blocks, so that each round removes more blocks for the same bytes; 0 keeps the order of the blocks. Takes effect only with enable_recluster_compact_window_segments, whose segment claims cover the segments the small blocks are spread over.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1_000_000)),
-                }),
-                ("enable_recluster_probe_uncarried_segments", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Makes each RECLUSTER FINAL round also probe the segments of its scan range that the windows carried from earlier rounds do not cover, such as the segments a round rewrote, even when the carried candidates are enough, so that their candidates compete with the carried ones.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),
                     desc: "Sets the seconds that recluster final will be timeout.",
