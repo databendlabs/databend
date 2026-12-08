@@ -13,16 +13,19 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
 pub struct CreateConnectionStmt {
@@ -38,8 +41,8 @@ pub struct DropConnectionStmt {
     pub name: Identifier,
 }
 
-impl Display for DropConnectionStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropConnectionStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP CONNECTION ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -53,8 +56,8 @@ pub struct DescribeConnectionStmt {
     pub name: Identifier,
 }
 
-impl Display for CreateConnectionStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateConnectionStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, " OR REPLACE")?;
@@ -72,8 +75,8 @@ impl Display for CreateConnectionStmt {
     }
 }
 
-impl Display for DescribeConnectionStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescribeConnectionStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE CONNECTION {} ", self.name)
     }
 }
@@ -83,8 +86,8 @@ pub struct ShowCreateConnectionStmt {
     pub name: Identifier,
 }
 
-impl Display for ShowCreateConnectionStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowCreateConnectionStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW CREATE CONNECTION {}", self.name)
     }
 }
@@ -92,8 +95,16 @@ impl Display for ShowCreateConnectionStmt {
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
 pub struct ShowConnectionsStmt {}
 
-impl Display for ShowConnectionsStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowConnectionsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW CONNECTIONS")
     }
 }
+
+impl_display_by_sql_format!(
+    DropConnectionStmt,
+    CreateConnectionStmt,
+    DescribeConnectionStmt,
+    ShowCreateConnectionStmt,
+    ShowConnectionsStmt,
+);

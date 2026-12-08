@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
@@ -28,8 +30,8 @@ pub struct CreatePasswordPolicyStmt {
     pub set_options: PasswordSetOptions,
 }
 
-impl Display for CreatePasswordPolicyStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreatePasswordPolicyStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, "OR REPLACE ")?;
@@ -52,8 +54,8 @@ pub struct AlterPasswordPolicyStmt {
     pub action: AlterPasswordAction,
 }
 
-impl Display for AlterPasswordPolicyStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterPasswordPolicyStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER PASSWORD POLICY ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -71,8 +73,8 @@ pub enum AlterPasswordAction {
     UnSetOptions(PasswordUnSetOptions),
 }
 
-impl Display for AlterPasswordAction {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterPasswordAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AlterPasswordAction::SetOptions(set_options) => {
                 write!(f, "SET {}", set_options)?;
@@ -102,8 +104,8 @@ pub struct PasswordSetOptions {
     pub comment: Option<String>,
 }
 
-impl Display for PasswordSetOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for PasswordSetOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(min_length) = self.min_length {
             write!(f, " PASSWORD_MIN_LENGTH = {}", min_length)?;
         }
@@ -169,8 +171,8 @@ pub struct PasswordUnSetOptions {
     pub comment: bool,
 }
 
-impl Display for PasswordUnSetOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for PasswordUnSetOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if self.min_length {
             write!(f, " PASSWORD_MIN_LENGTH")?;
         }
@@ -218,8 +220,8 @@ pub struct DropPasswordPolicyStmt {
     pub name: String,
 }
 
-impl Display for DropPasswordPolicyStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropPasswordPolicyStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP PASSWORD POLICY ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -235,10 +237,20 @@ pub struct DescPasswordPolicyStmt {
     pub name: String,
 }
 
-impl Display for DescPasswordPolicyStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescPasswordPolicyStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE PASSWORD POLICY {}", self.name)?;
 
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    CreatePasswordPolicyStmt,
+    AlterPasswordPolicyStmt,
+    AlterPasswordAction,
+    PasswordSetOptions,
+    PasswordUnSetOptions,
+    DropPasswordPolicyStmt,
+    DescPasswordPolicyStmt,
+);

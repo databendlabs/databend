@@ -20,6 +20,7 @@ use std::str::FromStr;
 use crate::parser::Dialect;
 use crate::parser::token::is_ident_continue;
 use crate::parser::token::is_ident_start;
+use crate::parser::token::is_reserved_keyword;
 
 // An identifier does not need quoting if it matches the rules defined by
 // is_ident_start / is_ident_continue (ASCII letters, underscore, digits, `$`,
@@ -51,6 +52,16 @@ pub fn ident_needs_quote(ident: &str) -> bool {
     }
 
     false
+}
+
+/// Whether `name` must be quoted to be read back as this one identifier wherever an
+/// identifier can be: it is not a plain name, or it is a keyword that is reserved as an
+/// identifier at some position.
+///
+/// A name that the code puts into an AST, rather than one the parser read, is quoted
+/// by this rule.
+pub fn ident_needs_quote_anywhere(name: &str) -> bool {
+    name == "~" || ident_needs_quote(name) || is_reserved_keyword(name)
 }
 
 pub fn display_ident(

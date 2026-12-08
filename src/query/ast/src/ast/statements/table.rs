@@ -13,24 +13,27 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::time::Duration;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::Query;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::TableIndexType;
 use crate::ast::TableReference;
 use crate::ast::TimeTravelPoint;
 use crate::ast::TypeName;
 use crate::ast::UriLocation;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::statements::constraint::ConstraintType;
 use crate::ast::statements::show::ShowLimit;
@@ -48,8 +51,8 @@ pub struct ShowTablesStmt {
     pub with_history: bool,
 }
 
-impl Display for ShowTablesStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowTablesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW")?;
         if self.full {
             write!(f, " FULL")?;
@@ -81,8 +84,8 @@ pub struct ShowCreateTableStmt {
     pub with_quoted_ident: bool,
 }
 
-impl Display for ShowCreateTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowCreateTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW CREATE TABLE ")?;
         write_dot_separated_list(
             f,
@@ -104,8 +107,8 @@ pub struct ShowTablesStatusStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowTablesStatusStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowTablesStatusStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW TABLE STATUS")?;
         if let Some(database) = &self.database {
             write!(f, " FROM {database}")?;
@@ -124,8 +127,8 @@ pub struct ShowDropTablesStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowDropTablesStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowDropTablesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW DROP TABLES")?;
         if let Some(database) = &self.database {
             write!(f, " FROM {database}")?;
@@ -144,8 +147,8 @@ pub enum ClusterType {
     Hilbert,
 }
 
-impl Display for ClusterType {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ClusterType {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ClusterType::Linear => write!(f, "LINEAR"),
             ClusterType::Hilbert => write!(f, "HILBERT"),
@@ -159,8 +162,8 @@ pub struct ClusterOption {
     pub cluster_exprs: Vec<Expr>,
 }
 
-impl Display for ClusterOption {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ClusterOption {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self.cluster_type {
             ClusterType::Linear => write!(f, "CLUSTER BY (")?,
             ClusterType::Hilbert => write!(f, "CLUSTER BY HILBERT(")?,
@@ -196,8 +199,8 @@ pub enum TableType {
     Temporary,
 }
 
-impl Display for CreateTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, " OR REPLACE")?;
@@ -275,8 +278,8 @@ pub struct AttachTableStmt {
     pub uri_location: UriLocation,
 }
 
-impl Display for AttachTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AttachTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ATTACH TABLE ")?;
         write_dot_separated_list(
             f,
@@ -319,8 +322,8 @@ pub enum CreateTableSource {
     },
 }
 
-impl Display for CreateTableSource {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateTableSource {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             // `column_constraints` are not displayed, but are displayed by column
             CreateTableSource::Columns {
@@ -373,8 +376,8 @@ pub struct DescribeTableStmt {
     pub table: Identifier,
 }
 
-impl Display for DescribeTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescribeTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE ")?;
         write_dot_separated_list(
             f,
@@ -394,8 +397,8 @@ pub struct DropTableStmt {
     pub all: bool,
 }
 
-impl Display for DropTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP TABLE ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -422,8 +425,8 @@ pub struct UndropTableStmt {
     pub table: Identifier,
 }
 
-impl Display for UndropTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UndropTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "UNDROP TABLE ")?;
         write_dot_separated_list(
             f,
@@ -442,8 +445,8 @@ pub struct AlterTableStmt {
     pub action: AlterTableAction,
 }
 
-impl Display for AlterTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER TABLE")?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
@@ -535,8 +538,8 @@ pub enum AlterTableAction {
     },
 }
 
-impl Display for AlterTableAction {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterTableAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AlterTableAction::SetOptions { set_options } => {
                 write!(f, "SET OPTIONS (")?;
@@ -657,8 +660,8 @@ pub struct CreateTableRefSpec {
     pub retain: Option<Duration>,
 }
 
-impl Display for CreateTableRefSpec {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateTableRefSpec {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{}", self.name)?;
         if let Some(travel_point) = &self.travel_point {
             write!(f, " AT {travel_point}")?;
@@ -684,8 +687,8 @@ pub enum AddColumnOption {
     After(Identifier),
 }
 
-impl Display for AddColumnOption {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AddColumnOption {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AddColumnOption::First => write!(f, " FIRST"),
             AddColumnOption::After(ident) => write!(f, " AFTER {ident}"),
@@ -705,8 +708,8 @@ pub struct RenameTableStmt {
     pub new_table: Identifier,
 }
 
-impl Display for RenameTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for RenameTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "RENAME TABLE ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -736,8 +739,8 @@ pub struct TruncateTableStmt {
     pub table: Identifier,
 }
 
-impl Display for TruncateTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TruncateTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "TRUNCATE TABLE ")?;
         write_dot_separated_list(
             f,
@@ -756,8 +759,8 @@ pub struct VacuumTableStmt {
     pub table: Identifier,
 }
 
-impl Display for VacuumTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for VacuumTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "VACUUM TABLE ")?;
         write_dot_separated_list(f, self.database.iter().chain(Some(&self.table)))
     }
@@ -768,8 +771,8 @@ pub struct VacuumTablesStmt {
     pub database: Option<Identifier>,
 }
 
-impl Display for VacuumTablesStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for VacuumTablesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "VACUUM TABLES")?;
         if let Some(database) = &self.database {
             write!(f, " FROM {database}")?;
@@ -781,8 +784,8 @@ impl Display for VacuumTablesStmt {
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub struct VacuumAllStmt;
 
-impl Display for VacuumAllStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for VacuumAllStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "VACUUM ALL")
     }
 }
@@ -792,8 +795,8 @@ pub struct VacuumDropTableStmt {
     pub database: Option<Identifier>,
 }
 
-impl Display for VacuumDropTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for VacuumDropTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "VACUUM DROP TABLE")?;
         if let Some(database) = &self.database {
             write!(f, " FROM {database}")?;
@@ -809,8 +812,8 @@ pub struct VacuumTemporaryFiles {
     pub retain: Option<Duration>,
 }
 
-impl Display for crate::ast::VacuumTemporaryFiles {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for crate::ast::VacuumTemporaryFiles {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "VACUUM TEMPORARY FILES")?;
         if let Some(retain) = &self.retain {
             let days = Duration::from_secs(60 * 60 * 24);
@@ -840,14 +843,14 @@ pub struct OptimizeTableStmt {
     pub limit: Option<u64>,
 }
 
-impl Display for OptimizeTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for OptimizeTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         self.fmt_with_target(f, "TABLE")
     }
 }
 
 impl OptimizeTableStmt {
-    pub(super) fn fmt_with_target(&self, f: &mut Formatter, target: &str) -> std::fmt::Result {
+    pub(super) fn fmt_with_target(&self, f: &mut SqlWriter<'_>, target: &str) -> FormatResult {
         write!(f, "OPTIMIZE {target} ")?;
         write_dot_separated_list(
             f,
@@ -881,8 +884,8 @@ pub struct AnalyzeHistogramOptions {
     pub error_rate: Option<f64>,
 }
 
-impl Display for AnalyzeTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AnalyzeTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ANALYZE TABLE ")?;
         write_dot_separated_list(
             f,
@@ -917,8 +920,8 @@ pub struct ExistsTableStmt {
     pub table: Identifier,
 }
 
-impl Display for ExistsTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ExistsTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "EXISTS TABLE ")?;
         write_dot_separated_list(
             f,
@@ -943,8 +946,8 @@ pub enum Engine {
     Paimon,
 }
 
-impl Display for Engine {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Engine {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             Engine::Null => write!(f, "NULL"),
             Engine::Memory => write!(f, "MEMORY"),
@@ -993,8 +996,8 @@ pub enum OptimizeTableAction {
     },
 }
 
-impl Display for OptimizeTableAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl SqlFormat for OptimizeTableAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             OptimizeTableAction::Compact { target } => match target {
                 CompactTarget::Block => write!(f, "COMPACT"),
@@ -1029,8 +1032,8 @@ pub enum ColumnExpr {
     },
 }
 
-impl Display for ColumnExpr {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ColumnExpr {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ColumnExpr::Default(expr) => {
                 write!(f, " DEFAULT {expr}")?;
@@ -1074,8 +1077,8 @@ pub struct ColumnDefinition {
     pub stats_truncate_len: Option<u64>,
 }
 
-impl Display for ColumnDefinition {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ColumnDefinition {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{} {}", self.name, self.data_type)?;
         if let Some(expr) = &self.expr {
             write!(f, "{expr}")?;
@@ -1102,8 +1105,8 @@ pub struct TableIndexDefinition {
     pub index_options: BTreeMap<String, String>,
 }
 
-impl Display for TableIndexDefinition {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for TableIndexDefinition {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if !self.sync_creation {
             write!(f, "ASYNC ")?;
         }
@@ -1128,8 +1131,8 @@ pub struct ConstraintDefinition {
     pub constraint_type: ConstraintType,
 }
 
-impl Display for ConstraintDefinition {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for ConstraintDefinition {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(constraint_name) = &self.name {
             write!(f, "CONSTRAINT {} ", constraint_name)?;
         }
@@ -1144,8 +1147,8 @@ pub enum CreateDefinition {
     Constraint(ConstraintDefinition),
 }
 
-impl Display for CreateDefinition {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for CreateDefinition {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             CreateDefinition::Column(column_def) => {
                 write!(f, "{}", column_def)?;
@@ -1167,8 +1170,8 @@ pub struct ColumnComment {
     pub comment: String,
 }
 
-impl Display for ColumnComment {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ColumnComment {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "{} COMMENT {}",
@@ -1205,8 +1208,8 @@ pub enum ModifyColumnAction {
     Comment(Vec<ColumnComment>),
 }
 
-impl Display for ModifyColumnAction {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ModifyColumnAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match &self {
             ModifyColumnAction::SetMaskingPolicy(
                 column,
@@ -1255,8 +1258,8 @@ pub enum ShowStatsTarget {
     Table(Identifier),
 }
 
-impl Display for ShowStatisticsStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowStatisticsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW STATISTICS")?;
         match &self.target {
             ShowStatsTarget::Database => {
@@ -1282,3 +1285,42 @@ impl Display for ShowStatisticsStmt {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    ShowTablesStmt,
+    ShowCreateTableStmt,
+    ShowTablesStatusStmt,
+    ShowDropTablesStmt,
+    ClusterType,
+    ClusterOption,
+    CreateTableStmt,
+    AttachTableStmt,
+    CreateTableSource,
+    DescribeTableStmt,
+    DropTableStmt,
+    UndropTableStmt,
+    AlterTableStmt,
+    AlterTableAction,
+    CreateTableRefSpec,
+    AddColumnOption,
+    RenameTableStmt,
+    TruncateTableStmt,
+    VacuumTableStmt,
+    VacuumTablesStmt,
+    VacuumAllStmt,
+    VacuumDropTableStmt,
+    crate::ast::VacuumTemporaryFiles,
+    OptimizeTableStmt,
+    AnalyzeTableStmt,
+    ExistsTableStmt,
+    Engine,
+    OptimizeTableAction,
+    ColumnExpr,
+    ColumnDefinition,
+    TableIndexDefinition,
+    ConstraintDefinition,
+    CreateDefinition,
+    ColumnComment,
+    ModifyColumnAction,
+    ShowStatisticsStmt,
+);

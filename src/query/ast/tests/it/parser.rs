@@ -19,9 +19,12 @@ use std::io::Write;
 use databend_common_ast::ast::AlterTaskOptions;
 use databend_common_ast::ast::Connection;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::LambdaArgument;
+use databend_common_ast::ast::SqlFormat;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TaskSql;
+use databend_common_ast::ast::format_sql;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::ident_needs_quote;
 use databend_common_ast::parser::expr::*;
@@ -349,10 +352,17 @@ fn test_task_sql_statement_boundaries() {
     }
 }
 
+/// Inputs whose `Display` does not parse back for reasons unrelated to identifiers:
+/// an infinite float is written as a string cast, and an empty `DECLARE` is written.
+const DISPLAY_DOES_NOT_PARSE_BACK: &[&str] = &[
+    "1e100000000000000",
+    "BEGIN\n    LOOP\n        CONTINUE;\n    END LOOP;\nEND;",
+];
+
 fn run_parser<P, O>(file: &mut dyn Write, parser: P, src: &str)
 where
-    P: FnMut(Input) -> IResult<O>,
-    O: Debug + Display,
+    P: FnMut(Input) -> IResult<O> + Clone,
+    O: Debug + Display + SqlFormat,
 {
     run_parser_with_dialect(file, parser, Dialect::PostgreSQL, ParseMode::Default, src)
 }
@@ -364,8 +374,8 @@ fn run_parser_with_dialect<P, O>(
     mode: ParseMode,
     src: &str,
 ) where
-    P: FnMut(Input) -> IResult<O>,
-    O: Debug + Display,
+    P: FnMut(Input) -> IResult<O> + Clone,
+    O: Debug + Display + SqlFormat,
 {
     let src = unindent::unindent(src);
     let src = src.trim();
@@ -376,11 +386,43 @@ fn run_parser_with_dialect<P, O>(
         mode,
         expr_depth: 0,
     };
+    let reparser = parser.clone();
     let parser = parser;
     let mut parser = rule! { #parser ~ &EOI };
     match parser.parse(input) {
         Ok((i, (output, _))) => {
             assert_eq!(i[0].kind, TokenKind::EOI);
+            // The persisted SQL parses back, in the same dialect, to an AST with the
+            // same persisted SQL. Unresolved `IDENTIFIER(..)` cannot be persisted.
+            if let Ok(sql) = format_sql(&output, FormatOptions::PERSISTED)
+                && !DISPLAY_DOES_NOT_PARSE_BACK.contains(&src)
+            {
+                let tokens = tokenize_sql(&sql).unwrap();
+                let input = Input {
+                    tokens: &tokens,
+                    dialect,
+                    mode,
+                    expr_depth: 0,
+                };
+                let mut reparser = reparser;
+                match reparser.parse(input) {
+                    Ok((rest, reparsed)) => {
+                        assert_eq!(
+                            rest[0].kind,
+                            TokenKind::EOI,
+                            "persisted SQL of `{src}`: `{sql}`"
+                        );
+                        assert_eq!(
+                            format_sql(&reparsed, FormatOptions::PERSISTED).unwrap(),
+                            sql,
+                            "persisted SQL of `{src}` does not parse back to itself"
+                        )
+                    }
+                    Err(err) => {
+                        panic!("persisted SQL of `{src}` does not parse: `{sql}`: {err:?}")
+                    }
+                }
+            }
             writeln!(file, "---------- Input ----------").unwrap();
             writeln!(file, "{}", src).unwrap();
             writeln!(file, "---------- Output ---------").unwrap();
@@ -1951,7 +1993,7 @@ fn test_raw_insert_stmt() {
     ];
 
     for case in cases {
-        run_parser(file, insert_stmt(true, false), case);
+        run_parser(file, |i| insert_stmt(true, false)(i), case);
     }
 }
 

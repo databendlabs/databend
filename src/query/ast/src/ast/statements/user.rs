@@ -12,22 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::AuthType;
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::PrincipalIdentity;
 use crate::ast::ProcedureIdentity;
 use crate::ast::ShowOptions;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::UserIdentity;
 use crate::ast::UserPrivilegeType;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedIdent;
 use crate::ast::write_comma_separated_list;
 
@@ -39,8 +41,8 @@ pub struct CreateUserStmt {
     pub user_options: Vec<UserOptionItem>,
 }
 
-impl Display for CreateUserStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateUserStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, " OR REPLACE")?;
@@ -66,8 +68,8 @@ pub struct AuthOption {
     pub password: Option<String>,
 }
 
-impl Display for AuthOption {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AuthOption {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(auth_type) = &self.auth_type {
             write!(f, "WITH {auth_type} ")?;
         }
@@ -88,8 +90,8 @@ pub struct AlterUserStmt {
     pub user_options: Vec<UserOptionItem>,
 }
 
-impl Display for AlterUserStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterUserStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER USER")?;
         if let Some(user) = &self.user {
             write!(f, " {}", user)?;
@@ -114,8 +116,8 @@ pub struct GrantStmt {
     pub principal: PrincipalIdentity,
 }
 
-impl Display for GrantStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for GrantStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "GRANT")?;
         write!(f, "{}", self.source)?;
 
@@ -130,8 +132,8 @@ pub struct RevokeStmt {
     pub principal: PrincipalIdentity,
 }
 
-impl Display for RevokeStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for RevokeStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "REVOKE")?;
         write!(f, "{}", self.source)?;
 
@@ -146,8 +148,8 @@ pub struct ShowGranteesOfRoleStmt {
     pub show_option: Option<ShowOptions>,
 }
 
-impl Display for ShowGranteesOfRoleStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for ShowGranteesOfRoleStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW GRANTS OF ROLE {}", self.name)?;
 
         if let Some(show_option) = &self.show_option {
@@ -177,8 +179,8 @@ pub enum GrantObjectName {
     RowAccessPolicy(String),
 }
 
-impl Display for GrantObjectName {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for GrantObjectName {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             GrantObjectName::Database(database_name) => {
                 write!(f, "DATABASE {database_name}")
@@ -202,8 +204,8 @@ impl Display for GrantObjectName {
     }
 }
 
-impl Display for ShowObjectPrivilegesStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowObjectPrivilegesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW GRANTS ON {}", self.object)?;
 
         if let Some(show_option) = &self.show_option {
@@ -227,8 +229,8 @@ pub enum AccountMgrSource {
     },
 }
 
-impl Display for AccountMgrSource {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AccountMgrSource {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AccountMgrSource::Role { role } => write!(f, " ROLE '{role}'")?,
             AccountMgrSource::Privs { privileges, level } => {
@@ -249,7 +251,7 @@ impl Display for AccountMgrSource {
                     return Ok(());
                 }
                 write!(f, " ")?;
-                write_comma_separated_list(f, privileges.iter().map(|p| p.to_string()))?;
+                write_comma_separated_list(f, privileges)?;
                 write!(f, " ON")?;
                 write!(f, " {}", level)?;
             }
@@ -280,8 +282,8 @@ pub enum AccountMgrLevel {
     RowAccessPolicy(String),
 }
 
-impl Display for AccountMgrLevel {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AccountMgrLevel {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AccountMgrLevel::Global => write!(f, " *.*"),
             AccountMgrLevel::Database(database_name) => {
@@ -345,8 +347,8 @@ pub enum UserOptionItem {
     RemovePublicKeyByFingerprint(String),
 }
 
-impl Display for UserOptionItem {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UserOptionItem {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             UserOptionItem::TenantSetting(true) => write!(f, "TENANTSETTING"),
             UserOptionItem::TenantSetting(false) => write!(f, "NOTENANTSETTING"),
@@ -373,3 +375,17 @@ impl Display for UserOptionItem {
         }
     }
 }
+
+impl_display_by_sql_format!(
+    CreateUserStmt,
+    AuthOption,
+    AlterUserStmt,
+    GrantStmt,
+    RevokeStmt,
+    ShowGranteesOfRoleStmt,
+    GrantObjectName,
+    ShowObjectPrivilegesStmt,
+    AccountMgrSource,
+    AccountMgrLevel,
+    UserOptionItem,
+);

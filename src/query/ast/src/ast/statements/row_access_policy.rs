@@ -12,17 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::TypeName;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_list;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
@@ -31,8 +33,8 @@ pub struct RowAccessPolicyType {
     pub data_type: TypeName,
 }
 
-impl Display for RowAccessPolicyType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for RowAccessPolicyType {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{} {}", self.name, self.data_type)
     }
 }
@@ -43,8 +45,8 @@ pub struct RowAccessPolicyDefinition {
     pub definition: Box<Expr>,
 }
 
-impl Display for RowAccessPolicyDefinition {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for RowAccessPolicyDefinition {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "(")?;
         write_comma_separated_list(f, &self.parameters)?;
         write!(f, ")")?;
@@ -64,8 +66,8 @@ pub struct CreateRowAccessPolicyStmt {
 // CREATE ROW ACCESS POLICY [ IF NOT EXISTS ] <name> AS
 // ( <arg_name> <arg_type> [ , ... ] ) RETURNS BOOLEAN -> <body>
 // [ COMMENT = '<string_literal>' ]
-impl Display for CreateRowAccessPolicyStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateRowAccessPolicyStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ROW ACCESS POLICY")?;
         if self.if_not_exists {
             write!(f, " IF NOT EXISTS")?;
@@ -84,8 +86,8 @@ pub struct DropRowAccessPolicyStmt {
     pub name: String,
 }
 
-impl Display for DropRowAccessPolicyStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropRowAccessPolicyStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP ROW ACCESS POLICY ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -101,10 +103,18 @@ pub struct DescRowAccessPolicyStmt {
     pub name: String,
 }
 
-impl Display for DescRowAccessPolicyStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescRowAccessPolicyStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE ROW ACCESS POLICY {}", self.name)?;
 
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    RowAccessPolicyType,
+    RowAccessPolicyDefinition,
+    CreateRowAccessPolicyStmt,
+    DropRowAccessPolicyStmt,
+    DescRowAccessPolicyStmt,
+);

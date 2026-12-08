@@ -13,20 +13,23 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::AlterTableAction;
 use crate::ast::ClusterOption;
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::Query;
 use crate::ast::ShowLimit;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
@@ -40,8 +43,8 @@ pub struct AlterMaterializedViewStmt {
     pub action: AlterTableAction,
 }
 
-impl Display for AlterMaterializedViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterMaterializedViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER MATERIALIZED VIEW ")?;
         write_dot_separated_list(
             f,
@@ -67,8 +70,8 @@ pub struct CreateMaterializedViewStmt {
     pub query: Box<Query>,
 }
 
-impl Display for CreateMaterializedViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateMaterializedViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, "OR REPLACE ")?;
@@ -110,8 +113,8 @@ pub struct ShowCreateMaterializedViewStmt {
     pub view: Identifier,
 }
 
-impl Display for ShowCreateMaterializedViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowCreateMaterializedViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW CREATE MATERIALIZED VIEW ")?;
         write_dot_separated_list(
             f,
@@ -131,8 +134,8 @@ pub struct DropMaterializedViewStmt {
     pub view: Identifier,
 }
 
-impl Display for DropMaterializedViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropMaterializedViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP MATERIALIZED VIEW ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -155,8 +158,8 @@ pub struct RefreshMaterializedViewStmt {
     pub limit: Option<u64>,
 }
 
-impl Display for RefreshMaterializedViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for RefreshMaterializedViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "REFRESH MATERIALIZED VIEW ")?;
         write_dot_separated_list(
             f,
@@ -179,8 +182,8 @@ pub struct ShowMaterializedViewsStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowMaterializedViewsStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowMaterializedViewsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW MATERIALIZED VIEWS")?;
         if self.catalog.is_some() || self.database.is_some() {
             write!(f, " FROM ")?;
@@ -192,3 +195,12 @@ impl Display for ShowMaterializedViewsStmt {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    AlterMaterializedViewStmt,
+    CreateMaterializedViewStmt,
+    ShowCreateMaterializedViewStmt,
+    DropMaterializedViewStmt,
+    RefreshMaterializedViewStmt,
+    ShowMaterializedViewsStmt,
+);

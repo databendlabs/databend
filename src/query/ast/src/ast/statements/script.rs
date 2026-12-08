@@ -12,14 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
+use databend_common_ast_visit_derive::write;
+use databend_common_ast_visit_derive::writeln;
 
 use crate::Span;
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::Statement;
 use crate::ast::TypeName;
+use crate::ast::format::impl_display_by_sql_format;
 
 const INDENT_DEPTH: usize = 4;
 
@@ -30,14 +34,14 @@ pub struct ScriptBlock {
     pub body: Vec<ScriptStatement>,
 }
 
-impl Display for ScriptBlock {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ScriptBlock {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         writeln!(f, "DECLARE")?;
         for declare in &self.declares {
             writeln!(
                 f,
                 "{}",
-                indent::indent_all_by(INDENT_DEPTH, format!("{};", declare))
+                indent::indent_all_by(INDENT_DEPTH, format!("{};", f.node_to_string(declare)?))
             )?;
         }
         writeln!(f, "BEGIN")?;
@@ -45,7 +49,7 @@ impl Display for ScriptBlock {
             writeln!(
                 f,
                 "{}",
-                indent::indent_all_by(INDENT_DEPTH, format!("{};", stmt))
+                indent::indent_all_by(INDENT_DEPTH, format!("{};", f.node_to_string(stmt)?))
             )?;
         }
         writeln!(f, "END;")?;
@@ -60,8 +64,8 @@ pub enum DeclareItem {
     Set(DeclareSet),
 }
 
-impl Display for DeclareItem {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DeclareItem {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             DeclareItem::Var(declare) => write!(f, "{declare}"),
             DeclareItem::Set(declare) => write!(f, "{declare}"),
@@ -77,8 +81,8 @@ pub struct DeclareVar {
     pub default: Option<Expr>,
 }
 
-impl Display for DeclareVar {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DeclareVar {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         let DeclareVar {
             name,
             data_type,
@@ -104,8 +108,8 @@ pub struct DeclareSet {
     pub stmt: Statement,
 }
 
-impl Display for DeclareSet {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DeclareSet {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         let DeclareSet { name, stmt, .. } = self;
         write!(f, "{name} RESULTSET := {stmt}")
     }
@@ -119,8 +123,8 @@ pub enum ReturnItem {
     Statement(Statement),
 }
 
-impl Display for ReturnItem {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ReturnItem {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ReturnItem::Var(expr) => write!(f, "{expr}"),
             ReturnItem::Set(name) => write!(f, "TABLE({name})"),
@@ -137,8 +141,8 @@ pub struct DeclareCursor {
     pub resultset: Option<Identifier>,
 }
 
-impl Display for DeclareCursor {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DeclareCursor {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         let DeclareCursor {
             name,
             stmt,
@@ -161,8 +165,8 @@ pub enum IterableItem {
     Cursor(Identifier),
 }
 
-impl Display for IterableItem {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for IterableItem {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             IterableItem::Resultset(name) => write!(f, "{name}"),
             IterableItem::Cursor(name) => write!(f, "{name}"),
@@ -274,8 +278,8 @@ pub enum ScriptStatement {
     },
 }
 
-impl Display for ScriptStatement {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ScriptStatement {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ScriptStatement::LetVar { declare, .. } => write!(f, "LET {declare}"),
             ScriptStatement::LetStatement { declare, .. } => write!(f, "LET {declare}"),
@@ -319,7 +323,10 @@ impl Display for ScriptStatement {
                     writeln!(
                         f,
                         "{}",
-                        indent::indent_all_by(INDENT_DEPTH, format!("{stmt};"))
+                        indent::indent_all_by(
+                            INDENT_DEPTH,
+                            format!("{};", f.node_to_string(stmt)?)
+                        )
                     )?;
                 }
                 write!(f, "END FOR")?;
@@ -340,7 +347,10 @@ impl Display for ScriptStatement {
                     writeln!(
                         f,
                         "{}",
-                        indent::indent_all_by(INDENT_DEPTH, format!("{stmt};"))
+                        indent::indent_all_by(
+                            INDENT_DEPTH,
+                            format!("{};", f.node_to_string(stmt)?)
+                        )
                     )?;
                 }
                 write!(f, "END FOR")?;
@@ -360,14 +370,17 @@ impl Display for ScriptStatement {
                 writeln!(
                     f,
                     "{}",
-                    indent::indent_all_by(INDENT_DEPTH, format!("{stmt}"))
+                    indent::indent_all_by(INDENT_DEPTH, f.node_to_string(stmt)?)
                 )?;
                 writeln!(f, "DO")?;
                 for stmt in body {
                     writeln!(
                         f,
                         "{}",
-                        indent::indent_all_by(INDENT_DEPTH, format!("{stmt};"))
+                        indent::indent_all_by(
+                            INDENT_DEPTH,
+                            format!("{};", f.node_to_string(stmt)?)
+                        )
                     )?;
                 }
                 write!(f, "END FOR")?;
@@ -387,7 +400,10 @@ impl Display for ScriptStatement {
                     writeln!(
                         f,
                         "{}",
-                        indent::indent_all_by(INDENT_DEPTH, format!("{stmt};"))
+                        indent::indent_all_by(
+                            INDENT_DEPTH,
+                            format!("{};", f.node_to_string(stmt)?)
+                        )
                     )?;
                 }
                 write!(f, "END WHILE")?;
@@ -407,7 +423,10 @@ impl Display for ScriptStatement {
                     writeln!(
                         f,
                         "{}",
-                        indent::indent_all_by(INDENT_DEPTH, format!("{stmt};"))
+                        indent::indent_all_by(
+                            INDENT_DEPTH,
+                            format!("{};", f.node_to_string(stmt)?)
+                        )
                     )?;
                 }
                 writeln!(f, "UNTIL {until_condition}")?;
@@ -423,7 +442,10 @@ impl Display for ScriptStatement {
                     writeln!(
                         f,
                         "{}",
-                        indent::indent_all_by(INDENT_DEPTH, format!("{stmt};"))
+                        indent::indent_all_by(
+                            INDENT_DEPTH,
+                            format!("{};", f.node_to_string(stmt)?)
+                        )
                     )?;
                 }
                 write!(f, "END LOOP")?;
@@ -459,22 +481,28 @@ impl Display for ScriptStatement {
                     writeln!(f, "CASE")?;
                 }
                 for (condition, result) in conditions.iter().zip(results.iter()) {
-                    writeln!(f, "{:INDENT_DEPTH$}WHEN {condition} THEN", " ")?;
+                    writeln!(f, "{}WHEN {condition} THEN", " ".repeat(INDENT_DEPTH))?;
                     for stmt in result {
                         writeln!(
                             f,
                             "{}",
-                            indent::indent_all_by(INDENT_DEPTH * 2, format!("{stmt};"))
+                            indent::indent_all_by(
+                                INDENT_DEPTH * 2,
+                                format!("{};", f.node_to_string(stmt)?)
+                            )
                         )?;
                     }
                 }
                 if let Some(else_result) = else_result {
-                    writeln!(f, "{:INDENT_DEPTH$}ELSE", " ")?;
+                    writeln!(f, "{}ELSE", " ".repeat(INDENT_DEPTH))?;
                     for stmt in else_result {
                         writeln!(
                             f,
                             "{}",
-                            indent::indent_all_by(INDENT_DEPTH * 2, format!("{stmt};"))
+                            indent::indent_all_by(
+                                INDENT_DEPTH * 2,
+                                format!("{};", f.node_to_string(stmt)?)
+                            )
                         )?;
                     }
                 }
@@ -496,7 +524,10 @@ impl Display for ScriptStatement {
                         writeln!(
                             f,
                             "{}",
-                            indent::indent_all_by(INDENT_DEPTH, format!("{stmt};"))
+                            indent::indent_all_by(
+                                INDENT_DEPTH,
+                                format!("{};", f.node_to_string(stmt)?)
+                            )
                         )?;
                     }
                 }
@@ -506,7 +537,10 @@ impl Display for ScriptStatement {
                         writeln!(
                             f,
                             "{}",
-                            indent::indent_all_by(INDENT_DEPTH, format!("{stmt};"))
+                            indent::indent_all_by(
+                                INDENT_DEPTH,
+                                format!("{};", f.node_to_string(stmt)?)
+                            )
                         )?;
                     }
                 }
@@ -515,3 +549,14 @@ impl Display for ScriptStatement {
         }
     }
 }
+
+impl_display_by_sql_format!(
+    ScriptBlock,
+    DeclareItem,
+    DeclareVar,
+    DeclareSet,
+    ReturnItem,
+    DeclareCursor,
+    IterableItem,
+    ScriptStatement,
+);

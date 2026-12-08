@@ -13,23 +13,26 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::statements::tag::TagSetItem;
 use crate::ast::write_comma_separated_list;
 
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
 pub struct ShowWorkersStmt {}
 
-impl Display for ShowWorkersStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowWorkersStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW WORKERS")
     }
 }
@@ -41,8 +44,8 @@ pub struct CreateWorkerStmt {
     pub options: BTreeMap<String, String>,
 }
 
-impl Display for CreateWorkerStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateWorkerStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE WORKER ")?;
         if self.if_not_exists {
             write!(f, "IF NOT EXISTS ")?;
@@ -69,8 +72,8 @@ pub struct DropWorkerStmt {
     pub name: Identifier,
 }
 
-impl Display for DropWorkerStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropWorkerStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP WORKER ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -89,8 +92,8 @@ pub enum AlterWorkerAction {
     Resume,
 }
 
-impl Display for AlterWorkerAction {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterWorkerAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AlterWorkerAction::SetTag { tags } => {
                 write!(f, "SET TAG ")?;
@@ -126,8 +129,16 @@ pub struct AlterWorkerStmt {
     pub action: AlterWorkerAction,
 }
 
-impl Display for AlterWorkerStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterWorkerStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER WORKER {} {}", self.name, self.action)
     }
 }
+
+impl_display_by_sql_format!(
+    ShowWorkersStmt,
+    CreateWorkerStmt,
+    DropWorkerStmt,
+    AlterWorkerAction,
+    AlterWorkerStmt,
+);

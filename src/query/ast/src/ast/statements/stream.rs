@@ -12,18 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::ShowLimit;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::TimeTravelPoint;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_dot_separated_list;
 
@@ -40,8 +42,8 @@ pub struct CreateStreamStmt {
     pub comment: Option<String>,
 }
 
-impl Display for CreateStreamStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateStreamStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, "OR REPLACE ")?;
@@ -80,8 +82,8 @@ pub struct DropStreamStmt {
     pub stream: Identifier,
 }
 
-impl Display for DropStreamStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropStreamStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP STREAM ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -104,8 +106,8 @@ pub struct ShowStreamsStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowStreamsStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowStreamsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW ")?;
         if self.full {
             write!(f, "FULL ")?;
@@ -133,8 +135,8 @@ pub struct DescribeStreamStmt {
     pub stream: Identifier,
 }
 
-impl Display for DescribeStreamStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescribeStreamStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE STREAM ")?;
         write_dot_separated_list(
             f,
@@ -144,3 +146,10 @@ impl Display for DescribeStreamStmt {
         )
     }
 }
+
+impl_display_by_sql_format!(
+    CreateStreamStmt,
+    DropStreamStmt,
+    ShowStreamsStmt,
+    DescribeStreamStmt,
+);

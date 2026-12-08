@@ -14,26 +14,27 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::str::FromStr;
 
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
-use itertools::Itertools;
 use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::ParseError;
 use crate::Result;
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Hint;
 use crate::ast::Identifier;
 use crate::ast::Query;
 use crate::ast::SelectTarget;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::With;
 use crate::ast::WithOptions;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_comma_separated_map;
@@ -96,8 +97,8 @@ impl CopyIntoTableStmt {
     }
 }
 
-impl Display for CopyIntoTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CopyIntoTableStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(cte) = &self.with {
             write!(f, "WITH {} ", cte)?;
         }
@@ -116,7 +117,14 @@ impl Display for CopyIntoTableStmt {
         )?;
 
         if let Some(columns) = &self.dst_columns {
-            write!(f, "({})", columns.iter().map(|c| c.to_string()).join(","))?;
+            write!(f, "(")?;
+            for (i, column) in columns.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ",")?;
+                }
+                write!(f, "{}", column)?;
+            }
+            write!(f, ")")?;
         }
         write!(f, " FROM {}", self.src)?;
 
@@ -228,8 +236,8 @@ impl CopyIntoTableOptions {
     }
 }
 
-impl Display for CopyIntoTableOptions {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+impl SqlFormat for CopyIntoTableOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if !self.validation_mode.is_empty() {
             write!(f, "VALIDATION_MODE = {}", self.validation_mode)?;
         }
@@ -264,8 +272,8 @@ impl Display for CopyIntoTableOptions {
     }
 }
 
-impl Display for CopySchemaEvolutionOptions {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+impl SqlFormat for CopySchemaEvolutionOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         let mut opts = BTreeMap::new();
         if let Some(sample_files) = self.sample_files {
             opts.insert("sample_files", sample_files.to_string());
@@ -344,8 +352,8 @@ pub struct CopyIntoLocationStmt {
     pub options: CopyIntoLocationOptionsRaw,
 }
 
-impl Display for CopyIntoLocationStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CopyIntoLocationStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(cte) = &self.with {
             write!(f, "WITH {} ", cte)?;
         }
@@ -412,8 +420,8 @@ pub enum CopyIntoTableSource {
     },
 }
 
-impl Display for CopyIntoTableSource {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CopyIntoTableSource {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             CopyIntoTableSource::Location(location) => write!(f, "{location}"),
             CopyIntoTableSource::Query {
@@ -446,8 +454,8 @@ pub enum CopyIntoLocationSource {
     },
 }
 
-impl Display for CopyIntoLocationSource {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CopyIntoLocationSource {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             CopyIntoLocationSource::Query(query) => {
                 write!(f, "({query})")
@@ -558,8 +566,8 @@ impl Connection {
     }
 }
 
-impl Display for Connection {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Connection {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if !self.conns.is_empty() {
             write!(f, " CONNECTION = ( ")?;
             write_comma_separated_string_map(f, &self.conns)?;
@@ -699,8 +707,8 @@ impl UriLocation {
     }
 }
 
-impl Display for UriLocation {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UriLocation {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "'{}://{}{}'", self.protocol, self.name, self.path)?;
         write!(f, "{}", self.connection)?;
         Ok(())
@@ -724,8 +732,8 @@ pub enum FileLocation {
     Uri(UriLocation),
 }
 
-impl Display for FileLocation {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for FileLocation {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             FileLocation::Uri(loc) => {
                 write!(f, "{}", loc)
@@ -749,8 +757,8 @@ pub enum LiteralStringOrVariable {
     Variable(String),
 }
 
-impl Display for LiteralStringOrVariable {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for LiteralStringOrVariable {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             LiteralStringOrVariable::Literal(s) => {
                 write!(f, "'{s}'")
@@ -800,8 +808,8 @@ impl FileFormatOptions {
     }
 }
 
-impl Display for FileFormatOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for FileFormatOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write_comma_separated_map(f, &self.options)
     }
 }
@@ -827,8 +835,8 @@ impl FileFormatValue {
     }
 }
 
-impl Display for FileFormatValue {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for FileFormatValue {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             FileFormatValue::Keyword(v) => write!(f, "{v}"),
             FileFormatValue::Bool(v) => write!(f, "{v}"),
@@ -863,8 +871,8 @@ impl Default for OnErrorMode {
     }
 }
 
-impl Display for OnErrorMode {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for OnErrorMode {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             OnErrorMode::Continue => {
                 write!(f, "continue")
@@ -927,8 +935,8 @@ pub enum ColumnMatchMode {
     Position,
 }
 
-impl Display for ColumnMatchMode {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ColumnMatchMode {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ColumnMatchMode::CaseSensitive => write!(f, "CASE_SENSITIVE"),
             ColumnMatchMode::CaseInsensitive => write!(f, "CASE_INSENSITIVE"),
@@ -951,3 +959,20 @@ impl FromStr for ColumnMatchMode {
         }
     }
 }
+
+impl_display_by_sql_format!(
+    CopyIntoTableStmt,
+    CopyIntoTableOptions,
+    CopySchemaEvolutionOptions,
+    CopyIntoLocationStmt,
+    CopyIntoTableSource,
+    CopyIntoLocationSource,
+    Connection,
+    UriLocation,
+    FileLocation,
+    LiteralStringOrVariable,
+    FileFormatOptions,
+    FileFormatValue,
+    OnErrorMode,
+    ColumnMatchMode,
+);

@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 use educe::Educe;
@@ -30,10 +28,16 @@ use super::OrderByExpr;
 use crate::ParseError;
 use crate::Result;
 use crate::Span;
+use crate::ast::Alternate;
+use crate::ast::AsDisplay;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::Indirection;
 use crate::ast::Query;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::display_decimal_256;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
@@ -539,8 +543,8 @@ impl Expr {
     }
 }
 
-impl Display for Expr {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Expr {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         fn needs_parentheses(parent: Option<Affix>, child: Affix, is_left: bool) -> bool {
             match (parent, child) {
                 (Some(Affix::Infix(parent_prec, parent_assoc)), Affix::Infix(child_prec, _)) => {
@@ -579,8 +583,8 @@ impl Display for Expr {
             expr: &Expr,
             parent: Option<Affix>,
             is_left: bool,
-            f: &mut Formatter,
-        ) -> std::fmt::Result {
+            f: &mut SqlWriter<'_>,
+        ) -> FormatResult {
             let affix = expr.affix();
             let need_paren = needs_parentheses(parent, affix, is_left);
 
@@ -591,7 +595,7 @@ impl Display for Expr {
             match expr {
                 Expr::ColumnRef { column, .. } => {
                     if f.alternate() {
-                        write!(f, "{column:#}")?;
+                        write!(f, "{}", Alternate(column))?;
                     } else {
                         write!(f, "{column}")?;
                     }
@@ -951,8 +955,8 @@ pub enum Weekday {
     Saturday,
 }
 
-impl Display for Weekday {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl SqlFormat for Weekday {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         f.write_str(match self {
             Weekday::Sunday => "SUNDAY",
             Weekday::Monday => "MONDAY",
@@ -987,8 +991,8 @@ pub enum IntervalKind {
     UnknownIntervalKind,
 }
 
-impl Display for IntervalKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl SqlFormat for IntervalKind {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         f.write_str(match self {
             IntervalKind::ISOYear => "ISOYEAR",
             IntervalKind::Year => "YEAR",
@@ -1019,8 +1023,8 @@ pub enum SubqueryModifier {
     Some,
 }
 
-impl Display for SubqueryModifier {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for SubqueryModifier {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             SubqueryModifier::Any => write!(f, "ANY"),
             SubqueryModifier::All => write!(f, "ALL"),
@@ -1065,14 +1069,14 @@ impl Literal {
     }
 }
 
-impl Display for Literal {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Literal {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             Literal::UInt64(val) => {
                 write!(f, "{val}")
             }
             Literal::Decimal256 { value, scale, .. } => {
-                write!(f, "{}", display_decimal_256(*value, *scale))
+                write!(f, "{}", AsDisplay(display_decimal_256(*value, *scale)))
             }
             Literal::Float64(val) => {
                 if val.is_infinite() {
@@ -1156,8 +1160,8 @@ impl Default for FunctionCall {
     }
 }
 
-impl Display for FunctionCall {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for FunctionCall {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         let FunctionCall {
             distinct,
             name,
@@ -1183,7 +1187,7 @@ impl Display for FunctionCall {
             if !args.is_empty() {
                 write!(f, ", ")?;
             }
-            Display::fmt(lambda, f)?;
+            lambda.fmt_sql(f)?;
         }
         write!(f, ")")?;
 
@@ -1284,8 +1288,8 @@ impl TypeName {
     }
 }
 
-impl Display for TypeName {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TypeName {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             TypeName::Boolean => {
                 write!(f, "BOOLEAN")?;
@@ -1414,8 +1418,8 @@ pub enum TrimWhere {
     Trailing,
 }
 
-impl Display for TrimWhere {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TrimWhere {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         f.write_str(match self {
             TrimWhere::Both => "BOTH",
             TrimWhere::Leading => "LEADING",
@@ -1436,8 +1440,8 @@ pub enum Window {
     WindowSpec(WindowSpec),
 }
 
-impl Display for Window {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Window {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match *self {
             Window::WindowReference(ref window_ref) => write!(f, "{}", window_ref),
             Window::WindowSpec(ref window_spec) => write!(f, "{}", window_spec),
@@ -1451,8 +1455,8 @@ pub struct WindowDefinition {
     pub spec: WindowSpec,
 }
 
-impl Display for WindowDefinition {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for WindowDefinition {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{} AS {}", self.name, self.spec)
     }
 }
@@ -1462,8 +1466,8 @@ pub struct WindowRef {
     pub window_name: Identifier,
 }
 
-impl Display for WindowRef {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for WindowRef {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{}", self.window_name)
     }
 }
@@ -1476,8 +1480,8 @@ pub struct WindowSpec {
     pub window_frame: Option<WindowFrame>,
 }
 
-impl Display for WindowSpec {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for WindowSpec {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "(")?;
 
         let mut write = false;
@@ -1518,21 +1522,7 @@ impl Display for WindowSpec {
                 }
             }
 
-            let format_frame = |frame: &WindowFrameBound| -> String {
-                match frame {
-                    WindowFrameBound::CurrentRow => "CURRENT ROW".to_string(),
-                    WindowFrameBound::Preceding(None) => "UNBOUNDED PRECEDING".to_string(),
-                    WindowFrameBound::Following(None) => "UNBOUNDED FOLLOWING".to_string(),
-                    WindowFrameBound::Preceding(Some(n)) => format!("{} PRECEDING", n),
-                    WindowFrameBound::Following(Some(n)) => format!("{} FOLLOWING", n),
-                }
-            };
-            write!(
-                f,
-                " BETWEEN {} AND {}",
-                format_frame(&frame.start_bound),
-                format_frame(&frame.end_bound)
-            )?
+            write!(f, " BETWEEN {} AND {}", frame.start_bound, frame.end_bound)?
         }
         write!(f, ")")?;
         Ok(())
@@ -1564,14 +1554,26 @@ pub enum WindowFrameBound {
     Following(Option<Box<Expr>>),
 }
 
+impl SqlFormat for WindowFrameBound {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
+        match self {
+            WindowFrameBound::CurrentRow => write!(f, "CURRENT ROW"),
+            WindowFrameBound::Preceding(None) => write!(f, "UNBOUNDED PRECEDING"),
+            WindowFrameBound::Following(None) => write!(f, "UNBOUNDED FOLLOWING"),
+            WindowFrameBound::Preceding(Some(n)) => write!(f, "{} PRECEDING", n),
+            WindowFrameBound::Following(Some(n)) => write!(f, "{} FOLLOWING", n),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub struct Lambda {
     pub params: Vec<Identifier>,
     pub expr: Box<Expr>,
 }
 
-impl Display for Lambda {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Lambda {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if self.params.len() == 1 {
             write!(f, "{}", self.params[0])?;
         } else {
@@ -1684,8 +1686,8 @@ impl BinaryOperator {
     }
 }
 
-impl Display for BinaryOperator {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for BinaryOperator {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             BinaryOperator::Plus => {
                 write!(f, "+")
@@ -1852,8 +1854,8 @@ impl JsonOperator {
     }
 }
 
-impl Display for JsonOperator {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for JsonOperator {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             JsonOperator::Arrow => {
                 write!(f, "->")
@@ -1907,8 +1909,8 @@ pub enum UnaryOperator {
     BitwiseNot,
 }
 
-impl Display for UnaryOperator {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UnaryOperator {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             UnaryOperator::Plus => {
                 write!(f, "+")
@@ -1973,3 +1975,22 @@ pub fn split_equivalent_predicate_expr(expr: &Expr) -> Option<(Expr, Expr)> {
         _ => None,
     }
 }
+
+impl_display_by_sql_format!(
+    Expr,
+    Weekday,
+    IntervalKind,
+    SubqueryModifier,
+    Literal,
+    FunctionCall,
+    TypeName,
+    TrimWhere,
+    Window,
+    WindowDefinition,
+    WindowRef,
+    WindowSpec,
+    Lambda,
+    BinaryOperator,
+    JsonOperator,
+    UnaryOperator,
+);

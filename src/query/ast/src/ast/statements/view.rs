@@ -12,18 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::Query;
 use crate::ast::ShowLimit;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
 
@@ -42,8 +44,8 @@ pub struct RefreshLineageStmt {
     pub dry_run: bool,
 }
 
-impl Display for RefreshLineageStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for RefreshLineageStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "REFRESH LINEAGE FOR ALL VIEWS")?;
         if self.dry_run {
             write!(f, " DRY RUN")?;
@@ -52,8 +54,8 @@ impl Display for RefreshLineageStmt {
     }
 }
 
-impl Display for CreateViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, "OR REPLACE ")?;
@@ -87,8 +89,8 @@ pub struct AlterViewStmt {
     pub query: Box<Query>,
 }
 
-impl Display for AlterViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER VIEW ")?;
         write_dot_separated_list(
             f,
@@ -114,8 +116,8 @@ pub struct DropViewStmt {
     pub view: Identifier,
 }
 
-impl Display for DropViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP VIEW ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -139,8 +141,8 @@ pub struct ShowViewsStmt {
     pub with_history: bool,
 }
 
-impl Display for ShowViewsStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowViewsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW")?;
         if self.full {
             write!(f, " FULL")?;
@@ -171,8 +173,8 @@ pub struct DescribeViewStmt {
     pub view: Identifier,
 }
 
-impl Display for DescribeViewStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescribeViewStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE VIEW ")?;
         write_dot_separated_list(
             f,
@@ -182,3 +184,12 @@ impl Display for DescribeViewStmt {
         )
     }
 }
+
+impl_display_by_sql_format!(
+    RefreshLineageStmt,
+    CreateViewStmt,
+    AlterViewStmt,
+    DropViewStmt,
+    ShowViewsStmt,
+    DescribeViewStmt,
+);

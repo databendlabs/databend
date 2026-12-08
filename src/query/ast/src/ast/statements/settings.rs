@@ -12,17 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::SetType;
 use crate::ast::SetValues;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub struct Settings {
@@ -31,8 +33,8 @@ pub struct Settings {
     pub values: SetValues,
 }
 
-impl Display for Settings {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for Settings {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self.set_type {
             SetType::SettingsGlobal => write!(f, "GLOBAL ")?,
             SetType::SettingsSession => write!(f, "SESSION ")?,
@@ -78,3 +80,5 @@ impl Display for Settings {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(Settings,);

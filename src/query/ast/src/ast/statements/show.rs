@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::Expr;
+use crate::ast::FormatResult;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
@@ -29,8 +31,8 @@ pub enum ShowLimit {
     Where { selection: Box<Expr> },
 }
 
-impl Display for ShowLimit {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowLimit {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ShowLimit::Like { pattern } => write!(f, "LIKE {}", QuotedString(pattern, '\'')),
             ShowLimit::Where { selection } => write!(f, "WHERE {selection}"),
@@ -44,8 +46,8 @@ pub struct ShowOptions {
     pub limit: Option<u64>,
 }
 
-impl Display for ShowOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(limit_option) = self.show_limit.clone() {
             write!(f, "{}", limit_option)?;
         }
@@ -55,3 +57,5 @@ impl Display for ShowOptions {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(ShowLimit, ShowOptions,);

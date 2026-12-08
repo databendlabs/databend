@@ -2044,6 +2044,16 @@ impl TokenKind {
     }
 }
 
+/// Whether `name`, written unquoted, is lexed as one keyword that is reserved as an
+/// identifier at some position.
+pub fn is_reserved_keyword(name: &str) -> bool {
+    let mut lexer = TokenKind::lexer(name);
+    let Some(kind) = lexer.next() else {
+        return false;
+    };
+    lexer.span() == (0..name.len()) && kind.is_keyword() && kind.is_reserved_ident(false)
+}
+
 pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
     TokenKind::iter()
         .filter(TokenKind::is_keyword)
@@ -2054,6 +2064,21 @@ pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
 #[cfg(test)]
 mod tests {
     use super::all_reserved_keywords;
+
+    #[test]
+    fn test_is_reserved_keyword() {
+        use super::is_reserved_keyword;
+
+        for name in ["from", "SELECT", "Row", "identifier"] {
+            assert!(is_reserved_keyword(name), "{name}");
+        }
+        // `default` and `date_add` are only reserved as function names.
+        for name in [
+            "default", "date_add", "database", "pan", "from_x", "from x", "", "\"from\"",
+        ] {
+            assert!(!is_reserved_keyword(name), "{name}");
+        }
+    }
 
     #[test]
     fn test_all_reserved_keywords_only_returns_reserved_keywords() {

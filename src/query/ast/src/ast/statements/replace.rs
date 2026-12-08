@@ -12,18 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Hint;
 use crate::ast::Identifier;
 use crate::ast::InsertSource;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
 
@@ -40,8 +42,8 @@ pub struct ReplaceStmt {
     pub delete_when: Option<Expr>,
 }
 
-impl Display for ReplaceStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ReplaceStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "REPLACE")?;
         if let Some(hints) = &self.hints {
             write!(f, " {}", hints)?;
@@ -77,3 +79,5 @@ impl Display for ReplaceStmt {
         write!(f, " {}", self.source)
     }
 }
+
+impl_display_by_sql_format!(ReplaceStmt,);

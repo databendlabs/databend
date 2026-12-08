@@ -13,19 +13,22 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 use itertools::Itertools;
 
 use crate::ast::CreateOption;
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::TypeName;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_list;
 
@@ -142,8 +145,8 @@ impl UDFArgs {
     }
 }
 
-impl Display for LambdaUDFParams {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for LambdaUDFParams {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             LambdaUDFParams::Names(names) => {
                 write_comma_separated_list(f, names)?;
@@ -153,7 +156,7 @@ impl Display for LambdaUDFParams {
                     f,
                     name_with_types
                         .iter()
-                        .map(|(name, ty)| format!("{name} {ty}")),
+                        .map(|(name, ty)| NameWithType(name, ty)),
                 )?;
             }
         }
@@ -161,8 +164,8 @@ impl Display for LambdaUDFParams {
     }
 }
 
-impl Display for UDFArgs {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for UDFArgs {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             UDFArgs::Types(types) => {
                 write_comma_separated_list(f, types)?;
@@ -172,7 +175,7 @@ impl Display for UDFArgs {
                     f,
                     name_with_types
                         .iter()
-                        .map(|(name, ty)| format!("{name} {ty}")),
+                        .map(|(name, ty)| NameWithType(name, ty)),
                 )?;
             }
         }
@@ -180,8 +183,8 @@ impl Display for UDFArgs {
     }
 }
 
-impl Display for UDFDefinition {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UDFDefinition {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             UDFDefinition::LambdaUDF {
                 parameters,
@@ -299,12 +302,12 @@ impl Display for UDFDefinition {
                 write!(f, "(")?;
                 write_comma_separated_list(
                     f,
-                    arg_types.iter().map(|(name, ty)| format!("{name} {ty}")),
+                    arg_types.iter().map(|(name, ty)| NameWithType(name, ty)),
                 )?;
                 write!(f, ") RETURNS TABLE (")?;
                 write_comma_separated_list(
                     f,
-                    return_types.iter().map(|(name, ty)| format!("{name} {ty}")),
+                    return_types.iter().map(|(name, ty)| NameWithType(name, ty)),
                 )?;
                 write!(f, ") AS $$\n{sql}\n$$")?;
             }
@@ -320,12 +323,12 @@ impl Display for UDFDefinition {
                 write!(f, "(")?;
                 write_comma_separated_list(
                     f,
-                    arg_types.iter().map(|(name, ty)| format!("{name} {ty}")),
+                    arg_types.iter().map(|(name, ty)| NameWithType(name, ty)),
                 )?;
                 write!(f, ") RETURNS TABLE (")?;
                 write_comma_separated_list(
                     f,
-                    return_types.iter().map(|(name, ty)| format!("{name} {ty}")),
+                    return_types.iter().map(|(name, ty)| NameWithType(name, ty)),
                 )?;
                 write!(f, ") LANGUAGE {language}")?;
                 if let Some(immutable) = immutable {
@@ -356,7 +359,7 @@ impl Display for UDFDefinition {
                 write!(f, "(")?;
                 write_comma_separated_list(
                     f,
-                    arg_types.iter().map(|(name, ty)| format!("{name} {ty}")),
+                    arg_types.iter().map(|(name, ty)| NameWithType(name, ty)),
                 )?;
                 write!(f, ") RETURNS {return_type} AS $$\n{definition}\n$$")?;
             }
@@ -405,8 +408,8 @@ pub struct UDAFStateField {
     pub type_name: TypeName,
 }
 
-impl Display for UDAFStateField {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UDAFStateField {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{} {}", self.name, self.type_name)?;
         Ok(())
     }
@@ -420,8 +423,8 @@ pub struct CreateUDFStmt {
     pub definition: UDFDefinition,
 }
 
-impl Display for CreateUDFStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateUDFStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, " OR REPLACE")?;
@@ -445,13 +448,31 @@ pub struct AlterUDFStmt {
     pub definition: UDFDefinition,
 }
 
-impl Display for AlterUDFStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterUDFStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER FUNCTION")?;
         write!(f, " {} {}", self.udf_name, self.definition)?;
         if let Some(description) = &self.description {
             write!(f, " DESC = '{description}'")?;
         }
         Ok(())
+    }
+}
+
+impl_display_by_sql_format!(
+    LambdaUDFParams,
+    UDFArgs,
+    UDFDefinition,
+    UDAFStateField,
+    CreateUDFStmt,
+    AlterUDFStmt,
+);
+
+/// `<name> <type>`, an argument or a column of a UDF.
+struct NameWithType<'a>(&'a Identifier, &'a TypeName);
+
+impl SqlFormat for NameWithType<'_> {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
+        write!(f, "{} {}", self.0, self.1)
     }
 }

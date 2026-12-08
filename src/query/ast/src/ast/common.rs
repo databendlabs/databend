@@ -13,17 +13,25 @@
 // limitations under the License.
 
 use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 use ethnum::i256;
 
 use super::quote::QuotedString;
+use crate::ParseError;
 use crate::Span;
+use crate::ast::FormatError;
+use crate::ast::FormatResult;
+use crate::ast::IdentifierFormat;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedIdent;
+use crate::ast::quote::ident_needs_quote;
 
 // Identifier of table name or column name.
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
@@ -75,14 +83,42 @@ impl Identifier {
     }
 }
 
-impl Display for Identifier {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Identifier {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
+        if f.options().identifier == IdentifierFormat::Persisted {
+            return self.fmt_persisted(f);
+        }
         if self.is_hole() {
             write!(f, "IDENTIFIER(:{})", self.name)
         } else if self.is_variable() {
             write!(f, "IDENTIFIER(${})", self.name)
         } else if let Some(quote) = self.quote {
             write!(f, "{}", QuotedIdent(&self.name, quote))
+        } else {
+            write!(f, "{}", self.name)
+        }
+    }
+}
+
+impl Identifier {
+    /// See [`IdentifierFormat::Persisted`].
+    fn fmt_persisted(&self, f: &mut SqlWriter<'_>) -> FormatResult {
+        if self.is_hole() || self.is_variable() {
+            return Err(FormatError::Unsupported(ParseError(
+                self.span,
+                format!("unresolved identifier {self} cannot be stored as SQL text"),
+            )));
+        }
+        if self.is_quoted() {
+            write!(f, "{}", QuotedIdent(&self.name, '`'))
+        } else if ident_needs_quote(&self.name) {
+            Err(FormatError::Unsupported(ParseError(
+                self.span,
+                format!(
+                    "identifier {} is not quoted and cannot be stored as SQL text",
+                    QuotedString(&self.name, '\'')
+                ),
+            )))
         } else {
             write!(f, "{}", self.name)
         }
@@ -109,8 +145,8 @@ impl ColumnPosition {
     }
 }
 
-impl Display for ColumnPosition {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ColumnPosition {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "${}", self.pos)
     }
 }
@@ -130,8 +166,8 @@ impl ColumnID {
     }
 }
 
-impl Display for ColumnID {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ColumnID {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ColumnID::Name(id) => write!(f, "{}", id),
             ColumnID::Position(id) => write!(f, "{}", id),
@@ -145,8 +181,8 @@ pub struct DatabaseRef {
     pub database: Identifier,
 }
 
-impl Display for DatabaseRef {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DatabaseRef {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(catalog) = &self.catalog {
             write!(f, "{}.", catalog)?;
         }
@@ -162,8 +198,8 @@ pub struct TableRef {
     pub table: Identifier,
 }
 
-impl Display for TableRef {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TableRef {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         assert!(self.catalog.is_none() || (self.catalog.is_some() && self.database.is_some()));
         if let Some(catalog) = &self.catalog {
             write!(f, "{}.", catalog)?;
@@ -184,8 +220,8 @@ pub struct ColumnRef {
     pub column: ColumnID,
 }
 
-impl Display for ColumnRef {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ColumnRef {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         assert!(self.database.is_none() || (self.database.is_some() && self.table.is_some()));
 
         if f.alternate() {
@@ -205,9 +241,9 @@ impl Display for ColumnRef {
 }
 
 pub(crate) fn write_dot_separated_list(
-    f: &mut Formatter,
-    items: impl IntoIterator<Item = impl Display>,
-) -> std::fmt::Result {
+    f: &mut SqlWriter<'_>,
+    items: impl IntoIterator<Item = impl SqlFormat>,
+) -> FormatResult {
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
             write!(f, ".")?;
@@ -219,9 +255,9 @@ pub(crate) fn write_dot_separated_list(
 
 /// Write input items into `a, b, c`
 pub(crate) fn write_comma_separated_list(
-    f: &mut Formatter,
-    items: impl IntoIterator<Item = impl Display>,
-) -> std::fmt::Result {
+    f: &mut SqlWriter<'_>,
+    items: impl IntoIterator<Item = impl SqlFormat>,
+) -> FormatResult {
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
             write!(f, ", ")?;
@@ -233,9 +269,9 @@ pub(crate) fn write_comma_separated_list(
 
 /// Write input items into `'a', 'b', 'c'`
 pub(crate) fn write_comma_separated_string_list(
-    f: &mut Formatter,
+    f: &mut SqlWriter<'_>,
     items: impl IntoIterator<Item = impl AsRef<str>>,
-) -> std::fmt::Result {
+) -> FormatResult {
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
             write!(f, ", ")?;
@@ -247,9 +283,9 @@ pub(crate) fn write_comma_separated_string_list(
 
 /// Write input map items into `field_a=x, field_b=y`
 pub(crate) fn write_comma_separated_map(
-    f: &mut Formatter,
-    items: impl IntoIterator<Item = (impl Display, impl Display)>,
-) -> std::fmt::Result {
+    f: &mut SqlWriter<'_>,
+    items: impl IntoIterator<Item = (impl SqlFormat, impl SqlFormat)>,
+) -> FormatResult {
     for (i, (k, v)) in items.into_iter().enumerate() {
         if i > 0 {
             write!(f, ", ")?;
@@ -261,9 +297,9 @@ pub(crate) fn write_comma_separated_map(
 
 /// Write input map items into `field_a='x', field_b='y'`
 pub(crate) fn write_comma_separated_string_map(
-    f: &mut Formatter,
-    items: impl IntoIterator<Item = (impl Display, impl Display)>,
-) -> std::fmt::Result {
+    f: &mut SqlWriter<'_>,
+    items: impl IntoIterator<Item = (impl SqlFormat, impl Display)>,
+) -> FormatResult {
     for (i, (k, v)) in items.into_iter().enumerate() {
         if i > 0 {
             write!(f, ", ")?;
@@ -275,9 +311,9 @@ pub(crate) fn write_comma_separated_string_map(
 
 /// Write input map items into `field_a='x' field_b='y'`
 pub(crate) fn write_space_separated_string_map(
-    f: &mut Formatter,
-    items: impl IntoIterator<Item = (impl Display, impl Display)>,
-) -> std::fmt::Result {
+    f: &mut SqlWriter<'_>,
+    items: impl IntoIterator<Item = (impl SqlFormat, impl Display)>,
+) -> FormatResult {
     for (i, (k, v)) in items.into_iter().enumerate() {
         if i > 0 {
             write!(f, " ")?;
@@ -296,12 +332,12 @@ pub(crate) fn display_decimal_256(num: i256, scale: u8) -> impl Display {
     impl Display for Decimal256 {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             if self.scale == 0 {
-                write!(f, "{}", self.num)
+                std::write!(f, "{}", self.num)
             } else {
                 let pow_scale = i256::from(10).pow(self.scale as u32);
                 // -1/10 = 0
                 if self.num >= 0 {
-                    write!(
+                    std::write!(
                         f,
                         "{}.{:0>width$}",
                         self.num / pow_scale,
@@ -309,7 +345,7 @@ pub(crate) fn display_decimal_256(num: i256, scale: u8) -> impl Display {
                         width = self.scale as usize
                     )
                 } else {
-                    write!(
+                    std::write!(
                         f,
                         "-{}.{:0>width$}",
                         -self.num / pow_scale,
@@ -323,3 +359,12 @@ pub(crate) fn display_decimal_256(num: i256, scale: u8) -> impl Display {
 
     Decimal256 { num, scale }
 }
+
+impl_display_by_sql_format!(
+    Identifier,
+    ColumnPosition,
+    ColumnID,
+    DatabaseRef,
+    TableRef,
+    ColumnRef,
+);
