@@ -46,14 +46,21 @@ use databend_common_storage::MutationStatus;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
+use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use itertools::Itertools;
 use log::info;
+use opendal::Operator;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 
 use crate::FuseTable;
 use crate::io::BlockBuilder;
+use crate::io::BlockReadResult;
 use crate::io::BlockReader;
+use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
 use crate::io::FuseCaches;
 use crate::io::SegmentCache;
@@ -66,7 +73,127 @@ use crate::operations::common::MutationLogs;
 use crate::operations::merge_into::processors::RowIdKind;
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
-use crate::operations::read_block;
+
+const MAX_MATCHED_BLOCK_PREFETCH_WORKERS: usize = 32;
+const MAX_MATCHED_BLOCK_UPLOAD_WORKERS: usize = 64;
+
+// Full-block CoW rewrites read every column in the block. Coalescing contiguous column
+// chunks up to 32 MiB (and bridging tiny <= 256 KiB cached-column gaps) turns ~35 tiny
+// 512 KiB S3 Range GETs per wide block into a single Range GET without re-reading large
+// cached columns.
+const COW_FULL_BLOCK_MIN_MAX_RANGE_BYTES: u64 = 32 * 1024 * 1024;
+const COW_FULL_BLOCK_MIN_MAX_GAP_BYTES: u64 = 256 * 1024;
+
+const BUDGET_UNIT_BYTES: u64 = 1024;
+const MIN_PREFETCH_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PREFETCH_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+const PREFETCH_BUDGET_PER_WORKER_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_UPLOAD_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UPLOAD_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+const UPLOAD_BUDGET_PER_WORKER_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn compute_matched_prefetch_width(max_threads: usize, max_io_requests: usize) -> usize {
+    let worker_width = max_threads.max(1);
+    worker_width
+        .saturating_mul(2)
+        .min(max_io_requests.max(worker_width))
+        .min(MAX_MATCHED_BLOCK_PREFETCH_WORKERS)
+        .max(worker_width)
+}
+
+pub fn compute_matched_upload_width(max_threads: usize, max_io_requests: usize) -> usize {
+    let worker_width = max_threads.max(1);
+    worker_width
+        .saturating_mul(4)
+        .min(max_io_requests.max(worker_width))
+        .min(MAX_MATCHED_BLOCK_UPLOAD_WORKERS)
+        .max(worker_width)
+}
+
+fn compute_prefetch_budget_bytes(prefetch_width: usize) -> u64 {
+    (prefetch_width as u64)
+        .saturating_mul(PREFETCH_BUDGET_PER_WORKER_BYTES)
+        .clamp(MIN_PREFETCH_BUDGET_BYTES, MAX_PREFETCH_BUDGET_BYTES)
+}
+
+fn compute_upload_budget_bytes(upload_width: usize) -> u64 {
+    (upload_width as u64)
+        .saturating_mul(UPLOAD_BUDGET_PER_WORKER_BYTES)
+        .clamp(MIN_UPLOAD_BUDGET_BYTES, MAX_UPLOAD_BUDGET_BYTES)
+}
+
+fn coalesce_cow_full_block_read_settings(mut read_settings: ReadSettings) -> ReadSettings {
+    read_settings.max_range_size = read_settings
+        .max_range_size
+        .max(COW_FULL_BLOCK_MIN_MAX_RANGE_BYTES);
+    read_settings.max_gap_size = read_settings
+        .max_gap_size
+        .max(COW_FULL_BLOCK_MIN_MAX_GAP_BYTES);
+    read_settings
+}
+
+/// Bounded memory-permit pool shared across stages of the CoW rewrite pipeline.
+/// Requests larger than the budget are clamped to `capacity_units` so a single oversized
+/// block can still make forward progress without deadlocking.
+#[derive(Clone)]
+pub(crate) struct ByteBudget {
+    semaphore: Arc<Semaphore>,
+    capacity_units: u32,
+}
+
+pub(crate) struct ByteBudgetPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl ByteBudget {
+    pub(crate) fn new(capacity_bytes: u64) -> Self {
+        let capacity_units = capacity_bytes
+            .div_ceil(BUDGET_UNIT_BYTES)
+            .clamp(1, u32::MAX as u64) as u32;
+        Self {
+            semaphore: Arc::new(Semaphore::new(capacity_units as usize)),
+            capacity_units,
+        }
+    }
+
+    fn units_for(&self, bytes: u64) -> u32 {
+        bytes
+            .div_ceil(BUDGET_UNIT_BYTES)
+            .clamp(1, self.capacity_units as u64) as u32
+    }
+
+    pub(crate) fn try_acquire(&self, bytes: u64) -> Option<ByteBudgetPermit> {
+        let units = self.units_for(bytes);
+        self.semaphore
+            .clone()
+            .try_acquire_many_owned(units)
+            .ok()
+            .map(|permit| ByteBudgetPermit { _permit: permit })
+    }
+
+    pub(crate) async fn acquire(&self, bytes: u64) -> Result<ByteBudgetPermit> {
+        let units = self.units_for(bytes);
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_many_owned(units)
+            .await
+            .map_err(|e| {
+                ErrorCode::Internal(format!("matched block byte budget semaphore closed: {e}"))
+            })?;
+        Ok(ByteBudgetPermit { _permit: permit })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_units(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity_units(&self) -> u32 {
+        self.capacity_units
+    }
+}
 
 pub(crate) struct AggregationContext {
     write_settings: WriteSettings,
@@ -74,6 +201,8 @@ pub(crate) struct AggregationContext {
     block_builder: BlockBuilder,
     block_reader: Arc<BlockReader>,
     stream_ctx: Option<StreamContext>,
+    prefetch_budget: ByteBudget,
+    upload_budget: ByteBudget,
 }
 
 type UpdateOffset = HashSet<usize>;
@@ -105,7 +234,79 @@ fn validate_matched_mutation_log(
     Ok(())
 }
 
-struct MatchedMutationBatch {
+fn is_full_block_deleted(
+    stream_ctx: &Option<StreamContext>,
+    block_meta: &BlockMeta,
+    modified_offsets: &HashSet<usize>,
+) -> bool {
+    stream_ctx.is_none()
+        && block_meta.row_count > 0
+        && modified_offsets.len() as u64 == block_meta.row_count
+        && modified_offsets
+            .iter()
+            .all(|&row| (row as u64) < block_meta.row_count)
+}
+
+fn build_surviving_row_bitmap(
+    origin_num_rows: usize,
+    modified_offsets: &HashSet<usize>,
+) -> MutableBitmap {
+    let mut bitmap = MutableBitmap::from_len_set(origin_num_rows);
+    for &row in modified_offsets {
+        if row < origin_num_rows {
+            bitmap.set(row, false);
+        }
+    }
+    bitmap
+}
+
+async fn write_down_block_concurrent(
+    dal: &Operator,
+    serialized: BlockSerialization,
+) -> Result<ExtendedBlockMeta> {
+    let BlockSerialization {
+        block_raw_data,
+        block_meta,
+        block_indexes,
+        virtual_column_state,
+        path_statistics,
+        column_hlls,
+        column_top_n,
+    } = serialized;
+    let block_location = block_meta.location.0.clone();
+
+    let draft_virtual_block_meta = match (
+        virtual_column_state
+            .as_ref()
+            .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone()),
+        path_statistics,
+    ) {
+        (None, None) => None,
+        (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
+            virtual_columns,
+            path_statistics,
+        }),
+    };
+    let extended_block_meta = ExtendedBlockMeta {
+        block_meta,
+        draft_virtual_block_meta,
+        column_hlls,
+        column_top_n,
+    };
+
+    // Upload the Parquet block, Bloom/other block indexes, and virtual column state
+    // concurrently so Bloom `.bf` PUT RTTs never serialize behind the `.parquet` PUT.
+    tokio::try_join!(
+        BlockWriter::write_down_data_block(dal, block_raw_data, &block_location),
+        BlockWriter::write_down_block_indexes(dal, block_indexes),
+        BlockWriter::write_down_virtual_column_state(dal, virtual_column_state),
+    )?;
+
+    Ok(extended_block_meta)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) struct MatchedMutationBatch {
     remaining: AtomicUsize,
     started: Instant,
 }
@@ -121,6 +322,16 @@ impl MatchedMutationBatch {
     pub(crate) fn complete(&self) {
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             metrics_inc_merge_into_apply_milliseconds(self.started.elapsed().as_millis() as u64);
+        }
+    }
+}
+
+pub(crate) struct BatchCompletion(Option<Arc<MatchedMutationBatch>>);
+
+impl BatchCompletion {
+    pub(crate) fn complete(mut self) {
+        if let Some(batch) = self.0.take() {
+            batch.complete();
         }
     }
 }
@@ -157,22 +368,72 @@ local_block_meta_serde!(MatchedBlockMutationTask);
 #[typetag::serde(name = "matched_block_mutation_task")]
 impl BlockMetaInfo for MatchedBlockMutationTask {}
 
-pub(crate) enum PreparedMatchedMutation {
+enum MatchedBlockPrefetchedKind {
     Log {
         entry: MutationLogEntry,
         logical_updated_rows: u64,
         logical_deleted_rows: u64,
     },
-    Rewrite {
+    Apply {
         context: Arc<AggregationContext>,
         index: BlockMetaIndex,
-        block: DataBlock,
-        origin_stats: Option<databend_storages_common_table_meta::meta::ClusterStatistics>,
-        origin_num_rows: usize,
+        block_meta: Arc<BlockMeta>,
+        modified_offsets: HashSet<usize>,
+        read_result: BlockReadResult,
+        prefetch_permit: ByteBudgetPermit,
         logical_updated_rows: u64,
         logical_deleted_rows: u64,
     },
 }
+
+pub(crate) struct MatchedBlockPrefetchedTask {
+    kind: MatchedBlockPrefetchedKind,
+    completion: BatchCompletion,
+}
+
+impl Debug for MatchedBlockPrefetchedTask {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatchedBlockPrefetchedTask").finish()
+    }
+}
+
+local_block_meta_serde!(MatchedBlockPrefetchedTask);
+
+#[typetag::serde(name = "matched_block_prefetched_task")]
+impl BlockMetaInfo for MatchedBlockPrefetchedTask {}
+
+enum MatchedBlockUploadKind {
+    Log {
+        entry: MutationLogEntry,
+        logical_updated_rows: u64,
+        logical_deleted_rows: u64,
+    },
+    Upload {
+        dal: Operator,
+        index: BlockMetaIndex,
+        serialized: BlockSerialization,
+        origin_num_rows: usize,
+        logical_updated_rows: u64,
+        logical_deleted_rows: u64,
+        _upload_permit: Option<ByteBudgetPermit>,
+    },
+}
+
+pub(crate) struct MatchedBlockUploadTask {
+    kind: MatchedBlockUploadKind,
+    completion: BatchCompletion,
+}
+
+impl Debug for MatchedBlockUploadTask {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatchedBlockUploadTask").finish()
+    }
+}
+
+local_block_meta_serde!(MatchedBlockUploadTask);
+
+#[typetag::serde(name = "matched_block_upload_task")]
+impl BlockMetaInfo for MatchedBlockUploadTask {}
 
 impl MatchedBlockMutationTask {
     pub(crate) fn try_from(data: DataBlock) -> Result<Self> {
@@ -184,99 +445,385 @@ impl MatchedBlockMutationTask {
         })
     }
 
-    pub(crate) async fn prepare(
+    /// Resolves tasks that require no storage I/O (precomputed log entries or blocks whose
+    /// rows are 100% modified without change tracking) without scheduling an async hop.
+    pub(crate) fn try_take_without_io(
         self,
-    ) -> Result<(Option<PreparedMatchedMutation>, BatchCompletion)> {
-        let completion = BatchCompletion(Some(self.batch));
+    ) -> std::result::Result<MatchedBlockPrefetchedTask, Self> {
+        match &self.kind {
+            MatchedBlockMutationKind::Log { .. } => {
+                let Self { kind, batch, .. } = self;
+                let MatchedBlockMutationKind::Log {
+                    entry,
+                    logical_updated_rows,
+                    logical_deleted_rows,
+                } = kind
+                else {
+                    unreachable!()
+                };
+                Ok(MatchedBlockPrefetchedTask {
+                    kind: MatchedBlockPrefetchedKind::Log {
+                        entry,
+                        logical_updated_rows,
+                        logical_deleted_rows,
+                    },
+                    completion: BatchCompletion(Some(batch)),
+                })
+            }
+            MatchedBlockMutationKind::Apply {
+                block_meta,
+                modified_offsets,
+                ..
+            } if is_full_block_deleted(&self.context.stream_ctx, block_meta, modified_offsets) => {
+                let Self { kind, batch, .. } = self;
+                let MatchedBlockMutationKind::Apply {
+                    index,
+                    block_meta,
+                    logical_updated_rows,
+                    logical_deleted_rows,
+                    ..
+                } = kind
+                else {
+                    unreachable!()
+                };
+                info!(
+                    "[MERGE-INTO] Applying update and delete operations to segment_idx={}, block_idx={} (full block deleted)",
+                    index.segment_idx, index.block_idx
+                );
+                metrics_inc_merge_into_deleted_blocks_counter(1);
+                metrics_inc_merge_into_deleted_blocks_rows_counter(block_meta.row_count as u32);
+                Ok(MatchedBlockPrefetchedTask {
+                    kind: MatchedBlockPrefetchedKind::Log {
+                        entry: MutationLogEntry::DeletedBlock { index },
+                        logical_updated_rows,
+                        logical_deleted_rows,
+                    },
+                    completion: BatchCompletion(Some(batch)),
+                })
+            }
+            MatchedBlockMutationKind::Apply { .. } => Err(self),
+        }
+    }
+
+    /// Stage 1: Acquires a bounded read-ahead memory permit and fetches compressed block
+    /// column chunks asynchronously with coalesced full-block Range GETs.
+    #[async_backtrace::framed]
+    pub(crate) async fn prefetch(self) -> Result<MatchedBlockPrefetchedTask> {
+        let task = match self.try_take_without_io() {
+            Ok(prefetched) => return Ok(prefetched),
+            Err(task) => task,
+        };
+        let completion = BatchCompletion(Some(task.batch));
+        let MatchedBlockMutationKind::Apply {
+            index,
+            block_meta,
+            modified_offsets,
+            logical_updated_rows,
+            logical_deleted_rows,
+        } = task.kind
+        else {
+            unreachable!()
+        };
+
+        let prefetch_permit = task
+            .context
+            .prefetch_budget
+            .acquire(block_meta.file_size)
+            .await?;
+        let read_result = task
+            .context
+            .block_reader
+            .read_files_by_merge_io(&task.context.read_settings, &block_meta.data_files(), &None)
+            .await?;
+
+        Ok(MatchedBlockPrefetchedTask {
+            kind: MatchedBlockPrefetchedKind::Apply {
+                context: task.context,
+                index,
+                block_meta,
+                modified_offsets,
+                read_result,
+                prefetch_permit,
+                logical_updated_rows,
+                logical_deleted_rows,
+            },
+            completion,
+        })
+    }
+}
+
+impl MatchedBlockPrefetchedTask {
+    pub(crate) fn try_from(data: DataBlock) -> Result<Self> {
+        let meta = data
+            .get_owned_meta()
+            .ok_or_else(|| ErrorCode::Internal("matched block prefetched task has no metadata"))?;
+        Self::downcast_from(meta).ok_or_else(|| {
+            ErrorCode::Internal("matched block prefetched task metadata has unexpected type")
+        })
+    }
+
+    pub(crate) fn try_into_log_upload_task(
+        self,
+    ) -> std::result::Result<MatchedBlockUploadTask, Self> {
         match self.kind {
-            MatchedBlockMutationKind::Log {
+            MatchedBlockPrefetchedKind::Log {
+                entry,
+                logical_updated_rows,
+                logical_deleted_rows,
+            } => Ok(MatchedBlockUploadTask {
+                kind: MatchedBlockUploadKind::Log {
+                    entry,
+                    logical_updated_rows,
+                    logical_deleted_rows,
+                },
+                completion: self.completion,
+            }),
+            MatchedBlockPrefetchedKind::Apply { .. } => Err(self),
+        }
+    }
+
+    fn estimated_upload_bytes(&self) -> Option<(ByteBudget, u64)> {
+        match &self.kind {
+            MatchedBlockPrefetchedKind::Log { .. } => None,
+            MatchedBlockPrefetchedKind::Apply {
+                context,
+                block_meta,
+                ..
+            } => Some((
+                context.upload_budget.clone(),
+                block_meta
+                    .file_size
+                    .saturating_add(block_meta.bloom_filter_index_size),
+            )),
+        }
+    }
+
+    pub(crate) fn try_acquire_upload_budget(&self) -> Option<ByteBudgetPermit> {
+        let (budget, bytes) = self.estimated_upload_bytes()?;
+        budget.try_acquire(bytes)
+    }
+
+    pub(crate) async fn acquire_upload_budget(&self) -> Result<Option<ByteBudgetPermit>> {
+        let Some((budget, bytes)) = self.estimated_upload_bytes() else {
+            return Ok(None);
+        };
+        budget.acquire(bytes).await.map(Some)
+    }
+
+    /// Stage 2: Decodes the prefetched compressed chunks synchronously on a CPU worker
+    /// thread (immediately releasing the compressed read buffer and prefetch permit),
+    /// filters surviving rows, and encodes the replacement Parquet + Bloom index buffers.
+    pub(crate) fn build_upload_task(
+        self,
+        upload_permit: Option<ByteBudgetPermit>,
+    ) -> Result<MatchedBlockUploadTask> {
+        let completion = self.completion;
+        let kind = match self.kind {
+            MatchedBlockPrefetchedKind::Log {
+                entry,
+                logical_updated_rows,
+                logical_deleted_rows,
+            } => {
+                drop(upload_permit);
+                MatchedBlockUploadKind::Log {
+                    entry,
+                    logical_updated_rows,
+                    logical_deleted_rows,
+                }
+            }
+            MatchedBlockPrefetchedKind::Apply {
+                context,
+                index,
+                block_meta,
+                modified_offsets,
+                read_result,
+                prefetch_permit,
+                logical_updated_rows,
+                logical_deleted_rows,
+            } => {
+                info!(
+                    "[MERGE-INTO] Applying update and delete operations to segment_idx={}, block_idx={}",
+                    index.segment_idx, index.block_idx
+                );
+                let mut origin_data_block = {
+                    let _prefetch_permit = prefetch_permit;
+                    let column_chunks = read_result.columns_chunks()?;
+                    context.block_reader.deserialize_files(
+                        block_meta.row_count as usize,
+                        &block_meta.data_files(),
+                        column_chunks,
+                        &context.write_settings.storage_format,
+                    )?
+                };
+                let origin_num_rows = origin_data_block.num_rows();
+                if context.stream_ctx.is_some() {
+                    origin_data_block.add_entry(build_origin_block_row_num(origin_num_rows));
+                }
+
+                let bitmap = build_surviving_row_bitmap(origin_num_rows, &modified_offsets);
+                let mut res_block = origin_data_block.filter_with_bitmap(&bitmap.into())?;
+
+                if res_block.is_empty() {
+                    drop(upload_permit);
+                    metrics_inc_merge_into_deleted_blocks_counter(1);
+                    metrics_inc_merge_into_deleted_blocks_rows_counter(origin_num_rows as u32);
+                    MatchedBlockUploadKind::Log {
+                        entry: MutationLogEntry::DeletedBlock { index },
+                        logical_updated_rows,
+                        logical_deleted_rows,
+                    }
+                } else {
+                    if let Some(stream_ctx) = &context.stream_ctx {
+                        let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0)?;
+                        res_block = stream_ctx.apply(res_block, &stream_meta)?;
+                    }
+                    let origin_stats = block_meta.cluster_stats.clone();
+                    let serialized =
+                        context.block_builder.build(res_block, |block, generator| {
+                            let state =
+                                generator.gen_with_origin_stats(block, origin_stats.clone())?;
+                            info!(
+                                "[MERGE-INTO] Serializing block with cluster stats: {:?}",
+                                state.cluster_stats
+                            );
+                            Ok(state)
+                        })?;
+                    MatchedBlockUploadKind::Upload {
+                        dal: context.block_reader.operator(),
+                        index,
+                        serialized,
+                        origin_num_rows,
+                        logical_updated_rows,
+                        logical_deleted_rows,
+                        _upload_permit: upload_permit,
+                    }
+                }
+            }
+        };
+        Ok(MatchedBlockUploadTask { kind, completion })
+    }
+}
+
+impl MatchedBlockUploadTask {
+    pub(crate) fn try_from(data: DataBlock) -> Result<Self> {
+        let meta = data
+            .get_owned_meta()
+            .ok_or_else(|| ErrorCode::Internal("matched block upload task has no metadata"))?;
+        Self::downcast_from(meta).ok_or_else(|| {
+            ErrorCode::Internal("matched block upload task metadata has unexpected type")
+        })
+    }
+
+    pub(crate) fn try_take_log(self) -> std::result::Result<(MutationLogs, BatchCompletion), Self> {
+        match self.kind {
+            MatchedBlockUploadKind::Log {
                 entry,
                 logical_updated_rows,
                 logical_deleted_rows,
             } => Ok((
-                Some(PreparedMatchedMutation::Log {
-                    entry,
+                MutationLogs {
+                    entries: vec![entry],
                     logical_updated_rows,
                     logical_deleted_rows,
-                }),
-                completion,
+                },
+                self.completion,
             )),
-            MatchedBlockMutationKind::Apply {
-                index,
-                block_meta,
-                modified_offsets,
-                logical_updated_rows,
-                logical_deleted_rows,
-            } => {
-                let mutation = self
-                    .context
-                    .apply_update_and_deletion_to_data_block(
-                        index,
-                        &block_meta,
-                        modified_offsets,
-                        logical_updated_rows,
-                        logical_deleted_rows,
-                    )
-                    .await?;
-                Ok((mutation, completion))
-            }
+            MatchedBlockUploadKind::Upload { .. } => Err(self),
         }
     }
-}
 
-pub(crate) struct BatchCompletion(Option<Arc<MatchedMutationBatch>>);
-
-impl BatchCompletion {
-    pub(crate) fn complete(mut self) {
-        if let Some(batch) = self.0.take() {
-            batch.complete();
-        }
-    }
-}
-
-impl PreparedMatchedMutation {
-    pub(crate) async fn finish(self) -> Result<(MutationLogEntry, u64, u64)> {
-        match self {
-            Self::Log {
-                entry,
+    /// Stage 3: Uploads the replacement `.parquet` block and its `.bf` Bloom / auxiliary
+    /// indexes concurrently on the high-concurrency async upload worker pool.
+    #[async_backtrace::framed]
+    pub(crate) async fn write_down(self) -> Result<(MutationLogs, BatchCompletion)> {
+        let task = match self.try_take_log() {
+            Ok(ready) => return Ok(ready),
+            Err(task) => task,
+        };
+        let completion = task.completion;
+        let MatchedBlockUploadKind::Upload {
+            dal,
+            index,
+            serialized,
+            origin_num_rows,
+            logical_updated_rows,
+            logical_deleted_rows,
+            _upload_permit,
+        } = task.kind
+        else {
+            unreachable!()
+        };
+        let extended_block_meta = write_down_block_concurrent(&dal, serialized).await?;
+        drop(_upload_permit);
+        metrics_inc_merge_into_replace_blocks_counter(1);
+        metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
+        Ok((
+            MutationLogs {
+                entries: vec![MutationLogEntry::ReplacedBlock {
+                    index,
+                    block_meta: Arc::new(extended_block_meta),
+                }],
                 logical_updated_rows,
                 logical_deleted_rows,
-            } => Ok((entry, logical_updated_rows, logical_deleted_rows)),
-            Self::Rewrite {
-                context,
+            },
+            completion,
+        ))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_test_upload(
+        dal: Operator,
+        index: BlockMetaIndex,
+        serialized: BlockSerialization,
+        origin_num_rows: usize,
+        logical_updated_rows: u64,
+        logical_deleted_rows: u64,
+        upload_permit: Option<ByteBudgetPermit>,
+        batch: Arc<MatchedMutationBatch>,
+    ) -> Self {
+        Self {
+            kind: MatchedBlockUploadKind::Upload {
+                dal,
                 index,
-                block,
-                origin_stats,
+                serialized,
                 origin_num_rows,
                 logical_updated_rows,
                 logical_deleted_rows,
-            } => {
-                let serialized = context.block_builder.build(block, |block, generator| {
-                    let state = generator.gen_with_origin_stats(block, origin_stats.clone())?;
-                    info!(
-                        "[MERGE-INTO] Serializing block with cluster stats: {:?}",
-                        state.cluster_stats
-                    );
-                    Ok(state)
-                })?;
-                let extended_block_meta =
-                    BlockWriter::write_down(&context.block_reader.operator(), serialized).await?;
-                metrics_inc_merge_into_replace_blocks_counter(1);
-                metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
-                Ok((
-                    MutationLogEntry::ReplacedBlock {
-                        index,
-                        block_meta: Arc::new(extended_block_meta),
-                    },
-                    logical_updated_rows,
-                    logical_deleted_rows,
-                ))
-            }
+                _upload_permit: upload_permit,
+            },
+            completion: BatchCompletion(Some(batch)),
         }
     }
+}
 
-    pub(crate) fn needs_build(&self) -> bool {
-        matches!(self, Self::Rewrite { .. })
+#[cfg(test)]
+impl MatchedMutationBatch {
+    pub(crate) fn new_for_test(tasks: usize) -> Arc<Self> {
+        Self::new(tasks, Instant::now())
+    }
+
+    pub(crate) fn remaining_for_test(&self) -> usize {
+        self.remaining.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+impl MatchedBlockPrefetchedTask {
+    pub(crate) fn new_test_log(
+        entry: MutationLogEntry,
+        logical_updated_rows: u64,
+        logical_deleted_rows: u64,
+        batch: Arc<MatchedMutationBatch>,
+    ) -> Self {
+        Self {
+            kind: MatchedBlockPrefetchedKind::Log {
+                entry,
+                logical_updated_rows,
+                logical_deleted_rows,
+            },
+            completion: BatchCompletion(Some(batch)),
+        }
     }
 }
 
@@ -295,7 +842,14 @@ impl MatchedAggregatorConfig {
             Arc::new(table.schema_with_stream().remove_virtual_computed_fields());
         let data_accessor = table.get_operator();
         let write_settings = table.get_write_settings();
-        let read_settings = ReadSettings::from_ctx(&ctx)?;
+        let read_settings = coalesce_cow_full_block_read_settings(ReadSettings::from_ctx(&ctx)?);
+        let settings = ctx.get_settings();
+        let max_threads = settings.get_max_threads()? as usize;
+        let max_io_requests = settings.get_max_storage_io_requests()? as usize;
+        let prefetch_width = compute_matched_prefetch_width(max_threads, max_io_requests);
+        let upload_width = compute_matched_upload_width(max_threads, max_io_requests);
+        let prefetch_budget = ByteBudget::new(compute_prefetch_budget_bytes(prefetch_width));
+        let upload_budget = ByteBudget::new(compute_upload_budget_bytes(upload_width));
         let segment_reader =
             SegmentInfoReader::new(data_accessor.clone(), target_table_schema.clone());
         let projection = Projection::Columns((0..target_table_schema.num_fields()).collect_vec());
@@ -332,6 +886,8 @@ impl MatchedAggregatorConfig {
                 block_builder,
                 block_reader,
                 stream_ctx,
+                prefetch_budget,
+                upload_budget,
             }),
         })
     }
@@ -549,6 +1105,12 @@ impl MatchedAggregator {
                     logical_deleted_rows,
                 });
             }
+            kinds.sort_unstable_by_key(|kind| match kind {
+                MatchedBlockMutationKind::Apply { index, .. } => {
+                    (index.segment_idx, index.block_idx)
+                }
+                MatchedBlockMutationKind::Log { .. } => (usize::MAX, usize::MAX),
+            });
         }
 
         if kinds.is_empty() {
@@ -570,68 +1132,50 @@ impl MatchedAggregator {
     }
 }
 
-impl AggregationContext {
-    #[async_backtrace::framed]
-    async fn apply_update_and_deletion_to_data_block(
-        self: &Arc<Self>,
-        index: BlockMetaIndex,
-        block_meta: &BlockMeta,
-        modified_offsets: HashSet<usize>,
-        logical_updated_rows: u64,
-        logical_deleted_rows: u64,
-    ) -> Result<Option<PreparedMatchedMutation>> {
-        info!(
-            "[MERGE-INTO] Applying update and delete operations to segment_idx={}, block_idx={}",
-            index.segment_idx, index.block_idx
-        );
-        let mut origin_data_block = read_block(
-            self.write_settings.storage_format,
-            &self.block_reader,
-            block_meta,
-            &self.read_settings,
-        )
-        .await?;
-        let origin_num_rows = origin_data_block.num_rows();
-        if self.stream_ctx.is_some() {
-            origin_data_block.add_entry(build_origin_block_row_num(origin_num_rows));
-        }
-
-        let mut bitmap = MutableBitmap::new();
-        for row in 0..origin_num_rows {
-            bitmap.push(!modified_offsets.contains(&row));
-        }
-        let mut res_block = origin_data_block.filter_with_bitmap(&bitmap.into())?;
-
-        if res_block.is_empty() {
-            metrics_inc_merge_into_deleted_blocks_counter(1);
-            metrics_inc_merge_into_deleted_blocks_rows_counter(origin_num_rows as u32);
-            return Ok(Some(PreparedMatchedMutation::Log {
-                entry: MutationLogEntry::DeletedBlock { index },
-                logical_updated_rows,
-                logical_deleted_rows,
-            }));
-        }
-
-        if let Some(stream_ctx) = &self.stream_ctx {
-            let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0)?;
-            res_block = stream_ctx.apply(res_block, &stream_meta)?;
-        }
-
-        Ok(Some(PreparedMatchedMutation::Rewrite {
-            context: self.clone(),
-            index,
-            block: res_block,
-            origin_stats: block_meta.cluster_stats.clone(),
-            origin_num_rows,
-            logical_updated_rows,
-            logical_deleted_rows,
-        }))
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use databend_common_base::rangemap::RangeMerger;
+    use databend_storages_common_table_meta::meta::Compression;
+    use opendal::Buffer;
+    use opendal::services::Fs;
+    use opendal::services::Memory;
+
     use super::*;
+    use crate::io::block_index::PendingBlockIndexOutput;
+    use crate::io::block_index::PendingBloomIndex;
+    use crate::io::block_index::PendingIndexFile;
+
+    fn test_block_meta(
+        row_count: u64,
+        block_path: String,
+        file_size: u64,
+        bloom_path: Option<String>,
+        bloom_size: u64,
+    ) -> BlockMeta {
+        BlockMeta::new(
+            row_count,
+            row_count * 16,
+            file_size,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            (block_path, 1),
+            bloom_path.map(|p| (p, 1)),
+            bloom_size,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Zstd,
+            None,
+        )
+    }
 
     #[test]
     fn test_take_mutation_offsets_transfers_allocations() {
@@ -686,5 +1230,223 @@ mod tests {
             logical_deleted_rows: 1,
         };
         assert!(validate_matched_mutation_log(true, &with_deletes).is_err());
+    }
+
+    #[test]
+    fn test_worker_width_and_coalesced_read_settings() {
+        assert_eq!(compute_matched_prefetch_width(16, 64), 32);
+        assert_eq!(compute_matched_upload_width(16, 64), 64);
+        assert_eq!(compute_matched_prefetch_width(4, 64), 8);
+        assert_eq!(compute_matched_upload_width(4, 64), 16);
+        assert_eq!(compute_matched_prefetch_width(4, 4), 4);
+        assert_eq!(compute_matched_upload_width(4, 4), 4);
+        assert_eq!(compute_matched_prefetch_width(0, 64), 2);
+        assert_eq!(compute_matched_upload_width(0, 64), 4);
+
+        let default_settings = ReadSettings {
+            max_gap_size: 48,
+            max_range_size: 512 * 1024,
+            parquet_fast_read_bytes: 0,
+        };
+        let coalesced = coalesce_cow_full_block_read_settings(default_settings);
+        assert_eq!(coalesced.max_range_size, COW_FULL_BLOCK_MIN_MAX_RANGE_BYTES);
+        assert_eq!(coalesced.max_gap_size, COW_FULL_BLOCK_MIN_MAX_GAP_BYTES);
+
+        // 120 contiguous 150 KiB column chunks (~17.6 MiB) coalesce into 1 GET instead of ~35.
+        let ranges: Vec<_> = (0..120u64)
+            .map(|i| (i * 150 * 1024)..((i + 1) * 150 * 1024))
+            .collect();
+        let baseline_merged = RangeMerger::from_iter(
+            ranges.clone(),
+            default_settings.max_gap_size,
+            default_settings.max_range_size,
+        );
+        let coalesced_merged =
+            RangeMerger::from_iter(ranges, coalesced.max_gap_size, coalesced.max_range_size);
+        assert!(baseline_merged.ranges().len() >= 30);
+        assert_eq!(coalesced_merged.ranges().len(), 1);
+    }
+
+    #[test]
+    fn test_surviving_bitmap_and_full_block_deleted_fast_path() {
+        let modified = HashSet::from([1, 3, 99]);
+        let bitmap = build_surviving_row_bitmap(5, &modified);
+        assert_eq!((0..5).map(|i| bitmap.get(i)).collect::<Vec<_>>(), vec![
+            true, false, true, false, true
+        ]);
+
+        let meta = test_block_meta(4, "blk.parquet".to_string(), 512, None, 0);
+        assert!(is_full_block_deleted(
+            &None,
+            &meta,
+            &HashSet::from([0, 1, 2, 3])
+        ));
+        assert!(!is_full_block_deleted(
+            &None,
+            &meta,
+            &HashSet::from([0, 1, 2])
+        ));
+        assert!(!is_full_block_deleted(
+            &None,
+            &meta,
+            &HashSet::from([0, 1, 2, 4])
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_byte_budget_backpressure_and_oversized_block() {
+        // 4 KiB budget -> 4 units.
+        let budget = ByteBudget::new(4 * 1024);
+        assert_eq!(budget.capacity_units(), 4);
+        assert_eq!(budget.available_units(), 4);
+
+        let p1 = budget.try_acquire(3 * 1024).expect("3 KiB fits in 4 KiB");
+        assert_eq!(budget.available_units(), 1);
+        // 2 KiB cannot fit while 3 KiB is held.
+        assert!(budget.try_acquire(2 * 1024).is_none());
+
+        // Async acquire blocks until p1 is dropped.
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let budget_clone = budget.clone();
+        let acquired_clone = acquired.clone();
+        let waiter = databend_common_base::runtime::spawn(async move {
+            let permit = budget_clone.acquire(2 * 1024).await.unwrap();
+            acquired_clone.store(1, Ordering::SeqCst);
+            permit
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(acquired.load(Ordering::SeqCst), 0);
+
+        drop(p1);
+        let p2 = waiter.await.unwrap();
+        assert_eq!(acquired.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.available_units(), 2);
+        drop(p2);
+        assert_eq!(budget.available_units(), 4);
+
+        // Oversized block (16 KiB > 4 KiB budget) clamps to full budget instead of deadlocking.
+        let p_big = budget.acquire(16 * 1024).await.unwrap();
+        assert_eq!(budget.available_units(), 0);
+        drop(p_big);
+        assert_eq!(budget.available_units(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_write_down_block_concurrent_uploads_parquet_and_bloom() {
+        let op = Operator::new(Memory::default()).unwrap().finish();
+        let block_path = "blocks/test_block.parquet".to_string();
+        let bloom_path = "index/test_block.bf".to_string();
+        let block_payload = b"parquet-bytes-payload".to_vec();
+        let bloom_payload = b"bloom-filter-bytes-payload".to_vec();
+
+        let block_meta = test_block_meta(
+            10,
+            block_path.clone(),
+            block_payload.len() as u64,
+            Some(bloom_path.clone()),
+            bloom_payload.len() as u64,
+        );
+        let serialized = BlockSerialization {
+            block_raw_data: Buffer::from(block_payload.clone()),
+            block_meta,
+            block_indexes: PendingBlockIndexOutput {
+                bloom: Some(PendingBloomIndex {
+                    file: PendingIndexFile {
+                        location: (bloom_path.clone(), 1),
+                        data: Buffer::from(bloom_payload.clone()),
+                    },
+                    ngram_size: None,
+                    column_distinct_count: HashMap::new(),
+                }),
+                ..Default::default()
+            },
+            virtual_column_state: None,
+            path_statistics: None,
+            column_hlls: None,
+            column_top_n: None,
+        };
+
+        let extended = write_down_block_concurrent(&op, serialized).await.unwrap();
+        assert_eq!(extended.block_meta.location.0, block_path);
+        assert_eq!(
+            extended
+                .block_meta
+                .bloom_filter_index_location
+                .as_ref()
+                .map(|l| l.0.as_str()),
+            Some(bloom_path.as_str())
+        );
+        assert_eq!(op.read(&block_path).await.unwrap().to_vec(), block_payload);
+        assert_eq!(op.read(&bloom_path).await.unwrap().to_vec(), bloom_payload);
+    }
+
+    #[tokio::test]
+    async fn test_write_down_block_concurrent_propagates_bloom_and_parquet_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conflict_dir = tmp.path().join("conflict_dir");
+        std::fs::create_dir(&conflict_dir).unwrap();
+        let op = Operator::new(Fs::default().root(tmp.path().to_str().unwrap()))
+            .unwrap()
+            .finish();
+
+        // Bloom index upload fails (writing file onto an existing directory path).
+        let bloom_fail = BlockSerialization {
+            block_raw_data: Buffer::from(b"parquet-ok".to_vec()),
+            block_meta: test_block_meta(
+                5,
+                "ok_block.parquet".to_string(),
+                10,
+                Some("conflict_dir".to_string()),
+                10,
+            ),
+            block_indexes: PendingBlockIndexOutput {
+                bloom: Some(PendingBloomIndex {
+                    file: PendingIndexFile {
+                        location: ("conflict_dir".to_string(), 1),
+                        data: Buffer::from(b"bloom-fail".to_vec()),
+                    },
+                    ngram_size: None,
+                    column_distinct_count: HashMap::new(),
+                }),
+                ..Default::default()
+            },
+            virtual_column_state: None,
+            path_statistics: None,
+            column_hlls: None,
+            column_top_n: None,
+        };
+        assert!(write_down_block_concurrent(&op, bloom_fail).await.is_err());
+
+        // Parquet block upload fails (writing file onto an existing directory path).
+        let parquet_fail = BlockSerialization {
+            block_raw_data: Buffer::from(b"parquet-fail".to_vec()),
+            block_meta: test_block_meta(
+                5,
+                "conflict_dir".to_string(),
+                12,
+                Some("ok_bloom.bf".to_string()),
+                8,
+            ),
+            block_indexes: PendingBlockIndexOutput {
+                bloom: Some(PendingBloomIndex {
+                    file: PendingIndexFile {
+                        location: ("ok_bloom.bf".to_string(), 1),
+                        data: Buffer::from(b"bloom-ok".to_vec()),
+                    },
+                    ngram_size: None,
+                    column_distinct_count: HashMap::new(),
+                }),
+                ..Default::default()
+            },
+            virtual_column_state: None,
+            path_statistics: None,
+            column_hlls: None,
+            column_top_n: None,
+        };
+        assert!(
+            write_down_block_concurrent(&op, parquet_fail)
+                .await
+                .is_err()
+        );
     }
 }

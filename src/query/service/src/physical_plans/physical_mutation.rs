@@ -69,7 +69,11 @@ use databend_common_sql::plans::FunctionCall;
 use databend_common_sql::plans::TruncateMode;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformMatchedBlockMutation;
+use databend_common_storages_fuse::operations::TransformMatchedBlockPrefetch;
+use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::compute_matched_prefetch_width;
+use databend_common_storages_fuse::operations::compute_matched_upload_width;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::NUM_BLOCK_ID_BITS;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -334,7 +338,16 @@ impl IPhysicalPlan for Mutation {
         ));
 
         if self.need_match {
-            add_matched_mutation_workers(&mut builder.main_pipeline, serialize_len, max_threads);
+            let max_io_requests = builder.settings.get_max_storage_io_requests()? as usize;
+            let prefetch_width = compute_matched_prefetch_width(max_threads, max_io_requests);
+            let upload_width = compute_matched_upload_width(max_threads, max_io_requests);
+            add_matched_mutation_workers(
+                &mut builder.main_pipeline,
+                serialize_len,
+                prefetch_width,
+                max_threads,
+                upload_width,
+            );
         }
 
         Ok(())
@@ -344,16 +357,38 @@ impl IPhysicalPlan for Mutation {
 fn add_matched_mutation_workers(
     pipeline: &mut Pipeline,
     passthrough_width: usize,
+    prefetch_width: usize,
     worker_width: usize,
+    upload_width: usize,
 ) {
     let mut items = Vec::with_capacity(passthrough_width + 1);
-    items.push(create_resize_item(1, worker_width));
+    items.push(create_resize_item(1, prefetch_width));
     items.extend((0..passthrough_width).map(|_| create_dummy_item()));
     pipeline.add_pipe(Pipe::create(
         passthrough_width + 1,
-        passthrough_width + worker_width,
+        passthrough_width + prefetch_width,
         items,
     ));
+
+    let mut items = Vec::with_capacity(passthrough_width + prefetch_width);
+    items.extend((0..prefetch_width).map(|_| TransformMatchedBlockPrefetch::into_pipe_item()));
+    items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+    pipeline.add_pipe(Pipe::create(
+        passthrough_width + prefetch_width,
+        passthrough_width + prefetch_width,
+        items,
+    ));
+
+    if prefetch_width != worker_width {
+        let mut items = Vec::with_capacity(passthrough_width + 1);
+        items.push(create_resize_item(prefetch_width, worker_width));
+        items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+        pipeline.add_pipe(Pipe::create(
+            passthrough_width + prefetch_width,
+            passthrough_width + worker_width,
+            items,
+        ));
+    }
 
     let mut items = Vec::with_capacity(passthrough_width + worker_width);
     items.extend((0..worker_width).map(|_| TransformMatchedBlockMutation::into_pipe_item()));
@@ -361,6 +396,26 @@ fn add_matched_mutation_workers(
     pipeline.add_pipe(Pipe::create(
         passthrough_width + worker_width,
         passthrough_width + worker_width,
+        items,
+    ));
+
+    if upload_width != worker_width {
+        let mut items = Vec::with_capacity(passthrough_width + 1);
+        items.push(create_resize_item(worker_width, upload_width));
+        items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+        pipeline.add_pipe(Pipe::create(
+            passthrough_width + worker_width,
+            passthrough_width + upload_width,
+            items,
+        ));
+    }
+
+    let mut items = Vec::with_capacity(passthrough_width + upload_width);
+    items.extend((0..upload_width).map(|_| TransformMatchedBlockUpload::into_pipe_item()));
+    items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+    pipeline.add_pipe(Pipe::create(
+        passthrough_width + upload_width,
+        passthrough_width + upload_width,
         items,
     ));
 }
@@ -1321,18 +1376,36 @@ mod mutation_worker_tests {
 
     #[test]
     fn test_matched_mutation_worker_width() -> Result<()> {
-        for worker_width in [1, 4] {
+        for (prefetch_width, worker_width, upload_width) in [(2, 1, 4), (8, 4, 16), (4, 4, 4)] {
             let mut pipeline = Pipeline::create();
             pipeline.add_source(databend_common_pipeline::sources::EmptySource::create, 1)?;
-            add_matched_mutation_workers(&mut pipeline, 0, worker_width);
+            add_matched_mutation_workers(
+                &mut pipeline,
+                0,
+                prefetch_width,
+                worker_width,
+                upload_width,
+            );
 
+            let prefetch_count = pipeline
+                .graph
+                .node_weights()
+                .filter(|node| unsafe { node.proc.name() == "MatchedBlockPrefetchWorker" })
+                .count();
             let worker_count = pipeline
                 .graph
                 .node_weights()
                 .filter(|node| unsafe { node.proc.name() == "MatchedBlockMutationWorker" })
                 .count();
+            let upload_count = pipeline
+                .graph
+                .node_weights()
+                .filter(|node| unsafe { node.proc.name() == "MatchedBlockUploadWorker" })
+                .count();
+            assert_eq!(prefetch_count, prefetch_width);
             assert_eq!(worker_count, worker_width);
-            assert_eq!(pipeline.output_len(), worker_width);
+            assert_eq!(upload_count, upload_width);
+            assert_eq!(pipeline.output_len(), upload_width);
         }
         Ok(())
     }

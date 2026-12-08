@@ -20,10 +20,18 @@ mod update_by_expr_mutator;
 mod utils;
 pub use delete_by_expr_mutator::DeleteByExprMutator;
 pub(crate) use matched_mutator::BatchCompletion;
+#[cfg(test)]
+pub(crate) use matched_mutator::ByteBudget;
+pub(crate) use matched_mutator::ByteBudgetPermit;
 pub use matched_mutator::MatchedAggregator;
 pub use matched_mutator::MatchedAggregatorConfig;
 pub(crate) use matched_mutator::MatchedBlockMutationTask;
-pub(crate) use matched_mutator::PreparedMatchedMutation;
+pub(crate) use matched_mutator::MatchedBlockPrefetchedTask;
+pub(crate) use matched_mutator::MatchedBlockUploadTask;
+#[cfg(test)]
+pub(crate) use matched_mutator::MatchedMutationBatch;
+pub use matched_mutator::compute_matched_prefetch_width;
+pub use matched_mutator::compute_matched_upload_width;
 pub use merge_into_split_mutator::MutationSplitMutator;
 pub use split_by_expr_mutator::SplitByExprMutator;
 pub use update_by_expr_mutator::UpdateByExprMutator;
