@@ -201,25 +201,47 @@ pub fn sort_merge(
             ) as SortedBlockIterator
         })
         .collect();
-    sort_merge_sources(
+    merge_sources(
         schema,
         block_size,
         sort_desc,
         sources,
         enable_fixed_rows,
         enable_loser_tree,
+        false,
     )
 }
 
 /// Merges sources that each emit sorted blocks in order, such as runs read
-/// back from spill. Only the current block of every source is held.
+/// back from spill. Only the current block of every source is held: the rows
+/// taken so far are given out before a source is read again.
 pub fn sort_merge_sources(
+    schema: DataSchemaRef,
+    block_size: usize,
+    sort_desc: Vec<SortColumnDescription>,
+    sources: Vec<SortedBlockIterator>,
+    enable_fixed_rows: bool,
+    enable_loser_tree: bool,
+) -> Result<SortedBlockIterator> {
+    merge_sources(
+        schema,
+        block_size,
+        sort_desc,
+        sources,
+        enable_fixed_rows,
+        enable_loser_tree,
+        true,
+    )
+}
+
+fn merge_sources(
     schema: DataSchemaRef,
     block_size: usize,
     sort_desc: Vec<SortColumnDescription>,
     mut sources: Vec<SortedBlockIterator>,
     enable_fixed_rows: bool,
     enable_loser_tree: bool,
+    flush_before_refill: bool,
 ) -> Result<SortedBlockIterator> {
     match sources.len() {
         0 => return Ok(Box::new(std::iter::empty())),
@@ -232,6 +254,7 @@ pub fn sort_merge_sources(
         key_desc,
         block_size,
         enable_loser_tree,
+        flush_before_refill,
         sources,
     };
     select_row_type(&mut visitor, enable_fixed_rows)
@@ -271,6 +294,7 @@ struct IncrementalMergeVisitor {
     key_desc: SortKeyDescription,
     block_size: usize,
     enable_loser_tree: bool,
+    flush_before_refill: bool,
     sources: Vec<SortedBlockIterator>,
 }
 
@@ -295,18 +319,21 @@ impl RowsTypeVisitor for IncrementalMergeVisitor {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let flush = self.flush_before_refill;
         Ok(if self.enable_loser_tree {
-            merged_blocks(Merger::<LoserTreeSort<R>, _>::new(
-                streams,
-                self.block_size,
-                None,
-            ))
+            let merger = Merger::<LoserTreeSort<R>, _>::new(streams, self.block_size, None);
+            merged_blocks(if flush {
+                merger.with_flush_before_refill()
+            } else {
+                merger
+            })
         } else {
-            merged_blocks(Merger::<HeapSort<R>, _>::new(
-                streams,
-                self.block_size,
-                None,
-            ))
+            let merger = Merger::<HeapSort<R>, _>::new(streams, self.block_size, None);
+            merged_blocks(if flush {
+                merger.with_flush_before_refill()
+            } else {
+                merger
+            })
         })
     }
 }

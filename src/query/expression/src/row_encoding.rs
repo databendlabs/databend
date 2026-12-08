@@ -75,12 +75,14 @@ encode_unsigned!(2, u16);
 encode_unsigned!(4, u32);
 encode_unsigned!(8, u64);
 
+/// Floats are encoded canonicalized, so the encoding orders them as [`F32`] and [`F64`]
+/// compare: `-0.0` equals `0.0`, and every NaN equals the others and is the largest.
 impl FixedLengthEncoding for F32 {
     type Encoded = [u8; 4];
 
     fn encode(self) -> [u8; 4] {
         // https://github.com/rust-lang/rust/blob/9c20b2a8cc7588decb6de25ac6a7912dcef24d65/library/core/src/num/f32.rs#L1176-L1260
-        let s = self.to_bits() as i32;
+        let s = self.canonicalize().to_bits() as i32;
         let val = s ^ (((s >> 31) as u32) >> 1) as i32;
         val.encode()
     }
@@ -91,7 +93,7 @@ impl FixedLengthEncoding for F64 {
 
     fn encode(self) -> [u8; 8] {
         // https://github.com/rust-lang/rust/blob/9c20b2a8cc7588decb6de25ac6a7912dcef24d65/library/core/src/num/f32.rs#L1176-L1260
-        let s = self.to_bits() as i64;
+        let s = self.canonicalize().to_bits() as i64;
         let val = s ^ (((s >> 63) as u64) >> 1) as i64;
         val.encode()
     }
@@ -110,5 +112,45 @@ impl FixedLengthEncoding for timestamp_tz {
 
     fn encode(self) -> [u8; 8] {
         self.timestamp().encode()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The encoding orders floats as `F64` and `F32` compare.
+    #[test]
+    fn test_float_encoding_follows_value_order() {
+        let values = [
+            f64::NEG_INFINITY,
+            -1.5,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1.5,
+            f64::INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0001),
+        ];
+        for a in values {
+            for b in values {
+                let (a64, b64) = (F64::from(a), F64::from(b));
+                assert_eq!(
+                    a64.encode().cmp(&b64.encode()),
+                    a64.cmp(&b64),
+                    "f64 {a:?} vs {b:?}"
+                );
+                let (a32, b32) = (F32::from(a as f32), F32::from(b as f32));
+                assert_eq!(
+                    a32.encode().cmp(&b32.encode()),
+                    a32.cmp(&b32),
+                    "f32 {a:?} vs {b:?}"
+                );
+            }
+        }
     }
 }

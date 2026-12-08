@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::sync::atomic;
-use std::sync::atomic::AtomicUsize;
 
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::ErrorCode;
@@ -31,8 +29,6 @@ use databend_common_expression::type_check::common_super_type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
@@ -63,16 +59,14 @@ use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::physical_plans::physical_sort::SortStep;
+use crate::physical_plans::physical_window_partition::build_window_partition_pipeline;
+use crate::physical_plans::physical_window_partition::try_build_window_aggregates;
+use crate::physical_plans::physical_window_partition::try_build_window_rank;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::builders::SortPipelineBuilder;
-use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::pipelines::processors::transforms::FrameBound;
-use crate::pipelines::processors::transforms::SortStrategy;
 use crate::pipelines::processors::transforms::TransformWindow;
-use crate::pipelines::processors::transforms::TransformWindowPartitionBatch;
-use crate::pipelines::processors::transforms::TransformWindowPartitionCollect;
 use crate::pipelines::processors::transforms::WindowFunctionInfo;
-use crate::pipelines::processors::transforms::WindowPartitionExchange;
 use crate::pipelines::processors::transforms::WindowSortDesc;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -176,7 +170,15 @@ impl IPhysicalPlan for WindowGroup {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        // See `Window::build_pipeline2`.
+        let order_required = std::mem::take(&mut builder.window_order_required);
+        if !order_required && try_build_window_aggregates(builder, &self.input, &self.windows)? {
+            return Ok(());
+        }
+        builder.window_order_required =
+            input_order_required(&self.input, &self.windows, order_required);
         self.input.build_pipeline(builder)?;
+        builder.window_order_required = false;
 
         let mut schema = self.input.output_schema()?;
         let mut previous_order = self.windows.first().map(WindowOrder::from);
@@ -200,6 +202,24 @@ impl IPhysicalPlan for WindowGroup {
         }
         Ok(())
     }
+}
+
+/// Whether a window below `windows` must keep the order of its input: `input` does not
+/// sort, and either `windows` partition or order rows in the order they come in, or a
+/// window above reads their output in that order (`inherited`), which they keep. The
+/// optimizer leaves a window's sort out when a window below, under operators that keep
+/// row order, already sorts that way.
+fn input_order_required(input: &PhysicalPlan, windows: &[WindowSpec], inherited: bool) -> bool {
+    let reads_order = windows
+        .iter()
+        .any(|window| !window.partition_by.is_empty() || !window.order_by.is_empty());
+    // A final or routing sort step merges input that is already sorted.
+    let sorts = input.as_any().downcast_ref::<WindowPartition>().is_some()
+        || input
+            .as_any()
+            .downcast_ref::<Sort>()
+            .is_some_and(|sort| matches!(sort.step, SortStep::Single | SortStep::Partial));
+    (inherited || reads_order) && !sorts
 }
 
 #[derive(PartialEq, Eq)]
@@ -315,7 +335,22 @@ impl IPhysicalPlan for Window {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        let spec = self.spec();
+        // A window above that reads this window's output in the order of their input
+        // rules out computing it without that order, see `input_order_required`.
+        let order_required = std::mem::take(&mut builder.window_order_required);
+        if (!order_required
+            && try_build_window_aggregates(builder, &self.input, std::slice::from_ref(&spec))?)
+            || try_build_window_rank(builder, &self.input, &spec)?
+        {
+            return Ok(());
+        }
+        // A window below that this window reads the order of must keep it. Only the
+        // input of this window may take the requirement.
+        builder.window_order_required =
+            input_order_required(&self.input, std::slice::from_ref(&spec), order_required);
         self.input.build_pipeline(builder)?;
+        builder.window_order_required = false;
         let input_schema = self.input.output_schema()?;
         apply_window_transform(builder, &input_schema, &self.spec())
     }
@@ -441,49 +476,19 @@ fn apply_window_partition(
     window: &WindowSpec,
     sort_desc: Vec<SortColumnDescription>,
 ) -> Result<()> {
-    let num_processors = builder.main_pipeline.output_len();
-    let settings = builder.settings.clone();
-    let num_partitions = builder.settings.get_window_num_partitions()?;
     let partition_by = window
         .partition_by
         .iter()
         .map(|index| input_schema.index_of(&index.to_string()))
         .collect::<Result<Vec<_>>>()?;
-
-    let top_n = window_top_n(window);
-    builder.main_pipeline.add_accumulating_transformer(|| {
-        let transform = TransformWindowPartitionBatch::create(num_partitions);
-        match top_n {
-            Some((top, func)) => {
-                transform.with_top_n(partition_by.clone(), sort_desc.clone(), top, func)
-            }
-            None => transform,
-        }
-    });
-    builder.main_pipeline.exchange(
-        num_processors,
-        WindowPartitionExchange::create(partition_by.clone(), num_partitions),
-    )?;
-
-    let window_spill_settings = MemorySettings::from_window_settings(&builder.ctx)?;
-    let plan_schema = DataSchemaRefExt::create(input_schema.fields().clone());
-    let processor_id = AtomicUsize::new(0);
-    builder.main_pipeline.add_transform(|input, output| {
-        let strategy = SortStrategy::try_create(&settings, sort_desc.clone(), plan_schema.clone())?;
-        Ok(ProcessorPtr::create(Box::new(
-            TransformWindowPartitionCollect::new(
-                builder.ctx.clone(),
-                input,
-                output,
-                &settings,
-                processor_id.fetch_add(1, atomic::Ordering::AcqRel),
-                num_processors,
-                num_partitions,
-                window_spill_settings.clone(),
-                strategy,
-            )?,
-        )))
-    })
+    build_window_partition_pipeline(
+        builder,
+        DataSchemaRefExt::create(input_schema.fields().clone()),
+        partition_by,
+        sort_desc,
+        window_top_n(window),
+        None,
+    )
 }
 
 fn window_top_n(window: &WindowSpec) -> Option<(usize, WindowPartitionTopNFunc)> {

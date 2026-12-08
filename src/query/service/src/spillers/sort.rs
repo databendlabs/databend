@@ -53,10 +53,20 @@ struct SortStorage {
 
 impl SortSpillerImpl {
     pub fn new(ctx: Arc<QueryContext>) -> Result<Self> {
+        let memory_settings = MemorySettings::from_sort_settings(&ctx)?;
+        Self::with_memory_settings(ctx, memory_settings)
+    }
+
+    /// A spiller that decides when to spill by `memory_settings` instead of the sort
+    /// settings, for an operator that sorts under its own settings.
+    pub fn with_memory_settings(
+        ctx: Arc<QueryContext>,
+        memory_settings: MemorySettings,
+    ) -> Result<Self> {
         let settings = ctx.get_settings();
         let data_operator = DataOperator::instance();
         Ok(Self(Arc::new(SortStorage {
-            memory_settings: MemorySettings::from_sort_settings(&ctx)?,
+            memory_settings,
             use_parquet: settings.get_spilling_file_format()?.is_parquet(),
             writer_pool_bytes: settings
                 .get_spill_writer_memory_pool_size_mb()?
