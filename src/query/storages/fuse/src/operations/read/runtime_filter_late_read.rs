@@ -29,7 +29,9 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::EvaluateOptions;
 use databend_common_expression::Evaluator;
-use databend_common_expression::FilterExecutor;
+use databend_common_expression::Expr;
+use databend_common_expression::FieldIndex;
+use databend_common_expression::FilterHelpers;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::types::Bitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -222,7 +224,7 @@ pub struct LateRfPlan {
     rf_field_levels: FieldLevelsCache,
     exact_filters: Vec<BloomRuntimeFilterRef>,
     bloom_filters: Vec<BloomRuntimeFilterRef>,
-    inlist_filters: Vec<FilterExecutor>,
+    inlist_filters: Vec<Expr<FieldIndex>>,
     has_prewhere: bool,
     func_ctx: FunctionContext,
 }
@@ -282,8 +284,11 @@ impl LateRfPlan {
             let has_active_bloom = !covered_bloom_ids.contains(&entry.id)
                 && entry.bloom.is_some()
                 && !entry.stats.bloom_disabled();
-            let has_inlist = entry.inlist.is_some();
-            if !has_active_exact && !has_active_bloom && !has_inlist {
+            // Only include InList in two-phase late-column reads when selective Bloom filtering
+            // is active for this entry; non-selective joins (where Bloom/Exact were skipped by
+            // selectivity threshold) should stay single-pass, and covered Exact filters are already 0%-FPP.
+            let has_inlist = has_active_bloom && !has_active_exact && entry.inlist.is_some();
+            if !has_active_exact && !has_active_bloom {
                 continue;
             }
 
@@ -304,7 +309,7 @@ impl LateRfPlan {
                     }
                 }
             }
-            if let Some(inlist) = &entry.inlist {
+            if has_inlist && let Some(inlist) = &entry.inlist {
                 for name in inlist.column_refs().into_keys() {
                     if !refs.contains(&name) {
                         refs.push(name);
@@ -363,7 +368,6 @@ impl LateRfPlan {
         }
 
         let rf_schema = rf_reader.data_schema();
-        let max_block_size = (ctx.get_settings().get_max_block_size()? as usize).max(1);
         let mut exact_filters = Vec::new();
         let mut bloom_filters = Vec::new();
         let mut inlist_filters = Vec::new();
@@ -405,19 +409,14 @@ impl LateRfPlan {
                     sample_rows: RuntimeFilterStats::bloom_sample_rows(entry.build_rows),
                 });
             }
-            if let Some(inlist) = &entry.inlist
+            if has_active_bloom
+                && !has_active_exact
+                && let Some(inlist) = &entry.inlist
                 && let Ok(projected) = inlist
                     .clone()
                     .project_column_ref(|name| rf_schema.index_of(name))
             {
-                inlist_filters.push(FilterExecutor::new(
-                    projected,
-                    func_ctx.clone(),
-                    max_block_size,
-                    None,
-                    &BUILTIN_FUNCTIONS,
-                    false,
-                ));
+                inlist_filters.push(projected);
             }
         }
 
@@ -606,13 +605,22 @@ impl LateRfPlan {
             bloom_start.elapsed().as_nanos() as usize,
         );
 
-        // 2. Evaluate InList runtime filters (if any rows still survive).
+        // 3. Evaluate InList runtime filters (if any rows still survive).
         if !selection
             .as_ref()
             .is_some_and(|b| b.null_count() == b.len())
         {
-            for inlist in &mut self.inlist_filters {
-                let bitmap: Bitmap = inlist.select_to_bitmap(&rf_block)?.into();
+            for inlist in &self.inlist_filters {
+                let predicate = evaluator
+                    .partial_run(inlist, None, &mut EvaluateOptions::default(), false)
+                    .map_err(|err| Evaluator::map_err(err, inlist))?;
+                let predicate = match predicate {
+                    databend_common_expression::Value::Column(
+                        databend_common_expression::Column::Null { .. },
+                    ) => databend_common_expression::Value::Scalar(false),
+                    other => FilterHelpers::decode_predicate(other),
+                };
+                let bitmap: Bitmap = FilterHelpers::filter_to_bitmap(predicate, num_rows).into();
                 selection = Some(match selection {
                     Some(acc) => &acc & &bitmap,
                     None => bitmap,

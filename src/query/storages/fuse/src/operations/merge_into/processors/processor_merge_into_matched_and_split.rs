@@ -259,6 +259,7 @@ impl MatchedSplitProcessor {
             }
 
             if !enable_update_column_only {
+                let mut has_update = false;
                 for item in matched.iter() {
                     // delete
                     if item.1.is_none() {
@@ -273,6 +274,7 @@ impl MatchedSplitProcessor {
                             ),
                         }))
                     } else {
+                        has_update = true;
                         let update_lists = item.1.as_ref().unwrap();
                         let filter = item
                             .0
@@ -291,9 +293,11 @@ impl MatchedSplitProcessor {
                     }
                 }
 
-                for &field_index in &output_field_indices {
-                    update_projections
-                        .push(*field_index_of_input_schema.get(&field_index).unwrap());
+                if has_update {
+                    for &field_index in &output_field_indices {
+                        update_projections
+                            .push(*field_index_of_input_schema.get(&field_index).unwrap());
+                    }
                 }
             }
         }

@@ -90,7 +90,7 @@ pub struct DeserializeDataTransform {
     /// The block whose batches are being output, see [`ReadState::start_batches`].
     pending: Option<PendingBlock>,
     /// Reusable Parquet field-levels cache for decoding `remain_cols` in the two-phase RF path.
-    late_rf_remain_field_levels: Option<FieldLevelsCache>,
+    late_rf_remain_field_levels: Option<(Arc<BlockReader>, FieldLevelsCache)>,
     prewhere_selectivity_threshold: u64,
 }
 
@@ -208,9 +208,15 @@ impl DeserializeDataTransform {
                 remain_reader,
             }) => {
                 let remain_chunks = read_res.data.columns_chunks()?;
-                let field_levels = self
+                if self
                     .late_rf_remain_field_levels
-                    .get_or_insert_with(|| remain_reader.field_levels_cache());
+                    .as_ref()
+                    .is_none_or(|(reader, _)| !Arc::ptr_eq(reader, &remain_reader))
+                {
+                    self.late_rf_remain_field_levels =
+                        Some((remain_reader.clone(), remain_reader.field_levels_cache()));
+                }
+                let (_, field_levels) = self.late_rf_remain_field_levels.as_mut().unwrap();
                 let mut remain_scan_bytes = 0usize;
                 let remain_block = deserialize_selected(
                     &remain_reader,

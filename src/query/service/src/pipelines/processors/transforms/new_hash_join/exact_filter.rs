@@ -348,24 +348,24 @@ mod tests {
 
     #[test]
     fn test_exact_filter_composite_key_and_nulls() {
-        // Build tuples: (100, "MLA"), (200, "MLB"), (300, "MLM").
+        // Build tuples: (100, "US1"), (200, "EU1"), (300, "AP1").
         let state =
-            build_composite_serializer_state(vec![100, 200, 300], vec!["MLA", "MLB", "MLM"]);
+            build_composite_serializer_state(vec![100, 200, 300], vec!["US1", "EU1", "AP1"]);
         let filter = HashJoinExactKeyFilter::new(state, vec![false, false]);
 
         // Probe:
-        // 0: (100, "MLA") -> TRUE (exact pair match)
-        // 1: (100, "MLB") -> FALSE (cross-product mismatch! Per-column Bloom would FP!)
+        // 0: (100, "US1") -> TRUE (exact pair match)
+        // 1: (100, "EU1") -> FALSE (cross-product mismatch! Per-column Bloom would FP!)
         // 2: (200, NULL)  -> FALSE (NULL != anything in SQL equijoin)
-        // 3: (NULL, "MLM") -> FALSE
-        // 4: (300, "MLM") -> TRUE
-        // 5: (999, "MLA") -> FALSE
+        // 3: (NULL, "AP1") -> FALSE
+        // 4: (300, "AP1") -> TRUE
+        // 5: (999, "US1") -> FALSE
         let probe_ids = Column::Nullable(Box::new(NullableColumn::new(
             Int64Type::from_data(vec![100, 100, 200, 300, 300, 999]),
             Bitmap::from([true, true, true, false, true, true]),
         )));
         let probe_sites = Column::Nullable(Box::new(NullableColumn::new(
-            StringType::from_data(vec!["MLA", "MLB", "MLB", "MLM", "MLM", "MLA"]),
+            StringType::from_data(vec!["US1", "EU1", "EU1", "AP1", "AP1", "US1"]),
             Bitmap::from([true, true, false, true, true, true]),
         )));
 
@@ -387,7 +387,7 @@ mod tests {
 
     #[test]
     fn test_collect_exact_filter_targets_composite() {
-        let state = build_composite_serializer_state(vec![1], vec!["MLA"]);
+        let state = build_composite_serializer_state(vec![1], vec!["US1"]);
         let exact_filter: Arc<dyn ExactKeyFilter> =
             Arc::new(HashJoinExactKeyFilter::new(state, vec![false, false]));
 

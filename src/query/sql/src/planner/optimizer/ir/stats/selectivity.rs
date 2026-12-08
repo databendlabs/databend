@@ -366,11 +366,12 @@ impl SelectivityEstimator {
         }
 
         let mut estimated_cardinality = input_cardinality * selectivity;
-        // Prevent strictly positive selectivities on non-empty inputs from underflowing below
-        // 1 row (which formats as 0.00 and can mislead join ordering / broadcast selection).
-        // Keep exact fractional estimates for tiny inputs using DEFAULT_SELECTIVITY or higher.
-        let floor_to_one =
-            input_cardinality >= 1.0 && selectivity > 0.0 && selectivity < DEFAULT_SELECTIVITY;
+        // Prevent ultra-selective predicates or extreme underflow (< 0.005, which formats as 0.00)
+        // on non-empty inputs from collapsing to 0 rows and misleading join ordering / broadcast
+        // selection, while preserving exact fractional estimates on small-table single filters.
+        let floor_to_one = input_cardinality >= 1.0
+            && selectivity > 0.0
+            && (selectivity < 1e-4 || estimated_cardinality < 0.005);
         if floor_to_one && estimated_cardinality < 1.0 {
             estimated_cardinality = 1.0;
         }

@@ -86,6 +86,13 @@ pub async fn build_runtime_filter_infos_with_exact(
     let total_build_rows = packet.build_rows;
     let mut filters: HashMap<usize, RuntimeFilterInfo> = HashMap::new();
     let mut attached_exact_scans = std::collections::HashSet::new();
+    exact_targets.retain(|_, target| {
+        runtime_filter_descs
+            .get(&target.anchor_filter_id)
+            .is_some_and(|desc| {
+                should_enable_runtime_filter(desc, total_build_rows, selectivity_threshold)
+            })
+    });
 
     if let Some(packets) = packet.packets {
         // Iterate over all runtime filter packets
