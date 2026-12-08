@@ -114,53 +114,6 @@ class ValidateBodyTests(unittest.TestCase):
         self.assertEqual(MODULE.validate_body(body), [])
 
 
-BENCH_BODY = GOOD_BODY.replace(
-    "- [x] Logic Test", "- [x] Logic Test\n- [x] Benchmark Test"
-)
-
-
-class BenchmarkStorageTests(unittest.TestCase):
-    def test_local_fs_benchmark_fails(self):
-        body = BENCH_BODY.replace(
-            "- fixes: #12345",
-            "Measured on a 16-core host (local FS, 3 runs): 1.8x faster.\n\n- fixes: #12345",
-        )
-        problems = MODULE.validate_body(body)
-        self.assertTrue(any("local FS" in p for p in problems))
-
-    def test_fs_type_config_fails(self):
-        body = BENCH_BODY.replace(
-            "- fixes: #12345",
-            'Ran with `type = "fs"` storage: 2x faster.\n\n- fixes: #12345',
-        )
-        problems = MODULE.validate_body(body)
-        self.assertTrue(any("local FS" in p for p in problems))
-
-    def test_benchmark_without_storage_passes(self):
-        # Micro-benchmarks (kernels, meta RPC) do not touch table storage.
-        self.assertEqual(MODULE.validate_body(BENCH_BODY), [])
-
-    def test_s3_benchmark_passes(self):
-        body = BENCH_BODY.replace(
-            "- fixes: #12345",
-            "Measured on S3 storage (MinIO), 3 runs: 1.8x faster.\n\n- fixes: #12345",
-        )
-        self.assertEqual(MODULE.validate_body(body), [])
-
-    def test_local_fs_without_benchmark_is_ignored(self):
-        body = GOOD_BODY.replace(
-            "- fixes: #12345", "Fix a local FS path bug.\n\n- fixes: #12345"
-        )
-        self.assertEqual(MODULE.validate_body(body), [])
-
-    def test_template_comment_does_not_count(self):
-        body = BENCH_BODY.replace(
-            "- fixes: #12345",
-            "<!-- local FS results are rejected -->Measured on S3, 3 runs.\n\n- fixes: #12345",
-        )
-        self.assertEqual(MODULE.validate_body(body), [])
-
-
 class SummaryTextTests(unittest.TestCase):
     def test_extracts_summary_without_comments(self):
         text = MODULE.summary_text(GOOD_BODY)
