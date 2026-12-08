@@ -129,7 +129,7 @@ fn test_agg_hashtable() {
             .unwrap();
 
         let mut flush_state = PayloadFlushState::default();
-        let _ = hashtable.combine_payloads(&hashtable2.payload, &mut flush_state);
+        let _ = hashtable.combine_payloads(hashtable2.payload(), &mut flush_state);
 
         let block = merge_result_block(hashtable, aggrs.len());
 
@@ -427,7 +427,7 @@ fn test_agg_hashtable_combine_rows() {
             .unwrap();
         assert!(stats.windows > 0 && partial.partial_restarted());
         final_table
-            .combine_payloads(&partial.payload, &mut flush_state)
+            .combine_payloads(partial.payload(), &mut flush_state)
             .unwrap();
     }
 
@@ -528,7 +528,7 @@ fn test_agg_hashtable_partial_dictionary_codes() {
             }
             assert_eq!(windows > 0, ndv > 100 && !take_between, "{ndv} {nullable}");
             final_table
-                .combine_payloads(&partial.payload, &mut flush_state)
+                .combine_payloads(partial.payload(), &mut flush_state)
                 .unwrap();
             let plain = vec![BlockEntry::from(column.decode_owned())];
             assert_block_value_sort_eq(
@@ -695,12 +695,12 @@ fn test_payload_flush_all_with_reused_state() {
             )
             .unwrap();
 
-        assert_eq!(hashtable.payload.partition_count(), 1 << radix_bits);
+        assert_eq!(hashtable.payload().partition_count(), 1 << radix_bits);
 
         let mut shared_state = PayloadFlushState::default();
         let mut total_rows = 0;
         let mut empty_payloads = 0;
-        for (_, payload) in hashtable.payload.into_bucket_payloads() {
+        for (_, payload) in hashtable.into_partitioned_payload().into_bucket_payloads() {
             let expected = payload.aggregate_flush_all().unwrap();
             let actual = payload
                 .aggregate_flush_all_with_state(&mut shared_state)

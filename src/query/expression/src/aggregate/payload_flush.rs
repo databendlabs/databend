@@ -227,7 +227,7 @@ impl Payload {
         DataBlock::concat(&blocks)
     }
 
-    fn aggregate_flush(&self, state: &mut PayloadFlushState) -> Result<Option<DataBlock>> {
+    pub fn aggregate_flush(&self, state: &mut PayloadFlushState) -> Result<Option<DataBlock>> {
         if !self.flush(state) {
             return Ok(None);
         }

@@ -188,6 +188,10 @@ impl HashIndex {
         with_index!(self, index => index.capacity())
     }
 
+    pub fn allocated_bytes(&self) -> usize {
+        with_index!(self, index => index.allocated_bytes())
+    }
+
     pub fn count(&self) -> usize {
         with_index!(self, index => index.count)
     }
@@ -239,6 +243,17 @@ impl HashIndex {
         adapter: &mut dyn TableAdapter,
     ) -> usize {
         with_index!(self, index => index.probe_and_create(state, row_count, adapter))
+    }
+
+    /// Like `probe_and_create`, when the caller has already filled `state.no_match_vector[..row_count]`
+    /// with the row indices to probe.
+    pub fn probe_and_create_preset(
+        &mut self,
+        state: &mut ProbeState,
+        row_count: usize,
+        adapter: &mut dyn TableAdapter,
+    ) -> usize {
+        with_index!(self, index => index.probe_and_create_preset(state, row_count, adapter))
     }
 }
 
@@ -437,6 +452,32 @@ impl<I: ChunkIds> RowIdIndex<I> {
             *row = i.into();
             state.slots[i] = self.first_slot(state.group_hashes[i]);
         }
+        self.probe_and_create_initialized(state, row_count, adapter)
+    }
+
+    fn probe_and_create_preset(
+        &mut self,
+        state: &mut ProbeState,
+        row_count: usize,
+        adapter: &mut dyn TableAdapter,
+    ) -> usize {
+        if row_count == 0 {
+            return 0;
+        }
+        assert!(!self.chunks.is_empty(), "probe of an empty hash index");
+        for &row in &state.no_match_vector[..row_count] {
+            state.slots[row] = self.first_slot(state.group_hashes[row]);
+        }
+        self.probe_and_create_initialized(state, row_count, adapter)
+    }
+
+    #[inline(always)]
+    fn probe_and_create_initialized(
+        &mut self,
+        state: &mut ProbeState,
+        row_count: usize,
+        adapter: &mut dyn TableAdapter,
+    ) -> usize {
         // Each row starts at a random chunk: once the index is out of the caches, fetch the
         // chunks of the rows ahead while probing the current one. Rows that mismatch go on in
         // the chunk they reached, so only the first round prefetches.

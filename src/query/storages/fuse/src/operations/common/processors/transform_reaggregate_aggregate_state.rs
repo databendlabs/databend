@@ -164,7 +164,7 @@ impl Transform for TransformReaggregateAggregateStateBlock {
             block.num_rows(),
         )?;
         hashtable
-            .payload
+            .payload()
             .aggregate_flush_all()?
             .add_meta(block.take_meta())
     }
@@ -239,7 +239,7 @@ mod tests {
             (&[]).into(),
             values.len(),
         )?;
-        hashtable.payload.aggregate_flush_all()
+        hashtable.payload().aggregate_flush_all()
     }
 
     #[test]

@@ -1,0 +1,226 @@
+# Memory pressure spills only the buckets of the final aggregate that it takes, the largest
+# first. A spilled bucket aggregates in memory again once the pressure is gone: at the end its
+# groups in memory are spilled too and merge with their spilled states, while the buckets that
+# never spilled are output from memory. Each group must be output once, with all its rows.
+#
+# All queries run with the default multi-threaded execution (no max_threads override).
+
+statement ok
+SET max_block_size = 65536;
+
+statement ok
+SET query_out_of_memory_behavior = 'spilling';
+
+# 1. On-demand partial-bucket spill to files: 1,000,000 groups, first 250,000 occur twice
+#    after all 1,000,000 groups so repeated keys hit buckets that already spilled.
+statement ok
+SET max_block_bytes = 1024 * 1024;
+
+statement ok
+SET max_query_memory_usage = 72 * 1024 * 1024;
+
+query IIII
+SELECT count(), count(DISTINCT k), sum(c),
+       count_if(c != if(k < 250000, 2, 1)
+                OR s != 2 * k + if(k < 250000, 1000000, -k)
+                OR lo != k OR hi != k + if(k < 250000, 1000000, 0))
+FROM (
+    SELECT number % 1000000 AS k, count() AS c, sum(number) AS s,
+           min(number) AS lo, max(number) AS hi
+    FROM numbers(1250000)
+    GROUP BY k
+);
+----
+1000000 1000000 1250000 0
+
+# 2. String keys and heap-owning states (count DISTINCT): spilling a bucket frees its arena
+#    and aggregate states cleanly.
+statement ok
+SET max_query_memory_usage = 96 * 1024 * 1024;
+
+query III
+SELECT count(), sum(c), count_if(c != if(lo < 250000, 2, 1) OR d != c OR lo != k::UInt64)
+FROM (
+    SELECT (number % 1000000)::String AS k, count() AS c,
+           count(DISTINCT number) AS d, min(number) AS lo
+    FROM numbers(1250000)
+    GROUP BY k
+);
+----
+1000000 1250000 0
+
+# 3. Large spill blocks: spilled buckets stay in the spiller pending buffers and merge after
+#    resident buckets without writing files.
+statement ok
+SET max_block_bytes = 50 * 1024 * 1024;
+
+statement ok
+SET max_query_memory_usage = 72 * 1024 * 1024;
+
+query IIII
+SELECT count(), count(DISTINCT k), sum(c),
+       count_if(c != if(k < 250000, 2, 1)
+                OR s != 2 * k + if(k < 250000, 1000000, -k)
+                OR lo != k OR hi != k + if(k < 250000, 1000000, 0))
+FROM (
+    SELECT number % 1000000 AS k, count() AS c, sum(number) AS s,
+           min(number) AS lo, max(number) AS hi
+    FROM numbers(1250000)
+    GROUP BY k
+);
+----
+1000000 1000000 1250000 0
+
+# 4. Lower memory limit with 4 passes per group: buckets spill during input and again during
+#    recursive restoration at the next depth.
+statement ok
+SET max_block_bytes = 1024 * 1024;
+
+statement ok
+SET max_query_memory_usage = 32 * 1024 * 1024;
+
+query III
+SELECT count(), sum(c),
+       count_if(c != 4 OR s != 4 * k + 6 * 1000000 OR lo != k OR hi != k + 3 * 1000000)
+FROM (
+    SELECT number % 1000000 AS k, count() AS c, sum(number) AS s,
+           min(number) AS lo, max(number) AS hi
+    FROM numbers(4000000)
+    GROUP BY k
+);
+----
+1000000 4000000 0
+
+statement ok
+UNSET max_query_memory_usage;
+
+# 5. Deterministic full-bucket spill under persistent pressure (force_aggregate_data_spill = 1)
+#    with small spill blocks (multi-file streaming restore_reader), multi-column nullable group
+#    keys (including NULL in the first key column), and vectorized serialized state merge for
+#    Nullable fixed-width / String min/max/any_value, count, sum, *_if, and arg_min across all
+#    four NULL transition combinations (NULL+NULL, NULL+val, val+NULL, val+val).
+statement ok
+SET force_aggregate_data_spill = 1;
+
+statement ok
+SET max_block_bytes = 1024 * 1024;
+
+query III
+SELECT count(), sum(c),
+       count_if(
+           c IS DISTINCT FROM 2
+           OR cnt_i IS DISTINCT FROM if(k0 % 4 = 0, 0, if(k0 % 4 = 3, 2, 1))
+           OR (k0 % 4 = 0 AND (sum_i IS NOT NULL OR min_i IS NOT NULL OR max_i IS NOT NULL OR any_i IS NOT NULL
+                               OR min_s IS NOT NULL OR max_s IS NOT NULL OR any_s IS NOT NULL OR amin_s IS NOT NULL))
+           OR (k0 % 4 = 1 AND (sum_i IS DISTINCT FROM (10 * k0 + 1)::Int64
+                               OR min_i IS DISTINCT FROM (10 * k0 + 1)::Int64
+                               OR max_i IS DISTINCT FROM (10 * k0 + 1)::Int64
+                               OR any_i IS DISTINCT FROM (10 * k0 + 1)::Int64
+                               OR min_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_1')
+                               OR max_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_1')
+                               OR any_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_1')
+                               OR amin_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_1')))
+           OR (k0 % 4 = 2 AND (sum_i IS DISTINCT FROM (10 * k0)::Int64
+                               OR min_i IS DISTINCT FROM (10 * k0)::Int64
+                               OR max_i IS DISTINCT FROM (10 * k0)::Int64
+                               OR any_i IS DISTINCT FROM (10 * k0)::Int64
+                               OR min_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_0')
+                               OR max_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_0')
+                               OR any_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_0')
+                               OR amin_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_0')))
+           OR (k0 % 4 = 3 AND (sum_i IS DISTINCT FROM (20 * k0 + 1)::Int64
+                               OR min_i IS DISTINCT FROM (10 * k0)::Int64
+                               OR max_i IS DISTINCT FROM (10 * k0 + 1)::Int64
+                               OR any_i IS NULL OR any_i NOT IN ((10 * k0)::Int64, (10 * k0 + 1)::Int64)
+                               OR min_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_0')
+                               OR max_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_1')
+                               OR any_s IS NULL OR any_s NOT IN (concat('v_', lpad(k0::String, 6, '0'), '_0'), concat('v_', lpad(k0::String, 6, '0'), '_1'))
+                               OR amin_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_0')))
+           OR cnt_if IS DISTINCT FROM 1
+           OR (k0 % 4 IN (0, 2) AND (sum_if_i IS NOT NULL OR min_if_s IS NOT NULL))
+           OR (k0 % 4 IN (1, 3) AND (sum_if_i IS DISTINCT FROM (10 * k0 + 1)::Int64
+                                     OR min_if_s IS DISTINCT FROM concat('v_', lpad(k0::String, 6, '0'), '_1')))
+           OR (k0 = 0 AND (k_num IS NOT NULL OR k_str IS NOT NULL OR k_mod IS NOT NULL))
+           OR (k0 != 0 AND k_num IS DISTINCT FROM k0)
+       )
+FROM (
+    SELECT
+        coalesce(k_num, 0) AS k0,
+        k_num,
+        k_str,
+        k_mod,
+        count() AS c,
+        count(val_i) AS cnt_i,
+        sum(val_i) AS sum_i,
+        min(val_i) AS min_i,
+        max(val_i) AS max_i,
+        any_value(val_i) AS any_i,
+        min(val_s) AS min_s,
+        max(val_s) AS max_s,
+        any_value(val_s) AS any_s,
+        arg_min(val_s, val_i) AS amin_s,
+        count_if(pass = 1) AS cnt_if,
+        sum_if(val_i, pass = 1) AS sum_if_i,
+        min_if(val_s, pass = 1) AS min_if_s
+    FROM (
+        SELECT
+            if(k = 0, NULL, k) AS k_num,
+            if(k % 5 = 0, NULL, concat('key_', k::String)) AS k_str,
+            if(k % 3 = 0, NULL, k % 7) AS k_mod,
+            pass,
+            val_i,
+            if(val_i IS NULL, NULL, concat('v_', lpad(k::String, 6, '0'), '_', pass::String)) AS val_s
+        FROM (
+            SELECT
+                k,
+                pass,
+                if(k % 4 = 0 OR (k % 4 = 1 AND pass = 0) OR (k % 4 = 2 AND pass = 1),
+                   NULL,
+                   (k * 10 + pass)::Int64) AS val_i
+            FROM (
+                SELECT number % 200000 AS k, intdiv(number, 200000) AS pass
+                FROM numbers(400000)
+            )
+        )
+    )
+    GROUP BY k_num, k_str, k_mod
+);
+----
+200000 400000 0
+
+# 6. Pure GROUP BY (no aggregate functions) with composite nullable keys under forced spill.
+query III
+SELECT count(), count(k_num), count(k_str)
+FROM (
+    SELECT
+        if(number % 400000 = 0, NULL, number % 400000) AS k_num,
+        if(number % 5 = 0, NULL, concat('distinct_group_key_', lpad((number % 400000)::String, 12, '0'))) AS k_str
+    FROM numbers(800000)
+    GROUP BY k_num, k_str
+);
+----
+400000 399999 320000
+
+# 7. Empty input boundary under forced spill.
+query I
+SELECT count()
+FROM (
+    SELECT number % 10 AS k, count() AS c, min(number::String) AS s
+    FROM numbers(10)
+    WHERE number > 100
+    GROUP BY k
+);
+----
+0
+
+statement ok
+UNSET force_aggregate_data_spill;
+
+statement ok
+UNSET max_block_bytes;
+
+statement ok
+UNSET query_out_of_memory_behavior;
+
+statement ok
+UNSET max_block_size;

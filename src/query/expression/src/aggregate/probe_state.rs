@@ -81,14 +81,11 @@ impl ProbeState {
     }
 
     pub(super) fn reset_partitions(&mut self, partition_count: usize) {
-        if partition_count > self.partition_entries.capacity() {
+        if self.partition_entries.len() < partition_count {
             self.partition_entries
-                .reserve(partition_count - self.partition_entries.capacity());
+                .resize_with(partition_count, || (0, [RowID::default(); BATCH_SIZE]));
         }
-        unsafe {
-            self.partition_entries.set_len(partition_count);
-        }
-        for (count, _) in &mut self.partition_entries {
+        for (count, _) in &mut self.partition_entries[..partition_count] {
             *count = 0;
         }
     }

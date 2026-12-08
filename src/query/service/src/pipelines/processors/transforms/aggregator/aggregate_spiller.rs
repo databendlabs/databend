@@ -14,13 +14,10 @@
 
 use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
 
 use databend_base::uniq_id::GlobalUniq;
 use databend_common_base::base::ProgressValues;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::BlockPartitionStream;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline_transforms::traits::Location;
@@ -30,7 +27,6 @@ use log::debug;
 use log::info;
 use parquet::file::metadata::RowGroupMetaData;
 
-use crate::pipelines::processors::transforms::aggregator::SerializedPayload;
 use crate::pipelines::processors::transforms::aggregator::SpilledPayload;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
@@ -40,17 +36,30 @@ use crate::spillers::Layout;
 use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
+use crate::spillers::SpillsDataReader;
 use crate::spillers::SpillsDataWriter;
 
 const BYTES_PER_MIB: usize = 1024 * 1024;
+/// Maximum pending small blocks buffered per bucket before opening a file writer, bounding
+/// per-DataBlock struct and column allocation overhead for tiny blocks.
+const MAX_PENDING_BLOCKS_PER_BUCKET: usize = 512;
+/// Rotate a bucket's Parquet file well before Parquet's `i16` row-group ordinal limit (32,768).
+const MAX_ROW_GROUPS_PER_FILE: usize = 4096;
 
 struct PayloadWriter {
     path: String,
     writer: SpillsDataWriter,
+    buffered_bytes: usize,
+    row_groups: usize,
+    target_row_group_bytes: usize,
 }
 
 impl PayloadWriter {
-    fn try_create(prefix: &str, writer_pool_bytes: usize) -> Result<Self> {
+    fn try_create(
+        prefix: &str,
+        writer_pool_bytes: usize,
+        target_row_group_bytes: usize,
+    ) -> Result<Self> {
         let data_operator = DataOperator::instance();
         let target = SpillTarget::from_storage_params(data_operator.spill_params());
         let operator = data_operator.spill_operator();
@@ -62,189 +71,67 @@ impl PayloadWriter {
         Ok(PayloadWriter {
             path: file_path,
             writer: spills_data_writer,
+            buffered_bytes: 0,
+            row_groups: 0,
+            target_row_group_bytes,
         })
     }
 
-    fn write_block(&mut self, block: DataBlock) -> Result<()> {
+    fn write_batch(&mut self, block: DataBlock) -> Result<()> {
         if block.is_empty() {
             return Ok(());
         }
 
+        let bytes = block.memory_size();
         self.writer.write(block)?;
-        self.writer.flush()
+        self.buffered_bytes += bytes;
+        if self.buffered_bytes >= self.target_row_group_bytes {
+            self.flush_row_group()?;
+        }
+        Ok(())
     }
 
-    fn close(self) -> Result<(String, usize, Vec<RowGroupMetaData>)> {
-        let (bytes_written, row_groups) = self.writer.close()?;
-        Ok((self.path, bytes_written, row_groups))
+    fn flush_row_group(&mut self) -> Result<()> {
+        if self.buffered_bytes == 0 {
+            return Ok(());
+        }
+        self.row_groups = self.writer.flush_row_groups()?;
+        self.buffered_bytes = 0;
+        Ok(())
     }
 }
 
 #[derive(Default)]
-struct WriteStats {
-    rows: usize,
-    bytes: usize,
-}
-
-impl WriteStats {
-    fn add_rows(&mut self, rows: usize) {
-        self.rows += rows;
-    }
-
-    fn add_bytes(&mut self, bytes: usize) {
-        self.bytes += bytes;
-    }
-
-    fn take(&mut self) -> Self {
-        mem::take(self)
-    }
-}
-
-struct AggregatePayloadWriters {
-    spill_prefix: String,
-    partition_count: usize,
-    writer_pool_bytes: usize,
-    writers: Vec<Option<PayloadWriter>>,
-    write_stats: WriteStats,
-    ctx: Arc<QueryContext>,
-}
-
-impl AggregatePayloadWriters {
-    pub fn create(
-        prefix: &str,
-        partition_count: usize,
-        writer_pool_bytes: usize,
-        ctx: Arc<QueryContext>,
-    ) -> Self {
-        AggregatePayloadWriters {
-            spill_prefix: prefix.to_string(),
-            partition_count,
-            writer_pool_bytes,
-            writers: Self::empty_writers(partition_count),
-            write_stats: WriteStats::default(),
-            ctx,
-        }
-    }
-
-    fn empty_writers(partition_count: usize) -> Vec<Option<PayloadWriter>> {
-        std::iter::repeat_with(|| None)
-            .take(partition_count)
-            .collect::<Vec<_>>()
-    }
-
-    fn ensure_writer(&mut self, bucket: usize) -> Result<&mut PayloadWriter> {
-        if self.writers[bucket].is_none() {
-            self.writers[bucket] = Some(PayloadWriter::try_create(
-                &self.spill_prefix,
-                self.writer_pool_bytes,
-            )?);
-        }
-
-        Ok(self.writers[bucket].as_mut().unwrap())
-    }
-
-    pub fn write_ready_blocks(&mut self, ready_blocks: Vec<(usize, DataBlock)>) -> Result<()> {
-        if ready_blocks.is_empty() {
-            return Ok(());
-        }
-
-        for (bucket, block) in ready_blocks {
-            if block.is_empty() {
-                continue;
-            }
-
-            self.ensure_writer(bucket)?.write_block(block)?;
-        }
-
-        Ok(())
-    }
-
-    pub fn finalize(&mut self) -> Result<Vec<SpilledPayload>> {
-        let writers = mem::replace(&mut self.writers, Self::empty_writers(self.partition_count));
-
-        if writers.iter().all(|writer| writer.is_none()) {
-            return Ok(Vec::new());
-        }
-
-        let mut spilled_payloads = Vec::new();
-        for (partition_id, writer) in writers.into_iter().enumerate() {
-            let Some(writer) = writer else {
-                continue;
-            };
-
-            let (path, written_size, row_groups) = writer.close()?;
-
-            if written_size != 0 {
-                info!(
-                    "Write aggregate spill finished: (bucket: {}, location: {}, bytes: {}, rows: {}, batch_count: {})",
-                    partition_id,
-                    path,
-                    written_size,
-                    row_groups.iter().map(|rg| rg.num_rows()).sum::<i64>(),
-                    row_groups.len()
-                );
-            }
-
-            self.ctx.add_spill_file(
-                Location::Remote(path.clone()),
-                Layout::Aggregate,
-                written_size,
-            );
-
-            if row_groups.is_empty() {
-                continue;
-            }
-
-            if written_size > 0 {
-                self.write_stats.add_bytes(written_size);
-            }
-
-            for row_group in row_groups {
-                self.write_stats.add_rows(row_group.num_rows() as usize);
-                spilled_payloads.push(SpilledPayload {
-                    bucket: partition_id as isize,
-                    location: path.clone(),
-                    row_group,
-                });
-            }
-        }
-
-        let stats = self.write_stats.take();
-        flush_write_profile(&self.ctx, stats);
-
-        Ok(spilled_payloads)
-    }
+struct SpillBucket {
+    /// Small blocks buffered before a file writer is opened, avoiding the full-column scatter
+    /// copy of `BlockPartitionStream` since callers already route by bucket.
+    pending: Vec<DataBlock>,
+    pending_bytes: usize,
+    writer: Option<PayloadWriter>,
 }
 
 pub struct AggregateSpiller {
+    ctx: Arc<QueryContext>,
+    spill_prefix: String,
+    writer_pool_bytes: usize,
     read_setting: ReadSettings,
-    /// Buffers the spilled blocks of each partition up to the size of the blocks written.
-    partition_stream: BlockPartitionStream,
     data_schema: DataSchemaRef,
-    payload_writers: AggregatePayloadWriters,
+    max_block_bytes: usize,
+    buckets: Vec<SpillBucket>,
+    /// Payloads from files closed during rotation or `spill_finish`.
+    completed_payloads: Vec<SpilledPayload>,
+    spilled_rows: usize,
+    spilled_bytes: usize,
 }
 
 impl AggregateSpiller {
-    /// Take buffered states only if this round has not written any blocks. Once
-    /// a writer exists, the tails must stay with the spilled states for merging.
-    pub(super) fn take_pending_if_unspilled(&mut self) -> Option<Vec<(usize, DataBlock)>> {
-        if self.payload_writers.writers.iter().any(Option::is_some) {
-            return None;
-        }
-        Some(self.take_pending())
-    }
-
-    /// A spiller writing blocks of up to `max_block_rows` rows (0: no limit) and
-    /// `max_block_bytes` bytes, per partition of `partition_count`.
+    /// A spiller writing blocks of up to `max_block_bytes` bytes per partition of `partition_count`.
     pub fn try_create(
         ctx: Arc<QueryContext>,
         partition_count: usize,
         data_schema: DataSchemaRef,
-        max_block_rows: usize,
         max_block_bytes: usize,
     ) -> Result<Self> {
-        let partition_stream =
-            BlockPartitionStream::create(max_block_rows, max_block_bytes, partition_count);
         let table_ctx: Arc<dyn TableContext> = ctx.clone();
         let read_setting = ReadSettings::from_settings(&table_ctx.get_settings())?;
         let spill_prefix = ctx.query_id_spill_prefix();
@@ -253,41 +140,102 @@ impl AggregateSpiller {
             .get_spill_writer_memory_pool_size_mb()?
             .saturating_mul(BYTES_PER_MIB);
 
-        let payload_writers =
-            AggregatePayloadWriters::create(&spill_prefix, partition_count, writer_pool_bytes, ctx);
-
         Ok(Self {
+            ctx,
+            spill_prefix,
+            writer_pool_bytes,
             read_setting,
             data_schema,
-            partition_stream,
-            payload_writers,
+            max_block_bytes: max_block_bytes.max(1),
+            buckets: std::iter::repeat_with(SpillBucket::default)
+                .take(partition_count)
+                .collect(),
+            completed_payloads: Vec::new(),
+            spilled_rows: 0,
+            spilled_bytes: 0,
         })
     }
 
-    pub fn spill(&mut self, partition_id: usize, block: DataBlock) -> Result<()> {
-        let indices = vec![partition_id as u64; block.num_rows()];
-        let ready_blocks = self.partition_stream.partition(indices, block, true);
-        self.payload_writers.write_ready_blocks(ready_blocks)?;
+    /// Take buffered states only if this round has not opened or rotated any spill file. Once a
+    /// file exists, the tails must stay with the spilled states for merging.
+    pub(super) fn take_pending_if_unspilled(&mut self) -> Option<Vec<Vec<DataBlock>>> {
+        if !self.completed_payloads.is_empty()
+            || self.buckets.iter().any(|bucket| bucket.writer.is_some())
+        {
+            return None;
+        }
+        let mut pending = Vec::new();
+        for bucket in &mut self.buckets {
+            if !bucket.pending.is_empty() {
+                bucket.pending_bytes = 0;
+                pending.push(mem::take(&mut bucket.pending));
+            }
+        }
+        Some(pending)
+    }
+
+    /// Spill one block already belonging to `bucket` without re-partitioning or copying it.
+    pub fn spill(&mut self, bucket: usize, block: DataBlock) -> Result<()> {
+        if block.is_empty() {
+            return Ok(());
+        }
+
+        if self.buckets[bucket].writer.is_some() {
+            return self.write_to_bucket(bucket, block);
+        }
+
+        let entry = &mut self.buckets[bucket];
+        entry.pending_bytes += block.memory_size();
+        entry.pending.push(block);
+        if entry.pending_bytes >= self.max_block_bytes
+            || entry.pending.len() >= MAX_PENDING_BLOCKS_PER_BUCKET
+        {
+            entry.pending_bytes = 0;
+            let blocks = mem::take(&mut entry.pending);
+            for block in blocks {
+                self.write_to_bucket(bucket, block)?;
+            }
+        }
         Ok(())
     }
 
-    /// The blocks still buffered, by partition.
-    fn take_pending(&mut self) -> Vec<(usize, DataBlock)> {
-        let ids = self.partition_stream.partition_ids();
-        let mut pending_blocks = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(block) = self.partition_stream.finalize_partition(id) {
-                pending_blocks.push((id, block));
-            }
+    /// Flush an open writer for `bucket` if it holds enough buffered bytes, releasing Parquet
+    /// column buffers between spills.
+    pub fn flush_bucket_writer(&mut self, bucket: usize) -> Result<()> {
+        self.flush_bucket(bucket, (self.max_block_bytes / 2).max(1))
+    }
+
+    /// Flush open bucket writers holding non-trivial column buffers when memory pressure persists
+    /// after emptying the hash table, while avoiding tiny fragmented row groups on S3.
+    pub fn flush_all_writers(&mut self) -> Result<()> {
+        let min_bytes = (self.max_block_bytes / 2).clamp(1, BYTES_PER_MIB);
+        for bucket in 0..self.buckets.len() {
+            self.flush_bucket(bucket, min_bytes)?;
         }
-        pending_blocks
+        Ok(())
     }
 
     pub fn spill_finish(&mut self) -> Result<Vec<SpilledPayload>> {
-        let pending_blocks = self.take_pending();
-        self.payload_writers.write_ready_blocks(pending_blocks)?;
+        for bucket in 0..self.buckets.len() {
+            self.buckets[bucket].pending_bytes = 0;
+            let blocks = mem::take(&mut self.buckets[bucket].pending);
+            for block in blocks {
+                self.write_to_bucket(bucket, block)?;
+            }
+            if let Some(writer) = self.buckets[bucket].writer.take() {
+                self.close_writer(bucket, writer)?;
+            }
+        }
 
-        let payloads = self.payload_writers.finalize()?;
+        if self.spilled_rows > 0 || self.spilled_bytes > 0 {
+            let progress_val = ProgressValues {
+                rows: mem::take(&mut self.spilled_rows),
+                bytes: mem::take(&mut self.spilled_bytes),
+            };
+            self.ctx.get_aggregate_spill_progress().incr(&progress_val);
+        }
+
+        let payloads = mem::take(&mut self.completed_payloads);
         debug!(
             "[AggregateSpiller] spill finish with {} payloads",
             payloads.len()
@@ -295,68 +243,98 @@ impl AggregateSpiller {
         Ok(payloads)
     }
 
-    pub fn restore(&self, payload: SpilledPayload) -> Result<SerializedPayload> {
-        restore_payload(self.read_setting, payload, &self.data_schema)
+    /// Create a streaming reader over all `row_groups` of one spilled file so background
+    /// prefetching overlaps remote fetches with CPU decoding and hash-table merging.
+    pub fn restore_reader(
+        &self,
+        location: String,
+        row_groups: Vec<RowGroupMetaData>,
+    ) -> Result<SpillsDataReader> {
+        let data_operator = DataOperator::instance();
+        let target = SpillTarget::from_storage_params(data_operator.spill_params());
+        let operator = data_operator.spill_operator();
+        let buffer_pool = SpillsBufferPool::instance();
+
+        buffer_pool.reader(
+            operator,
+            location,
+            self.data_schema.clone(),
+            row_groups,
+            target,
+            self.read_setting,
+        )
     }
-}
 
-fn restore_payload(
-    read_setting: ReadSettings,
-    payload: SpilledPayload,
-    data_schema: &DataSchemaRef,
-) -> Result<SerializedPayload> {
-    let SpilledPayload {
-        bucket,
-        location,
-        row_group,
-    } = payload;
-
-    let data_operator = DataOperator::instance();
-    let target = SpillTarget::from_storage_params(data_operator.spill_params());
-    let operator = data_operator.spill_operator();
-    let buffer_pool = SpillsBufferPool::instance();
-
-    let mut reader = buffer_pool.reader(
-        operator,
-        location.clone(),
-        data_schema.clone(),
-        vec![row_group.clone()],
-        target,
-        read_setting,
-    )?;
-
-    let instant = Instant::now();
-    let data_block = reader.read()?;
-    let elapsed = instant.elapsed();
-
-    let read_size = reader.read_bytes();
-
-    info!(
-        "Read aggregate spill finished: (bucket: {}, location: {}, bytes: {}, rows: {}, elapsed: {:?})",
-        bucket,
-        location,
-        read_size,
-        row_group.num_rows(),
-        elapsed
-    );
-
-    if let Some(block) = data_block {
-        Ok(SerializedPayload {
-            bucket,
-            data_block: block,
-        })
-    } else {
-        Err(ErrorCode::Internal("read empty block from final aggregate"))
-    }
-}
-
-fn flush_write_profile(ctx: &Arc<QueryContext>, stats: WriteStats) {
-    if stats.rows > 0 || stats.bytes > 0 {
-        let progress_val = ProgressValues {
-            rows: stats.rows,
-            bytes: stats.bytes,
+    fn write_to_bucket(&mut self, bucket: usize, block: DataBlock) -> Result<()> {
+        if block.is_empty() {
+            return Ok(());
+        }
+        let writer = match &mut self.buckets[bucket].writer {
+            Some(writer) => writer,
+            slot => slot.insert(PayloadWriter::try_create(
+                &self.spill_prefix,
+                self.writer_pool_bytes,
+                self.max_block_bytes,
+            )?),
         };
-        ctx.get_aggregate_spill_progress().incr(&progress_val);
+        writer.write_batch(block)?;
+        if writer.row_groups >= MAX_ROW_GROUPS_PER_FILE
+            && let Some(writer) = self.buckets[bucket].writer.take()
+        {
+            self.close_writer(bucket, writer)?;
+        }
+        Ok(())
+    }
+
+    fn flush_bucket(&mut self, bucket: usize, min_bytes: usize) -> Result<()> {
+        if let Some(writer) = self.buckets[bucket].writer.as_mut()
+            && writer.buffered_bytes >= min_bytes
+        {
+            writer.flush_row_group()?;
+            if writer.row_groups >= MAX_ROW_GROUPS_PER_FILE
+                && let Some(writer) = self.buckets[bucket].writer.take()
+            {
+                self.close_writer(bucket, writer)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn close_writer(&mut self, bucket: usize, writer: PayloadWriter) -> Result<()> {
+        let path = writer.path;
+        let (written_size, row_groups) = writer.writer.close()?;
+
+        if written_size != 0 {
+            info!(
+                "Write aggregate spill finished: (bucket: {}, location: {}, bytes: {}, rows: {}, batch_count: {})",
+                bucket,
+                path,
+                written_size,
+                row_groups.iter().map(|rg| rg.num_rows()).sum::<i64>(),
+                row_groups.len()
+            );
+        }
+
+        self.ctx.add_spill_file(
+            Location::Remote(path.clone()),
+            Layout::Aggregate,
+            written_size,
+        );
+
+        if row_groups.is_empty() {
+            return Ok(());
+        }
+
+        self.spilled_bytes += written_size;
+        for row_group in row_groups {
+            self.spilled_rows += row_group.num_rows() as usize;
+            self.completed_payloads.push(SpilledPayload {
+                bucket: bucket as isize,
+                location: path.clone(),
+                row_group,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -384,7 +362,6 @@ mod tests {
             ctx.clone(),
             partition_count,
             Arc::new(DataSchema::empty()),
-            1024,
             1024 * 1024,
         )?;
 

@@ -121,7 +121,6 @@ impl<'a> RowReserver<'a> {
 pub struct PartitionedPayload {
     pub(super) payloads: Vec<Payload>,
     pub(super) group_types: Vec<DataType>,
-    pub(super) aggrs: Vec<AggregateCallRef>,
 
     pub(super) row_layout: RowLayout,
 
@@ -224,7 +223,6 @@ impl PartitionedPayload {
         PartitionedPayload {
             payloads,
             group_types,
-            aggrs,
             row_layout,
             row_ids,
             cursors: vec![RowCursor::EMPTY; partition_count as usize],

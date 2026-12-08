@@ -554,7 +554,7 @@ fn test_singleton_group_keys_merge_across_blocks() -> Result<()> {
                     (&[]).into(),
                     1,
                 )?;
-                assert_eq!(hashtable.payload.len(), 1, "group key: {data_type:?}");
+                assert_eq!(hashtable.len(), 1, "group key: {data_type:?}");
             }
         }
     }
@@ -567,8 +567,11 @@ fn test_partitioned_payload_public_bucket_iterators() {
 
     {
         let hashtable = fixture.build_from_rows(0, HashTableConfig::default());
-        let rows = hashtable.payload.len();
-        let buckets = hashtable.payload.into_bucket_payloads().collect::<Vec<_>>();
+        let rows = hashtable.len();
+        let buckets = hashtable
+            .into_partitioned_payload()
+            .into_bucket_payloads()
+            .collect::<Vec<_>>();
         assert_eq!(buckets.len(), 8);
         assert_eq!(
             buckets
@@ -579,9 +582,9 @@ fn test_partitioned_payload_public_bucket_iterators() {
         );
 
         let hashtable = fixture.build_from_rows(0, HashTableConfig::default());
-        let rows = hashtable.payload.len();
+        let rows = hashtable.len();
         let non_empty = hashtable
-            .payload
+            .into_partitioned_payload()
             .into_non_empty_bucket_payloads()
             .collect::<Vec<_>>();
         assert!(!non_empty.is_empty());
@@ -614,7 +617,7 @@ fn test_payload_scatter_preserves_results() {
 
     {
         let hashtable = fixture.build_from_rows(0, HashTableConfig::default());
-        let rows = hashtable.payload.len();
+        let rows = hashtable.len();
         let scattered = scatter_into_buckets(hashtable, 3);
         assert_eq!(
             scattered.iter().map(|payload| payload.len()).sum::<usize>(),
@@ -671,7 +674,7 @@ fn test_add_serialized_groups_matches_combine_and_drops_states() {
     {
         let hashtable =
             fixture.build_from_rows(0, HashTableConfig::default().with_initial_radix_bits(0));
-        let serialized = hashtable.payload.aggregate_flush_all().unwrap();
+        let serialized = hashtable.payload().aggregate_flush_all().unwrap();
         let rows = serialized.num_rows();
         let states = ProjectedBlock::project(&[0], &serialized);
         let groups = ProjectedBlock::project(&[1], &serialized);
@@ -692,7 +695,7 @@ fn test_add_serialized_groups_matches_combine_and_drops_states() {
         let mut combined = fixture.empty_table(HashTableConfig::default());
         for _ in 0..2 {
             combined
-                .combine_payloads(&hashtable.payload, &mut PayloadFlushState::default())
+                .combine_payloads(hashtable.payload(), &mut PayloadFlushState::default())
                 .unwrap();
         }
         assert_block_value_sort_eq(
@@ -738,7 +741,7 @@ fn test_tracked_heap_merge_failure_drops_states() {
 
     {
         let hashtable = fixture.build_from_rows(FAIL_ON_MERGE, HashTableConfig::default());
-        rows_before = hashtable.payload.len();
+        rows_before = hashtable.len();
         let scattered = scatter_into_buckets(hashtable, 3);
 
         let mut merged = fixture.empty_table(HashTableConfig::default());
@@ -762,7 +765,7 @@ fn test_tracked_heap_merge_result_failure_drops_states() {
 
     {
         let hashtable = fixture.build_from_rows(FAIL_ON_MERGE_RESULT, HashTableConfig::default());
-        rows_before = hashtable.payload.len();
+        rows_before = hashtable.len();
         let scattered = scatter_into_buckets(hashtable, 3);
 
         let mut merged = fixture.empty_table(HashTableConfig::default());
@@ -796,7 +799,7 @@ fn test_tracked_heap_payload_scatter_failure_drops_states() {
         let hashtable = fixture.build_from_rows(FAIL_ON_SERIALIZE, config);
 
         let source = hashtable
-            .payload
+            .into_partitioned_payload()
             .into_bucket_payloads()
             .next()
             .map(|(_, payload)| payload)
@@ -823,10 +826,10 @@ fn test_partitioned_payload_combine_failure_drops_states() {
         let mut target = fixture.empty_table(HashTableConfig::default());
 
         target
-            .combine_payloads(&source.payload, &mut PayloadFlushState::default())
+            .combine_payloads(source.payload(), &mut PayloadFlushState::default())
             .unwrap();
 
-        assert!(target.payload.aggregate_flush_all().is_err());
+        assert!(target.payload().aggregate_flush_all().is_err());
         assert!(fixture.live_bytes() > 0);
     }
 
@@ -844,10 +847,10 @@ fn test_partitioned_payload_cross_partition_combine_failure_drops_states() {
         let mut target = fixture.empty_table(target_config);
 
         target
-            .combine_payloads(&source.payload, &mut PayloadFlushState::default())
+            .combine_payloads(source.payload(), &mut PayloadFlushState::default())
             .unwrap();
 
-        assert!(target.payload.aggregate_flush_all().is_err());
+        assert!(target.payload().aggregate_flush_all().is_err());
         assert!(fixture.live_bytes() > 0);
     }
 
@@ -862,12 +865,12 @@ fn test_combined_payload_bucket_extraction_keeps_states_valid() {
         let source = fixture.build_from_rows(0, HashTableConfig::default());
         let mut target = fixture.empty_table(HashTableConfig::default());
         target
-            .combine_payloads(&source.payload, &mut PayloadFlushState::default())
+            .combine_payloads(source.payload(), &mut PayloadFlushState::default())
             .unwrap();
         assert!(fixture.live_bytes() > 0);
 
         let extracted = target
-            .payload
+            .into_partitioned_payload()
             .into_non_empty_bucket_payloads()
             .collect::<Vec<_>>();
         assert!(!extracted.is_empty());
@@ -903,7 +906,7 @@ fn test_payload_split_pages_keeps_rows_and_states() -> Result<()> {
         )?;
 
         let (_, payload) = source
-            .payload
+            .into_partitioned_payload()
             .into_non_empty_bucket_payloads()
             .next()
             .unwrap();
@@ -934,10 +937,7 @@ fn test_payload_split_pages_keeps_rows_and_states() -> Result<()> {
         for piece in &pieces {
             merged.combine_payload(piece, &mut flush_state)?;
         }
-        assert_eq!(
-            merged.payload.len(),
-            pieces.iter().map(|p| p.len()).sum::<usize>()
-        );
+        assert_eq!(merged.len(), pieces.iter().map(|p| p.len()).sum::<usize>());
         drop(unmerged);
         drop(pieces);
         assert!(fixture.live_bytes() > 0);

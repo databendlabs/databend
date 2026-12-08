@@ -26,6 +26,8 @@ use super::HashIndex;
 use super::HashTableConfig;
 use super::Payload;
 use super::StateAddr;
+use super::StatesLayout;
+use super::aggregate_function::get_states_layout;
 use super::group_hash_entries;
 use super::hash_index::PREFETCH_DISTANCE;
 use super::hash_index_adapter::AdapterImpl;
@@ -158,15 +160,161 @@ impl BlockGroupKeys {
 
 /// Index capacity of a new table, and of a partial table restarted after it emits.
 const INITIAL_CAPACITY: usize = 8192 * 4;
+const MIN_PARTITION_CAPACITY: usize = 64;
 
-pub struct AggregateHashTable {
+/// One independent hash-table partition owning its `PartitionedPayload`, `HashIndex`, and arena.
+struct Partition {
     // Hash index entries store the ids of rows in these payload pages. Any path that replaces
     // the payload must clear or rebuild the index before probing it again.
-    pub payload: PartitionedPayload,
-    config: HashTableConfig,
-
+    payload: PartitionedPayload,
     hash_index: HashIndex,
     hash_index_resize_count: usize,
+}
+
+impl Partition {
+    fn new(payload: PartitionedPayload, initial_capacity: usize) -> Self {
+        let hash_index = Self::initial_index(&payload, initial_capacity);
+        Self {
+            payload,
+            hash_index,
+            hash_index_resize_count: 0,
+        }
+    }
+
+    /// An index of `initial_capacity`, for the rows `payload` may add until it grows.
+    fn initial_index(payload: &PartitionedPayload, initial_capacity: usize) -> HashIndex {
+        let new_rows = HashIndex::threshold_for_capacity(HashIndex::slots_for(initial_capacity));
+        HashIndex::with_capacity(initial_capacity, payload.max_row_id(new_rows))
+    }
+
+    fn arena_allocated_bytes(&self) -> usize {
+        self.payload
+            .arenas
+            .iter()
+            .map(|arena| arena.allocated_bytes())
+            .sum::<usize>()
+    }
+
+    fn memory_size(&self) -> usize {
+        self.payload.memory_size()
+            + self.arena_allocated_bytes()
+            + self.hash_index.allocated_bytes()
+    }
+
+    fn probe_and_create<const PRESET: bool>(
+        &mut self,
+        state: &mut ProbeState,
+        groups: GroupRows,
+        row_count: usize,
+        source_states: Option<&[StateAddr; BATCH_SIZE]>,
+    ) -> usize {
+        if row_count + self.hash_index.count() > self.hash_index.resize_threshold() {
+            let min_needed = HashIndex::slots_for_groups(row_count + self.hash_index.count());
+            let new_capacity = self.next_resize_capacity().max(min_needed);
+            self.resize(new_capacity);
+        }
+        let mut adapter = AdapterImpl {
+            payload: &mut self.payload,
+            groups,
+            source_states,
+        };
+        if PRESET {
+            self.hash_index
+                .probe_and_create_preset(state, row_count, &mut adapter)
+        } else {
+            self.hash_index
+                .probe_and_create(state, row_count, &mut adapter)
+        }
+    }
+
+    fn next_resize_capacity(&self) -> usize {
+        // Use *4 for the first few resizes, then switch back to *2.
+        // SMALL_CAPACITY_RESIZE_COUNT = 4:
+        //
+        // | Quad resizes used | Equivalent double-resize steps |
+        // | 0                 | 0                              |
+        // | 1                 | 2                              |
+        // | 2                 | 4                              |
+        // | 3                 | 6                              |
+        // | 4                 | 8                              |
+        // | 5                 | 9                              |
+        // | 6                 | 10                             |
+        let current = self.hash_index.capacity();
+        if self.hash_index_resize_count < SMALL_CAPACITY_RESIZE_COUNT {
+            current * 4
+        } else {
+            current * 2
+        }
+    }
+
+    /// Rebuild the index from the payload with at least `new_capacity` slots.
+    fn resize(&mut self, new_capacity: usize) {
+        self.hash_index_resize_count += 1;
+
+        // The new index is rebuilt from the payload alone: free the old one before allocating
+        // it, so that the two never take memory at the same time.
+        self.hash_index = HashIndex::dummy();
+        // Every row of the payload is in the index, and the index grows again before it holds
+        // more groups than its threshold: the ids it can meet until then are known now.
+        let new_capacity = HashIndex::slots_for(new_capacity);
+        let new_rows =
+            HashIndex::threshold_for_capacity(new_capacity).saturating_sub(self.payload.len());
+        let mut hash_index =
+            HashIndex::with_capacity(new_capacity, self.payload.max_row_id(new_rows));
+        self.payload.renumber_pages();
+        let row_ids = &self.payload.row_ids;
+        for (partition, payload) in self.payload.payloads.iter().enumerate() {
+            for (page_index, page) in payload.pages.iter().enumerate() {
+                let first_row_id = row_ids.first_row_id(partition, page_index);
+                for idx in 0..page.rows {
+                    // Setting a slot reads its chunk first: fetch the chunks of the rows ahead,
+                    // the rows of a page being read in order.
+                    if idx + PREFETCH_DISTANCE < page.rows {
+                        let ahead = payload.data_ptr(page, idx + PREFETCH_DISTANCE);
+                        hash_index.prefetch(ahead.hash(&payload.row_layout));
+                    }
+                    let row_ptr = payload.data_ptr(page, idx);
+                    let hash = row_ptr.hash(&payload.row_layout);
+
+                    hash_index.probe_slot_and_set(hash, first_row_id | idx as u64);
+                }
+            }
+        }
+
+        self.hash_index = hash_index;
+    }
+
+    /// Empty the index for the next window of a partial table, whose payload keeps its rows and
+    /// grows by at most what the index holds: the ids of the window must fit the width of the
+    /// index, as they do after a resize.
+    fn restart_index(&mut self) {
+        let capacity = self.hash_index.capacity();
+        let max_id = self.payload.max_row_id(self.hash_index.resize_threshold());
+        if self.hash_index.holds_id(max_id) {
+            self.hash_index.reset();
+        } else {
+            // Free the old index before allocating the new one, as `resize` does.
+            self.hash_index = HashIndex::dummy();
+            self.hash_index = HashIndex::with_capacity(capacity, max_id);
+        }
+    }
+}
+
+pub struct AggregateHashTable {
+    /// Single-index tables (`new`) hold one active `Partition`. Partitioned tables
+    /// (`new_with_partitioned_arenas`) hold `1 << initial_radix_bits` lazily created independent
+    /// partitions, each with its own `HashIndex`, `Payload`, `Bump` arena, and `RowIds`, so
+    /// evicting a spilled partition is an O(1) `Option::take`.
+    partitions: Vec<Option<Partition>>,
+    radix_shift: u64,
+    radix_mask: u64,
+    group_types: Vec<DataType>,
+    aggrs: Vec<AggregateCallRef>,
+    states_layout: Option<StatesLayout>,
+    config: HashTableConfig,
+    initial_partition_capacity: usize,
+    /// Cumulative hash index resizes from partitions already evicted out of the table.
+    dropped_resize_count: usize,
     /// The partial index restarted in place since the payload was taken, so the payload holds
     /// more rows than the index bounds.
     partial_restarted: bool,
@@ -181,8 +329,21 @@ impl AggregateHashTable {
         config: HashTableConfig,
         arena: Arc<Bump>,
     ) -> Self {
-        let payload = Self::new_payload(&config, group_types, aggrs, arena);
-        Self::with_payload(config, payload)
+        let payload = Self::new_payload(&config, group_types.clone(), aggrs.clone(), arena);
+        let states_layout = payload.row_layout.states_layout.clone();
+        Self {
+            partitions: vec![Some(Partition::new(payload, INITIAL_CAPACITY))],
+            radix_shift: 0,
+            radix_mask: 0,
+            group_types,
+            aggrs,
+            states_layout,
+            config,
+            initial_partition_capacity: INITIAL_CAPACITY,
+            dropped_resize_count: 0,
+            partial_restarted: false,
+            payload_id: 0,
+        }
     }
 
     fn new_payload(
@@ -208,6 +369,8 @@ impl AggregateHashTable {
         )
     }
 
+    /// Creates a hash-partitioned table with `1 << config.initial_radix_bits` independent
+    /// partitions, each owning its own `HashIndex`, `Payload`, `Bump` arena, and `RowIds`.
     pub fn new_with_partitioned_arenas(
         group_types: Vec<DataType>,
         aggrs: Vec<AggregateCallRef>,
@@ -217,42 +380,104 @@ impl AggregateHashTable {
             !config.partial_agg,
             "partition-local aggregate arenas cannot be used by a repartitioning hash table"
         );
-        let partition_count = 1 << config.initial_radix_bits;
-        let arenas = (0..partition_count)
-            .map(|_| Arc::new(Bump::new()))
-            .collect();
-        let payload = PartitionedPayload::new_with_start_bit(
+        let partition_count = 1usize << config.initial_radix_bits;
+        let states_layout = if !aggrs.is_empty() {
+            Some(get_states_layout(&aggrs).unwrap())
+        } else {
+            None
+        };
+        let initial_partition_capacity =
+            (INITIAL_CAPACITY / partition_count).max(MIN_PARTITION_CAPACITY);
+        Self {
+            partitions: std::iter::repeat_with(|| None)
+                .take(partition_count)
+                .collect(),
+            radix_shift: 48 - config.partition_start_bit - config.initial_radix_bits,
+            radix_mask: (1u64 << config.initial_radix_bits) - 1,
             group_types,
             aggrs,
-            partition_count,
-            config.partition_start_bit,
-            arenas,
-        );
-        Self::with_payload(config, payload)
-    }
-
-    fn with_payload(config: HashTableConfig, payload: PartitionedPayload) -> Self {
-        let hash_index = Self::initial_index(&payload);
-        Self {
-            payload,
+            states_layout,
             config,
-            hash_index,
-            hash_index_resize_count: 0,
+            initial_partition_capacity,
+            dropped_resize_count: 0,
             partial_restarted: false,
             payload_id: 0,
         }
     }
 
-    /// An index of the initial capacity, for the rows `payload` may add until it grows.
-    fn initial_index(payload: &PartitionedPayload) -> HashIndex {
-        let new_rows = HashIndex::threshold_for_capacity(HashIndex::slots_for(INITIAL_CAPACITY));
-        HashIndex::with_capacity(INITIAL_CAPACITY, payload.max_row_id(new_rows))
+    fn single_partition(&self) -> &Partition {
+        self.partitions[0]
+            .as_ref()
+            .expect("single-partition table has an active partition")
+    }
+
+    fn single_partition_mut(&mut self) -> &mut Partition {
+        self.partitions[0]
+            .as_mut()
+            .expect("single-partition table has an active partition")
+    }
+
+    fn ensure_partition(&mut self, partition: usize) -> &mut Partition {
+        self.partitions[partition].get_or_insert_with(|| {
+            let payload = PartitionedPayload::new_with_start_bit(
+                self.group_types.clone(),
+                self.aggrs.clone(),
+                1,
+                0,
+                vec![Arc::new(Bump::new())],
+            );
+            Partition::new(payload, self.initial_partition_capacity)
+        })
+    }
+
+    pub fn payload(&self) -> &PartitionedPayload {
+        &self.single_partition().payload
+    }
+
+    pub fn into_partitioned_payload(mut self) -> PartitionedPayload {
+        self.partitions
+            .pop()
+            .flatten()
+            .expect("single-partition table has an active partition")
+            .payload
+    }
+
+    pub fn len(&self) -> usize {
+        self.partitions
+            .iter()
+            .flatten()
+            .map(|p| p.payload.len())
+            .sum()
+    }
+
+    /// Bytes held by each partition: its payload pages, its arena, and its hash index.
+    pub fn partition_bytes(&self) -> Vec<usize> {
+        self.partitions
+            .iter()
+            .map(|p| p.as_ref().map_or(0, Partition::memory_size))
+            .collect()
+    }
+
+    /// Moves `partition` out of the table in O(1), releasing its index, payload, arena, and
+    /// row-id table without touching surviving partitions.
+    pub fn take_partition(&mut self, partition: usize) -> Option<Payload> {
+        let part = self.partitions[partition].take()?;
+        self.dropped_resize_count += part.hash_index_resize_count;
+        part.payload
+            .into_bucket_payloads()
+            .next()
+            .map(|(_, payload)| payload)
     }
 
     pub fn into_payloads(self) -> Vec<Payload> {
-        self.payload
-            .into_bucket_payloads()
-            .map(|(_, payload)| payload)
+        self.partitions
+            .into_iter()
+            .flatten()
+            .flat_map(|part| {
+                part.payload
+                    .into_bucket_payloads()
+                    .map(|(_, payload)| payload)
+            })
             .collect()
     }
 
@@ -459,12 +684,12 @@ impl AggregateHashTable {
         #[cfg(debug_assertions)]
         {
             for (i, group_column) in group_columns.iter().enumerate() {
-                if !self.payload.group_types[i].matches_physical_type(&group_column.data_type()) {
+                if !self.group_types[i].matches_physical_type(&group_column.data_type()) {
                     return Err(databend_common_exception::ErrorCode::UnknownException(
                         format!(
                             "group_column type not match in index {}, expect: {:?}, actual: {:?}",
                             i,
-                            self.payload.group_types[i],
+                            self.group_types[i],
                             group_column.data_type()
                         ),
                     ));
@@ -495,24 +720,28 @@ impl AggregateHashTable {
         mut sampler: Option<&mut DistinctSampler>,
         stats: &mut PartialAddStats,
     ) -> usize {
-        if row_count + self.hash_index.count() > self.hash_index.resize_threshold() {
-            if capacity > self.hash_index.capacity() {
+        let partial_restarted = &mut self.partial_restarted;
+        let part = self.partitions[0]
+            .as_mut()
+            .expect("single-partition table has an active partition");
+        if row_count + part.hash_index.count() > part.hash_index.resize_threshold() {
+            if capacity > part.hash_index.capacity() {
                 // Grow at once. The index was not restarted since the payload was emitted, so
                 // the payload holds one row per key and can rebuild it.
-                self.resize(capacity);
+                part.resize(capacity);
             } else {
                 // The first window holds exactly the distinct groups seen so far, one row each in
                 // the payload, as the index was not restarted since the payload was taken.
                 if let Some(sampler) = sampler.as_deref_mut()
                     && !sampler.is_started()
                 {
-                    sampler.start(self.hash_index.count());
-                    self.payload
+                    sampler.start(part.hash_index.count());
+                    part.payload
                         .for_each_hash(|hash| sampler.observe_hash(hash));
                 }
                 // Restart the index in place and keep appending to the payload.
-                self.restart_index();
-                self.partial_restarted = true;
+                part.restart_index();
+                *partial_restarted = true;
                 stats.windows += 1;
             }
         }
@@ -521,11 +750,11 @@ impl AggregateHashTable {
         }
 
         let mut adapter = AdapterImpl {
-            payload: &mut self.payload,
+            payload: &mut part.payload,
             groups,
             source_states: None,
         };
-        let new_groups = self
+        let new_groups = part
             .hash_index
             .probe_and_create(state, row_count, &mut adapter);
         stats.new_groups += new_groups;
@@ -539,12 +768,11 @@ impl AggregateHashTable {
         agg_states: ProjectedBlock,
         row_count: usize,
     ) -> Result<()> {
-        if !self.payload.aggrs.is_empty() {
+        if !self.aggrs.is_empty() {
             let state_places = &state.state_places.as_slice()[0..row_count];
-            let states_layout = self.payload.row_layout.states_layout.as_ref().unwrap();
+            let states_layout = self.states_layout.as_ref().unwrap();
             if agg_states.is_empty() {
                 for ((func, params), loc) in self
-                    .payload
                     .aggrs
                     .iter()
                     .zip(params.iter())
@@ -554,7 +782,6 @@ impl AggregateHashTable {
                 }
             } else {
                 for ((func, state), loc) in self
-                    .payload
                     .aggrs
                     .iter()
                     .zip(agg_states.iter())
@@ -579,7 +806,8 @@ impl AggregateHashTable {
 
     /// Bytes held by the groups of the partial table, excluding the index.
     pub fn partial_payload_bytes(&self) -> usize {
-        self.payload.memory_size() + self.arena_allocated_bytes()
+        let part = self.single_partition();
+        part.payload.memory_size() + part.arena_allocated_bytes()
     }
 
     /// Whether the partial index restarted in place since the payload was last taken, so that
@@ -592,24 +820,18 @@ impl AggregateHashTable {
     pub fn take_partial_payload(&mut self) -> PartitionedPayload {
         let fresh = Self::new_payload(
             &self.config,
-            self.payload.group_types.clone(),
-            self.payload.aggrs.clone(),
+            self.group_types.clone(),
+            self.aggrs.clone(),
             Arc::new(Bump::new()),
         );
-        let payload = std::mem::replace(&mut self.payload, fresh);
+        let initial_capacity = self.initial_partition_capacity;
+        let part = self.single_partition_mut();
+        let payload = std::mem::replace(&mut part.payload, fresh);
+        part.hash_index = HashIndex::dummy();
+        part.hash_index = Partition::initial_index(&part.payload, initial_capacity);
         self.payload_id += 1;
-        self.hash_index = HashIndex::dummy();
-        self.hash_index = Self::initial_index(&self.payload);
         self.partial_restarted = false;
         payload
-    }
-
-    fn arena_allocated_bytes(&self) -> usize {
-        self.payload
-            .arenas
-            .iter()
-            .map(|arena| arena.allocated_bytes())
-            .sum::<usize>()
     }
 
     /// Probes once per distinct combination of codes when every group key is an encoded column
@@ -706,39 +928,42 @@ impl AggregateHashTable {
         row_count: usize,
         source_states: Option<&[StateAddr; BATCH_SIZE]>,
     ) -> usize {
-        // exceed capacity or should resize
-        if row_count + self.hash_index.count() > self.hash_index.resize_threshold() {
-            let new_capacity = self.next_resize_capacity();
-            self.resize(new_capacity);
+        if self.partitions.len() == 1 {
+            return self.ensure_partition(0).probe_and_create::<false>(
+                state,
+                groups,
+                row_count,
+                source_states,
+            );
+        }
+        if row_count == 0 {
+            return 0;
+        }
+        let partition_count = self.partitions.len();
+        state.reset_partitions(partition_count);
+        for row in 0..row_count {
+            let p = ((state.group_hashes[row] >> self.radix_shift) & self.radix_mask) as usize;
+            let (count, sel) = &mut state.partition_entries[p];
+            sel[*count as usize] = row.into();
+            *count += 1;
         }
 
-        let mut adapter = AdapterImpl {
-            payload: &mut self.payload,
-            groups,
-            source_states,
-        };
-        self.hash_index
-            .probe_and_create(state, row_count, &mut adapter)
-    }
-
-    fn next_resize_capacity(&self) -> usize {
-        // Use *4 for the first few resizes, then switch back to *2.
-        // SMALL_CAPACITY_RESIZE_COUNT = 4:
-        //
-        // | Quad resizes used | Equivalent double-resize steps |
-        // | 0                 | 0                              |
-        // | 1                 | 2                              |
-        // | 2                 | 4                              |
-        // | 3                 | 6                              |
-        // | 4                 | 8                              |
-        // | 5                 | 9                              |
-        // | 6                 | 10                             |
-        let current = self.hash_index.capacity();
-        if self.hash_index_resize_count < SMALL_CAPACITY_RESIZE_COUNT {
-            current * 4
-        } else {
-            current * 2
+        let mut new_groups = 0;
+        for partition in 0..partition_count {
+            let count = state.partition_entries[partition].0 as usize;
+            if count == 0 {
+                continue;
+            }
+            state.no_match_vector[..count]
+                .copy_from_slice(&state.partition_entries[partition].1[..count]);
+            new_groups += self.ensure_partition(partition).probe_and_create::<true>(
+                state,
+                groups,
+                count,
+                source_states,
+            );
         }
+        new_groups
     }
 
     pub fn combine_payloads(
@@ -772,12 +997,12 @@ impl AggregateHashTable {
                 Some(&flush_state.state_places),
             );
 
-            let Some(layout) = self.payload.row_layout.states_layout.as_ref() else {
+            let Some(layout) = self.states_layout.as_ref() else {
                 continue;
             };
             let places = &mut state.state_places[..row_count];
             let rhses = &mut flush_state.state_places[..row_count];
-            let aggrs = self.payload.aggrs.iter().zip(layout.states_loc.iter());
+            let aggrs = self.aggrs.iter().zip(layout.states_loc.iter());
 
             // The new groups initialized the states that need manual drop,
             for (aggr, loc) in aggrs.clone().filter(|(a, _)| a.state().need_manual_drop()) {
@@ -801,60 +1026,14 @@ impl AggregateHashTable {
         Ok(())
     }
 
-    /// Rebuild the index from the payload with at least `new_capacity` slots.
-    fn resize(&mut self, new_capacity: usize) {
-        self.hash_index_resize_count += 1;
-
-        // The new index is rebuilt from the payload alone: free the old one before allocating
-        // it, so that the two never take memory at the same time.
-        self.hash_index = HashIndex::dummy();
-        // Every row of the payload is in the index, and the index grows again before it holds
-        // more groups than its threshold: the ids it can meet until then are known now.
-        let new_capacity = HashIndex::slots_for(new_capacity);
-        let new_rows =
-            HashIndex::threshold_for_capacity(new_capacity).saturating_sub(self.payload.len());
-        let mut hash_index =
-            HashIndex::with_capacity(new_capacity, self.payload.max_row_id(new_rows));
-        self.payload.renumber_pages();
-        let row_ids = &self.payload.row_ids;
-        for (partition, payload) in self.payload.payloads.iter().enumerate() {
-            for (page_index, page) in payload.pages.iter().enumerate() {
-                let first_row_id = row_ids.first_row_id(partition, page_index);
-                for idx in 0..page.rows {
-                    // Setting a slot reads its chunk first: fetch the chunks of the rows ahead,
-                    // the rows of a page being read in order.
-                    if idx + PREFETCH_DISTANCE < page.rows {
-                        let ahead = payload.data_ptr(page, idx + PREFETCH_DISTANCE);
-                        hash_index.prefetch(ahead.hash(&payload.row_layout));
-                    }
-                    let row_ptr = payload.data_ptr(page, idx);
-                    let hash = row_ptr.hash(&payload.row_layout);
-
-                    hash_index.probe_slot_and_set(hash, first_row_id | idx as u64);
-                }
-            }
-        }
-
-        self.hash_index = hash_index
-    }
-
-    /// Empty the index for the next window of a partial table, whose payload keeps its rows and
-    /// grows by at most what the index holds: the ids of the window must fit the width of the
-    /// index, as they do after a resize.
-    fn restart_index(&mut self) {
-        let capacity = self.hash_index.capacity();
-        let max_id = self.payload.max_row_id(self.hash_index.resize_threshold());
-        if self.hash_index.holds_id(max_id) {
-            self.hash_index.reset();
-        } else {
-            // Free the old index before allocating the new one, as `resize` does.
-            self.hash_index = HashIndex::dummy();
-            self.hash_index = HashIndex::with_capacity(capacity, max_id);
-        }
-    }
-
     pub fn hash_index_resize_count(&self) -> usize {
-        self.hash_index_resize_count
+        self.dropped_resize_count
+            + self
+                .partitions
+                .iter()
+                .flatten()
+                .map(|p| p.hash_index_resize_count)
+                .sum::<usize>()
     }
 }
 
@@ -907,16 +1086,19 @@ mod tests {
                 Arc::new(Bump::new()),
             );
             if id_bits != 0 {
-                let pages = ht.payload.row_ids.pages_for_id_bits(id_bits);
-                ht.payload.row_ids.set_extra_pages(pages);
+                let pages = ht.payload().row_ids.pages_for_id_bits(id_bits);
+                ht.single_partition_mut()
+                    .payload
+                    .row_ids
+                    .set_extra_pages(pages);
             }
 
             assert_eq!(add_blocks(&mut ht, &blocks), groups as usize);
-            assert_eq!(ht.payload.len(), groups as usize);
-            assert_eq!(ht.hash_index.id_bytes(), id_bytes);
+            assert_eq!(ht.len(), groups as usize);
+            assert_eq!(ht.single_partition().hash_index.id_bytes(), id_bytes);
             // Every key finds its group again, so no two groups share an id.
             assert_eq!(add_blocks(&mut ht, &blocks), 0);
-            assert_eq!(ht.payload.len(), groups as usize);
+            assert_eq!(ht.len(), groups as usize);
         }
     }
 
@@ -930,15 +1112,15 @@ mod tests {
             Arc::new(Bump::new()),
         );
         assert_eq!(add_blocks(&mut ht, &key_blocks(groups, 1)), groups as usize);
-        assert!(ht.payload.payloads.iter().all(|p| p.pages.len() > 1));
+        assert!(ht.payload().payloads.iter().all(|p| p.pages.len() > 1));
 
         // Each id names its own row, numbered as the rows were appended or as the index was
         // rebuilt.
         for renumber in [false, true] {
             if renumber {
-                ht.payload.renumber_pages();
+                ht.single_partition_mut().payload.renumber_pages();
             }
-            let payload = &ht.payload;
+            let payload = ht.payload();
             let mut rows = std::collections::HashSet::new();
             for (partition, p) in payload.payloads.iter().enumerate() {
                 for (page_index, page) in p.pages.iter().enumerate() {
@@ -969,15 +1151,18 @@ mod tests {
                 HashTableConfig::partial_aggregate(),
                 Arc::new(Bump::new()),
             );
-            let capacity = ht.hash_index.capacity();
+            let capacity = ht.single_partition().hash_index.capacity();
             let mut state = ProbeState::default();
             let mut new_groups = 0;
             for (i, block) in blocks.iter().enumerate() {
                 // After the first window, the ids of the next windows outgrow 4 bytes.
                 if widen && i == 1 {
-                    assert_eq!(ht.hash_index.id_bytes(), 4);
-                    let pages = ht.payload.row_ids.pages_for_id_bits(32);
-                    ht.payload.row_ids.set_extra_pages(pages);
+                    assert_eq!(ht.single_partition().hash_index.id_bytes(), 4);
+                    let pages = ht.payload().row_ids.pages_for_id_bits(32);
+                    ht.single_partition_mut()
+                        .payload
+                        .row_ids
+                        .set_extra_pages(pages);
                 }
                 let groups = ProjectedBlock::project(&[0], block);
                 let stats = ht
@@ -994,11 +1179,14 @@ mod tests {
                 new_groups += stats.new_groups;
             }
             assert!(ht.partial_restarted());
-            assert_eq!(ht.hash_index.capacity(), capacity);
-            assert_eq!(ht.hash_index.id_bytes(), if widen { 8 } else { 4 });
+            assert_eq!(ht.single_partition().hash_index.capacity(), capacity);
+            assert_eq!(
+                ht.single_partition().hash_index.id_bytes(),
+                if widen { 8 } else { 4 }
+            );
             // Each key comes once, so it is a new group in its window.
             assert_eq!(new_groups, keys as usize);
-            assert_eq!(ht.payload.len(), keys as usize);
+            assert_eq!(ht.len(), keys as usize);
         }
     }
 }
