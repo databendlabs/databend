@@ -15,12 +15,18 @@
 use std::io::Write;
 
 use databend_common_expression::FromData;
+use databend_common_expression::FunctionContext;
+use databend_common_expression::Value;
+use databend_common_expression::eval_function;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::Float32Type;
 use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::Int64Type;
+use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt8Type;
 use databend_common_expression::types::UInt16Type;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use goldenfile::Mint;
 
 use super::run_ast;
@@ -194,6 +200,41 @@ fn test_assume_not_null(file: &mut impl Write) {
         "a2",
         UInt8Type::from_data_with_validity(vec![1u8, 2, 3], vec![true, true, false]),
     )]);
+}
+
+/// A NULL row may still hold the value it had before it became NULL: `assume_not_null` returns
+/// the default value for it, not that value.
+#[test]
+fn test_assume_not_null_hides_values_of_null_rows() {
+    let func_ctx = FunctionContext::default();
+    let validity = vec![true, false, true];
+    for (column, data_type, expected) in [
+        (
+            UInt8Type::from_data_with_validity(vec![1u8, 2, 3], validity.clone()),
+            DataType::Number(NumberDataType::UInt8),
+            UInt8Type::from_data(vec![1u8, 0, 3]),
+        ),
+        (
+            StringType::from_data_with_validity(
+                vec!["shown", "hidden, longer than an inlined view", "shown too"],
+                validity.clone(),
+            ),
+            DataType::String,
+            StringType::from_data(vec!["shown", "", "shown too"]),
+        ),
+    ] {
+        let args = [(Value::Column(column), data_type.wrap_nullable())];
+        let (result, _) = eval_function(
+            None,
+            "assume_not_null",
+            args,
+            &func_ctx,
+            3,
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert_eq!(result, Value::Column(expected));
+    }
 }
 
 fn test_inet_aton(file: &mut impl Write) {

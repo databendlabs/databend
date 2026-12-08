@@ -35,6 +35,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
+use databend_common_expression::reset_null_values;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_row_builder_1_arg;
@@ -209,17 +210,24 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_1_arg_core::<NullableType<GenericType<0>>, GenericType<0>, _, _>(
         "assume_not_null",
-        |_, domain| {
-            domain
-                .value
-                .as_ref()
-                .map(|domain| FunctionDomain::Domain((**domain).clone()))
-                .unwrap_or(FunctionDomain::Full)
+        // A NULL row returns the default value, so the domain covers it. Otherwise constant
+        // folding would return a value of the other rows for a NULL row.
+        |_, domain| match &domain.value {
+            Some(value) if !domain.has_null => FunctionDomain::Domain((**value).clone()),
+            Some(value) => value
+                .with_default_value()
+                .map_or(FunctionDomain::Full, FunctionDomain::Domain),
+            None => FunctionDomain::Full,
         },
         |val, ctx| match val {
             Value::Scalar(None) => Value::Scalar(Scalar::default_value(&ctx.generics[0])),
             Value::Scalar(Some(scalar)) => Value::Scalar(scalar),
-            Value::Column(column) => Value::Column(column.destructure().0),
+            Value::Column(column) => {
+                // A NULL row may still hold the value it had before it became NULL, as in the
+                // result of `if(cond, col, NULL)`: return the default value for it instead.
+                let (column, validity) = column.destructure();
+                Value::Column(reset_null_values(column, &validity))
+            }
         },
     );
 
