@@ -314,77 +314,6 @@ pub struct ReclusterFinalCarry {
     // data is mixed with older clustered blocks. Blocks written by this pass are not
     // in the set, which ends it.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
-    // Rounds given to the segments behind the scan range; see `ReclusterTailRounds`.
-    pub(crate) tail: ReclusterTailRounds,
-}
-
-/// Head rounds before a tail round while the head has tasks at least as deep as the
-/// early accept target.
-const HEAD_ROUNDS_PER_TAIL_ROUND_DEEP: usize = 8;
-/// Head rounds before a tail round while the head has tasks at least as deep as the
-/// shallow-task limit, and not as deep as the early accept target.
-const HEAD_ROUNDS_PER_TAIL_ROUND: usize = 3;
-
-/// The rounds of a `RECLUSTER FINAL` given to the segments behind its scan range (the
-/// head), with `enable_recluster_tail_rounds`.
-///
-/// Writes add segments at the start of the segment list, so the head can have tasks
-/// as long as they go on, while the segments behind it, the tail, only grow older. The
-/// tail is scanned once, from the oldest segment toward the head, in some of the
-/// rounds, by the depth of the latest head tasks.
-#[derive(Clone, Default)]
-pub(crate) struct ReclusterTailRounds {
-    // Windows of the current tail range not selected yet.
-    pub(crate) pending: Vec<ReclusterCandidateWindow>,
-    // The first segment of the scanned tail, and the number of segments from it to the
-    // end of the segment list, which locates the scanned tail once the segment is gone.
-    // Segments are added at the start of the list and the tail tasks only remove
-    // segments before it, so the number holds.
-    pub(crate) scanned_from: Option<(Location, usize)>,
-    // The whole tail is scanned: the rounds left are all head rounds.
-    pub(crate) done: bool,
-    // Head rounds since the latest tail round.
-    pub(crate) head_rounds: usize,
-    // The maximum depth of the tasks selected by the latest head round.
-    pub(crate) head_depth: Option<usize>,
-    // The tail is scanned and the head has shallow tasks only: the statement ends.
-    pub(crate) finished: bool,
-}
-
-impl ReclusterTailRounds {
-    /// Whether the next round goes to the tail. Head tasks at least as deep as
-    /// `early_accept_depth` get `HEAD_ROUNDS_PER_TAIL_ROUND_DEEP` rounds before a tail
-    /// round, tasks at least as deep as `shallow_depth` `HEAD_ROUNDS_PER_TAIL_ROUND`,
-    /// and shallower tasks none, until the tail is scanned.
-    pub(crate) fn wants_tail_round(&self, early_accept_depth: f64, shallow_depth: f64) -> bool {
-        let Some(head_depth) = self.head_depth.filter(|_| !self.done) else {
-            return false;
-        };
-        let head_depth = head_depth as f64;
-        let head_rounds = if head_depth >= early_accept_depth {
-            HEAD_ROUNDS_PER_TAIL_ROUND_DEEP
-        } else if head_depth >= shallow_depth {
-            HEAD_ROUNDS_PER_TAIL_ROUND
-        } else {
-            0
-        };
-        self.head_rounds >= head_rounds
-    }
-
-    /// The end of the tail not scanned yet, in a snapshot of `number_segments` segments.
-    pub(crate) fn unscanned_end(
-        &self,
-        live_segments: &HashMap<&Location, usize>,
-        number_segments: usize,
-    ) -> usize {
-        match &self.scanned_from {
-            None => number_segments,
-            Some((location, scanned)) => live_segments
-                .get(location)
-                .copied()
-                .unwrap_or_else(|| number_segments.saturating_sub(*scanned)),
-        }
-    }
 }
 
 impl ReclusterFinalCarry {
@@ -392,19 +321,14 @@ impl ReclusterFinalCarry {
     /// table again from the start.
     pub fn start_vector_full_pass(&mut self, blocks: HashSet<String>) {
         self.reset();
-        self.tail = ReclusterTailRounds::default();
         self.vector_full_pass = Some(Arc::new(blocks));
     }
 
-    /// Forgets the scan state, keeping a started vector full pass and the progress of
-    /// the tail rounds: the scanned tail stays scanned.
+    /// Forgets the scan state, keeping a started vector full pass.
     pub fn reset(&mut self) {
         let vector_full_pass = self.vector_full_pass.take();
-        let mut tail = std::mem::take(&mut self.tail);
-        tail.pending.clear();
         *self = Self::default();
         self.vector_full_pass = vector_full_pass;
-        self.tail = tail;
     }
 
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.
@@ -1299,7 +1223,8 @@ impl ReclusterMutator {
                 }
                 let defer = batch.iter().all(|candidate| {
                     candidate.score.selected_total_bytes < large_task_bytes_threshold
-                        && (candidate.score.max_depth as f64) < self.shallow_depth()
+                        && (candidate.score.max_depth as f64)
+                            < 4.0 * self.properties.depth_threshold
                 });
                 if defer {
                     deferred_candidates.push(batch);
@@ -1685,20 +1610,11 @@ impl ReclusterMutator {
 
     /// Fast-path acceptance for very deep, sufficiently large candidates.
     pub(crate) fn passes_early_accept(&self, candidate: &ReclusterTaskCandidate) -> bool {
-        let min_task_bytes = self.large_task_bytes_threshold();
-        candidate.score.max_depth as f64 >= self.early_accept_depth()
-            && candidate.score.selected_total_bytes >= min_task_bytes
-    }
-
-    /// The depth of an early accept.
-    pub(crate) fn early_accept_depth(&self) -> f64 {
         let mature_gate = (2.0 * self.properties.depth_threshold).min(MAX_RECLUSTER_DEPTH as f64);
-        (mature_gate + 1.0).max(self.properties.depth_threshold * 4.0)
-    }
-
-    /// The depth below which a small candidate is deferred.
-    pub(crate) fn shallow_depth(&self) -> f64 {
-        4.0 * self.properties.depth_threshold
+        let early_accept_depth = (mature_gate + 1.0).max(self.properties.depth_threshold * 4.0);
+        let min_task_bytes = self.large_task_bytes_threshold();
+        candidate.score.max_depth as f64 >= early_accept_depth
+            && candidate.score.selected_total_bytes >= min_task_bytes
     }
 
     fn large_task_bytes_threshold(&self) -> usize {
@@ -1896,73 +1812,5 @@ impl ReclusterMutator {
             .into_iter()
             .flatten()
             .collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use databend_storages_common_table_meta::meta::Location;
-
-    use super::HEAD_ROUNDS_PER_TAIL_ROUND;
-    use super::HEAD_ROUNDS_PER_TAIL_ROUND_DEEP;
-    use super::ReclusterTailRounds;
-
-    const EARLY_ACCEPT_DEPTH: f64 = 65.0;
-    const SHALLOW_DEPTH: f64 = 64.0;
-
-    fn tail_rounds(head_depth: Option<usize>, head_rounds: usize) -> ReclusterTailRounds {
-        ReclusterTailRounds {
-            head_depth,
-            head_rounds,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn test_tail_round_share_follows_head_depth() {
-        // No head round yet: the head goes first.
-        assert!(!tail_rounds(None, 100).wants_tail_round(EARLY_ACCEPT_DEPTH, SHALLOW_DEPTH));
-        for (head_depth, head_rounds) in [
-            (65, HEAD_ROUNDS_PER_TAIL_ROUND_DEEP),
-            (64, HEAD_ROUNDS_PER_TAIL_ROUND),
-            (63, 0),
-        ] {
-            let mut tail = tail_rounds(Some(head_depth), head_rounds - head_rounds.min(1));
-            assert_eq!(
-                tail.wants_tail_round(EARLY_ACCEPT_DEPTH, SHALLOW_DEPTH),
-                head_rounds == 0,
-                "head_depth={head_depth}"
-            );
-            tail.head_rounds = head_rounds;
-            assert!(
-                tail.wants_tail_round(EARLY_ACCEPT_DEPTH, SHALLOW_DEPTH),
-                "head_depth={head_depth}"
-            );
-            // A scanned tail gets no more rounds.
-            tail.done = true;
-            assert!(!tail.wants_tail_round(EARLY_ACCEPT_DEPTH, SHALLOW_DEPTH));
-        }
-    }
-
-    #[test]
-    fn test_unscanned_tail_end_follows_its_first_scanned_segment() {
-        let location = |name: &str| -> Location { (name.to_string(), 0) };
-        let segments = ["new", "a", "b", "c", "d"].map(location);
-        let live_segments = segments
-            .iter()
-            .enumerate()
-            .map(|(idx, location)| (location, idx))
-            .collect::<HashMap<_, _>>();
-        let mut tail = ReclusterTailRounds::default();
-        assert_eq!(tail.unscanned_end(&live_segments, segments.len()), 5);
-
-        // "c" and "d" were scanned before "new" was written at the start of the list.
-        tail.scanned_from = Some((location("c"), 2));
-        assert_eq!(tail.unscanned_end(&live_segments, segments.len()), 3);
-        // Once "c" is gone, the scanned tail is still the last two segments.
-        tail.scanned_from = Some((location("gone"), 2));
-        assert_eq!(tail.unscanned_end(&live_segments, segments.len()), 3);
     }
 }
