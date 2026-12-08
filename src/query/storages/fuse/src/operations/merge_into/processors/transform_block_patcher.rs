@@ -553,6 +553,33 @@ impl TransformBlockPatcher {
             || patched.cluster_key_changed
             || patched.deleted_rows > 0
             || patched.rewritten.len() == num_fields
+            || self.overlays_too_deep(patched)
+    }
+
+    /// Whether the column group file of `patched` would leave its block with more column
+    /// groups or more dead bytes than [`OverlayLimit`] allows. Known from the block meta alone.
+    fn overlays_too_deep(&self, patched: &Patched) -> bool {
+        // A dual write writes the whole block each time: its blocks pile up no groups.
+        if !self
+            .shared
+            .partial
+            .as_ref()
+            .is_some_and(|partial| matches!(partial.mode, PartialUpdateMode::ColumnGroup))
+        {
+            return false;
+        }
+        let schema = &self
+            .shared
+            .config
+            .aggregation_ctx
+            .block_builder
+            .source_schema;
+        let rewritten = patched
+            .rewritten
+            .iter()
+            .flat_map(|position| schema.field(*position).leaf_column_ids())
+            .collect::<HashSet<_>>();
+        OVERLAY_LIMIT.exceeded(&patched.block_meta, &rewritten)
     }
 
     /// Decodes the columns `patched` did not read, from `data`, into it, then starts its write.
@@ -667,6 +694,70 @@ impl TransformBlockPatcher {
     }
 }
 
+/// When a block that takes column group files is written whole instead: a column group file
+/// that would leave it with more than `max_groups` files, or with more than `min_dead_bytes`
+/// dead bytes that are also over `max_dead_permille` thousandths of its live bytes. Dead bytes
+/// are the bytes of its files that no column of the block is read from: superseded chunks and
+/// file footers.
+struct OverlayLimit {
+    max_groups: usize,
+    max_dead_permille: u64,
+    /// Below it, the dead bytes of a block are mostly the footers of its small files.
+    min_dead_bytes: u64,
+}
+
+/// A block keeps at most 8 data files and at most as many dead bytes as live ones, so that a
+/// read of all its columns reads at most twice its live bytes, from at most 8 files.
+const OVERLAY_LIMIT: OverlayLimit = OverlayLimit {
+    max_groups: 8,
+    max_dead_permille: 1000,
+    min_dead_bytes: 1024 * 1024,
+};
+
+impl OverlayLimit {
+    /// Whether a column group file of the leaf columns `rewritten` exceeds the limit on `block`.
+    /// The new file is counted with the bytes the chunks of `rewritten` have now.
+    fn exceeded(&self, block: &BlockMeta, rewritten: &HashSet<ColumnId>) -> bool {
+        let mut groups = 1;
+        let mut file_bytes = 0;
+        let mut live_bytes = 0;
+        for file in block.data_files() {
+            let mut serves = false;
+            for (column_id, meta) in file.col_metas {
+                let len = meta.offset_length().1;
+                live_bytes += len;
+                if rewritten.contains(column_id) {
+                    // Its new chunk is in the new file, which holds no other bytes.
+                    file_bytes += len;
+                } else {
+                    serves = true;
+                }
+            }
+            if serves {
+                groups += 1;
+                file_bytes += file_size_of(block, file.location);
+            }
+        }
+        let dead_bytes = file_bytes.saturating_sub(live_bytes);
+        groups > self.max_groups
+            || (dead_bytes > self.min_dead_bytes
+                && dead_bytes.saturating_mul(1000)
+                    > live_bytes.saturating_mul(self.max_dead_permille))
+    }
+}
+
+/// The size of the data file of `block` at `location`.
+fn file_size_of(block: &BlockMeta, location: &str) -> u64 {
+    if !block.is_split() {
+        return block.file_size;
+    }
+    block
+        .column_groups
+        .iter()
+        .find(|group| group.location.0 == location)
+        .map_or(0, |group| group.file_size)
+}
+
 fn mutation_logs(
     entry: MutationLogEntry,
     logical_updated_rows: u64,
@@ -747,7 +838,13 @@ impl Processor for TransformBlockPatcher {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::time::Duration;
+
+    use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
+    use databend_storages_common_table_meta::meta::ColumnMeta;
+    use databend_storages_common_table_meta::meta::Compression;
+    use databend_storages_common_table_meta::meta::SingleColumnMeta;
 
     use super::*;
 
@@ -838,5 +935,142 @@ mod tests {
             .expect("aborted task drops its future")
             .unwrap_err();
         Ok(())
+    }
+
+    fn col_metas(
+        ids: impl IntoIterator<Item = ColumnId>,
+        len: u64,
+    ) -> HashMap<ColumnId, ColumnMeta> {
+        ids.into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let meta = SingleColumnMeta {
+                    offset: i as u64 * len,
+                    len,
+                    num_values: 10,
+                };
+                (id, ColumnMeta::Parquet(meta))
+            })
+            .collect()
+    }
+
+    /// A block of `columns` columns of 100 bytes each in one file of 100 bytes per column
+    /// and 50 bytes of footer.
+    fn block(columns: ColumnId) -> BlockMeta {
+        BlockMeta::new(
+            10,
+            1000,
+            100 * columns as u64 + 50,
+            HashMap::new(),
+            col_metas(0..columns, 100),
+            None,
+            ("b0".to_string(), 2),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Lz4,
+            None,
+        )
+    }
+
+    /// Appends the column group file of `ids` that a patch writes, as the mutation aggregator
+    /// does.
+    fn append(block: &mut BlockMeta, round: usize, ids: &[ColumnId]) {
+        let group = ColumnGroupFileMeta {
+            location: (format!("g{round}"), 2),
+            file_size: 100 * ids.len() as u64 + 50,
+            leaf_column_metas: col_metas(ids.iter().copied(), 100),
+            bloom: None,
+            compression: Compression::Zstd,
+        };
+        block.append_column_group(group).unwrap();
+    }
+
+    /// [`OVERLAY_LIMIT`] for the blocks of these tests, a few KiB.
+    const LIMIT: OverlayLimit = OverlayLimit {
+        min_dead_bytes: 0,
+        ..OVERLAY_LIMIT
+    };
+
+    #[test]
+    fn test_overlay_limit_lets_the_same_columns_be_rewritten_forever() {
+        let mut block = block(30);
+        let ids = [3, 4, 5, 6];
+        // The group the new one supersedes whole counts neither as a file nor as dead bytes.
+        let two_files = OverlayLimit {
+            max_groups: 2,
+            max_dead_permille: 200,
+            min_dead_bytes: 0,
+        };
+        for round in 1..=15 {
+            let rewritten = ids.into_iter().collect();
+            assert!(!LIMIT.exceeded(&block, &rewritten), "round {round}");
+            assert!(!two_files.exceeded(&block, &rewritten), "round {round}");
+            append(&mut block, round, &ids);
+            // A group of the same columns supersedes the previous one whole.
+            assert_eq!(block.column_groups.len(), 2);
+        }
+    }
+
+    /// The first round of a rolling update of 4 columns, shifted by one column per round,
+    /// whose column group file `limit` refuses.
+    fn rolling_update(limit: &OverlayLimit) -> (Option<usize>, BlockMeta) {
+        let mut block = block(30);
+        for round in 1..=15 {
+            let ids = (round as ColumnId..round as ColumnId + 4).collect::<Vec<_>>();
+            if limit.exceeded(&block, &ids.iter().copied().collect()) {
+                return (Some(round), block);
+            }
+            append(&mut block, round, &ids);
+        }
+        (None, block)
+    }
+
+    #[test]
+    fn test_overlay_limit_caps_the_column_groups_of_a_rolling_update() {
+        // Each round leaves one column in the previous group: the base file and 7 groups
+        // remain after round 7, so round 8 would make 9 files.
+        let groups_only = OverlayLimit {
+            max_groups: 8,
+            max_dead_permille: 100_000,
+            min_dead_bytes: 0,
+        };
+        let (round, block) = rolling_update(&groups_only);
+        assert_eq!(round, Some(8));
+        assert_eq!(block.column_groups.len(), 8);
+
+        // Each superseded group keeps 350 dead bytes of its 450: round 7 would leave 3,150
+        // dead bytes for 3,000 live ones.
+        let (round, block) = rolling_update(&LIMIT);
+        assert_eq!(round, Some(7));
+        assert_eq!(block.column_groups.len(), 7);
+    }
+
+    #[test]
+    fn test_overlay_limit_caps_dead_bytes() {
+        let mut block = block(10);
+        // 6 of 10 columns rewritten: the base file keeps 650 dead bytes, its footer included,
+        // for 1,000 live ones.
+        let ids: Vec<ColumnId> = (0..6).collect();
+        assert!(!LIMIT.exceeded(&block, &ids.iter().copied().collect()));
+        append(&mut block, 1, &ids);
+        // Then 4 more, one of them from the first group: 1,100 dead bytes.
+        let ids: HashSet<ColumnId> = [5, 6, 7, 8].into_iter().collect();
+        assert!(LIMIT.exceeded(&block, &ids));
+        let lenient = OverlayLimit {
+            max_groups: 8,
+            max_dead_permille: 2000,
+            min_dead_bytes: 0,
+        };
+        assert!(!lenient.exceeded(&block, &ids));
+        // The footers of small files are no reason to write a block whole.
+        assert!(!OVERLAY_LIMIT.exceeded(&block, &ids));
     }
 }
