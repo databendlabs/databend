@@ -252,6 +252,27 @@ select count(*) from t where d = 2
 ----
 1
 
+# External tables are in storage their users write, where a block location can hold the data of
+# a block of another table, so they do not use the cache. A second scan with the same filter
+# still reads the block: had the first one recorded the filter, it would skip the block and scan
+# no byte. `like '%none%'` is not pruned by statistics or bloom filters, which would skip the
+# block too.
+statement ok
+create or replace table ext(id int, s string) 'fs:///tmp/09_0066_condition_cache_external/'
+
+statement ok
+insert into ext values (1, 'a'), (2, 'b'), (3, 'c')
+
+query I
+select count(*) from ext where s like '%none%'
+----
+0
+
+query T
+explain analyze select count(*) from ext where s like '%none%'
+----
+<slt:ignore>bytes scanned: <slt:ignore>
+
 statement ok
 unset enable_condition_cache
 
