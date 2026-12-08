@@ -276,6 +276,11 @@ impl<S: RowSelection> ValueVisitor for SelectionVisitor<S> {
     }
 }
 
+/// Whether `column` has a decimal child whose width is not the strict width
+/// of its precision. Such a child cannot be appended in bulk to a builder,
+/// which has the strict width; pushing row by row converts it. An encoded
+/// child is reported too, since the width of its decoded values is not known
+/// here.
 fn has_non_strict_child(column: &Column) -> bool {
     match column {
         Column::Decimal(decimal) => !decimal.is_strict_decimal(),
