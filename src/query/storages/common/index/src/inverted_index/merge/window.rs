@@ -98,13 +98,29 @@ pub struct WindowMergeStats {
     /// Opening the field and the term range of every source.
     pub setup: Duration,
     /// Reading and decoding the postings of the terms, and assigning their docs to outputs.
+    /// Covers `postings_open` and `positions`; the rest walks the docs, decoding their ids
+    /// and frequencies, and maps each to its output row.
     pub postings: Duration,
+    /// Opening the posting list of a term in a source, which reads its bytes: a source read
+    /// as a stream may wait here for them to arrive.
+    pub postings_open: Duration,
+    /// Decoding the positions of the docs and delta-encoding them into the slices.
+    pub positions: Duration,
+    /// Advancing the merge of the term streams of the sources to the next term.
+    pub term_merge: Duration,
     /// Ordering the docs of every term in every output and appending them to the slices.
     pub distribute: Duration,
     /// The whole window; what the stages above leave is the merge of the term streams.
     pub total: Duration,
     pub terms: u64,
     pub docs: u64,
+    /// Posting lists opened: one per term and source that has it.
+    pub posting_lists: u64,
+    /// Bytes of the doc and frequency lists, and of the positions, of those posting lists.
+    pub postings_bytes: u64,
+    pub positions_bytes: u64,
+    /// Positions copied into the slices.
+    pub positions_count: u64,
 }
 
 /// Decodes the postings of `window` from every source and distributes them to the outputs.
@@ -180,7 +196,13 @@ pub fn merge_window_with_stats(
     let mut positions = Vec::new();
     let mut visited = 0usize;
     stats.setup = started.elapsed();
-    while merger.advance() {
+    loop {
+        let merge_start = Instant::now();
+        let advanced = merger.advance();
+        stats.term_merge += merge_start.elapsed();
+        if !advanced {
+            break;
+        }
         check_interrupt()?;
         let term_start = Instant::now();
         let key = merger.key();
@@ -189,10 +211,15 @@ pub fn merge_window_with_stats(
             false => field_option,
         };
         for (source, term_info) in merger.current_segment_ords_and_term_infos() {
+            stats.posting_lists += 1;
+            stats.postings_bytes += term_info.postings_range.len() as u64;
+            stats.positions_bytes += term_info.positions_range.len() as u64;
             // The field option drives decoding: Tantivy recognizes JSON terms stored without
             // frequencies by their layout, like the index writer and the readers do.
+            let open_start = Instant::now();
             let mut cursor =
                 inverted[source].read_postings_from_terminfo(&term_info, field_option)?;
+            stats.postings_open += open_start.elapsed();
             let mut doc = cursor.doc();
             while doc != TERMINATED {
                 visited += 1;
@@ -208,6 +235,7 @@ pub fn merge_window_with_stats(
                 };
                 let start = bucket.slice.positions.len() as u32;
                 if option.has_positions() {
+                    let positions_start = Instant::now();
                     positions.clear();
                     cursor.positions(&mut positions);
                     let mut last = 0;
@@ -215,6 +243,8 @@ pub fn merge_window_with_stats(
                         bucket.slice.positions.push(position - last);
                         last = *position;
                     }
+                    stats.positions_count += positions.len() as u64;
+                    stats.positions += positions_start.elapsed();
                 }
                 let end = bucket.slice.positions.len() as u32;
                 bucket.pending.push(SliceDoc {

@@ -254,6 +254,8 @@ mod tests {
     use tantivy::schema::TextOptions;
 
     use super::super::output::merge_fast_fields;
+    use super::super::window::WindowMergeStats;
+    use super::super::window::merge_window_with_stats;
     use super::*;
     use crate::init_test_runtime;
     use crate::inverted_index::InvertedIndexBundleBuilder;
@@ -973,5 +975,67 @@ mod tests {
         let mut missing = source();
         missing.num_rows = 11;
         assert!(open_merge_source(operator.clone(), &missing, Some(&schema)).is_err());
+    }
+
+    #[test]
+    fn test_window_stats_count_the_postings_read() {
+        let operator = setup();
+        for (option, has_positions) in [
+            (IndexRecordOption::WithFreqsAndPositions, true),
+            (IndexRecordOption::WithFreqs, false),
+        ] {
+            let schema = schema(option, false);
+            let sources = vec![
+                write_source(&operator, &schema, "s/a.index", &ids(0..300), usize::MAX),
+                write_source(&operator, &schema, "s/b.index", &ids(300..500), usize::MAX),
+            ];
+            let mut readers = Vec::new();
+            for source in &sources {
+                readers.push(open_merge_source(operator.clone(), source, Some(&schema)).unwrap());
+            }
+            let mapping = RowMapping::build(&[300, 200], vec![vec![
+                SourceRows {
+                    source: 0,
+                    rows: 0..300,
+                },
+                SourceRows {
+                    source: 1,
+                    rows: 0..200,
+                },
+            ]])
+            .unwrap();
+            let tables = readers
+                .iter()
+                .map(|reader| {
+                    scan_source_costs(reader, &schema, checkpoint_bytes_for(1024)).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let mut totals = WindowMergeStats::default();
+            for window in &plan_index_windows(&schema, &tables, 1024, 0, 0) {
+                let (_, stats) =
+                    merge_window_with_stats(&readers, &mapping, window, &|| Ok(())).unwrap();
+                assert!(stats.postings_open + stats.positions <= stats.postings);
+                assert!(stats.setup + stats.postings + stats.distribute <= stats.total);
+                totals.terms += stats.terms;
+                totals.docs += stats.docs;
+                totals.posting_lists += stats.posting_lists;
+                totals.postings_bytes += stats.postings_bytes;
+                totals.positions_bytes += stats.positions_bytes;
+                totals.positions_count += stats.positions_count;
+            }
+            // Every term of a source is one posting list; terms in both sources count twice.
+            assert!(totals.posting_lists >= totals.terms);
+            assert!(totals.posting_lists < 2 * totals.terms);
+            assert!(totals.docs >= totals.posting_lists);
+            assert!(totals.postings_bytes > 0);
+            // A doc holds a term once at least: as many positions as docs, or none.
+            if has_positions {
+                assert!(totals.positions_count >= totals.docs);
+                assert!(totals.positions_bytes > 0);
+            } else {
+                assert_eq!(totals.positions_count, 0);
+                assert_eq!(totals.positions_bytes, 0);
+            }
+        }
     }
 }

@@ -135,10 +135,17 @@ pub(super) struct InvertedIndexMerger {
 struct WindowStats {
     setup_nanos: AtomicU64,
     postings_nanos: AtomicU64,
+    postings_open_nanos: AtomicU64,
+    positions_nanos: AtomicU64,
+    term_merge_nanos: AtomicU64,
     distribute_nanos: AtomicU64,
     total_nanos: AtomicU64,
     terms: AtomicU64,
     docs: AtomicU64,
+    posting_lists: AtomicU64,
+    postings_bytes: AtomicU64,
+    positions_bytes: AtomicU64,
+    positions_count: AtomicU64,
 }
 
 impl WindowStats {
@@ -304,11 +311,18 @@ impl Drop for InvertedIndexMerger {
         let total = WindowStats::duration(&stats.total_nanos);
         let setup = WindowStats::duration(&stats.setup_nanos);
         let postings = WindowStats::duration(&stats.postings_nanos);
+        let postings_open = WindowStats::duration(&stats.postings_open_nanos);
+        let positions = WindowStats::duration(&stats.positions_nanos);
+        let term_merge = WindowStats::duration(&stats.term_merge_nanos);
         let distribute = WindowStats::duration(&stats.distribute_nanos);
+        let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         log::info!(
             "inverted index merge of {} read its partitions in {:?}: sources={}, partitions={}, \
              terms={}, docs={}, read={total:?}, read_setup={setup:?}, read_postings={postings:?}, \
              read_distribute={distribute:?}, read_term_merge={:?}, \
+             read_postings_open={postings_open:?}, read_positions={positions:?}, \
+             read_postings_docs={:?}, read_term_advance={term_merge:?}, \
+             posting_lists={}, postings_bytes={}, positions_bytes={}, positions={}, \
              stream_fetches={}, stream_fetched_bytes={}, reads_behind_stream={}, \
              stream_resident_peak_bytes={}, memory_mib=[{}]",
             self.name,
@@ -318,6 +332,11 @@ impl Drop for InvertedIndexMerger {
             stats.terms.load(Ordering::Relaxed),
             stats.docs.load(Ordering::Relaxed),
             total.saturating_sub(setup + postings + distribute),
+            postings.saturating_sub(postings_open + positions),
+            count(&stats.posting_lists),
+            count(&stats.postings_bytes),
+            count(&stats.positions_bytes),
+            count(&stats.positions_count),
             totals[0],
             totals[1],
             totals[2],
@@ -354,10 +373,21 @@ impl BlockIndexMerger for InvertedIndexMerger {
         let stats = &self.stats;
         WindowStats::add(&stats.setup_nanos, window_stats.setup);
         WindowStats::add(&stats.postings_nanos, window_stats.postings);
+        WindowStats::add(&stats.postings_open_nanos, window_stats.postings_open);
+        WindowStats::add(&stats.positions_nanos, window_stats.positions);
+        WindowStats::add(&stats.term_merge_nanos, window_stats.term_merge);
         WindowStats::add(&stats.distribute_nanos, window_stats.distribute);
         WindowStats::add(&stats.total_nanos, window_stats.total);
         stats.terms.fetch_add(window_stats.terms, Ordering::Relaxed);
         stats.docs.fetch_add(window_stats.docs, Ordering::Relaxed);
+        for (counter, value) in [
+            (&stats.posting_lists, window_stats.posting_lists),
+            (&stats.postings_bytes, window_stats.postings_bytes),
+            (&stats.positions_bytes, window_stats.positions_bytes),
+            (&stats.positions_count, window_stats.positions_count),
+        ] {
+            counter.fetch_add(value, Ordering::Relaxed);
+        }
         let mut result = Vec::with_capacity(slices.len());
         for slice in slices {
             result.push(BlockIndexSlice::new(
