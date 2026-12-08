@@ -28,11 +28,10 @@ use databend_common_expression::Constant;
 use databend_common_expression::Domain;
 use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDomain;
 use databend_common_expression::types::NumberScalar;
-use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 
 use super::builder::should_enable_runtime_filter;
 use super::packet::JoinRuntimeFilterPacket;
@@ -139,20 +138,14 @@ fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr
                 scalar: scalar_ref.to_owned(),
                 data_type: probe_data_type.clone(),
             });
-            check_function(
-                probe_key.span(),
-                "eq",
-                &[],
-                vec![probe_key.clone(), value],
-                &BUILTIN_FUNCTIONS,
-            )
+            local_fn!("eq").call_with_span(probe_key.span(), vec![probe_key.clone(), value])
         })
         .collect::<Result<Vec<_>>>()?;
 
     let expr = if eq_exprs.len() == 1 {
         eq_exprs[0].clone()
     } else {
-        check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)?
+        local_fn!("or_filters").call(eq_exprs)?
     };
 
     Ok((expr, inlist_value_count))

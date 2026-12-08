@@ -16,15 +16,17 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
+use databend_common_expression::Constant;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Domain;
 use databend_common_expression::Evaluator;
+use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
-use databend_common_expression::RawExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
@@ -253,19 +255,12 @@ fn dedup_column(
     func_ctx: &FunctionContext,
     data_type: &DataType,
 ) -> Result<Column> {
-    let array_expr = RawExpr::Constant {
+    let array_expr = Expr::Constant(Constant {
         span: None,
         scalar: Scalar::Array(column),
-        data_type: Some(DataType::Array(Box::new(data_type.clone()))),
-    };
-    let distinct_expr = RawExpr::FunctionCall {
-        span: None,
-        name: "array_distinct".to_string(),
-        params: vec![],
-        args: vec![array_expr],
-    };
-
-    let expr = databend_common_expression::type_check::check(distinct_expr, &BUILTIN_FUNCTIONS)?;
+        data_type: DataType::Array(Box::new(data_type.clone())),
+    });
+    let expr = local_fn!("array_distinct").call(vec![array_expr])?;
     let evaluator = Evaluator::new_constant(func_ctx, &BUILTIN_FUNCTIONS);
     let value = evaluator.run(&expr)?;
 

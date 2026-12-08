@@ -21,8 +21,7 @@ use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
 pub use databend_common_expression::hash_util::hash_by_method;
 pub use databend_common_expression::hash_util::hash_by_method_for_bloom;
-use databend_common_expression::type_check::check_function;
-use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 
 pub(crate) fn build_schema_wrap_nullable(build_schema: &DataSchemaRef) -> DataSchemaRef {
     let mut nullable_field = Vec::with_capacity(build_schema.fields().len());
@@ -62,19 +61,8 @@ pub(crate) fn min_max_filter(
         scalar: max,
         data_type: bound_type,
     });
-    let gte = check_function(
-        probe_key.span(),
-        "gte",
-        &[],
-        vec![probe_key.clone(), min],
-        &BUILTIN_FUNCTIONS,
-    )?;
-    let lte = check_function(
-        probe_key.span(),
-        "lte",
-        &[],
-        vec![probe_key.clone(), max],
-        &BUILTIN_FUNCTIONS,
-    )?;
-    check_function(None, "and_filters", &[], vec![gte, lte], &BUILTIN_FUNCTIONS)
+    let span = probe_key.span();
+    let gte = local_fn!("gte").call_with_span(span, vec![probe_key.clone(), min])?;
+    let lte = local_fn!("lte").call_with_span(span, vec![probe_key.clone(), max])?;
+    local_fn!("and_filters").call(vec![gte, lte])
 }
