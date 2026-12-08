@@ -21,7 +21,7 @@ carried it.
 
 If the submission is still being prepared or is no longer recoverable, or a
 retry finds no submission and may not run it again, the server returns HTTP
-`409`, `QuerySubmissionOutcomeUnknown` (`1136`). This does not mean SQL was not
+`409`, `QuerySubmissionOutcomeUnknown` (`1136`, SQLSTATE `08007`). This does not mean SQL was not
 executed. A client may back off and retry with a larger attempt: a submission
 that was still being prepared is then recovered, and a refused one keeps
 returning `1136` without running anything. Do not reset the attempt to `0` or
