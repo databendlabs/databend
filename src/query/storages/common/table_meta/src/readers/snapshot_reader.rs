@@ -157,6 +157,18 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(snapshot.schema.num_fields(), 3);
+        // A tuple without fields has no leaf column, so the next column may take its column id.
+        let empty_tuple = TableDataType::Tuple {
+            fields_name: vec![],
+            fields_type: vec![],
+        };
+        let snapshot = read(vec![
+            field("a", int.clone(), 0),
+            field("e", empty_tuple, 1),
+            field("b", int.clone(), 1),
+        ])
+        .unwrap();
+        assert_eq!(snapshot.schema.num_fields(), 3);
 
         for (fields, reason) in [
             (
@@ -195,8 +207,13 @@ mod tests {
                 "reserved column id",
             ),
             (
-                vec![field("t", tuple, FILE_LAST_MODIFIED_COLUMN_ID - 1)],
+                vec![field("t", tuple.clone(), FILE_LAST_MODIFIED_COLUMN_ID - 1)],
                 "reserved column id",
+            ),
+            // The column ids of the tuple would go past the largest column id.
+            (
+                vec![field("t", tuple, ColumnId::MAX)],
+                "column ids of column \"t\" out of range",
             ),
         ] {
             let err = read(fields).unwrap_err();

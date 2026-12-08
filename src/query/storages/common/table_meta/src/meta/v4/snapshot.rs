@@ -360,10 +360,11 @@ impl TableSnapshot {
                 );
             }
             // A field takes the column ids from its own up to one per leaf column.
-            let num_leaf_columns = field.data_type().num_leaf_columns() as ColumnId;
+            let num_leaf_columns = field.data_type().num_leaf_columns();
             let first = field.column_id();
-            let last = first
-                .checked_add(num_leaf_columns.saturating_sub(1))
+            let last = ColumnId::try_from(num_leaf_columns.saturating_sub(1))
+                .ok()
+                .and_then(|offset| first.checked_add(offset))
                 .ok_or_else(|| {
                     self.invalid_schema(format!(
                         "column ids of column {:?} out of range",
