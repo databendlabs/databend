@@ -4,7 +4,8 @@
 Enforces the description bar from AI_POLICY.md on the PR body: the author
 must describe the concrete problem in their own words, concisely. Bloated
 descriptions, pasted log/stack dumps, repeated boilerplate, and a Summary
-section left at its template placeholder are rejected.
+section left at its template placeholder are rejected. When `Benchmark Test`
+is checked, results must come from S3 storage (real S3 or MinIO), not local FS.
 
 Scope note: the `## AI assistance` section is validated by the separate
 `ai_assistance` job (check_pr_ai_assistance.py); this script intentionally
@@ -41,6 +42,10 @@ ALLOWED_H2_SECTIONS = frozenset(
 )
 CHECKBOX_ONLY_SECTIONS = frozenset({"tests", "type of change", "compatibility"})
 HARDEN_SKILL_URL = "https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md"
+BENCHMARK_CHECKED_RE = re.compile(r"(?im)^\s*-\s+\[[xX]\]\s+Benchmark Test\b")
+LOCAL_FS_RE = re.compile(
+    r"(?i)\blocal[\s_-]?(?:fs|file[\s_-]?system)\b|\btype\s*=\s*[\"']fs[\"']"
+)
 
 
 def strip_html_comments(text):
@@ -160,6 +165,20 @@ def validate_template_structure(body):
     return problems
 
 
+def validate_benchmark_storage(body):
+    """Benchmark results must come from S3 storage (real S3 or MinIO), not local FS."""
+    if not BENCHMARK_CHECKED_RE.search(body):
+        return []
+    plain = strip_html_comments(body)
+    if LOCAL_FS_RE.search(plain):
+        return [
+            "benchmark results mention local FS storage - local FS hides "
+            "object-storage latency; rerun on S3 (real S3 or MinIO) and "
+            "state the backend in `## Summary`"
+        ]
+    return []
+
+
 def validate_body(body):
     """Return a list of human-readable problems (empty when the body is fine)."""
     problems = []
@@ -204,6 +223,7 @@ def validate_body(body):
             % (MAX_LINE_REPEATS, dups[0][:60])
         )
     problems.extend(validate_template_structure(body))
+    problems.extend(validate_benchmark_storage(body))
     return problems
 
 

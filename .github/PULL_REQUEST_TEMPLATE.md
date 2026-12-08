@@ -7,6 +7,7 @@ Keep the Summary concise and clear. Avoid long blocks of prose.
 
 Prefer short bullets for changes and a small table for comparisons or test results. For behavior changes, compare `main` and this PR for the same input or workload. A small ASCII diagram can help when the execution path changes.
 Explain why the change matters and how you validated it.
+Benchmark results must run on S3 storage (real S3 or MinIO) and state the backend; local FS results are rejected.
 Do NOT paste model transcripts, long logs, or stack traces here - link a gist or use <details>.
 The automated PR Assistant checks reject bloated, repetitive, or template-placeholder descriptions.
 
