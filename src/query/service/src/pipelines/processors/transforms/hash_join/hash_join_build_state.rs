@@ -55,6 +55,7 @@ use tokio::sync::Barrier;
 use super::concat_buffer::ConcatBuffer;
 use super::desc::RuntimeFilterDesc;
 use super::runtime_filter::JoinRuntimeFilterPacket;
+use super::runtime_filter::SharedBloomCollector;
 use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::pipelines::processors::HashJoinState;
 use crate::pipelines::processors::transforms::UniqueFixedKeyHashJoinHashTable;
@@ -108,6 +109,7 @@ pub struct HashJoinBuildState {
     pub(crate) broadcast_id: Option<u32>,
     pub(crate) is_runtime_filter_added: AtomicBool,
     runtime_filter_packets: Mutex<Vec<JoinRuntimeFilterPacket>>,
+    pub(crate) shared_bloom: Arc<SharedBloomCollector>,
 }
 
 impl HashJoinBuildState {
@@ -145,6 +147,10 @@ impl HashJoinBuildState {
         let settings = ctx.get_settings();
         let concat_threshold = settings.get_max_block_size()? as usize * 16;
         let memory_settings = MemorySettings::from_join_settings(&ctx)?;
+        let shared_bloom = SharedBloomCollector::new(
+            &hash_join_state.hash_join_desc.runtime_filter.filters,
+            settings.get_bloom_runtime_filter_threshold()? as usize,
+        )?;
 
         Ok(Arc::new(Self {
             ctx,
@@ -165,6 +171,7 @@ impl HashJoinBuildState {
             broadcast_id,
             is_runtime_filter_added: AtomicBool::new(false),
             runtime_filter_packets: Mutex::new(Vec::new()),
+            shared_bloom,
         }))
     }
 

@@ -419,14 +419,14 @@ impl HashJoin {
         builder: &mut PipelineBuilder,
         desc: Arc<HashJoinDesc>,
     ) -> Result<()> {
-        let factory = self.join_factory(builder, desc)?;
-
-        // We must build the runtime filter before constructing the child nodes,
-        // as we will inject some runtime filter information into the context for the child nodes to use.
-        let rf_desc = RuntimeFiltersDesc::create(&builder.ctx, self)?;
+        let factory = self.join_factory(builder, desc.clone())?;
 
         // States shared by all join processors at spill level 0.
         let level_states = factory.create_level_states(0)?;
+
+        // We must build the runtime filter before constructing the child nodes,
+        // as we will inject some runtime filter information into the context for the child nodes to use.
+        let rf_desc = RuntimeFiltersDesc::create(&builder.ctx, self, desc, level_states.clone())?;
 
         // After common subexpression elimination is completed, we can delete this type of code.
         if let Some((build_cache_index, column_map)) = &self.build_side_cache_info {

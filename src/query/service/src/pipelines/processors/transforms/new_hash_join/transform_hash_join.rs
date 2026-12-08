@@ -51,6 +51,7 @@ pub struct TransformHashJoin {
     rf_desc: Arc<RuntimeFiltersDesc>,
     broadcast_right_sync: Option<(Arc<BroadcastRightSyncDesc>, Arc<BasicHashJoinState>)>,
     runtime_filter_builder: Option<RuntimeFilterLocalBuilder>,
+    deferred_rf_globalization: bool,
     instant: Instant,
     _p: PhantomPinned,
 }
@@ -80,6 +81,7 @@ impl TransformHashJoin {
             stage_sync_barrier,
             joined_data: None,
             runtime_filter_builder,
+            deferred_rf_globalization: false,
             stage: Stage::Build(BuildState {
                 finished: false,
                 build_data: None,
@@ -239,12 +241,21 @@ impl Processor for TransformHashJoin {
                 let _wait_res = self.stage_sync_barrier.wait().await;
                 let before_wait = self.instant.elapsed();
 
-                if wait_res.is_leader() {
-                    info!("HashJoin build stage finished");
-                    self.rf_desc.globalization().await?;
+                let defer_for_exact = self.rf_desc.should_defer_globalization_for_exact();
+                if defer_for_exact {
+                    self.deferred_rf_globalization = true;
+                    if wait_res.is_leader() {
+                        info!(
+                            "HashJoin build stage finished; deferring runtime filter publication until BuildFinal completes for exact broadcast RF"
+                        );
+                    }
+                } else {
+                    if wait_res.is_leader() {
+                        info!("HashJoin build stage finished");
+                        self.rf_desc.globalization(false).await?;
+                    }
+                    let _wait_res = self.stage_sync_barrier.wait().await;
                 }
-
-                let _wait_res = self.stage_sync_barrier.wait().await;
                 let wait_rf_elapsed = self.instant.elapsed() - before_wait;
 
                 log::info!(
@@ -258,6 +269,13 @@ impl Processor for TransformHashJoin {
                 Stage::BuildFinal(BuildFinalState::new())
             }
             Stage::BuildFinal(_) => {
+                if self.deferred_rf_globalization {
+                    self.deferred_rf_globalization = false;
+                    if wait_res.is_leader() {
+                        self.rf_desc.globalization(true).await?;
+                    }
+                    let _wait_res = self.stage_sync_barrier.wait().await;
+                }
                 let wait_elapsed = self.instant.elapsed() - elapsed;
                 log::info!(
                     "HashJoin build final stage, sync work elapsed: {:?}, wait elapsed: {:?}",

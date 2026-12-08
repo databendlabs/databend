@@ -110,7 +110,7 @@ const SALT: [u32; 8] = [
 
 /// Each block is 256 bits, broken up into eight contiguous "words", each consisting of 32 bits.
 /// Each word is thought of as an array of bits; each bit is either "set" or "not set".
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(transparent)]
 struct Block([u32; 8]);
 
@@ -245,7 +245,7 @@ impl BlockAtomic {
 ///
 /// The creation of this structure is based on the [`crate::file::properties::BloomFilterProperties`]
 /// struct set via [`crate::file::properties::WriterProperties`] and is thus hidden by default.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sbbf(Vec<Block>);
 
 #[derive(Debug)]
@@ -266,6 +266,18 @@ fn optimal_num_of_bytes(num_bytes: usize) -> usize {
     num_bytes.next_power_of_two()
 }
 
+#[inline]
+fn floor_power_of_two(value: usize) -> usize {
+    debug_assert!(value > 0);
+    1usize << (usize::BITS - 1 - value.leading_zeros())
+}
+
+#[inline]
+fn optimal_num_of_bytes_capped(num_bytes: usize, max_bytes: usize) -> usize {
+    let cap = floor_power_of_two(max_bytes.clamp(BITSET_MIN_LENGTH, BITSET_MAX_LENGTH));
+    optimal_num_of_bytes(num_bytes.min(cap))
+}
+
 // see http://algo2.iti.kit.edu/documents/cacheefficientbloomfilters-jea.pdf
 // given fpp = (1 - e^(-k * n / m)) ^ k
 // we have m = - k * n / ln(1 - fpp ^ (1 / k))
@@ -277,16 +289,41 @@ fn num_of_bits_from_ndv_fpp(ndv: u64, fpp: f64) -> usize {
 }
 
 impl Sbbf {
-    /// Create a new [Sbbf] with given number of distinct values and false positive probability.
-    /// Will return an error if `fpp` is greater than or equal to 1.0 or less than 0.0.
-    pub fn new_with_ndv_fpp(ndv: u64, fpp: f64) -> Result<Self, String> {
+    /// Compute the power-of-two byte size for an [Sbbf] sized for `(ndv, fpp)`,
+    /// bounded above by `max_bytes` (rounded down to a power of two within `[BITSET_MIN_LENGTH, BITSET_MAX_LENGTH]`).
+    pub fn optimal_bytes_for_ndv_fpp_max_bytes(
+        ndv: u64,
+        fpp: f64,
+        max_bytes: usize,
+    ) -> Result<usize, String> {
         if !(0.0..1.0).contains(&fpp) {
             return Err(format!(
                 "False positive probability must be between 0.0 and 1.0, got {fpp}"
             ));
         }
         let num_bits = num_of_bits_from_ndv_fpp(ndv, fpp);
-        Ok(Self::new_with_num_of_bytes(num_bits / 8))
+        Ok(optimal_num_of_bytes_capped(num_bits / 8, max_bytes))
+    }
+
+    /// Create a new [Sbbf] with given number of distinct values and false positive probability.
+    /// Will return an error if `fpp` is greater than or equal to 1.0 or less than 0.0.
+    pub fn new_with_ndv_fpp(ndv: u64, fpp: f64) -> Result<Self, String> {
+        Self::new_with_ndv_fpp_max_bytes(ndv, fpp, BITSET_MAX_LENGTH)
+    }
+
+    /// Create a new [Sbbf] sized for `(ndv, fpp)` with memory strictly bounded by `max_bytes`.
+    pub fn new_with_ndv_fpp_max_bytes(
+        ndv: u64,
+        fpp: f64,
+        max_bytes: usize,
+    ) -> Result<Self, String> {
+        let num_bytes = Self::optimal_bytes_for_ndv_fpp_max_bytes(ndv, fpp, max_bytes)?;
+        Ok(Self::new_with_num_of_bytes(num_bytes))
+    }
+
+    /// Create a new [Sbbf] with the requested byte capacity (clamped and rounded to a power of two).
+    pub fn with_num_of_bytes(num_bytes: usize) -> Self {
+        Self::new_with_num_of_bytes(num_bytes)
     }
 
     /// Create a new [Sbbf] with given number of bytes, the exact number of bytes will be adjusted
@@ -440,6 +477,75 @@ impl Sbbf {
         }
     }
 
+    /// Fold this filter down to `target_blocks` (a power of two <= `self.num_blocks()`).
+    pub fn fold_to_blocks(&mut self, target_blocks: usize) {
+        let mut len = self.0.len();
+        if target_blocks == 0
+            || target_blocks >= len
+            || !len.is_power_of_two()
+            || !target_blocks.is_power_of_two()
+        {
+            return;
+        }
+        while len > target_blocks {
+            let half = len / 2;
+            for i in 0..half {
+                self.0[i] = self.0[2 * i].union(&self.0[2 * i + 1]);
+            }
+            len = half;
+        }
+        self.0.truncate(len);
+        self.0.shrink_to_fit();
+    }
+
+    /// Merge another bloom filter into this one, folding the larger power-of-two filter down to
+    /// match if their block counts differ.
+    pub fn union_folding(&mut self, mut other: Self) {
+        if self.0.len() > other.0.len() {
+            self.fold_to_blocks(other.0.len());
+        } else if other.0.len() > self.0.len() {
+            other.fold_to_blocks(self.0.len());
+        }
+        self.union(&other);
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.0.len() * size_of::<Block>()
+    }
+
+    /// Export all blocks as a flat vector of `u32` words (8 words per block).
+    pub fn to_u32_words(&self) -> Vec<u32> {
+        let mut words = Vec::with_capacity(self.0.len() * 8);
+        for block in &self.0 {
+            words.extend_from_slice(&block.0);
+        }
+        words
+    }
+
+    /// Reconstruct an [Sbbf] from a flat slice of `u32` words (8 words per block).
+    pub fn from_u32_words(words: &[u32]) -> Result<Self, String> {
+        if words.len() < 8 || !words.len().is_multiple_of(8) {
+            return Err(format!(
+                "Invalid Sbbf word length {}: must be a non-zero multiple of 8",
+                words.len()
+            ));
+        }
+        let num_blocks = words.len() / 8;
+        if !num_blocks.is_power_of_two() {
+            return Err(format!(
+                "Invalid Sbbf block count {}: must be a power of two",
+                num_blocks
+            ));
+        }
+        let (chunks, _) = words.as_chunks::<8>();
+        let blocks = chunks.iter().map(|&chunk| Block(chunk)).collect();
+        Ok(Self(blocks))
+    }
+
     /// Return the total in memory size of this bloom filter in bytes
     pub fn estimated_memory_size(&self) -> usize {
         self.0.capacity() * std::mem::size_of::<Block>()
@@ -448,13 +554,20 @@ impl Sbbf {
 
 impl SbbfAtomic {
     pub fn new_with_ndv_fpp(ndv: u64, fpp: f64) -> Result<Self, String> {
-        if !(0.0..1.0).contains(&fpp) {
-            return Err(format!(
-                "False positive probability must be between 0.0 and 1.0, got {fpp}"
-            ));
-        }
-        let num_bits = num_of_bits_from_ndv_fpp(ndv, fpp);
-        Ok(Self::new_with_num_of_bytes(num_bits / 8))
+        Self::new_with_ndv_fpp_max_bytes(ndv, fpp, BITSET_MAX_LENGTH)
+    }
+
+    pub fn new_with_ndv_fpp_max_bytes(
+        ndv: u64,
+        fpp: f64,
+        max_bytes: usize,
+    ) -> Result<Self, String> {
+        let num_bytes = Sbbf::optimal_bytes_for_ndv_fpp_max_bytes(ndv, fpp, max_bytes)?;
+        Ok(Self::new_with_num_of_bytes(num_bytes))
+    }
+
+    pub fn with_num_of_bytes(num_bytes: usize) -> Self {
+        Self::new_with_num_of_bytes(num_bytes)
     }
 
     pub(crate) fn new_with_num_of_bytes(num_bytes: usize) -> Self {
@@ -525,16 +638,12 @@ impl SbbfAtomic {
     }
 
     pub fn finish(self) -> Sbbf {
+        // `BlockAtomic` and `Block` share layout (size 32, align 4), so consuming by value
+        // allows `Vec::collect` to reuse the existing heap allocation in place.
         let blocks: Vec<Block> = self
             .0
             .into_iter()
-            .map(|block| {
-                let mut arr = [0u32; 8];
-                for (dst, src) in arr.iter_mut().zip(block.0.iter()) {
-                    *dst = src.load(Ordering::Relaxed);
-                }
-                Block(arr)
-            })
+            .map(|block| Block(block.0.map(AtomicU32::into_inner)))
             .collect();
         Sbbf(blocks)
     }
@@ -859,5 +968,49 @@ mod tests {
         ] {
             assert_eq!(*num_bits, num_of_bits_from_ndv_fpp(*ndv, *fpp) as u64);
         }
+    }
+
+    #[test]
+    fn test_sbbf_new_with_ndv_fpp_max_bytes_caps_size() {
+        const CAP_64_MIB: usize = 64 * 1024 * 1024;
+        // 20M keys at 1% FPP -> 32 MiB (< 64 MiB cap)
+        assert_eq!(
+            Sbbf::optimal_bytes_for_ndv_fpp_max_bytes(20_000_000, 0.01, CAP_64_MIB).unwrap(),
+            32 * 1024 * 1024
+        );
+        // 32M keys at 1% FPP -> 64 MiB (hits 64 MiB cap)
+        assert_eq!(
+            Sbbf::optimal_bytes_for_ndv_fpp_max_bytes(32_000_000, 0.01, CAP_64_MIB).unwrap(),
+            CAP_64_MIB
+        );
+        // 100M keys at 1% FPP -> strictly capped at 64 MiB (never 128 MiB)
+        assert_eq!(
+            Sbbf::optimal_bytes_for_ndv_fpp_max_bytes(100_000_000, 0.01, CAP_64_MIB).unwrap(),
+            CAP_64_MIB
+        );
+        // Non-power-of-two cap floors safely to a power of two <= cap.
+        let small = Sbbf::new_with_ndv_fpp_max_bytes(1_000_000, 0.01, 500_000).unwrap();
+        assert_eq!(small.byte_len(), 256 * 1024);
+        assert!(small.estimated_memory_size() <= 500_000);
+    }
+
+    #[test]
+    fn test_sbbf_u32_words_roundtrip_and_union_folding() {
+        let hashes_a: Vec<u64> = (0..2_000).map(mix_hash).collect();
+        let hashes_b: Vec<u64> = (2_000..4_000).map(|i| mix_hash(i + 10_000)).collect();
+
+        let mut a = Sbbf::with_num_of_bytes(16 * 1024);
+        a.insert_hash_batch(&hashes_a);
+        let roundtrip = Sbbf::from_u32_words(&a.to_u32_words()).unwrap();
+        assert_eq!(a, roundtrip);
+
+        let mut b = Sbbf::with_num_of_bytes(4 * 1024);
+        b.insert_hash_batch(&hashes_b);
+
+        // Union of different power-of-two sizes folds the larger one down cleanly with zero FNs.
+        a.union_folding(b);
+        assert_eq!(a.byte_len(), 4 * 1024);
+        assert!(hashes_a.iter().all(|&h| a.check_hash(h)));
+        assert!(hashes_b.iter().all(|&h| a.check_hash(h)));
     }
 }

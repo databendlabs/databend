@@ -14,6 +14,7 @@
 
 mod broadcast_right_sync;
 mod common;
+mod exact_filter;
 mod grace;
 mod hash_join_factory;
 mod hashtable;

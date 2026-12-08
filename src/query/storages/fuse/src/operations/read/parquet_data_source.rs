@@ -16,6 +16,7 @@ use databend_common_expression::BlockMetaInfo;
 use roaring::RoaringTreemap;
 
 use super::condition_cache::CachedCondition;
+use super::runtime_filter_late_read::PrefilteredRf;
 use crate::io::BlockReadResult;
 use crate::io::VirtualBlockReadResult;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
@@ -28,6 +29,8 @@ pub struct ParquetDataSource {
     /// Whether the block was not read, as the scan outputs no column and the rows are known:
     /// those of its entry, or every row where the prewhere filter is true for all.
     pub io_skipped: bool,
+    /// Optional Phase 1 runtime-filter evaluation result from two-phase late-column reading.
+    pub prefiltered_rf: Option<PrefilteredRf>,
 }
 
 impl ParquetDataSource {
@@ -39,6 +42,7 @@ impl ParquetDataSource {
             virtual_data: None,
             condition,
             io_skipped: true,
+            prefiltered_rf: None,
         }
     }
 }

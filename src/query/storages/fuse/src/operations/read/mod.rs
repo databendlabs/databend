@@ -23,6 +23,7 @@ mod parquet_rows_fetcher;
 mod read_block_context;
 mod read_data_transform;
 mod read_state;
+pub(crate) mod runtime_filter_late_read;
 pub(crate) mod runtime_filter_wait;
 pub mod top_n_boundary_cache;
 
@@ -38,5 +39,6 @@ pub use parquet_data_source_deserializer::DeserializeDataTransform;
 pub use read_state::BlockScanStats;
 pub use read_state::ReadState;
 pub use read_state::ReadStateOutput;
+pub use read_state::RuntimeFilterPredicateRef;
 pub use util::need_reserve_block_info;
 pub use util::selected_row_offsets;

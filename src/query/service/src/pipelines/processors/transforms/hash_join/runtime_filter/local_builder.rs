@@ -12,6 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use databend_common_catalog::sbbf::Sbbf;
+use databend_common_catalog::sbbf::SbbfAtomic;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
@@ -27,12 +36,145 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
+use parking_lot::RwLock;
 
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::BloomFilterPayload;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::MAX_RUNTIME_BLOOM_FILTER_BYTES;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::RUNTIME_BLOOM_FILTER_FPP;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::RuntimeFilterPacket;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::SerializableDomain;
 use crate::pipelines::processors::transforms::hash_join::util::hash_by_method_for_bloom;
+
+/// Maximum per-worker raw hash buffer before spilling into a compact SBBF (131K hashes = 1 MiB).
+const LOCAL_BLOOM_HASH_BUFFER_LIMIT: usize = 131_072;
+
+/// Target SBBF size in bytes for a given `bloom_threshold`, capped at [`MAX_RUNTIME_BLOOM_FILTER_BYTES`].
+pub(super) fn target_bloom_bytes(bloom_threshold: usize) -> Result<usize> {
+    Sbbf::optimal_bytes_for_ndv_fpp_max_bytes(
+        bloom_threshold.max(1) as u64,
+        RUNTIME_BLOOM_FILTER_FPP,
+        MAX_RUNTIME_BLOOM_FILTER_BYTES,
+    )
+    .map_err(ErrorCode::Internal)
+}
+
+/// Node-level shared Bloom filter collector shared by all local hash-join build workers.
+///
+/// Small joins keep per-worker raw hashes (zero shared allocation). Once any worker's local hash
+/// buffer exceeds [`LOCAL_BLOOM_HASH_BUFFER_LIMIT`], workers lazily allocate a single lock-free
+/// [`SbbfAtomic`] per runtime filter ID (bounded by [`MAX_RUNTIME_BLOOM_FILTER_BYTES`]) and
+/// insert directly into it, capping node-wide build memory independently of worker count.
+pub struct SharedBloomCollector {
+    bloom_threshold: usize,
+    target_bytes: usize,
+    node_rows: AtomicUsize,
+    overflowed: AtomicBool,
+    filters: HashMap<usize, RwLock<Option<SbbfAtomic>>>,
+}
+
+impl SharedBloomCollector {
+    pub fn new(descs: &[RuntimeFilterDesc], bloom_threshold: usize) -> Result<Arc<Self>> {
+        let target_bytes = if bloom_threshold > 0 {
+            target_bloom_bytes(bloom_threshold)?
+        } else {
+            0
+        };
+        let mut filters = HashMap::new();
+        if bloom_threshold > 0 {
+            for desc in descs {
+                if desc.enable_bloom_runtime_filter {
+                    filters.insert(desc.id, RwLock::new(None));
+                }
+            }
+        }
+        Ok(Arc::new(Self {
+            bloom_threshold,
+            target_bytes,
+            node_rows: AtomicUsize::new(0),
+            overflowed: AtomicBool::new(bloom_threshold == 0),
+            filters,
+        }))
+    }
+
+    pub fn is_overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::Acquire)
+    }
+
+    /// Record `rows` added on this node. Returns `false` once node-wide rows exceed `bloom_threshold`.
+    pub fn record_rows(&self, rows: usize) -> bool {
+        if self.is_overflowed() {
+            return false;
+        }
+        let prev = self.node_rows.fetch_add(rows, Ordering::Relaxed);
+        if prev.saturating_add(rows) > self.bloom_threshold {
+            if !self.overflowed.swap(true, Ordering::AcqRel) {
+                for slot in self.filters.values() {
+                    *slot.write() = None;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    fn is_initialized(&self, rf_id: usize) -> bool {
+        self.filters
+            .get(&rf_id)
+            .is_some_and(|slot| slot.read().is_some())
+    }
+
+    fn insert_hashes(&self, rf_id: usize, hashes: &[u64]) {
+        if hashes.is_empty() || self.is_overflowed() {
+            return;
+        }
+        let Some(slot) = self.filters.get(&rf_id) else {
+            return;
+        };
+        {
+            let guard = slot.read();
+            if let Some(sbbf) = guard.as_ref() {
+                sbbf.insert_hash_batch(hashes);
+                return;
+            }
+        }
+        {
+            let mut guard = slot.write();
+            if self.is_overflowed() {
+                *guard = None;
+                return;
+            }
+            let sbbf =
+                guard.get_or_insert_with(|| SbbfAtomic::with_num_of_bytes(self.target_bytes));
+            sbbf.insert_hash_batch(hashes);
+        }
+    }
+
+    /// Extract all lazily allocated shared SBBFs (converted in-place to [`Sbbf`]).
+    pub(super) fn take_sbbfs(&self) -> HashMap<usize, Sbbf> {
+        let mut out = HashMap::new();
+        if self.is_overflowed() {
+            for slot in self.filters.values() {
+                *slot.write() = None;
+            }
+            return out;
+        }
+        for (&id, slot) in &self.filters {
+            if let Some(atomic) = slot.write().take() {
+                out.insert(id, atomic.finish());
+            }
+        }
+        out
+    }
+}
+
+enum BloomBuilderState {
+    Disabled,
+    Hashes(Vec<u64>),
+    Shared,
+    LocalSbbf(Sbbf),
+}
 
 struct SingleFilterBuilder {
     id: usize,
@@ -45,8 +187,10 @@ struct SingleFilterBuilder {
     inlist_builder: Option<ColumnBuilder>,
     inlist_threshold: usize,
 
-    bloom_hashes: Option<Vec<u64>>,
+    bloom_state: BloomBuilderState,
+    hash_scratch: Vec<u64>,
     bloom_threshold: usize,
+    shared_bloom: Option<Arc<SharedBloomCollector>>,
 }
 
 impl SingleFilterBuilder {
@@ -55,10 +199,21 @@ impl SingleFilterBuilder {
         inlist_threshold: usize,
         bloom_threshold: usize,
         min_max_threshold: usize,
+        shared_bloom: Option<Arc<SharedBloomCollector>>,
     ) -> Result<Self> {
         let data_type = desc.build_key.data_type().clone();
         let bloom_data_type = data_type.remove_nullable();
         let hash_method = DataBlock::choose_hash_method_with_types(&[bloom_data_type.clone()])?;
+        let effective_bloom_threshold = if desc.enable_bloom_runtime_filter {
+            bloom_threshold
+        } else {
+            0
+        };
+        let bloom_state = if effective_bloom_threshold > 0 {
+            BloomBuilderState::Hashes(Vec::new())
+        } else {
+            BloomBuilderState::Disabled
+        };
 
         Ok(Self {
             id: desc.id,
@@ -76,12 +231,10 @@ impl SingleFilterBuilder {
             } else {
                 0
             },
-            bloom_hashes: None,
-            bloom_threshold: if desc.enable_bloom_runtime_filter {
-                bloom_threshold
-            } else {
-                0
-            },
+            bloom_state,
+            hash_scratch: Vec::new(),
+            bloom_threshold: effective_bloom_threshold,
+            shared_bloom,
         })
     }
 
@@ -120,24 +273,89 @@ impl SingleFilterBuilder {
     }
 
     fn add_bloom(&mut self, column: &Column, new_total: usize) -> Result<()> {
-        if new_total > self.bloom_threshold {
-            self.bloom_hashes = None;
+        if matches!(self.bloom_state, BloomBuilderState::Disabled) {
             return Ok(());
         }
-        let mut hashes = match self.bloom_hashes.take() {
-            Some(h) => h,
-            None => Vec::with_capacity(column.len()),
-        };
-        hashes.reserve(column.len());
+        if new_total > self.bloom_threshold
+            || self
+                .shared_bloom
+                .as_ref()
+                .is_some_and(|shared| shared.is_overflowed())
+        {
+            self.bloom_state = BloomBuilderState::Disabled;
+            self.hash_scratch = Vec::new();
+            return Ok(());
+        }
+
         let entry = BlockEntry::from(column.remove_nullable());
-        hash_by_method_for_bloom(
-            &self.hash_method,
-            (&[entry]).into(),
-            column.len(),
-            &mut hashes,
-        )?;
-        self.bloom_hashes = Some(hashes);
-        Ok(())
+        match &mut self.bloom_state {
+            BloomBuilderState::Disabled => Ok(()),
+            BloomBuilderState::Hashes(hashes) => {
+                let should_spill = hashes.len() + column.len() > LOCAL_BLOOM_HASH_BUFFER_LIMIT
+                    || self
+                        .shared_bloom
+                        .as_ref()
+                        .is_some_and(|shared| shared.is_initialized(self.id));
+                if !should_spill {
+                    hashes.reserve(column.len());
+                    hash_by_method_for_bloom(
+                        &self.hash_method,
+                        (&[entry]).into(),
+                        column.len(),
+                        hashes,
+                    )?;
+                    return Ok(());
+                }
+
+                self.hash_scratch.clear();
+                self.hash_scratch.reserve(column.len());
+                hash_by_method_for_bloom(
+                    &self.hash_method,
+                    (&[entry]).into(),
+                    column.len(),
+                    &mut self.hash_scratch,
+                )?;
+
+                if let Some(shared) = &self.shared_bloom {
+                    shared.insert_hashes(self.id, hashes);
+                    shared.insert_hashes(self.id, &self.hash_scratch);
+                    self.bloom_state = BloomBuilderState::Shared;
+                } else {
+                    let num_bytes = target_bloom_bytes(self.bloom_threshold)?;
+                    let mut sbbf = Sbbf::with_num_of_bytes(num_bytes);
+                    sbbf.insert_hash_batch(hashes);
+                    sbbf.insert_hash_batch(&self.hash_scratch);
+                    self.bloom_state = BloomBuilderState::LocalSbbf(sbbf);
+                }
+                Ok(())
+            }
+            BloomBuilderState::Shared => {
+                self.hash_scratch.clear();
+                self.hash_scratch.reserve(column.len());
+                hash_by_method_for_bloom(
+                    &self.hash_method,
+                    (&[entry]).into(),
+                    column.len(),
+                    &mut self.hash_scratch,
+                )?;
+                if let Some(shared) = &self.shared_bloom {
+                    shared.insert_hashes(self.id, &self.hash_scratch);
+                }
+                Ok(())
+            }
+            BloomBuilderState::LocalSbbf(sbbf) => {
+                self.hash_scratch.clear();
+                self.hash_scratch.reserve(column.len());
+                hash_by_method_for_bloom(
+                    &self.hash_method,
+                    (&[entry]).into(),
+                    column.len(),
+                    &mut self.hash_scratch,
+                )?;
+                sbbf.insert_hash_batch(&self.hash_scratch);
+                Ok(())
+            }
+        }
     }
 
     fn finish(mut self, func_ctx: &FunctionContext) -> Result<RuntimeFilterPacket> {
@@ -157,7 +375,28 @@ impl SingleFilterBuilder {
             None
         };
 
-        let bloom = self.bloom_hashes.take();
+        let bloom = match self.bloom_state {
+            BloomBuilderState::Disabled => None,
+            BloomBuilderState::Hashes(hashes) => {
+                if hashes.is_empty() {
+                    None
+                } else {
+                    Some(BloomFilterPayload::Hashes(hashes))
+                }
+            }
+            BloomBuilderState::Shared => {
+                if self
+                    .shared_bloom
+                    .as_ref()
+                    .is_some_and(|shared| shared.is_overflowed())
+                {
+                    None
+                } else {
+                    Some(BloomFilterPayload::Hashes(Vec::new()))
+                }
+            }
+            BloomBuilderState::LocalSbbf(sbbf) => Some(BloomFilterPayload::Sbbf(sbbf)),
+        };
 
         Ok(RuntimeFilterPacket {
             id: self.id,
@@ -173,6 +412,7 @@ pub struct RuntimeFilterLocalBuilder {
     builders: Vec<SingleFilterBuilder>,
     total_rows: usize,
     runtime_filters: Vec<RuntimeFilterDesc>,
+    shared_bloom: Option<Arc<SharedBloomCollector>>,
 }
 
 impl RuntimeFilterLocalBuilder {
@@ -182,6 +422,24 @@ impl RuntimeFilterLocalBuilder {
         inlist_threshold: usize,
         bloom_threshold: usize,
         min_max_threshold: usize,
+    ) -> Result<Option<Self>> {
+        Self::try_create_with_shared(
+            func_ctx,
+            descs,
+            inlist_threshold,
+            bloom_threshold,
+            min_max_threshold,
+            None,
+        )
+    }
+
+    pub fn try_create_with_shared(
+        func_ctx: &FunctionContext,
+        descs: Vec<RuntimeFilterDesc>,
+        inlist_threshold: usize,
+        bloom_threshold: usize,
+        min_max_threshold: usize,
+        shared_bloom: Option<Arc<SharedBloomCollector>>,
     ) -> Result<Option<Self>> {
         if descs.is_empty() {
             return Ok(None);
@@ -194,6 +452,7 @@ impl RuntimeFilterLocalBuilder {
                 inlist_threshold,
                 bloom_threshold,
                 min_max_threshold,
+                shared_bloom.clone(),
             )?);
         }
 
@@ -202,12 +461,17 @@ impl RuntimeFilterLocalBuilder {
             builders,
             total_rows: 0,
             runtime_filters: descs,
+            shared_bloom,
         }))
     }
 
     pub fn add_block(&mut self, block: &DataBlock) -> Result<()> {
         if block.is_empty() {
             return Ok(());
+        }
+
+        if let Some(shared) = &self.shared_bloom {
+            shared.record_rows(block.num_rows());
         }
 
         let evaluator = Evaluator::new(block, &self.func_ctx, &BUILTIN_FUNCTIONS);
@@ -279,6 +543,7 @@ mod tests {
     #[test]
     fn test_inlist_runtime_filter_removes_nullable_build_key() -> Result<()> {
         let desc = RuntimeFilterDesc {
+            build_key_index: None,
             id: 0,
             build_key: Expr::ColumnRef(ColumnRef {
                 span: None,
@@ -294,7 +559,7 @@ mod tests {
             enable_min_max_runtime_filter: false,
         };
 
-        let mut builder = SingleFilterBuilder::new(&desc, 10, 0, 0)?;
+        let mut builder = SingleFilterBuilder::new(&desc, 10, 0, 0, None)?;
         let column = StringType::from_opt_data(vec![Some("a"), Some("b")]);
         builder.add_column(&column, 0)?;
 

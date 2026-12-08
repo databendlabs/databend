@@ -809,6 +809,7 @@ impl QueryContext {
             filter_id: usize,
             probe_expr: String,
             has_bloom: bool,
+            has_exact: bool,
             has_inlist: bool,
             has_min_max: bool,
             stats: RuntimeFilterStatsSnapshot,
@@ -833,6 +834,7 @@ impl QueryContext {
                     filter_id: entry.id,
                     probe_expr: entry.probe_expr.sql_display(),
                     has_bloom: entry.bloom.is_some(),
+                    has_exact: entry.exact.is_some(),
                     has_inlist: entry.inlist.is_some(),
                     has_min_max: entry.min_max.is_some(),
                     stats: entry.stats.snapshot(),
@@ -864,6 +866,7 @@ impl QueryContext {
                     filter_id,
                     probe_expr,
                     has_bloom,
+                    has_exact,
                     has_inlist,
                     has_min_max,
                     stats,
@@ -873,6 +876,9 @@ impl QueryContext {
                 } = filter;
 
                 let mut types = Vec::new();
+                if has_exact {
+                    types.push("exact");
+                }
                 if has_bloom {
                     types.push("bloom");
                 }
@@ -901,13 +907,14 @@ impl QueryContext {
                     )),
                 ];
 
-                if has_bloom {
+                if has_exact || has_bloom {
+                    let label = if has_exact { "exact" } else { "bloom" };
                     detail_children.push(FormatTreeNode::new(format!(
-                        "bloom rows filtered: {}",
+                        "{label} rows filtered: {}",
                         stats.bloom_rows_filtered
                     )));
                     detail_children.push(FormatTreeNode::new(format!(
-                        "bloom time: {:?}",
+                        "{label} time: {:?}",
                         Duration::from_nanos(stats.bloom_time_ns)
                     )));
                 }

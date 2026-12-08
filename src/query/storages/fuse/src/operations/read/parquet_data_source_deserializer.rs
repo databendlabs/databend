@@ -49,10 +49,13 @@ use super::read_state::BlockScanStats;
 use super::read_state::ReadState;
 use super::read_state::ReadStateBatch;
 use super::read_state::ReadStateOutput;
+use super::read_state::deserialize_selected;
+use super::runtime_filter_late_read::PrefilteredRf;
 use super::util::add_data_block_meta;
 use super::util::selected_row_offsets;
 use crate::fuse_part::FuseBlockPartInfo;
 use crate::io::BlockReader;
+use crate::io::FieldLevelsCache;
 use crate::io::RowSelection;
 use crate::io::VirtualColumnReader;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
@@ -86,6 +89,9 @@ pub struct DeserializeDataTransform {
     all_true_state: Option<(ReadState, DataSchema)>,
     /// The block whose batches are being output, see [`ReadState::start_batches`].
     pending: Option<PendingBlock>,
+    /// Reusable Parquet field-levels cache for decoding `remain_cols` in the two-phase RF path.
+    late_rf_remain_field_levels: Option<FieldLevelsCache>,
+    prewhere_selectivity_threshold: u64,
 }
 
 /// A block decoded in batches: the next batch is decoded only once downstream took the
@@ -138,6 +144,9 @@ impl DeserializeDataTransform {
             _ => None,
         };
 
+        let prewhere_selectivity_threshold =
+            ctx.get_settings().get_prewhere_selectivity_threshold()?;
+
         Ok(ProcessorPtr::create(Box::new(DeserializeDataTransform {
             ctx: ctx.clone(),
             scan_id: plan.scan_id,
@@ -158,6 +167,8 @@ impl DeserializeDataTransform {
             all_true_reader,
             all_true_state: None,
             pending: None,
+            late_rf_remain_field_levels: None,
+            prewhere_selectivity_threshold,
         })))
     }
 }
@@ -183,11 +194,68 @@ impl DeserializeDataTransform {
     fn deserialize_parquet(
         &mut self,
         part_info: PartInfoPtr,
-        read_res: ParquetDataSource,
+        mut read_res: ParquetDataSource,
     ) -> Result<()> {
         let start = Instant::now();
-        let mut columns_chunks = read_res.data.columns_chunks()?;
         let part = FuseBlockPartInfo::from_part(&part_info)?;
+
+        let prefiltered_rf_selection = match read_res.prefiltered_rf.take() {
+            Some(PrefilteredRf::Decoded {
+                selection,
+                rf_block,
+                rf_schema,
+                rf_scan_bytes,
+                remain_reader,
+            }) => {
+                let remain_chunks = read_res.data.columns_chunks()?;
+                let field_levels = self
+                    .late_rf_remain_field_levels
+                    .get_or_insert_with(|| remain_reader.field_levels_cache());
+                let mut remain_scan_bytes = 0usize;
+                let remain_block = deserialize_selected(
+                    &remain_reader,
+                    part,
+                    remain_chunks,
+                    Some(&selection),
+                    self.prewhere_selectivity_threshold,
+                    &mut remain_scan_bytes,
+                    field_levels,
+                )?;
+                let mut merged_block = rf_block;
+                merged_block.merge_block(remain_block);
+                let mut merged_fields = rf_schema.fields().clone();
+                merged_fields.extend(remain_reader.data_fields());
+                let merged_schema = DataSchema::new(merged_fields);
+                let data_block = if self.output_schema.fields().is_empty() {
+                    DataBlock::empty_with_rows(merged_block.num_rows())
+                } else {
+                    merged_block.resort(&merged_schema, &self.output_schema)?
+                };
+
+                self.record_scan(start.elapsed(), BlockScanStats {
+                    rows: part.nums_rows,
+                    bytes: rf_scan_bytes + remain_scan_bytes,
+                });
+
+                let offsets = if self.block_meta_options.query_internal_columns {
+                    Some(selected_row_offsets(&selection))
+                } else {
+                    None
+                };
+                self.output_data.push_back(add_data_block_meta(
+                    data_block,
+                    part,
+                    offsets,
+                    self.base_block_ids.clone(),
+                    &self.block_meta_options,
+                )?);
+                return Ok(());
+            }
+            Some(PrefilteredRf::SelectionOnly(selection)) => Some(selection),
+            None => None,
+        };
+
+        let mut columns_chunks = read_res.data.columns_chunks()?;
 
         let all_true = self.all_true_reader.is_some() && part.prewhere_all_true();
         self.init_read_state(all_true)?;
@@ -195,7 +263,7 @@ impl DeserializeDataTransform {
         let no_output_columns =
             self.output_schema.fields().is_empty() && self.virtual_reader.is_none();
         let query_internal_columns = self.block_meta_options.query_internal_columns;
-        if self.can_split_block(part) {
+        if prefiltered_rf_selection.is_none() && self.can_split_block(part) {
             match self.read_state_mut(all_true).start_batches(
                 columns_chunks,
                 part,
@@ -222,13 +290,16 @@ impl DeserializeDataTransform {
             block: mut data_block,
             bitmap_selection,
             mut scan_stats,
-        } = self.read_state_mut(all_true).deserialize_and_filter(
-            columns_chunks,
-            part,
-            no_output_columns,
-            read_res.condition.as_ref(),
-            read_res.io_skipped,
-        )?;
+        } = self
+            .read_state_mut(all_true)
+            .deserialize_and_filter_with_rf(
+                columns_chunks,
+                part,
+                no_output_columns,
+                read_res.condition.as_ref(),
+                read_res.io_skipped,
+                prefiltered_rf_selection.as_ref(),
+            )?;
 
         // Virtual columns are read in addition to the columns `ReadState`
         // accounted for, so add them to the scan statistics.

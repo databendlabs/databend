@@ -57,6 +57,16 @@ impl ReadBlockContext {
         self.read_settings
     }
 
+    #[inline]
+    pub fn storage_format(&self) -> FuseStorageFormat {
+        self.storage_format
+    }
+
+    #[inline]
+    pub fn has_virtual_reader(&self) -> bool {
+        self.virtual_reader.is_some()
+    }
+
     #[async_backtrace::framed]
     pub async fn read_data(&self, part: PartInfoPtr) -> Result<ParquetDataSource> {
         let fuse_part = FuseBlockPartInfo::from_part(&part)?;
@@ -81,6 +91,7 @@ impl ReadBlockContext {
             virtual_data: virtual_source,
             condition: None,
             io_skipped: false,
+            prefiltered_rf: None,
         })
     }
 

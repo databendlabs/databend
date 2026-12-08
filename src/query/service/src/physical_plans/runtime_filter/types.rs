@@ -76,6 +76,10 @@ pub struct PhysicalRuntimeFilter {
     /// Unique identifier for this runtime filter
     pub id: usize,
 
+    /// Position of this equi-join key in the join `build_keys` list (for exact composite lookup).
+    #[serde(default)]
+    pub build_key_index: Option<usize>,
+
     /// The build key expression used to construct the filter
     pub build_key: RemoteExpr,
 

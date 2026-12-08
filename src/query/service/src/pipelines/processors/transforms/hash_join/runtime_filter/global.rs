@@ -27,7 +27,6 @@ pub async fn get_global_runtime_filter_packet(
 ) -> Result<JoinRuntimeFilterPacket> {
     let sender = ctx.broadcast_source_sender(broadcast_id);
     let receiver = ctx.broadcast_sink_receiver(broadcast_id);
-    let mut received = vec![];
 
     sender
         .send(local_packet.try_into()?)
@@ -35,14 +34,27 @@ pub async fn get_global_runtime_filter_packet(
         .map_err(|_| ErrorCode::TokioError("send runtime filter shards failed"))?;
     sender.close();
 
-    while let Ok(data_block) = receiver.recv().await {
-        received.push(JoinRuntimeFilterPacket::try_from(data_block)?);
-    }
     let settings = ctx.get_settings();
-    merge_join_runtime_filter_packets(
-        received,
-        settings.get_inlist_runtime_filter_threshold()? as usize,
-        settings.get_bloom_runtime_filter_threshold()? as usize,
-        settings.get_min_max_runtime_filter_threshold()? as usize,
-    )
+    let inlist_threshold = settings.get_inlist_runtime_filter_threshold()? as usize;
+    let bloom_threshold = settings.get_bloom_runtime_filter_threshold()? as usize;
+    let min_max_threshold = settings.get_min_max_runtime_filter_threshold()? as usize;
+
+    // Stream-merge shards as they arrive so peak memory stays bounded by two filters regardless
+    // of cluster size.
+    let mut merged: Option<JoinRuntimeFilterPacket> = None;
+    while let Ok(data_block) = receiver.recv().await {
+        let shard = JoinRuntimeFilterPacket::try_from(data_block)?;
+        let batch = match merged.take() {
+            Some(acc) => vec![acc, shard],
+            None => vec![shard],
+        };
+        merged = Some(merge_join_runtime_filter_packets(
+            batch,
+            inlist_threshold,
+            bloom_threshold,
+            min_max_threshold,
+        )?);
+    }
+
+    Ok(merged.unwrap_or_else(|| JoinRuntimeFilterPacket::complete_without_filters(0)))
 }

@@ -75,6 +75,7 @@ pub struct HashJoinDesc {
 #[derive(Debug, Clone)]
 pub struct RuntimeFilterDesc {
     pub id: usize,
+    pub build_key_index: Option<usize>,
     pub build_key: Expr,
     pub probe_targets: Vec<(Expr<String>, usize)>,
     pub build_table_rows: Option<u64>,
@@ -101,6 +102,7 @@ impl From<&PhysicalRuntimeFilter> for RuntimeFilterDesc {
     fn from(runtime_filter: &PhysicalRuntimeFilter) -> Self {
         Self {
             id: runtime_filter.id,
+            build_key_index: runtime_filter.build_key_index,
             build_key: runtime_filter.build_key.as_expr(&BUILTIN_FUNCTIONS),
             probe_targets: runtime_filter
                 .probe_targets

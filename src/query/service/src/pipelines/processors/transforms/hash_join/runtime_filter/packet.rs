@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Debug;
 
+use databend_common_catalog::sbbf::Sbbf;
 use databend_common_column::buffer::Buffer;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -31,6 +32,69 @@ use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberColumnBuilder;
 use databend_common_expression::types::array::ArrayColumnBuilder;
 
+/// Target false positive probability of runtime bloom filters, used both to size the filter
+/// and to decide how far it can be folded after all hashes are inserted.
+pub const RUNTIME_BLOOM_FILTER_FPP: f64 = 0.01;
+
+/// Hard upper bound (64 MiB) on the memory footprint of a single runtime Bloom filter SBBF.
+pub const MAX_RUNTIME_BLOOM_FILTER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bloom filter payload carried inside [`RuntimeFilterPacket`].
+///
+/// Small build sides keep raw 64-bit hashes so the final filter is sized tightly; large build
+/// sides switch to a compact Split-Block Bloom Filter ([`Sbbf`]) bounded by
+/// [`MAX_RUNTIME_BLOOM_FILTER_BYTES`] so build, merge, and distributed broadcast never accumulate
+/// large `Vec<u64>` hash buffers.
+#[derive(Clone, PartialEq)]
+pub enum BloomFilterPayload {
+    Hashes(Vec<u64>),
+    Sbbf(Sbbf),
+}
+
+impl Debug for BloomFilterPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hashes(hashes) => write!(f, "Hashes(len={})", hashes.len()),
+            Self::Sbbf(sbbf) => write!(f, "Sbbf(bytes={})", sbbf.byte_len()),
+        }
+    }
+}
+
+impl serde::Serialize for BloomFilterPayload {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        enum Wire<'a> {
+            Hashes(&'a [u64]),
+            Sbbf(Vec<u32>),
+        }
+        match self {
+            Self::Hashes(hashes) => Wire::Hashes(hashes).serialize(serializer),
+            Self::Sbbf(sbbf) => Wire::Sbbf(sbbf.to_u32_words()).serialize(serializer),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BloomFilterPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        enum Wire {
+            Hashes(Vec<u64>),
+            Sbbf(Vec<u32>),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Hashes(hashes) => Ok(Self::Hashes(hashes)),
+            Wire::Sbbf(words) => Sbbf::from_u32_words(&words)
+                .map(Self::Sbbf)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 /// Represents a runtime filter that can be transmitted and merged.
 ///
 /// # Fields
@@ -38,13 +102,13 @@ use databend_common_expression::types::array::ArrayColumnBuilder;
 /// * `id` - Unique identifier for each runtime filter, corresponds one-to-one with `(build key, probe key)` pair
 /// * `inlist` - Deduplicated list of build key column
 /// * `min_max` - The min and max values of the build column
-/// * `bloom` - The deduplicated hashes of the build column
+/// * `bloom` - The hashes or compact SBBF of the build column
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default, PartialEq)]
 pub struct RuntimeFilterPacket {
     pub id: usize,
     pub inlist: Option<Column>,
     pub min_max: Option<SerializableDomain>,
-    pub bloom: Option<Vec<u64>>,
+    pub bloom: Option<BloomFilterPayload>,
 }
 
 impl Debug for RuntimeFilterPacket {
@@ -52,10 +116,7 @@ impl Debug for RuntimeFilterPacket {
         write!(
             f,
             "RuntimeFilterPacket {{ id: {}, inlist: {:?}, min_max: {:?}, bloom: {:?} }}",
-            self.id,
-            self.inlist,
-            self.min_max,
-            self.bloom.is_some(),
+            self.id, self.inlist, self.min_max, self.bloom,
         )
     }
 }
@@ -146,14 +207,27 @@ impl TryInto<DataBlock> for JoinRuntimeFilterPacket {
 
                 let mut bloom_pos = None;
                 if let Some(bloom_filter) = packet.bloom {
-                    let len = bloom_filter.len() as u64;
                     bloom_pos = Some(entities.len());
-
-                    let builder = ArrayColumnBuilder {
-                        builder: ColumnBuilder::Number(NumberColumnBuilder::UInt64(bloom_filter)),
-                        offsets: vec![0, len],
+                    let column = match bloom_filter {
+                        BloomFilterPayload::Hashes(hashes) => {
+                            let len = hashes.len() as u64;
+                            let builder = ArrayColumnBuilder {
+                                builder: ColumnBuilder::Number(NumberColumnBuilder::UInt64(hashes)),
+                                offsets: vec![0, len],
+                            };
+                            Column::Array(Box::new(builder.build()))
+                        }
+                        BloomFilterPayload::Sbbf(sbbf) => {
+                            let words = sbbf.to_u32_words();
+                            let len = words.len() as u64;
+                            let builder = ArrayColumnBuilder {
+                                builder: ColumnBuilder::Number(NumberColumnBuilder::UInt32(words)),
+                                offsets: vec![0, len],
+                            };
+                            Column::Array(Box::new(builder.build()))
+                        }
                     };
-                    entities.push(Column::Array(Box::new(builder.build())));
+                    entities.push(column);
                 }
 
                 flight_packets.insert(id, FlightRuntimeFilterPacket {
@@ -216,7 +290,13 @@ impl TryFrom<DataBlock> for JoinRuntimeFilterPacket {
                     let array_column = column.into_array().expect("it's a bug");
                     let bloom_value_column = array_column.index(0).expect("It's a bug");
                     bloom = Some(match bloom_value_column {
-                        Column::Number(NumberColumn::UInt64(v)) => v.to_vec(),
+                        Column::Number(NumberColumn::UInt64(v)) => {
+                            BloomFilterPayload::Hashes(v.to_vec())
+                        }
+                        Column::Number(NumberColumn::UInt32(v)) => {
+                            let sbbf = Sbbf::from_u32_words(&v).map_err(ErrorCode::Internal)?;
+                            BloomFilterPayload::Sbbf(sbbf)
+                        }
                         _ => unreachable!("Unexpected runtime bloom filter column type"),
                     })
                 }
