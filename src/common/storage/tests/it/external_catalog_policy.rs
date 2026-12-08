@@ -47,7 +47,7 @@ fn test_catalog_https_and_region() {
     for region in ["", "us-east-1", "cn-north-1"] {
         ensure_catalog_region("region", region).unwrap();
     }
-    for region in ["evil.com/", "us-east-1.example.com", "a b"] {
+    for region in ["example.com/", "us-east-1.example.com", "a b"] {
         let err = ensure_catalog_region("region", region).unwrap_err();
         assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{region}");
     }
@@ -168,7 +168,45 @@ fn test_official_endpoints() {
             "https://cn-hangzhou-vpc.dlf.aliyuncs.com",
             true,
         ),
+        (
+            CloudService::Dlf,
+            "https://cn-hangzhou.dlf.aliyuncs.com",
+            true,
+        ),
+        (
+            CloudService::Dlf,
+            "https://dlfnext.ap-southeast-1.aliyuncs.com",
+            true,
+        ),
+        (
+            CloudService::Dlf,
+            "https://dlfnext-vpc.cn-shanghai.aliyuncs.com",
+            true,
+        ),
+        (
+            CloudService::Dlf,
+            "https://dlf-vpc.cn-beijing.aliyuncs.com",
+            true,
+        ),
         (CloudService::Dlf, "https://dlf.example.com", false),
+        (CloudService::Dlf, "https://dlf.aliyuncs.com", false),
+        (
+            CloudService::Dlf,
+            "https://dlfx.cn-hangzhou.aliyuncs.com",
+            false,
+        ),
+        (CloudService::Dlf, "https://dlf.dlf.aliyuncs.com", false),
+        (CloudService::Dlf, "https://x.dlf-vpc.aliyuncs.com", false),
+        (
+            CloudService::Dlf,
+            "https://bucket.cn-hangzhou-vpc.dlf.aliyuncs.com",
+            false,
+        ),
+        (
+            CloudService::Dlf,
+            "https://dlf-bucket.oss-cn-hangzhou.aliyuncs.com",
+            false,
+        ),
         (
             CloudService::AzureAuthority,
             "https://login.microsoftonline.com/",

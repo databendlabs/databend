@@ -113,10 +113,34 @@ pub fn is_official_endpoint(service: CloudService, endpoint: &str) -> bool {
                 | "login.chinacloudapi.cn"
                 | "login.partner.microsoftonline.cn"
         ),
-        CloudService::Dlf => host.strip_suffix(".aliyuncs.com").is_some_and(|rest| {
-            let labels: Vec<&str> = rest.split('.').collect();
-            labels.len() <= 2 && labels.iter().any(|label| label.starts_with("dlf"))
-        }),
+        CloudService::Dlf => is_official_dlf_host(&host),
+    }
+}
+
+/// Alibaba Cloud DLF endpoints, public or VPC:
+/// `<region>[-vpc].dlf.aliyuncs.com` (Paimon REST) and
+/// `{dlf,dlfnext}[-vpc].<region>.aliyuncs.com` (DLF API).
+fn is_official_dlf_host(host: &str) -> bool {
+    let Some(rest) = host.strip_suffix(".aliyuncs.com") else {
+        return false;
+    };
+    let is_region = |label: &str| {
+        // `cn-hangzhou`, `ap-southeast-1`.
+        let bytes = label.as_bytes();
+        bytes.len() > 3
+            && bytes[..2].iter().all(u8::is_ascii_lowercase)
+            && bytes[2] == b'-'
+            && bytes[3..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+            && !label.ends_with('-')
+    };
+    match rest.split('.').collect::<Vec<_>>()[..] {
+        [region, "dlf"] => is_region(region.strip_suffix("-vpc").unwrap_or(region)),
+        [service, region] => {
+            matches!(service, "dlf" | "dlf-vpc" | "dlfnext" | "dlfnext-vpc") && is_region(region)
+        }
+        _ => false,
     }
 }
 
