@@ -381,6 +381,19 @@ pub struct ReclusterMutator {
     compact_window_segments: bool,
 }
 
+/// `recluster_small_blocks_first_max_blocks`, in effect only when the windows are repacked:
+/// the smallest blocks of a window are spread over its segments, which a round then claims
+/// in several segment claims.
+fn small_blocks_first(
+    ctx: &dyn TableContext,
+    compact_window_segments: bool,
+) -> Result<Option<usize>> {
+    let max_blocks = ctx
+        .get_settings()
+        .get_recluster_small_blocks_first_max_blocks()?;
+    Ok((max_blocks > 0 && compact_window_segments).then_some(max_blocks as usize))
+}
+
 /// Whether `block_count` blocks in `segment_count` segments fit in fewer segments of
 /// `block_per_segment` blocks.
 pub(crate) fn fits_in_fewer_segments(
@@ -480,7 +493,7 @@ impl ReclusterMutator {
         };
         let parsed_cluster_keys =
             parse_cluster_keys(ctx.clone(), Arc::new(table.clone()), cluster_keys)?;
-        let (properties, strategy) = ReclusterProperties::try_create(
+        let (mut properties, strategy) = ReclusterProperties::try_create(
             table,
             &schema,
             parsed_cluster_keys,
@@ -508,6 +521,7 @@ impl ReclusterMutator {
             .get_settings()
             .get_enable_recluster_compact_window_segments()?
             && properties.partition_key_count == 0;
+        properties.small_blocks_first = small_blocks_first(ctx.as_ref(), compact_window_segments)?;
 
         let column_defaults = Arc::new(ColumnDefaults::new(ctx.clone(), table.schema()));
         Ok(Self {
@@ -606,7 +620,7 @@ impl ReclusterMutator {
             .get_recluster_block_size()
             .expect("get recluster_block_size setting for recluster mutator")
             as usize;
-        let (properties, strategy) = ReclusterProperties::for_test(
+        let (mut properties, strategy) = ReclusterProperties::for_test(
             &schema,
             cluster_key_exprs,
             mode,
@@ -622,6 +636,8 @@ impl ReclusterMutator {
             .get_enable_recluster_compact_window_segments()
             .expect("get enable_recluster_compact_window_segments setting for recluster mutator")
             && properties.partition_key_count == 0;
+        properties.small_blocks_first = small_blocks_first(ctx.as_ref(), compact_window_segments)
+            .expect("get recluster_small_blocks_first_max_blocks setting for recluster mutator");
         Self {
             ctx,
             operator,
@@ -922,6 +938,11 @@ impl ReclusterMutator {
                           contiguous: bool,
                           limit: usize| {
             let (group, indices, scan) = &groups[group_idx];
+            // Level 0 blocks are rewritten once whatever their size: the smallest first
+            // remove the most blocks for the bytes of a round.
+            let small_first = properties
+                .small_blocks_first
+                .filter(|_| *group == ReclusterGroup::Level(0));
             scan.peak_packs(
                 peak,
                 centered,
@@ -930,6 +951,7 @@ impl ReclusterMutator {
                 indices,
                 blocks,
                 properties.memory_threshold,
+                small_first,
             )
             .into_iter()
             .map(|(selected, bytes)| PlannedLinearTask {

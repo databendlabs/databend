@@ -359,6 +359,8 @@ impl LinearReclusterStrategy {
 impl HotspotScan {
     /// Build at most `limit` tasks around one peak. Skip-fill preserves the
     /// multi-peak exploration; contiguous runs compete under the same gain score.
+    /// `small_first` packs the smallest blocks first, at most that many per task.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn peak_packs(
         &self,
         peak: usize,
@@ -368,6 +370,7 @@ impl HotspotScan {
         indices: &[usize],
         blocks: &[&ReclusterBlock],
         budget: usize,
+        small_first: Option<usize>,
     ) -> Vec<(Vec<usize>, usize)> {
         let peak_depth = self.point_depths[peak];
         let mut left = peak;
@@ -398,17 +401,28 @@ impl HotspotScan {
                 (idx, blocks[idx].meta.block_size as usize)
             })
             .collect();
-        pack_peak_order(order, contiguous, limit, budget)
+        pack_peak_order(order, contiguous, limit, budget, small_first)
     }
 }
 
+/// Packs `(block, bytes)` in `order` into at most `limit` tasks of at most `budget` bytes.
+/// `small_first` packs the smallest blocks first, keeping `order` among blocks of the same
+/// size, at most that many blocks per task: the same bytes then rewrite more blocks.
 fn pack_peak_order(
     mut order: Vec<(usize, usize)>,
     contiguous: bool,
     limit: usize,
     budget: usize,
+    small_first: Option<usize>,
 ) -> Vec<(Vec<usize>, usize)> {
     order.retain(|&(_, size)| size <= budget);
+    let max_blocks = match small_first {
+        Some(max_blocks) => {
+            order.sort_by_key(|&(_, size)| size);
+            max_blocks.max(2)
+        }
+        None => usize::MAX,
+    };
     let mut tasks = Vec::with_capacity(limit);
     let mut selected = Vec::new();
     if !contiguous {
@@ -416,7 +430,7 @@ fn pack_peak_order(
             selected.clear();
             let mut bytes = 0usize;
             order.retain(|&(idx, size)| {
-                if size <= budget - bytes {
+                if selected.len() < max_blocks && size <= budget - bytes {
                     selected.push(idx);
                     bytes += size;
                     false
@@ -434,7 +448,9 @@ fn pack_peak_order(
 
     let mut bytes = 0usize;
     for (idx, size) in order {
-        if !selected.is_empty() && bytes.saturating_add(size) > budget {
+        if !selected.is_empty()
+            && (bytes.saturating_add(size) > budget || selected.len() >= max_blocks)
+        {
             if selected.len() >= 2 {
                 selected.sort_unstable();
                 tasks.push((std::mem::take(&mut selected), bytes));
@@ -710,10 +726,45 @@ mod tests {
     fn test_peak_packing_switches_from_skip_fill_to_contiguous() {
         let order = vec![(0, 6), (1, 6), (2, 4), (3, 4)];
 
-        assert_eq!(pack_peak_order(order.clone(), false, 2, 10), vec![
+        assert_eq!(pack_peak_order(order.clone(), false, 2, 10, None), vec![
             (vec![0, 2], 10),
             (vec![1, 3], 10)
         ]);
-        assert_eq!(pack_peak_order(order, true, 2, 10), vec![(vec![1, 2], 10)]);
+        assert_eq!(pack_peak_order(order, true, 2, 10, None), vec![(
+            vec![1, 2],
+            10
+        )]);
+    }
+
+    #[test]
+    fn test_peak_packing_small_first() {
+        // (block, bytes) in peak order.
+        let order = vec![(0, 6), (1, 1), (2, 5), (3, 2), (4, 1), (5, 3)];
+
+        // In peak order the budget takes the large blocks first.
+        assert_eq!(pack_peak_order(order.clone(), false, 1, 10, None), vec![(
+            vec![0, 1, 3, 4],
+            10
+        )]);
+        // Smallest first, the same budget takes more blocks; blocks of the same size keep
+        // their order.
+        assert_eq!(
+            pack_peak_order(order.clone(), false, 1, 10, Some(100)),
+            vec![(vec![1, 3, 4, 5], 7)]
+        );
+        // At most `max_blocks` blocks per task, the next task taking the next smallest.
+        assert_eq!(pack_peak_order(order.clone(), false, 2, 10, Some(3)), vec![
+            (vec![1, 3, 4], 4),
+            (vec![2, 5], 8)
+        ]);
+        assert_eq!(pack_peak_order(order.clone(), true, 2, 10, Some(3)), vec![
+            (vec![1, 3, 4], 4),
+            (vec![2, 5], 8)
+        ]);
+        // A task takes at least two blocks.
+        assert_eq!(pack_peak_order(order, true, 1, 10, Some(1)), vec![(
+            vec![1, 4],
+            2
+        )]);
     }
 }

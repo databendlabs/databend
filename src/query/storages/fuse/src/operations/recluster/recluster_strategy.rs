@@ -78,6 +78,9 @@ pub(crate) struct ReclusterProperties {
     /// Blocks of the final full pass of a vector RECLUSTER FINAL, which are
     /// rewritten once regardless of level; see `ReclusterFinalCarry`.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
+    /// `recluster_small_blocks_first_max_blocks`: linear tasks of level 0 blocks take the
+    /// smallest blocks first, at most this many.
+    pub(crate) small_blocks_first: Option<usize>,
 }
 
 impl ReclusterProperties {
@@ -138,6 +141,7 @@ impl ReclusterProperties {
             prepared_cluster_key_exprs,
             scalar_cluster_key_types,
             vector_full_pass: None,
+            small_blocks_first: None,
         };
         Ok((properties, strategy))
     }
@@ -187,6 +191,7 @@ impl ReclusterProperties {
             prepared_cluster_key_exprs,
             scalar_cluster_key_types,
             vector_full_pass: None,
+            small_blocks_first: None,
         };
         (properties, strategy)
     }

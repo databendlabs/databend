@@ -835,6 +835,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_recluster_compact_window_segments")? != 0)
     }
 
+    pub fn get_recluster_small_blocks_first_max_blocks(&self) -> Result<u64> {
+        self.try_get_u64("recluster_small_blocks_first_max_blocks")
+    }
+
     pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
         self.try_get_u64("recluster_depth_reduction")
     }
