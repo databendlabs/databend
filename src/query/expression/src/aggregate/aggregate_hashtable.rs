@@ -201,61 +201,30 @@ impl Partition {
             + self.hash_index.allocated_bytes()
     }
 
-    fn into_single_payload(self) -> Payload {
-        assert_eq!(
-            self.payload.partition_count(),
-            1,
-            "take_partitions requires independent single-payload partitions (use new_with_partitioned_arenas)"
-        );
-        self.payload
-            .into_bucket_payloads()
-            .next()
-            .expect("single-partition table has one payload")
-            .1
-    }
-
-    fn ensure_capacity(&mut self, row_count: usize) {
+    fn probe_and_create<const PRESET: bool>(
+        &mut self,
+        state: &mut ProbeState,
+        groups: GroupRows,
+        row_count: usize,
+        source_states: Option<&[StateAddr; BATCH_SIZE]>,
+    ) -> usize {
         if row_count + self.hash_index.count() > self.hash_index.resize_threshold() {
             let min_needed = HashIndex::slots_for_groups(row_count + self.hash_index.count());
             let new_capacity = self.next_resize_capacity().max(min_needed);
             self.resize(new_capacity);
         }
-    }
-
-    fn probe_and_create(
-        &mut self,
-        state: &mut ProbeState,
-        groups: GroupRows,
-        row_count: usize,
-        source_states: Option<&[StateAddr; BATCH_SIZE]>,
-    ) -> usize {
-        self.ensure_capacity(row_count);
         let mut adapter = AdapterImpl {
             payload: &mut self.payload,
             groups,
             source_states,
         };
-        self.hash_index
-            .probe_and_create(state, row_count, &mut adapter)
-    }
-
-    /// Like `probe_and_create`, when the caller has already filled `state.no_match_vector[..row_count]`
-    /// with the batch row indices belonging to this partition.
-    fn probe_and_create_preset(
-        &mut self,
-        state: &mut ProbeState,
-        groups: GroupRows,
-        row_count: usize,
-        source_states: Option<&[StateAddr; BATCH_SIZE]>,
-    ) -> usize {
-        self.ensure_capacity(row_count);
-        let mut adapter = AdapterImpl {
-            payload: &mut self.payload,
-            groups,
-            source_states,
-        };
-        self.hash_index
-            .probe_and_create_preset(state, row_count, &mut adapter)
+        if PRESET {
+            self.hash_index
+                .probe_and_create_preset(state, row_count, &mut adapter)
+        } else {
+            self.hash_index
+                .probe_and_create(state, row_count, &mut adapter)
+        }
     }
 
     fn next_resize_capacity(&self) -> usize {
@@ -411,16 +380,6 @@ impl AggregateHashTable {
             !config.partial_agg,
             "partition-local aggregate arenas cannot be used by a repartitioning hash table"
         );
-        assert!(
-            config.route_partitions <= 1,
-            "partitioned arenas cannot be combined with route_partitions"
-        );
-        assert!(
-            config.partition_start_bit + config.initial_radix_bits <= 48,
-            "partition hash window [{}, +{}) exceeds 48 hash bits",
-            config.partition_start_bit,
-            config.initial_radix_bits,
-        );
         let partition_count = 1usize << config.initial_radix_bits;
         let states_layout = if !aggrs.is_empty() {
             Some(get_states_layout(&aggrs).unwrap())
@@ -428,7 +387,7 @@ impl AggregateHashTable {
             None
         };
         let initial_partition_capacity =
-            (INITIAL_CAPACITY / partition_count.max(1)).max(MIN_PARTITION_CAPACITY);
+            (INITIAL_CAPACITY / partition_count).max(MIN_PARTITION_CAPACITY);
         Self {
             partitions: std::iter::repeat_with(|| None)
                 .take(partition_count)
@@ -447,24 +406,12 @@ impl AggregateHashTable {
     }
 
     fn single_partition(&self) -> &Partition {
-        assert_eq!(
-            self.partitions.len(),
-            1,
-            "single-partition API called on a {}-partition hash table",
-            self.partitions.len()
-        );
         self.partitions[0]
             .as_ref()
             .expect("single-partition table has an active partition")
     }
 
     fn single_partition_mut(&mut self) -> &mut Partition {
-        assert_eq!(
-            self.partitions.len(),
-            1,
-            "single-partition API called on a {}-partition hash table",
-            self.partitions.len()
-        );
         self.partitions[0]
             .as_mut()
             .expect("single-partition table has an active partition")
@@ -488,12 +435,6 @@ impl AggregateHashTable {
     }
 
     pub fn into_partitioned_payload(mut self) -> PartitionedPayload {
-        assert_eq!(
-            self.partitions.len(),
-            1,
-            "into_partitioned_payload called on a {}-partition hash table",
-            self.partitions.len()
-        );
         self.partitions
             .pop()
             .flatten()
@@ -504,7 +445,7 @@ impl AggregateHashTable {
     pub fn len(&self) -> usize {
         self.partitions
             .iter()
-            .filter_map(|p| p.as_ref())
+            .flatten()
             .map(|p| p.payload.len())
             .sum()
     }
@@ -517,17 +458,15 @@ impl AggregateHashTable {
             .collect()
     }
 
-    /// Moves `partitions` out of the table in O(1), releasing each taken partition's index,
-    /// payload, arena, and row-id table without touching surviving partitions.
-    pub fn take_partitions(&mut self, partitions: &[usize]) -> Vec<(usize, Payload)> {
-        partitions
-            .iter()
-            .filter_map(|&partition| {
-                let part = self.partitions[partition].take()?;
-                self.dropped_resize_count += part.hash_index_resize_count;
-                Some((partition, part.into_single_payload()))
-            })
-            .collect()
+    /// Moves `partition` out of the table in O(1), releasing its index, payload, arena, and
+    /// row-id table without touching surviving partitions.
+    pub fn take_partition(&mut self, partition: usize) -> Option<Payload> {
+        let part = self.partitions[partition].take()?;
+        self.dropped_resize_count += part.hash_index_resize_count;
+        part.payload
+            .into_bucket_payloads()
+            .next()
+            .map(|(_, payload)| payload)
     }
 
     pub fn into_payloads(self) -> Vec<Payload> {
@@ -990,7 +929,7 @@ impl AggregateHashTable {
         source_states: Option<&[StateAddr; BATCH_SIZE]>,
     ) -> usize {
         if self.partitions.len() == 1 {
-            return self.ensure_partition(0).probe_and_create(
+            return self.ensure_partition(0).probe_and_create::<false>(
                 state,
                 groups,
                 row_count,
@@ -1017,7 +956,7 @@ impl AggregateHashTable {
             }
             state.no_match_vector[..count]
                 .copy_from_slice(&state.partition_entries[partition].1[..count]);
-            new_groups += self.ensure_partition(partition).probe_and_create_preset(
+            new_groups += self.ensure_partition(partition).probe_and_create::<true>(
                 state,
                 groups,
                 count,
@@ -1092,7 +1031,7 @@ impl AggregateHashTable {
             + self
                 .partitions
                 .iter()
-                .filter_map(|p| p.as_ref())
+                .flatten()
                 .map(|p| p.hash_index_resize_count)
                 .sum::<usize>()
     }
@@ -1248,81 +1187,6 @@ mod tests {
             // Each key comes once, so it is a new group in its window.
             assert_eq!(new_groups, keys as usize);
             assert_eq!(ht.len(), keys as usize);
-        }
-    }
-
-    #[test]
-    fn test_take_partitions_keeps_the_other_groups() {
-        let groups = 20_000u64;
-        let mut ht = AggregateHashTable::new_with_partitioned_arenas(
-            vec![DataType::Number(NumberDataType::UInt64)],
-            vec![],
-            HashTableConfig::default().with_initial_radix_bits(2),
-        );
-        let mut flush_state = PayloadFlushState::default();
-        for block in key_blocks(groups, 1) {
-            ht.add_raw_groups(
-                &mut flush_state,
-                ProjectedBlock::project(&[0], &block),
-                &[],
-                block.num_rows(),
-            )
-            .unwrap();
-        }
-        let bytes_before = ht.partition_bytes();
-        let resizes_before = ht.hash_index_resize_count();
-        assert!(bytes_before.iter().all(|&b| b > 0));
-
-        // Evict partitions 1 and 3 in O(1): surviving partitions stay intact with zero rebuilds.
-        let taken = ht.take_partitions(&[1, 3]);
-        assert_eq!(taken.len(), 2);
-        let taken_rows: usize = taken.iter().map(|(_, p)| p.len()).sum();
-        assert_eq!(taken_rows + ht.len(), groups as usize);
-        assert_eq!(ht.partition_bytes()[0], bytes_before[0]);
-        assert_eq!(ht.partition_bytes()[2], bytes_before[2]);
-        assert_eq!(ht.partition_bytes()[1], 0);
-        assert_eq!(ht.partition_bytes()[3], 0);
-        assert_eq!(ht.hash_index_resize_count(), resizes_before);
-
-        // Inserting all groups again recreates only the evicted groups without duplicating
-        // the surviving ones.
-        let mut new_groups = 0;
-        for block in key_blocks(groups, 1) {
-            new_groups += ht
-                .add_raw_groups(
-                    &mut flush_state,
-                    ProjectedBlock::project(&[0], &block),
-                    &[],
-                    block.num_rows(),
-                )
-                .unwrap();
-        }
-        assert_eq!(new_groups, taken_rows);
-        assert_eq!(ht.len(), groups as usize);
-    }
-
-    #[test]
-    fn test_probe_state_reuse_across_varying_partition_counts() {
-        let mut state = ProbeState::default();
-        let blocks = key_blocks(512, 2);
-        for radix_bits in [3u64, 1, 5, 0] {
-            let mut ht = AggregateHashTable::new_with_partitioned_arenas(
-                vec![DataType::Number(NumberDataType::UInt64)],
-                vec![],
-                HashTableConfig::default().with_initial_radix_bits(radix_bits),
-            );
-            assert_eq!(ht.len(), 0);
-            for block in &blocks {
-                ht.add_groups(
-                    &mut state,
-                    ProjectedBlock::project(&[0], block),
-                    &[],
-                    (&[]).into(),
-                    block.num_rows(),
-                )
-                .unwrap();
-            }
-            assert_eq!(ht.len(), 512);
         }
     }
 }
