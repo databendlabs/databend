@@ -1,0 +1,13 @@
+=== workload group statements need SUPER ===
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required on *.* for user 'admin_stmt_denied'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required on *.* for user 'admin_stmt_denied'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required on *.* for user 'admin_stmt_denied'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required on *.* for user 'admin_stmt_denied'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required on *.* for user 'admin_stmt_denied'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+=== altering another user needs ALTER before the user is read ===
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Alter] is required on *.* for user 'admin_stmt_denied'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Alter] is required on *.* for user 'admin_stmt_denied'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Alter] is required on *.* for user 'admin_stmt_denied'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+=== altering oneself and ALTER holders are unchanged ===
+self alter ok
+1
