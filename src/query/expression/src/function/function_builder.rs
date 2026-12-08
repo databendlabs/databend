@@ -335,7 +335,8 @@ pub struct TypedFunctionBuilder<A: TypedArgs, O: ReturnType, B: ScalarFunctionCo
     builder: B,
     args_type: Vec<DataType>,
     return_type: DataType,
-    /// The domain of a call is `Full` without it.
+    /// The domain of a call is `MayThrow` without it. A function that never fails sets it, and
+    /// returns `Full` if it knows nothing more about its result.
     calc_domain: Option<DomainFn<A, O>>,
     derive_stat: Option<DeriveStat>,
     /// The nullable variant to build, if any.
@@ -437,6 +438,8 @@ impl<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder
 }
 
 impl<O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder<(), O, B> {
+    /// The domain of a call, `MayThrow` if not set. `Full` and `Domain` promise that the call
+    /// never fails, see [`FunctionDomain::Full`].
     pub fn calc_domain(
         self,
         calc_domain: impl Fn(&FunctionContext) -> FunctionDomain<O> + Send + Sync + 'static,
@@ -494,6 +497,8 @@ macro_rules! impl_typed_function_builder {
         impl<$($I: AccessType,)+ O: ReturnType, B: ScalarFunctionCollect>
             TypedFunctionBuilder<($($I,)+), O, B>
         {
+            /// The domain of a call, `MayThrow` if not set. `Full` and `Domain` promise that the
+            /// call never fails, see [`FunctionDomain::Full`].
             pub fn calc_domain(
                 self,
                 calc_domain: impl Fn(&FunctionContext, $(&$I::Domain),+) -> FunctionDomain<O>
@@ -598,7 +603,7 @@ impl<A: TypedArgs, O: ReturnType> Clone for TypedDomain<A, O> {
 impl<A: TypedArgs, O: ReturnType> ScalarFunctionDomain for TypedDomain<A, O> {
     fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
         let Some(calc_domain) = &self.calc_domain else {
-            return FunctionDomain::Full;
+            return FunctionDomain::MayThrow;
         };
         calc_domain(ctx, &A::downcast_domains(domains))
             .map(|domain| O::upcast_domain_with_type(domain, &self.return_type))

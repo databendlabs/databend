@@ -1286,6 +1286,7 @@ mod tests {
     use crate::types::AnyType;
     use crate::types::DataType;
     use crate::types::Int64Type;
+    use crate::types::NumberDataType;
     use crate::types::NumberScalar;
     use crate::utils::display::MAX_ERROR_ARG_CHARS;
     use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
@@ -1362,10 +1363,13 @@ mod tests {
         let wrappers: [(&str, &dyn ScalarFunction); 3] = [
             (
                 "PassthroughNullable",
-                &PassthroughNullable(|_: &[Value<AnyType>], ctx: &mut EvalContext| {
-                    ctx.set_all_error("error");
-                    Value::Scalar(Scalar::Number(NumberScalar::Int64(1)))
-                }),
+                &PassthroughNullable(
+                    |_: &[Value<AnyType>], ctx: &mut EvalContext| {
+                        ctx.set_all_error("error");
+                        Value::Scalar(Scalar::Number(NumberScalar::Int64(1)))
+                    },
+                    DataType::Number(NumberDataType::Int64),
+                ),
             ),
             (
                 "register_passthrough_nullable_1_arg",
@@ -1406,6 +1410,26 @@ mod tests {
                 "{name}: a call without rows fails for none"
             );
         }
+    }
+
+    /// A kernel that returns a scalar on a column with NULLs: the column of the result takes the
+    /// declared return type, which the type inferred from the scalar is not.
+    #[test]
+    fn passthrough_nullable_builds_the_declared_return_type() {
+        let return_type = DataType::Tuple(vec![
+            DataType::Number(NumberDataType::Int64).wrap_nullable(),
+        ]);
+        let function = PassthroughNullable(
+            |_: &[Value<AnyType>], _: &mut EvalContext| {
+                Value::Scalar(Scalar::Tuple(vec![Scalar::Null]))
+            },
+            return_type.clone(),
+        );
+        let func_ctx = FunctionContext::default();
+        let mut ctx = context(&func_ctx, 3);
+        let arg = Value::Column(Int64Type::from_opt_data(vec![Some(1), None, Some(3)]));
+        let column = function.eval(&[arg], &mut ctx).into_column().unwrap();
+        assert_eq!(column.data_type(), return_type.wrap_nullable());
     }
 
     #[cfg(debug_assertions)]

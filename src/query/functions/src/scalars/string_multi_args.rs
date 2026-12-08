@@ -85,7 +85,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             },
             eval: FunctionEval::Scalar {
                 calc_domain: Box::new(FunctionDomain::Full),
-                eval: Box::new(PassthroughNullable(concat_fn)),
+                eval: Box::new(PassthroughNullable(concat_fn, DataType::String)),
                 derive_stat: None,
             },
         }))

@@ -130,6 +130,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
+        .calc_domain(|_, _| FunctionDomain::Full)
         .vectorized(vectorize_with_builder_1_arg::<StringType, StringType>(
             |val, output, _| {
                 for ch in val.chars() {
@@ -151,6 +152,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
+        .calc_domain(|_, _| FunctionDomain::Full)
         .vectorized(vectorize_with_builder_1_arg::<StringType, StringType>(
             |val, output, _| {
                 for ch in val.chars() {
