@@ -28,6 +28,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_base::runtime::spawn;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -943,7 +944,8 @@ impl LineagePartitioner {
             windowed_units = cut.units.iter().filter(|unit| unit.windowed).count(),
             stream_bytes = cut.units.iter().map(|unit| unit.len).sum::<usize>(),
             io_limit = self.io_limit,
-            decode_budget = self.budget;
+            decode_budget = self.budget,
+            memory_mib = MemorySnapshot::current().to_string();
             "Recluster lineage stream started"
         );
         self.cut = Some(cut);
@@ -1174,6 +1176,8 @@ impl LineagePartitioner {
             workers_waiting = StreamMetrics::get(&metrics.workers_waiting),
             workers_holding_block = StreamMetrics::get(&metrics.workers_holding),
             decoded_bytes = progress.decoded_bytes,
+            held_bytes = StreamMetrics::get(&metrics.held_bytes),
+            memory_mib = MemorySnapshot::current().to_string(),
             cut_ms = millis(self.cut_nanos),
             decode_ms = millis(StreamMetrics::get(&metrics.decode_nanos)),
             gather_ms = millis(StreamMetrics::get(&metrics.gather_nanos)),
@@ -1240,7 +1244,9 @@ impl LineagePartitioner {
             }),
             gather_ms = millis(StreamMetrics::get(&metrics.gather_nanos)),
             worker_wait_ms = millis(StreamMetrics::get(&metrics.wait_nanos)),
-            peak_decoded_bytes = StreamMetrics::get(&metrics.peak_slot_bytes);
+            peak_decoded_bytes = StreamMetrics::get(&metrics.peak_slot_bytes),
+            peak_held_bytes = StreamMetrics::get(&metrics.peak_held_bytes),
+            memory_mib = MemorySnapshot::current().to_string();
             "Recluster lineage stream finished"
         );
     }

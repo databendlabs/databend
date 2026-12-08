@@ -18,6 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
@@ -268,7 +269,8 @@ impl ReclusterIndexPartitioner {
         stats.mark(&stats.planned_nanos);
         log::info!(
             "recluster index merge opened {} sources of {} indexes and cut {total} partitions \
-             after {:?}: prefetches={}, prefetch={:?}, prefetched_bytes={}, open={:?}",
+             after {:?}: prefetches={}, prefetch={:?}, prefetched_bytes={}, open={:?}, \
+             memory_mib=[{}]",
             ReclusterIndexMergeStats::get(&stats.sources_opened),
             state.inputs.specs().len(),
             stats.started.elapsed(),
@@ -276,6 +278,7 @@ impl ReclusterIndexPartitioner {
             ReclusterIndexMergeStats::duration(&stats.prefetch_nanos),
             ReclusterIndexMergeStats::get(&stats.prefetched_bytes),
             ReclusterIndexMergeStats::duration(&stats.open_nanos),
+            MemorySnapshot::current(),
         );
         self.phase = Phase::WaitingLineage;
         Ok(())

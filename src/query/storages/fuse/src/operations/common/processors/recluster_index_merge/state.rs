@@ -20,6 +20,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_storages_common_index::RowMapping;
@@ -179,9 +180,10 @@ impl ReclusterIndexMergeState {
         }
         self.stats.mark(&self.stats.mapping_nanos);
         log::info!(
-            "recluster index merge lineage ready after {:?}: sources={sources}, outputs={outputs_len}, indexes={}",
+            "recluster index merge lineage ready after {:?}: sources={sources}, outputs={outputs_len}, indexes={}, memory_mib=[{}]",
             self.stats.started.elapsed(),
-            self.inputs.specs().len()
+            self.inputs.specs().len(),
+            MemorySnapshot::current()
         );
         Ok(mapping)
     }

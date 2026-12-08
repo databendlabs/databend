@@ -331,6 +331,22 @@ impl ReclusterFinalCarry {
         self.vector_full_pass = vector_full_pass;
     }
 
+    /// `(windows, segments, blocks)` carried to the next round, for the memory logs: the
+    /// windows keep the decoded metas of their segments.
+    pub fn footprint(&self) -> (usize, usize, usize) {
+        let mut segments = 0;
+        let mut blocks = 0;
+        for window in &self.pending {
+            for (_, info) in &window.segments {
+                if let Some(info) = info {
+                    segments += 1;
+                    blocks += info.blocks.len();
+                }
+            }
+        }
+        (self.pending.len(), segments, blocks)
+    }
+
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.
     pub(crate) fn decode_runtime(&mut self, workers: usize) -> Result<Arc<Runtime>> {
         if self.decode_runtime.is_none() {

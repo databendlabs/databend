@@ -254,6 +254,10 @@ pub(super) struct StreamMetrics {
     /// Workers waiting for work, and workers holding a block their serializer cannot take yet.
     pub(super) workers_waiting: AtomicU64,
     pub(super) workers_holding: AtomicU64,
+    /// Bytes of the gathered blocks workers hold until their serializer takes them, and the
+    /// most of them at once.
+    pub(super) held_bytes: AtomicU64,
+    pub(super) peak_held_bytes: AtomicU64,
     /// Per field: the decodes, their time and the bytes they read.
     pub(super) field_decodes: Vec<AtomicU64>,
     pub(super) field_decode_nanos: Vec<AtomicU64>,
@@ -493,6 +497,19 @@ impl LineageStream {
         state.decode.extend(works.into_iter().map(Queued));
         drop(state);
         self.work.notify_waiters();
+    }
+
+    /// Bytes of the decoded slots now.
+    pub(super) fn decoded_bytes(&self) -> usize {
+        let state = self.state.lock();
+        state
+            .fields
+            .iter()
+            .flatten()
+            .flat_map(|field| field.slots.iter())
+            .filter(|slot| !slot.default)
+            .map(|slot| slot.column.memory_size(false))
+            .sum()
     }
 
     /// Where the stream stands, for the progress log.

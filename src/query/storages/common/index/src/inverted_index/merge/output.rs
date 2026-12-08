@@ -33,6 +33,8 @@ use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
+use databend_common_base::runtime::MemoryMeter;
+use databend_common_base::runtime::MemorySnapshot;
 use databend_storages_common_io::BLOCKING_WRITE_MAX_CHUNKS;
 use databend_storages_common_io::BlockingWrite;
 use databend_storages_common_io::create_blocking_write;
@@ -174,16 +176,19 @@ pub fn merge_fast_fields(
         alive_bitsets,
     });
     let mut bytes = Vec::new();
-    merge_columnar(&readers, &[], order, &mut bytes)?;
+    let mut meter = MemoryMeter::default();
+    meter.track(|| merge_columnar(&readers, &[], order, &mut bytes))?;
     let bytes = OwnedBytes::new(bytes);
     let columns = ColumnarReader::open(FileSlice::new(Arc::new(bytes.clone())))?.num_columns();
     let elapsed = started.elapsed();
     log::info!(
         "inverted index merge output {output} merged its fast fields in {elapsed:?}: \
-         sources={}, rows={}, columns={columns}, bytes={}",
+         sources={}, rows={}, columns={columns}, bytes={}, merge_peak_bytes={}, memory_mib=[{}]",
         sources.len(),
         mapping.output_rows(output),
-        bytes.len()
+        bytes.len(),
+        meter.peak_bytes(),
+        MemorySnapshot::current()
     );
     Ok(MergedFastFields {
         bytes,
@@ -466,11 +471,12 @@ async fn write_output(
          fast_fields_merge={fast_fields_merge:?}, fast_fields_ahead={fast_fields_ahead}, \
          fast_fields_bytes={fast_fields_bytes}, fast_fields_columns={fast_fields_columns}, \
          stores={stores:?}, bundle={:?}, \
-         bundle_bytes={}, sibling_bytes={}, elapsed={:?}",
+         bundle_bytes={}, sibling_bytes={}, elapsed={:?}, memory_mib=[{}]",
         bundle_start.elapsed(),
         sizes.bundle,
         sizes.siblings,
-        started.elapsed()
+        started.elapsed(),
+        MemorySnapshot::current()
     );
     Ok(sizes)
 }

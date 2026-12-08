@@ -20,6 +20,7 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::ReclusterInfoSideCar;
@@ -218,7 +219,12 @@ impl Interpreter for ReclusterTableInterpreter {
                     committed_rounds,
                     outcome = round_outcome.as_str(),
                     round_elapsed :? = round_start.elapsed(),
-                    elapsed :? = SystemTime::now().duration_since(start).unwrap_or_default();
+                    elapsed :? = SystemTime::now().duration_since(start).unwrap_or_default(),
+                    // The query on every node: what it holds now, and the most it has held.
+                    nodes_memory = self.ctx.get_nodes_memory_usage(),
+                    nodes_peak_memory :? = self.ctx.get_node_peek_memory_usage(),
+                    memory_mib = MemorySnapshot::current().to_string(),
+                    carry :? = linear_final_carry.footprint();
                     "Recluster round finished"
                 );
 

@@ -23,6 +23,7 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_generate_milliseconds;
@@ -309,7 +310,7 @@ impl Drop for InvertedIndexMerger {
              terms={}, docs={}, read={total:?}, read_setup={setup:?}, read_postings={postings:?}, \
              read_distribute={distribute:?}, read_term_merge={:?}, \
              stream_fetches={}, stream_fetched_bytes={}, reads_behind_stream={}, \
-             stream_resident_peak_bytes={}",
+             stream_resident_peak_bytes={}, memory_mib=[{}]",
             self.name,
             self.created.elapsed(),
             self.sources.len(),
@@ -320,7 +321,8 @@ impl Drop for InvertedIndexMerger {
             totals[0],
             totals[1],
             totals[2],
-            totals[3]
+            totals[3],
+            MemorySnapshot::current()
         );
     }
 }

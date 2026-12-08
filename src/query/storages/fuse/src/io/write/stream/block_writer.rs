@@ -21,6 +21,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use chrono::Utc;
+use databend_common_base::runtime::MemoryMeter;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -57,6 +58,7 @@ use super::super::parquet_block_writer::ParquetBlockWriter;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::io::BlockSerialization;
+use crate::io::BlockWriteMeters;
 use crate::io::BlockWriteTimings;
 use crate::io::JsonPathStatisticsBuilder;
 use crate::io::PendingBlockSerialization;
@@ -116,6 +118,11 @@ pub struct FuseBlockWriter {
     index_names: Vec<Option<String>>,
     /// The time each block index writer spent on the rows written.
     index_write_times: Vec<Duration>,
+    /// The memory each stage allocates, for the same log; block index writers are named by
+    /// position until `finish` knows their kind.
+    meters: BlockWriteMeters,
+    /// The memory the whole build allocates, and holds when it ends.
+    build_meter: MemoryMeter,
 }
 
 impl FuseBlockWriter {
@@ -190,6 +197,8 @@ impl FuseBlockWriter {
             timings: BlockWriteTimings::default(),
             index_write_times: vec![Duration::ZERO; index_names.len()],
             index_names,
+            meters: BlockWriteMeters::default(),
+            build_meter: MemoryMeter::default(),
         })
     }
 
@@ -222,36 +231,63 @@ impl FuseBlockWriter {
         if block.is_empty() {
             return Ok(());
         }
+        // The meters count what the build allocates less what it frees. The rows come from
+        // outside the build: keep them alive until it returns, so that dropping them inside
+        // does not count as a free of the build.
+        let input = block.clone();
+        let mut meter = std::mem::take(&mut self.build_meter);
+        let result = meter.track(|| self.write_block(block));
+        self.build_meter = meter;
+        drop(input);
+        result
+    }
+
+    fn write_block(&mut self, block: DataBlock) -> Result<()> {
+        if self.row_count == 0 {
+            self.timings.snapshot("build_started");
+        }
+        self.timings.add_input_bytes(block.memory_size());
 
         let start = Instant::now();
-        let block = self.cluster_stats_state.add_block(block)?;
+        let block = self.meters.track("cluster_stats", || {
+            self.cluster_stats_state.add_block(block)
+        })?;
         self.timings.add("cluster_stats", start.elapsed());
 
         let start = Instant::now();
-        self.column_stats_state
-            .add_block(&self.properties.source_schema, &block)?;
+        self.meters.track("column_stats", || {
+            self.column_stats_state
+                .add_block(&self.properties.source_schema, &block)
+        })?;
         self.timings.add("column_stats", start.elapsed());
 
-        for (writer, elapsed) in self
+        for (i, (writer, elapsed)) in self
             .block_index_writers
             .iter_mut()
             .zip(&mut self.index_write_times)
+            .enumerate()
         {
             let start = Instant::now();
-            writer.write(&block)?;
+            self.meters
+                .track(&format!("index_write#{i}"), || writer.write(&block))?;
             *elapsed += start.elapsed();
         }
 
         let start = Instant::now();
-        self.column_sketches_builder.add_block(&block)?;
+        self.meters.track("column_sketches", || {
+            self.column_sketches_builder.add_block(&block)
+        })?;
         self.timings.add("column_sketches", start.elapsed());
 
         let start = Instant::now();
         if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
-            virtual_column_builder.add_block(&block)?;
+            self.meters.track("virtual_columns", || {
+                virtual_column_builder.add_block(&block)
+            })?;
             self.timings.add("virtual_columns", start.elapsed());
         } else if let Some(builder) = self.json_path_statistics_builder.as_mut() {
-            builder.add_block(&block)?;
+            self.meters
+                .track("json_path_statistics", || builder.add_block(&block))?;
             self.timings.add("json_path_statistics", start.elapsed());
         }
         self.row_count += block.num_rows();
@@ -271,7 +307,7 @@ impl FuseBlockWriter {
             ));
         };
         let start = Instant::now();
-        writer.write(block)?;
+        self.meters.track("encode", || writer.write(block))?;
         self.timings.add("encode", start.elapsed());
         Ok(())
     }
@@ -343,14 +379,27 @@ impl FuseBlockWriter {
     }
 
     pub fn finish(mut self) -> Result<BlockSerialization> {
+        let mut meter = std::mem::take(&mut self.build_meter);
+        let mut serialized = meter.track(|| self.finish_block())?;
+        if let BlockSerialization::Pending(pending) = &mut serialized {
+            pending
+                .timings
+                .add_memory("build", meter.peak_bytes(), meter.bytes());
+        }
+        Ok(serialized)
+    }
+
+    fn finish_block(mut self) -> Result<BlockSerialization> {
         let block_location = self.block_location.clone();
 
         let mut timings = std::mem::take(&mut self.timings);
+        let mut meters = std::mem::take(&mut self.meters);
         let mut block_indexes = PendingBlockIndexOutput::default();
         let index_writers = std::mem::take(&mut self.block_index_writers);
+        let mut index_kinds = Vec::with_capacity(index_writers.len());
         for (i, writer) in index_writers.into_iter().enumerate() {
             let start = Instant::now();
-            let output = writer.finish()?;
+            let output = meters.track(&format!("index_finish#{i}"), || writer.finish())?;
             // Indexes without a name are told apart by what they wrote.
             let kind = match &self.index_names[i] {
                 Some(name) => format!("inverted:{name}"),
@@ -361,6 +410,7 @@ impl FuseBlockWriter {
             };
             timings.add(&format!("index_write[{kind}]"), self.index_write_times[i]);
             timings.add(&format!("index_finish[{kind}]"), start.elapsed());
+            index_kinds.push(kind);
             block_indexes.merge(output)?;
         }
         let mut column_distinct_count = block_indexes
@@ -369,7 +419,9 @@ impl FuseBlockWriter {
             .map(|index| index.column_distinct_count.clone())
             .unwrap_or_default();
         let column_sketches = timings.time("column_sketches_finish", || {
-            self.column_sketches_builder.finalize_sketches()
+            meters.track("column_sketches_finish", || {
+                self.column_sketches_builder.finalize_sketches()
+            })
         })?;
         let (column_hlls, column_top_n) = if let Some(sketches) = column_sketches {
             (
@@ -387,17 +439,21 @@ impl FuseBlockWriter {
             }
         }
         let col_stats = timings.time("column_stats_finish", || {
-            self.column_stats_state.finalize(column_distinct_count)
+            meters.track("column_stats_finish", || {
+                self.column_stats_state.finalize(column_distinct_count)
+            })
         })?;
 
         let mut virtual_column_state =
             if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
                 let virtual_column_state = timings.time("virtual_columns_finish", || {
-                    virtual_column_builder.finalize_with_granules(
-                        &self.properties.write_settings,
-                        &block_location,
-                        self.properties.write_settings.index_granularity,
-                    )
+                    meters.track("virtual_columns_finish", || {
+                        virtual_column_builder.finalize_with_granules(
+                            &self.properties.write_settings,
+                            &block_location,
+                            self.properties.write_settings.index_granularity,
+                        )
+                    })
                 })?;
                 Some(virtual_column_state)
             } else {
@@ -442,7 +498,9 @@ impl FuseBlockWriter {
                     .as_mut()
                     .map(|state| std::mem::take(&mut state.granule_marks))
                     .unwrap_or_default();
-                timings.time("encode_finish", || writer.finish_with_extra_marks(marks))?
+                timings.time("encode_finish", || {
+                    meters.track("encode_finish", || writer.finish_with_extra_marks(marks))
+                })?
             }
             // Empty builder: no block was ever written.
             None => ParquetBlockOutput {
@@ -508,6 +566,21 @@ impl FuseBlockWriter {
             virtual_path_statistics: None,
             column_groups: Vec::new(),
         };
+        meters.report_into(&mut timings, |stage| {
+            for (prefix, label) in [
+                ("index_write#", "index_write"),
+                ("index_finish#", "index_finish"),
+            ] {
+                if let Some(i) = stage
+                    .strip_prefix(prefix)
+                    .and_then(|i| i.parse::<usize>().ok())
+                {
+                    return format!("{label}[{}]", index_kinds[i]);
+                }
+            }
+            stage.to_string()
+        });
+        timings.snapshot("built");
         let serialized = BlockSerialization::Pending(PendingBlockSerialization {
             block_raw_data,
             block_meta,

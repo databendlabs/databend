@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::PushDownInfo;
@@ -795,7 +796,10 @@ impl FuseTable {
             tasks = parts.tasks.len(),
             repack_count,
             segments = recluster_seg_num,
-            block_count = parts.tasks.iter().map(|task| task.parts.len()).sum::<usize>();
+            block_count = parts.tasks.iter().map(|task| task.parts.len()).sum::<usize>(),
+            elapsed :? = elapsed_time,
+            carry :? = carry.footprint(),
+            memory_mib = MemorySnapshot::current().to_string();
             "Recluster planned"
         );
         ctx.set_status_info(&format!(

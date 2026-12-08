@@ -17,8 +17,10 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -43,6 +45,8 @@ pub(super) struct LineageWorker {
     block: Option<DataBlock>,
     /// Since when `block` waits for the serializer.
     block_since: Option<Instant>,
+    /// Bytes of `block`, counted in the stream's held bytes until it is pushed.
+    block_bytes: u64,
     finished: bool,
 }
 
@@ -57,6 +61,7 @@ impl LineageWorker {
             work: None,
             block: None,
             block_since: None,
+            block_bytes: 0,
             finished: false,
         })
     }
@@ -106,18 +111,33 @@ impl LineageWorker {
                 // The block owns its rows: commit before pushing, so that the slots it read
                 // are freed while it waits for the serializer.
                 let ready_at = stream.commit_gathered(output);
+                let bytes = block.memory_size();
+                let held = stream
+                    .metrics
+                    .held_bytes
+                    .fetch_add(bytes as u64, Ordering::Relaxed)
+                    + bytes as u64;
+                stream
+                    .metrics
+                    .peak_held_bytes
+                    .fetch_max(held, Ordering::Relaxed);
                 log::info!(
                     event = "recluster.lineage_output_gathered",
                     output,
                     rows = block.num_rows(),
-                    bytes = block.memory_size(),
+                    bytes,
                     ready_at :? = ready_at,
                     gathered_at :? = stream.started.elapsed(),
-                    gather_elapsed :? = start.elapsed();
+                    gather_elapsed :? = start.elapsed(),
+                    decoded_bytes = stream.decoded_bytes(),
+                    held_bytes = held,
+                    workers_holding = StreamMetrics::get(&stream.metrics.workers_holding) + 1,
+                    memory_mib = MemorySnapshot::current().to_string();
                     "Recluster lineage output gathered"
                 );
                 StreamMetrics::add(&stream.metrics.workers_holding, 1);
                 self.block_since = Some(Instant::now());
+                self.block_bytes = bytes as u64;
                 self.block = Some(block);
             }
         }
@@ -147,6 +167,10 @@ impl Processor for LineageWorker {
             self.output.push_data(Ok(block));
             if let Some(since) = self.block_since.take() {
                 StreamMetrics::sub(&self.stream.metrics.workers_holding, 1);
+                StreamMetrics::sub(
+                    &self.stream.metrics.held_bytes,
+                    std::mem::take(&mut self.block_bytes),
+                );
                 StreamMetrics::add_elapsed(&self.stream.metrics.push_wait_nanos, since);
             }
         }

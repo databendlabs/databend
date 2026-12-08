@@ -20,6 +20,8 @@ use std::time::Instant;
 
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::LimitMemGuard;
+use databend_common_base::runtime::MemoryMeter;
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -144,6 +146,44 @@ const SLOW_BLOCK_WRITE: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 pub struct BlockWriteTimings {
     stages: Vec<(String, Duration)>,
+    /// `(stage, peak, retained)` bytes the stage allocated less what it freed, counted on
+    /// the threads that ran it and on this node only: the most at once, and what was left
+    /// when the block was built. `build` covers the whole build. A stage that frees what an
+    /// earlier stage allocated counts less than it holds; what other threads allocate for a
+    /// stage, as uploads do, is not counted, and what they free is still counted as held.
+    memory: Vec<(String, usize, usize)>,
+    /// Bytes of the rows written into the block, as the writer received them.
+    input_bytes: usize,
+    /// Memory of the query and the process at the points of the build and the upload.
+    snapshots: Vec<(&'static str, MemorySnapshot)>,
+}
+
+/// The memory each stage of building one block allocates, by stage name.
+#[derive(Default)]
+pub struct BlockWriteMeters {
+    meters: Vec<(String, MemoryMeter)>,
+}
+
+impl BlockWriteMeters {
+    /// Runs `f` with its allocations accounted to the stage `name`.
+    pub fn track<T>(&mut self, name: &str, f: impl FnOnce() -> T) -> T {
+        let index = match self.meters.iter().position(|(stage, _)| stage == name) {
+            Some(index) => index,
+            None => {
+                self.meters.push((name.to_string(), MemoryMeter::default()));
+                self.meters.len() - 1
+            }
+        };
+        self.meters[index].1.track(f)
+    }
+
+    /// Moves the peak and retained bytes of every stage into `timings`, renaming the stages
+    /// `rename` maps.
+    pub fn report_into(self, timings: &mut BlockWriteTimings, rename: impl Fn(&str) -> String) {
+        for (name, meter) in self.meters {
+            timings.add_memory(&rename(&name), meter.peak_bytes(), meter.bytes());
+        }
+    }
 }
 
 impl BlockWriteTimings {
@@ -165,6 +205,50 @@ impl BlockWriteTimings {
 
     fn total(&self) -> Duration {
         self.stages.iter().map(|(_, elapsed)| *elapsed).sum()
+    }
+
+    /// Adds the peak and retained bytes of the stage `name`.
+    pub fn add_memory(&mut self, name: &str, peak: usize, retained: usize) {
+        match self.memory.iter_mut().find(|(stage, _, _)| stage == name) {
+            Some((_, total_peak, total_retained)) => {
+                *total_peak = (*total_peak).max(peak);
+                *total_retained += retained;
+            }
+            None => self.memory.push((name.to_string(), peak, retained)),
+        }
+    }
+
+    pub fn add_input_bytes(&mut self, bytes: usize) {
+        self.input_bytes += bytes;
+    }
+
+    /// Records the memory of the query and the process at `point`.
+    pub fn snapshot(&mut self, point: &'static str) {
+        self.snapshots.push((point, MemorySnapshot::current()));
+    }
+
+    /// `stage=peak/retained` MiB of every stage that allocated, the largest peak first.
+    fn report_memory(&self) -> String {
+        let mut stages = self
+            .memory
+            .iter()
+            .filter(|(_, peak, retained)| *peak > 0 || *retained > 0)
+            .collect::<Vec<_>>();
+        stages.sort_by_key(|(_, peak, _)| std::cmp::Reverse(*peak));
+        stages
+            .iter()
+            .map(|(name, peak, retained)| format!("{name}={}/{}", peak >> 20, retained >> 20))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// `[point: query=.. query_peak=.. process=..]` MiB of every snapshot, in order.
+    fn report_snapshots(&self) -> String {
+        self.snapshots
+            .iter()
+            .map(|(point, snapshot)| format!("[{point}: {snapshot}]"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// `stage=milliseconds` of every stage, the longest first.
@@ -197,7 +281,7 @@ pub struct PendingBlockSerialization {
 impl PendingBlockSerialization {
     async fn write_down(self, dal: &Operator) -> Result<ExtendedBlockMeta> {
         let block_location = self.block_meta.location.0.clone();
-        let build = self.timings;
+        let mut build = self.timings;
         let mut upload = BlockWriteTimings::default();
         let file_size = self.block_raw_data.len();
 
@@ -227,6 +311,7 @@ impl PendingBlockSerialization {
             None
         };
         upload.add("upload_virtual_columns", start.elapsed());
+        build.snapshot("uploaded");
 
         if build.total() + upload.total() >= SLOW_BLOCK_WRITE {
             log::info!(
@@ -241,7 +326,10 @@ impl PendingBlockSerialization {
                 build_ms = build.total().as_millis() as u64,
                 upload_ms = upload.total().as_millis() as u64,
                 build_stages = build.report(),
-                upload_stages = upload.report();
+                upload_stages = upload.report(),
+                input_bytes = build.input_bytes,
+                build_memory_peak_retained_mib = build.report_memory(),
+                memory_mib = build.report_snapshots();
                 "Block write stages"
             );
         }
@@ -519,5 +607,32 @@ impl BlockWriter {
             metrics_inc_block_virtual_column_write_milliseconds(start.elapsed().as_millis() as u64);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Unit tests run without the tracking allocator, so the meters read 0 here; the meter
+    // itself is tested in `databend-common-base`.
+    #[test]
+    fn test_block_write_memory_report() {
+        let mut timings = BlockWriteTimings::default();
+        BlockWriteMeters::default().report_into(&mut timings, str::to_string);
+        timings.add_memory("encode", 4 << 20, 1 << 20);
+        timings.add_memory("index_write[bloom]", 8 << 20, 0);
+        timings.add_memory("index_write[bloom]", 2 << 20, 0);
+        timings.add_memory("unused", 0, 0);
+        timings.snapshot("built");
+
+        // Largest peak first, peaks of repeated stages kept at their maximum, idle stages
+        // left out.
+        assert_eq!(timings.report_memory(), "index_write[bloom]=8/0 encode=4/1");
+        assert!(
+            timings.report_snapshots().starts_with("[built: query="),
+            "{}",
+            timings.report_snapshots()
+        );
     }
 }

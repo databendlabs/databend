@@ -16,6 +16,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
@@ -280,7 +281,8 @@ impl ReclusterIndexJoin {
             slice_bytes_peak = ReclusterIndexMergeStats::get(&stats.slice_bytes_peak),
             slice_write :? = ReclusterIndexMergeStats::duration(&stats.write_nanos),
             output_finish :? = ReclusterIndexMergeStats::duration(&stats.finish_nanos),
-            output_prepare :? = ReclusterIndexMergeStats::duration(&stats.prepare_nanos);
+            output_prepare :? = ReclusterIndexMergeStats::duration(&stats.prepare_nanos),
+            memory_mib = MemorySnapshot::current().to_string();
             "Recluster index merge finished"
         );
         Ok(())
