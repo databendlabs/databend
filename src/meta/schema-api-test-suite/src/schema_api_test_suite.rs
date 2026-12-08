@@ -9472,6 +9472,31 @@ impl SchemaApiTestSuite {
             assert!(res.table_indexes.is_empty());
         }
 
+        info!("--- entries whose owner cannot be resolved are listed by no tenant");
+        delete_test_data(mt, &TableIdToName {
+            table_id: table_id_1,
+        })
+        .await?;
+        for tenant in [&tenant1, &tenant2] {
+            let res = mt.list_marked_deleted_table_indexes(tenant, None).await?;
+            assert!(!res.table_indexes.contains_key(&table_id_1));
+            let res = mt
+                .list_marked_deleted_table_indexes(tenant, Some(table_id_1))
+                .await?;
+            assert!(res.table_indexes.is_empty());
+
+            let res = mt.list_marked_deleted_indexes(tenant, None).await?;
+            assert!(!res.table_indexes.contains_key(&table_id_1));
+            let res = mt
+                .list_marked_deleted_indexes(tenant, Some(table_id_1))
+                .await?;
+            assert!(res.table_indexes.is_empty());
+        }
+        let res = mt.list_marked_deleted_table_indexes(&tenant2, None).await?;
+        assert_eq!(res.table_indexes.keys().copied().collect::<Vec<_>>(), vec![
+            table_id_2
+        ]);
+
         Ok(())
     }
 

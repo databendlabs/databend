@@ -59,6 +59,7 @@ use databend_meta_client::types::TxnOp;
 use databend_meta_client::types::TxnRequest;
 use fastrace::func_name;
 use log::debug;
+use log::warn;
 use uuid::Uuid;
 
 use super::schema_api::mark_index_as_deleted;
@@ -600,6 +601,7 @@ where
         .zip(table_names)
         .filter_map(|(table_id, name)| name.map(|name| (table_id, name.data.db_id)))
         .collect::<Vec<_>>();
+    let missing_table_names = table_indexes.len() - table_db_ids.len();
 
     let db_ids = table_db_ids
         .iter()
@@ -610,6 +612,14 @@ where
     let db_names = kv_api
         .get_pb_values_vec(db_ids.iter().map(|db_id| DatabaseIdToName::new(*db_id)))
         .await?;
+    let missing_db_names = db_names.iter().filter(|name| name.is_none()).count();
+    if missing_table_names > 0 || missing_db_names > 0 {
+        warn!(
+            "skip marked-deleted index entries with unknown owner: {} tables without name record, {} databases without name record",
+            missing_table_names, missing_db_names
+        );
+    }
+
     let tenant_db_ids = db_ids
         .into_iter()
         .zip(db_names)
