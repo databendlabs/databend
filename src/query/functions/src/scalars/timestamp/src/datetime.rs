@@ -1697,7 +1697,7 @@ fn timestamp_tz_from_parts_fn(
 }
 
 #[cfg(test)]
-mod convert_timezone_and_arith_tests {
+mod tests {
     use std::borrow::Cow;
     use std::collections::HashMap;
 
