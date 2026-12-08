@@ -1330,7 +1330,7 @@ impl Table for FuseTable {
         plan_id: u32,
     ) -> Result<Option<Pipeline>> {
         self.check_data_sharing_license(table_ctx.as_ref())?;
-        self.do_build_prune_pipeline(table_ctx, plan, source_pipeline, plan_id)
+        self.do_build_prune_pipeline(table_ctx, plan, source_pipeline, plan_id, None)
     }
 
     fn commit_insertion(

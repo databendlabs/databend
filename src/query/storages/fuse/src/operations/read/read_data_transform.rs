@@ -179,8 +179,7 @@ impl AsyncBlockingTransform for ReadDataTransform {
         // backpressure bounds both the read concurrency and the buffered block data.
         'parts: for part in self.parts.by_ref() {
             if self.runtime_scan_filters.is_finished() {
-                self.parts = Vec::new().into_iter();
-                break 'parts;
+                break;
             }
             let part_info = FuseBlockPartInfo::from_part(&part)?;
             let virtual_stats = part_info
@@ -204,7 +203,11 @@ impl AsyncBlockingTransform for ReadDataTransform {
             {
                 let offsets = matches.rows.iter().map(|&row| u64::from(row)).collect();
                 return Ok(Some(DataBlock::empty_with_meta(
-                    DataSourceWithMeta::create(vec![part], vec![BlockSource::IndexRows(offsets)]),
+                    DataSourceWithMeta::create(
+                        vec![part],
+                        vec![BlockSource::IndexRows(offsets)],
+                        None,
+                    ),
                 )));
             }
 
@@ -217,9 +220,11 @@ impl AsyncBlockingTransform for ReadDataTransform {
                 .filter(|_| part_info.prewhere_all_true());
             if all_true_read_block_context.is_some() && !self.outputs_columns {
                 return Ok(Some(DataBlock::empty_with_meta(
-                    DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(
-                        ParquetDataSource::skipped(None),
-                    )]),
+                    DataSourceWithMeta::create(
+                        vec![part],
+                        vec![BlockSource::Parquet(ParquetDataSource::skipped(None))],
+                        None,
+                    ),
                 )));
             }
             // A block where the prewhere filter selected no row before is not read, nor one
@@ -235,21 +240,24 @@ impl AsyncBlockingTransform for ReadDataTransform {
                 }
                 if !self.outputs_columns && condition.is_exact() {
                     return Ok(Some(DataBlock::empty_with_meta(
-                        DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(
-                            ParquetDataSource::skipped(Some(condition.clone())),
-                        )]),
+                        DataSourceWithMeta::create(
+                            vec![part],
+                            vec![BlockSource::Parquet(ParquetDataSource::skipped(Some(
+                                condition.clone(),
+                            )))],
+                            None,
+                        ),
                     )));
                 }
             }
 
             let permit = match &self.progressive_limit_gate {
-                Some(gate) => match gate.acquire(&self.runtime_scan_filters).await {
-                    Some(permit) => Some(permit),
-                    None => {
-                        self.parts = Vec::new().into_iter();
-                        break 'parts;
-                    }
-                },
+                Some(gate) => {
+                    let Some(permit) = gate.acquire(&self.runtime_scan_filters).await else {
+                        break;
+                    };
+                    Some(permit)
+                }
                 None => None,
             };
 
@@ -277,11 +285,7 @@ impl AsyncBlockingTransform for ReadDataTransform {
 
             source.condition = condition;
             return Ok(Some(DataBlock::empty_with_meta(
-                DataSourceWithMeta::create_with_permit(
-                    vec![part],
-                    vec![BlockSource::Parquet(source)],
-                    permit,
-                ),
+                DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(source)], permit),
             )));
         }
 

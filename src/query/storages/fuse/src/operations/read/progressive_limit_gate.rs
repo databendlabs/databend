@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::pin::pin;
 use std::sync::Arc;
 
 use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
@@ -22,12 +23,8 @@ use tokio::sync::Notify;
 /// progressive wave dispatch instead of launching full parallelism eagerly.
 pub const PROGRESSIVE_LIMIT_THRESHOLD: usize = 10_000;
 
-/// Maximum number of grace blocks held at concurrency 1 once emitted rows
-/// already reach `row_limit`, giving downstream `TransformLimit` time to
-/// consume buffered batches from `Resize` and fire `RuntimeLimitFilter::finish()`
-/// without launching speculative waves `2 -> 4 -> 8`. If a residual downstream
-/// `Filter` discards those rows, normal exponential ramp resumes after the grace
-/// blocks so there is zero deadlock or slowdown.
+/// Blocks let through one at a time once the emitted rows reach the limit,
+/// see [`ProgressiveLimitGate`].
 const EMITTED_ROW_THROTTLE_GRACE_BLOCKS: usize = 2;
 
 /// Whether a scan or pruning pipeline should use progressive wave dispatch.
@@ -45,58 +42,47 @@ pub fn should_use_progressive_limit(
             .is_some_and(|limit| limit <= PROGRESSIVE_LIMIT_THRESHOLD)
 }
 
-/// Reorders segments or partitions using a newest-biased Van der Corput
-/// (dyadic bit-reversal) permutation for unordered `LIMIT` queries.
-///
-/// Always probes the newest entry (`n - 1`) first (ideal for `status = 'active'`
-/// or recent data at the tail of append-only tables), then samples uniformly
-/// across the full range (`~n/2`, `~3n/4`, `~n/4`, ...). Any matching cluster
-/// of fraction `f` anywhere in the table (beginning, middle, or end) is hit
-/// within `O(1/f)` probes instead of scanning up to `(1 - f) * n` cold entries.
+/// Reorders segments or partitions for unordered `LIMIT` queries: the newest entry
+/// first, then a bit-reversal (Van der Corput) walk that samples the whole range
+/// (`~n/2`, `~3n/4`, `~n/4`, ...). A cluster of matching rows covering a fraction
+/// `f` of the entries is hit within `O(1/f)` probes wherever it is.
 pub fn reorder_for_progressive_limit<T>(items: &mut Vec<T>) {
     let n = items.len();
     if n <= 2 {
         items.reverse();
         return;
     }
-
-    let bits = (usize::BITS - (n - 1).leading_zeros()).max(1);
-    let max_val = 1usize << bits;
+    let bits = usize::BITS - (n - 1).leading_zeros();
     let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
-    let mut out = Vec::with_capacity(n);
-    for k in 0..max_val {
-        let rev = k.reverse_bits() >> (usize::BITS - bits);
-        if rev < n {
-            if let Some(item) = slots[n - 1 - rev].take() {
-                out.push(item);
-            }
-        }
-    }
-    *items = out;
+    items.extend(
+        (0..1usize << bits)
+            .map(|k| k.reverse_bits() >> (usize::BITS - bits))
+            .filter(|&rev| rev < n)
+            .filter_map(|rev| slots[n - 1 - rev].take()),
+    );
 }
 
-/// Exponential concurrency ramp-up gate (`1 -> 2 -> 4 -> 8 -> ... -> max`)
-/// for low-`LIMIT` scans.
+/// Concurrency ramp (`1 -> 2 -> 4 -> ... -> max`) for low-`LIMIT` scans.
 ///
-/// Wave 1 probes a single block so selective or high-hit-rate `LIMIT` queries
-/// stop after reading 1-2 blocks instead of eagerly launching 48-64 parallel
-/// Parquet reads. Empty/under-limit blocks ramp concurrency exponentially up to
-/// `max_concurrency`, while once emitted rows reach `row_limit` concurrency
-/// briefly clamps back to `1` so downstream `TransformLimit` can finish without
-/// speculative overshoot.
+/// The first wave reads a single block, so a selective `LIMIT` stops after one or two
+/// blocks instead of launching every Parquet read at once. Blocks that do not satisfy
+/// the limit double the concurrency. Once the emitted rows reach `row_limit`, the gate
+/// lets one block through at a time for a few blocks, giving `TransformLimit` the time
+/// to finish the scan; after that, a filter downstream discarded the rows and the ramp
+/// resumes.
 pub struct ProgressiveLimitGate {
-    initial: usize,
     max_concurrency: usize,
     row_limit: Option<usize>,
     state: Mutex<GateState>,
     notify: Notify,
 }
 
+#[derive(Default)]
 struct GateState {
     active: usize,
     completed: usize,
     emitted_rows: usize,
-    throttle_grace: usize,
+    throttled: usize,
 }
 
 pub struct ProgressiveLimitPermit {
@@ -105,74 +91,50 @@ pub struct ProgressiveLimitPermit {
 }
 
 impl ProgressiveLimitPermit {
-    /// Record rows actually emitted downstream by this block (after prewhere).
-    #[inline]
+    /// Records rows of this block emitted downstream (after prewhere).
     pub fn record_emitted_rows(&mut self, rows: usize) {
-        self.emitted_rows = self.emitted_rows.saturating_add(rows);
+        self.emitted_rows += rows;
     }
 }
 
 impl ProgressiveLimitGate {
-    pub fn new(initial: usize, max_concurrency: usize, row_limit: Option<usize>) -> Arc<Self> {
-        let max_concurrency = max_concurrency.max(1);
-        let initial = initial.clamp(1, max_concurrency);
+    pub fn new(max_concurrency: usize, row_limit: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
-            initial,
-            max_concurrency,
+            max_concurrency: max_concurrency.max(1),
             row_limit,
-            state: Mutex::new(GateState {
-                active: 0,
-                completed: 0,
-                emitted_rows: 0,
-                throttle_grace: 0,
-            }),
+            state: Mutex::new(GateState::default()),
             notify: Notify::new(),
         })
     }
 
-    #[inline]
     fn should_throttle(&self, state: &GateState) -> bool {
         self.row_limit
             .is_some_and(|limit| limit > 0 && state.emitted_rows >= limit)
-            && state.throttle_grace < EMITTED_ROW_THROTTLE_GRACE_BLOCKS
+            && state.throttled < EMITTED_ROW_THROTTLE_GRACE_BLOCKS
     }
 
-    #[inline]
     fn allowed(&self, state: &GateState) -> usize {
         if self.should_throttle(state) {
             return 1;
         }
-        if state.completed >= self.max_concurrency {
-            return self.max_concurrency;
-        }
-        let step = state.completed.saturating_add(1).next_power_of_two();
-        step.max(self.initial).min(self.max_concurrency)
+        let completed = state.completed.min(self.max_concurrency);
+        (completed + 1)
+            .next_power_of_two()
+            .min(self.max_concurrency)
     }
 
-    /// Wait until a concurrency slot opens or `runtime_scan_filters` finishes.
-    ///
-    /// Returns `None` once `runtime_scan_filters.is_finished()` is true so
-    /// waiting workers exit immediately without starting more I/O.
+    /// Waits for a slot; `None` once `runtime_scan_filters` finishes the scan.
     pub async fn acquire(
         self: &Arc<Self>,
         runtime_scan_filters: &RuntimeScanFilters,
     ) -> Option<ProgressiveLimitPermit> {
         loop {
+            // Register before checking the state so a released slot cannot be missed.
+            let mut released = pin!(self.notify.notified());
+            released.as_mut().enable();
             if runtime_scan_filters.is_finished() {
                 return None;
             }
-
-            // Register waiter notifications before inspecting state to avoid
-            // any lost wakeup between state check and awaiting.
-            let gate_notified = self.notify.notified();
-            tokio::pin!(gate_notified);
-            gate_notified.as_mut().enable();
-
-            let rechecks = runtime_scan_filters.recheck_notified();
-            if runtime_scan_filters.is_finished() {
-                return None;
-            }
-
             {
                 let mut state = self.state.lock();
                 if state.active < self.allowed(&state) {
@@ -183,15 +145,7 @@ impl ProgressiveLimitGate {
                     });
                 }
             }
-
-            if rechecks.is_empty() {
-                gate_notified.await;
-            } else {
-                tokio::select! {
-                    _ = gate_notified => {}
-                    _ = futures::future::select_all(rechecks) => {}
-                }
-            }
+            runtime_scan_filters.run_until_finished(released).await?;
         }
     }
 }
@@ -200,14 +154,12 @@ impl Drop for ProgressiveLimitPermit {
     fn drop(&mut self) {
         {
             let mut state = self.gate.state.lock();
-            state.active = state.active.saturating_sub(1);
-            if self.emitted_rows > 0 {
-                state.emitted_rows = state.emitted_rows.saturating_add(self.emitted_rows);
-            }
+            state.active -= 1;
+            state.emitted_rows += self.emitted_rows;
             if self.gate.should_throttle(&state) {
-                state.throttle_grace += 1;
+                state.throttled += 1;
             } else {
-                state.completed = state.completed.saturating_add(1);
+                state.completed += 1;
             }
         }
         self.gate.notify.notify_waiters();
@@ -230,7 +182,7 @@ mod tests {
         assert!(should_use_progressive_limit(&filters, false));
         assert!(!should_use_progressive_limit(&filters, true));
 
-        let gate = ProgressiveLimitGate::new(1, 8, Some(50));
+        let gate = ProgressiveLimitGate::new(8, Some(50));
 
         // Wave 1: only 1 permit can be active while completed == 0.
         let p1 = gate.acquire(&filters).await.unwrap();
@@ -270,7 +222,7 @@ mod tests {
         let mut filters = RuntimeScanFilters::default();
         filters.push(limit_filter);
 
-        let gate = ProgressiveLimitGate::new(1, 8, Some(50));
+        let gate = ProgressiveLimitGate::new(8, Some(50));
 
         // Wave 1 emits 500 rows (>= limit 50): next wave stays clamped to 1.
         let mut p1 = gate.acquire(&filters).await.unwrap();

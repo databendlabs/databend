@@ -88,8 +88,8 @@ pub struct DeserializeDataTransform {
     all_true_state: Option<(ReadState, DataSchema)>,
     /// The block whose batches are being output, see [`ReadState::start_batches`].
     pending: Option<PendingBlock>,
-    /// Progressive wave permit held until downstream consumes the decoded block.
-    current_permit: Option<ProgressiveLimitPermit>,
+    /// Progressive `LIMIT` permit of the block, released once downstream took all its rows.
+    permit: Option<ProgressiveLimitPermit>,
     runtime_scan_filters: RuntimeScanFilters,
 }
 
@@ -107,8 +107,6 @@ struct PendingBlock {
     /// Whether the read state is that of the blocks where the prewhere filter is true for
     /// every row.
     all_true: bool,
-    /// Progressive wave permit held across all batches of this split block.
-    permit: Option<ProgressiveLimitPermit>,
 }
 
 unsafe impl Send for DeserializeDataTransform {}
@@ -166,7 +164,7 @@ impl DeserializeDataTransform {
             all_true_reader,
             all_true_state: None,
             pending: None,
-            current_permit: None,
+            permit: None,
             runtime_scan_filters,
         })))
     }
@@ -221,7 +219,6 @@ impl DeserializeDataTransform {
                         reported: BlockScanStats::default(),
                         elapsed: start.elapsed(),
                         all_true,
-                        permit: self.current_permit.take(),
                     });
                     return self.process_pending();
                 }
@@ -406,12 +403,8 @@ impl DeserializeDataTransform {
 
     /// Drops the pending block, if any, and records the time spent decoding it.
     fn finish_pending(&mut self) {
-        if let Some(mut pending) = self.pending.take() {
+        if let Some(pending) = self.pending.take() {
             metrics_inc_remote_io_deserialize_milliseconds(pending.elapsed.as_millis() as u64);
-            // Keep the wave permit alive until the last queued batch is pulled by downstream.
-            if self.current_permit.is_none() {
-                self.current_permit = pending.permit.take();
-            }
         }
     }
 
@@ -451,7 +444,7 @@ impl Processor for DeserializeDataTransform {
     fn event(&mut self) -> Result<Event> {
         if self.output.is_finished() || self.runtime_scan_filters.is_finished() {
             self.finish_pending();
-            self.current_permit = None;
+            self.permit = None;
             self.input.finish();
             self.output.finish();
             return Ok(Event::Finished);
@@ -463,15 +456,8 @@ impl Processor for DeserializeDataTransform {
         }
 
         if let Some(data_block) = self.output_data.pop_front() {
-            let emitted_rows = data_block.num_rows();
-            if emitted_rows > 0 {
-                if let Some(permit) = self.current_permit.as_mut() {
-                    permit.record_emitted_rows(emitted_rows);
-                } else if let Some(pending) = self.pending.as_mut()
-                    && let Some(permit) = pending.permit.as_mut()
-                {
-                    permit.record_emitted_rows(emitted_rows);
-                }
+            if let Some(permit) = &mut self.permit {
+                permit.record_emitted_rows(data_block.num_rows());
             }
             self.output.push_data(Ok(data_block));
             return Ok(Event::NeedConsume);
@@ -485,9 +471,7 @@ impl Processor for DeserializeDataTransform {
             return Ok(Event::Sync);
         }
 
-        // All batches of the previous block have been pushed and pulled by downstream:
-        // release the progressive wave permit so the next wave can proceed if needed.
-        self.current_permit = None;
+        self.permit = None;
 
         if self.input.has_data() {
             let mut data_block = self.input.pull_data().unwrap()?;
@@ -497,7 +481,7 @@ impl Processor for DeserializeDataTransform {
                 {
                     self.parts = source_meta.meta;
                     self.chunks = source_meta.data;
-                    self.current_permit = source_meta.permit;
+                    self.permit = source_meta.permit;
                     return Ok(Event::Sync);
                 }
             }

@@ -149,11 +149,7 @@ impl IPhysicalPlan for FuseBlockRead {
 }
 
 impl FuseBlockRead {
-    pub fn create(scan: TableScan) -> PhysicalPlan {
-        Self::create_with_limit(scan, None)
-    }
-
-    pub fn create_with_limit(scan: TableScan, row_limit: Option<usize>) -> PhysicalPlan {
+    pub fn create(scan: TableScan, row_limit: Option<usize>) -> PhysicalPlan {
         let TableScan {
             scan_id,
             name_mapping,
@@ -166,7 +162,7 @@ impl FuseBlockRead {
 
         let input = PhysicalPlan::new(Exchange {
             meta: PhysicalPlanMeta::new("Exchange"),
-            input: FusePrune::create_with_limit(source.clone(), row_limit),
+            input: FusePrune::create(source.clone(), row_limit),
             kind: FragmentKind::Normal,
             keys: vec![],
             ignore_exchange: false,

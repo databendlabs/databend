@@ -15,7 +15,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Display;
 use std::hash::DefaultHasher;
@@ -88,10 +87,7 @@ use serde::Serialize;
 
 use super::index_common::index_columns_from_parquet_meta;
 use crate::Index;
-use crate::eliminate_cast::MAX_CONTAINS_CAST_REWRITE_LEN;
 use crate::eliminate_cast::cast_const;
-use crate::eliminate_cast::extract_contains_cast_like;
-use crate::eliminate_cast::reverse_cast_contains_scalars;
 use crate::filters::BinaryFuse32Builder;
 use crate::filters::BlockBloomFilterIndexVersion;
 use crate::filters::BlockFilter;
@@ -105,6 +101,8 @@ use crate::filters::Xor8Builder;
 use crate::filters::Xor8Filter;
 use crate::statistics_to_domain;
 
+/// Larger `contains` arrays are not checked against the bloom filters.
+const MAX_CONTAINS_ARRAY_LEN: usize = 4096;
 const NGRAM_HASH_SEED: u64 = 1575457558;
 const ROLLING_HASH_BASE: u64 = 0x9e3779b185ebca87;
 const ROLLING_HASH_MIX1: u64 = 0xbf58476d1ce4e5b9;
@@ -1319,69 +1317,32 @@ where T: EqVisitor
                 }
                 _ => None,
             };
-            if let Some((array_col, array_type, rhs)) = const_array
-                && array_col.len() <= MAX_CONTAINS_CAST_REWRITE_LEN
-                && !matches!(array_col, Column::Nullable(nullable) if nullable.validity().null_count() > 0)
-            {
-                if let Expr::ColumnRef(ColumnRef {
+            if let Some((
+                array_col,
+                array_type,
+                Expr::ColumnRef(ColumnRef {
                     id: col_name,
                     data_type: column_type,
                     ..
-                }) = rhs
-                {
-                    if let DataType::Array(elem_ty) = array_type.remove_nullable()
-                        && Xor8Filter::supported_type(column_type)
-                    {
-                        let mut seen = HashSet::with_capacity(array_col.len());
-                        let mut scalars = Vec::with_capacity(array_col.len());
-                        let mut all_valid = true;
-                        for scalar_ref in array_col.iter() {
-                            if scalar_ref.is_null() {
-                                all_valid = false;
-                                break;
-                            }
-                            let elem_scalar = scalar_ref.to_owned();
-                            let Some(converted) =
-                                eq_bloom_scalar_for_column(&elem_scalar, &elem_ty, column_type)
-                            else {
-                                all_valid = false;
-                                break;
-                            };
-                            if seen.insert(converted.clone()) {
-                                scalars.push(converted);
-                            }
-                        }
-                        if all_valid {
-                            result = self.0.enter_contains_targets(
-                                *span,
-                                col_name,
-                                &scalars,
-                                column_type,
-                                return_type,
-                            )?;
-                        }
-                    }
-                } else if let Some((
-                    cast_expr,
-                    Expr::ColumnRef(ColumnRef {
-                        id: col_name,
-                        data_type: src_type,
-                        ..
-                    }),
-                    dest_type,
-                )) = extract_contains_cast_like(rhs)
-                {
-                    result = self.0.enter_contains_cast(
-                        *span,
-                        &cast_expr,
-                        col_name,
-                        src_type,
-                        dest_type,
-                        array_col,
-                        array_type,
-                        return_type,
-                    )?;
-                }
+                }),
+            )) = const_array
+                && array_col.len() <= MAX_CONTAINS_ARRAY_LEN
+                && let DataType::Array(elem_ty) = array_type.remove_nullable()
+                && Xor8Filter::supported_type(column_type)
+                && let Some(mut scalars) = array_col
+                    .iter()
+                    .map(|v| eq_bloom_scalar_for_column(&v.to_owned(), &elem_ty, column_type))
+                    .collect::<Option<Vec<_>>>()
+            {
+                scalars.sort();
+                scalars.dedup();
+                result = self.0.enter_contains_targets(
+                    *span,
+                    col_name,
+                    &scalars,
+                    column_type,
+                    return_type,
+                )?;
             }
         } else if id.name() == "like" {
             // patterns like `Column like <constant>`
@@ -1670,21 +1631,6 @@ trait EqVisitor {
     ) -> ResultRewrite {
         Ok(ControlFlow::Continue(None))
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn enter_contains_cast(
-        &mut self,
-        _span: Span,
-        _cast: &Cast<String>,
-        _col_name: &str,
-        _src_type: &DataType,
-        _dest_type: &DataType,
-        _array_col: &Column,
-        _array_type: &DataType,
-        _return_type: &DataType,
-    ) -> ResultRewrite {
-        Ok(ControlFlow::Continue(None))
-    }
 }
 
 struct RewriteVisitor<'a> {
@@ -1699,13 +1645,49 @@ struct RewriteVisitor<'a> {
 }
 
 impl RewriteVisitor<'_> {
-    fn rewrite_must_false_column(
+    /// Whether an index tells that no row holds `scalar`.
+    fn absent(
+        &self,
+        table_field: &TableField,
+        scalar: &Scalar,
+        ty: &DataType,
+        is_like: bool,
+    ) -> Result<bool> {
+        for index in self.indexes {
+            let result = index.find(
+                table_field,
+                scalar,
+                ty,
+                self.eq_scalar_map,
+                self.like_scalar_map,
+                self.ngram_args,
+                is_like,
+            )?;
+            if result == FilterEvalResult::MustFalse {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl EqVisitor for RewriteVisitor<'_> {
+    fn enter_target(
         &mut self,
         span: Span,
         col_name: &str,
-        is_map: bool,
+        scalar: &Scalar,
+        ty: &DataType,
         return_type: &DataType,
+        is_like: bool,
     ) -> ResultRewrite {
+        let table_field = self.data_schema.field_with_name(col_name)?;
+
+        // If the column doesn't contain the constant,
+        // we rewrite the expression to a new column with `false` domain.
+        if !self.absent(table_field, scalar, ty, is_like)? {
+            return Ok(ControlFlow::Continue(None));
+        }
         let new_col_name = format!("__bloom_column_{}_{}", col_name, self.new_col_id);
         self.new_col_id += 1;
 
@@ -1717,6 +1699,10 @@ impl RewriteVisitor<'_> {
             // generate `has_null` based on the `null_count` in column statistics. The value of
             // a key of a map is also null in the maps without the key, which no statistics
             // count.
+            let is_map = matches!(
+                table_field.data_type().remove_nullable(),
+                TableDataType::Map(_)
+            );
             let has_null = match self.data_schema.column_id_of(col_name) {
                 Ok(col_id) if !is_map => match self.column_stats.get(&col_id) {
                     Some(stat) => stat.null_count > 0,
@@ -1743,46 +1729,6 @@ impl RewriteVisitor<'_> {
             .into(),
         )))
     }
-}
-
-impl EqVisitor for RewriteVisitor<'_> {
-    fn enter_target(
-        &mut self,
-        span: Span,
-        col_name: &str,
-        scalar: &Scalar,
-        ty: &DataType,
-        return_type: &DataType,
-        is_like: bool,
-    ) -> ResultRewrite {
-        let table_field = self.data_schema.field_with_name(col_name)?;
-
-        // If the column doesn't contain the constant,
-        // we rewrite the expression to a new column with `false` domain.
-        let mut result = FilterEvalResult::Uncertain;
-        for index in self.indexes {
-            result = index.find(
-                table_field,
-                scalar,
-                ty,
-                self.eq_scalar_map,
-                self.like_scalar_map,
-                self.ngram_args,
-                is_like,
-            )?;
-            if result == FilterEvalResult::MustFalse {
-                break;
-            }
-        }
-        if result != FilterEvalResult::MustFalse {
-            return Ok(ControlFlow::Continue(None));
-        }
-        let is_map = matches!(
-            table_field.data_type().remove_nullable(),
-            TableDataType::Map(_)
-        );
-        self.rewrite_must_false_column(span, col_name, is_map, return_type)
-    }
 
     fn enter_contains_targets(
         &mut self,
@@ -1792,76 +1738,17 @@ impl EqVisitor for RewriteVisitor<'_> {
         ty: &DataType,
         return_type: &DataType,
     ) -> ResultRewrite {
+        // `contains` is false where every element is absent.
+        let Some((last, others)) = scalars.split_last() else {
+            return Ok(ControlFlow::Continue(None));
+        };
         let table_field = self.data_schema.field_with_name(col_name)?;
-        for scalar in scalars {
-            let mut result = FilterEvalResult::Uncertain;
-            for index in self.indexes {
-                result = index.find(
-                    table_field,
-                    scalar,
-                    ty,
-                    self.eq_scalar_map,
-                    self.like_scalar_map,
-                    self.ngram_args,
-                    false,
-                )?;
-                if result == FilterEvalResult::MustFalse {
-                    break;
-                }
-            }
-            if result != FilterEvalResult::MustFalse {
+        for scalar in others {
+            if !self.absent(table_field, scalar, ty, false)? {
                 return Ok(ControlFlow::Continue(None));
             }
         }
-        let is_map = matches!(
-            table_field.data_type().remove_nullable(),
-            TableDataType::Map(_)
-        );
-        self.rewrite_must_false_column(span, col_name, is_map, return_type)
-    }
-
-    fn enter_contains_cast(
-        &mut self,
-        span: Span,
-        cast: &Cast<String>,
-        col_name: &str,
-        src_type: &DataType,
-        dest_type: &DataType,
-        array_col: &Column,
-        array_type: &DataType,
-        return_type: &DataType,
-    ) -> ResultRewrite {
-        if !Xor8Filter::supported_type(src_type)
-            || !classify_conversion(src_type, dest_type).is_lossless_injective()
-        {
-            return Ok(ControlFlow::Break(None));
-        }
-
-        // Check domain for possible overflow/throw on cast.
-        if ConstantFolder::<String>::fold_with_domain(
-            Cow::Owned(Expr::Cast(cast.clone())),
-            self.domains,
-            &FunctionContext::default(),
-            &BUILTIN_FUNCTIONS,
-        )
-        .1
-        .is_none()
-        {
-            return Ok(ControlFlow::Break(None));
-        }
-
-        let Some(scalars) = reverse_cast_contains_scalars(
-            &FunctionContext::default(),
-            &BUILTIN_FUNCTIONS,
-            array_col,
-            array_type,
-            src_type,
-            dest_type,
-        ) else {
-            return Ok(ControlFlow::Break(None));
-        };
-
-        self.enter_contains_targets(span, col_name, &scalars, src_type, return_type)
+        self.enter_target(span, col_name, last, ty, return_type, false)
     }
 
     fn enter_cast(
@@ -2040,13 +1927,7 @@ impl EqVisitor for ShortListVisitor {
             };
 
             if !s.is_null() {
-                if !self
-                    .bloom_founds
-                    .iter()
-                    .any(|f| f.column_id() == field.column_id())
-                {
-                    self.bloom_founds.push(field.to_owned());
-                }
+                self.bloom_founds.push(field.to_owned());
                 self.bloom_scalars.push((i, s, src_type.to_owned()));
             }
         }
@@ -2062,58 +1943,14 @@ impl EqVisitor for ShortListVisitor {
         ty: &DataType,
         _: &DataType,
     ) -> ResultRewrite {
-        if scalars.is_empty() || !Xor8Filter::supported_type(ty) {
-            return Ok(ControlFlow::Break(None));
-        }
-        if let Some((i, v)) = Self::found_field(&self.bloom_fields, col_name) {
-            let mut added = false;
-            for scalar in scalars {
-                if !scalar.is_null() {
-                    self.bloom_scalars
-                        .push((i, scalar.clone(), ty.remove_nullable()));
-                    added = true;
-                }
-            }
-            if added
-                && !self
-                    .bloom_founds
-                    .iter()
-                    .any(|f| f.column_id() == v.column_id())
-            {
-                self.bloom_founds.push(v.clone());
-            }
+        if let Some((i, v)) = Self::found_field(&self.bloom_fields, col_name)
+            && !scalars.is_empty()
+        {
+            self.bloom_founds.push(v.clone());
+            let scalars = scalars.iter().map(|s| (i, s.clone(), ty.remove_nullable()));
+            self.bloom_scalars.extend(scalars);
         }
         Ok(ControlFlow::Break(None))
-    }
-
-    fn enter_contains_cast(
-        &mut self,
-        span: Span,
-        _cast: &Cast<String>,
-        col_name: &str,
-        src_type: &DataType,
-        dest_type: &DataType,
-        array_col: &Column,
-        array_type: &DataType,
-        return_type: &DataType,
-    ) -> ResultRewrite {
-        if !Xor8Filter::supported_type(src_type)
-            || !classify_conversion(src_type, dest_type).is_lossless_injective()
-            || Self::found_field(&self.bloom_fields, col_name).is_none()
-        {
-            return Ok(ControlFlow::Break(None));
-        }
-        let Some(scalars) = reverse_cast_contains_scalars(
-            &FunctionContext::default(),
-            &BUILTIN_FUNCTIONS,
-            array_col,
-            array_type,
-            src_type,
-            dest_type,
-        ) else {
-            return Ok(ControlFlow::Break(None));
-        };
-        self.enter_contains_targets(span, col_name, &scalars, src_type, return_type)
     }
 }
 

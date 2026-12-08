@@ -31,6 +31,7 @@ databend-meta-client = { workspace = true }
 databend-storages-common-session = { workspace = true }
 databend-storages-common-table-meta = { workspace = true }
 dyn-clone = { workspace = true }
+futures = { workspace = true }
 jsonb = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }

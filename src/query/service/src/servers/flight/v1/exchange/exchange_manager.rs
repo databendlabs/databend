@@ -1119,16 +1119,11 @@ impl QueryCoordinator {
     ) -> Result<NotifyingFlightStream> {
         let (tx, rx) = async_channel::bounded(8);
         let closed_notify = Arc::new(WatchNotify::new());
-        let sender = FlightExchange::create_sender_with_close_notify(tx, closed_notify.clone())
-            .convert_to_sender();
-        match self.flight_data_senders.entry(channel_id) {
-            Entry::Occupied(mut v) => {
-                v.get_mut().push(sender);
-            }
-            Entry::Vacant(v) => {
-                v.insert(vec![sender]);
-            }
-        }
+        let sender = FlightSender::create_with_close_notify(tx, closed_notify.clone());
+        self.flight_data_senders
+            .entry(channel_id)
+            .or_default()
+            .push(sender);
 
         Ok(NotifyingFlightStream::new(rx, closed_notify))
     }

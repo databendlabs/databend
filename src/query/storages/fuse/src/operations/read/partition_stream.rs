@@ -14,8 +14,6 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use async_channel::Receiver;
@@ -69,34 +67,28 @@ impl PartitionStream for StealPartitionStream {
 pub struct ReceiverPartitionStream {
     receiver: Receiver<Result<PartInfoPtr>>,
     max_batch_size: usize,
-    on_drop_finish: Option<Arc<RuntimeLimitFilter>>,
-    eof: AtomicBool,
+    /// Finished on drop to stop the pruning that still sends parts.
+    stop_pruning: Option<Arc<RuntimeLimitFilter>>,
 }
 
 impl ReceiverPartitionStream {
-    #[cfg(test)]
-    pub fn with_batch_size(receiver: Receiver<Result<PartInfoPtr>>, max_batch_size: usize) -> Self {
-        Self::with_batch_size_and_drop_filter(receiver, max_batch_size, None)
-    }
-
-    pub fn with_batch_size_and_drop_filter(
+    pub fn with_batch_size(
         receiver: Receiver<Result<PartInfoPtr>>,
         max_batch_size: usize,
-        on_drop_finish: Option<Arc<RuntimeLimitFilter>>,
+        stop_pruning: Option<Arc<RuntimeLimitFilter>>,
     ) -> Self {
         Self {
             receiver,
             max_batch_size: max_batch_size.max(1),
-            on_drop_finish,
-            eof: AtomicBool::new(false),
+            stop_pruning,
         }
     }
 }
 
 impl Drop for ReceiverPartitionStream {
     fn drop(&mut self) {
-        if !self.eof.load(Ordering::Acquire)
-            && let Some(filter) = &self.on_drop_finish
+        if !self.receiver.is_closed()
+            && let Some(filter) = &self.stop_pruning
         {
             filter.finish();
         }
@@ -109,10 +101,7 @@ impl PartitionStream for ReceiverPartitionStream {
         let first = match self.receiver.recv().await {
             Ok(Ok(part)) => part,
             Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                self.eof.store(true, Ordering::Release);
-                return Ok(None);
-            }
+            Err(_) => return Ok(None),
         };
 
         let mut parts = Vec::with_capacity(self.max_batch_size);
@@ -296,7 +285,7 @@ mod tests {
         }
         drop(tx);
 
-        let stream = ReceiverPartitionStream::with_batch_size(rx, 2);
+        let stream = ReceiverPartitionStream::with_batch_size(rx, 2, None);
         assert_eq!(stream.fetch(0).await?.unwrap().len(), 2);
         assert_eq!(stream.fetch(0).await?.unwrap().len(), 1);
         assert!(stream.fetch(0).await?.is_none());
@@ -311,7 +300,7 @@ mod tests {
             .unwrap();
         drop(tx);
 
-        let stream = ReceiverPartitionStream::with_batch_size(rx, 2);
+        let stream = ReceiverPartitionStream::with_batch_size(rx, 2, None);
         assert!(stream.fetch(0).await.is_err());
     }
 
@@ -320,7 +309,7 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
         drop(tx);
 
-        let stream = ReceiverPartitionStream::with_batch_size(rx, 8);
+        let stream = ReceiverPartitionStream::with_batch_size(rx, 8, None);
         assert!(stream.fetch(0).await?.is_none());
         Ok(())
     }

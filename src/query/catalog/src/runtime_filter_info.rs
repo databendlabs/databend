@@ -210,6 +210,25 @@ impl RuntimeScanFilters {
         notifications
     }
 
+    /// Runs `future` to completion, or returns `None` once a filter finishes the scan.
+    pub async fn run_until_finished<F: Future>(&self, future: F) -> Option<F::Output> {
+        if self.is_empty() {
+            return Some(future.await);
+        }
+        tokio::pin!(future);
+        loop {
+            // Subscribe before checking so a finish cannot be missed.
+            let rechecks = self.recheck_notified();
+            if self.is_finished() {
+                return None;
+            }
+            tokio::select! {
+                output = &mut future => return Some(output),
+                _ = futures::future::select_all(rechecks) => {}
+            }
+        }
+    }
+
     pub fn preferred_filter(&self) -> Option<(Arc<dyn RuntimeScanFilter>, RuntimeScanOrder)> {
         for filter in &self.filters {
             if let Some(order) = filter.preferred_order() {
@@ -411,9 +430,8 @@ impl RuntimeLimitFilter {
 
     pub fn with_limit(limit: usize) -> Self {
         Self {
-            finished: AtomicBool::new(false),
-            recheck: RuntimeFilterNotify::new(),
             limit: Some(limit),
+            ..Self::new()
         }
     }
 

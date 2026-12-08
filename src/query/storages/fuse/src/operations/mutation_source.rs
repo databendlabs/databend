@@ -362,7 +362,14 @@ impl FuseTable {
         let mut prune_pipeline = Pipeline::create();
         let segments = LazySegmentQueue::new(segment_locations);
         prune_pipeline.add_source(
-            |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
+            |output| {
+                LazySegmentReceiverSource::create(
+                    ctx.clone(),
+                    segments.clone(),
+                    output,
+                    Default::default(),
+                )
+            },
             max_threads,
         )?;
 
@@ -377,6 +384,7 @@ impl FuseTable {
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                Default::default(),
             )
         })?;
 

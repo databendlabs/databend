@@ -84,6 +84,10 @@ impl<const MODE: usize> TransformLimitImpl<MODE> {
         }))
     }
 
+    fn limit_reached(&self) -> bool {
+        self.take_remaining == 0 && MODE != ONLY_OFFSET
+    }
+
     fn finish_scan(&self) {
         if let Some(filter) = &self.runtime_limit_filter {
             filter.finish();
@@ -96,15 +100,11 @@ impl<const MODE: usize> TransformLimitImpl<MODE> {
 
         if self.take_remaining >= rows {
             self.take_remaining -= rows;
-            if self.take_remaining == 0 {
-                self.finish_scan();
-            }
             return data_block;
         }
 
         let remaining = self.take_remaining;
         self.take_remaining = 0;
-        self.finish_scan();
         data_block.slice(0..remaining)
     }
 
@@ -122,9 +122,6 @@ impl<const MODE: usize> TransformLimitImpl<MODE> {
                 self.skip_remaining = 0;
                 let length = std::cmp::min(self.take_remaining, rows - offset);
                 self.take_remaining -= length;
-                if self.take_remaining == 0 {
-                    self.finish_scan();
-                }
                 Some(data_block.slice(offset..(offset + length)))
             }
             _ => {
@@ -165,15 +162,14 @@ impl<const MODE: usize> Processor for TransformLimitImpl<MODE> {
         }
 
         if let Some(data_block) = self.output_data_block.take() {
-            if self.take_remaining == 0 && (MODE == ONLY_LIMIT || MODE == OFFSET_AND_LIMIT) {
-                self.finish_scan();
+            if self.limit_reached() {
                 self.input.finish();
             }
             self.output.push_data(Ok(data_block));
             return Ok(Event::NeedConsume);
         }
 
-        if self.take_remaining == 0 && (MODE == ONLY_LIMIT || MODE == OFFSET_AND_LIMIT) {
+        if self.limit_reached() {
             self.finish_scan();
             self.input.finish();
             self.output.finish();
@@ -221,6 +217,10 @@ impl<const MODE: usize> Processor for TransformLimitImpl<MODE> {
                 OFFSET_AND_LIMIT if self.skip_remaining != 0 => self.skip_rows(data_block),
                 OFFSET_AND_LIMIT => Some(self.take_rows(data_block)),
                 _ => unreachable!(),
+            };
+            // Stop the scan as soon as the rows are there, before downstream takes them.
+            if self.limit_reached() {
+                self.finish_scan();
             }
         }
 

@@ -1355,242 +1355,20 @@ fn test_range_index_default_of_absent_column() {
 }
 
 #[test]
-fn test_range_index_contains_cast_int64_and_gap_pruning() {
-    let func_ctx = FunctionContext::default();
-    let schema = Arc::new(TableSchema::new(vec![
-        TableField::new("cust_id", TableDataType::Number(NumberDataType::Int64)),
-        TableField::new(
-            "cust_id_null",
-            TableDataType::Number(NumberDataType::Int64).wrap_nullable(),
-        ),
-    ]));
-    let columns = [
-        ("cust_id", DataType::Number(NumberDataType::Int64)),
-        (
-            "cust_id_null",
-            DataType::Number(NumberDataType::Int64).wrap_nullable(),
-        ),
-    ];
-
-    for sql in [
-        "contains(split('100,500000,900000', ','), CAST(cust_id AS STRING))",
-        "contains(split('100,500000,900000', ','), to_string(cust_id))",
-        "is_true(contains(split('100,500000,900000', ','), CAST(cust_id_null AS STRING NULL)))",
-    ] {
-        let raw = parse_expr(sql, &columns);
-        let (expr, _) =
-            ConstantFolder::fold(std::borrow::Cow::Owned(raw), &func_ctx, &BUILTIN_FUNCTIONS);
-        let index =
-            RangeIndex::try_create(func_ctx.clone(), &expr, schema.clone(), Default::default())
-                .unwrap();
-
-        let col_name = if sql.contains("cust_id_null") {
-            "cust_id_null"
-        } else {
-            "cust_id"
-        };
-        let col_id = schema.leaf_columns_of(&col_name.to_string())[0];
-        let eval_range = |min: i64, max: i64, null_count: u64, row_count: Option<u64>| {
-            let mut stats = StatisticsOfColumns::default();
-            stats.insert(
-                col_id,
-                column_stats(
-                    Scalar::Number(min.into()),
-                    Scalar::Number(max.into()),
-                    null_count,
-                ),
-            );
-            index
-                .apply(&stats, row_count, None, None, |_| false)
-                .unwrap()
-        };
-
-        // Below minimum -> pruned.
-        assert!(!eval_range(10, 50, 0, Some(100)), "{sql}: [10,50]");
-        // Gap between 100 and 500000 -> pruned by sorted binary-search range pruning!
-        assert!(
-            !eval_range(200, 400000, 0, Some(100)),
-            "{sql}: [200,400000]"
-        );
-        // Overlaps 500000 -> kept.
-        assert!(
-            eval_range(499999, 500001, 0, Some(100)),
-            "{sql}: [499999,500001]"
-        );
-        // Gap between 500000 and 900000 -> pruned!
-        assert!(
-            !eval_range(500001, 899999, 10, Some(100)),
-            "{sql}: [500001,899999]"
-        );
-        // Above maximum -> pruned.
-        assert!(
-            !eval_range(1000000, 2000000, 0, Some(100)),
-            "{sql}: [1M,2M]"
-        );
-
-        if col_name == "cust_id_null" {
-            // All-NULL block -> pruned!
-            let mut stats = StatisticsOfColumns::default();
-            stats.insert(col_id, column_stats(Scalar::Null, Scalar::Null, 100));
-            assert!(
-                !index
-                    .apply(&stats, Some(100), None, None, |_| false)
-                    .unwrap(),
-                "{sql}: all-null block"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_range_index_contains_cast_decimal_to_string() {
+fn test_range_index_contains_gap_pruning() {
     use databend_common_expression::types::DecimalDataType;
     use databend_common_expression::types::DecimalScalar;
     use databend_common_expression::types::DecimalSize;
 
     let func_ctx = FunctionContext::default();
-    let dec_scale0 = DecimalSize::new(38, 0).unwrap();
-    let dec_scale9 = DecimalSize::new(38, 9).unwrap();
-
+    let dec = DecimalSize::new(38, 0).unwrap();
+    let int = TableDataType::Number(NumberDataType::Int64);
     let schema = Arc::new(TableSchema::new(vec![
+        TableField::new("a", int.clone()),
+        TableField::new("a_null", int.wrap_nullable()),
         TableField::new(
-            "d0",
-            TableDataType::Decimal(DecimalDataType::Decimal128(dec_scale0)),
-        ),
-        TableField::new(
-            "d9",
-            TableDataType::Decimal(DecimalDataType::Decimal128(dec_scale9)),
-        ),
-        TableField::new(
-            "d0_null",
-            TableDataType::Decimal(DecimalDataType::Decimal128(dec_scale0)).wrap_nullable(),
-        ),
-    ]));
-    let columns = [
-        ("d0", DataType::Decimal(dec_scale0)),
-        ("d9", DataType::Decimal(dec_scale9)),
-        ("d0_null", DataType::Decimal(dec_scale0).wrap_nullable()),
-    ];
-
-    // 1. Decimal(38, 0): integer strings round-trip cleanly and prune gaps!
-    let raw = parse_expr(
-        "contains(split('100,500000,900000', ','), CAST(d0 AS STRING))",
-        &columns,
-    );
-    let (expr, _) =
-        ConstantFolder::fold(std::borrow::Cow::Owned(raw), &func_ctx, &BUILTIN_FUNCTIONS);
-    let index = RangeIndex::try_create(func_ctx.clone(), &expr, schema.clone(), Default::default())
-        .unwrap();
-    let d0_id = schema.leaf_columns_of(&"d0".to_string())[0];
-    let eval_d0 = |min: i128, max: i128| {
-        let mut stats = StatisticsOfColumns::default();
-        stats.insert(
-            d0_id,
-            column_stats(
-                Scalar::Decimal(DecimalScalar::Decimal128(min, dec_scale0)),
-                Scalar::Decimal(DecimalScalar::Decimal128(max, dec_scale0)),
-                0,
-            ),
-        );
-        index
-            .apply(&stats, Some(100), None, None, |_| false)
-            .unwrap()
-    };
-    assert!(!eval_d0(200, 400000));
-    assert!(eval_d0(400000, 600000));
-    assert!(!eval_d0(600000, 800000));
-
-    // 2. Nullable Decimal(38, 0): works with is_true(...) wrapper.
-    let raw_null = parse_expr(
-        "is_true(contains(split('100,500000', ','), CAST(d0_null AS STRING NULL)))",
-        &columns,
-    );
-    let (expr_null, _) = ConstantFolder::fold(
-        std::borrow::Cow::Owned(raw_null),
-        &func_ctx,
-        &BUILTIN_FUNCTIONS,
-    );
-    let idx_null = RangeIndex::try_create(
-        func_ctx.clone(),
-        &expr_null,
-        schema.clone(),
-        Default::default(),
-    )
-    .unwrap();
-    let d0_null_id = schema.leaf_columns_of(&"d0_null".to_string())[0];
-    let mut gap_stats = StatisticsOfColumns::default();
-    gap_stats.insert(
-        d0_null_id,
-        column_stats(
-            Scalar::Decimal(DecimalScalar::Decimal128(200, dec_scale0)),
-            Scalar::Decimal(DecimalScalar::Decimal128(400000, dec_scale0)),
-            5,
-        ),
-    );
-    assert!(
-        !idx_null
-            .apply(&gap_stats, Some(100), None, None, |_| false)
-            .unwrap()
-    );
-
-    // 3. Decimal(38, 9): formatted strings with 9 decimals round-trip and prune gaps;
-    //    bare integer strings without '.000000000' cannot match CAST(Decimal(38,9) AS STRING)
-    //    so all blocks are pruned!
-    let raw_d9_match = parse_expr(
-        "contains(split('100.000000000,500.000000000', ','), CAST(d9 AS STRING))",
-        &columns,
-    );
-    let (expr_d9_match, _) = ConstantFolder::fold(
-        std::borrow::Cow::Owned(raw_d9_match),
-        &func_ctx,
-        &BUILTIN_FUNCTIONS,
-    );
-    let idx_d9 = RangeIndex::try_create(
-        func_ctx.clone(),
-        &expr_d9_match,
-        schema.clone(),
-        Default::default(),
-    )
-    .unwrap();
-    let d9_id = schema.leaf_columns_of(&"d9".to_string())[0];
-    let scale = 1_000_000_000_i128;
-    let eval_d9 = |idx: &RangeIndex, min: i128, max: i128| {
-        let mut stats = StatisticsOfColumns::default();
-        stats.insert(
-            d9_id,
-            column_stats(
-                Scalar::Decimal(DecimalScalar::Decimal128(min * scale, dec_scale9)),
-                Scalar::Decimal(DecimalScalar::Decimal128(max * scale, dec_scale9)),
-                0,
-            ),
-        );
-        idx.apply(&stats, Some(100), None, None, |_| false).unwrap()
-    };
-    assert!(!eval_d9(&idx_d9, 200, 400));
-    assert!(eval_d9(&idx_d9, 450, 550));
-
-    let raw_d9_no_match = parse_expr(
-        "contains(split('100,500', ','), CAST(d9 AS STRING))",
-        &columns,
-    );
-    let (expr_d9_no_match, _) = ConstantFolder::fold(
-        std::borrow::Cow::Owned(raw_d9_no_match),
-        &func_ctx,
-        &BUILTIN_FUNCTIONS,
-    );
-    let idx_d9_empty =
-        RangeIndex::try_create(func_ctx, &expr_d9_no_match, schema, Default::default()).unwrap();
-    assert!(!eval_d9(&idx_d9_empty, 100, 500));
-}
-
-#[test]
-fn test_range_index_contains_edge_cases() {
-    let func_ctx = FunctionContext::default();
-    let schema = Arc::new(TableSchema::new(vec![
-        TableField::new("a", TableDataType::Number(NumberDataType::Int64)),
-        TableField::new(
-            "a_null",
-            TableDataType::Number(NumberDataType::Int64).wrap_nullable(),
+            "d",
+            TableDataType::Decimal(DecimalDataType::Decimal128(dec)),
         ),
     ]));
     let columns = [
@@ -1599,104 +1377,76 @@ fn test_range_index_contains_edge_cases() {
             "a_null",
             DataType::Number(NumberDataType::Int64).wrap_nullable(),
         ),
+        ("d", DataType::Decimal(dec)),
     ];
-    let a_id = schema.leaf_columns_of(&"a".to_string())[0];
-    let a_null_id = schema.leaf_columns_of(&"a_null".to_string())[0];
-
-    let fold_parse = |sql: &str| {
+    let int_stats = |min: i64, max: i64| (Scalar::Number(min.into()), Scalar::Number(max.into()));
+    let dec_stats = |min: i128, max: i128| {
+        (
+            Scalar::Decimal(DecimalScalar::Decimal128(min, dec)),
+            Scalar::Decimal(DecimalScalar::Decimal128(max, dec)),
+        )
+    };
+    let fold = |sql: &str, col: &str, (min, max): (Scalar, Scalar), null_count: u64| {
         let raw = parse_expr(sql, &columns);
-        ConstantFolder::fold(std::borrow::Cow::Owned(raw), &func_ctx, &BUILTIN_FUNCTIONS)
-            .0
-            .into_owned()
+        let expr = ConstantFolder::fold(Cow::Owned(raw), &func_ctx, &BUILTIN_FUNCTIONS).0;
+        let index =
+            RangeIndex::try_create(func_ctx.clone(), &expr, schema.clone(), Default::default())
+                .unwrap();
+        let mut stats = StatisticsOfColumns::default();
+        let col_id = schema.leaf_columns_of(&col.to_string())[0];
+        stats.insert(col_id, column_stats(min, max, null_count));
+        index
+            .fold(&stats, Some(100), None, None, |_| false)
+            .unwrap()
+    };
+    let keeps = |sql: &str, col: &str, stats: (Scalar, Scalar), null_count: u64| {
+        fold(sql, col, stats, null_count) != Some(false)
     };
 
-    // Non-canonical '0123' and non-numeric 'abc' are dropped; '500' is kept.
-    let expr = fold_parse("contains(split('abc,0123,500', ','), CAST(a AS STRING))");
-    let idx = RangeIndex::try_create(func_ctx.clone(), &expr, schema.clone(), Default::default())
-        .unwrap();
-    let mut stats_123 = StatisticsOfColumns::default();
-    stats_123.insert(
-        a_id,
-        column_stats(
-            Scalar::Number(100_i64.into()),
-            Scalar::Number(200_i64.into()),
-            0,
-        ),
-    );
-    // Even though 123 is inside [100, 200], CAST(123 AS STRING) is '123' != '0123' -> pruned!
-    assert!(
-        !idx.apply(&stats_123, Some(10), None, None, |_| false)
-            .unwrap()
-    );
-    let mut stats_500 = StatisticsOfColumns::default();
-    stats_500.insert(
-        a_id,
-        column_stats(
-            Scalar::Number(400_i64.into()),
-            Scalar::Number(600_i64.into()),
-            0,
-        ),
-    );
-    assert!(
-        idx.apply(&stats_500, Some(10), None, None, |_| false)
-            .unwrap()
-    );
+    for sql in [
+        "contains([100, 500000, 900000], a)",
+        "is_true(contains([100, 500000, 900000], a_null))",
+    ] {
+        let col = if sql.contains("a_null") {
+            "a_null"
+        } else {
+            "a"
+        };
+        assert!(!keeps(sql, col, int_stats(10, 50), 0), "{sql}: below");
+        assert!(!keeps(sql, col, int_stats(200, 400000), 0), "{sql}: gap");
+        assert!(keeps(sql, col, int_stats(499999, 500001), 0), "{sql}: hit");
+        assert!(
+            !keeps(sql, col, int_stats(500001, 899999), 10),
+            "{sql}: gap"
+        );
+        assert!(
+            !keeps(sql, col, int_stats(1000000, 2000000), 0),
+            "{sql}: above"
+        );
+    }
+    let all_null = (Scalar::Null, Scalar::Null);
+    let sql = "is_true(contains([100, 500000], a_null))";
+    assert!(!keeps(sql, "a_null", all_null, 100), "all NULL");
 
-    // All non-numeric strings -> prunes every block.
-    let expr_bad = fold_parse("contains(split('abc,xyz', ','), CAST(a AS STRING))");
-    let idx_bad = RangeIndex::try_create(
-        func_ctx.clone(),
-        &expr_bad,
-        schema.clone(),
-        Default::default(),
-    )
-    .unwrap();
-    assert!(
-        !idx_bad
-            .apply(&stats_500, Some(10), None, None, |_| false)
-            .unwrap()
-    );
+    let sql = "contains([100::DECIMAL(38, 0), 500000::DECIMAL(38, 0)], d)";
+    assert!(!keeps(sql, "d", dec_stats(200, 400000), 0));
+    assert!(keeps(sql, "d", dec_stats(400000, 600000), 0));
 
-    // Array containing NULL element with nullable column MUST NOT prune blocks with NULLs.
-    let expr_null_elem = fold_parse("contains([100, NULL], a_null)");
-    let idx_null_elem = RangeIndex::try_create(
-        func_ctx.clone(),
-        &expr_null_elem,
-        schema.clone(),
-        Default::default(),
-    )
-    .unwrap();
-    let mut stats_with_null = StatisticsOfColumns::default();
-    stats_with_null.insert(
-        a_null_id,
-        column_stats(
-            Scalar::Number(200_i64.into()),
-            Scalar::Number(300_i64.into()),
-            1,
-        ),
-    );
-    assert!(
-        idx_null_elem
-            .apply(&stats_with_null, Some(10), None, None, |_| false)
-            .unwrap()
-    );
-
-    // Negated `NOT contains([100, 500], a)` on gap block [200, 300] folds to Some(true) -> kept!
-    let expr_not = fold_parse("NOT contains([100, 500], a)");
-    let idx_not = RangeIndex::try_create(func_ctx, &expr_not, schema, Default::default()).unwrap();
-    let mut stats_gap = StatisticsOfColumns::default();
-    stats_gap.insert(
-        a_id,
-        column_stats(
-            Scalar::Number(200_i64.into()),
-            Scalar::Number(300_i64.into()),
-            0,
-        ),
-    );
+    // A constant one-value block is all true.
     assert_eq!(
-        idx_not
-            .fold(&stats_gap, Some(10), None, None, |_| false)
-            .unwrap(),
+        fold("contains([100, 500], a)", "a", int_stats(500, 500), 0),
+        Some(true)
+    );
+    // `contains([100, NULL], a_null)` is NULL, not false, on NULL rows.
+    assert!(keeps(
+        "contains([100, NULL], a_null)",
+        "a_null",
+        int_stats(200, 300),
+        1
+    ));
+    // `NOT contains` is true on a gap.
+    assert_eq!(
+        fold("NOT contains([100, 500], a)", "a", int_stats(200, 300), 0),
         Some(true)
     );
 }

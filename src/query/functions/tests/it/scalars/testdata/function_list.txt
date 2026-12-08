@@ -1376,7 +1376,8 @@ Functions overloads:
 27 contains(Array(Timestamp) NULL, Timestamp NULL) :: Boolean NULL
 28 contains(Array(Boolean), Boolean) :: Boolean
 29 contains(Array(Boolean) NULL, Boolean NULL) :: Boolean NULL
-30 contains(Array(T0) NULL, T0) :: Boolean
+30 contains FACTORY
+31 contains(Array(T0) NULL, T0) :: Boolean
 0 conv(String, Int64, Int64) :: String
 1 conv(String NULL, Int64 NULL, Int64 NULL) :: String NULL
 2 conv(Int64, Int64, Int64) :: String

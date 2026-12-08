@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
-
 use databend_common_base::base::OrderedFloat;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
@@ -26,7 +24,6 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::conversion::classify_conversion;
 use databend_common_expression::expr::Cast;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
@@ -354,68 +351,44 @@ fn extract_scalar_cast_like(expr: &ScalarExpr) -> Option<(&ScalarExpr, DataType)
     }
 }
 
+/// Casts each array element back to `src_inner`, keeping the ones that cast forward to
+/// the same element: no other value of `src_inner` can match the others.
 fn reverse_cast_array_elements(
     func_ctx: &FunctionContext,
     array_col: &Column,
     dest_inner: &DataType,
     src_inner: &DataType,
 ) -> Option<Vec<Scalar>> {
-    let mut seen = HashSet::with_capacity(array_col.len());
-    let mut scalars = Vec::with_capacity(array_col.len());
-    for scalar_ref in array_col.iter() {
-        if scalar_ref.is_null() {
-            return None;
-        }
-        let elem_const = Constant {
-            span: None,
-            scalar: scalar_ref.to_owned(),
-            data_type: dest_inner.clone(),
-        };
-        let reverse_cast: Expr<String> = Cast {
-            span: None,
-            is_try: false,
-            expr: Box::new(elem_const.clone().into()),
-            dest_type: src_inner.clone(),
-        }
-        .into();
-        let Some(converted) = FoldRules::eval_constant(func_ctx, &BUILTIN_FUNCTIONS, &reverse_cast)
-            .and_then(|s| s.as_ref().domain(src_inner).as_singleton())
-        else {
-            continue;
-        };
-        if converted.is_null() {
-            continue;
-        }
-        let forward_cast: Expr<String> = Cast {
+    let cast = |scalar: Scalar, from: &DataType, to: &DataType| {
+        let expr: Expr<String> = Cast {
             span: None,
             is_try: false,
             expr: Box::new(
                 Constant {
                     span: None,
-                    scalar: converted.clone(),
-                    data_type: src_inner.clone(),
+                    scalar,
+                    data_type: from.clone(),
                 }
                 .into(),
             ),
-            dest_type: dest_inner.clone(),
+            dest_type: to.clone(),
         }
         .into();
-        let Ok(eq) = check_function::<String>(
-            None,
-            "eq",
-            &[],
-            vec![forward_cast, elem_const.into()],
-            &BUILTIN_FUNCTIONS,
-        ) else {
-            continue;
-        };
-        if matches!(
-            FoldRules::eval_constant(func_ctx, &BUILTIN_FUNCTIONS, &eq),
-            Some(Scalar::Boolean(true))
-        ) && seen.insert(converted.clone())
+        FoldRules::eval_constant(func_ctx, &BUILTIN_FUNCTIONS, &expr).filter(|s| !s.is_null())
+    };
+    let mut scalars = Vec::with_capacity(array_col.len());
+    for elem in array_col.iter() {
+        if elem.is_null() {
+            return None;
+        }
+        let elem = elem.to_owned();
+        if let Some(converted) = cast(elem.clone(), dest_inner, src_inner)
+            && cast(converted.clone(), src_inner, dest_inner) == Some(elem)
         {
             scalars.push(converted);
         }
     }
+    scalars.sort();
+    scalars.dedup();
     Some(scalars)
 }

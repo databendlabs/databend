@@ -3095,6 +3095,7 @@ dependencies = [
  "databend-storages-common-session",
  "databend-storages-common-table-meta",
  "dyn-clone",
+ "futures",
  "goldenfile",
  "jsonb",
  "log",

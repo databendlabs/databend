@@ -12,23 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fast vectorized kernel for `convert_timezone(target_timezone, src_timestamp)`.
+//! `convert_timezone(target_timezone, src_timestamp)` shifts the instant by
+//! `target_offset - source_offset`, so the target wall clock reads in the session timezone.
 //!
-//! `convert_timezone` shifts a timestamp instant by `(target_offset - source_offset)`
-//! so that the target wall clock is reinterpreted in the session timezone.
-//!
-//! Optimization layers:
-//! - Scalar `target_timezone`: parse `Tz` once per block (not per row). When all
-//!   active timestamps fall inside one DST-constant span for both source and target
-//!   timezones, compute a single `delta_micros` and shift the entire column with a
-//!   branchless auto-vectorized integer add (zero-copy when `delta_micros == 0`).
-//!   Blocks that cross DST transitions fall back to a single-pass `SafeDeltaSpan`
-//!   loop using borrowed LUT handles with zero thread-local borrows or lock traffic.
-//! - Column `target_timezone`: keep a 1-slot register cache for runs of identical
-//!   timezone names plus a 64-slot L1 stack cache (`&[u8] -> (Tz, SafeDeltaSpan)`)
-//!   that avoids repeated `Tz` parsing and offset lookups across multi-timezone
-//!   columns (e.g. `CASE region WHEN ... END`).
-//! - `source_tz == Tz::UTC`: skips source offset resolution completely (`OffsetSpan::UTC`).
+//! The offset difference only changes at DST transitions. Each target zone caches the
+//! interval over which it is constant, so most rows cost one comparison and one add.
 
 use chrono_tz::Tz;
 use databend_common_column::bitmap::Bitmap;
@@ -41,140 +29,15 @@ use databend_common_expression::Value;
 use databend_common_expression::runs_row;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
-use databend_common_expression::types::string::StringColumn;
 use databend_common_expression::types::timestamp::MICROS_PER_SEC;
 use databend_common_expression::types::timestamp::TIMESTAMP_MAX;
 use databend_common_expression::types::timestamp::TIMESTAMP_MIN;
 use databend_common_timezone::OffsetSpan;
 use databend_common_timezone::offset_span_at;
-use databend_common_timezone::with_offset_lookup_pair;
 
 const OUT_OF_RANGE_ERR: &str = "Invalid date: converted timestamp is out of range";
-const CACHE_SLOTS: usize = 64;
-const CACHE_MASK: usize = CACHE_SLOTS - 1;
-const MAX_PROBE: usize = 4;
-
-/// Inclusive UTC microsecond interval `[start_micros, end_micros]` over which
-/// `target_offset - source_offset == delta_micros` AND `ts + delta_micros` is
-/// guaranteed to stay inside `[TIMESTAMP_MIN, TIMESTAMP_MAX]` without overflow.
-#[derive(Clone, Copy)]
-struct SafeDeltaSpan {
-    start_micros: i64,
-    end_micros: i64,
-    delta_micros: i64,
-}
-
-impl SafeDeltaSpan {
-    const EMPTY: Self = Self {
-        start_micros: 1,
-        end_micros: 0,
-        delta_micros: 0,
-    };
-
-    #[inline(always)]
-    fn from_spans(src: OffsetSpan, tgt: OffsetSpan) -> Self {
-        let delta_sec = i64::from(tgt.offset_seconds) - i64::from(src.offset_seconds);
-        let Some(delta_micros) = delta_sec.checked_mul(MICROS_PER_SEC) else {
-            return Self::EMPTY;
-        };
-        let Some(min_safe_ts) = TIMESTAMP_MIN.checked_sub(delta_micros) else {
-            return Self::EMPTY;
-        };
-        let Some(max_safe_ts) = TIMESTAMP_MAX.checked_sub(delta_micros) else {
-            return Self::EMPTY;
-        };
-        let start = src.start_micros.max(tgt.start_micros).max(min_safe_ts);
-        let end = src.end_micros.min(tgt.end_micros).min(max_safe_ts);
-        if start > end {
-            Self::EMPTY
-        } else {
-            Self {
-                start_micros: start,
-                end_micros: end,
-                delta_micros,
-            }
-        }
-    }
-
-    #[inline(always)]
-    const fn contains(self, ts: i64) -> bool {
-        ts >= self.start_micros && ts <= self.end_micros
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TzCacheSlot<'a> {
-    name: &'a [u8],
-    span: SafeDeltaSpan,
-    tz: Option<Tz>,
-}
-
-impl TzCacheSlot<'_> {
-    const EMPTY: Self = Self {
-        name: &[],
-        span: SafeDeltaSpan::EMPTY,
-        tz: None,
-    };
-}
-
-#[derive(Clone, Copy)]
-struct ScalarTsCacheSlot<'a> {
-    name: &'a [u8],
-    result: Option<i64>,
-    occupied: bool,
-}
-
-impl ScalarTsCacheSlot<'_> {
-    const EMPTY: Self = Self {
-        name: &[],
-        result: None,
-        occupied: false,
-    };
-}
-
-#[inline(always)]
-fn checked_shift_timestamp(ts: i64, src_offset: i32, tgt_offset: i32) -> Option<i64> {
-    let delta_sec = i64::from(tgt_offset) - i64::from(src_offset);
-    delta_sec
-        .checked_mul(MICROS_PER_SEC)
-        .and_then(|offset| ts.checked_add(offset))
-        .filter(|result| (TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(result))
-}
-
-#[cold]
-#[inline(never)]
-fn parse_tz_error(err: chrono_tz::ParseError) -> String {
-    format!("cannot parse target `timezone`. {}", err)
-}
-
-#[inline(always)]
-fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && (a.as_ptr() == b.as_ptr() || a == b)
-}
-
-/// Fast hash for IANA timezone names.
-///
-/// Timezone names frequently share leading prefixes (`America/`, `Europe/`,
-/// `Asia/`), so mixing the final 4 bytes with the string length separates
-/// distinct zones with near-zero collisions in a 64-slot table.
-#[inline(always)]
-fn fast_tz_hash(bytes: &[u8]) -> usize {
-    let len = bytes.len();
-    let tail = if len >= 4 {
-        u32::from_ne_bytes([
-            bytes[len - 4],
-            bytes[len - 3],
-            bytes[len - 2],
-            bytes[len - 1],
-        ])
-    } else if len > 0 {
-        (bytes[0] as u32) | ((bytes[len - 1] as u32) << 8)
-    } else {
-        0
-    };
-    let h = (tail.wrapping_mul(0x9E37_79B9) ^ (len as u32).wrapping_mul(0x85EB_CA6B)) as usize;
-    h ^ (h >> 16)
-}
+/// Bound on cached target zones per block; the cache is reset when it is full.
+const MAX_CACHED_ZONES: usize = 64;
 
 pub(crate) fn register_convert_timezone(registry: &mut FunctionRegistry) {
     // 2 arguments function [target_timezone, src_timestamp]
@@ -191,526 +54,237 @@ fn eval_convert_timezone(
     ctx: &mut EvalContext,
 ) -> Value<TimestampType> {
     let active_rows = PartialEvalPolicy::SkipInactiveRows.active_rows(ctx);
-
-    match (target_tz, src_timestamp) {
-        (Value::Scalar(tz_str), Value::Scalar(ts)) => {
-            eval_scalar_tz_scalar_ts(&tz_str, ts, active_rows.as_ref(), ctx)
+    let active_rows = active_rows.as_ref();
+    let mut converter = Converter::new(ctx.func_ctx.tz);
+    match (&target_tz, &src_timestamp) {
+        (Value::Scalar(tz), Value::Scalar(ts)) => {
+            if !runs_row(active_rows, true, 0) {
+                return Value::Scalar(0);
+            }
+            match converter.span(tz, *ts) {
+                Ok(span) => Value::Scalar(ts + span.delta),
+                Err(err) => {
+                    ctx.set_all_error(err);
+                    Value::Scalar(0)
+                }
+            }
         }
-        (Value::Scalar(tz_str), Value::Column(ts_col)) => {
-            eval_scalar_tz_column_ts(&tz_str, ts_col, active_rows.as_ref(), ctx)
+        (Value::Scalar(tz), Value::Column(ts)) => {
+            if let Some(shifted) = converter.shift_column(tz, ts, active_rows) {
+                return Value::Column(shifted);
+            }
+            let ts = ts.as_slice();
+            convert_rows::<true>(ts.len(), |_| tz, |row| ts[row], active_rows, converter, ctx)
         }
-        (Value::Column(tz_col), Value::Column(ts_col)) => {
-            eval_column_tz_column_ts(&tz_col, &ts_col, active_rows.as_ref(), ctx)
+        (Value::Column(tz), Value::Scalar(ts)) => {
+            // SAFETY: `row < tz.len()`.
+            let tz_at = |row| unsafe { tz.index_unchecked(row) };
+            convert_rows::<false>(tz.len(), tz_at, |_| *ts, active_rows, converter, ctx)
         }
-        (Value::Column(tz_col), Value::Scalar(ts)) => {
-            eval_column_tz_scalar_ts(&tz_col, ts, active_rows.as_ref(), ctx)
+        (Value::Column(tz), Value::Column(ts)) => {
+            // SAFETY: `row < ts.len() == tz.len()`.
+            let tz_at = |row| unsafe { tz.index_unchecked(row) };
+            let ts = ts.as_slice();
+            convert_rows::<false>(ts.len(), tz_at, |row| ts[row], active_rows, converter, ctx)
         }
     }
 }
 
-fn eval_scalar_tz_scalar_ts(
-    tz_str: &str,
-    ts: i64,
+/// `SCALAR_TZ`: every row has the same timezone.
+fn convert_rows<'a, const SCALAR_TZ: bool>(
+    len: usize,
+    tz: impl Fn(usize) -> &'a str,
+    ts: impl Fn(usize) -> i64,
     active_rows: Option<&Bitmap>,
+    mut converter: Converter<'a>,
     ctx: &mut EvalContext,
 ) -> Value<TimestampType> {
-    if !runs_row(active_rows, true, 0) {
-        return Value::Scalar(0);
+    // The span of the previous row, kept in registers for runs of one timezone and season.
+    let mut last = ("", DeltaSpan::EMPTY);
+    let output = (0..len)
+        .map(|row| {
+            if !runs_row(active_rows, false, row) {
+                return 0;
+            }
+            let (tz, ts) = (tz(row), ts(row));
+            if !((SCALAR_TZ || same_str(last.0, tz)) && last.1.contains(ts)) {
+                match converter.span(tz, ts) {
+                    Ok(span) => last = (tz, span),
+                    Err(err) => {
+                        ctx.set_error(row, err);
+                        return 0;
+                    }
+                }
+            }
+            ts + last.1.delta
+        })
+        .collect();
+    Value::Column(output)
+}
+
+/// UTC microsecond interval `[start, end]` over which the target minus source offset is
+/// `delta` and `ts + delta` stays a valid timestamp.
+#[derive(Clone, Copy)]
+struct DeltaSpan {
+    start: i64,
+    end: i64,
+    delta: i64,
+}
+
+impl DeltaSpan {
+    const EMPTY: Self = Self {
+        start: 1,
+        end: 0,
+        delta: 0,
+    };
+
+    fn new(source: OffsetSpan, target: OffsetSpan) -> Self {
+        let delta =
+            (i64::from(target.offset_seconds) - i64::from(source.offset_seconds)) * MICROS_PER_SEC;
+        Self {
+            start: (source.start_micros.max(target.start_micros)).max(TIMESTAMP_MIN - delta),
+            end: (source.end_micros.min(target.end_micros)).min(TIMESTAMP_MAX - delta),
+            delta,
+        }
     }
-    let t_tz = match tz_str.parse::<Tz>() {
-        Ok(tz) => tz,
-        Err(e) => {
-            ctx.set_all_error(parse_tz_error(e));
-            return Value::Scalar(0);
-        }
-    };
-    let source_tz = &ctx.func_ctx.tz;
-    let src_offset = if *source_tz == Tz::UTC {
-        0
-    } else {
-        offset_span_at(source_tz, ts).offset_seconds
-    };
-    let tgt_offset = if t_tz == Tz::UTC {
-        0
-    } else {
-        offset_span_at(&t_tz, ts).offset_seconds
-    };
-    match checked_shift_timestamp(ts, src_offset, tgt_offset) {
-        Some(res) => Value::Scalar(res),
-        None => {
-            ctx.set_all_error(OUT_OF_RANGE_ERR);
-            Value::Scalar(0)
-        }
+
+    fn contains(&self, ts: i64) -> bool {
+        self.start <= ts && ts <= self.end
     }
 }
 
-fn eval_scalar_tz_column_ts(
-    tz_str: &str,
-    ts_col: Buffer<i64>,
-    active_rows: Option<&Bitmap>,
-    ctx: &mut EvalContext,
-) -> Value<TimestampType> {
-    let len = ts_col.len();
-    if len == 0 {
-        return Value::Column(Buffer::new());
-    }
-    if let Some(rows) = active_rows
-        && rows.null_count() == rows.len()
-    {
-        return Value::Column(vec![0i64; len].into());
-    }
-
-    let t_tz = match tz_str.parse::<Tz>() {
-        Ok(tz) => tz,
-        Err(e) => {
-            let err = parse_tz_error(e);
-            match active_rows {
-                None => {
-                    for idx in 0..len {
-                        ctx.set_error(idx, &err);
-                    }
-                }
-                Some(rows) => {
-                    for (idx, active) in rows.iter().enumerate() {
-                        if active {
-                            ctx.set_error(idx, &err);
-                        }
-                    }
-                }
-            }
-            return Value::Column(vec![0i64; len].into());
-        }
-    };
-
-    // Scan min/max of active timestamps; auto-vectorizes when all rows are active.
-    let (mut min, mut max) = (i64::MAX, i64::MIN);
-    match active_rows {
-        None => {
-            for &ts in ts_col.iter() {
-                min = min.min(ts);
-                max = max.max(ts);
-            }
-        }
-        Some(rows) => {
-            for (&ts, active) in ts_col.iter().zip(rows.iter()) {
-                if active {
-                    min = min.min(ts);
-                    max = max.max(ts);
-                }
-            }
-        }
-    }
-    if min > max {
-        return Value::Column(vec![0i64; len].into());
-    }
-
-    let source_tz = ctx.func_ctx.tz;
-    with_offset_lookup_pair(&source_tz, &t_tz, |src_lookup, tgt_lookup| {
-        let initial_span =
-            SafeDeltaSpan::from_spans(src_lookup.span_at(min), tgt_lookup.span_at(min));
-
-        // Fast path: every active timestamp sits inside one DST-constant safe span.
-        if initial_span.contains(min) && initial_span.contains(max) {
-            if initial_span.delta_micros == 0 && active_rows.is_none() {
-                return Value::Column(ts_col);
-            }
-            let delta = initial_span.delta_micros;
-            let out: Buffer<i64> = ts_col.iter().map(|&ts| ts.wrapping_add(delta)).collect();
-            return Value::Column(out);
-        }
-
-        // General path: block crosses DST transitions or touches TIMESTAMP_MIN/MAX bounds.
-        let mut out = Vec::with_capacity(len);
-        let mut span = initial_span;
-
-        match active_rows {
-            None => {
-                for (idx, &ts) in ts_col.iter().enumerate() {
-                    if span.contains(ts) {
-                        out.push(ts.wrapping_add(span.delta_micros));
-                    } else {
-                        let src_span = src_lookup.span_at(ts);
-                        let tgt_span = tgt_lookup.span_at(ts);
-                        let next_span = SafeDeltaSpan::from_spans(src_span, tgt_span);
-                        if next_span.contains(ts) {
-                            span = next_span;
-                            out.push(ts.wrapping_add(span.delta_micros));
-                        } else if let Some(res) = checked_shift_timestamp(
-                            ts,
-                            src_span.offset_seconds,
-                            tgt_span.offset_seconds,
-                        ) {
-                            out.push(res);
-                        } else {
-                            out.push(0);
-                            ctx.set_error(idx, OUT_OF_RANGE_ERR);
-                        }
-                    }
-                }
-            }
-            Some(rows) => {
-                for (idx, (&ts, active)) in ts_col.iter().zip(rows.iter()).enumerate() {
-                    if !active {
-                        out.push(0);
-                        continue;
-                    }
-                    if span.contains(ts) {
-                        out.push(ts.wrapping_add(span.delta_micros));
-                    } else {
-                        let src_span = src_lookup.span_at(ts);
-                        let tgt_span = tgt_lookup.span_at(ts);
-                        let next_span = SafeDeltaSpan::from_spans(src_span, tgt_span);
-                        if next_span.contains(ts) {
-                            span = next_span;
-                            out.push(ts.wrapping_add(span.delta_micros));
-                        } else if let Some(res) = checked_shift_timestamp(
-                            ts,
-                            src_span.offset_seconds,
-                            tgt_span.offset_seconds,
-                        ) {
-                            out.push(res);
-                        } else {
-                            out.push(0);
-                            ctx.set_error(idx, OUT_OF_RANGE_ERR);
-                        }
-                    }
-                }
-            }
-        }
-        Value::Column(out.into())
-    })
+/// A scalar timezone is the same `&str` on every row.
+fn same_str(a: &str, b: &str) -> bool {
+    std::ptr::eq(a, b) || a == b
 }
 
-fn eval_column_tz_column_ts(
-    tz_col: &StringColumn,
-    ts_col: &Buffer<i64>,
-    active_rows: Option<&Bitmap>,
-    ctx: &mut EvalContext,
-) -> Value<TimestampType> {
-    let len = ts_col.len();
-    if len == 0 {
-        return Value::Column(Buffer::new());
-    }
-    if let Some(rows) = active_rows
-        && rows.null_count() == rows.len()
-    {
-        return Value::Column(vec![0i64; len].into());
-    }
-
-    let source_tz = ctx.func_ctx.tz;
-    let mut src_span = if source_tz == Tz::UTC {
-        OffsetSpan::UTC
-    } else {
-        OffsetSpan::EMPTY
-    };
-
-    let mut cache = [TzCacheSlot::EMPTY; CACHE_SLOTS];
-    let mut last_name: &[u8] = &[];
-    let mut last_span = SafeDeltaSpan::EMPTY;
-    let mut out = Vec::with_capacity(len);
-
-    match active_rows {
-        None => {
-            for (idx, (tz_str, &ts)) in tz_col.iter().zip(ts_col.iter()).enumerate() {
-                let bytes = tz_str.as_bytes();
-                if fast_bytes_eq(bytes, last_name) && last_span.contains(ts) {
-                    out.push(ts.wrapping_add(last_span.delta_micros));
-                    continue;
-                }
-                let slot = fast_tz_hash(bytes) & CACHE_MASK;
-                let entry = cache[slot];
-                if entry.tz.is_some() && fast_bytes_eq(bytes, entry.name) && entry.span.contains(ts)
-                {
-                    last_name = entry.name;
-                    last_span = entry.span;
-                    out.push(ts.wrapping_add(entry.span.delta_micros));
-                    continue;
-                }
-                eval_column_tz_column_ts_slow(
-                    tz_str,
-                    ts,
-                    idx,
-                    slot,
-                    &source_tz,
-                    &mut src_span,
-                    &mut cache,
-                    &mut last_name,
-                    &mut last_span,
-                    &mut out,
-                    ctx,
-                );
-            }
-        }
-        Some(rows) => {
-            for (idx, ((tz_str, &ts), active)) in tz_col
-                .iter()
-                .zip(ts_col.iter())
-                .zip(rows.iter())
-                .enumerate()
-            {
-                if !active {
-                    out.push(0);
-                    continue;
-                }
-                let bytes = tz_str.as_bytes();
-                if fast_bytes_eq(bytes, last_name) && last_span.contains(ts) {
-                    out.push(ts.wrapping_add(last_span.delta_micros));
-                    continue;
-                }
-                let slot = fast_tz_hash(bytes) & CACHE_MASK;
-                let entry = cache[slot];
-                if entry.tz.is_some() && fast_bytes_eq(bytes, entry.name) && entry.span.contains(ts)
-                {
-                    last_name = entry.name;
-                    last_span = entry.span;
-                    out.push(ts.wrapping_add(entry.span.delta_micros));
-                    continue;
-                }
-                eval_column_tz_column_ts_slow(
-                    tz_str,
-                    ts,
-                    idx,
-                    slot,
-                    &source_tz,
-                    &mut src_span,
-                    &mut cache,
-                    &mut last_name,
-                    &mut last_span,
-                    &mut out,
-                    ctx,
-                );
-            }
-        }
-    }
-
-    Value::Column(out.into())
+struct Zone<'a> {
+    name: &'a str,
+    tz: Tz,
+    span: DeltaSpan,
 }
 
-#[allow(clippy::too_many_arguments)]
-#[cold]
-#[inline(never)]
-fn eval_column_tz_column_ts_slow<'a>(
-    tz_str: &'a str,
-    ts: i64,
-    idx: usize,
-    base_slot: usize,
-    source_tz: &Tz,
-    src_span: &mut OffsetSpan,
-    cache: &mut [TzCacheSlot<'a>; CACHE_SLOTS],
-    last_name: &mut &'a [u8],
-    last_span: &mut SafeDeltaSpan,
-    out: &mut Vec<i64>,
-    ctx: &mut EvalContext,
-) {
-    let bytes = tz_str.as_bytes();
-    let mut hit_slot = None;
-    let mut empty_slot = None;
-
-    for probe in 0..MAX_PROBE {
-        let s = (base_slot + probe) & CACHE_MASK;
-        let entry = cache[s];
-        if entry.tz.is_some() {
-            if fast_bytes_eq(bytes, entry.name) {
-                hit_slot = Some(s);
-                break;
-            }
-        } else if empty_slot.is_none() {
-            empty_slot = Some(s);
-        }
-    }
-
-    if let Some(s) = hit_slot {
-        let entry = cache[s];
-        if entry.span.contains(ts) {
-            *last_name = entry.name;
-            *last_span = entry.span;
-            out.push(ts.wrapping_add(entry.span.delta_micros));
-            return;
-        }
-        let t_tz = entry.tz.unwrap();
-        if !src_span.contains(ts) {
-            *src_span = offset_span_at(source_tz, ts);
-        }
-        let tgt_span = offset_span_at(&t_tz, ts);
-        let next_span = SafeDeltaSpan::from_spans(*src_span, tgt_span);
-        if next_span.contains(ts) {
-            cache[s].span = next_span;
-            *last_name = entry.name;
-            *last_span = next_span;
-            out.push(ts.wrapping_add(next_span.delta_micros));
-        } else if let Some(res) =
-            checked_shift_timestamp(ts, src_span.offset_seconds, tgt_span.offset_seconds)
-        {
-            out.push(res);
-        } else {
-            out.push(0);
-            ctx.set_error(idx, OUT_OF_RANGE_ERR);
-        }
-        return;
-    }
-
-    let t_tz = match tz_str.parse::<Tz>() {
-        Ok(tz) => tz,
-        Err(e) => {
-            out.push(0);
-            ctx.set_error(idx, parse_tz_error(e));
-            return;
-        }
-    };
-
-    if !src_span.contains(ts) {
-        *src_span = offset_span_at(source_tz, ts);
-    }
-    let tgt_span = offset_span_at(&t_tz, ts);
-    let next_span = SafeDeltaSpan::from_spans(*src_span, tgt_span);
-    let write_slot = empty_slot.unwrap_or(base_slot);
-    cache[write_slot] = TzCacheSlot {
-        name: bytes,
-        span: next_span,
-        tz: Some(t_tz),
-    };
-
-    if next_span.contains(ts) {
-        *last_name = bytes;
-        *last_span = next_span;
-        out.push(ts.wrapping_add(next_span.delta_micros));
-    } else if let Some(res) =
-        checked_shift_timestamp(ts, src_span.offset_seconds, tgt_span.offset_seconds)
-    {
-        out.push(res);
-    } else {
-        out.push(0);
-        ctx.set_error(idx, OUT_OF_RANGE_ERR);
-    }
+struct Converter<'a> {
+    source_tz: Tz,
+    source_span: OffsetSpan,
+    zones: Vec<Zone<'a>>,
+    /// Last used zone by name length, which tells most timezone names apart.
+    by_len: [usize; 32],
 }
 
-fn eval_column_tz_scalar_ts(
-    tz_col: &StringColumn,
-    ts: i64,
-    active_rows: Option<&Bitmap>,
-    ctx: &mut EvalContext,
-) -> Value<TimestampType> {
-    let len = tz_col.len();
-    if len == 0 {
-        return Value::Column(Buffer::new());
-    }
-    if let Some(rows) = active_rows
-        && rows.null_count() == rows.len()
-    {
-        return Value::Column(vec![0i64; len].into());
+impl<'a> Converter<'a> {
+    fn new(source_tz: Tz) -> Self {
+        Self {
+            source_tz,
+            source_span: OffsetSpan::EMPTY,
+            zones: Vec::new(),
+            by_len: [0; 32],
+        }
     }
 
-    let source_tz = ctx.func_ctx.tz;
-    let src_offset = if source_tz == Tz::UTC {
-        0
-    } else {
-        offset_span_at(&source_tz, ts).offset_seconds
-    };
-
-    let mut cache = [ScalarTsCacheSlot::EMPTY; CACHE_SLOTS];
-    let mut last_name: &[u8] = &[];
-    let mut last_res: i64 = 0;
-    let mut last_valid = false;
-    let mut out = Vec::with_capacity(len);
-
-    for (idx, tz_str) in tz_col.iter().enumerate() {
-        if let Some(rows) = active_rows
-            && !rows.get_bit(idx)
-        {
-            out.push(0);
-            continue;
-        }
-        let bytes = tz_str.as_bytes();
-        if last_valid && fast_bytes_eq(bytes, last_name) {
-            out.push(last_res);
-            continue;
-        }
-        let base_slot = fast_tz_hash(bytes) & CACHE_MASK;
-        let entry = cache[base_slot];
-        if entry.occupied && fast_bytes_eq(bytes, entry.name) {
-            match entry.result {
-                Some(res) => {
-                    last_name = entry.name;
-                    last_res = res;
-                    last_valid = true;
-                    out.push(res);
-                }
-                None => {
-                    out.push(0);
-                    ctx.set_error(idx, OUT_OF_RANGE_ERR);
-                }
-            }
-            continue;
-        }
-
-        let mut hit = None;
-        let mut empty_slot = None;
-        for probe in 0..MAX_PROBE {
-            let s = (base_slot + probe) & CACHE_MASK;
-            let e = cache[s];
-            if e.occupied {
-                if fast_bytes_eq(bytes, e.name) {
-                    hit = Some(s);
-                    break;
-                }
-            } else if empty_slot.is_none() {
-                empty_slot = Some(s);
-            }
-        }
-
-        let result = if let Some(s) = hit {
-            cache[s].result
-        } else {
-            let t_tz = match tz_str.parse::<Tz>() {
-                Ok(tz) => tz,
-                Err(e) => {
-                    out.push(0);
-                    ctx.set_error(idx, parse_tz_error(e));
-                    continue;
-                }
-            };
-            let tgt_offset = if t_tz == Tz::UTC {
-                0
-            } else {
-                offset_span_at(&t_tz, ts).offset_seconds
-            };
-            let res = checked_shift_timestamp(ts, src_offset, tgt_offset);
-            let write_slot = empty_slot.unwrap_or(base_slot);
-            cache[write_slot] = ScalarTsCacheSlot {
-                name: bytes,
-                result: res,
-                occupied: true,
-            };
-            res
+    /// The span of `tz` containing `ts`.
+    #[inline(always)]
+    fn span(&mut self, tz: &'a str, ts: i64) -> Result<DeltaSpan, String> {
+        let span = match self.zones.get(self.by_len[tz.len() % 32]) {
+            Some(zone) if same_str(zone.name, tz) && zone.span.contains(ts) => zone.span,
+            _ => self.span_at(tz, ts)?,
         };
-
-        match result {
-            Some(res) => {
-                last_name = bytes;
-                last_res = res;
-                last_valid = true;
-                out.push(res);
-            }
-            None => {
-                out.push(0);
-                ctx.set_error(idx, OUT_OF_RANGE_ERR);
-            }
+        match span.contains(ts) {
+            true => Ok(span),
+            false => Err(OUT_OF_RANGE_ERR.to_string()),
         }
     }
 
-    Value::Column(out.into())
+    /// Shifts the whole column by one add when all active rows share one offset difference.
+    fn shift_column(
+        &mut self,
+        tz: &'a str,
+        ts: &Buffer<i64>,
+        active_rows: Option<&Bitmap>,
+    ) -> Option<Buffer<i64>> {
+        let active = |(row, ts): (usize, &i64)| runs_row(active_rows, false, row).then_some(*ts);
+        let first = ts.iter().enumerate().find_map(active)?;
+        let (min, max) = match active_rows {
+            None => ts
+                .iter()
+                .fold((first, first), |(min, max), &ts| (min.min(ts), max.max(ts))),
+            Some(_) => (ts.iter().enumerate().filter_map(active))
+                .fold((first, first), |(min, max), ts| (min.min(ts), max.max(ts))),
+        };
+        let span = self.span_at(tz, min).ok()?;
+        if span.contains(min) && span.contains(max) {
+            if span.delta == 0 {
+                return Some(ts.clone());
+            }
+            return Some(ts.iter().map(|ts| ts.wrapping_add(span.delta)).collect());
+        }
+        // Inactive rows may hold any value, out of every span.
+        if active_rows.is_some() {
+            return None;
+        }
+        let mut span = span;
+        let mut shifted = Vec::with_capacity(ts.len());
+        for &ts in ts.iter() {
+            if !span.contains(ts) {
+                span = self.span(tz, ts).ok()?;
+            }
+            shifted.push(ts + span.delta);
+        }
+        Some(shifted.into())
+    }
+
+    /// The span of `tz` containing `ts`, or the closest one if `ts + delta` is out of range.
+    #[inline(never)]
+    fn span_at(&mut self, tz: &'a str, ts: i64) -> Result<DeltaSpan, String> {
+        let idx = self.zone_index(tz)?;
+        let zone = &mut self.zones[idx];
+        if !zone.span.contains(ts) {
+            if !self.source_span.contains(ts) {
+                self.source_span = offset_span_at(&self.source_tz, ts);
+            }
+            zone.span = DeltaSpan::new(self.source_span, offset_span_at(&zone.tz, ts));
+        }
+        Ok(zone.span)
+    }
+
+    fn zone_index(&mut self, tz: &'a str) -> Result<usize, String> {
+        let slot = tz.len() % 32;
+        let cached = Some(self.by_len[slot]).filter(|&idx| {
+            self.zones
+                .get(idx)
+                .is_some_and(|zone| same_str(zone.name, tz))
+        });
+        let idx = match cached.or_else(|| self.zones.iter().position(|zone| zone.name == tz)) {
+            Some(idx) => idx,
+            None => {
+                let parsed = tz
+                    .parse::<Tz>()
+                    .map_err(|e| format!("cannot parse target `timezone`. {e}"))?;
+                if self.zones.len() == MAX_CACHED_ZONES {
+                    self.zones.clear();
+                }
+                self.zones.push(Zone {
+                    name: tz,
+                    tz: parsed,
+                    span: DeltaSpan::EMPTY,
+                });
+                self.zones.len() - 1
+            }
+        };
+        self.by_len[slot] = idx;
+        Ok(idx)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use chrono::NaiveDate;
     use chrono::TimeZone;
     use databend_common_column::bitmap::MutableBitmap;
     use databend_common_expression::EvalErrors;
     use databend_common_expression::FunctionContext;
     use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
+    use databend_common_expression::types::string::StringColumn;
     use databend_common_expression::types::string::StringColumnBuilder;
     use databend_common_timezone::components_from_timestamp;
 
@@ -1205,227 +779,5 @@ mod tests {
                 });
             }
         });
-    }
-
-    /// 10M-row release microbenchmark comparing legacy vs optimized `convert_timezone`.
-    /// Run with:
-    /// `cargo test --release -p databend-functions-scalar-datetime bench_convert_timezone_10m -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_convert_timezone_10m() {
-        const TOTAL_ROWS: usize = 10_000_000;
-        const BLOCK_ROWS: usize = 65_536;
-        let num_blocks = TOTAL_ROWS.div_ceil(BLOCK_ROWS);
-
-        let multi_tz_zones = [
-            "America/Argentina/Buenos_Aires",
-            "America/Sao_Paulo",
-            "America/Mexico_City",
-            "America/Santiago",
-            "America/Bogota",
-            "America/Lima",
-            "America/Montevideo",
-            "UTC",
-        ];
-
-        // Realistic 2024 analytical timestamps spanning ~1 year (60s spacing per block, shifted per block)
-        let base_ts = utc_micros(2024, 1, 1, 0, 0, 0, 0);
-        let ts_block_single_season: Buffer<i64> = (0..BLOCK_ROWS)
-            .map(|i| base_ts + (i as i64) * 60 * MICROS_PER_SEC) // ~45 days (single season)
-            .collect();
-        let ts_block_multi_season: Buffer<i64> = (0..BLOCK_ROWS)
-            .map(|i| base_ts + (i as i64) * 500 * MICROS_PER_SEC) // ~1 year (crosses DST!)
-            .collect();
-
-        // Interleaved 8-tz column
-        let multi_tz_interleaved_names: Vec<&str> = (0..BLOCK_ROWS)
-            .map(|i| multi_tz_zones[i % multi_tz_zones.len()])
-            .collect();
-        let multi_tz_interleaved_col = build_string_col(&multi_tz_interleaved_names);
-
-        // Clustered 8-tz column (sorted by region, 8192-row runs)
-        let multi_tz_clustered_names: Vec<&str> = (0..BLOCK_ROWS)
-            .map(|i| multi_tz_zones[(i * multi_tz_zones.len()) / BLOCK_ROWS])
-            .collect();
-        let multi_tz_clustered_col = build_string_col(&multi_tz_clustered_names);
-
-        let run_case = |label: &str,
-                        tz_val: Value<StringType>,
-                        ts_val: Value<TimestampType>,
-                        source_tz: Tz| {
-            let func_ctx = FunctionContext {
-                tz: source_tz,
-                ..Default::default()
-            };
-            let generics = [];
-
-            // Warmup LUTs once before timing
-            {
-                let mut ctx = make_ctx(&func_ctx, &generics, BLOCK_ROWS, None);
-                let _ = eval_legacy(tz_val.clone(), ts_val.clone(), &mut ctx);
-                let mut ctx2 = make_ctx(&func_ctx, &generics, BLOCK_ROWS, None);
-                let _ = eval_convert_timezone(tz_val.clone(), ts_val.clone(), &mut ctx2);
-            }
-
-            let t0 = Instant::now();
-            let mut old_checksum = 0i64;
-            for _ in 0..num_blocks {
-                let mut ctx = make_ctx(&func_ctx, &generics, BLOCK_ROWS, None);
-                if let Value::Column(c) = eval_legacy(tz_val.clone(), ts_val.clone(), &mut ctx) {
-                    old_checksum = old_checksum.wrapping_add(c[0]).wrapping_add(c[c.len() - 1]);
-                }
-            }
-            let old_secs = t0.elapsed().as_secs_f64();
-
-            let t1 = Instant::now();
-            let mut new_checksum = 0i64;
-            for _ in 0..num_blocks {
-                let mut ctx = make_ctx(&func_ctx, &generics, BLOCK_ROWS, None);
-                if let Value::Column(c) =
-                    eval_convert_timezone(tz_val.clone(), ts_val.clone(), &mut ctx)
-                {
-                    new_checksum = new_checksum.wrapping_add(c[0]).wrapping_add(c[c.len() - 1]);
-                }
-            }
-            let new_secs = t1.elapsed().as_secs_f64();
-            assert_eq!(old_checksum, new_checksum, "checksum mismatch in {label}");
-
-            let rows = (num_blocks * BLOCK_ROWS) as f64;
-            let old_rps = rows / old_secs / 1e6;
-            let new_rps = rows / new_secs / 1e6;
-            println!(
-                "{label:<52} | old: {old_rps:7.2}M/s ({old_secs:.3}s) | new: {new_rps:8.2}M/s ({new_secs:.3}s) | speedup: {:6.1}x",
-                new_rps / old_rps
-            );
-        };
-
-        println!("\n=== Single-thread 10M-row microbenchmark (65536-row blocks) ===");
-        run_case(
-            "Scalar Buenos_Aires (UTC -> fixed, 1 season)",
-            Value::Scalar("America/Argentina/Buenos_Aires".to_string()),
-            Value::Column(ts_block_single_season.clone()),
-            Tz::UTC,
-        );
-        run_case(
-            "Scalar Los_Angeles (UTC -> DST, 1 season)",
-            Value::Scalar("America/Los_Angeles".to_string()),
-            Value::Column(ts_block_single_season.clone()),
-            Tz::UTC,
-        );
-        run_case(
-            "Scalar Los_Angeles (UTC -> DST, crosses DST)",
-            Value::Scalar("America/Los_Angeles".to_string()),
-            Value::Column(ts_block_multi_season.clone()),
-            Tz::UTC,
-        );
-        run_case(
-            "Scalar Los_Angeles (Shanghai -> DST, crosses DST)",
-            Value::Scalar("America/Los_Angeles".to_string()),
-            Value::Column(ts_block_multi_season.clone()),
-            Tz::Asia__Shanghai,
-        );
-        run_case(
-            "Column 8-tz clustered (UTC, 1 season)",
-            Value::Column(multi_tz_clustered_col.clone()),
-            Value::Column(ts_block_single_season.clone()),
-            Tz::UTC,
-        );
-        run_case(
-            "Column 8-tz interleaved (UTC, 1 season)",
-            Value::Column(multi_tz_interleaved_col.clone()),
-            Value::Column(ts_block_single_season.clone()),
-            Tz::UTC,
-        );
-        run_case(
-            "Column 8-tz interleaved (UTC, crosses DST)",
-            Value::Column(multi_tz_interleaved_col.clone()),
-            Value::Column(ts_block_multi_season.clone()),
-            Tz::UTC,
-        );
-        run_case(
-            "Column 8-tz interleaved (New_York, crosses DST)",
-            Value::Column(multi_tz_interleaved_col.clone()),
-            Value::Column(ts_block_multi_season.clone()),
-            Tz::America__New_York,
-        );
-
-        // Multi-threaded 8-thread contention benchmark (10M rows TOTAL across 8 threads)
-        let run_mt = |label: &str,
-                      threads: usize,
-                      tz_val: Value<StringType>,
-                      ts_val: Value<TimestampType>,
-                      source_tz: Tz| {
-            let blocks_per_thread = num_blocks / threads;
-            let total_rows = (blocks_per_thread * threads * BLOCK_ROWS) as f64;
-            let func_ctx = FunctionContext {
-                tz: source_tz,
-                ..Default::default()
-            };
-
-            let t0 = Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    let tz_val = tz_val.clone();
-                    let ts_val = ts_val.clone();
-                    let func_ctx = func_ctx.clone();
-                    s.spawn(move || {
-                        let generics = [];
-                        for _ in 0..blocks_per_thread {
-                            let mut ctx = make_ctx(&func_ctx, &generics, BLOCK_ROWS, None);
-                            std::hint::black_box(eval_legacy(
-                                tz_val.clone(),
-                                ts_val.clone(),
-                                &mut ctx,
-                            ));
-                        }
-                    });
-                }
-            });
-            let old_secs = t0.elapsed().as_secs_f64();
-
-            let t1 = Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    let tz_val = tz_val.clone();
-                    let ts_val = ts_val.clone();
-                    let func_ctx = func_ctx.clone();
-                    s.spawn(move || {
-                        let generics = [];
-                        for _ in 0..blocks_per_thread {
-                            let mut ctx = make_ctx(&func_ctx, &generics, BLOCK_ROWS, None);
-                            std::hint::black_box(eval_convert_timezone(
-                                tz_val.clone(),
-                                ts_val.clone(),
-                                &mut ctx,
-                            ));
-                        }
-                    });
-                }
-            });
-            let new_secs = t1.elapsed().as_secs_f64();
-
-            let old_rps = total_rows / old_secs / 1e6;
-            let new_rps = total_rows / new_secs / 1e6;
-            println!(
-                "{label:<52} | old: {old_rps:7.2}M/s ({old_secs:.3}s) | new: {new_rps:8.2}M/s ({new_secs:.3}s) | speedup: {:6.1}x",
-                new_rps / old_rps
-            );
-        };
-
-        println!("\n=== Multi-threaded 8-thread 10M-row contention benchmark ===");
-        run_mt(
-            "8T Scalar Buenos_Aires (UTC, 1 season)",
-            8,
-            Value::Scalar("America/Argentina/Buenos_Aires".to_string()),
-            Value::Column(ts_block_single_season.clone()),
-            Tz::UTC,
-        );
-        run_mt(
-            "8T Column 8-tz interleaved (UTC, 1 season)",
-            8,
-            Value::Column(multi_tz_interleaved_col),
-            Value::Column(ts_block_single_season),
-            Tz::UTC,
-        );
     }
 }

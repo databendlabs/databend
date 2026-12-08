@@ -58,7 +58,7 @@ impl BlockMetaAccumulatingTransform<BlockMetasMeta> for SyncBlockPruneTransform 
 
         let block_meta_indexes = self.block_pruner.internal_column_pruning(&data.block_metas);
 
-        let result = self.block_pruner.block_pruning_sync_with_filters(
+        let result = self.block_pruner.block_pruning_sync(
             data.segment_location,
             data.block_metas,
             block_meta_indexes,

@@ -734,6 +734,7 @@ impl ExplainInterpreter {
                 source,
                 &mut dummy_pipeline,
                 plan_id,
+                None,
             )?;
             // For `explain` it doesn't need to receive pruned result,
             // if we drop the receiver, the sender will receive an error instead of

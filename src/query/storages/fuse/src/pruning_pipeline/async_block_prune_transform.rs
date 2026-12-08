@@ -25,7 +25,6 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::processors::AsyncBlockingTransform;
 use databend_common_pipeline_transforms::processors::AsyncBlockingTransformer;
-use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::BlockMeta;
 
@@ -93,17 +92,9 @@ impl AsyncBlockingTransform for AsyncBlockPruneTransform {
         if self.runtime_scan_filters.is_finished() {
             return Ok(());
         }
-
-        let Some(ptr) = data.take_meta() else {
-            return Err(ErrorCode::Internal(
-                "Cannot downcast meta to BlockMetasMeta",
-            ));
-        };
-        let Some(meta) = BlockMetasMeta::downcast_from(ptr) else {
-            return Err(ErrorCode::Internal(
-                "Cannot downcast meta to BlockMetasMeta",
-            ));
-        };
+        let meta = (data.take_meta())
+            .and_then(BlockMetasMeta::downcast_from)
+            .ok_or_else(|| ErrorCode::Internal("Cannot downcast meta to BlockMetasMeta"))?;
 
         let mut block_meta_indexes = self.block_pruner.internal_column_pruning(&meta.block_metas);
         if block_meta_indexes.is_empty() {
@@ -112,93 +103,53 @@ impl AsyncBlockingTransform for AsyncBlockPruneTransform {
         if self.progressive_chunking && block_meta_indexes.len() > INITIAL_PROGRESSIVE_PRUNE_CHUNK {
             reorder_for_progressive_limit(&mut block_meta_indexes);
         }
-
         let runtime_stats_pruner = match self.runtime_filter_prune_context.as_ref() {
             Some(context) => context.runtime_stats_pruner().await?,
             None => None,
         };
-
-        let chunk_size = if self.progressive_chunking {
-            INITIAL_PROGRESSIVE_PRUNE_CHUNK
-        } else {
-            usize::MAX
-        };
-
         self.pending = Some(PendingSegmentPrune {
             segment_location: meta.segment_location,
             block_metas: meta.block_metas,
             remaining: VecDeque::from(block_meta_indexes),
             projected_virtual_schema: meta.projected_virtual_schema,
             runtime_stats_pruner,
-            chunk_size,
+            chunk_size: match self.progressive_chunking {
+                true => INITIAL_PROGRESSIVE_PRUNE_CHUNK,
+                false => usize::MAX,
+            },
         });
         Ok(())
     }
 
     async fn transform(&mut self) -> Result<Option<DataBlock>> {
         while let Some(pending) = self.pending.as_mut() {
-            if self.runtime_scan_filters.is_finished() || pending.remaining.is_empty() {
-                self.pending = None;
-                return Ok(None);
-            }
-
             let take = pending.chunk_size.min(pending.remaining.len());
-            let chunk: Vec<(usize, Arc<BlockMeta>)> = pending.remaining.drain(..take).collect();
-            if self.progressive_chunking {
-                pending.chunk_size = pending
-                    .chunk_size
-                    .saturating_mul(2)
-                    .min(MAX_PROGRESSIVE_PRUNE_CHUNK);
+            if take == 0 {
+                break;
             }
+            let chunk = pending.remaining.drain(..take).collect();
+            pending.chunk_size =
+                (pending.chunk_size.saturating_mul(2)).min(MAX_PROGRESSIVE_PRUNE_CHUNK);
 
-            let result: Vec<(BlockMetaIndex, Arc<BlockMeta>)> =
-                if self.runtime_scan_filters.is_empty() {
-                    self.block_pruner
-                        .block_pruning_with_filters(
-                            pending.segment_location.clone(),
-                            pending.block_metas.clone(),
-                            chunk,
-                            pending.projected_virtual_schema.clone(),
-                            pending.runtime_stats_pruner.clone(),
-                            None,
-                        )
-                        .await?
-                } else {
-                    let prune_fut = self.block_pruner.block_pruning_with_filters(
-                        pending.segment_location.clone(),
-                        pending.block_metas.clone(),
-                        chunk,
-                        pending.projected_virtual_schema.clone(),
-                        pending.runtime_stats_pruner.clone(),
-                        Some(&self.runtime_scan_filters),
-                    );
-                    tokio::pin!(prune_fut);
-                    loop {
-                        let rechecks = self.runtime_scan_filters.recheck_notified();
-                        if self.runtime_scan_filters.is_finished() {
-                            self.pending = None;
-                            return Ok(None);
-                        }
-                        tokio::select! {
-                            res = &mut prune_fut => break res?,
-                            _ = futures::future::select_all(rechecks) => {}
-                        }
-                    }
-                };
-
-            if pending.remaining.is_empty() {
-                // Segment finished; drop the segment wave permit on exit of this chunk
-                // if nothing survived, or right before emitting the final chunk.
-                self.pending = None;
-            }
-
+            let pruning = self.block_pruner.block_pruning(
+                pending.segment_location.clone(),
+                pending.block_metas.clone(),
+                chunk,
+                pending.projected_virtual_schema.clone(),
+                pending.runtime_stats_pruner.clone(),
+                Some(&self.runtime_scan_filters),
+            );
+            let Some(result) = self.runtime_scan_filters.run_until_finished(pruning).await else {
+                break;
+            };
+            let result = result?;
             if !result.is_empty() {
                 return Ok(Some(DataBlock::empty_with_meta(BlockPruneResult::create(
                     result,
                 ))));
             }
         }
-
+        self.pending = None;
         Ok(None)
     }
 }

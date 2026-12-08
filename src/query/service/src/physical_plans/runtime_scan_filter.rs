@@ -554,8 +554,10 @@ mod tests {
     fn runtime_scan_filters_support_distributed_fuse_block_read() {
         let (schema, push_downs) = nullable_int_pushdown();
         let scan = table_scan_with(7, schema, Some(push_downs), 1000);
-        let scan =
-            FuseBlockRead::create(scan.as_any().downcast_ref::<TableScan>().unwrap().clone());
+        let scan = FuseBlockRead::create(
+            scan.as_any().downcast_ref::<TableScan>().unwrap().clone(),
+            None,
+        );
         let block_read = scan.as_any().downcast_ref::<FuseBlockRead>().unwrap();
 
         // The metadata exchange below the reader is not a runtime scan filter target.
@@ -633,8 +635,10 @@ mod tests {
             Some(push_downs.clone()),
             1000,
         );
-        let distributed_scan =
-            FuseBlockRead::create(scan.as_any().downcast_ref::<TableScan>().unwrap().clone());
+        let distributed_scan = FuseBlockRead::create(
+            scan.as_any().downcast_ref::<TableScan>().unwrap().clone(),
+            None,
+        );
         for scan in [scan, distributed_scan] {
             let (scan_id, filter) = single_runtime_top_n_filter(&scan, &order_by, 5).unwrap();
             assert_eq!(scan_id, 9);
@@ -676,8 +680,10 @@ mod tests {
             Some(variant_push_downs),
             1000,
         );
-        let distributed_scan =
-            FuseBlockRead::create(scan.as_any().downcast_ref::<TableScan>().unwrap().clone());
+        let distributed_scan = FuseBlockRead::create(
+            scan.as_any().downcast_ref::<TableScan>().unwrap().clone(),
+            None,
+        );
         for scan in [scan, distributed_scan] {
             assert!(single_runtime_top_n_filter(&scan, &variant_order_by, 5).is_none());
         }

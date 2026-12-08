@@ -374,8 +374,8 @@ impl FlightReceiver {
     }
 }
 
-/// Flight response stream wrapper that signals a `WatchNotify` when dropped
-/// (e.g., when the remote Flight client cancels or finishes a `LIMIT` query).
+/// Flight response stream that notifies its sender when dropped, e.g. once the
+/// remote client has the rows of its `LIMIT`.
 pub struct NotifyingFlightStream {
     rx: Pin<Box<Receiver<std::result::Result<FlightData, Status>>>>,
     closed_notify: Arc<WatchNotify>,
@@ -411,6 +411,7 @@ impl Drop for NotifyingFlightStream {
 #[derive(Clone)]
 pub struct FlightSender {
     tx: Sender<std::result::Result<FlightData, Status>>,
+    /// Notified when the [`NotifyingFlightStream`] receiving the data is dropped.
     receiver_closed: Option<Arc<WatchNotify>>,
 }
 
@@ -434,12 +435,6 @@ impl FlightSender {
 
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
-    }
-
-    pub fn is_receiver_closed(&self) -> bool {
-        self.receiver_closed
-            .as_ref()
-            .is_some_and(|notify| notify.has_notified())
     }
 
     pub fn receiver_closed_notify(&self) -> Option<Arc<WatchNotify>> {
@@ -466,30 +461,14 @@ pub enum FlightExchange {
         notify: Arc<WatchNotify>,
         receiver: Receiver<Result<FlightData>>,
     },
-    Sender {
-        sender: Sender<std::result::Result<FlightData, Status>>,
-        receiver_closed: Option<Arc<WatchNotify>>,
-    },
+    Sender(Sender<std::result::Result<FlightData, Status>>),
 }
 
 impl FlightExchange {
     pub fn create_sender(
         sender: Sender<std::result::Result<FlightData, Status>>,
     ) -> FlightExchange {
-        FlightExchange::Sender {
-            sender,
-            receiver_closed: None,
-        }
-    }
-
-    pub fn create_sender_with_close_notify(
-        sender: Sender<std::result::Result<FlightData, Status>>,
-        receiver_closed: Arc<WatchNotify>,
-    ) -> FlightExchange {
-        FlightExchange::Sender {
-            sender,
-            receiver_closed: Some(receiver_closed),
-        }
+        FlightExchange::Sender(sender)
     }
 
     pub fn create_receiver(
@@ -501,13 +480,7 @@ impl FlightExchange {
 
     pub fn convert_to_sender(self) -> FlightSender {
         match self {
-            FlightExchange::Sender {
-                sender: tx,
-                receiver_closed,
-            } => FlightSender {
-                tx,
-                receiver_closed,
-            },
+            FlightExchange::Sender(tx) => FlightSender::create(tx),
             _ => unreachable!(),
         }
     }

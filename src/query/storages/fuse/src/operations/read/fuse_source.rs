@@ -59,34 +59,6 @@ pub fn build_fuse_source_pipeline(
     table_schema: Arc<TableSchema>,
     pipeline: &mut Pipeline,
     block_reader: Arc<BlockReader>,
-    max_threads: usize,
-    plan: &DataSourcePlan,
-    max_io_requests: usize,
-    virtual_reader: Arc<Option<VirtualColumnReader>>,
-    receiver: Option<Receiver<Result<PartInfoPtr>>>,
-) -> Result<()> {
-    build_fuse_source_pipeline_with_drop_filter(
-        ctx,
-        storage_format,
-        table_schema,
-        pipeline,
-        block_reader,
-        max_threads,
-        plan,
-        max_io_requests,
-        virtual_reader,
-        receiver,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_fuse_source_pipeline_with_drop_filter(
-    ctx: Arc<dyn TableContext>,
-    storage_format: FuseStorageFormat,
-    table_schema: Arc<TableSchema>,
-    pipeline: &mut Pipeline,
-    block_reader: Arc<BlockReader>,
     mut max_threads: usize,
     plan: &DataSourcePlan,
     mut max_io_requests: usize,
@@ -140,7 +112,7 @@ pub(crate) fn build_fuse_partitions_source_pipeline(
 ) -> Result<()> {
     let waker = pipeline.get_waker();
     let stream: Arc<dyn PartitionStream> = match receiver {
-        Some(rx) => Arc::new(ReceiverPartitionStream::with_batch_size_and_drop_filter(
+        Some(rx) => Arc::new(ReceiverPartitionStream::with_batch_size(
             rx,
             batch_size,
             receiver_drop_filter,
@@ -245,7 +217,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
     };
     let runtime_scan_filters = ctx.get_runtime_scan_filters(plan.scan_id);
     let progressive_limit_gate = should_use_progressive_limit(&runtime_scan_filters, false)
-        .then(|| ProgressiveLimitGate::new(1, max_io_requests, runtime_scan_filters.row_limit()));
+        .then(|| ProgressiveLimitGate::new(max_io_requests, runtime_scan_filters.row_limit()));
     pipeline.add_transform(|input, output| {
         ReadDataTransform::create(
             plan.scan_id,

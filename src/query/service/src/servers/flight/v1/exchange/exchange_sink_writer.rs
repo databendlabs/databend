@@ -23,7 +23,6 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_pipeline::core::Event;
-use databend_common_pipeline::core::EventCause;
 use databend_common_pipeline::core::ExecutorWaker;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::NodeIndex;
@@ -44,8 +43,10 @@ pub struct ExchangeWriterSink {
     input: Arc<InputPort>,
     flight_sender: FlightSender,
     tasks: SyncTaskSet,
-    send_handle: Option<SyncTaskHandle<'static, Result<(bool, usize)>>>,
-    close_handle: Option<SyncTaskHandle<'static, ()>>,
+    /// Sends one block: its bytes, or `None` when the receiver is closed.
+    send_handle: Option<SyncTaskHandle<'static, Result<Option<usize>>>>,
+    /// Ready once the remote receiver is dropped.
+    closed_handle: Option<SyncTaskHandle<'static, ()>>,
     finished: bool,
 }
 
@@ -62,17 +63,40 @@ impl ExchangeWriterSink {
             flight_sender,
             tasks: SyncTaskSet::new(worker_id, waker),
             send_handle: None,
-            close_handle: None,
+            closed_handle: None,
             finished: false,
         })
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Result<Event> {
         self.finished = true;
         self.send_handle = None;
-        self.close_handle = None;
+        self.closed_handle = None;
         self.flight_sender.close();
         self.input.finish();
+        Ok(Event::Finished)
+    }
+
+    fn send(&mut self, mut data_block: DataBlock) -> Result<()> {
+        let serialize_meta = data_block
+            .take_meta()
+            .and_then(ExchangeSerializeMeta::downcast_from)
+            .ok_or_else(|| {
+                ErrorCode::Internal("ExchangeWriterSink only recv ExchangeSerializeMeta")
+            })?;
+        let sender = self.flight_sender.clone();
+        let send = async move {
+            let mut bytes = 0;
+            for packet in serialize_meta.packet {
+                bytes += packet.bytes_size();
+                if sender.send(packet).await? == SendOutcome::ReceiverClosed {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(bytes))
+        };
+        self.send_handle = Some(self.tasks.spawn(self.id, Box::pin(send)));
+        Ok(())
     }
 }
 
@@ -82,7 +106,6 @@ impl Drop for ExchangeWriterSink {
     }
 }
 
-#[async_trait::async_trait]
 impl Processor for ExchangeWriterSink {
     fn name(&self) -> String {
         String::from("ExchangeWriterSink")
@@ -96,121 +119,55 @@ impl Processor for ExchangeWriterSink {
         self.id = id;
     }
 
-    fn event_with_cause(&mut self, cause: EventCause) -> Result<Event> {
+    fn event(&mut self) -> Result<Event> {
         if self.finished {
             return Ok(Event::Finished);
         }
 
-        // Proactively finish as soon as the remote Flight receiver disconnects
-        // (e.g. coordinator satisfied `LIMIT`), even when this fragment has not
-        // yet produced any matching rows to send.
-        if self.flight_sender.is_receiver_closed() {
-            self.finish();
-            return Ok(Event::Finished);
-        }
-
-        if self.close_handle.is_none()
-            && let Some(notify) = self.flight_sender.receiver_closed_notify()
+        // Finish once the remote receiver is dropped (e.g. the coordinator has the rows of
+        // its `LIMIT`), also while this fragment has nothing to send.
+        if self.closed_handle.is_none()
+            && let Some(closed) = self.flight_sender.receiver_closed_notify()
         {
-            let fut = Box::pin(async move {
-                notify.notified().await;
-            });
-            self.close_handle = Some(self.tasks.spawn(self.id, fut));
+            let closed = async move { closed.notified().await };
+            self.closed_handle = Some(self.tasks.spawn(self.id, Box::pin(closed)));
+        }
+        if let Some(closed) = &mut self.closed_handle
+            && closed.poll(false).is_ready()
+        {
+            return self.finish();
         }
 
-        if let Some(mut handle) = self.close_handle.take() {
-            match handle.poll(matches!(cause, EventCause::Other)) {
-                Poll::Ready(()) => {
-                    self.finish();
-                    return Ok(Event::Finished);
-                }
-                Poll::Pending => {
-                    self.close_handle = Some(handle);
-                }
-            }
-        }
-
-        if let Some(mut handle) = self.send_handle.take() {
-            match handle.poll(matches!(cause, EventCause::Other)) {
-                Poll::Ready(Ok((true, _))) => {
-                    self.finish();
-                    return Ok(Event::Finished);
-                }
-                Poll::Ready(Ok((false, bytes))) => {
-                    Profile::record_usize_profile(ProfileStatisticsName::ExchangeBytes, bytes);
-                }
-                Poll::Ready(Err(err)) => {
-                    self.finish();
-                    return Err(err);
-                }
-                Poll::Pending => {
-                    self.send_handle = Some(handle);
+        loop {
+            if let Some(send) = &mut self.send_handle {
+                let Poll::Ready(sent) = send.poll(false) else {
                     if !self.input.has_data() {
                         self.input.set_need_data();
                     }
                     return Ok(Event::NeedConsume);
+                };
+                self.send_handle = None;
+                match sent {
+                    Ok(Some(bytes)) => {
+                        Profile::record_usize_profile(ProfileStatisticsName::ExchangeBytes, bytes)
+                    }
+                    Ok(None) => return self.finish(),
+                    Err(err) => {
+                        self.finish()?;
+                        return Err(err);
+                    }
                 }
             }
-        }
-
-        if self.input.has_data() {
-            let mut data_block = self.input.pull_data().unwrap()?;
-            let serialize_meta = match data_block.take_meta() {
-                None => Err(ErrorCode::Internal(
-                    "ExchangeWriterSink only recv ExchangeSerializeMeta, but got none.",
-                )),
-                Some(block_meta) => {
-                    ExchangeSerializeMeta::downcast_from(block_meta).ok_or_else(|| {
-                        ErrorCode::Internal("ExchangeWriterSink only recv ExchangeSerializeMeta")
-                    })
-                }
-            }?;
-
-            let sender = self.flight_sender.clone();
-            let fut = Box::pin(async move {
-                let mut bytes = 0;
-                for packet in serialize_meta.packet {
-                    bytes += packet.bytes_size();
-                    if sender.send(packet).await? == SendOutcome::ReceiverClosed {
-                        return Ok((true, bytes));
-                    }
-                }
-                Ok((false, bytes))
-            });
-            let mut handle = self.tasks.spawn(self.id, fut);
-            match handle.poll(false) {
-                Poll::Ready(Ok((true, _))) => {
-                    self.finish();
-                    return Ok(Event::Finished);
-                }
-                Poll::Ready(Ok((false, bytes))) => {
-                    Profile::record_usize_profile(ProfileStatisticsName::ExchangeBytes, bytes);
-                    if self.input.is_finished() {
-                        self.finish();
-                        return Ok(Event::Finished);
-                    }
-                    self.input.set_need_data();
-                    return Ok(Event::NeedData);
-                }
-                Poll::Ready(Err(err)) => {
-                    self.finish();
-                    return Err(err);
-                }
-                Poll::Pending => {
-                    self.send_handle = Some(handle);
-                    if !self.input.has_data() {
-                        self.input.set_need_data();
-                    }
-                    return Ok(Event::NeedConsume);
-                }
+            if !self.input.has_data() {
+                break;
             }
+            let data_block = self.input.pull_data().unwrap()?;
+            self.send(data_block)?;
         }
 
         if self.input.is_finished() {
-            self.finish();
-            return Ok(Event::Finished);
+            return self.finish();
         }
-
         self.input.set_need_data();
         Ok(Event::NeedData)
     }
@@ -300,10 +257,7 @@ mod tests {
 
         let mut sink = ExchangeWriterSink::create(0, waker, input, sender);
         // Idle waiting for upstream rows (0 rows produced so far).
-        assert!(matches!(
-            sink.event_with_cause(EventCause::Other).unwrap(),
-            Event::NeedData
-        ));
+        assert!(matches!(sink.event().unwrap(), Event::NeedData));
         assert!(!upstream.is_finished());
 
         // Remote coordinator finishes LIMIT and drops the Flight stream.
@@ -311,10 +265,7 @@ mod tests {
         assert!(woken.load(Ordering::SeqCst));
 
         // Sink immediately finishes and propagates cancellation upstream.
-        assert!(matches!(
-            sink.event_with_cause(EventCause::Other).unwrap(),
-            Event::Finished
-        ));
+        assert!(matches!(sink.event().unwrap(), Event::Finished));
         assert!(upstream.is_finished());
     }
 }

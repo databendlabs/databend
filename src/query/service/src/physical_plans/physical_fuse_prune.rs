@@ -117,7 +117,7 @@ impl IPhysicalPlan for FusePrune {
         builder.ctx.set_partitions(self.source.parts.clone())?;
 
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-        if let Some(prune_pipeline) = fuse_table.do_build_prune_pipeline_with_limit_hint(
+        if let Some(prune_pipeline) = fuse_table.do_build_prune_pipeline(
             builder.ctx.clone(),
             &self.source,
             &mut builder.main_pipeline,
@@ -127,7 +127,7 @@ impl IPhysicalPlan for FusePrune {
             builder.pipelines.push(prune_pipeline);
         }
 
-        fuse_table.do_read_pruned_partitions_with_limit_hint(
+        fuse_table.do_read_pruned_partitions(
             builder.ctx.clone(),
             &self.source,
             &mut builder.main_pipeline,
@@ -139,14 +139,7 @@ impl IPhysicalPlan for FusePrune {
 }
 
 impl FusePrune {
-    pub fn create(source: Box<DataSourcePlan>) -> PhysicalPlan {
-        Self::create_with_limit(source, None)
-    }
-
-    pub fn create_with_limit(
-        source: Box<DataSourcePlan>,
-        row_limit: Option<usize>,
-    ) -> PhysicalPlan {
+    pub fn create(source: Box<DataSourcePlan>, row_limit: Option<usize>) -> PhysicalPlan {
         PhysicalPlan::new(FusePrune {
             meta: PhysicalPlanMeta::new("FusePrune"),
             source,

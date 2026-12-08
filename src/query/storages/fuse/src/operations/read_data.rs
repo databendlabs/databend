@@ -34,9 +34,9 @@ use crate::FuseTable;
 use crate::SegmentLocation;
 use crate::io::BlockReader;
 use crate::io::VirtualColumnReader;
+use crate::operations::read::build_fuse_source_pipeline;
 use crate::operations::read::fuse_source::build_fuse_partitions_source_pipeline;
 use crate::operations::read::fuse_source::build_fuse_read_transform_pipeline;
-use crate::operations::read::fuse_source::build_fuse_source_pipeline_with_drop_filter;
 
 type FuseDataReaders = (Arc<BlockReader>, Arc<Option<VirtualColumnReader>>);
 
@@ -128,18 +128,8 @@ impl FuseTable {
     }
 
     /// Build a source that only emits the block partitions produced by the pruning pipeline.
+    /// Under a row `LIMIT`, parts stream one by one instead of waiting to fill a batch.
     pub fn do_read_pruned_partitions(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        plan: &DataSourcePlan,
-        pipeline: &mut Pipeline,
-    ) -> Result<()> {
-        self.do_read_pruned_partitions_with_limit_hint(ctx, plan, pipeline, None)
-    }
-
-    /// Build a source that only emits the block partitions produced by the pruning pipeline,
-    /// streaming single parts without waiting to fill a batch under a row `LIMIT`.
-    pub fn do_read_pruned_partitions_with_limit_hint(
         &self,
         ctx: Arc<dyn TableContext>,
         plan: &DataSourcePlan,
@@ -308,7 +298,7 @@ impl FuseTable {
             None
         };
         let table_schema = self.schema_with_stream();
-        build_fuse_source_pipeline_with_drop_filter(
+        build_fuse_source_pipeline(
             ctx.clone(),
             self.storage_format,
             table_schema,

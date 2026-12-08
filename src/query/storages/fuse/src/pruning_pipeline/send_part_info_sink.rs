@@ -295,33 +295,18 @@ impl AsyncSink for SendPartInfoSink {
         }
 
         for info in info_ptr {
-            if self.runtime_scan_filters.is_finished() {
-                self.send_part_state.mark_incomplete();
-                return Ok(true);
-            }
             let Some(sender) = &self.sender else {
                 break;
             };
 
-            let send_err = if self.runtime_scan_filters.is_empty() {
-                sender.send(Ok(info)).await.is_err()
-            } else {
-                let send_fut = sender.send(Ok(info));
-                tokio::pin!(send_fut);
-                loop {
-                    let rechecks = self.runtime_scan_filters.recheck_notified();
-                    if self.runtime_scan_filters.is_finished() {
-                        self.send_part_state.mark_incomplete();
-                        return Ok(true);
-                    }
-                    tokio::select! {
-                        res = &mut send_fut => break res.is_err(),
-                        _ = futures::future::select_all(rechecks) => {}
-                    }
-                }
+            let sent = (self.runtime_scan_filters)
+                .run_until_finished(sender.send(Ok(info)))
+                .await;
+            let Some(sent) = sent else {
+                self.send_part_state.mark_incomplete();
+                return Ok(true);
             };
-
-            if send_err {
+            if sent.is_err() {
                 if self.dry_run {
                     break;
                 }

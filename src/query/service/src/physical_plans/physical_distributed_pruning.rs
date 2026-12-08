@@ -57,25 +57,20 @@ fn rewrite(
         && let Some(scan) = TableScan::from_physical_plan(plan)
         && eligible_scan_ids.contains(&scan.scan_id)
     {
-        return FuseBlockRead::create_with_limit(scan.clone(), row_limit);
+        return FuseBlockRead::create(scan.clone(), row_limit);
     }
 
-    // Propagate a tight `Limit` budget down row-preserving wrappers and Merge exchanges
-    // so distributed `FusePrune` fragments also prune progressively instead of scanning
-    // every segment eagerly.
+    // Pass the rows of a `Limit` down through the operators that keep rows and Merge
+    // exchanges, so a distributed `FusePrune` also prunes progressively.
     let child_row_limit = if let Some(limit) = plan.as_any().downcast_ref::<Limit>() {
-        limit
-            .limit
-            .map(|l| l.saturating_add(limit.offset))
-            .map(|budget| row_limit.map_or(budget, |outer| outer.min(budget)))
+        let rows = limit.limit.map(|l| l.saturating_add(limit.offset));
+        rows.map(|rows| rows.min(row_limit.unwrap_or(usize::MAX)))
     } else if Filter::check_physical_plan(plan) || EvalScalar::check_physical_plan(plan) {
         row_limit
-    } else if let Some(exchange) = Exchange::from_physical_plan(plan) {
-        matches!(exchange.kind, FragmentKind::Merge)
-            .then_some(row_limit)
-            .flatten()
     } else {
-        None
+        Exchange::from_physical_plan(plan)
+            .filter(|exchange| exchange.kind == FragmentKind::Merge)
+            .and(row_limit)
     };
 
     // Replacing a scan inside an Exchange input splits that non-root fragment into a pruning

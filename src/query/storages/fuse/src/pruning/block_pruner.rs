@@ -72,6 +72,7 @@ impl BlockPruner {
                 block_meta_indexes,
                 projected_virtual_schema,
                 None,
+                None,
             )
             .await
         } else {
@@ -81,6 +82,7 @@ impl BlockPruner {
                 block_metas,
                 block_meta_indexes,
                 projected_virtual_schema,
+                None,
                 None,
             )
         }
@@ -178,26 +180,6 @@ impl BlockPruner {
     // async pruning with bloom index, inverted index or virtual columns.
     #[async_backtrace::framed]
     pub async fn block_pruning(
-        &self,
-        segment_location: SegmentLocation,
-        block_metas: Arc<Vec<Arc<BlockMeta>>>,
-        block_meta_indexes: Vec<(usize, Arc<BlockMeta>)>,
-        projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
-        runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
-    ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
-        self.block_pruning_with_filters(
-            segment_location,
-            block_metas,
-            block_meta_indexes,
-            projected_virtual_schema,
-            runtime_stats_pruner,
-            None,
-        )
-        .await
-    }
-
-    #[async_backtrace::framed]
-    pub async fn block_pruning_with_filters(
         &self,
         segment_location: SegmentLocation,
         block_metas: Arc<Vec<Arc<BlockMeta>>>,
@@ -495,24 +477,6 @@ impl BlockPruner {
     }
 
     pub fn block_pruning_sync(
-        &self,
-        segment_location: SegmentLocation,
-        block_metas: Arc<Vec<Arc<BlockMeta>>>,
-        block_meta_indexes: Vec<(usize, Arc<BlockMeta>)>,
-        projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
-        runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
-    ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
-        self.block_pruning_sync_with_filters(
-            segment_location,
-            block_metas,
-            block_meta_indexes,
-            projected_virtual_schema,
-            runtime_stats_pruner,
-            None,
-        )
-    }
-
-    pub fn block_pruning_sync_with_filters(
         &self,
         segment_location: SegmentLocation,
         block_metas: Arc<Vec<Arc<BlockMeta>>>,

@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use databend_common_base::base::OrderedFloat;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
@@ -29,6 +29,7 @@ use databend_common_expression::ExprVisitor;
 use databend_common_expression::FunctionCall;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
+use databend_common_expression::ScalarRef;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::is_internal_column;
@@ -38,11 +39,9 @@ use databend_common_expression::types::ArgType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::Decimal64Type;
-use databend_common_expression::types::DecimalColumn;
 use databend_common_expression::types::DecimalScalar;
-use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
-use databend_common_expression::types::NumberDomain;
+use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::TimestampNtzType;
 use databend_common_expression::types::TimestampType;
@@ -50,7 +49,6 @@ use databend_common_expression::types::boolean::BooleanDomain;
 use databend_common_expression::types::decimal::Decimal128Type;
 use databend_common_expression::types::decimal::Decimal256Type;
 use databend_common_expression::types::decimal::DecimalDomain;
-use databend_common_expression::types::i256;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::types::number::SimpleDomain;
 use databend_common_expression::types::string::StringDomain;
@@ -589,299 +587,94 @@ impl Index for RangeIndex {
 
 const MAX_RANGE_CONTAINS_ELEMENTS: usize = 4096;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ContainsOverlap {
-    None,
-    AllTrue,
-    Some,
-}
-
+/// `contains(const_array, column)`, evaluated per block by binary searching the
+/// sorted array for a value inside the column's `[min, max]`.
 #[derive(Clone)]
 struct ContainsPredicate {
     col_name: String,
     col_data_type: DataType,
     placeholder: String,
     return_type: DataType,
-    values: SortedContainsValues,
+    /// Sorted and deduplicated, without NULL.
+    values: Vec<Scalar>,
 }
 
 impl ContainsPredicate {
+    fn sorted_values(array: &Column, data_type: &DataType) -> Option<Vec<Scalar>> {
+        let supported = matches!(
+            data_type,
+            DataType::Number(_)
+                | DataType::Decimal(_)
+                | DataType::String
+                | DataType::Date
+                | DataType::Timestamp
+                | DataType::TimestampNtz
+        );
+        if !supported || array.len() > MAX_RANGE_CONTAINS_ELEMENTS {
+            return None;
+        }
+        let mut values = Vec::with_capacity(array.len());
+        for value in array.iter() {
+            // Float `-0.0` and NaN do not order like they compare.
+            let unordered = match value {
+                ScalarRef::Null => true,
+                ScalarRef::Number(NumberScalar::Float32(v)) => v.0 == 0.0 || v.is_nan(),
+                ScalarRef::Number(NumberScalar::Float64(v)) => v.0 == 0.0 || v.is_nan(),
+                _ => false,
+            };
+            if unordered {
+                return None;
+            }
+            values.push(value.to_owned());
+        }
+        values.sort();
+        values.dedup();
+        Some(values)
+    }
+
     fn eval_domain(&self, col_domain: &Domain) -> Domain {
-        let (has_null, value_domain) = match col_domain {
+        let (has_null, value) = match col_domain {
             Domain::Nullable(NullableDomain { has_null, value }) => (*has_null, value.as_deref()),
             other => (false, Some(other)),
         };
-
-        let Some(value_domain) = value_domain else {
-            // Every row in this block is NULL; since the constant array contains no NULLs,
-            // a nullable return is all-NULL and a non-nullable return is all-false.
-            return if self.return_type.is_nullable() {
-                Domain::Nullable(NullableDomain {
+        let Some(value) = value else {
+            // Every row is NULL and the array has no NULL.
+            return match self.return_type.is_nullable() {
+                true => Domain::Nullable(NullableDomain {
                     has_null: true,
                     value: None,
-                })
-            } else {
-                Domain::Boolean(BooleanDomain {
+                }),
+                false => Domain::Boolean(BooleanDomain {
                     has_false: true,
                     has_true: false,
-                })
+                }),
             };
         };
 
-        let bool_domain = match self.values.check_overlap(value_domain) {
-            ContainsOverlap::None => BooleanDomain {
+        let (min, max) = value.to_minmax();
+        let idx = self
+            .values
+            .partition_point(|v| v.partial_cmp(&min) == Some(Ordering::Less));
+        let domain = match self.values.get(idx).map(|v| (v, v.partial_cmp(&max))) {
+            None | Some((_, Some(Ordering::Greater))) => BooleanDomain {
                 has_false: true,
                 has_true: false,
             },
-            ContainsOverlap::AllTrue => BooleanDomain {
+            Some((v, Some(Ordering::Equal))) if *v == min => BooleanDomain {
                 has_false: false,
                 has_true: true,
             },
-            ContainsOverlap::Some => BooleanDomain {
+            _ => BooleanDomain {
                 has_false: true,
                 has_true: true,
             },
         };
-
-        if self.return_type.is_nullable() {
-            Domain::Nullable(NullableDomain {
+        match self.return_type.is_nullable() {
+            true => Domain::Nullable(NullableDomain {
                 has_null,
-                value: Some(Box::new(Domain::Boolean(bool_domain))),
-            })
-        } else {
-            Domain::Boolean(bool_domain)
-        }
-    }
-}
-
-#[derive(Clone)]
-enum SortedContainsValues {
-    Empty,
-    Int8(Vec<i8>),
-    Int16(Vec<i16>),
-    Int32(Vec<i32>),
-    Int64(Vec<i64>),
-    UInt8(Vec<u8>),
-    UInt16(Vec<u16>),
-    UInt32(Vec<u32>),
-    UInt64(Vec<u64>),
-    Float32(Vec<OrderedFloat<f32>>),
-    Float64(Vec<OrderedFloat<f64>>),
-    Decimal64(Vec<i64>),
-    Decimal128(Vec<i128>),
-    Decimal256(Vec<i256>),
-    String(Vec<String>),
-    Date(Vec<i32>),
-    Timestamp(Vec<i64>),
-    TimestampNtz(Vec<i64>),
-}
-
-fn check_slice_overlap<T: Ord>(sorted: &[T], min: &T, max: &T) -> ContainsOverlap {
-    if min > max || sorted.is_empty() {
-        return ContainsOverlap::None;
-    }
-    let idx = sorted.partition_point(|v| v < min);
-    if idx < sorted.len() && &sorted[idx] <= max {
-        if min == max && &sorted[idx] == min {
-            ContainsOverlap::AllTrue
-        } else {
-            ContainsOverlap::Some
-        }
-    } else {
-        ContainsOverlap::None
-    }
-}
-
-fn check_string_overlap(sorted: &[String], min: &str, max: Option<&str>) -> ContainsOverlap {
-    if sorted.is_empty() {
-        return ContainsOverlap::None;
-    }
-    let idx = sorted.partition_point(|v| v.as_str() < min);
-    if idx >= sorted.len() {
-        return ContainsOverlap::None;
-    }
-    match max {
-        None => ContainsOverlap::Some,
-        Some(max) => {
-            if min > max {
-                return ContainsOverlap::None;
-            }
-            if sorted[idx].as_str() <= max {
-                if min == max && sorted[idx].as_str() == min {
-                    ContainsOverlap::AllTrue
-                } else {
-                    ContainsOverlap::Some
-                }
-            } else {
-                ContainsOverlap::None
-            }
-        }
-    }
-}
-
-impl SortedContainsValues {
-    fn from_column(array_col: &Column, col_inner_ty: &DataType) -> Option<Self> {
-        if array_col.len() > MAX_RANGE_CONTAINS_ELEMENTS {
-            return None;
-        }
-        let unwrapped = match array_col {
-            Column::Nullable(nullable) => {
-                if nullable.validity().null_count() > 0 {
-                    return None;
-                }
-                nullable.column()
-            }
-            other => other,
-        };
-        let decoded = match unwrapped {
-            Column::Encoded(enc) => Some(enc.decode()),
-            _ => None,
-        };
-        let col = decoded.as_ref().unwrap_or(unwrapped);
-
-        if col.len() == 0 {
-            return Some(Self::Empty);
-        }
-
-        fn sort_dedup<T: Ord>(mut v: Vec<T>) -> Vec<T> {
-            v.sort_unstable();
-            v.dedup();
-            v
-        }
-
-        match (col, col_inner_ty) {
-            (Column::Number(NumberColumn::Int8(b)), DataType::Number(NumberDataType::Int8)) => {
-                Some(Self::Int8(sort_dedup(b.to_vec())))
-            }
-            (Column::Number(NumberColumn::Int16(b)), DataType::Number(NumberDataType::Int16)) => {
-                Some(Self::Int16(sort_dedup(b.to_vec())))
-            }
-            (Column::Number(NumberColumn::Int32(b)), DataType::Number(NumberDataType::Int32)) => {
-                Some(Self::Int32(sort_dedup(b.to_vec())))
-            }
-            (Column::Number(NumberColumn::Int64(b)), DataType::Number(NumberDataType::Int64)) => {
-                Some(Self::Int64(sort_dedup(b.to_vec())))
-            }
-            (Column::Number(NumberColumn::UInt8(b)), DataType::Number(NumberDataType::UInt8)) => {
-                Some(Self::UInt8(sort_dedup(b.to_vec())))
-            }
-            (Column::Number(NumberColumn::UInt16(b)), DataType::Number(NumberDataType::UInt16)) => {
-                Some(Self::UInt16(sort_dedup(b.to_vec())))
-            }
-            (Column::Number(NumberColumn::UInt32(b)), DataType::Number(NumberDataType::UInt32)) => {
-                Some(Self::UInt32(sort_dedup(b.to_vec())))
-            }
-            (Column::Number(NumberColumn::UInt64(b)), DataType::Number(NumberDataType::UInt64)) => {
-                Some(Self::UInt64(sort_dedup(b.to_vec())))
-            }
-            (
-                Column::Number(NumberColumn::Float32(b)),
-                DataType::Number(NumberDataType::Float32),
-            ) => {
-                if b.iter().any(|v| v.is_nan() || v.0 == 0.0) {
-                    return None;
-                }
-                Some(Self::Float32(sort_dedup(b.to_vec())))
-            }
-            (
-                Column::Number(NumberColumn::Float64(b)),
-                DataType::Number(NumberDataType::Float64),
-            ) => {
-                if b.iter().any(|v| v.is_nan() || v.0 == 0.0) {
-                    return None;
-                }
-                Some(Self::Float64(sort_dedup(b.to_vec())))
-            }
-            (Column::Decimal(DecimalColumn::Decimal64(b, s1)), DataType::Decimal(s2))
-                if s1 == s2 =>
-            {
-                Some(Self::Decimal64(sort_dedup(b.to_vec())))
-            }
-            (Column::Decimal(DecimalColumn::Decimal128(b, s1)), DataType::Decimal(s2))
-                if s1 == s2 =>
-            {
-                Some(Self::Decimal128(sort_dedup(b.to_vec())))
-            }
-            (Column::Decimal(DecimalColumn::Decimal256(b, s1)), DataType::Decimal(s2))
-                if s1 == s2 =>
-            {
-                Some(Self::Decimal256(sort_dedup(b.to_vec())))
-            }
-            (Column::String(s), DataType::String) => Some(Self::String(sort_dedup(
-                s.iter().map(ToOwned::to_owned).collect(),
-            ))),
-            (Column::Date(b), DataType::Date) => Some(Self::Date(sort_dedup(b.to_vec()))),
-            (Column::Timestamp(b), DataType::Timestamp) => {
-                Some(Self::Timestamp(sort_dedup(b.to_vec())))
-            }
-            (Column::TimestampNtz(b), DataType::TimestampNtz) => {
-                Some(Self::TimestampNtz(sort_dedup(b.to_vec())))
-            }
-            _ => None,
-        }
-    }
-
-    fn check_overlap(&self, domain: &Domain) -> ContainsOverlap {
-        match (self, domain) {
-            (Self::Empty, _) => ContainsOverlap::None,
-            (Self::Int8(vals), Domain::Number(NumberDomain::Int8(d))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::Int16(vals), Domain::Number(NumberDomain::Int16(d))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::Int32(vals), Domain::Number(NumberDomain::Int32(d))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::Int64(vals), Domain::Number(NumberDomain::Int64(d))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::UInt8(vals), Domain::Number(NumberDomain::UInt8(d))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::UInt16(vals), Domain::Number(NumberDomain::UInt16(d))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::UInt32(vals), Domain::Number(NumberDomain::UInt32(d))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::UInt64(vals), Domain::Number(NumberDomain::UInt64(d))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::Float32(vals), Domain::Number(NumberDomain::Float32(d))) => {
-                if d.min.is_nan() || d.max.is_nan() {
-                    ContainsOverlap::Some
-                } else {
-                    check_slice_overlap(vals, &d.min, &d.max)
-                }
-            }
-            (Self::Float64(vals), Domain::Number(NumberDomain::Float64(d))) => {
-                if d.min.is_nan() || d.max.is_nan() {
-                    ContainsOverlap::Some
-                } else {
-                    check_slice_overlap(vals, &d.min, &d.max)
-                }
-            }
-            (Self::Decimal64(vals), Domain::Decimal(DecimalDomain::Decimal64(d, _))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::Decimal128(vals), Domain::Decimal(DecimalDomain::Decimal128(d, _))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::Decimal256(vals), Domain::Decimal(DecimalDomain::Decimal256(d, _))) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::String(vals), Domain::String(d)) => {
-                check_string_overlap(vals, &d.min, d.max.as_deref())
-            }
-            (Self::Date(vals), Domain::Date(d)) => check_slice_overlap(vals, &d.min, &d.max),
-            (Self::Timestamp(vals), Domain::Timestamp(d)) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            (Self::TimestampNtz(vals), Domain::TimestampNtz(d)) => {
-                check_slice_overlap(vals, &d.min, &d.max)
-            }
-            _ => ContainsOverlap::Some,
+                value: Some(Box::new(Domain::Boolean(domain))),
+            }),
+            false => Domain::Boolean(domain),
         }
     }
 }
@@ -927,7 +720,7 @@ impl ExprVisitor<String> for ContainsPredicateVisitor<'_> {
             && let DataType::Array(elem_ty) = array_ty.remove_nullable()
             && elem_ty.remove_nullable() == col_ty.remove_nullable()
             && let Some(values) =
-                SortedContainsValues::from_column(array_col, &col_ty.remove_nullable())
+                ContainsPredicate::sorted_values(array_col, &col_ty.remove_nullable())
         {
             let placeholder = self.next_placeholder_name();
             self.predicates.push(ContainsPredicate {

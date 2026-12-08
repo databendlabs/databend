@@ -57,14 +57,6 @@ impl LazySegmentReceiverSource {
         ctx: Arc<dyn TableContext>,
         segments: Arc<LazySegmentQueue>,
         output_port: Arc<OutputPort>,
-    ) -> Result<ProcessorPtr> {
-        Self::create_with_runtime_filters(ctx, segments, output_port, RuntimeScanFilters::default())
-    }
-
-    pub fn create_with_runtime_filters(
-        ctx: Arc<dyn TableContext>,
-        segments: Arc<LazySegmentQueue>,
-        output_port: Arc<OutputPort>,
         runtime_scan_filters: RuntimeScanFilters,
     ) -> Result<ProcessorPtr> {
         SyncSourcer::create(ctx.get_scan_progress(), output_port, Self {

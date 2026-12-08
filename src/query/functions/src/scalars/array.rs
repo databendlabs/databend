@@ -61,9 +61,9 @@ use databend_common_expression::types::BinaryColumn;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
-use databend_common_expression::types::DecimalColumn;
-use databend_common_expression::types::DecimalDataType;
-use databend_common_expression::types::DecimalScalar;
+use databend_common_expression::types::Decimal;
+use databend_common_expression::types::DecimalDataKind;
+use databend_common_expression::types::DecimalType;
 use databend_common_expression::types::EmptyArrayType;
 use databend_common_expression::types::GenericType;
 use databend_common_expression::types::Int64Type;
@@ -77,7 +77,7 @@ use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::VariantType;
 use databend_common_expression::types::array::ArrayColumnBuilder;
 use databend_common_expression::types::boolean::BooleanDomain;
-use databend_common_expression::types::decimal::DecimalDomain;
+use databend_common_expression::types::i256;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::types::number::SimpleDomain;
 use databend_common_expression::types::number::UInt64Type;
@@ -87,6 +87,7 @@ use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_expression::vectorize_with_builder_2_arg_with_policy;
 use databend_common_expression::vectorize_with_builder_3_arg;
+use databend_common_expression::with_decimal_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_hashtable::HashtableKeyable;
 use databend_common_hashtable::KeysRef;
@@ -939,195 +940,85 @@ pub fn register(registry: &mut FunctionRegistry) {
         }
     );
 
-    fn eval_decimal_contains_slice<T: Copy + Eq + Hash>(
-        lhs: Value<AnyType>,
-        rhs: Value<AnyType>,
-        extract_col: fn(&DecimalColumn) -> &[T],
-        extract_scalar: fn(&DecimalScalar) -> T,
-    ) -> Value<AnyType> {
-        let rhs = match rhs {
-            Value::Column(Column::Encoded(enc)) => Value::Column(enc.decode()),
-            other => other,
-        };
-        match lhs {
-            Value::Scalar(Scalar::Array(col)) => {
-                let Column::Decimal(arr_dec) = (match col {
-                    Column::Encoded(enc) => enc.decode(),
-                    other => other,
-                }) else {
-                    unreachable!();
-                };
-                let slice = extract_col(&arr_dec);
-                let mut set = HashSet::with_capacity(slice.len());
-                for &v in slice {
-                    set.insert(v);
-                }
-                match rhs {
-                    Value::Scalar(Scalar::Decimal(val)) => {
-                        Value::Scalar(Scalar::Boolean(set.contains(&extract_scalar(&val))))
-                    }
-                    Value::Column(Column::Decimal(col_dec)) => {
-                        let col_slice = extract_col(&col_dec);
-                        let result = BooleanType::column_from_iter(
-                            col_slice.iter().map(|v| set.contains(v)),
-                            &[],
-                        );
-                        Value::Column(Column::Boolean(result))
-                    }
-                    _ => unreachable!(),
-                }
+    fn decimal_contains<T: Decimal + Hash>(
+        signature: FunctionSignature,
+        nullable: bool,
+    ) -> Function {
+        let calc_domain = domain_evaluator(|_, domains| {
+            let Domain::Array(lhs) = &domains[0] else {
+                return FunctionDomain::Full;
+            };
+            let Some(lhs) = lhs else {
+                return FunctionDomain::Domain(Domain::Boolean(BooleanDomain {
+                    has_false: true,
+                    has_true: false,
+                }));
+            };
+            match (
+                DecimalType::<T>::try_downcast_domain(lhs),
+                DecimalType::<T>::try_downcast_domain(&domains[1]),
+            ) {
+                (Ok(lhs), Ok(rhs)) => lhs.domain_contains(&rhs).map(Domain::Boolean),
+                _ => FunctionDomain::Full,
             }
-            Value::Column(Column::Array(arr_col)) => {
-                let arr_values = arr_col.values();
-                let decoded_values = match arr_values {
-                    Column::Encoded(enc) => Some(enc.decode()),
-                    _ => None,
-                };
-                let Column::Decimal(values_dec) = decoded_values.as_ref().unwrap_or(arr_values)
-                else {
-                    unreachable!();
-                };
-                let values_slice = extract_col(values_dec);
-                let offsets = arr_col.offsets();
-                let result = match rhs {
-                    Value::Scalar(Scalar::Decimal(val)) => {
-                        let target = extract_scalar(&val);
-                        BooleanType::column_from_iter(
-                            (0..arr_col.len()).map(|i| {
-                                let start = offsets[i] as usize;
-                                let end = offsets[i + 1] as usize;
-                                values_slice[start..end].contains(&target)
-                            }),
-                            &[],
-                        )
+        });
+        let eval = scalar_evaluator(|args, _| {
+            let lhs = args[0].try_downcast::<ArrayType<DecimalType<T>>>().unwrap();
+            let rhs = args[1].try_downcast::<DecimalType<T>>().unwrap();
+            let result = match (lhs, rhs) {
+                (Value::Scalar(array), rhs) => {
+                    let set: HashSet<T> = array.iter().copied().collect();
+                    match rhs {
+                        Value::Scalar(v) => {
+                            return Value::Scalar(Scalar::Boolean(set.contains(&v)));
+                        }
+                        Value::Column(col) => {
+                            BooleanType::column_from_iter(col.iter().map(|v| set.contains(v)), &[])
+                        }
                     }
-                    Value::Column(Column::Decimal(col_dec)) => {
-                        let col_slice = extract_col(&col_dec);
-                        BooleanType::column_from_iter(
-                            (0..arr_col.len()).map(|i| {
-                                let start = offsets[i] as usize;
-                                let end = offsets[i + 1] as usize;
-                                values_slice[start..end].contains(&col_slice[i])
-                            }),
-                            &[],
-                        )
-                    }
-                    _ => unreachable!(),
-                };
-                Value::Column(Column::Boolean(result))
-            }
-            _ => unreachable!(),
-        }
+                }
+                (Value::Column(arrays), Value::Scalar(v)) => {
+                    BooleanType::column_from_iter(arrays.iter().map(|array| array.contains(&v)), &[
+                    ])
+                }
+                (Value::Column(arrays), Value::Column(col)) => BooleanType::column_from_iter(
+                    arrays
+                        .iter()
+                        .zip(col.iter())
+                        .map(|(array, v)| array.contains(v)),
+                    &[],
+                ),
+            };
+            Value::Column(Column::Boolean(result))
+        });
+        Function::with_passthrough_nullable(signature, calc_domain, eval, None, nullable)
     }
 
+    // `contains(Array(Decimal), Decimal)` with a hash set instead of the generic linear scan.
     registry.register_function_factory(
         "contains",
         FunctionFactory::Closure(Box::new(|_, args_type: &[DataType]| {
-            if args_type.len() != 2 {
+            let [lhs, rhs] = args_type else {
                 return None;
-            }
-            let nullable = args_type.iter().any(|ty| ty.is_nullable_or_null());
-            let lhs_inner = args_type[0].remove_nullable();
-            let rhs_inner = args_type[1].remove_nullable();
-            let (DataType::Array(elem_ty), DataType::Decimal(rhs_size)) = (lhs_inner, rhs_inner)
+            };
+            let (DataType::Array(elem), DataType::Decimal(size)) =
+                (lhs.remove_nullable(), rhs.remove_nullable())
             else {
                 return None;
             };
-            let DataType::Decimal(lhs_size) = *elem_ty else {
-                return None;
-            };
-            if lhs_size != rhs_size {
+            if *elem != DataType::Decimal(size) {
                 return None;
             }
-
             let signature = FunctionSignature {
                 name: "contains".to_string(),
-                args_type: vec![
-                    DataType::Array(Box::new(DataType::Decimal(lhs_size))),
-                    DataType::Decimal(rhs_size),
-                ],
-                return_type: BooleanType::data_type(),
+                args_type: vec![DataType::Array(elem), DataType::Decimal(size)],
+                return_type: DataType::Boolean,
             };
-
-            let calc_domain = domain_evaluator(|_, domains| {
-                let Domain::Array(lhs_opt) = &domains[0] else {
-                    return FunctionDomain::Full;
-                };
-                let Some(lhs_inner) = lhs_opt else {
-                    return FunctionDomain::Domain(Domain::Boolean(BooleanDomain {
-                        has_false: true,
-                        has_true: false,
-                    }));
-                };
-                let (Domain::Decimal(lhs_dec), Domain::Decimal(rhs_dec)) =
-                    (lhs_inner.as_ref(), &domains[1])
-                else {
-                    return FunctionDomain::Full;
-                };
-                let res = match (lhs_dec, rhs_dec) {
-                    (DecimalDomain::Decimal64(l, _), DecimalDomain::Decimal64(r, _)) => {
-                        l.domain_contains(r)
-                    }
-                    (DecimalDomain::Decimal128(l, _), DecimalDomain::Decimal128(r, _)) => {
-                        l.domain_contains(r)
-                    }
-                    (DecimalDomain::Decimal256(l, _), DecimalDomain::Decimal256(r, _)) => {
-                        l.domain_contains(r)
-                    }
-                    _ => FunctionDomain::Full,
-                };
-                res.map(Domain::Boolean)
-            });
-
-            let eval = scalar_evaluator(move |args, _ctx| {
-                let lhs = args[0].to_owned();
-                let rhs = args[1].to_owned();
-                match DecimalDataType::from(lhs_size) {
-                    DecimalDataType::Decimal64(_) => eval_decimal_contains_slice(
-                        lhs,
-                        rhs,
-                        |c| match c {
-                            DecimalColumn::Decimal64(buf, _) => buf.as_slice(),
-                            _ => unreachable!(),
-                        },
-                        |s| match s {
-                            DecimalScalar::Decimal64(v, _) => *v,
-                            _ => unreachable!(),
-                        },
-                    ),
-                    DecimalDataType::Decimal128(_) => eval_decimal_contains_slice(
-                        lhs,
-                        rhs,
-                        |c| match c {
-                            DecimalColumn::Decimal128(buf, _) => buf.as_slice(),
-                            _ => unreachable!(),
-                        },
-                        |s| match s {
-                            DecimalScalar::Decimal128(v, _) => *v,
-                            _ => unreachable!(),
-                        },
-                    ),
-                    DecimalDataType::Decimal256(_) => eval_decimal_contains_slice(
-                        lhs,
-                        rhs,
-                        |c| match c {
-                            DecimalColumn::Decimal256(buf, _) => buf.as_slice(),
-                            _ => unreachable!(),
-                        },
-                        |s| match s {
-                            DecimalScalar::Decimal256(v, _) => *v,
-                            _ => unreachable!(),
-                        },
-                    ),
+            let nullable = lhs.is_nullable_or_null() || rhs.is_nullable_or_null();
+            Some(Arc::new(with_decimal_mapped_type!(
+                |DECIMAL| match size.data_kind() {
+                    DecimalDataKind::DECIMAL => decimal_contains::<DECIMAL>(signature, nullable),
                 }
-            });
-
-            Some(Arc::new(Function::with_passthrough_nullable(
-                signature,
-                calc_domain,
-                eval,
-                None,
-                nullable,
             )))
         })),
     );

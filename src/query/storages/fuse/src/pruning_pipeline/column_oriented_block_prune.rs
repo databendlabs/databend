@@ -361,31 +361,12 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
         // Execute all pruning tasks in parallel
         if !pruning_tasks.is_empty() {
             // Wait for all tasks to complete and propagate both join errors and pruning errors.
-            if self.runtime_scan_filters.is_empty() {
-                self.block_pruner
-                    .pruning_ctx
-                    .run_tasks(pruning_semaphore.clone(), pruning_tasks)
-                    .await?;
-            } else {
-                let run_fut = self
-                    .block_pruner
-                    .pruning_ctx
-                    .run_tasks(pruning_semaphore.clone(), pruning_tasks);
-                tokio::pin!(run_fut);
-                loop {
-                    let rechecks = self.runtime_scan_filters.recheck_notified();
-                    if self.runtime_scan_filters.is_finished() {
-                        return Ok(true);
-                    }
-                    tokio::select! {
-                        res = &mut run_fut => {
-                            res?;
-                            break;
-                        }
-                        _ = futures::future::select_all(rechecks) => {}
-                    }
-                }
-            }
+            let tasks =
+                (self.block_pruner.pruning_ctx).run_tasks(pruning_semaphore.clone(), pruning_tasks);
+            match self.runtime_scan_filters.run_until_finished(tasks).await {
+                Some(result) => result?,
+                None => return Ok(true),
+            };
         }
         Ok(false)
     }

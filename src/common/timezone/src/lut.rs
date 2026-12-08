@@ -204,36 +204,30 @@ fn find_transition(tz: &Tz, start: i64, end: i64, offset_at_start: i32) -> i64 {
     low
 }
 
-/// An inclusive UTC microsecond interval `[start_micros, end_micros]` over
-/// which a timezone has a constant UTC offset.
+/// Inclusive UTC microsecond interval `[start_micros, end_micros]` over which a
+/// timezone has the UTC offset `offset_seconds`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OffsetSpan {
-    /// Inclusive lower bound in UTC microseconds.
     pub start_micros: i64,
-    /// Inclusive upper bound in UTC microseconds.
     pub end_micros: i64,
-    /// Local time minus UTC, in seconds.
     pub offset_seconds: i32,
 }
 
 impl OffsetSpan {
-    /// An empty span that contains no timestamp.
     pub const EMPTY: Self = Self {
         start_micros: 1,
         end_micros: 0,
         offset_seconds: 0,
     };
 
-    /// Full `i64` span for UTC (`offset_seconds == 0` everywhere).
     pub const UTC: Self = Self {
         start_micros: i64::MIN,
         end_micros: i64::MAX,
         offset_seconds: 0,
     };
 
-    #[inline(always)]
-    pub const fn contains(self, micros: i64) -> bool {
-        micros >= self.start_micros && micros <= self.end_micros
+    pub fn contains(&self, micros: i64) -> bool {
+        (self.start_micros..=self.end_micros).contains(&micros)
     }
 }
 
@@ -302,26 +296,19 @@ impl TimeZoneLut {
         }
     }
 
-    #[inline]
     fn offset_span_at(&self, seconds: i64) -> Option<OffsetSpan> {
         let (covered_start, covered_end) = self.covered_range();
-        if seconds < covered_start || seconds >= covered_end {
+        if !(covered_start..covered_end).contains(&seconds) {
             return None;
         }
         let idx = self.transitions.partition_point(|&t| t <= seconds);
-        let start_sec = if idx == 0 {
-            covered_start
-        } else {
-            self.transitions[idx - 1]
-        };
-        let end_sec = if idx < self.transitions.len() {
-            self.transitions[idx].min(covered_end)
-        } else {
-            covered_end
-        };
+        let start = idx
+            .checked_sub(1)
+            .map_or(covered_start, |i| self.transitions[i]);
+        let end = self.transitions.get(idx).copied().unwrap_or(covered_end);
         Some(OffsetSpan {
-            start_micros: start_sec * MICROS_PER_SEC,
-            end_micros: end_sec * MICROS_PER_SEC - 1,
+            start_micros: start * MICROS_PER_SEC,
+            end_micros: end * MICROS_PER_SEC - 1,
             offset_seconds: self.span_offsets[idx],
         })
     }
@@ -405,181 +392,47 @@ fn get_or_init_lut(tz: &Tz) -> Arc<TimeZoneLut> {
 const THREAD_LUT_CACHE_CAP: usize = 16;
 
 thread_local! {
-    // Small per-thread LUT cache. Datetime functions resolve the LUT often, and
-    // conversions such as `convert_timezone` alternate between source and target
-    // zones (or multi-timezone columns). Going through TZ_LUTS each time takes
-    // its lock and clones the Arc, two atomic writes to cache lines every thread
-    // shares. Under parallel evaluation those writes serialize the threads:
-    // `to_date(ts)` on 16 threads spent ~1.7us per row against ~46ns on one.
+    // The last LUTs this thread used; `convert_timezone` alternates between the
+    // source and target zones. Datetime functions resolve the LUT once per row;
+    // going through TZ_LUTS each time takes its lock and clones the Arc, two
+    // atomic writes to cache lines every thread shares. Under parallel
+    // evaluation those writes serialize the threads: `to_date(ts)` on 16 threads
+    // spent ~1.7us per row against ~46ns on one.
     static THREAD_LUTS: RefCell<Vec<(Tz, Arc<TimeZoneLut>)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn ensure_cached(luts: &mut Vec<(Tz, Arc<TimeZoneLut>)>, tz: &Tz) {
-    if let Some(pos) = luts.iter().position(|(key, _)| key == tz) {
-        let last = luts.len() - 1;
-        if pos != last {
-            luts.swap(pos, last);
-        }
-        return;
-    }
-    let lut = get_or_init_lut(tz);
-    if luts.len() >= THREAD_LUT_CACHE_CAP {
-        luts.remove(0);
-    }
-    luts.push((*tz, lut));
-}
-
 /// Runs `f` with the LUT for `tz`, touching no state shared between threads
-/// when this thread has recently used `tz`.
+/// when this thread used `tz` recently.
 fn with_lut<R>(tz: &Tz, f: impl FnOnce(&TimeZoneLut) -> R) -> R {
     THREAD_LUTS.with(|cell| {
-        {
-            let luts = cell.borrow();
-            if let Some((_, lut)) = luts.iter().rev().find(|(key, _)| key == tz) {
-                return f(lut);
-            }
-        }
-        {
+        if !cell.borrow().iter().any(|(key, _)| key == tz) {
             let mut luts = cell.borrow_mut();
-            ensure_cached(&mut luts, tz);
+            if luts.len() == THREAD_LUT_CACHE_CAP {
+                luts.remove(0);
+            }
+            luts.push((*tz, get_or_init_lut(tz)));
         }
         let luts = cell.borrow();
-        let (_, lut) = luts.iter().rev().find(|(key, _)| key == tz).unwrap();
+        let (_, lut) = luts.iter().find(|(key, _)| key == tz).unwrap();
         f(lut)
     })
 }
 
-/// Borrowed per-timezone handle for tight offset-lookup loops without per-row
-/// thread-local borrows, locks, or reference-count updates.
-pub struct OffsetLookup<'a> {
-    tz: Tz,
-    lut: Option<&'a TimeZoneLut>,
-}
-
-impl<'a> OffsetLookup<'a> {
-    #[inline(always)]
-    fn utc() -> Self {
-        Self {
-            tz: Tz::UTC,
-            lut: None,
-        }
-    }
-
-    #[inline(always)]
-    fn with_lut(tz: Tz, lut: &'a TimeZoneLut) -> Self {
-        Self { tz, lut: Some(lut) }
-    }
-
-    #[inline(always)]
-    pub fn is_utc(&self) -> bool {
-        self.tz == Tz::UTC
-    }
-
-    #[inline(always)]
-    pub fn tz(&self) -> Tz {
-        self.tz
-    }
-
-    /// Return the active [`OffsetSpan`] containing `micros`.
-    #[inline(always)]
-    pub fn span_at(&self, micros: i64) -> OffsetSpan {
-        let Some(lut) = self.lut else {
-            return OffsetSpan::UTC;
-        };
-        let seconds = micros.div_euclid(MICROS_PER_SEC);
-        if let Some(span) = lut.offset_span_at(seconds) {
-            return span;
-        }
-        offset_span_via_chrono(&self.tz, seconds)
-    }
-
-    /// Return the UTC offset in seconds active at `micros`.
-    #[inline(always)]
-    pub fn offset_at(&self, micros: i64) -> i32 {
-        self.span_at(micros).offset_seconds
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn offset_span_via_chrono(tz: &Tz, seconds: i64) -> OffsetSpan {
-    let offset_seconds =
-        offset_seconds_at(tz, seconds).expect("timestamp is outside chrono's representable range");
-    let start_micros = seconds.saturating_mul(MICROS_PER_SEC);
-    let end_micros = start_micros.saturating_add(MICROS_PER_SEC - 1);
-    OffsetSpan {
-        start_micros,
-        end_micros,
-        offset_seconds,
-    }
-}
-
-/// Return the active [`OffsetSpan`] for `tz` containing `micros`.
-///
-/// For `Tz::UTC`, returns [`OffsetSpan::UTC`] immediately without allocating a LUT.
-/// For instants inside `[LUT_MIN_YEAR, LUT_MAX_YEAR]`, returns the full DST-constant
-/// interval around `micros`; outside that range, falls back to `chrono-tz`.
-#[inline]
+/// The span of constant UTC offset of `tz` that contains `micros`. Outside the
+/// lookup table years the span is the second containing `micros`.
 pub fn offset_span_at(tz: &Tz, micros: i64) -> OffsetSpan {
     if *tz == Tz::UTC {
         return OffsetSpan::UTC;
     }
     let seconds = micros.div_euclid(MICROS_PER_SEC);
-    if let Some(span) = with_lut(tz, |lut| lut.offset_span_at(seconds)) {
-        return span;
-    }
-    offset_span_via_chrono(tz, seconds)
-}
-
-/// Run `f` with a borrowed [`OffsetLookup`] for `tz`.
-pub fn with_offset_lookup<R>(tz: &Tz, f: impl FnOnce(&OffsetLookup<'_>) -> R) -> R {
-    if *tz == Tz::UTC {
-        return f(&OffsetLookup::utc());
-    }
-    with_lut(tz, |lut| f(&OffsetLookup::with_lut(*tz, lut)))
-}
-
-/// Run `f` with borrowed [`OffsetLookup`] handles for `tz1` and `tz2` simultaneously.
-///
-/// Neither timezone triggers a LUT allocation when it is `Tz::UTC`.
-pub fn with_offset_lookup_pair<R>(
-    tz1: &Tz,
-    tz2: &Tz,
-    f: impl FnOnce(&OffsetLookup<'_>, &OffsetLookup<'_>) -> R,
-) -> R {
-    if *tz1 == Tz::UTC && *tz2 == Tz::UTC {
-        let utc = OffsetLookup::utc();
-        return f(&utc, &utc);
-    }
-    THREAD_LUTS.with(|cell| {
-        let needs_insert = {
-            let luts = cell.borrow();
-            (*tz1 != Tz::UTC && !luts.iter().any(|(k, _)| k == tz1))
-                || (*tz2 != Tz::UTC && !luts.iter().any(|(k, _)| k == tz2))
-        };
-        if needs_insert {
-            let mut luts = cell.borrow_mut();
-            if *tz1 != Tz::UTC {
-                ensure_cached(&mut luts, tz1);
-            }
-            if *tz2 != Tz::UTC && tz2 != tz1 {
-                ensure_cached(&mut luts, tz2);
-            }
+    with_lut(tz, |lut| lut.offset_span_at(seconds)).unwrap_or_else(|| {
+        let start_micros = seconds.saturating_mul(MICROS_PER_SEC);
+        OffsetSpan {
+            start_micros,
+            end_micros: start_micros.saturating_add(MICROS_PER_SEC - 1),
+            offset_seconds: offset_seconds_at(tz, seconds)
+                .expect("timestamp is outside chrono's representable range"),
         }
-        let luts = cell.borrow();
-        let lookup1 = if *tz1 == Tz::UTC {
-            OffsetLookup::utc()
-        } else {
-            let (_, lut) = luts.iter().rev().find(|(k, _)| k == tz1).unwrap();
-            OffsetLookup::with_lut(*tz1, lut)
-        };
-        let lookup2 = if *tz2 == Tz::UTC {
-            OffsetLookup::utc()
-        } else {
-            let (_, lut) = luts.iter().rev().find(|(k, _)| k == tz2).unwrap();
-            OffsetLookup::with_lut(*tz2, lut)
-        };
-        f(&lookup1, &lookup2)
     })
 }
 
@@ -670,13 +523,13 @@ pub fn wall_clock_is_monotonic(tz: &Tz, start_micros: i64, end_micros: i64) -> b
     let start = start_micros.div_euclid(MICROS_PER_SEC);
     let end = end_micros.div_euclid(MICROS_PER_SEC);
 
-    with_lut(tz, |lut| {
-        let (covered_start, covered_end) = lut.covered_range();
-        if start < covered_start || end > covered_end {
-            return false;
-        }
-        !lut.has_transition_in(start, end)
-    })
+    let lut = get_or_init_lut(tz);
+    let (covered_start, covered_end) = lut.covered_range();
+    if start < covered_start || end > covered_end {
+        return false;
+    }
+
+    !lut.has_transition_in(start, end)
 }
 
 fn day_index_for_date(year: i32, month: u8, day: u8) -> Option<usize> {
@@ -839,52 +692,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn test_with_offset_lookup_pair_eviction_safety() {
-        // Insert > THREAD_LUT_CACHE_CAP timezones and verify pair lookup never panics
-        // even when tz1 is at index 0 and tz2 triggers eviction.
-        let zones = [
-            Tz::America__New_York,
-            Tz::America__Los_Angeles,
-            Tz::America__Chicago,
-            Tz::America__Denver,
-            Tz::America__Phoenix,
-            Tz::America__Anchorage,
-            Tz::Pacific__Honolulu,
-            Tz::America__Sao_Paulo,
-            Tz::America__Argentina__Buenos_Aires,
-            Tz::America__Santiago,
-            Tz::America__Mexico_City,
-            Tz::America__Bogota,
-            Tz::America__Lima,
-            Tz::America__Montevideo,
-            Tz::America__Caracas,
-            Tz::Europe__London,
-            Tz::Europe__Paris,
-            Tz::Europe__Berlin,
-            Tz::Asia__Tokyo,
-            Tz::Asia__Shanghai,
-        ];
-        let ts = 1_711_843_200i64 * MICROS_PER_SEC;
-        // Fill first 16 zones
-        for tz in &zones[..16] {
-            let _ = offset_span_at(tz, ts);
-        }
-        // Now zones[0] is at slot 0; pair it with zones[16..20] which are not cached yet!
-        for tz2 in &zones[16..] {
-            with_offset_lookup_pair(&zones[0], tz2, |l1, l2| {
-                assert_eq!(
-                    l1.offset_at(ts),
-                    offset_seconds_at(&zones[0], ts / MICROS_PER_SEC).unwrap()
-                );
-                assert_eq!(
-                    l2.offset_at(ts),
-                    offset_seconds_at(tz2, ts / MICROS_PER_SEC).unwrap()
-                );
-            });
         }
     }
 }

@@ -28,19 +28,14 @@ pub struct DataSourceWithMeta<T> {
     // Currently, the concrete type behind the PartInfoPtr is FusePartInfo.
     pub meta: Vec<PartInfoPtr>,
     pub data: Vec<T>,
-    /// Optional wave-concurrency permit held through Parquet decoding until
-    /// downstream consumes the block.
+    /// Progressive `LIMIT` permit, held until downstream consumes the decoded block.
     pub permit: Option<ProgressiveLimitPermit>,
 }
 
 impl<T> DataSourceWithMeta<T>
 where DataSourceWithMeta<T>: BlockMetaInfo
 {
-    pub fn create(part: Vec<PartInfoPtr>, data: Vec<T>) -> BlockMetaInfoPtr {
-        Self::create_with_permit(part, data, None)
-    }
-
-    pub fn create_with_permit(
+    pub fn create(
         part: Vec<PartInfoPtr>,
         data: Vec<T>,
         permit: Option<ProgressiveLimitPermit>,
