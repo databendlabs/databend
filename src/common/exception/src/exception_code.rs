@@ -17,21 +17,26 @@
 use crate::ErrorCode;
 use crate::exception_backtrace::capture;
 
+const DEFAULT_SQL_STATE: &str = "XX000";
+
 macro_rules! build_exceptions {
-    ($($(#[$meta:meta])* $body:ident($code:literal, $sql_state:literal)),*$(,)*) => {
+    (@sql_state) => { DEFAULT_SQL_STATE };
+    (@sql_state $sql_state:literal) => { $sql_state };
+
+    ($($(#[$meta:meta])* $body:ident($code:literal $(, $sql_state:literal)?)),*$(,)*) => {
         impl<C> ErrorCode<C> {
-            /// SQLSTATE for this error code, or `XX000` for an unknown code.
+            /// SQLSTATE for this error code. Defaults to `XX000` when unspecified or unknown.
             pub fn sql_state(&self) -> &'static str {
                 #[deny(unreachable_patterns)]
                 match self.code() {
-                    $($code => $sql_state,)*
-                    _ => "XX000",
+                    $($code => build_exceptions!(@sql_state $($sql_state)?),)*
+                    _ => DEFAULT_SQL_STATE,
                 }
             }
         }
 
         #[cfg(test)]
-        const ERROR_STATES: &[(u16, &str)] = &[$(($code, $sql_state)),*];
+        const ERROR_STATES: &[(u16, &str)] = &[$(($code, build_exceptions!(@sql_state $($sql_state)?))),*];
 
         impl ErrorCode {
             $(
@@ -62,7 +67,7 @@ macro_rules! build_exceptions {
 }
 
 build_exceptions! {
-    // SQLSTATEs use the closest class unless a specific subclass is needed.
+    // Omitting a SQLSTATE uses XX000. Otherwise use the closest class unless a subclass is needed.
     // In particular, query-stop codes do not by themselves prove that a write did not commit.
     // Keep the broad intervention class for those cases.
 
@@ -70,7 +75,7 @@ build_exceptions! {
     /// Success code
     Ok(0, "00000"),
     /// Internal system error
-    Internal(1001, "XX000"),
+    Internal(1001),
     /// Feature not implemented
     Unimplemented(1002, "0A000"),
 
@@ -126,7 +131,7 @@ build_exceptions! {
     /// Bad data array length
     BadDataArrayLength(1018, "22000"),
     /// Empty data from server
-    EmptyDataFromServer(1030, "XX000"),
+    EmptyDataFromServer(1030),
     /// Column data type mismatch
     UnmatchColumnDataType(1114, "22000"),
 
@@ -178,19 +183,19 @@ build_exceptions! {
 
     // Internal System Errors [1000-1100, 1104, 1122-1123]
     /// Failed to initialize Prometheus
-    InitPrometheusFailure(1047, "XX000"),
+    InitPrometheusFailure(1047),
     /// Numeric overflow
     Overflow(1049, "22003"),
     /// Panic was caught during unwind
-    UnwindError(1104, "XX000"),
+    UnwindError(1104),
     /// Operation timed out
     Timeout(1122, "57000"),
     /// Data is outdated
     Outdated(1123, "55000"),
     /// Unknown exception
-    UnknownException(1067, "XX000"),
+    UnknownException(1067),
     /// Tokio runtime error
-    TokioError(1068, "XX000"),
+    TokioError(1068),
 
     // Permission and Security Errors [1052, 1061-1063, 1066, 2506]
     /// TLS configuration failure
@@ -244,7 +249,7 @@ build_exceptions! {
     /// File format already exists
     FileFormatAlreadyExists(2509, "42000"),
     /// Jiff error
-    JiffError(2513, "XX000"),
+    JiffError(2513),
 
     // Cluster and Resource Management Errors [1035, 1045, 1082, 1101, 2401-2411]
     /// Cluster node not found
@@ -252,13 +257,13 @@ build_exceptions! {
     /// Cannot listen on port
     CannotListenerPort(1045, "58000"),
     /// Unknown fragment exchange
-    UnknownFragmentExchange(1082, "XX000"),
+    UnknownFragmentExchange(1082),
     /// Tenant is empty
-    TenantIsEmpty(1101, "XX000"),
+    TenantIsEmpty(1101),
     /// Cluster unknown node
     ClusterUnknownNode(2401, "58000"),
     /// Cluster node already exists
-    ClusterNodeAlreadyExists(2402, "XX000"),
+    ClusterNodeAlreadyExists(2402),
     /// Invalid warehouse
     InvalidWarehouse(2403, "55000"),
     /// No resources available
@@ -282,9 +287,9 @@ build_exceptions! {
     /// Index out of bounds
     IndexOutOfBounds(1102, "22000"),
     /// Layout error
-    LayoutError(1103, "XX000"),
+    LayoutError(1103),
     /// Table info error
-    TableInfoError(1106, "XX000"),
+    TableInfoError(1106),
     /// Read table data error
     ReadTableDataError(1107, "58000"),
     /// Add column exists error
@@ -308,7 +313,7 @@ build_exceptions! {
     /// Unmatch mask policy return type
     UnmatchMaskPolicyReturnType(1121, "22000"),
     /// Empty share endpoint config
-    EmptyShareEndpointConfig(1130, "XX000"),
+    EmptyShareEndpointConfig(1130),
     /// Unknown row policy
     UnknownRowAccessPolicy(1131, "42704"),
     /// Alter Table error
@@ -328,9 +333,9 @@ build_exceptions! {
     /// Unknown sequence
     UnknownSequence(1126, "42704"),
     /// Sequence error
-    SequenceError(3101, "XX000"),
+    SequenceError(3101),
     /// AutoIncrement error
-    AutoIncrementError(3102, "XX000"),
+    AutoIncrementError(3102),
 
     // Virtual Column Errors [1128-1129]
     /// Virtual column ID out of bound
@@ -364,13 +369,13 @@ build_exceptions! {
 
     // License Errors [1401-1404]
     /// License key parse error
-    LicenseKeyParseError(1401, "XX000"),
+    LicenseKeyParseError(1401),
     /// License key is invalid
-    LicenseKeyInvalid(1402, "XX000"),
+    LicenseKeyInvalid(1402),
     /// Enterprise feature not enabled
     EnterpriseFeatureNotEnable(1403, "0A000"),
     /// License key expired
-    LicenseKeyExpired(1404, "XX000"),
+    LicenseKeyExpired(1404),
 
     // Index Errors [1503, 1601-1603, 2720-2726]
     /// Column referenced by index
@@ -380,7 +385,7 @@ build_exceptions! {
     /// Unsupported index
     UnsupportedIndex(1601, "0A000"),
     /// Refresh index error
-    RefreshIndexError(1602, "XX000"),
+    RefreshIndexError(1602),
     /// Index option invalid
     IndexOptionInvalid(1603, "42000"),
     /// Create index with drop time
@@ -422,7 +427,7 @@ build_exceptions! {
 
     // UDF and Extension Errors [1810, 2601-2607]
     /// UDF runtime error
-    UDFRuntimeError(1810, "XX000"),
+    UDFRuntimeError(1810),
     /// Illegal UDF format
     IllegalUDFFormat(2601, "42000"),
     /// Unknown UDF
@@ -620,7 +625,7 @@ build_exceptions! {
     /// Script semantic error
     ScriptSemanticError(3128, "42000"),
     /// Script execution error
-    ScriptExecutionError(3129, "XX000"),
+    ScriptExecutionError(3129),
     /// Unknown procedure
     UnknownProcedure(3130, "42883"),
     /// Procedure already exists
@@ -717,7 +722,7 @@ build_exceptions! {
     /// routed to a node other than the one holding the state
     SessionLost(5111, "08000"),
     /// Unexpected session state, maybe bug of client or server
-    InvalidSessionState(5112, "XX000"),
+    InvalidSessionState(5112),
     /// The node the session is pinned to (X-DATABEND-STICKY-NODE) is no longer
     /// in the cluster, so its session state (temp tables, transaction) is gone
     /// for sure. Clients should drop the sticky state and reconnect.
@@ -770,6 +775,11 @@ mod tests {
             );
             assert_eq!(state == "00000", code == ErrorCode::OK);
         }
+    }
+
+    #[test]
+    fn test_default_sqlstate() {
+        assert_eq!(ErrorCode::Internal("").sql_state(), "XX000");
     }
 
     #[test]
