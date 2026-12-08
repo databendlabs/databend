@@ -705,44 +705,70 @@ fn register_month_based_arith_function(
     );
 }
 
-fn register_day_based_arith_function(
+fn scaled_delta_range(rhs: &SimpleDomain<i64>, multiplier: i64) -> (i128, i128) {
+    let a = i128::from(rhs.min.saturating_mul(multiplier));
+    let b = i128::from(rhs.max.saturating_mul(multiplier));
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn register_day_based_arith_function<const DAY_MULTIPLIER: i64>(
     registry: &mut FunctionRegistry,
     name: &'static str,
-    day_multiplier: i64,
 ) {
     registry.register_2_arg::<DateType, Int64Type, DateType, _>(
         name,
-        |_, _, _| FunctionDomain::Full,
-        move |date, delta, _| EvalDaysImpl::eval_date(date, delta.saturating_mul(day_multiplier)),
+        |_, lhs, rhs| {
+            let (d_min, d_max) = scaled_delta_range(rhs, DAY_MULTIPLIER);
+            date_arithmetic_domain(i128::from(lhs.min) + d_min, i128::from(lhs.max) + d_max)
+        },
+        |date, delta, _| EvalDaysImpl::eval_date(date, delta.saturating_mul(DAY_MULTIPLIER)),
     );
     registry.register_2_arg::<TimestampType, Int64Type, TimestampType, _>(
         name,
-        |_, _, _| FunctionDomain::Full,
-        move |timestamp, delta, _| {
-            EvalDaysImpl::eval_timestamp(timestamp, delta.saturating_mul(day_multiplier))
+        |_, lhs, rhs| {
+            let (d_min, d_max) = scaled_delta_range(rhs, DAY_MULTIPLIER);
+            let step = i128::from(MICROSECS_PER_DAY);
+            timestamp_arithmetic_domain(
+                i128::from(lhs.min) + d_min * step,
+                i128::from(lhs.max) + d_max * step,
+            )
+        },
+        |timestamp, delta, _| {
+            EvalDaysImpl::eval_timestamp(timestamp, delta.saturating_mul(DAY_MULTIPLIER))
         },
     );
 }
 
-fn register_time_arith_function(
+fn register_time_arith_function<const DELTA_SIGN: i64, const FACTOR: i64>(
     registry: &mut FunctionRegistry,
     name: &'static str,
-    delta_sign: i64,
-    factor: i64,
 ) {
     registry.register_2_arg::<DateType, Int64Type, TimestampType, _>(
         name,
-        |_, _, _| FunctionDomain::Full,
-        move |date, delta, _| {
+        |_, lhs, rhs| {
+            let (d_min, d_max) = scaled_delta_range(rhs, DELTA_SIGN);
+            let step = i128::from(FACTOR) * i128::from(MICROS_PER_SEC);
+            let lhs_min = i128::from(lhs.min) * i128::from(MICROSECS_PER_DAY);
+            let lhs_max = i128::from(lhs.max) * i128::from(MICROSECS_PER_DAY);
+            timestamp_arithmetic_domain(lhs_min + d_min * step, lhs_max + d_max * step)
+        },
+        |date, delta, _| {
             let timestamp = date as i64 * MICROSECS_PER_DAY;
-            EvalTimesImpl::eval_timestamp(timestamp, delta.saturating_mul(delta_sign), factor)
+            EvalTimesImpl::eval_timestamp(timestamp, delta.saturating_mul(DELTA_SIGN), FACTOR)
         },
     );
     registry.register_2_arg::<TimestampType, Int64Type, TimestampType, _>(
         name,
-        |_, _, _| FunctionDomain::Full,
-        move |timestamp, delta, _| {
-            EvalTimesImpl::eval_timestamp(timestamp, delta.saturating_mul(delta_sign), factor)
+        |_, lhs, rhs| {
+            let (d_min, d_max) = scaled_delta_range(rhs, DELTA_SIGN);
+            let step = i128::from(FACTOR) * i128::from(MICROS_PER_SEC);
+            timestamp_arithmetic_domain(
+                i128::from(lhs.min) + d_min * step,
+                i128::from(lhs.max) + d_max * step,
+            )
+        },
+        |timestamp, delta, _| {
+            EvalTimesImpl::eval_timestamp(timestamp, delta.saturating_mul(DELTA_SIGN), FACTOR)
         },
     );
 }
@@ -754,11 +780,11 @@ fn register_add_functions(registry: &mut FunctionRegistry) {
     // For both ADD_MONTHS and DATEADD, if the result month has fewer days than the original day, the result day of the month is the last day of the result month.
     // For ADD_MONTHS only, if the original day is the last day of the month, the result day of month will be the last day of the result month.
     register_month_based_arith_function(registry, "add_months", 1, true);
-    register_day_based_arith_function(registry, "add_days", 1);
-    register_day_based_arith_function(registry, "add_weeks", 7);
-    register_time_arith_function(registry, "add_hours", 1, FACTOR_HOUR);
-    register_time_arith_function(registry, "add_minutes", 1, FACTOR_MINUTE);
-    register_time_arith_function(registry, "add_seconds", 1, FACTOR_SECOND);
+    register_day_based_arith_function::<1>(registry, "add_days");
+    register_day_based_arith_function::<7>(registry, "add_weeks");
+    register_time_arith_function::<1, FACTOR_HOUR>(registry, "add_hours");
+    register_time_arith_function::<1, FACTOR_MINUTE>(registry, "add_minutes");
+    register_time_arith_function::<1, FACTOR_SECOND>(registry, "add_seconds");
 }
 
 fn register_sub_functions(registry: &mut FunctionRegistry) {
@@ -766,11 +792,11 @@ fn register_sub_functions(registry: &mut FunctionRegistry) {
     register_month_based_arith_function(registry, "subtract_quarters", -3, false);
     register_month_based_arith_function(registry, "date_subtract_months", -1, false);
     register_month_based_arith_function(registry, "subtract_months", -1, true);
-    register_day_based_arith_function(registry, "subtract_days", -1);
-    register_day_based_arith_function(registry, "subtract_weeks", -7);
-    register_time_arith_function(registry, "subtract_hours", -1, FACTOR_HOUR);
-    register_time_arith_function(registry, "subtract_minutes", -1, FACTOR_MINUTE);
-    register_time_arith_function(registry, "subtract_seconds", -1, FACTOR_SECOND);
+    register_day_based_arith_function::<-1>(registry, "subtract_days");
+    register_day_based_arith_function::<-7>(registry, "subtract_weeks");
+    register_time_arith_function::<-1, FACTOR_HOUR>(registry, "subtract_hours");
+    register_time_arith_function::<-1, FACTOR_MINUTE>(registry, "subtract_minutes");
+    register_time_arith_function::<-1, FACTOR_SECOND>(registry, "subtract_seconds");
 }
 
 fn register_diff_functions(registry: &mut FunctionRegistry) {

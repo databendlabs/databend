@@ -29,6 +29,7 @@ use chrono::format::StrftimeItems;
 use chrono::format::parse_and_remainder;
 use chrono_tz::Tz;
 use databend_common_base::runtime::catch_unwind;
+use databend_common_column::buffer::Buffer;
 use databend_common_column::types::timestamp_tz;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::Column;
@@ -83,6 +84,7 @@ use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_timezone::components_from_timestamp;
 use databend_common_timezone::fast_utc_from_local;
+use databend_common_timezone::offset_seconds_at;
 use databend_common_timezone::wall_clock_is_monotonic;
 use dtparse::parse;
 use num_traits::AsPrimitive;
@@ -90,6 +92,7 @@ use num_traits::AsPrimitive;
 use crate::date_arithmetic::timestamp_tz_components_via_lut;
 use crate::date_conversion::calc_date_to_timestamp;
 use crate::date_format::pg_format_to_strftime;
+use crate::fixed_offset::FixedOffset;
 use crate::fixed_offset::local_dates;
 use crate::interval::civil_date_to_days;
 use crate::timezone_arg::register_timestamp_with_timezone;
@@ -255,46 +258,192 @@ fn timestamp_tz_domain_to_timestamp_domain(
     })
 }
 
+/// Safe upper bound on `|offset_seconds|` for every IANA timezone in `chrono_tz`
+/// (real-world IANA offsets lie within `[-12h, +14h]`; `18h` leaves generous margin).
+const MAX_IANA_TZ_OFFSET_MICROS: i64 = 18 * 3600 * MICROS_PER_SEC;
+
+#[inline]
+fn tz_offset_seconds(tz: &Tz, ts_micros: i64) -> i32 {
+    offset_seconds_at(tz, ts_micros.div_euclid(MICROS_PER_SEC))
+        .unwrap_or_else(|| components_from_timestamp(ts_micros, tz).offset_seconds)
+}
+
+#[inline]
+fn shift_timestamp_checked(ts_micros: i64, delta_micros: i64) -> Option<i64> {
+    ts_micros
+        .checked_add(delta_micros)
+        .filter(|result| (TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(result))
+}
+
+fn convert_timezone_domain(
+    func_ctx: &FunctionContext,
+    target_tz_domain: &StringDomain,
+    src_domain: &SimpleDomain<i64>,
+) -> FunctionDomain<TimestampType> {
+    // Only narrow when `target_tz` is a known valid singleton timezone string;
+    // otherwise an invalid timezone string may throw at runtime.
+    let Some(max_tz) = &target_tz_domain.max else {
+        return FunctionDomain::MayThrow;
+    };
+    if target_tz_domain.min != *max_tz {
+        return FunctionDomain::MayThrow;
+    }
+    let Ok(target_tz) = target_tz_domain.min.parse::<Tz>() else {
+        return FunctionDomain::MayThrow;
+    };
+
+    let source_tz = &func_ctx.tz;
+    let src_fixed = wall_clock_is_monotonic(source_tz, src_domain.min, src_domain.max)
+        .then(|| offset_seconds_at(source_tz, src_domain.min.div_euclid(MICROS_PER_SEC)))
+        .flatten();
+    let tgt_fixed = wall_clock_is_monotonic(&target_tz, src_domain.min, src_domain.max)
+        .then(|| offset_seconds_at(&target_tz, src_domain.min.div_euclid(MICROS_PER_SEC)))
+        .flatten();
+
+    let (min_delta, max_delta) = match (src_fixed, tgt_fixed) {
+        (Some(src_off), Some(tgt_off)) => {
+            let delta = (tgt_off - src_off) as i64 * MICROS_PER_SEC;
+            (delta, delta)
+        }
+        (Some(src_off), None) => {
+            let src_micros = src_off as i64 * MICROS_PER_SEC;
+            (
+                -MAX_IANA_TZ_OFFSET_MICROS - src_micros,
+                MAX_IANA_TZ_OFFSET_MICROS - src_micros,
+            )
+        }
+        (None, Some(tgt_off)) => {
+            let tgt_micros = tgt_off as i64 * MICROS_PER_SEC;
+            (
+                tgt_micros - MAX_IANA_TZ_OFFSET_MICROS,
+                tgt_micros + MAX_IANA_TZ_OFFSET_MICROS,
+            )
+        }
+        (None, None) => (
+            -2 * MAX_IANA_TZ_OFFSET_MICROS,
+            2 * MAX_IANA_TZ_OFFSET_MICROS,
+        ),
+    };
+
+    match (
+        shift_timestamp_checked(src_domain.min, min_delta),
+        shift_timestamp_checked(src_domain.max, max_delta),
+    ) {
+        (Some(min), Some(max)) => FunctionDomain::Domain(SimpleDomain { min, max }),
+        _ => FunctionDomain::MayThrow,
+    }
+}
+
+fn eval_convert_timezone_scalar_tz_column(
+    target_tz_str: &str,
+    ts_col: &Buffer<i64>,
+    ctx: &mut EvalContext,
+) -> Option<Value<TimestampType>> {
+    // Preserve `PartialEvalPolicy::SkipInactiveRows`: never error when no row is active.
+    let has_inactive = ctx.validity.as_ref().is_some_and(|v| v.null_count() > 0);
+    if ts_col.is_empty()
+        || ctx
+            .validity
+            .as_ref()
+            .is_some_and(|v| v.null_count() == ts_col.len())
+    {
+        return Some(Value::Column(Buffer::from(vec![0i64; ts_col.len()])));
+    }
+
+    let Ok(target_tz) = target_tz_str.parse::<Tz>() else {
+        // Fall back to the generic per-row path to emit identical per-row errors.
+        return None;
+    };
+
+    let source_tz = ctx.func_ctx.tz;
+    // Fast path: when both source and target timezones have constant UTC offsets
+    // across all active timestamps and neither extreme overflows, shifting every
+    // row is a single auto-vectorized integer add.
+    {
+        let active = has_inactive.then(|| ctx.validity.as_ref().unwrap());
+        if let (Some(src_offset), Some(tgt_offset)) = (
+            FixedOffset::of(ts_col, active, &source_tz, 0),
+            FixedOffset::of(ts_col, active, &target_tz, 0),
+        ) {
+            let delta = tgt_offset.micros - src_offset.micros;
+            if shift_timestamp_checked(src_offset.min, delta).is_some()
+                && shift_timestamp_checked(src_offset.max, delta).is_some()
+            {
+                return Some(Value::Column(
+                    ts_col.iter().map(|&ts| ts.wrapping_add(delta)).collect(),
+                ));
+            }
+        }
+    }
+
+    // DST-crossing or near-boundary path: still parse `target_tz` only once.
+    let mut output = Vec::with_capacity(ts_col.len());
+    for (idx, &src_timestamp) in ts_col.iter().enumerate() {
+        if has_inactive && ctx.validity.as_ref().is_some_and(|v| !v.get_bit(idx)) {
+            output.push(0);
+            continue;
+        }
+        let delta = (tz_offset_seconds(&target_tz, src_timestamp)
+            - tz_offset_seconds(&source_tz, src_timestamp)) as i64
+            * MICROS_PER_SEC;
+        match shift_timestamp_checked(src_timestamp, delta) {
+            Some(result) => output.push(result),
+            None => {
+                output.push(0);
+                ctx.set_error(
+                    idx,
+                    "Invalid date: converted timestamp is out of range".to_string(),
+                );
+            }
+        }
+    }
+    Some(Value::Column(output.into()))
+}
+
 fn register_convert_timezone(registry: &mut FunctionRegistry) {
     // 2 arguments function [target_timezone, src_timestamp]
+    let fallback = try_vectorize_with_builder_2_arg_with_policy::<
+        StringType,
+        TimestampType,
+        TimestampType,
+        _,
+    >(
+        PartialEvalPolicy::SkipInactiveRows,
+        |target_tz, src_timestamp, output, ctx| {
+            let source_tz = &ctx.func_ctx.tz;
+            let t_tz = match target_tz.parse::<Tz>() {
+                Ok(tz) => tz,
+                Err(e) => {
+                    output.push(0);
+                    return Err(format!("cannot parse target `timezone`. {}", e));
+                }
+            };
+
+            let delta = (tz_offset_seconds(&t_tz, src_timestamp)
+                - tz_offset_seconds(source_tz, src_timestamp)) as i64
+                * MICROS_PER_SEC;
+            match shift_timestamp_checked(src_timestamp, delta) {
+                Some(result) => output.push(result),
+                None => {
+                    output.push(0);
+                    return Err("Invalid date: converted timestamp is out of range".to_string());
+                }
+            }
+            Ok(())
+        },
+    );
+
     registry.register_passthrough_nullable_2_arg::<StringType, TimestampType, TimestampType, _, _>(
         "convert_timezone",
-        |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<StringType, TimestampType, TimestampType, _>(
-            PartialEvalPolicy::SkipInactiveRows,
-            |target_tz, src_timestamp, output, ctx| {
-                let source_tz = &ctx.func_ctx.tz;
-                let t_tz = match target_tz.parse::<Tz>() {
-                    Ok(tz) => tz,
-                    Err(e) => {
-                        output.push(0);
-                        return Err(format!("cannot parse target `timezone`. {}", e));
-                    }
-                };
-
-                let source_components = components_from_timestamp(src_timestamp, source_tz);
-                let target_components = components_from_timestamp(src_timestamp, &t_tz);
-                let src_dst_from_utc = source_components.offset_seconds;
-                let target_dst_from_utc = target_components.offset_seconds;
-
-                // `convert_timezone` returns the target wall clock reinterpreted in
-                // the session zone, so shift the instant by the offset difference.
-                let instant_micros = src_timestamp;
-                let offset_as_micros_sec = (target_dst_from_utc - src_dst_from_utc) as i64;
-                let result = offset_as_micros_sec
-                    .checked_mul(MICROS_PER_SEC)
-                    .and_then(|offset| instant_micros.checked_add(offset))
-                    .filter(|result| (TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(result));
-                match result {
-                    Some(result) => output.push(result),
-                    None => {
-                        output.push(0);
-                        return Err("Invalid date: converted timestamp is out of range".to_string());
-                    }
+        convert_timezone_domain,
+        move |target_tz, src_timestamp, ctx| {
+            if let (Value::Scalar(tz_str), Value::Column(ts_col)) = (&target_tz, &src_timestamp) {
+                if let Some(result) = eval_convert_timezone_scalar_tz_column(tz_str, ts_col, ctx) {
+                    return result;
                 }
-                Ok(())
-            },
-        ),
+            }
+            fallback(target_tz, src_timestamp, ctx)
+        },
     );
 }
 
@@ -1628,5 +1777,301 @@ fn timestamp_tz_from_parts_fn(
             ts_values[0],
             offset_values[0],
         ))),
+    }
+}
+
+#[cfg(test)]
+mod convert_timezone_and_arith_tests {
+    use chrono_tz::TZ_VARIANTS;
+    use chrono_tz::Tz;
+    use databend_common_expression::Domain;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::FunctionDomain;
+    use databend_common_expression::FunctionRegistry;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::types::number::SimpleDomain;
+    use databend_common_expression::types::string::StringDomain;
+    use databend_common_expression::types::timestamp::MICROS_PER_SEC;
+    use databend_common_expression::types::timestamp::TIMESTAMP_MAX;
+    use databend_common_expression::types::timestamp::TIMESTAMP_MIN;
+    use databend_common_timezone::offset_seconds_at;
+
+    use super::MAX_IANA_TZ_OFFSET_MICROS;
+    use super::convert_timezone_domain;
+
+    #[test]
+    fn test_all_iana_timezones_within_domain_offset_bound() {
+        let max_secs = (MAX_IANA_TZ_OFFSET_MICROS / MICROS_PER_SEC) as i32;
+        // Sample across winter/summer and historical dates from 1900 to 2099.
+        let sample_secs = [
+            -2_208_988_800i64, // 1900-01-01
+            0,                 // 1970-01-01
+            15_724_800,        // 1970-07-02
+            1_704_067_200,     // 2024-01-01
+            1_719_792_000,     // 2024-07-01
+            4_070_908_800,     // 2099-01-01
+        ];
+        for tz in TZ_VARIANTS {
+            for &sec in &sample_secs {
+                if let Some(off) = offset_seconds_at(&tz, sec) {
+                    assert!(
+                        off.abs() <= max_secs,
+                        "timezone {tz} offset {off}s exceeds +/-{max_secs}s"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_convert_timezone_domain_exact_dst_and_errors() {
+        let utc_ctx = FunctionContext {
+            tz: Tz::UTC,
+            ..Default::default()
+        };
+        let sp_dom = StringDomain {
+            min: "America/Sao_Paulo".to_string(),
+            max: Some("America/Sao_Paulo".to_string()),
+        };
+        // 2026-02-01..2026-02-28 UTC: Brazil has no DST, exact -3h shift.
+        let min_ts = 1_769_904_000i64 * MICROS_PER_SEC;
+        let max_ts = 1_772_236_800i64 * MICROS_PER_SEC;
+        let dom = convert_timezone_domain(&utc_ctx, &sp_dom, &SimpleDomain {
+            min: min_ts,
+            max: max_ts,
+        });
+        assert_eq!(
+            dom,
+            FunctionDomain::Domain(SimpleDomain {
+                min: min_ts - 3 * 3600 * MICROS_PER_SEC,
+                max: max_ts - 3 * 3600 * MICROS_PER_SEC,
+            })
+        );
+
+        // Across US DST transition (2025-01-01..2025-07-01): safe widened bound.
+        let ny_dom = StringDomain {
+            min: "America/New_York".to_string(),
+            max: Some("America/New_York".to_string()),
+        };
+        let jan = 1_735_689_600i64 * MICROS_PER_SEC;
+        let jul = 1_751_328_000i64 * MICROS_PER_SEC;
+        let dom_dst =
+            convert_timezone_domain(&utc_ctx, &ny_dom, &SimpleDomain { min: jan, max: jul });
+        match dom_dst {
+            FunctionDomain::Domain(d) => {
+                // Must cover both EST (-5h) and EDT (-4h).
+                assert!(d.min <= jan - 5 * 3600 * MICROS_PER_SEC);
+                assert!(d.max >= jul - 4 * 3600 * MICROS_PER_SEC);
+                assert!(d.max - d.min <= (jul - jan) + 2 * MAX_IANA_TZ_OFFSET_MICROS);
+            }
+            other => panic!("expected safe domain across DST, got {other:?}"),
+        }
+
+        // Invalid timezone must stay MayThrow.
+        let bad_dom = StringDomain {
+            min: "Not/A_Timezone".to_string(),
+            max: Some("Not/A_Timezone".to_string()),
+        };
+        assert_eq!(
+            convert_timezone_domain(&utc_ctx, &bad_dom, &SimpleDomain {
+                min: min_ts,
+                max: max_ts,
+            }),
+            FunctionDomain::MayThrow
+        );
+
+        // Non-constant timezone string must stay MayThrow.
+        let wide_tz = StringDomain {
+            min: "America/New_York".to_string(),
+            max: Some("UTC".to_string()),
+        };
+        assert_eq!(
+            convert_timezone_domain(&utc_ctx, &wide_tz, &SimpleDomain {
+                min: min_ts,
+                max: max_ts,
+            }),
+            FunctionDomain::MayThrow
+        );
+
+        // Overflow near TIMESTAMP_MIN must stay MayThrow.
+        assert_eq!(
+            convert_timezone_domain(&utc_ctx, &sp_dom, &SimpleDomain {
+                min: TIMESTAMP_MIN,
+                max: TIMESTAMP_MIN + 1000,
+            }),
+            FunctionDomain::MayThrow
+        );
+        // Overflow near TIMESTAMP_MAX with positive offset must stay MayThrow.
+        let tokyo_dom = StringDomain {
+            min: "Asia/Tokyo".to_string(),
+            max: Some("Asia/Tokyo".to_string()),
+        };
+        assert_eq!(
+            convert_timezone_domain(&utc_ctx, &tokyo_dom, &SimpleDomain {
+                min: TIMESTAMP_MAX - 1000,
+                max: TIMESTAMP_MAX,
+            }),
+            FunctionDomain::MayThrow
+        );
+    }
+
+    fn col_expr(
+        id: usize,
+        ty: databend_common_expression::types::DataType,
+    ) -> databend_common_expression::Expr<usize> {
+        databend_common_expression::Expr::ColumnRef(databend_common_expression::ColumnRef {
+            span: None,
+            id,
+            data_type: ty,
+            display_name: format!("c{id}"),
+        })
+    }
+
+    #[test]
+    fn test_day_and_time_arithmetic_domains() {
+        use std::collections::HashMap;
+
+        use databend_common_expression::ConstantFolder;
+        use databend_common_expression::types::DataType;
+        use databend_common_expression::types::NumberDataType;
+        use databend_common_expression::types::number::NumberDomain;
+
+        let mut registry = FunctionRegistry::empty();
+        crate::date_arithmetic::register(&mut registry);
+        let ctx = FunctionContext::default();
+
+        // add_days(Date, Int64)
+        let expr = databend_common_expression::type_check::check_function(
+            None,
+            "add_days",
+            &[],
+            vec![
+                col_expr(0, DataType::Date),
+                col_expr(1, DataType::Number(NumberDataType::Int64)),
+            ],
+            &registry,
+        )
+        .unwrap();
+        let mut domains = HashMap::new();
+        domains.insert(0usize, Domain::Date(SimpleDomain { min: 100, max: 200 }));
+        domains.insert(
+            1usize,
+            Domain::Number(NumberDomain::Int64(SimpleDomain { min: -3, max: 5 })),
+        );
+        let (_, dom) = ConstantFolder::fold_with_domain(
+            std::borrow::Cow::Borrowed(&expr),
+            &domains,
+            &ctx,
+            &registry,
+        );
+        assert_eq!(dom, Some(Domain::Date(SimpleDomain { min: 97, max: 205 })));
+
+        // subtract_hours(Timestamp, Int64)
+        let expr = databend_common_expression::type_check::check_function(
+            None,
+            "subtract_hours",
+            &[],
+            vec![
+                col_expr(0, DataType::Timestamp),
+                col_expr(1, DataType::Number(NumberDataType::Int64)),
+            ],
+            &registry,
+        )
+        .unwrap();
+        let hour = 3600 * MICROS_PER_SEC;
+        let mut domains = HashMap::new();
+        domains.insert(
+            0usize,
+            Domain::Timestamp(SimpleDomain {
+                min: 10 * hour,
+                max: 20 * hour,
+            }),
+        );
+        domains.insert(
+            1usize,
+            Domain::Number(NumberDomain::Int64(SimpleDomain { min: 3, max: 3 })),
+        );
+        let (_, dom) = ConstantFolder::fold_with_domain(
+            std::borrow::Cow::Borrowed(&expr),
+            &domains,
+            &ctx,
+            &registry,
+        );
+        assert_eq!(
+            dom,
+            Some(Domain::Timestamp(SimpleDomain {
+                min: 7 * hour,
+                max: 17 * hour,
+            }))
+        );
+    }
+
+    #[test]
+    fn test_convert_timezone_vectorized_matches_dst_and_fixed() {
+        use databend_common_expression::BlockEntry;
+        use databend_common_expression::Constant;
+        use databend_common_expression::DataBlock;
+        use databend_common_expression::Evaluator;
+        use databend_common_expression::Expr;
+        use databend_common_expression::types::DataType;
+
+        let mut registry = FunctionRegistry::empty();
+        super::register(&mut registry);
+        let ctx = FunctionContext {
+            tz: Tz::UTC,
+            ..Default::default()
+        };
+
+        let make_expr = |tz: &str| {
+            databend_common_expression::type_check::check_function(
+                None,
+                "convert_timezone",
+                &[],
+                vec![
+                    Expr::Constant(Constant {
+                        span: None,
+                        scalar: Scalar::String(tz.to_string()),
+                        data_type: DataType::String,
+                    }),
+                    col_expr(0, DataType::Timestamp),
+                ],
+                &registry,
+            )
+            .unwrap()
+        };
+
+        // Fixed offset column (America/Sao_Paulo = UTC-3)
+        let t0 = 1_769_904_000i64 * MICROS_PER_SEC;
+        let t1 = t0 + 86_400 * MICROS_PER_SEC;
+        let block = DataBlock::new(
+            vec![BlockEntry::Column(
+                databend_common_expression::Column::Timestamp(vec![t0, t1].into()),
+            )],
+            2,
+        );
+        let evaluator = Evaluator::new(&block, &ctx, &registry);
+        let val = evaluator.run(&make_expr("America/Sao_Paulo")).unwrap();
+        let out = val.into_column().unwrap().into_timestamp().unwrap();
+        assert_eq!(out.as_ref(), &[
+            t0 - 3 * 3600 * MICROS_PER_SEC,
+            t1 - 3 * 3600 * MICROS_PER_SEC
+        ]);
+
+        // DST-crossing column (America/New_York: Jan = UTC-5, Jul = UTC-4)
+        let jan = 1_735_689_600i64 * MICROS_PER_SEC;
+        let jul = 1_751_328_000i64 * MICROS_PER_SEC;
+        let block_dst = DataBlock::new(
+            vec![BlockEntry::Column(
+                databend_common_expression::Column::Timestamp(vec![jan, jul].into()),
+            )],
+            2,
+        );
+        let evaluator = Evaluator::new(&block_dst, &ctx, &registry);
+        let val = evaluator.run(&make_expr("America/New_York")).unwrap();
+        let out = val.into_column().unwrap().into_timestamp().unwrap();
+        assert_eq!(out.as_ref(), &[
+            jan - 5 * 3600 * MICROS_PER_SEC,
+            jul - 4 * 3600 * MICROS_PER_SEC
+        ]);
     }
 }
