@@ -729,26 +729,34 @@ pub(crate) fn get_min_max_stats(
     let mut mins = Vec::with_capacity(prepared_exprs.len());
     let mut maxs = Vec::with_capacity(prepared_exprs.len());
     for prepared_expr in prepared_exprs {
-        let input_domains = prepared_expr
-            .column_refs
-            .iter()
-            .map(|(index, ty, column_ids)| {
-                let stats = column_ids
-                    .iter()
-                    .filter_map(|column_id| col_stats.get(column_id))
-                    .collect();
-                let domain = statistics_to_domain(stats, ty, Some(row_count));
-                (*index, domain)
-            })
-            .collect();
+        let domain = if prepared_expr
+            .expr
+            .is_context_independent(&BUILTIN_FUNCTIONS)
+        {
+            let input_domains = prepared_expr
+                .column_refs
+                .iter()
+                .map(|(index, ty, column_ids)| {
+                    let stats = column_ids
+                        .iter()
+                        .filter_map(|column_id| col_stats.get(column_id))
+                        .collect();
+                    let domain = statistics_to_domain(stats, ty, Some(row_count));
+                    (*index, domain)
+                })
+                .collect();
 
-        let (_, domain_opt) = ConstantFolder::fold_with_domain(
-            Cow::Borrowed(&prepared_expr.expr),
-            &input_domains,
-            &func_ctx,
-            &BUILTIN_FUNCTIONS,
-        );
-        let domain = domain_opt.unwrap_or_else(|| Domain::full(&prepared_expr.data_type));
+            ConstantFolder::fold_with_domain(
+                Cow::Borrowed(&prepared_expr.expr),
+                &input_domains,
+                &func_ctx,
+                &BUILTIN_FUNCTIONS,
+            )
+            .1
+        } else {
+            None
+        }
+        .unwrap_or_else(|| Domain::full(&prepared_expr.data_type));
         let (mut min, mut max) = domain.to_minmax();
         if min.as_ref().cmp(&max.as_ref()) == Ordering::Greater {
             warn!("invalid cluster key expression range, fallback to full domain");
@@ -1027,6 +1035,74 @@ mod tests {
 
         assert_eq!(min, vec![int32_scalar(i32::MIN)]);
         assert_eq!(max, vec![int32_scalar(i32::MAX)]);
+    }
+
+    #[test]
+    fn test_get_min_max_stats_bounds_context_dependent_convert_timezone() {
+        use databend_common_expression::Column;
+        use databend_common_expression::Constant;
+        use databend_common_expression::Evaluator;
+        use databend_common_expression::type_check::check_function;
+        use databend_common_expression::types::timestamp::MICROS_PER_SEC;
+
+        let mut field = TableField::new("ts", TableDataType::Timestamp);
+        field.column_id = 0;
+        let schema = TableSchema::new(vec![field]);
+        let tz_const = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::String("UTC".into()),
+            data_type: DataType::String,
+        });
+        let ts_ref = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: DataType::Timestamp,
+            display_name: "ts".into(),
+        });
+        let expr = check_function(
+            None,
+            "convert_timezone",
+            &[],
+            vec![tz_const, ts_ref],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+
+        let (t0, t1) = (
+            1_769_904_000 * MICROS_PER_SEC,
+            (1_769_904_000 + 60) * MICROS_PER_SEC,
+        );
+        let ny_ctx = FunctionContext {
+            tz: "America/New_York".parse().unwrap(),
+            ..Default::default()
+        };
+        let block = DataBlock::new_from_columns(vec![Column::Timestamp(vec![t0, t1].into())]);
+        let written = Evaluator::new(&block, &ny_ctx, &BUILTIN_FUNCTIONS)
+            .run(&expr)
+            .unwrap()
+            .into_column()
+            .unwrap()
+            .into_timestamp()
+            .unwrap();
+
+        let col_stats = HashMap::from([(0u32, ColumnStatistics {
+            min: Scalar::Timestamp(t0),
+            max: Scalar::Timestamp(t1),
+            null_count: 0,
+            in_memory_size: 16,
+            distinct_of_values: Some(2),
+        })]);
+        let prepared = prepare_cluster_key_exprs(&[expr], &schema);
+        let (min, max) = get_min_max_stats(&prepared, &col_stats, 2, None, Some(0));
+        let (Scalar::Timestamp(lo), Scalar::Timestamp(hi)) = (&min[0], &max[0]) else {
+            panic!("expected timestamp bounds");
+        };
+        for &k in written.iter() {
+            assert!(
+                (*lo..=*hi).contains(&k),
+                "reconstructed [{lo}, {hi}] missed writer key {k}"
+            );
+        }
     }
 
     #[test]

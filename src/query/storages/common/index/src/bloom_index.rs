@@ -1645,8 +1645,13 @@ impl EqVisitor for RewriteVisitor<'_> {
         if result != FilterEvalResult::MustFalse {
             return Ok(ControlFlow::Continue(None));
         }
-        let new_col_name = format!("__bloom_column_{}_{}", col_name, self.new_col_id);
-        self.new_col_id += 1;
+        let new_col_name = loop {
+            let name = format!("__bloom_column_{}_{}", col_name, self.new_col_id);
+            self.new_col_id += 1;
+            if !self.domains.contains_key(&name) {
+                break name;
+            }
+        };
 
         let bool_domain = Domain::Boolean(BooleanDomain {
             has_false: true,
@@ -2212,6 +2217,48 @@ mod tests {
         };
         assert_eq!(eval(vec![11, 22, 33, 44]), FilterEvalResult::MustFalse);
         assert_eq!(eval(vec![11, 30, 33]), FilterEvalResult::Uncertain);
+
+        // Synthetic Bloom column name must not overwrite an existing user column in OR predicates.
+        let mut flag_field = TableField::new("__bloom_column_id_0", TableDataType::Boolean);
+        flag_field.column_id = 1;
+        let schema_or = Arc::new(TableSchema::new(vec![schema.field(0).clone(), flag_field]));
+        let miss = contains(
+            arr_c(Int64Type::from_data(vec![11, 22]), i64_ty.clone()),
+            col_ref.clone(),
+        );
+        let flag_ref = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "__bloom_column_id_0".into(),
+            data_type: DataType::Boolean,
+            display_name: "__bloom_column_id_0".into(),
+        });
+        let or_expr =
+            check_function(None, "or", &[], vec![miss, flag_ref], &BUILTIN_FUNCTIONS).unwrap();
+        let found_or =
+            BloomIndex::filter_index_field(&or_expr, schema_or.fields().clone(), vec![]).unwrap();
+        let eq_or: HashMap<_, _> = found_or
+            .bloom_scalars
+            .iter()
+            .map(|(_, s, ty)| {
+                (
+                    s.clone(),
+                    BloomIndex::calculate_scalar_digest(&ctx, s, ty).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            index
+                .apply(
+                    or_expr,
+                    &eq_or,
+                    &HashMap::new(),
+                    &[],
+                    &HashMap::new(),
+                    schema_or
+                )
+                .unwrap(),
+            FilterEvalResult::Uncertain
+        );
 
         // Whole-map needles must not probe value-only Map Bloom filters.
         let map_ty = DataType::Map(Box::new(DataType::Tuple(vec![
