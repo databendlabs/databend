@@ -1129,8 +1129,8 @@ impl QueryContext {
             .clone())
     }
 
-    pub(crate) fn get_row_fetch_io_semaphore(&self, max_threads: usize) -> Arc<Semaphore> {
-        self.shared.get_row_fetch_io_semaphore(max_threads)
+    pub(crate) fn get_row_fetch_io_semaphore(&self, max_io_requests: usize) -> Arc<Semaphore> {
+        self.shared.get_row_fetch_io_semaphore(max_io_requests)
     }
 
     /// Tries to spawn a new asynchronous task, returning a JoinHandle for it.

@@ -977,6 +977,8 @@ pub fn build_block_id_shuffle_exchange(
     }))
 }
 
+const MUTATION_ROW_FETCH_CACHE_POLICY: CachePolicy = CachePolicy::DEFAULT;
+
 fn build_mutation_row_fetch(
     plan: PhysicalPlan,
     metadata: MetadataRef,
@@ -1033,8 +1035,9 @@ fn build_mutation_row_fetch(
         cols_to_fetch,
         fetched_fields,
         need_wrap_nullable,
-        // Rows fetched to mutate them are not read again soon.
-        cache_policy: CachePolicy::READ_ONLY,
+        // Populate memory/disk caches so repeated flushes and subsequent CoW block rewrites
+        // reuse the same blocks without cold S3 re-reads (bounded by ctx.cache_policy()).
+        cache_policy: MUTATION_ROW_FETCH_CACHE_POLICY,
         enable_block_id_repartition: true,
         stat_info: None,
         meta: PhysicalPlanMeta::new("RowFetch"),
@@ -1332,5 +1335,12 @@ mod mutation_worker_tests {
             assert_eq!(pipeline.output_len(), worker_width);
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_mutation_row_fetch_uses_read_write_cache_policy() {
+        assert_eq!(MUTATION_ROW_FETCH_CACHE_POLICY, CachePolicy::DEFAULT);
+        assert!(MUTATION_ROW_FETCH_CACHE_POLICY.memory.writes());
+        assert!(MUTATION_ROW_FETCH_CACHE_POLICY.disk.writes());
     }
 }

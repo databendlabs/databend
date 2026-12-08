@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
@@ -34,6 +35,12 @@ pub trait Exchange: Send + Sync + 'static {
     const NAME: &'static str;
     const SKIP_EMPTY_DATA_BLOCK: bool = false;
     const STRATEGY: MultiwayStrategy = MultiwayStrategy::Random;
+    /// Maximum bytes buffered per stalled output lane before backpressuring input.
+    /// `0` keeps strict single-slot behavior (wait until every output drains).
+    const MAX_LANE_BUFFER_BYTES: usize = 0;
+    /// Maximum total buffered bytes across all output lanes of one `PartitionProcessor`.
+    /// `0` means no separate cross-lane cap beyond `MAX_LANE_BUFFER_BYTES`.
+    const MAX_TOTAL_BUFFER_BYTES: usize = 0;
 
     fn partition(&self, data_block: DataBlock, n: usize) -> Result<Vec<DataBlock>>;
 
@@ -164,13 +171,24 @@ impl Processor for ShuffleProcessor {
     }
 }
 
+/// Minimum bytes charged per queued block so tiny or empty-column blocks still
+/// count toward the bounded per-lane and total buffer caps.
+const MIN_BUFFERED_BLOCK_BYTES: usize = 4096;
+
+#[inline]
+fn buffered_block_bytes(block: &DataBlock) -> usize {
+    block.memory_size().max(MIN_BUFFERED_BLOCK_BYTES)
+}
+
 pub struct PartitionProcessor<T: Exchange> {
     input: Arc<InputPort>,
     outputs: Vec<Arc<OutputPort>>,
 
     exchange: Arc<T>,
     input_data: Option<DataBlock>,
-    partitioned_data: Vec<Option<DataBlock>>,
+    partitioned_data: Vec<VecDeque<(DataBlock, usize)>>,
+    lane_buffered_bytes: Vec<usize>,
+    total_buffered_bytes: usize,
 }
 
 impl<T: Exchange> PartitionProcessor<T> {
@@ -179,14 +197,46 @@ impl<T: Exchange> PartitionProcessor<T> {
         outputs: Vec<Arc<OutputPort>>,
         exchange: Arc<T>,
     ) -> ProcessorPtr {
-        let partitioned_data = vec![None; outputs.len()];
-        ProcessorPtr::create(Box::new(PartitionProcessor {
+        ProcessorPtr::create(Box::new(Self::create_inner(input, outputs, exchange)))
+    }
+
+    fn create_inner(
+        input: Arc<InputPort>,
+        outputs: Vec<Arc<OutputPort>>,
+        exchange: Arc<T>,
+    ) -> Self {
+        let len = outputs.len();
+        PartitionProcessor {
             input,
             outputs,
             exchange,
-            partitioned_data,
+            partitioned_data: vec![VecDeque::new(); len],
+            lane_buffered_bytes: vec![0; len],
+            total_buffered_bytes: 0,
             input_data: None,
-        }))
+        }
+    }
+
+    fn push_lane(&mut self, index: usize, block: DataBlock) {
+        let bytes = buffered_block_bytes(&block);
+        self.partitioned_data[index].push_back((block, bytes));
+        self.lane_buffered_bytes[index] += bytes;
+        self.total_buffered_bytes += bytes;
+    }
+
+    fn pop_lane(&mut self, index: usize) -> Option<DataBlock> {
+        let (block, bytes) = self.partitioned_data[index].pop_front()?;
+        self.lane_buffered_bytes[index] -= bytes;
+        self.total_buffered_bytes -= bytes;
+        Some(block)
+    }
+
+    fn clear_lane(&mut self, index: usize) {
+        if !self.partitioned_data[index].is_empty() {
+            self.partitioned_data[index].clear();
+            let bytes = std::mem::take(&mut self.lane_buffered_bytes[index]);
+            self.total_buffered_bytes -= bytes;
+        }
     }
 }
 
@@ -201,26 +251,27 @@ impl<T: Exchange> Processor for PartitionProcessor<T> {
 
     fn event(&mut self) -> Result<Event> {
         let mut all_output_finished = true;
-        let mut all_data_pushed_output = true;
+        let mut can_accept_input = true;
 
-        for (index, output) in self.outputs.iter().enumerate() {
-            if output.is_finished() {
-                self.partitioned_data[index].take();
+        for index in 0..self.outputs.len() {
+            if self.outputs[index].is_finished() {
+                self.clear_lane(index);
                 continue;
             }
 
             all_output_finished = false;
 
-            if output.can_push() {
-                if let Some(block) = self.partitioned_data[index].take() {
-                    output.push_data(Ok(block));
-
-                    continue;
+            if self.outputs[index].can_push() {
+                if let Some(block) = self.pop_lane(index) {
+                    self.outputs[index].push_data(Ok(block));
                 }
             }
 
-            if self.partitioned_data[index].is_some() {
-                all_data_pushed_output = false;
+            if !self.partitioned_data[index].is_empty()
+                && (T::MAX_LANE_BUFFER_BYTES == 0
+                    || self.lane_buffered_bytes[index] >= T::MAX_LANE_BUFFER_BYTES)
+            {
+                can_accept_input = false;
             }
         }
 
@@ -229,7 +280,31 @@ impl<T: Exchange> Processor for PartitionProcessor<T> {
             return Ok(Event::Finished);
         }
 
-        if !all_data_pushed_output {
+        if self.input.is_finished() {
+            let mut remaining = false;
+            for (index, output) in self.outputs.iter().enumerate() {
+                if output.is_finished() {
+                    continue;
+                }
+                if self.partitioned_data[index].is_empty() && !output.has_data() {
+                    output.finish();
+                } else {
+                    remaining = true;
+                }
+            }
+
+            return if remaining {
+                Ok(Event::NeedConsume)
+            } else {
+                Ok(Event::Finished)
+            };
+        }
+
+        if T::MAX_TOTAL_BUFFER_BYTES > 0 && self.total_buffered_bytes >= T::MAX_TOTAL_BUFFER_BYTES {
+            can_accept_input = false;
+        }
+
+        if !can_accept_input {
             self.input.set_not_need_data();
             return Ok(Event::NeedConsume);
         }
@@ -242,14 +317,6 @@ impl<T: Exchange> Processor for PartitionProcessor<T> {
             })??;
             self.input_data = Some(data);
             return Ok(Event::Sync);
-        }
-
-        if self.input.is_finished() {
-            for output in &self.outputs {
-                output.finish();
-            }
-
-            return Ok(Event::Finished);
         }
 
         self.input.set_need_data();
@@ -265,11 +332,14 @@ impl<T: Exchange> Processor for PartitionProcessor<T> {
             let partitioned = self.exchange.partition(block, self.outputs.len())?;
 
             for (index, block) in partitioned.into_iter().enumerate() {
+                if self.outputs[index].is_finished() {
+                    continue;
+                }
                 if block.is_empty() && block.get_meta().is_none() {
                     continue;
                 }
 
-                self.partitioned_data[index] = Some(block);
+                self.push_lane(index, block);
             }
         }
 
@@ -666,6 +736,169 @@ mod tests {
                 && !downstream_input3.has_data()
                 && !downstream_input4.has_data()
         );
+
+        Ok(())
+    }
+
+    struct TestTwoLaneExchange<const LANE_CAP: usize, const TOTAL_CAP: usize>;
+
+    impl<const LANE_CAP: usize, const TOTAL_CAP: usize> super::Exchange
+        for TestTwoLaneExchange<LANE_CAP, TOTAL_CAP>
+    {
+        const NAME: &'static str = "TestTwoLane";
+        const MAX_LANE_BUFFER_BYTES: usize = LANE_CAP;
+        const MAX_TOTAL_BUFFER_BYTES: usize = TOTAL_CAP;
+
+        fn partition(
+            &self,
+            data_block: DataBlock,
+            n: usize,
+        ) -> databend_common_exception::Result<Vec<DataBlock>> {
+            assert_eq!(n, 2);
+            Ok(vec![data_block.clone(), data_block])
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_partition_processor_no_hol_blocking_and_backpressure()
+    -> databend_common_exception::Result<()> {
+        use std::sync::Arc;
+
+        use super::MIN_BUFFERED_BLOCK_BYTES;
+        use super::PartitionProcessor;
+
+        // Allow 2 blocks to buffer on a stalled lane before backpressuring input.
+        const LANE_CAP: usize = MIN_BUFFERED_BLOCK_BYTES * 2;
+        const TOTAL_CAP: usize = MIN_BUFFERED_BLOCK_BYTES * 3;
+
+        let input = InputPort::create();
+        let output0 = OutputPort::create();
+        let output1 = OutputPort::create();
+        let upstream = OutputPort::create();
+        let downstream0 = InputPort::create();
+        let downstream1 = InputPort::create();
+
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream0, &output0);
+            connect(&downstream1, &output1);
+        }
+
+        let mut processor = PartitionProcessor::create_inner(
+            input,
+            vec![output0, output1],
+            Arc::new(TestTwoLaneExchange::<LANE_CAP, TOTAL_CAP>),
+        );
+
+        // Lane 0 is busy (does not request data); lane 1 is ready.
+        downstream1.set_need_data();
+        assert!(matches!(processor.event()?, Event::NeedData));
+        assert!(upstream.can_push());
+
+        // Block 1: lane 1 receives immediately, lane 0 buffers (1 * MIN_BUFFERED_BLOCK_BYTES < LANE_CAP).
+        upstream.push_data(Ok(DataBlock::new_from_columns(vec![Int32Type::from_data(
+            vec![1],
+        )])));
+        assert!(matches!(processor.event()?, Event::Sync));
+        processor.process()?;
+        assert!(matches!(processor.event()?, Event::NeedData));
+        assert!(upstream.can_push());
+        assert!(!downstream0.has_data());
+        assert!(downstream1.has_data());
+        let b1 = downstream1.pull_data().unwrap()?;
+        assert_eq!(
+            b1.columns()[0].as_column().unwrap(),
+            &Int32Type::from_data(vec![1])
+        );
+        downstream1.set_need_data();
+
+        // Block 2: lane 1 keeps making progress while lane 0 is still busy; now lane 0 hits LANE_CAP.
+        upstream.push_data(Ok(DataBlock::new_from_columns(vec![Int32Type::from_data(
+            vec![2],
+        )])));
+        assert!(matches!(processor.event()?, Event::Sync));
+        processor.process()?;
+        assert!(matches!(processor.event()?, Event::NeedConsume));
+        assert!(!upstream.can_push());
+        assert!(downstream1.has_data());
+        let b2 = downstream1.pull_data().unwrap()?;
+        assert_eq!(
+            b2.columns()[0].as_column().unwrap(),
+            &Int32Type::from_data(vec![2])
+        );
+        downstream1.set_need_data();
+
+        // Still backpressured until lane 0 drains.
+        assert!(matches!(processor.event()?, Event::NeedConsume));
+        assert!(!upstream.can_push());
+
+        // Lane 0 resumes: drains buffered block 1 in FIFO order, lifting backpressure.
+        downstream0.set_need_data();
+        assert!(matches!(processor.event()?, Event::NeedData));
+        assert!(upstream.can_push());
+        let l0_b1 = downstream0.pull_data().unwrap()?;
+        assert_eq!(
+            l0_b1.columns()[0].as_column().unwrap(),
+            &Int32Type::from_data(vec![1])
+        );
+
+        // Upstream finishes while lane 0 still has buffered block 2.
+        upstream.finish();
+        // Lane 1 has empty queue and no unread port data -> finishes immediately without waiting for lane 0.
+        assert!(matches!(processor.event()?, Event::NeedConsume));
+        assert!(downstream1.is_finished());
+        assert!(!downstream0.is_finished());
+
+        // Lane 0 pulls its final buffered block 2 and then observes EOF cleanly.
+        downstream0.set_need_data();
+        assert!(matches!(processor.event()?, Event::NeedConsume));
+        let l0_b2 = downstream0.pull_data().unwrap()?;
+        assert_eq!(
+            l0_b2.columns()[0].as_column().unwrap(),
+            &Int32Type::from_data(vec![2])
+        );
+        assert!(matches!(processor.event()?, Event::Finished));
+        assert!(downstream0.is_finished());
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_partition_processor_zero_buffer_backpressures_immediately()
+    -> databend_common_exception::Result<()> {
+        use std::sync::Arc;
+
+        use super::PartitionProcessor;
+
+        let input = InputPort::create();
+        let output0 = OutputPort::create();
+        let output1 = OutputPort::create();
+        let upstream = OutputPort::create();
+        let downstream0 = InputPort::create();
+        let downstream1 = InputPort::create();
+
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream0, &output0);
+            connect(&downstream1, &output1);
+        }
+
+        let mut processor = PartitionProcessor::create_inner(
+            input,
+            vec![output0, output1],
+            Arc::new(TestTwoLaneExchange::<0, 0>),
+        );
+
+        downstream1.set_need_data();
+        assert!(matches!(processor.event()?, Event::NeedData));
+
+        upstream.push_data(Ok(DataBlock::new_from_columns(vec![Int32Type::from_data(
+            vec![7],
+        )])));
+        assert!(matches!(processor.event()?, Event::Sync));
+        processor.process()?;
+        assert!(matches!(processor.event()?, Event::NeedConsume));
+        assert!(!upstream.can_push());
 
         Ok(())
     }

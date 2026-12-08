@@ -37,6 +37,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use futures_util::TryStreamExt;
 use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt;
 use itertools::Itertools;
@@ -125,16 +126,13 @@ pub(super) struct ParquetRowsFetcher {
     settings: ReadSettings,
 
     reader: Arc<BlockReader>,
-    // Per-lane cap on the number of block-fetch tasks spawned at once, so a single
-    // `fetch()` call does not spawn one task per hit block up front.
-    max_threads: usize,
-    // Shared across every RowFetch lane of the query. A mutation plan can fan
-    // RowFetch out to `max_threads` lanes (see physical_row_fetch.rs), each with
-    // its own fetcher; without a shared gate the aggregate in-flight decoded
-    // chunks would be `lanes * max_threads`, so peak memory would not be bounded
-    // by `max_threads` and could OOM on wide/long string columns. Each in-flight
-    // `fetch_block` holds one permit for the lifetime of its decoded chunk, so the
-    // query-wide count of concurrently-held chunks never exceeds the permit count.
+    // Per-lane cap on concurrent S3 block/metadata requests spawned at once, sized
+    // from `max_storage_io_requests` (at least `max_threads`).
+    max_io_requests: usize,
+    // Shared across every RowFetch lane of the query to cap aggregate in-flight
+    // object-storage reads to `max_storage_io_requests` (at least `max_threads`).
+    // Permits are released immediately once object bytes are fetched, before
+    // synchronous CPU Parquet decoding runs.
     io_semaphore: Arc<Semaphore>,
 
     segment_cache: SegmentCache,
@@ -154,88 +152,93 @@ impl RowsFetcher for ParquetRowsFetcher {
         self.snapshot = self.table.read_table_snapshot().await?;
         Ok(())
     }
-    async fn fetch_metadata(&mut self, block_id: u64) -> Result<Self::Metadata> {
+    async fn fetch_metadata(&self, block_id: u64) -> Result<Self::Metadata> {
         let (segment, block) = split_prefix(block_id);
-        let blocks = self
-            .fetched_segments
-            .get_or_load(segment, || async {
-                let snapshot = self.snapshot.as_ref().unwrap();
-                let location = &snapshot.segments[segment as usize];
-                // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
-                if let Some(blocks) = self.segment_cache.lookup_block_metas(&location.0) {
-                    return Ok(blocks);
-                }
-                let compact_segment_info = self
-                    .segment_cache
-                    .get_for_table(&self.table.file_owner(), &self.segment_reader, location)
-                    .await?;
-                self.segment_cache
-                    .block_metas(&location.0, || compact_segment_info.block_metas())
-            })
-            .await?;
+        let blocks = self.load_segment_blocks(segment).await?;
         let block_idx = block_idx_in_segment(blocks.len(), block as usize);
         Ok(Arc::new(self.build_metadata(&blocks[block_idx])?))
+    }
+
+    fn metadata_fetch_concurrency(&self) -> usize {
+        self.max_io_requests
+    }
+
+    async fn fetch_metadata_batch(&self, block_ids: &[u64]) -> Result<Vec<(u64, Self::Metadata)>> {
+        let unique_segments: Vec<u64> = block_ids
+            .iter()
+            .map(|block_id| split_prefix(*block_id).0)
+            .unique()
+            .collect();
+
+        let loaded_segments: HashMap<u64, BlockMetas> = futures_util::stream::iter(unique_segments)
+            .map(|segment| async move {
+                let blocks = self.load_segment_blocks(segment).await?;
+                Ok::<_, ErrorCode>((segment, blocks))
+            })
+            .buffer_unordered(self.max_io_requests)
+            .try_collect()
+            .await?;
+
+        let mut results = Vec::with_capacity(block_ids.len());
+        for &block_id in block_ids {
+            let (segment, block) = split_prefix(block_id);
+            let blocks = &loaded_segments[&segment];
+            let block_idx = block_idx_in_segment(blocks.len(), block as usize);
+            results.push((block_id, Arc::new(self.build_metadata(&blocks[block_idx])?)));
+        }
+        Ok(results)
     }
 
     #[async_backtrace::framed]
     async fn fetch(
         &mut self,
         row_ids: &[u64],
-        metadata: HashMap<u64, Self::Metadata>,
+        metadata: &HashMap<u64, Self::Metadata>,
     ) -> Result<DataBlock> {
-        let final_block_index = metadata
-            .keys()
-            .enumerate()
-            .map(|(idx, id)| (*id, idx as u32))
-            .collect::<HashMap<_, _>>();
-
-        // take rows from one block
-        let mut tasks_indices = HashMap::with_capacity(metadata.len());
+        // Assign dense output block indices only for blocks referenced by this batch so
+        // cached metadata entries retained across flushes never shift indices.
+        let mut tasks_indices: HashMap<u64, (u32, Vec<u32>)> = HashMap::new();
         // take rows from blocks
         let mut final_indices = Vec::with_capacity(row_ids.len());
 
         for row_id in row_ids {
             let (block_id, idx) = split_row_id(*row_id);
+            let next_block_idx = tasks_indices.len() as u32;
             match tasks_indices.entry(block_id) {
                 Entry::Occupied(mut v) => {
-                    let task_indices: &mut Vec<_> = v.get_mut();
+                    let (final_block_idx, task_indices) = v.get_mut();
 
                     let final_index = task_indices.len() as u32;
                     task_indices.push(idx as u32);
-                    final_indices.push((final_block_index[&block_id], final_index));
+                    final_indices.push((*final_block_idx, final_index));
                 }
                 Entry::Vacant(v) => {
-                    v.insert(vec![idx as u32]);
-                    final_indices.push((final_block_index[&block_id], 0_u32));
+                    v.insert((next_block_idx, vec![idx as u32]));
+                    final_indices.push((next_block_idx, 0_u32));
                 }
             }
         }
 
         let mut final_blocks = HashMap::with_capacity(tasks_indices.len());
 
-        // Concurrency is bounded in two layers, neither of which is the old
-        // accumulated-byte barrier (which collapsed to a single in-flight task
-        // whenever one block's chunk already exceeded the budget — common for
-        // wide/long string columns — and thereby serialized the whole fetch;
-        // see #19677 and the row-fetch perf regression):
+        // Concurrency is bounded in two layers:
         //   1. This per-lane window (FuturesUnordered) caps how many fetch tasks
         //      one `fetch()` call keeps in flight, draining by completion order
         //      so S3 tail latency on one block does not stall the window.
         //   2. `io_semaphore` (shared across all RowFetch lanes of the query) caps
-        //      how many decoded column chunks are actually alive at once, so peak
-        //      memory stays bounded even when a mutation plan fans RowFetch out to
-        //      `max_threads` lanes.
-        let max_concurrency = self.max_threads.max(1);
+        //      concurrent object-storage reads to `max_storage_io_requests`
+        //      (at least `max_threads`), releasing each permit before CPU decoding.
+        let max_concurrency = self.max_io_requests;
         let mut in_flight = AbortOnDropTasks::new();
         let mut tasks_indices = tasks_indices.into_iter();
         loop {
             // Fill the window up to max_concurrency.
             while in_flight.len() < max_concurrency {
-                let Some((block_id, task_indices)) = tasks_indices.next() else {
+                let Some((block_id, (final_take_index, task_indices))) = tasks_indices.next()
+                else {
                     break;
                 };
                 let metadata = &metadata[&block_id];
-                let final_take_index = final_block_index[&block_id];
                 in_flight.push(spawn(self.fetch_block(
                     metadata.clone(),
                     final_take_index,
@@ -283,7 +286,7 @@ impl ParquetRowsFetcher {
         projection: Projection,
         reader: Arc<BlockReader>,
         settings: ReadSettings,
-        max_threads: usize,
+        max_io_requests: usize,
         io_semaphore: Arc<Semaphore>,
     ) -> Self {
         let schema = table.schema();
@@ -299,11 +302,30 @@ impl ParquetRowsFetcher {
             column_nodes,
             reader,
             settings,
-            max_threads: max_threads.max(1),
+            max_io_requests: max_io_requests.max(1),
             io_semaphore,
             segment_cache,
             fetched_segments: RowFetchSegmentCache::new(SEGMENT_CACHE_CAPACITY),
         }
+    }
+
+    async fn load_segment_blocks(&self, segment: u64) -> Result<BlockMetas> {
+        self.fetched_segments
+            .get_or_load(segment, || async {
+                let snapshot = self.snapshot.as_ref().unwrap();
+                let location = &snapshot.segments[segment as usize];
+                // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
+                if let Some(blocks) = self.segment_cache.lookup_block_metas(&location.0) {
+                    return Ok(blocks);
+                }
+                let compact_segment_info = self
+                    .segment_cache
+                    .get_for_table(&self.table.file_owner(), &self.segment_reader, location)
+                    .await?;
+                self.segment_cache
+                    .block_metas(&location.0, || compact_segment_info.block_metas())
+            })
+            .await
     }
 
     fn fetch_block(
@@ -317,16 +339,17 @@ impl ParquetRowsFetcher {
             let reader = self.reader.clone();
             let io_semaphore = self.io_semaphore.clone();
             async move {
-                // Hold a permit for the whole decode: the query-wide number of
-                // decoded chunks alive at once is capped by the shared semaphore,
-                // regardless of how many RowFetch lanes the plan created.
-                let _permit = io_semaphore
-                    .acquire_owned()
-                    .await
-                    .expect("row-fetch io semaphore never closed");
-                let chunk = reader
-                    .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
-                    .await?;
+                // Release the I/O permit as soon as object-storage bytes are fetched so
+                // concurrent S3 GETs are not blocked behind synchronous Parquet decoding.
+                let chunk = {
+                    let _permit = io_semaphore
+                        .acquire_owned()
+                        .await
+                        .expect("row-fetch io semaphore never closed");
+                    reader
+                        .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
+                        .await?
+                };
 
                 Ok((
                     final_index,
@@ -390,7 +413,7 @@ impl ParquetRowsFetcher {
 }
 
 /// Segments whose decoded block metas a fetcher keeps.
-const SEGMENT_CACHE_CAPACITY: usize = 16;
+const SEGMENT_CACHE_CAPACITY: usize = 256;
 
 /// Decoded block metas of segments, by segment index in the snapshot. Decoding
 /// decompresses and deserializes the metas of every block of the segment, so rows
@@ -457,6 +480,8 @@ mod tests {
     async fn test_segment_cache_decode_once() -> Result<()> {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
+
+        assert_eq!(SEGMENT_CACHE_CAPACITY, 256);
 
         let loads = AtomicUsize::new(0);
         let cache = RowFetchSegmentCache::new(2);

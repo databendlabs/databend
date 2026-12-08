@@ -14,6 +14,9 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::DataSourcePlan;
@@ -37,6 +40,8 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
+use futures::StreamExt;
+use futures::TryStreamExt;
 use tokio::sync::Semaphore;
 
 use super::parquet_rows_fetcher::ParquetRowsFetcher;
@@ -75,6 +80,9 @@ pub fn row_fetch_processor(
         FuseStorageFormat::Parquet => {
             let read_settings = ReadSettings::from_ctx(&ctx)?;
             let max_threads = ctx.get_settings().get_max_threads()? as usize;
+            let max_io_requests = max_threads
+                .max(ctx.get_settings().get_max_storage_io_requests()? as usize)
+                .max(1);
             let block_threshold = BlockThreshold {
                 max_rows: ctx.get_settings().get_max_block_size()? as usize,
                 max_bytes: ctx.get_settings().get_max_block_bytes()? as usize,
@@ -92,7 +100,7 @@ pub fn row_fetch_processor(
                         projection.clone(),
                         block_reader.clone(),
                         read_settings,
-                        max_threads,
+                        max_io_requests,
                         io_semaphore.clone(),
                     ),
                     need_wrap_nullable,
@@ -115,17 +123,36 @@ impl<T: RowsFetchMetadata> RowsFetchMetadata for Arc<T> {
     }
 }
 
+/// Maximum block metadata entries retained across flushes per `TransformRowsFetcher` lane.
+const DEFAULT_METADATA_CACHE_CAPACITY: usize = 8192;
+
 #[async_trait::async_trait]
-pub trait RowsFetcher {
+pub trait RowsFetcher: Send + Sync {
     type Metadata: RowsFetchMetadata;
 
     async fn initialize(&mut self) -> Result<()>;
-    async fn fetch_metadata(&mut self, _block_id: u64) -> Result<Self::Metadata>;
+    async fn fetch_metadata(&self, _block_id: u64) -> Result<Self::Metadata>;
+
+    fn metadata_fetch_concurrency(&self) -> usize {
+        16
+    }
+
+    async fn fetch_metadata_batch(&self, block_ids: &[u64]) -> Result<Vec<(u64, Self::Metadata)>> {
+        let concurrency = self.metadata_fetch_concurrency().max(1);
+        futures::stream::iter(block_ids.iter().copied())
+            .map(|block_id| async move {
+                let metadata = self.fetch_metadata(block_id).await?;
+                Ok((block_id, metadata))
+            })
+            .buffer_unordered(concurrency)
+            .try_collect()
+            .await
+    }
 
     async fn fetch(
         &mut self,
         row_ids: &[u64],
-        metadata: HashMap<u64, Self::Metadata>,
+        metadata: &HashMap<u64, Self::Metadata>,
     ) -> Result<DataBlock>;
 }
 
@@ -174,6 +201,8 @@ pub struct TransformRowsFetcher<F: RowsFetcher> {
 
     block_threshold: BlockThreshold,
     metadata: HashMap<u64, F::Metadata>,
+    metadata_order: VecDeque<u64>,
+    max_metadata_cache_entries: usize,
 }
 
 #[async_trait::async_trait]
@@ -231,9 +260,20 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
             self.fetcher.initialize().await?;
         }
 
-        if let Some(data) = self.input_data.take() {
+        if let Some(data) = self.input_data.take().filter(|d| !d.is_empty()) {
             let num_rows = data.num_rows();
-            let fetched_columns_bytes = data.memory_size() / data.num_rows();
+            let missing_block_ids = self.collect_missing_block_ids(&data);
+            if !missing_block_ids.is_empty() {
+                let fetched = self
+                    .fetcher
+                    .fetch_metadata_batch(&missing_block_ids)
+                    .await?;
+                for (block_id, metadata) in fetched {
+                    self.cache_metadata(block_id, metadata);
+                }
+            }
+
+            let fetched_columns_bytes = data.memory_size() / num_rows;
             let entry = &data.columns()[self.row_id_col_offset];
             let mut consumed_len = num_rows;
             match entry.data_type() {
@@ -243,12 +283,6 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
                     // Ensure that the same block would be processed in the same batch and threads
                     for (idx, row_id) in row_id_column.iter().enumerate() {
                         let (prefix, _) = split_row_id(*row_id);
-
-                        if !self.metadata.contains_key(&prefix) {
-                            let metadata = self.fetcher.fetch_metadata(prefix).await?;
-                            self.metadata.insert(prefix, metadata);
-                        }
-
                         let fetch_columns_bytes = self.metadata[&prefix].row_bytes();
                         let bytes = fetched_columns_bytes + fetch_columns_bytes;
                         let reach_threshold = self.block_threshold.acc(1, bytes);
@@ -281,12 +315,6 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
                         }
 
                         let (prefix, _) = split_row_id(*row_id);
-
-                        if !self.metadata.contains_key(&prefix) {
-                            let metadata = self.fetcher.fetch_metadata(prefix).await?;
-                            self.metadata.insert(prefix, metadata);
-                        }
-
                         let fetch_columns_bytes = self.metadata[&prefix].row_bytes();
                         let bytes = fetched_columns_bytes + fetch_columns_bytes;
                         let reach_threshold = self.block_threshold.acc(1, bytes);
@@ -315,9 +343,9 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
 
         self.block_threshold.reset();
         self.output_data = self.fetch_columns().await?;
+        self.trim_metadata_cache();
 
         assert!(self.blocks.is_empty());
-        assert!(self.metadata.is_empty());
 
         Ok(())
     }
@@ -343,6 +371,58 @@ impl<F: RowsFetcher + Send + Sync + 'static> TransformRowsFetcher<F> {
         }
     }
 
+    fn collect_missing_block_ids(&self, data: &DataBlock) -> Vec<u64> {
+        let entry = &data.columns()[self.row_id_col_offset];
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        match entry.data_type() {
+            DataType::Number(NumberDataType::UInt64) => {
+                let row_id_column = self.get_row_id_column(data);
+                for row_id in row_id_column.iter() {
+                    let (prefix, _) = split_row_id(*row_id);
+                    if !self.metadata.contains_key(&prefix) && seen.insert(prefix) {
+                        missing.push(prefix);
+                    }
+                }
+            }
+            DataType::Nullable(inner)
+                if matches!(inner.as_ref(), DataType::Number(NumberDataType::UInt64)) =>
+            {
+                let column = entry.to_column();
+                let value = column.into_nullable().unwrap();
+                let (column, validity) = value.destructure();
+                let row_id_column = column.into_number().unwrap().into_u_int64().unwrap();
+                for (row_id, is_valid) in row_id_column.iter().zip(validity.iter()) {
+                    if !is_valid {
+                        continue;
+                    }
+                    let (prefix, _) = split_row_id(*row_id);
+                    if !self.metadata.contains_key(&prefix) && seen.insert(prefix) {
+                        missing.push(prefix);
+                    }
+                }
+            }
+            _ => unreachable!("Row id column should be UInt64 or Nullable(UInt64)"),
+        }
+        missing
+    }
+
+    fn cache_metadata(&mut self, block_id: u64, metadata: F::Metadata) {
+        if let Entry::Vacant(entry) = self.metadata.entry(block_id) {
+            entry.insert(metadata);
+            self.metadata_order.push_back(block_id);
+        }
+    }
+
+    fn trim_metadata_cache(&mut self) {
+        while self.metadata.len() > self.max_metadata_cache_entries {
+            let Some(oldest) = self.metadata_order.pop_front() else {
+                break;
+            };
+            self.metadata.remove(&oldest);
+        }
+    }
+
     fn create(
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
@@ -352,7 +432,30 @@ impl<F: RowsFetcher + Send + Sync + 'static> TransformRowsFetcher<F> {
         fetched_data_types: Vec<DataType>,
         block_threshold: BlockThreshold,
     ) -> ProcessorPtr {
-        ProcessorPtr::create(Box::new(TransformRowsFetcher {
+        ProcessorPtr::create(Box::new(Self::create_with_metadata_cap(
+            input,
+            output,
+            row_id_col_offset,
+            fetcher,
+            need_wrap_nullable,
+            fetched_data_types,
+            block_threshold,
+            DEFAULT_METADATA_CACHE_CAPACITY,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_with_metadata_cap(
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+        row_id_col_offset: usize,
+        fetcher: F,
+        need_wrap_nullable: bool,
+        fetched_data_types: Vec<DataType>,
+        block_threshold: BlockThreshold,
+        max_metadata_cache_entries: usize,
+    ) -> Self {
+        TransformRowsFetcher {
             fetcher,
             block_threshold,
             row_id_col_offset,
@@ -366,9 +469,11 @@ impl<F: RowsFetcher + Send + Sync + 'static> TransformRowsFetcher<F> {
             output_data: None,
             fetch_row_ids: vec![],
             metadata: HashMap::new(),
+            metadata_order: VecDeque::new(),
+            max_metadata_cache_entries,
             finished: false,
             initialize: false,
-        }))
+        }
     }
 }
 
@@ -376,7 +481,6 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
     async fn fetch_columns(&mut self) -> Result<Option<DataBlock>> {
         let blocks = std::mem::take(&mut self.blocks);
         let row_ids = std::mem::take(&mut self.fetch_row_ids);
-        let metadata = std::mem::take(&mut self.metadata);
 
         if blocks.is_empty() {
             return Ok(None);
@@ -405,7 +509,7 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
         let non_null_count = row_ids.len();
 
         if non_null_count == num_rows {
-            let fetched_block = self.fetcher.fetch(&row_ids, metadata).await?;
+            let fetched_block = self.fetcher.fetch(&row_ids, &self.metadata).await?;
 
             for mut entry in fetched_block.take_columns() {
                 if self.need_wrap_nullable {
@@ -428,7 +532,7 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
                     data.add_entry(builder.build().into());
                 }
             } else {
-                let fetched_block = self.fetcher.fetch(&row_ids, metadata).await?;
+                let fetched_block = self.fetcher.fetch(&row_ids, &self.metadata).await?;
                 for entry in fetched_block.take_columns() {
                     let column = entry.to_column();
                     let mut fetched_iter = column.iter();
@@ -466,5 +570,226 @@ fn wrap_true_validity(column: &BlockEntry, num_rows: usize) -> BlockEntry {
         column.clone()
     } else {
         col.wrap_nullable(Some(Bitmap::new_trued(num_rows))).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use databend_common_catalog::plan::compute_row_id;
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::UInt64Type;
+    use databend_common_pipeline::core::port::connect;
+    use parking_lot::Mutex;
+    use tokio::sync::Barrier;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockMeta {
+        row_bytes: usize,
+    }
+
+    impl RowsFetchMetadata for MockMeta {
+        fn row_bytes(&self) -> usize {
+            self.row_bytes
+        }
+    }
+
+    struct MockRowsFetcher {
+        metadata_calls: Arc<Mutex<Vec<u64>>>,
+        barrier: Option<Arc<Barrier>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RowsFetcher for MockRowsFetcher {
+        type Metadata = MockMeta;
+
+        async fn initialize(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn fetch_metadata(&self, block_id: u64) -> Result<Self::Metadata> {
+            self.metadata_calls.lock().push(block_id);
+            if let Some(barrier) = &self.barrier {
+                timeout(Duration::from_secs(2), barrier.wait())
+                    .await
+                    .expect("fetch_metadata_batch should execute concurrently across block_ids");
+            }
+            Ok(MockMeta { row_bytes: 8 })
+        }
+
+        async fn fetch(
+            &mut self,
+            row_ids: &[u64],
+            metadata: &HashMap<u64, Self::Metadata>,
+        ) -> Result<DataBlock> {
+            let mut fetched_prefixes = Vec::with_capacity(row_ids.len());
+            for row_id in row_ids {
+                let (prefix, _) = split_row_id(*row_id);
+                assert!(metadata.contains_key(&prefix));
+                fetched_prefixes.push(prefix);
+            }
+            Ok(DataBlock::new_from_columns(vec![UInt64Type::from_data(
+                fetched_prefixes,
+            )]))
+        }
+    }
+
+    fn make_row_id_block(prefixes: &[u64]) -> DataBlock {
+        let row_ids: Vec<u64> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(idx, prefix)| compute_row_id(*prefix, idx as u64))
+            .collect();
+        DataBlock::new_from_columns(vec![UInt64Type::from_data(row_ids)])
+    }
+
+    async fn push_and_flush(
+        proc: &mut TransformRowsFetcher<MockRowsFetcher>,
+        upstream: &OutputPort,
+        downstream: &InputPort,
+        block: DataBlock,
+    ) -> Result<DataBlock> {
+        downstream.set_need_data();
+        upstream.push_data(Ok(block));
+        assert!(matches!(proc.event()?, Event::Async));
+        proc.async_process().await?;
+        assert!(matches!(proc.event()?, Event::NeedConsume));
+        downstream.pull_data().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_metadata_retained_and_bounded_across_flushes() -> Result<()> {
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        let upstream = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+
+        let metadata_calls = Arc::new(Mutex::new(Vec::new()));
+        let fetcher = MockRowsFetcher {
+            metadata_calls: metadata_calls.clone(),
+            barrier: None,
+        };
+
+        // Flush every 2 rows, cap retained metadata cache at 2 entries.
+        let threshold = BlockThreshold {
+            max_rows: 2,
+            max_bytes: usize::MAX,
+            cur_rows: 0,
+            cur_bytes: 0,
+        };
+        let mut proc = TransformRowsFetcher::create_with_metadata_cap(
+            input,
+            output,
+            0,
+            fetcher,
+            false,
+            vec![DataType::Number(NumberDataType::UInt64)],
+            threshold,
+            2,
+        );
+
+        // Flush 1: fetches metadata for blocks [1, 2].
+        let out1 = push_and_flush(
+            &mut proc,
+            &upstream,
+            &downstream,
+            make_row_id_block(&[1, 2]),
+        )
+        .await?;
+        assert_eq!(out1.num_rows(), 2);
+        assert_eq!(metadata_calls.lock().len(), 2);
+        assert_eq!(proc.metadata.len(), 2);
+
+        // Flush 2: revisits [1, 2] -> 0 new fetch_metadata calls.
+        let out2 = push_and_flush(
+            &mut proc,
+            &upstream,
+            &downstream,
+            make_row_id_block(&[1, 2]),
+        )
+        .await?;
+        assert_eq!(out2.num_rows(), 2);
+        assert_eq!(metadata_calls.lock().len(), 2);
+
+        // Flush 3: visits [3, 4] -> cache trims oldest [1, 2] down to cap 2.
+        let out3 = push_and_flush(
+            &mut proc,
+            &upstream,
+            &downstream,
+            make_row_id_block(&[3, 4]),
+        )
+        .await?;
+        assert_eq!(out3.num_rows(), 2);
+        assert_eq!(metadata_calls.lock().len(), 4);
+        assert_eq!(proc.metadata.len(), 2);
+        assert!(proc.metadata.contains_key(&3) && proc.metadata.contains_key(&4));
+
+        // Flush 4: revisits [3, 4] -> still cached, 0 new calls.
+        let _out4 = push_and_flush(
+            &mut proc,
+            &upstream,
+            &downstream,
+            make_row_id_block(&[3, 4]),
+        )
+        .await?;
+        assert_eq!(metadata_calls.lock().len(), 4);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_batched_fetch_metadata_runs_concurrently() -> Result<()> {
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        let upstream = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+
+        let metadata_calls = Arc::new(Mutex::new(Vec::new()));
+        let fetcher = MockRowsFetcher {
+            metadata_calls: metadata_calls.clone(),
+            barrier: Some(Arc::new(Barrier::new(4))),
+        };
+
+        let threshold = BlockThreshold {
+            max_rows: 4,
+            max_bytes: usize::MAX,
+            cur_rows: 0,
+            cur_bytes: 0,
+        };
+        let mut proc = TransformRowsFetcher::create_with_metadata_cap(
+            input,
+            output,
+            0,
+            fetcher,
+            false,
+            vec![DataType::Number(NumberDataType::UInt64)],
+            threshold,
+            16,
+        );
+
+        // 4 distinct block_ids (with a duplicate) must arrive concurrently at the Barrier(4).
+        let out = push_and_flush(
+            &mut proc,
+            &upstream,
+            &downstream,
+            make_row_id_block(&[10, 20, 30, 40]),
+        )
+        .await?;
+        assert_eq!(out.num_rows(), 4);
+        assert_eq!(metadata_calls.lock().len(), 4);
+
+        Ok(())
     }
 }
