@@ -47,8 +47,8 @@ use crate::DiskKey;
 pub struct DiskCachedStorage {
     op: Operator,
     disk: Option<Arc<DiskCache>>,
-    /// Prepended to paths in disk cache keys. Fuse paths are unique within a tenant; paths of
-    /// external files are relative to their stage, so their keys carry the operator root.
+    /// Prepended to paths in disk cache keys: the storage of `op`, see [`Self::with_disk`].
+    /// `None` without a disk cache, where keys are not used.
     key_prefix: Option<String>,
 }
 
@@ -59,18 +59,29 @@ impl DiskCachedStorage {
         Self::with_disk(op, disk)
     }
 
+    /// `op` behind `disk`. Keys carry the scheme, name (the bucket) and root of `op`.
+    ///
+    /// Paths are relative to the operator root, and the disk cache is shared by every storage
+    /// the node reads. An external or attached table, a shared table and a stage read another
+    /// bucket or root than the tables of the default storage, under paths taken from their own
+    /// metadata. Without the storage in the key, one of them could read, or replace, what the
+    /// disk cache holds of another under the same path.
     pub fn with_disk(op: Operator, disk: Option<Arc<DiskCache>>) -> Self {
+        let key_prefix = disk.as_ref().map(|_| {
+            let info = op.info();
+            let root = info.root();
+            let root = root.trim_matches('/');
+            if root.is_empty() {
+                format!("{}://{}/", info.scheme(), info.name())
+            } else {
+                format!("{}://{}/{}/", info.scheme(), info.name(), root)
+            }
+        });
         DiskCachedStorage {
             op,
             disk,
-            key_prefix: None,
+            key_prefix,
         }
-    }
-
-    /// Keys of this storage carry `prefix`, e.g. the operator root of external files.
-    pub fn with_key_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.key_prefix = Some(prefix.into());
-        self
     }
 
     /// The object at `path` as the disk cache names it: the key prefix, then the path without
@@ -84,7 +95,8 @@ impl DiskCachedStorage {
         }
     }
 
-    fn key(&self, path: &str, range: Option<Range<u64>>) -> DiskKey {
+    /// The disk cache key of the object at `path`, or of `range` of it.
+    pub fn key(&self, path: &str, range: Option<Range<u64>>) -> DiskKey {
         let path = self.object_path(path);
         match range {
             Some(range) => DiskKey::range(path, range),
