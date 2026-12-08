@@ -113,7 +113,7 @@ tpch
 statement ok
 create table if not exists abc.t(id int) engine=ICEBERG;
 
-query T
+query TTTTT
 desc abc.t;
 ----
 id INT YES NULL (empty)

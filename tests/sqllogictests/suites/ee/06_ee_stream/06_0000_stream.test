@@ -704,7 +704,7 @@ merge into t9 a using (select 10,'a') b(id,c1) on a.id=b.id when matched then up
 ----
 0 1
 
-query ITTTB
+query ITTBT
 select * from stream_t9;
 ----
 

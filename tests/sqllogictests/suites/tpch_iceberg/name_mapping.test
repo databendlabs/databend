@@ -14,7 +14,7 @@ CREATE CATALOG ctl TYPE=ICEBERG CONNECTION=(
     "s3.endpoint"='http://127.0.0.1:9002'
 );
 
-query IIIT rowsort
+query IIIR rowsort
 SELECT k, left_item:value, right_item:value, d FROM ctl.test.t_name_mapping;
 ----
 1 10 100 123.45
@@ -30,7 +30,7 @@ SELECT k FROM ctl.test.t_name_mapping;
 3
 
 # Read the complete structs too, rather than just their projected children.
-query ITTT rowsort
+query ITTR rowsort
 SELECT k, left_item, right_item, d FROM ctl.test.t_name_mapping;
 ----
 1 (10) (100) 123.45
@@ -38,7 +38,7 @@ SELECT k, left_item, right_item, d FROM ctl.test.t_name_mapping;
 3 (30) (300) 42.00
 
 # Prewhere consumes different subsets of the file than the final output.
-query IIT rowsort
+query IIR rowsort
 SELECT k, left_item:value, d FROM ctl.test.t_name_mapping WHERE right_item:value >= 200;
 ----
 2 20 -7.01
@@ -49,14 +49,14 @@ SELECT right_item:value FROM ctl.test.t_name_mapping WHERE k = 1;
 ----
 100
 
-query IT rowsort
+query IR rowsort
 SELECT k, d FROM ctl.test.t_name_mapping WHERE d > 0;
 ----
 1 123.45
 3 42.00
 
 # TopK must use the file leaf corresponding to the renamed table field.
-query IT
+query IR
 SELECT k, d FROM ctl.test.t_name_mapping ORDER BY k DESC LIMIT 2;
 ----
 3 42.00
@@ -67,26 +67,26 @@ SELECT k FROM ctl.test.t_name_mapping ORDER BY d LIMIT 1;
 ----
 2
 
-query IIIT rowsort
+query IIIR rowsort
 SELECT count(*), sum(left_item:value), sum(right_item:value), sum(d) FROM ctl.test.t_name_mapping;
 ----
 3 60 600 158.44
 
 # Combined prewhere + TopK: each read stage must use its own projected schema.
-query IT
+query IR
 SELECT k, d FROM ctl.test.t_name_mapping WHERE d > 0 ORDER BY k DESC LIMIT 2;
 ----
 3 42.00
 1 123.45
 
 # Sort key not in output; predicate and output use different fields.
-query T
+query R
 SELECT d FROM ctl.test.t_name_mapping WHERE left_item:value >= 20 ORDER BY k LIMIT 1;
 ----
 -7.01
 
 # Sort key is also a predicate/output column; it must not be duplicated on merge.
-query IT
+query IR
 SELECT k, d FROM ctl.test.t_name_mapping WHERE k > 1 ORDER BY k LIMIT 1;
 ----
 2 -7.01
@@ -183,7 +183,7 @@ CREATE STAGE raw_parquet_rich URL='s3://iceberg-tpch/raw-parquet-rich/' CONNECTI
 ) FILE_FORMAT=(TYPE=PARQUET);
 
 # Complex ordinary Parquet types must retain the generic conversion behavior.
-query IIIIT rowsort
+query IIIIR rowsort
 SELECT k, obj:value, arr[1], m['x'], d FROM @raw_parquet_rich;
 ----
 1 5 1 10 123.45
@@ -193,14 +193,14 @@ SELECT k, obj:value, arr[1], m['x'], d FROM @raw_parquet_rich;
 statement ok
 SET parquet_fast_read_bytes=0;
 
-query IIIIT rowsort
+query IIIIR rowsort
 SELECT k, obj:value, arr[1], m['x'], d FROM @raw_parquet_rich;
 ----
 1 5 1 10 123.45
 2 NULL NULL NULL NULL
 3 8 NULL 30 -7.01
 
-query IT
+query IR
 SELECT k, d FROM @raw_parquet_rich WHERE obj:value > 0 ORDER BY k DESC LIMIT 2;
 ----
 3 -7.01

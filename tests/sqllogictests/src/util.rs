@@ -310,6 +310,7 @@ mod tests {
             enable_sandbox: false,
             debug: false,
             bench: false,
+            skip_column_type_check: false,
             force_load: false,
             database: "default".to_string(),
             port: 8000,

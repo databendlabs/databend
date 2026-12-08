@@ -365,7 +365,9 @@ async fn run_file_async(
     let mut runner = Runner::new(|| async {
         create_databend(client_type, filename, sandbox_name.as_deref(), settings).await
     });
-    runner.with_column_validator(column_type_validator);
+    if !args.skip_column_type_check {
+        runner.with_column_validator(column_type_validator);
+    }
     for record in records.into_iter() {
         if let Record::Halt { .. } = record {
             break;

@@ -161,6 +161,14 @@ pub struct SqlLogicTestArgs {
     )]
     pub bench: bool,
 
+    // Compat tests run test files from old releases, whose column types may be wrong.
+    #[arg(
+        long = "skip_column_type_check",
+        default_missing_value = "true",
+        help = "The arg is used to skip checking the column types declared by `query <types>`"
+    )]
+    pub skip_column_type_check: bool,
+
     #[arg(
         long = "force_load",
         default_missing_value = "false",

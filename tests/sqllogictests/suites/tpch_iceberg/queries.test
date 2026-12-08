@@ -16,7 +16,7 @@ statement ok
 use catalog default;
 
 # Q1
-query I
+query TTRRRRRRRI
 select
     l_returnflag,
     l_linestatus,
@@ -45,7 +45,7 @@ N O 7459297.00 10512270008.90 9986238338.3847 10385578376.585467 25.54553767 360
 R F 3785523.00 5337950526.47 5071818532.9420 5274405503.049367 25.52594386 35994.02921403 0.04998928 148301
 
 # Q2
-query I
+query RTTITTTT
 select
     s_acctbal,
     s_name,
@@ -136,7 +136,7 @@ order by
 -942.73 Supplier#000000563 GERMANY 5797 Manufacturer#1 Rc7U1cRUhYs03JD 17-108-537-2691 slyly furiously final decoys; silent, special realms poach f
 
 # Q3
-query I
+query IRTI
 select
     l_orderkey,
     sum(l_extendedprice * (1 - l_discount)) as revenue,
@@ -168,7 +168,7 @@ limit 5;
 554757 349181.7426 1995-03-14 0
 
 # Q4
-query I
+query TI
 select
     o_orderpriority,
     count(*) as order_count
@@ -198,7 +198,7 @@ order by
 5-LOW 1077
 
 # Q5
-query I
+query TR
 select
     n_name,
     ceil(sum(l_extendedprice * (1 - l_discount)) / 10) as revenue
@@ -231,7 +231,7 @@ INDONESIA 558048
 VIETNAM 449785
 
 # Q6
-query I
+query R
 select
    truncate(sum(l_extendedprice * l_discount),3) as revenue
 from
@@ -245,7 +245,7 @@ where
 11803420.253
 
 # Q7
-query I
+query TTIR
 select
     supp_nation,
     cust_nation,
@@ -292,7 +292,7 @@ GERMANY FRANCE 1995 6232818.703
 GERMANY FRANCE 1996 5557312.112
 
 # Q8
-query I
+query IR
 select
     o_year,
     truncate(sum(case
@@ -335,7 +335,7 @@ order by
 1996 0.01825027
 
 # Q9
-query I
+query TIR
 select
     nation,
     o_year,
@@ -376,7 +376,7 @@ JAPAN 1998 184953
 VIETNAM 1998 192431
 
 # Q10
-query I
+query ITRRTTTT
 select
     c_custkey,
     c_name,
@@ -416,7 +416,7 @@ order by
 12106 Customer#000012106 479414.213 5342.11 UNITED STATES wth3twOmu6vy 34-905-346-4472 ly after the blithely regular foxes. accounts haggle carefully alongside of the blithely even ideas.
 
 # Q11
-query I
+query IR
 select
     ps_partkey,
     sum(ps_supplycost * ps_availqty) as value
@@ -547,7 +547,7 @@ order by
 7219 8254985.30
 
 # Q12
-query I
+query TII
 select
     l_shipmode,
     sum(case
@@ -581,7 +581,7 @@ MAIL 647 945
 SHIP 620 943
 
 # Q13
-query I
+query II
 select
     c_count,
     count(*) as custdist
@@ -645,7 +645,7 @@ order by
 36 1
 
 # Q14
-query I
+query R
 select
             TRUNCATE(100.00 * sum(case
                              when p_type like 'PROMO%'
@@ -663,7 +663,7 @@ where
 16.28385
 
 # Q15
-query I
+query ITTTR
 with revenue as (
     select
         l_suppkey as supplier_no,
@@ -698,7 +698,7 @@ order by
 677 Supplier#000000677 8mhrffG7D2WJBSQbOGstQ 23-290-639-3315 1614410.29
 
 # Q15 with materialized cte
-query I
+query ITTTR
 with revenue as materialized (
     select
         l_suppkey as supplier_no,
@@ -734,7 +734,7 @@ order by
 
 
 # Q16
-query I
+query TTII
 select
     p_brand,
     p_type,
@@ -789,7 +789,7 @@ Brand#13 LARGE BURNISHED COPPER 45 8
 Brand#13 MEDIUM ANODIZED STEEL 23 8
 
 #Q17
-query I
+query R
 select
         truncate(sum(l_extendedprice) / 7.0,8) as avg_yearly
 from
@@ -811,7 +811,7 @@ where
 23512.75285714
 
 #Q17 variant
-query I
+query R
 SELECT
   TRUNCATE(sum(l_extendedprice) / 7.0, 8) AS avg_yearly
 FROM
@@ -833,7 +833,7 @@ WHERE
 23512.75285714
 
 #Q18
-query I
+query TIITRR
 select
     c_name,
     c_custkey,
@@ -874,7 +874,7 @@ Customer#000001775 1775 6882 1997-04-09 408368.10 303.00
 Customer#000011459 11459 551136 1993-05-19 386812.74 308.00
 
 # Q19
-query I
+query R
 select
     truncate(sum(l_extendedprice* (1 - l_discount)),3) as revenue
 from
@@ -947,7 +947,7 @@ where
 350370.483
 
 # Q20
-query I
+query TT
 select
     s_name,
     s_address
@@ -997,7 +997,7 @@ Supplier#000000729 pqck2ppy758TQpZCUAjPvlU55K3QjfL7Bi
 Supplier#000000935 ij98czM 2KzWe7dDTOxB8sq0UfCdvrX
 
 # Q21
-query I
+query TR
 select
     s_name,
     truncate(count(*),4) as numwait
@@ -1087,7 +1087,7 @@ Supplier#000000846 6.0
 Supplier#000000920 4.0
 
 # Q22
-query I
+query TIR
 select
     cntrycode,
     count(*) as numcust,
