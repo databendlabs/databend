@@ -94,6 +94,8 @@ fn cross_join(probe: DataBlock, build: DataBlock, predicate: Option<Expr>) -> Ha
         build_side_cache_info: None,
         runtime_filter: Default::default(),
         broadcast_id: None,
+        broadcast_right_sync_id: None,
+        broadcast_row_id_offset: None,
     }
 }
 

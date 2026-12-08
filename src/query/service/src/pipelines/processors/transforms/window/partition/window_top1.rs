@@ -445,7 +445,10 @@ impl WindowPartitionTop1 {
         }
         match &mut self.slots[slot] {
             Some(t) => t.add_block(block, &self.keys, &self.order_by),
-            None => Ok(buf.add_data_block(slot, block)),
+            None => {
+                buf.add_data_block(slot, block);
+                Ok(())
+            }
         }
     }
 

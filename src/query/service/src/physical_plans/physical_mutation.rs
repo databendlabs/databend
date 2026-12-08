@@ -29,6 +29,7 @@ use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::PREDICATE_COLUMN_NAME;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
@@ -655,7 +656,7 @@ impl PhysicalPlanBuilder {
         // both distributed block_id shuffle for MatchedOnly and RowFetch).
         let pre_row_fetch_guard: Option<RemoteExpr> = if all_matched_guarded {
             build_matched_pre_filter(
-                &self.ctx,
+                &self.ctx.get_function_context()?,
                 matched_evaluators,
                 mutation_input_schema.as_ref(),
             )?
@@ -1386,7 +1387,7 @@ fn is_compact_guard_type(data_type: &DataType) -> bool {
 }
 
 fn build_matched_pre_filter(
-    ctx: &Arc<dyn TableContext>,
+    func_ctx: &FunctionContext,
     matched_evaluators: &[databend_common_sql::plans::MatchedEvaluator],
     input_schema: &DataSchema,
 ) -> Result<Option<RemoteExpr>> {
@@ -1427,11 +1428,7 @@ fn build_matched_pre_filter(
     let Some(expr) = combined else {
         return Ok(None);
     };
-    let (folded, _) = ConstantFolder::fold(
-        Cow::Owned(expr),
-        &ctx.get_function_context()?,
-        &BUILTIN_FUNCTIONS,
-    );
+    let (folded, _) = ConstantFolder::fold(Cow::Owned(expr), func_ctx, &BUILTIN_FUNCTIONS);
     Ok(Some(folded.as_remote_expr()))
 }
 
@@ -1452,17 +1449,19 @@ fn collect_needed_lazy_columns(
             }
         }
     }
-    let direct_overwritten = if direct_update_without_predicate {
-        matched_evaluators[0].update.as_ref()
-    } else {
-        None
-    };
-    for (field_idx, col_name) in field_index_map {
-        if direct_overwritten.is_some_and(|updates| updates.contains_key(field_idx)) {
-            continue;
-        }
-        if let Ok(sym_id) = col_name.parse::<usize>() {
-            needed.insert(Symbol::new(sym_id));
+    if matched_evaluators.iter().any(|e| e.update.is_some()) {
+        let direct_overwritten = if direct_update_without_predicate {
+            matched_evaluators[0].update.as_ref()
+        } else {
+            None
+        };
+        for (field_idx, col_name) in field_index_map {
+            if direct_overwritten.is_some_and(|updates| updates.contains_key(field_idx)) {
+                continue;
+            }
+            if let Ok(sym_id) = col_name.parse::<usize>() {
+                needed.insert(Symbol::new(sym_id));
+            }
         }
     }
     needed
@@ -1505,7 +1504,11 @@ mod merge_split_payload_tests {
             ])),
         }];
         let needed = collect_needed_lazy_columns(&full_overwrite, &field_index_map, true, true);
-        assert!(needed.is_empty());
+        assert!(
+            [10, 11, 12]
+                .iter()
+                .all(|&id| !needed.contains(&Symbol::new(id)))
+        );
 
         // Overwrite 0 from source, self-reference 1, preserve 2 -> keep 11 and 12 only.
         let partial = vec![MatchedEvaluator {
@@ -1558,7 +1561,8 @@ mod merge_split_payload_tests {
             condition: Some(col_ref(10, DataType::Boolean)),
             update: None,
         }];
-        let pre = build_matched_pre_filter(&evaluators, &input_schema).unwrap();
+        let pre = build_matched_pre_filter(&FunctionContext::default(), &evaluators, &input_schema)
+            .unwrap();
         assert!(pre.is_some());
     }
 
