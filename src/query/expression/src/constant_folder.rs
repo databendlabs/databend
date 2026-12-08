@@ -23,6 +23,7 @@ use crate::FunctionContext;
 use crate::FunctionEval;
 use crate::FunctionRegistry;
 use crate::Scalar;
+use crate::ScalarRef;
 use crate::expression::Cast;
 use crate::expression::Constant;
 use crate::expression::Expr;
@@ -30,7 +31,13 @@ use crate::expression::FunctionCall;
 use crate::expression::LambdaFunctionCall;
 use crate::property::Domain;
 use crate::type_check::check_function;
+use crate::types::ArgType;
 use crate::types::DataType;
+use crate::types::NullableType;
+use crate::types::NumberDataType;
+use crate::types::NumberType;
+use crate::types::ReturnType;
+use crate::with_integer_mapped_type;
 
 mod fold_rules;
 mod monotonicity;
@@ -706,6 +713,14 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
                     );
                 }
 
+                if call.function.signature.name == "contains"
+                    && let Some(rewritten) =
+                        self.try_rewrite_contains_int_cast_to_string(call, &args_expr)
+                {
+                    let (folded, domain) = self.fold_once(Cow::Owned(rewritten));
+                    return (FoldResult::Changed(folded.into_expr()), domain);
+                }
+
                 if matches!(call.function.eval, FunctionEval::SRF { .. }) {
                     let result = node.finish_fold(args_expr, changed);
                     return (result, None);
@@ -771,6 +786,131 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
         debug_assert_eq!(&data_type, result_type);
 
         (result, domain)
+    }
+
+    /// Rewrite `contains(const_string_array, CAST(int_expr AS STRING))` into
+    /// `contains(const_int_array, int_expr)` keeping only canonical integer strings
+    /// (`parsed.to_string() == raw`). Non-canonical strings like `'01'`, `'+1'`, or
+    /// `'abc'` can never equal `CAST(int_expr AS STRING)`, so dropping them preserves
+    /// exact SQL semantics while unlocking native range pruning, Bloom index pruning,
+    /// and integer hash lookup.
+    fn try_rewrite_contains_int_cast_to_string<'e>(
+        &self,
+        call: &FunctionCall<Index>,
+        args_expr: &[FoldResult<'e, Index>],
+    ) -> Option<Expr<Index>> {
+        let [haystack_arg, needle_arg] = args_expr else {
+            return None;
+        };
+        let Expr::Constant(Constant {
+            span: arr_span,
+            scalar: Scalar::Array(arr_col),
+            data_type: arr_ty,
+        }) = haystack_arg.as_ref()
+        else {
+            return None;
+        };
+        let Expr::Cast(Cast {
+            is_try: false,
+            expr: inner,
+            dest_type,
+            ..
+        }) = needle_arg.as_ref()
+        else {
+            return None;
+        };
+
+        let (arr_nullable, elem_ty) = match arr_ty {
+            DataType::Array(elem_ty) => (false, elem_ty.as_ref()),
+            DataType::Nullable(inner_ty) => match inner_ty.as_ref() {
+                DataType::Array(elem_ty) => (true, elem_ty.as_ref()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if elem_ty.remove_nullable() != DataType::String
+            || dest_type.remove_nullable() != DataType::String
+        {
+            return None;
+        }
+        let DataType::Number(num_ty) = inner.data_type().remove_nullable() else {
+            return None;
+        };
+        if !num_ty.is_integer() {
+            return None;
+        }
+
+        let elem_nullable = elem_ty.is_nullable();
+        let new_arr_col = with_integer_mapped_type!(|NUM_TYPE| match num_ty {
+            NumberDataType::NUM_TYPE => {
+                if elem_nullable {
+                    let mut items: Vec<Option<NUM_TYPE>> = Vec::with_capacity(arr_col.len());
+                    for item in arr_col.iter() {
+                        match item {
+                            ScalarRef::Null => items.push(None),
+                            ScalarRef::String(s) => {
+                                if let Ok(v) = s.parse::<NUM_TYPE>() {
+                                    if v.to_string() == s {
+                                        items.push(Some(v));
+                                    }
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    NullableType::<NumberType<NUM_TYPE>>::upcast_column(NullableType::<
+                        NumberType<NUM_TYPE>,
+                    >::column_from_iter(
+                        items.into_iter(), &[]
+                    ))
+                } else {
+                    let mut items: Vec<NUM_TYPE> = Vec::with_capacity(arr_col.len());
+                    for item in arr_col.iter() {
+                        match item {
+                            ScalarRef::String(s) => {
+                                if let Ok(v) = s.parse::<NUM_TYPE>() {
+                                    if v.to_string() == s {
+                                        items.push(v);
+                                    }
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    NumberType::<NUM_TYPE>::upcast_column(items.into())
+                }
+            }
+            _ => return None,
+        });
+
+        let new_elem_ty = if elem_nullable {
+            DataType::Nullable(Box::new(DataType::Number(num_ty)))
+        } else {
+            DataType::Number(num_ty)
+        };
+        let mut new_arr_ty = DataType::Array(Box::new(new_elem_ty));
+        if arr_nullable {
+            new_arr_ty = DataType::Nullable(Box::new(new_arr_ty));
+        }
+
+        let new_args = vec![
+            Expr::Constant(Constant {
+                span: *arr_span,
+                scalar: Scalar::Array(new_arr_col),
+                data_type: new_arr_ty,
+            }),
+            (**inner).clone(),
+        ];
+
+        let rewritten = check_function(
+            call.span,
+            "contains",
+            call.id.params(),
+            new_args,
+            self.fn_registry,
+        )
+        .ok()?;
+        (rewritten.data_type() == &call.return_type).then_some(rewritten)
     }
 
     /// Rebuilds a call over its folded arguments, with `domain` as its domain. A call whose
