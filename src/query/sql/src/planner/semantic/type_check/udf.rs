@@ -793,8 +793,8 @@ where A: super::TypeCheckAdapter
             .set_span(span));
         }
 
-        if let Some(body) = self.aggregating_sql_udf_body(&udf)? {
-            return self.resolve_aggregating_sql_udf(span, udf, body, ast_args);
+        if let Some(body) = self.expanded_sql_udf_body(&udf)? {
+            return self.resolve_expanded_sql_udf(span, udf, body, ast_args);
         }
 
         let is_udaf = matches!(&udf.definition, UDFDefinition::UDAFScript(_));
@@ -864,7 +864,7 @@ where A: super::TypeCheckAdapter
 
     /// The body of `udf` if it is a SQL UDF that aggregates, see
     /// [`sql_udf_aggregates`].
-    fn aggregating_sql_udf_body(&mut self, udf: &UserDefinedFunction) -> Result<Option<Expr>> {
+    fn expanded_sql_udf_body(&mut self, udf: &UserDefinedFunction) -> Result<Option<Expr>> {
         let dialect = self.adapter.sql_dialect()?;
         let Some(body) = sql_udf_body(udf, dialect)? else {
             return Ok(None);
@@ -877,16 +877,18 @@ where A: super::TypeCheckAdapter
             &mut |name| self.resolve_udf_from_cache(name),
             0,
         )?;
-        Ok(aggregates.then_some(body))
+        let has_subquery = matches!(body.walk(&mut HasSubquery)?, VisitControl::Break(()));
+        Ok((aggregates || has_subquery).then_some(body))
     }
 
-    /// Resolve a call of a SQL UDF that aggregates by expanding its body, with
-    /// the arguments as written in place of the parameters, where the call
-    /// is. A body bound on its own, with the arguments bound before, could not
-    /// tell an argument of an aggregate function in it, evaluated before the
-    /// aggregate, from one outside, evaluated after it. An argument used more
-    /// than once is bound once for each use.
-    fn resolve_aggregating_sql_udf(
+    /// Resolve a call of a SQL UDF that aggregates or holds a subquery by
+    /// expanding its body, with the arguments as written in place of the
+    /// parameters, where the call is. A body bound on its own, with the
+    /// arguments bound before, could not tell an argument of an aggregate
+    /// function in it, evaluated before the aggregate, from one outside,
+    /// evaluated after it, and would bind its subqueries with metadata of its
+    /// own. An argument used more than once is bound once for each use.
+    fn resolve_expanded_sql_udf(
         &mut self,
         span: Span,
         udf: UserDefinedFunction,
@@ -1598,7 +1600,7 @@ impl SqlUdfParameterSubstitution<'_> {
             return Ok(());
         }
         let mut free_names = FreeNames {
-            shadowing: &self.lambda_params,
+            shadowing: Some(&self.lambda_params),
             name_resolution_ctx: self.name_resolution_ctx,
             lambda_params: Vec::new(),
         };
@@ -1607,6 +1609,25 @@ impl SqlUdfParameterSubstitution<'_> {
         };
         Err(ErrorCode::SemanticError(format!(
             "the argument of SQL UDF parameter {parameter} refers to {name}, which a lambda parameter of the same name in the body of the UDF shadows; rename the column or the lambda parameter"
+        ))
+        .set_span(span))
+    }
+
+    /// Reject `argument`, of the parameter `parameter`, substituted in a
+    /// subquery of the body if it refers to a column or holds a subquery: the
+    /// subquery would resolve the reference in its own FROM clause first,
+    /// rather than to the column of the caller.
+    fn reject_argument_in_subquery(&self, parameter: &str, argument: &Expr) -> Result<()> {
+        let mut free_names = FreeNames {
+            shadowing: None,
+            name_resolution_ctx: self.name_resolution_ctx,
+            lambda_params: Vec::new(),
+        };
+        let VisitControl::Break((name, span)) = argument.walk(&mut free_names)? else {
+            return Ok(());
+        };
+        Err(ErrorCode::SemanticError(format!(
+            "the argument of SQL UDF parameter {parameter} refers to {name}, but the parameter is used in a subquery of the body of the UDF, which could resolve it to a column of its own; pass a constant instead"
         ))
         .set_span(span))
     }
@@ -1645,10 +1666,11 @@ impl SqlUdfParameterSubstitution<'_> {
     }
 }
 
-/// Finds the first unqualified name of an expression that is free in it and
-/// one of `shadowing`, outside subqueries, which a lambda body cannot hold.
+/// Finds the first name of an expression that is free in it, outside
+/// subqueries, which a lambda body cannot hold: an unqualified one of
+/// `shadowing`, or, without `shadowing`, any column reference or subquery.
 struct FreeNames<'a> {
-    shadowing: &'a [String],
+    shadowing: Option<&'a [String]>,
     name_resolution_ctx: &'a NameResolutionContext,
     /// The parameters of the lambdas of the expression, which bind names in
     /// their bodies.
@@ -1660,26 +1682,31 @@ impl AstVisitor for FreeNames<'_> {
     type Break = (String, Span);
 
     fn visit_expr(&mut self, expr: &Expr) -> Result<VisitControl<Self::Break>> {
-        if let Expr::ColumnRef {
-            span,
-            column:
-                ColumnRef {
-                    database: None,
-                    table: None,
-                    column: ColumnID::Name(ident),
-                },
-        } = expr
+        let Expr::ColumnRef { span, column } = expr else {
+            return Ok(VisitControl::Continue);
+        };
+        let ColumnRef {
+            database: None,
+            table: None,
+            column: ColumnID::Name(ident),
+        } = column
+        else {
+            return Ok(match self.shadowing {
+                None => VisitControl::Break((column.to_string(), *span)),
+                Some(_) => VisitControl::Continue,
+            });
+        };
+        let name = normalize_identifier(ident, self.name_resolution_ctx).name;
+        if self
+            .shadowing
+            .is_none_or(|shadowing| shadowing.contains(&name))
+            && !self
+                .lambda_params
+                .iter()
+                .flatten()
+                .any(|param| *param == name)
         {
-            let name = normalize_identifier(ident, self.name_resolution_ctx).name;
-            if self.shadowing.contains(&name)
-                && !self
-                    .lambda_params
-                    .iter()
-                    .flatten()
-                    .any(|param| *param == name)
-            {
-                return Ok(VisitControl::Break((name, *span)));
-            }
+            return Ok(VisitControl::Break((name, *span)));
         }
         Ok(VisitControl::Continue)
     }
@@ -1718,8 +1745,23 @@ impl AstVisitor for FreeNames<'_> {
         Ok(VisitControl::SkipChildren)
     }
 
+    fn visit_query(&mut self, query: &Query) -> Result<VisitControl<Self::Break>> {
+        Ok(match self.shadowing {
+            None => VisitControl::Break(("a subquery".to_string(), query.span)),
+            Some(_) => VisitControl::SkipChildren,
+        })
+    }
+}
+
+/// Finds a subquery of an expression.
+struct HasSubquery;
+
+impl AstVisitor for HasSubquery {
+    type Error = ErrorCode;
+    type Break = ();
+
     fn visit_query(&mut self, _query: &Query) -> Result<VisitControl<Self::Break>> {
-        Ok(VisitControl::SkipChildren)
+        Ok(VisitControl::Break(()))
     }
 }
 
@@ -1744,6 +1786,9 @@ impl AstVisitorMut for SqlUdfParameterSubstitution<'_> {
                 if let Some(argument) = self.arguments.get(&name) {
                     if !self.lenient {
                         self.reject_captured_argument(&name, argument)?;
+                        if self.subquery_depth > 0 {
+                            self.reject_argument_in_subquery(&name, argument)?;
+                        }
                     }
                     *expr = argument.clone();
                     return Ok(VisitControl::SkipChildren);

@@ -665,6 +665,34 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             ],
             sql: "SELECT sql_scalar_capture(a) FROM t",
         },
+        SqlTestCase {
+            name: "scalar_sql_udf_body_subquery_refers_to_caller_column",
+            description: "A scalar SQL UDF with a subquery is expanded where it is called, so a column of the caller in the subquery is bound with the metadata of the query.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE TABLE s(c INT)",
+                "CREATE OR REPLACE FUNCTION sql_count_b (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM s WHERE s.c = b) + x $$",
+            ],
+            sql: "SELECT sql_count_b(a) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_column_argument_in_body_subquery_is_rejected",
+            description: "An argument that refers to a column is rejected where its parameter is used in a subquery of the body, which would resolve `a` to its own column rather than to the column of the caller.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_count_below (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM t WHERE a < x) $$",
+            ],
+            sql: "SELECT sql_count_below(a) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_constant_argument_in_body_subquery_is_substituted",
+            description: "A constant argument is substituted in a subquery of the body.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_count_below (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM t WHERE a < x) $$",
+            ],
+            sql: "SELECT sql_count_below(2) FROM t",
+        },
     ];
 
     run_binder_cases("binder_nested_udf.txt", &cases).await

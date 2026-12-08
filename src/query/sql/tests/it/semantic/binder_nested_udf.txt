@@ -161,3 +161,66 @@ EvalScalar
     └── limit: NONE
 
 
+=== scalar_sql_udf_body_subquery_refers_to_caller_column ===
+description: A scalar SQL UDF with a subquery is expanded where it is called, so a column of the caller in the subquery is bound with the metadata of the query.
+sql: SELECT sql_count_b(a) FROM t
+status: ok
+EvalScalar
+├── scalars: [sql_count_b(CAST(plus(SUBQUERY AS (#3), CAST(t.a (#0) AS Int32 NULL)) AS Int64 NULL)) AS (#4)]
+├── subquerys
+│   └── Subquery (Scalar)
+│       ├── output_column: COUNT(*) (#3)
+│       └── EvalScalar
+│           ├── scalars: [COUNT(*) (#3) AS (#3)]
+│           └── Aggregate(Initial)
+│               ├── group items: []
+│               ├── aggregate functions: [count() AS (#3)]
+│               └── Filter
+│                   ├── filters: [eq(s.c (#2), t.b (#1))]
+│                   └── Scan
+│                       ├── table: default.s (#1)
+│                       ├── filters: []
+│                       ├── order by: []
+│                       └── limit: NONE
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: []
+    ├── order by: []
+    └── limit: NONE
+
+
+=== sql_udf_column_argument_in_body_subquery_is_rejected ===
+description: An argument that refers to a column is rejected where its parameter is used in a subquery of the body, which would resolve `a` to its own column rather than to the column of the caller.
+sql: SELECT sql_count_below(a) FROM t
+status: error
+code: 1065
+message: the argument of SQL UDF parameter x refers to a, but the parameter is used in a subquery of the body of the UDF, which could resolve it to a column of its own; pass a constant instead
+
+=== sql_udf_constant_argument_in_body_subquery_is_substituted ===
+description: A constant argument is substituted in a subquery of the body.
+sql: SELECT sql_count_below(2) FROM t
+status: ok
+EvalScalar
+├── scalars: [sql_count_below(CAST(SUBQUERY AS (#4) AS Int64 NULL)) AS (#5)]
+├── subquerys
+│   └── Subquery (Scalar)
+│       ├── output_column: COUNT(*) (#4)
+│       └── EvalScalar
+│           ├── scalars: [COUNT(*) (#4) AS (#4)]
+│           └── Aggregate(Initial)
+│               ├── group items: []
+│               ├── aggregate functions: [count() AS (#4)]
+│               └── Filter
+│                   ├── filters: [lt(t.a (#2), 2)]
+│                   └── Scan
+│                       ├── table: default.t (#1)
+│                       ├── filters: []
+│                       ├── order by: []
+│                       └── limit: NONE
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: []
+    ├── order by: []
+    └── limit: NONE
+
+
