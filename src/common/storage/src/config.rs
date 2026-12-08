@@ -159,9 +159,8 @@ impl StorageSecurityRegistry {
 
 /// Whether the current thread runs the node's own history log queries.
 ///
-/// These queries may still expand objects defined by SQL users, so the context
-/// alone does not make a storage location trusted. Storage trust is decided by
-/// comparing the resolved storage params with `log.history.storage`, see
+/// Storage trust is decided by comparing the resolved storage params with
+/// `log.history.storage`, see
 /// [`is_history_log_stage`], [`is_history_log_table`] and
 /// [`is_history_log_location`].
 pub fn is_history_log_context() -> bool {

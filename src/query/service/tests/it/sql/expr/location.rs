@@ -516,8 +516,7 @@ async fn test_parse_uri_location_in_history_scope() -> anyhow::Result<()> {
     }
     in_history_scope(fs_location("/history/")).await?;
 
-    // History log queries may expand user-defined objects, e.g. a view, so
-    // other locations get no trust from the query context alone.
+    // Locations with other params get the normal handling.
     for location in locations("other") {
         let sp = in_history_scope(location).await?;
         assert_eq!(credential_chain(&sp), None, "{sp:?}");

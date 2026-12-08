@@ -546,8 +546,7 @@ pub async fn parse_uri_location(
     allow_insecure: bool,
 ) -> databend_common_exception::Result<(StorageParams, String)> {
     let (sp, path) = build_uri_location(l)?;
-    // History log queries trust only the locations of their own stage and
-    // tables, not any location they happen to resolve, e.g. through a view.
+    // Storage trust is decided by comparing params with `log.history.storage`.
     let is_history_log = is_history_log_location(&sp);
     resolve_uri_location(sp, path, allow_insecure, is_history_log).await
 }
