@@ -3179,6 +3179,60 @@ async fn test_query_owner_with_sandbox_settings() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_concurrent_query_id_retry_in_transaction() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let ddl = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "create table http_txn_retry (id int)",
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(ddl.state, ExecuteStateKind::Succeeded, "{ddl:?}");
+
+    let begin = TestHttpQueryRequest::new(serde_json::json!({"sql": "begin"}))
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    assert_eq!(begin.state, ExecuteStateKind::Succeeded, "{begin:?}");
+    let body = serde_json::json!({
+        "sql": "insert into http_txn_retry values (1)",
+        "session": begin.session.unwrap(),
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("x-databend-query-id", "http-txn-retry-insert".parse()?);
+    let mut first = TestHttpQueryRequest::new(body.clone()).with_headers(headers.clone());
+    let mut retry = TestHttpQueryRequest::new(body).with_headers(headers);
+    let (first, retry) = tokio::try_join!(first.fetch_begin(), retry.fetch_begin())?;
+    for (status, reply, body) in [&first, &retry] {
+        assert_eq!(*status, StatusCode::OK, "{body}");
+        assert_eq!(reply.id, "http-txn-retry-insert", "{body}");
+        assert_eq!(reply.state, ExecuteStateKind::Succeeded, "{body}");
+    }
+
+    let commit = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "commit",
+        "session": first.1.session.or(retry.1.session).unwrap(),
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(commit.state, ExecuteStateKind::Succeeded, "{commit:?}");
+    let count = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select count(*) from http_txn_retry",
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(count.state, ExecuteStateKind::Succeeded, "{count:?}");
+    assert_eq!(count.data, vec![vec![Some("1".to_owned())]]);
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn test_client_query_id_retry_checks_tenant_owner() -> anyhow::Result<()> {
     let config = ConfigBuilder::create().with_management_mode().config();
