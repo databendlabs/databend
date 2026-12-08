@@ -29,6 +29,7 @@ pub mod top_n_boundary_cache;
 mod block_partition_meta;
 mod data_source_with_meta;
 mod partition_stream;
+mod progressive_limit;
 mod util;
 
 pub use block_partition_meta::BlockPartitionMeta;

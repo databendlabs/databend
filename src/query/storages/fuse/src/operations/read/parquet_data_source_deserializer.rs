@@ -56,6 +56,7 @@ use crate::io::BlockReader;
 use crate::io::RowSelection;
 use crate::io::VirtualColumnReader;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
+use crate::operations::read::progressive_limit::ProgressiveLimitPermit;
 
 pub struct DeserializeDataTransform {
     ctx: Arc<dyn TableContext>,
@@ -86,6 +87,9 @@ pub struct DeserializeDataTransform {
     all_true_state: Option<(ReadState, DataSchema)>,
     /// The block whose batches are being output, see [`ReadState::start_batches`].
     pending: Option<PendingBlock>,
+    /// Progressive LIMIT permit held until all batches of the current block are
+    /// decoded and consumed downstream.
+    active_permit: Option<ProgressiveLimitPermit>,
 }
 
 /// A block decoded in batches: the next batch is decoded only once downstream took the
@@ -158,6 +162,7 @@ impl DeserializeDataTransform {
             all_true_reader,
             all_true_state: None,
             pending: None,
+            active_permit: None,
         })))
     }
 }
@@ -436,6 +441,7 @@ impl Processor for DeserializeDataTransform {
     fn event(&mut self) -> Result<Event> {
         if self.output.is_finished() {
             self.finish_pending();
+            self.active_permit = None;
             self.input.finish();
             return Ok(Event::Finished);
         }
@@ -458,6 +464,13 @@ impl Processor for DeserializeDataTransform {
             return Ok(Event::Sync);
         }
 
+        // Every batch of the previous block has been decoded, pushed, and
+        // consumed downstream without finishing the output port: mark its
+        // progressive LIMIT permit completed before pulling the next block.
+        if let Some(mut permit) = self.active_permit.take() {
+            permit.mark_completed();
+        }
+
         if self.input.has_data() {
             let mut data_block = self.input.pull_data().unwrap()?;
             if let Some(source_meta) = data_block.take_meta() {
@@ -466,6 +479,7 @@ impl Processor for DeserializeDataTransform {
                 {
                     self.parts = source_meta.meta;
                     self.chunks = source_meta.data;
+                    self.active_permit = source_meta.permit;
                     return Ok(Event::Sync);
                 }
             }

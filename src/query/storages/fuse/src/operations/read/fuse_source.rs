@@ -48,6 +48,7 @@ use crate::operations::read::partition_stream::PartitionStream;
 use crate::operations::read::partition_stream::PartitionStreamSource;
 use crate::operations::read::partition_stream::ReceiverPartitionStream;
 use crate::operations::read::partition_stream::StealPartitionStream;
+use crate::operations::read::progressive_limit::ProgressiveLimitGate;
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_fuse_source_pipeline(
@@ -66,7 +67,12 @@ pub fn build_fuse_source_pipeline(
     (max_threads, max_io_requests) = adjust_threads_and_request(max_threads, max_io_requests, plan);
 
     let batch_size = ctx.get_settings().get_storage_fetch_part_num()? as usize;
-    let source_batch_size = if receiver.is_some() { 1 } else { batch_size };
+    let limit_only = ctx.get_runtime_scan_filters(plan.scan_id).has_limit_only();
+    let source_batch_size = if receiver.is_some() || limit_only {
+        1
+    } else {
+        batch_size
+    };
     build_fuse_partitions_source_pipeline(
         ctx.clone(),
         pipeline,
@@ -200,6 +206,11 @@ pub(crate) fn build_fuse_read_transform_pipeline(
     } else {
         None
     };
+    let runtime_scan_filters = ctx.get_runtime_scan_filters(plan.scan_id);
+    let progressive_limit_gate = runtime_scan_filters
+        .has_limit_only()
+        .then(|| ProgressiveLimitGate::new(max_io_requests, runtime_scan_filters));
+
     pipeline.add_transform(|input, output| {
         ReadDataTransform::create(
             plan.scan_id,
@@ -212,6 +223,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             record_partitions,
             prewhere_info,
             outputs_columns,
+            progressive_limit_gate.clone(),
             input,
             output,
         )

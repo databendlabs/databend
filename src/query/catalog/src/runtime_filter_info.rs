@@ -163,6 +163,10 @@ pub trait RuntimeScanFilter: Send + Sync {
     fn preferred_order(&self) -> Option<RuntimeScanOrder> {
         None
     }
+
+    fn is_limit(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Default)]
@@ -212,6 +216,12 @@ impl RuntimeScanFilters {
             }
         }
         None
+    }
+
+    /// True when this scan has at least one runtime LIMIT filter and no
+    /// preferred-order (TopN) filter.
+    pub fn has_limit_only(&self) -> bool {
+        self.filters.iter().any(|filter| filter.is_limit()) && self.preferred_filter().is_none()
     }
 }
 
@@ -419,6 +429,10 @@ impl RuntimeScanFilter for RuntimeLimitFilter {
 
     fn recheck_notified(&self) -> RuntimeScanFilterFuture {
         self.recheck.notified()
+    }
+
+    fn is_limit(&self) -> bool {
+        true
     }
 }
 

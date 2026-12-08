@@ -44,6 +44,7 @@ use crate::FuseBlockPartInfo;
 use crate::io::BlockReader;
 use crate::operations::read::block_partition_meta::BlockPartitionMeta;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
+use crate::operations::read::progressive_limit::ProgressiveLimitGate;
 use crate::pruning::ExprRuntimePruner;
 use crate::pruning::RuntimeFilterExpr;
 
@@ -56,6 +57,7 @@ pub struct ReadDataTransform {
     index_score: Option<InternalColumnType>,
     context: Arc<dyn TableContext>,
     runtime_scan_filters: RuntimeScanFilters,
+    progressive_limit_gate: Option<Arc<ProgressiveLimitGate>>,
     expr_runtime_pruner: Option<ExprRuntimePruner>,
     record_partitions: bool,
     parts: std::vec::IntoIter<PartInfoPtr>,
@@ -82,6 +84,7 @@ impl ReadDataTransform {
         record_partitions: bool,
         prewhere_info: Option<&PrewhereInfo>,
         outputs_columns: bool,
+        progressive_limit_gate: Option<Arc<ProgressiveLimitGate>>,
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
     ) -> Result<ProcessorPtr> {
@@ -109,6 +112,7 @@ impl ReadDataTransform {
                 index_score,
                 context: ctx,
                 runtime_scan_filters,
+                progressive_limit_gate,
                 expr_runtime_pruner: None,
                 record_partitions,
                 parts: Vec::new().into_iter(),
@@ -233,6 +237,18 @@ impl AsyncBlockingTransform for ReadDataTransform {
                 }
             }
 
+            let permit = match &self.progressive_limit_gate {
+                Some(gate) => match gate.acquire().await {
+                    Some(permit) => Some(permit),
+                    None => {
+                        self.parts = Vec::new().into_iter();
+                        self.expr_runtime_pruner = None;
+                        return Ok(None);
+                    }
+                },
+                None => None,
+            };
+
             let read_block_context =
                 all_true_read_block_context.unwrap_or(&self.read_block_context);
             let mut source = if self.runtime_scan_filters.is_empty() {
@@ -257,7 +273,11 @@ impl AsyncBlockingTransform for ReadDataTransform {
 
             source.condition = condition;
             return Ok(Some(DataBlock::empty_with_meta(
-                DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(source)]),
+                DataSourceWithMeta::create_with_permit(
+                    vec![part],
+                    vec![BlockSource::Parquet(source)],
+                    permit,
+                ),
             )));
         }
 

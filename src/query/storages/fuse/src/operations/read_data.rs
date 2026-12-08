@@ -144,7 +144,11 @@ impl FuseTable {
             };
         };
 
-        let batch_size = ctx.get_settings().get_storage_fetch_part_num()? as usize;
+        let batch_size = if ctx.get_runtime_scan_filters(plan.scan_id).has_limit_only() {
+            1
+        } else {
+            ctx.get_settings().get_storage_fetch_part_num()? as usize
+        };
         // Metadata delivery is cheap and a single receiver preserves useful batching. Block reads
         // are expanded back to the configured IO parallelism after the exchange.
         build_fuse_partitions_source_pipeline(ctx, pipeline, plan, 1, Some(receiver), batch_size)
