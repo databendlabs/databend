@@ -18,7 +18,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use databend_common_exception::ErrorCode;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::ROW_ID_COLUMN_ID;
@@ -300,13 +299,11 @@ fn test_internal_column_ids_do_not_overflow() -> anyhow::Result<()> {
     assert_eq!(next_column_id, ROW_ID_COLUMN_ID);
 
     let mut schema = TableSchema::new(vec![TableField::new("a", TableDataType::Boolean)]);
-    schema
-        .add_internal_field(
-            ROW_ID_COL_NAME,
-            row_id.data_type().clone(),
-            ROW_ID_COLUMN_ID,
-        )
-        .unwrap();
+    schema.add_internal_field(
+        ROW_ID_COL_NAME,
+        row_id.data_type().clone(),
+        ROW_ID_COLUMN_ID,
+    );
     assert_eq!(schema.next_column_id(), 1);
     assert!(!schema.is_column_deleted(ROW_ID_COLUMN_ID));
     // A missing ID makes the lookup walk past the internal column.
@@ -765,68 +762,4 @@ fn test_geography_as_arrow() {
     let arr = col.clone().into_arrow_rs();
     let got = Column::from_arrow_rs(arr, &data_type).unwrap();
     assert_eq!(col, got)
-}
-
-#[test]
-fn test_index_of_field() -> anyhow::Result<()> {
-    let uint64 = TableDataType::Number(NumberDataType::UInt64).wrap_nullable();
-    let stream_column = TableField::new_from_column_id("_origin_version", uint64.clone(), 100);
-    let mut schema = TableSchema::new(vec![TableField::new("a", TableDataType::String)]);
-    schema.add_internal_field("_origin_version", uint64.clone(), 100)?;
-    assert_eq!(schema.index_of_field(&stream_column)?, 1);
-
-    let mismatch = [
-        // Another column id.
-        TableField::new_from_column_id("_origin_version", uint64.clone(), 101),
-        // Another type.
-        TableField::new_from_column_id("_origin_version", TableDataType::String, 100),
-    ];
-    for field in mismatch {
-        let err = schema.index_of_field(&field).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::TABLE_SCHEMA_MISMATCH, "{field:?}");
-    }
-
-    // A table column of the same name comes first and is found by `index_of`.
-    let mut schema = TableSchema::new(vec![
-        TableField::new("_origin_version", TableDataType::String),
-        TableField::new("a", TableDataType::String),
-    ]);
-    schema.fields.push(stream_column.clone());
-    assert_eq!(schema.index_of("_origin_version")?, 0);
-    let err = schema.index_of_field(&stream_column).unwrap_err();
-    assert_eq!(err.code(), ErrorCode::TABLE_SCHEMA_MISMATCH);
-    // Even when the first column of the name matches.
-    schema.fields.swap(0, 2);
-    let err = schema.index_of_field(&stream_column).unwrap_err();
-    assert_eq!(err.code(), ErrorCode::TABLE_SCHEMA_MISMATCH);
-
-    let missing = TableField::new_from_column_id("b", TableDataType::String, 1);
-    assert_eq!(
-        schema.index_of_field(&missing).unwrap_err().code(),
-        ErrorCode::BAD_ARGUMENTS
-    );
-    Ok(())
-}
-
-#[test]
-fn test_add_internal_field_with_taken_name() -> anyhow::Result<()> {
-    let uint64 = TableDataType::Number(NumberDataType::UInt64);
-    let mut schema = TableSchema::new(vec![TableField::new(
-        ROW_ID_COL_NAME,
-        TableDataType::String,
-    )]);
-    let err = schema
-        .add_internal_field(ROW_ID_COL_NAME, uint64.clone(), ROW_ID_COLUMN_ID)
-        .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::TABLE_SCHEMA_MISMATCH);
-    assert_eq!(schema.num_fields(), 1);
-
-    let mut schema = TableSchema::new(vec![TableField::new("a", TableDataType::String)]);
-    schema.add_internal_field(ROW_ID_COL_NAME, uint64.clone(), ROW_ID_COLUMN_ID)?;
-    let err = schema
-        .add_internal_field(ROW_ID_COL_NAME, uint64, ROW_ID_COLUMN_ID)
-        .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::TABLE_SCHEMA_MISMATCH);
-    assert_eq!(schema.num_fields(), 2);
-    Ok(())
 }

@@ -159,17 +159,13 @@ impl VirtualColumnReader {
                         infer_schema_type(&value_slot.data_type.remove_nullable()).ok()?,
                     ],
                 }));
-                schema
-                    .add_internal_field(&slot_id.0.to_string(), data_type, slot_id.0)
-                    .ok()?;
+                schema.add_internal_field(&slot_id.0.to_string(), data_type, slot_id.0);
             } else {
-                schema
-                    .add_internal_field(
-                        &slot_id.0.to_string(),
-                        infer_schema_type(&slot.data_type).ok()?,
-                        slot_id.0,
-                    )
-                    .ok()?;
+                schema.add_internal_field(
+                    &slot_id.0.to_string(),
+                    infer_schema_type(&slot.data_type).ok()?,
+                    slot_id.0,
+                );
             }
         }
 

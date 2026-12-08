@@ -344,7 +344,7 @@ impl PruningContext {
         // Internal column pruner, if there are predicates using internal columns,
         // we can use them to prune segments and blocks.
         let internal_column_pruner =
-            InternalColumnPruner::try_create(func_ctx, filter_expr.as_ref(), &table_schema);
+            InternalColumnPruner::try_create(func_ctx, filter_expr.as_ref());
 
         let pruning_semaphore = Arc::new(Semaphore::new(max_concurrency));
         let pruning_ctx = Arc::new(PruningContext {

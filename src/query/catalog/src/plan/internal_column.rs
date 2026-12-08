@@ -62,9 +62,6 @@ use databend_storages_common_table_meta::meta::try_extract_uuid_str_from_path;
 use roaring::RoaringTreemap;
 use uuid::Uuid;
 
-use crate::plan::StreamColumn;
-use crate::plan::StreamColumnType;
-
 // Segment and Block id Bits when generate internal column `_row_id`
 // Assumes that the max block count of a segment is 2 ^ NUM_BLOCK_ID_BITS
 // Since `DEFAULT_BLOCK_PER_SEGMENT` is 1000, so `block_id` 10 bits is enough.
@@ -319,17 +316,8 @@ impl InternalColumn {
                 )
             }
             InternalColumnType::ChangeRowId => {
-                let origin_block_id_index = schema.index_of_field(
-                    &StreamColumn::new(ORIGIN_BLOCK_ID_COL_NAME, StreamColumnType::OriginBlockId)
-                        .table_field(),
-                )?;
-                let origin_row_num_index = schema.index_of_field(
-                    &StreamColumn::new(
-                        ORIGIN_BLOCK_ROW_NUM_COL_NAME,
-                        StreamColumnType::OriginRowNum,
-                    )
-                    .table_field(),
-                )?;
+                let origin_block_id_index = schema.index_of(ORIGIN_BLOCK_ID_COL_NAME)?;
+                let origin_row_num_index = schema.index_of(ORIGIN_BLOCK_ROW_NUM_COL_NAME)?;
                 if [origin_block_id_index, origin_row_num_index]
                     .into_iter()
                     .any(|index| index >= block.num_columns())

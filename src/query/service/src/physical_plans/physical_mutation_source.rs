@@ -71,8 +71,6 @@ use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
-use crate::physical_plans::physical_table_scan::base_table_field_index;
-use crate::physical_plans::physical_table_scan::check_base_table_field;
 use crate::pipelines::PipelineBuilder;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextSettings;
@@ -341,8 +339,8 @@ impl PhysicalPlanBuilder {
                     });
                     field_index
                 }
-                ColumnEntry::BaseTableColumn(column) => {
-                    base_table_field_index(&table_schema, column)?
+                ColumnEntry::BaseTableColumn(BaseTableColumn { column_name, .. }) => {
+                    table_schema.index_of(column_name)?
                 }
                 _ => symbol.as_field_index(),
             };
@@ -366,56 +364,39 @@ impl PhysicalPlanBuilder {
             Some(combine_filters(&self.ctx.get_function_context()?, predicates)?.filter)
         };
         let mut fields = Vec::with_capacity(mutation_source.columns.len());
-        let mut column_names = HashMap::with_capacity(mutation_source.columns.len());
         for column_index in mutation_source.columns.iter() {
             let column = metadata.column(*column_index);
-            // The columns are resolved by name, so a name must not be taken by two columns, such
-            // as a table column and a stream column.
-            if let Some(previous) = column_names.insert(column.name(), *column_index) {
-                if matches!(metadata.column(previous), ColumnEntry::BaseTableColumn(_))
-                    || matches!(column, ColumnEntry::BaseTableColumn(_))
-                {
-                    return Err(ErrorCode::TableSchemaMismatch(format!(
-                        "more than one column named {:?} in the mutation source of table {}",
-                        column.name(),
-                        metadata.table(mutation_source.table_index).name(),
-                    )));
-                }
-            }
             // Ignore virtual computed columns.
-            if let Ok(field_index) = mutation_source.schema.index_of(&column.name()) {
-                if let ColumnEntry::BaseTableColumn(base_column) = column {
-                    check_base_table_field(&mutation_source.schema, field_index, base_column)?;
-                }
+            if let Ok(column_id) = mutation_source.schema.index_of(&column.name()) {
                 // A partial UPDATE reads the columns it reads or writes, and the columns of the
                 // filters, which for a field of a tuple is the whole tuple.
                 if partial_update
                     && !required.contains(column_index)
-                    && !read_partition_fields.contains(&field_index)
+                    && !read_partition_fields.contains(&column_id)
                 {
                     continue;
                 }
-                fields.push((*column_index, field_index));
+                fields.push((column.name(), *column_index, column_id));
             }
         }
-        fields.sort_by_key(|(_, field_index)| *field_index);
+        fields.sort_by_key(|(_, _, id)| *id);
         // `mutation_source.schema` lacks only the virtual computed columns of
         // `schema_with_stream()`, which a table that takes partial updates does not have.
         let read_columns = partial_update.then(|| {
             fields
                 .iter()
-                .map(|(_, field_index)| *field_index)
+                .map(|(_, _, field_index)| *field_index)
                 .collect::<Vec<_>>()
         });
 
         let mut fields = fields
             .into_iter()
-            .map(|(index, field_index)| {
-                let data_type =
-                    DataType::from(mutation_source.schema.field(field_index).data_type());
-                DataField::new(&index.to_string(), data_type)
+            .map(|(name, index, _)| {
+                let table_field = mutation_source.schema.field_with_name(&name)?;
+                let data_type = DataType::from(table_field.data_type());
+                Ok(DataField::new(&index.to_string(), data_type))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         if let Some(predicate_index) = mutation_source.predicate_column_index {
             fields.push(DataField::new(

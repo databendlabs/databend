@@ -650,24 +650,14 @@ impl TableSchema {
     }
 
     // Every internal column has constant column id, no need to generate column id of internal columns.
-    //
-    // Internal columns are looked up by name, so the name must not be taken by another field.
     pub fn add_internal_field(
         &mut self,
         name: &str,
         data_type: TableDataType,
         column_id: ColumnId,
-    ) -> Result<()> {
-        if let Some(field) = self.fields.iter().find(|f| f.name() == name) {
-            return Err(ErrorCode::TableSchemaMismatch(format!(
-                "cannot add internal column {name:?} of column id {column_id}, the schema has a \
-                 column of this name of column id {}",
-                field.column_id(),
-            )));
-        }
+    ) {
         let field = TableField::new_from_column_id(name, data_type, column_id);
         self.fields.push(field);
-        Ok(())
     }
 
     pub fn remove_internal_fields(&mut self) {
@@ -856,26 +846,6 @@ impl TableSchema {
             "Unable to get field named \"{}\". Valid fields: {:?}",
             name, valid_fields
         )))
-    }
-
-    /// Find the index of the field named like `field`, which must be the only field of that
-    /// name and have the column id and the type of `field`.
-    ///
-    /// Stream columns and internal columns are appended to a table schema and then looked up by
-    /// name, so a table column of the same name would be found in their place.
-    pub fn index_of_field(&self, field: &TableField) -> Result<FieldIndex> {
-        let index = self.index_of(&field.name)?;
-        let found = &self.fields[index];
-        let num_named = self.fields.iter().filter(|f| f.name == field.name).count();
-        if num_named > 1 || found.column_id != field.column_id || found.data_type != field.data_type
-        {
-            return Err(ErrorCode::TableSchemaMismatch(format!(
-                "expected one column named {:?} of column id {} and type {}, found {num_named} \
-                 columns of this name, the first of column id {} and type {}",
-                field.name, field.column_id, field.data_type, found.column_id, found.data_type,
-            )));
-        }
-        Ok(index)
     }
 
     /// Look up a column by name and return a immutable reference to the column along with

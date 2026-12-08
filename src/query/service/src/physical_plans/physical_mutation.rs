@@ -146,7 +146,7 @@ impl PartialUpdate {
         let schema = fuse_table.schema_with_stream()?;
         let mut fields = update_list.keys().copied().collect::<BTreeSet<_>>();
         for stream_column in fuse_table.stream_columns() {
-            fields.insert(schema.index_of_field(&stream_column.table_field())?);
+            fields.insert(schema.index_of(stream_column.column_name())?);
         }
         if fields.len() >= fuse_table.all_column_indices()?.len() {
             return Ok(None);
@@ -957,7 +957,7 @@ fn build_mutation_row_fetch(
         has_inner_column,
         true,
         true,
-    )?;
+    );
     RowFetch::check_fetched_fields(
         &table_schema,
         &cols_to_fetch,

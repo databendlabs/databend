@@ -21,9 +21,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
-use databend_common_expression::FunctionContext;
-use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
-use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
 use databend_common_expression::TableDataType;
@@ -33,8 +30,6 @@ use databend_common_expression::block_debug::pretty_format_blocks;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema::UpdateTableMetaReq;
-use databend_common_sql::StreamContext;
-use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::FuseCaches;
 use databend_meta_client::types::MatchSeq;
@@ -204,10 +199,16 @@ async fn test_snapshot_columns_named_as_appended_columns() -> anyhow::Result<()>
         "+----------+----------+----------+----------+",
     ];
     assert_eq!(query(&fixture, &sql).await?, expected.join("\n"), "{sql}");
-    // Lazy row fetch and MERGE need the row id of the table.
+    // Lazy row fetch needs the row id of the table, but the scan outputs the table column of
+    // that name, so RowFetch finds no row id column.
     for sql in [
         format!("SELECT a, b FROM {db}.t WHERE _row_id IS NULL ORDER BY a LIMIT 1"),
         format!("SELECT * FROM {db}.t ORDER BY _row_id LIMIT 1"),
+    ] {
+        assert_error(query(&fixture, &sql).await, ErrorCode::BAD_ARGUMENTS, &sql);
+    }
+    // MERGE reads the row id as an internal column.
+    for sql in [
         format!(
             "MERGE INTO {db}.t USING (SELECT 3 AS a, 'm' AS b) s ON t.a = s.a \
              WHEN MATCHED THEN UPDATE SET t.b = s.b"
@@ -307,7 +308,7 @@ async fn test_table_column_with_stream_column_id() -> anyhow::Result<()> {
         column.name(),
         column.data_type().clone(),
         column.column_id(),
-    )?;
+    );
     table
         .commit_to_meta_server(
             ctx.as_ref(),
@@ -350,7 +351,7 @@ async fn test_table_column_with_stream_column_id() -> anyhow::Result<()> {
         column.name(),
         column.data_type().clone(),
         column.column_id(),
-    )?;
+    );
     meta.schema = Arc::new(schema);
     catalog
         .update_single_table_meta(
@@ -435,92 +436,5 @@ fn test_row_fetch_fetched_fields() {
     ] {
         let err = check(&fields, need_wrap_nullable).unwrap_err();
         assert_eq!(err.code(), ErrorCode::TABLE_SCHEMA_MISMATCH, "{fields:?}");
-    }
-}
-
-/// The stream columns of the input of a [`StreamContext`] are looked up by name.
-#[test]
-fn test_stream_context_input_schema() {
-    let [version, block_id, row_num] = [
-        ORIGIN_VERSION_COL_NAME,
-        ORIGIN_BLOCK_ID_COL_NAME,
-        ORIGIN_BLOCK_ROW_NUM_COL_NAME,
-    ]
-    .map(|name| {
-        STREAM_COLUMN_FACTORY
-            .get_stream_column(name)
-            .unwrap()
-            .table_field()
-    });
-    let create = |fields: &[TableField]| {
-        StreamContext::try_create_with_input_schema(
-            FunctionContext::default(),
-            &TableSchema {
-                fields: fields.to_vec(),
-                ..Default::default()
-            },
-            1,
-            false,
-            false,
-        )
-    };
-    let a = TableField::new("a", TableDataType::Number(NumberDataType::Int32));
-    let fields = [
-        a.clone(),
-        version.clone(),
-        block_id.clone(),
-        row_num.clone(),
-    ];
-    if let Err(err) = create(&fields) {
-        panic!("{err}");
-    }
-
-    let user_version =
-        TableField::new_from_column_id(ORIGIN_VERSION_COL_NAME, TableDataType::String, 1);
-    let version_of_another_type = TableField::new_from_column_id(
-        ORIGIN_VERSION_COL_NAME,
-        TableDataType::String,
-        ORIGIN_VERSION_COLUMN_ID,
-    );
-    let block_id_of_another_id =
-        TableField::new_from_column_id(ORIGIN_BLOCK_ID_COL_NAME, block_id.data_type().clone(), 1);
-    let mismatch = ErrorCode::TABLE_SCHEMA_MISMATCH;
-    for (fields, code) in [
-        // A table column of the same name comes before the stream column.
-        (
-            vec![
-                a.clone(),
-                user_version,
-                version.clone(),
-                block_id.clone(),
-                row_num.clone(),
-            ],
-            mismatch,
-        ),
-        (
-            vec![
-                a.clone(),
-                version_of_another_type,
-                block_id.clone(),
-                row_num.clone(),
-            ],
-            mismatch,
-        ),
-        (
-            vec![
-                a.clone(),
-                version.clone(),
-                block_id_of_another_id,
-                row_num.clone(),
-            ],
-            mismatch,
-        ),
-        // A stream column is missing.
-        (vec![a, version, block_id], ErrorCode::BAD_ARGUMENTS),
-    ] {
-        match create(&fields) {
-            Ok(_) => panic!("{fields:?}"),
-            Err(err) => assert_eq!(err.code(), code, "{fields:?}: {err}"),
-        }
     }
 }

@@ -291,7 +291,7 @@ impl PhysicalPlanBuilder {
                 has_inner_column,
                 true,
                 true,
-            )?;
+            );
             RowFetch::check_fetched_fields(&table_schema, &cols_to_fetch, &fetched_fields, false)?;
 
             let row_id_col_offset =

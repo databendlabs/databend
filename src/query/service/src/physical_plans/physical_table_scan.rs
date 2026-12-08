@@ -44,7 +44,6 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
-use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
@@ -392,7 +391,6 @@ impl PhysicalPlanBuilder {
         let mut name_mapping = BTreeMap::new();
         let mut project_internal_columns: BTreeMap<FieldIndex, InternalColumn> = BTreeMap::new();
         let mut project_virtual_columns = BTreeMap::new();
-        let mut scan_column_names = HashMap::new();
         let metadata = self.metadata.read().clone();
 
         for index in scan.columns.iter() {
@@ -417,19 +415,6 @@ impl PhysicalPlanBuilder {
                 _ => {}
             }
 
-            // The output of the scan is resolved by name, so a name must not be taken by two
-            // columns, such as a table column and a stream column or internal column.
-            if let Some(previous) = scan_column_names.insert(column.name(), *index) {
-                if is_base_table_column(&metadata, previous)
-                    || is_base_table_column(&metadata, *index)
-                {
-                    return Err(ErrorCode::TableSchemaMismatch(format!(
-                        "more than one column named {:?} in the scan of table {}",
-                        column.name(),
-                        metadata.table(scan.table_index).name(),
-                    )));
-                }
-            }
             if let Some(prewhere) = &scan.prewhere {
                 // if there is a prewhere optimization,
                 // we can prune `PhysicalScan`'s output schema.
@@ -441,20 +426,9 @@ impl PhysicalPlanBuilder {
             }
         }
 
-        let row_id_index = self
-            .metadata
-            .read()
-            .row_id_index_by_table_index(scan.table_index);
-        if let Some(column) = scan_column_names.get(ROW_ID_COL_NAME) {
-            if is_base_table_column(&metadata, *column) && row_id_index.is_some() {
-                return Err(ErrorCode::TableSchemaMismatch(format!(
-                    "column {ROW_ID_COL_NAME:?} of table {} is taken by a table column",
-                    metadata.table(scan.table_index).name(),
-                )));
-            }
-        }
         if !name_mapping.contains_key(ROW_ID_COL_NAME) {
-            if let Some(index) = row_id_index {
+            let metadata = self.metadata.read();
+            if let Some(index) = metadata.row_id_index_by_table_index(scan.table_index) {
                 let internal_column = INTERNAL_COLUMN_FACTORY
                     .get_internal_column(ROW_ID_COL_NAME)
                     .unwrap();
@@ -478,7 +452,7 @@ impl PhysicalPlanBuilder {
                     internal_column.column_name(),
                     internal_column.table_data_type(),
                     internal_column.column_id(),
-                )?;
+                );
             }
             table_schema = Arc::new(schema);
         }
@@ -751,7 +725,7 @@ impl PhysicalPlanBuilder {
             // or else in read_partition when search internal column from table schema will core.
             true,
             true,
-        )?;
+        );
         let has_virtual_column = !virtual_columns.is_empty();
 
         let output_columns = if has_virtual_column {
@@ -762,7 +736,7 @@ impl PhysicalPlanBuilder {
                 has_inner_column,
                 true,
                 false,
-            )?)
+            ))
         } else {
             None
         };
@@ -801,7 +775,7 @@ impl PhysicalPlanBuilder {
                     has_inner_column,
                     true,
                     false,
-                )?;
+                );
                 let prewhere_columns = Self::build_projection(
                     &metadata,
                     table_schema,
@@ -809,7 +783,7 @@ impl PhysicalPlanBuilder {
                     has_inner_column,
                     true,
                     true,
-                )?;
+                );
                 let remain_columns = Self::build_projection(
                     &metadata,
                     table_schema,
@@ -817,7 +791,7 @@ impl PhysicalPlanBuilder {
                     has_inner_column,
                     true,
                     true,
-                )?;
+                );
 
                 let mut predicates = prewhere.predicates.iter().cloned();
                 let first = predicates
@@ -1039,38 +1013,35 @@ impl PhysicalPlanBuilder {
         has_inner_column: bool,
         ignore_internal_column: bool,
         add_virtual_source_column: bool,
-    ) -> Result<Projection> {
+    ) -> Projection {
         if !has_inner_column {
             let mut col_indices = Vec::new();
             let mut virtual_col_indices = HashSet::new();
             for index in columns {
-                let col_index = match metadata.column(*index) {
-                    ColumnEntry::BaseTableColumn(column) => base_table_field_index(schema, column)?,
-                    ColumnEntry::DerivedColumn(DerivedColumn { alias, .. }) => {
-                        schema.index_of(alias)?
+                let name = match metadata.column(*index) {
+                    ColumnEntry::BaseTableColumn(BaseTableColumn { column_name, .. }) => {
+                        column_name
                     }
+                    ColumnEntry::DerivedColumn(DerivedColumn { alias, .. }) => alias,
                     ColumnEntry::InternalColumn(TableInternalColumn {
                         internal_column, ..
                     }) => {
                         if ignore_internal_column {
                             continue;
                         }
-                        schema.index_of_field(&TableField::new_from_column_id(
-                            internal_column.column_name(),
-                            internal_column.table_data_type(),
-                            internal_column.column_id(),
-                        ))?
+                        internal_column.column_name()
                     }
                     ColumnEntry::VirtualColumn(VirtualColumn {
                         source_column_name, ..
                     }) => {
                         if add_virtual_source_column {
-                            virtual_col_indices.insert(schema.index_of(source_column_name)?);
+                            virtual_col_indices
+                                .insert(schema.index_of(source_column_name).unwrap());
                         }
                         continue;
                     }
                 };
-                col_indices.push(col_index);
+                col_indices.push(schema.index_of(name).unwrap());
             }
             if !virtual_col_indices.is_empty() {
                 for index in virtual_col_indices {
@@ -1080,23 +1051,27 @@ impl PhysicalPlanBuilder {
                 }
             }
             col_indices.sort();
-            Ok(Projection::Columns(col_indices))
+            Projection::Columns(col_indices)
         } else {
             let mut col_indices = BTreeMap::new();
             for index in columns {
                 let column = metadata.column(*index);
                 match column {
-                    ColumnEntry::BaseTableColumn(base_column) => match &base_column.path_indices {
+                    ColumnEntry::BaseTableColumn(BaseTableColumn {
+                        column_name,
+                        path_indices,
+                        ..
+                    }) => match path_indices {
                         Some(path_indices) => {
                             col_indices.insert(column.index().as_usize(), path_indices.to_vec());
                         }
                         None => {
-                            let idx = base_table_field_index(schema, base_column)?;
+                            let idx = schema.index_of(column_name).unwrap();
                             col_indices.insert(column.index().as_usize(), vec![idx]);
                         }
                     },
                     ColumnEntry::DerivedColumn(DerivedColumn { alias, .. }) => {
-                        let idx = schema.index_of(alias)?;
+                        let idx = schema.index_of(alias).unwrap();
                         col_indices.insert(column.index().as_usize(), vec![idx]);
                     }
                     ColumnEntry::InternalColumn(TableInternalColumn { column_index, .. }) => {
@@ -1109,51 +1084,13 @@ impl PhysicalPlanBuilder {
                         source_column_name, ..
                     }) => {
                         if add_virtual_source_column {
-                            let idx = schema.index_of(source_column_name)?;
+                            let idx = schema.index_of(source_column_name).unwrap();
                             col_indices.insert(idx, vec![idx]);
                         }
                     }
                 }
             }
-            Ok(Projection::InnerColumns(col_indices))
+            Projection::InnerColumns(col_indices)
         }
     }
-}
-
-/// The index in `schema` of the table column `column`, see [`TableSchema::index_of_field`].
-pub(crate) fn base_table_field_index(
-    schema: &TableSchema,
-    column: &BaseTableColumn,
-) -> Result<usize> {
-    schema.index_of_field(&TableField::new_from_column_id(
-        &column.column_name,
-        column.data_type.clone(),
-        column.column_id,
-    ))
-}
-
-/// Checks that the field at `index` of `schema`, resolved by name, has the column id and the
-/// type of the table column `column`.
-pub(crate) fn check_base_table_field(
-    schema: &TableSchema,
-    index: usize,
-    column: &BaseTableColumn,
-) -> Result<()> {
-    let field = schema.field(index);
-    if field.column_id() != column.column_id || field.data_type() != &column.data_type {
-        return Err(ErrorCode::TableSchemaMismatch(format!(
-            "column {:?} resolves to column id {} of type {} instead of column id {} of type {}, \
-             the table schema has more than one column of this name",
-            field.name(),
-            field.column_id(),
-            field.data_type(),
-            column.column_id,
-            column.data_type,
-        )));
-    }
-    Ok(())
-}
-
-fn is_base_table_column(metadata: &Metadata, index: Symbol) -> bool {
-    matches!(metadata.column(index), ColumnEntry::BaseTableColumn(_))
 }
