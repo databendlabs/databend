@@ -62,6 +62,7 @@ use crate::io::BlockBuilder;
 use crate::io::BlockReadResult;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
+use crate::io::FieldLevelsCache;
 use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
@@ -402,12 +403,20 @@ pub struct TransformBlockPatcher {
     spec: PatchSpec,
     io: PatcherIo<Ready, DataBlock>,
     output_data: VecDeque<DataBlock>,
+    /// The field levels of the column sets this patcher decodes, of the block reader of the
+    /// target. A patcher decodes the same columns of every block.
+    field_levels: FieldLevelsCache,
 }
 
 impl TransformBlockPatcher {
     pub(crate) fn into_pipe_item(shared: Arc<PatcherShared>, spec: PatchSpec) -> PipeItem {
         let input = InputPort::create();
         let output = OutputPort::create();
+        let field_levels = shared
+            .config
+            .aggregation_ctx
+            .block_reader
+            .field_levels_cache();
         let processor = Box::new(Self {
             input: input.clone(),
             output: output.clone(),
@@ -415,6 +424,7 @@ impl TransformBlockPatcher {
             spec,
             io: PatcherIo::new(),
             output_data: VecDeque::new(),
+            field_levels,
         });
         PipeItem::create(ProcessorPtr::create(processor), vec![input], vec![output])
     }
@@ -439,11 +449,12 @@ impl TransformBlockPatcher {
             permit,
         } = read;
         let context = self.shared.config.aggregation_ctx.clone();
-        let mut stored = context.block_reader.deserialize_files(
+        let mut stored = context.block_reader.deserialize_files_with_field_levels(
             block_meta.row_count as usize,
             &block_meta.data_files(),
             data.columns_chunks()?,
             &context.write_settings.storage_format,
+            Some(&mut self.field_levels),
         )?;
         drop(data);
         if context.stream_ctx.is_some() {
@@ -551,11 +562,12 @@ impl TransformBlockPatcher {
             ErrorCode::Internal("in-place update: unread columns of a full patch")
         })?;
         let num_rows = patched.block.num_rows();
-        let unread = context.block_reader.deserialize_files(
+        let unread = context.block_reader.deserialize_files_with_field_levels(
             num_rows,
             &patched.block_meta.data_files(),
             data.columns_chunks()?,
             &context.write_settings.storage_format,
+            Some(&mut self.field_levels),
         )?;
         let mut unread = unread.take_columns().into_iter();
         let entries = patched

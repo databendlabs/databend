@@ -27,6 +27,7 @@ use super::BlockReader;
 use crate::BlockReadResult;
 use crate::FuseBlockPartInfo;
 use crate::FuseStorageFormat;
+use crate::io::FieldLevelsCache;
 use crate::io::read::block::block_reader_merge_io::DataItem;
 use crate::unsupported_storage_format_error;
 
@@ -50,9 +51,28 @@ impl BlockReader {
         column_chunks: HashMap<ColumnId, DataItem>,
         storage_format: &FuseStorageFormat,
     ) -> Result<DataBlock> {
+        self.deserialize_files_with_field_levels(
+            num_rows,
+            files,
+            column_chunks,
+            storage_format,
+            None,
+        )
+    }
+
+    /// [`Self::deserialize_files`] with a [`FieldLevelsCache`] of this reader, for a caller
+    /// that deserializes many blocks.
+    pub fn deserialize_files_with_field_levels(
+        &self,
+        num_rows: usize,
+        files: &[BlockDataFile<'_>],
+        column_chunks: HashMap<ColumnId, DataItem>,
+        storage_format: &FuseStorageFormat,
+        field_levels: Option<&mut FieldLevelsCache>,
+    ) -> Result<DataBlock> {
         match storage_format {
             FuseStorageFormat::Parquet => {
-                self.deserialize_parquet_files(num_rows, files, column_chunks, None, None)
+                self.deserialize_parquet_files(num_rows, files, column_chunks, None, field_levels)
             }
             FuseStorageFormat::Unsupported => Err(unsupported_storage_format_error()),
         }
