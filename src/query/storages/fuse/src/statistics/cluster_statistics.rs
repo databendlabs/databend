@@ -1103,6 +1103,46 @@ mod tests {
                 "reconstructed [{lo}, {hi}] missed writer key {k}"
             );
         }
+
+        // Session-independent date arithmetic (Date + 1) preserves exact disjoint bounds.
+        let mut d_field = TableField::new("d", TableDataType::Date);
+        d_field.column_id = 0;
+        let d_schema = TableSchema::new(vec![d_field]);
+        let d_plus_1 = check_function(
+            None,
+            "plus",
+            &[],
+            vec![
+                Expr::ColumnRef(ColumnRef {
+                    span: None,
+                    id: 0,
+                    data_type: DataType::Date,
+                    display_name: "d".into(),
+                }),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int64(1)),
+                    data_type: DataType::Number(NumberDataType::Int64),
+                }),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let d_prep = prepare_cluster_key_exprs(&[d_plus_1], &d_schema);
+        for (a, b, exp_a, exp_b) in [(10, 20, 11, 21), (30, 40, 31, 41)] {
+            let cs = HashMap::from([(0u32, ColumnStatistics {
+                min: Scalar::Date(a),
+                max: Scalar::Date(b),
+                null_count: 0,
+                in_memory_size: 8,
+                distinct_of_values: Some(2),
+            })]);
+            let (lo, hi) = get_min_max_stats(&d_prep, &cs, 2, None, Some(0));
+            assert_eq!(
+                (lo, hi),
+                (vec![Scalar::Date(exp_a)], vec![Scalar::Date(exp_b)])
+            );
+        }
     }
 
     #[test]

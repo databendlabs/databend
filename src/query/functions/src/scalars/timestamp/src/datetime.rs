@@ -137,7 +137,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     // [date | timestamp] +/- [date | timestamp]
     // datesub([year | quarter | month | week | day | hour | minute | second], [date | timestamp], [date | timestamp])
     // The number of complete partitions between the dates.
-    registry.register_context_dependent(crate::date_arithmetic::register);
+    crate::date_arithmetic::register(registry);
 
     // now, today, yesterday, tomorrow
     crate::date_conversion::register_real_time_functions(registry);
@@ -150,7 +150,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     crate::date_round::register(registry);
 
     // [date | timestamp] +/- number
-    registry.register_context_dependent(crate::date_arithmetic::register_timestamp_add_sub);
+    crate::date_arithmetic::register_timestamp_add_sub(registry);
 
     // convert_timezone( target_timezone, 'timestamp')
     registry.register_context_dependent(register_convert_timezone);
