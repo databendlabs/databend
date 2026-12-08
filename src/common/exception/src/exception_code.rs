@@ -74,7 +74,6 @@ build_exceptions! {
     // SQLSTATE names (https://www.postgresql.org/docs/current/errcodes-appendix.html):
     // 00000  Successful completion
     // 08000  Connection exception
-    // 08001  SQL client unable to establish SQL connection
     // 0A000  Feature not supported
     // 21000  Cardinality violation
     // 22000  Data exception
@@ -174,9 +173,9 @@ build_exceptions! {
     /// Bad address format
     BadAddressFormat(1036, "22000"),
     /// DNS parse error
-    DnsParseError(1037, "08001"),
+    DnsParseError(1037, "58000"),
     /// Cannot connect to node
-    CannotConnectNode(1038, "08001"),
+    CannotConnectNode(1038, "58000"),
 
     // Session and Query Errors [1041-1044, 1053, 1127]
     /// Too many connections for user
@@ -793,9 +792,9 @@ mod tests {
         // First-version subclasses from #21298. Omit 42P06 (duplicate schema),
         // since DatabaseAlreadyExists uses the class rather than that subclass.
         let subclasses = [
-            "08001", "08006", "08007", "22003", "22007", "22012", "22P02", "40001", "42501",
-            "42601", "42703", "42704", "42710", "42723", "42883", "42P01", "42P07", "53200",
-            "57014", "57P01",
+            "08006", "08007", "22003", "22007", "22012", "22P02", "40001", "42501", "42601",
+            "42703", "42704", "42710", "42723", "42883", "42P01", "42P07", "53200", "57014",
+            "57P01",
         ];
         for &(code, state) in ERROR_STATES {
             assert_eq!(state.len(), 5, "invalid SQLSTATE for {code}: {state}");
@@ -815,6 +814,12 @@ mod tests {
     #[test]
     fn test_default_sqlstate() {
         assert_eq!(ErrorCode::Internal("").sql_state(), "XX000");
+    }
+
+    #[test]
+    fn test_node_errors_are_system_errors() {
+        assert_eq!(ErrorCode::DnsParseError("").sql_state(), "58000");
+        assert_eq!(ErrorCode::CannotConnectNode("").sql_state(), "58000");
     }
 
     #[test]

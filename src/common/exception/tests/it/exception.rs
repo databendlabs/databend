@@ -137,3 +137,33 @@ fn test_from_and_to_status() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_grpc_status_sqlstate() {
+    for (status, code, sql_state) in [
+        (
+            Status::deadline_exceeded("RPC timed out"),
+            ErrorCode::INTERNAL,
+            "XX000",
+        ),
+        (
+            Status::cancelled("RPC canceled"),
+            ErrorCode::INTERNAL,
+            "XX000",
+        ),
+        (
+            Status::unavailable("peer unavailable"),
+            ErrorCode::CANNOT_CONNECT_NODE,
+            "58000",
+        ),
+        (
+            Status::unimplemented("RPC not supported"),
+            ErrorCode::UNIMPLEMENTED,
+            "0A000",
+        ),
+    ] {
+        let error = ErrorCode::from(status);
+        assert_eq!(error.code(), code, "{error}");
+        assert_eq!(error.sql_state(), sql_state, "{error}");
+    }
+}
