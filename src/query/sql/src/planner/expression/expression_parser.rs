@@ -342,8 +342,7 @@ pub fn bind_selection_to_filters(
                 .name()
                 .to_string())
         })?)?;
-    let inverted_filter =
-        check_function(None, "not", &[], vec![filter.clone()], &BUILTIN_FUNCTIONS)?;
+    let inverted_filter = local_fn!("not").call(vec![filter.clone()])?;
     Ok(Filters {
         filter: filter.as_remote_expr(),
         inverted_filter: inverted_filter.as_remote_expr(),
