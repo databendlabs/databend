@@ -179,9 +179,16 @@ impl FuseTable {
                 stream_columns.push(stored_schema.index_of(column.column_name())?);
             }
         }
+        // The stream columns of a patched block change, so it is always written.
+        let can_skip_unchanged_block = stream_columns.is_empty();
         let partial = match spec.partial_update {
             Some(mode) => {
-                let patch_spec = PatchSpec::try_create(spec, &stored_types, func_ctx.clone())?;
+                let patch_spec = PatchSpec::try_create(
+                    spec,
+                    &stored_types,
+                    can_skip_unchanged_block,
+                    func_ctx.clone(),
+                )?;
                 let mut columns = match mode {
                     PartialUpdateMode::ColumnGroup => patch_spec.columns(),
                     PartialUpdateMode::DualWrite => (0..stored_schema.num_fields()).collect(),
@@ -219,7 +226,12 @@ impl FuseTable {
         );
         (0..num_patchers)
             .map(|_| {
-                let spec = PatchSpec::try_create(spec, &stored_types, func_ctx.clone())?;
+                let spec = PatchSpec::try_create(
+                    spec,
+                    &stored_types,
+                    can_skip_unchanged_block,
+                    func_ctx.clone(),
+                )?;
                 Ok(TransformBlockPatcher::into_pipe_item(shared.clone(), spec))
             })
             .collect()

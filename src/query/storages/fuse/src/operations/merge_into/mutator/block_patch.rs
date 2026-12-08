@@ -39,7 +39,9 @@ use databend_common_expression::ScalarRef;
 use databend_common_expression::type_check::check;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
+use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberScalar;
+use databend_common_expression::types::StringColumn;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_hashtable::RowPtr;
 use databend_common_sql::executor::physical_plans::MatchExpr;
@@ -152,17 +154,9 @@ fn cast_column(
         .decode_owned())
 }
 
-/// `base` with the rows `src` points at in `patches` replaced: row `i` of the result is row
-/// `src[i].row_index` of `base` if `src[i].chunk_index` is 0, else of
-/// `patches[src[i].chunk_index - 1]`.
-fn patch_column(
-    base: Column,
-    patches: impl Iterator<Item = Column>,
-    data_type: &DataType,
-    src: &[RowPtr],
-) -> Column {
-    let columns = std::iter::once(base).chain(patches).collect::<Vec<_>>();
-    let columns = Column::take_downcast_column_vec(&columns);
+/// Row `i` of the result is row `src[i].row_index` of `columns[src[i].chunk_index]`.
+fn gather(columns: &[Column], data_type: &DataType, src: &[RowPtr]) -> Column {
+    let columns = Column::take_downcast_column_vec(columns);
     Column::take_column_vec_indices(&columns, data_type.clone(), src)
 }
 
@@ -196,14 +190,24 @@ pub(crate) struct PatchSpec {
     computed_columns: Vec<(usize, Expr, DataType)>,
     any_columns: Option<Vec<usize>>,
     cluster_key_positions: Vec<usize>,
+    /// Whether [`PatchedBlock::changed_columns`] holds exactly the changed columns, as a block
+    /// of a table that takes partial updates may be written as its changed columns only.
+    /// Otherwise a block is written whole once one of its columns changes, so after that
+    /// only the cluster key columns are compared.
+    track_all_changed_columns: bool,
+    /// Whether a block with no deleted row and no changed column is not written. If not, no
+    /// column outside the cluster key is compared unless `track_all_changed_columns`.
+    can_skip_unchanged_block: bool,
     func_ctx: FunctionContext,
 }
 
 impl PatchSpec {
-    /// `stored_types` are the types of the columns of a stored block.
+    /// `stored_types` are the types of the columns of a stored block. `can_skip_unchanged_block`
+    /// is false for a table with change tracking: its patched blocks are always written.
     pub(crate) fn try_create(
         spec: &InPlaceUpdateSpec,
         stored_types: &[DataType],
+        can_skip_unchanged_block: bool,
         func_ctx: FunctionContext,
     ) -> Result<Self> {
         let input_num_fields = spec.payload_num_columns + spec.target_columns.len();
@@ -245,8 +249,23 @@ impl PatchSpec {
                 .collect(),
             any_columns: spec.any_columns.clone(),
             cluster_key_positions: spec.cluster_key_positions.clone(),
+            track_all_changed_columns: spec.partial_update.is_some(),
+            can_skip_unchanged_block,
             func_ctx,
         })
+    }
+
+    /// Whether the column at `position` is compared with the stored one over the updated rows
+    /// of a block, given the columns found changed so far.
+    fn compares(
+        &self,
+        position: usize,
+        deleted_rows: usize,
+        changed_columns: &BTreeSet<usize>,
+    ) -> bool {
+        self.track_all_changed_columns
+            || self.cluster_key_positions.contains(&position)
+            || (self.can_skip_unchanged_block && deleted_rows == 0 && changed_columns.is_empty())
     }
 
     /// The positions in the stored block of the columns the patch reads or writes.
@@ -272,7 +291,8 @@ pub(crate) struct PatchedBlock {
     /// of the stored block.
     pub cluster_key_changed: bool,
     /// The positions of the assigned and computed columns whose updated rows hold other values
-    /// than the stored block. The others hold the stored columns.
+    /// than the stored block. The others hold the stored columns. A column that
+    /// [`PatchSpec::compares`] skips counts as changed.
     pub changed_columns: BTreeSet<usize>,
 }
 
@@ -400,67 +420,10 @@ impl BlockPatch {
         }
 
         let num_rows = self.stored.num_rows();
-        let mut entries = self.stored.take_columns();
-        let written = spec
-            .update_columns
-            .iter()
-            .map(|(_, position, _)| *position)
-            .chain(
-                spec.computed_columns
-                    .iter()
-                    .map(|(position, _, _)| *position),
-            )
-            .collect::<BTreeSet<_>>();
-        let stored_columns = written
-            .iter()
-            .map(|position| (*position, entries[*position].clone()))
-            .collect::<Vec<_>>();
-        for (k, (_, position, data_type)) in spec.update_columns.iter().enumerate() {
-            let base = full_column(&entries[*position]);
-            let patches = self
-                .updates
-                .iter()
-                .map(|update| update.get_by_offset(k).to_column());
-            entries[*position] = patch_column(base, patches, data_type, &self.src).into();
-        }
-
-        if !spec.computed_columns.is_empty() && updated_rows > 0 {
-            let mut updated = Vec::with_capacity(updated_rows);
-            let mut src = Vec::with_capacity(num_rows);
-            for (row, state) in self.state.iter().enumerate() {
-                if *state == UPDATED {
-                    src.push(RowPtr {
-                        chunk_index: 1,
-                        row_index: updated.len() as u32,
-                    });
-                    updated.push(row as u32);
-                } else {
-                    src.push(RowPtr {
-                        chunk_index: 0,
-                        row_index: row as u32,
-                    });
-                }
-            }
-            let updated_block =
-                DataBlock::new(entries.clone(), num_rows).take(updated.as_slice())?;
-            let evaluator = Evaluator::new(&updated_block, &spec.func_ctx, &BUILTIN_FUNCTIONS);
-            for (position, expr, data_type) in &spec.computed_columns {
-                let value = evaluator
-                    .run(expr)?
-                    .convert_to_full_column(data_type, updated_rows)
-                    .decode_owned();
-                let base = full_column(&entries[*position]);
-                entries[*position] =
-                    patch_column(base, std::iter::once(value), data_type, &src).into();
-            }
-        }
-
-        let mut changed_columns = written;
-        for (position, stored) in stored_columns {
-            if same_updated_values(&stored, &entries[position], &self.state) {
-                entries[position] = stored;
-                changed_columns.remove(&position);
-            }
+        let mut entries = std::mem::replace(&mut self.stored, DataBlock::empty()).take_columns();
+        let mut changed_columns = BTreeSet::new();
+        if updated_rows > 0 {
+            self.patch_updated_rows(spec, deleted_rows, &mut entries, &mut changed_columns)?;
         }
         let cluster_key_changed = spec
             .cluster_key_positions
@@ -483,19 +446,174 @@ impl BlockPatch {
             changed_columns,
         }))
     }
+
+    /// Replaces the updated rows of the assigned and computed columns in `entries` whose
+    /// updated rows change, and adds their positions to `changed_columns`. Only the updated
+    /// rows are compared, before a column is patched.
+    fn patch_updated_rows(
+        &self,
+        spec: &PatchSpec,
+        deleted_rows: usize,
+        entries: &mut [BlockEntry],
+        changed_columns: &mut BTreeSet<usize>,
+    ) -> Result<()> {
+        // The updated rows of the stored block, and where their assigned values are in
+        // `self.updates`.
+        let mut updated = Vec::new();
+        let mut update_src = Vec::new();
+        let mut in_order = self.updates.len() == 1;
+        for (row, state) in self.state.iter().enumerate() {
+            if *state == UPDATED {
+                let RowPtr {
+                    chunk_index,
+                    row_index,
+                } = self.src[row];
+                in_order &= row_index == updated.len() as u32;
+                updated.push(row as u32);
+                update_src.push(RowPtr {
+                    chunk_index: chunk_index - 1,
+                    row_index,
+                });
+            }
+        }
+        let stored_updated_rows = |entry: &BlockEntry| -> Result<Column> {
+            Ok(entry.take(updated.as_slice())?.to_column().decode_owned())
+        };
+
+        for (k, (_, position, data_type)) in spec.update_columns.iter().enumerate() {
+            let updates = self
+                .updates
+                .iter()
+                .map(|update| update.get_by_offset(k).to_column());
+            if spec.compares(*position, deleted_rows, changed_columns) {
+                let values = if in_order {
+                    self.updates[0].get_by_offset(k).to_column()
+                } else {
+                    gather(&updates.clone().collect::<Vec<_>>(), data_type, &update_src)
+                };
+                if same_column_values(&stored_updated_rows(&entries[*position])?, &values) {
+                    continue;
+                }
+            }
+            changed_columns.insert(*position);
+            let columns = std::iter::once(full_column(&entries[*position]))
+                .chain(updates)
+                .collect::<Vec<_>>();
+            entries[*position] = gather(&columns, data_type, &self.src).into();
+        }
+
+        if spec.computed_columns.is_empty() {
+            return Ok(());
+        }
+        let updated_block =
+            DataBlock::new(entries.to_vec(), self.state.len()).take(updated.as_slice())?;
+        let evaluator = Evaluator::new(&updated_block, &spec.func_ctx, &BUILTIN_FUNCTIONS);
+        let mut src = None;
+        for (position, expr, data_type) in &spec.computed_columns {
+            let values = evaluator
+                .run(expr)?
+                .convert_to_full_column(data_type, updated.len())
+                .decode_owned();
+            if spec.compares(*position, deleted_rows, changed_columns) {
+                let stored = updated_block.get_by_offset(*position).to_column();
+                if same_column_values(&stored.decode_owned(), &values) {
+                    continue;
+                }
+            }
+            changed_columns.insert(*position);
+            // Chunk 0 is the stored column, chunk 1 is `values`.
+            let src = src.get_or_insert_with(|| {
+                let mut src = (0..self.state.len() as u32)
+                    .map(|row_index| RowPtr {
+                        chunk_index: 0,
+                        row_index,
+                    })
+                    .collect::<Vec<_>>();
+                for (row_index, row) in updated.iter().enumerate() {
+                    src[*row as usize] = RowPtr {
+                        chunk_index: 1,
+                        row_index: row_index as u32,
+                    };
+                }
+                src
+            });
+            let columns = [full_column(&entries[*position]), values];
+            entries[*position] = gather(&columns, data_type, src).into();
+        }
+        Ok(())
+    }
 }
 
-/// Whether `patched` holds the value of `stored` in every updated row, as the same
-/// representation: two NULLs are the same, two floats are the same if their bits are.
-fn same_updated_values(stored: &BlockEntry, patched: &BlockEntry, state: &[u8]) -> bool {
-    state
-        .iter()
-        .enumerate()
-        .filter(|(_, state)| **state == UPDATED)
-        .all(|(row, _)| match (stored.index(row), patched.index(row)) {
-            (Some(stored), Some(patched)) => same_value(stored, patched),
-            _ => false,
-        })
+/// Whether `left` and `right` hold the same values as the same representation: two NULLs
+/// are the same, two floats are the same if their bits are.
+fn same_column_values(left: &Column, right: &Column) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    match (left, right) {
+        (Column::Null { .. }, Column::Null { .. })
+        | (Column::EmptyArray { .. }, Column::EmptyArray { .. })
+        | (Column::EmptyMap { .. }, Column::EmptyMap { .. }) => true,
+        (Column::Boolean(left), Column::Boolean(right)) => left == right,
+        (
+            Column::Number(NumberColumn::Float32(left)),
+            Column::Number(NumberColumn::Float32(right)),
+        ) => left
+            .iter()
+            .zip(right.iter())
+            .all(|(left, right)| left.to_bits() == right.to_bits()),
+        (
+            Column::Number(NumberColumn::Float64(left)),
+            Column::Number(NumberColumn::Float64(right)),
+        ) => left
+            .iter()
+            .zip(right.iter())
+            .all(|(left, right)| left.to_bits() == right.to_bits()),
+        (Column::Number(left), Column::Number(right)) => left == right,
+        (Column::Decimal(left), Column::Decimal(right))
+            if std::mem::discriminant(left) == std::mem::discriminant(right) =>
+        {
+            left == right
+        }
+        (Column::Timestamp(left), Column::Timestamp(right))
+        | (Column::TimestampNtz(left), Column::TimestampNtz(right)) => left == right,
+        (Column::Date(left), Column::Date(right)) => left == right,
+        (Column::String(left), Column::String(right)) => {
+            (0..left.len()).all(|row| StringColumn::equal(left, row, right, row))
+        }
+        (Column::Binary(left), Column::Binary(right))
+        | (Column::Bitmap(left), Column::Bitmap(right))
+        | (Column::Variant(left), Column::Variant(right))
+        | (Column::Geometry(left), Column::Geometry(right)) => left.iter().eq(right.iter()),
+        (Column::Tuple(left), Column::Tuple(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_column_values(left, right))
+        }
+        (Column::Nullable(left), Column::Nullable(right)) => {
+            let validity = left.validity();
+            validity == right.validity()
+                && (same_column_values(left.column(), right.column())
+                    // The values under the NULLs may differ.
+                    || (validity.true_count() < validity.len()
+                        && (0..validity.len()).all(|row| {
+                            !validity.get_bit(row)
+                                // SAFETY: `row` < the length of both columns.
+                                || unsafe {
+                                    same_value(
+                                        left.column().index_unchecked(row),
+                                        right.column().index_unchecked(row),
+                                    )
+                                }
+                        })))
+        }
+        // SAFETY: `row` < the length of both columns.
+        _ => (0..left.len()).all(|row| unsafe {
+            same_value(left.index_unchecked(row), right.index_unchecked(row))
+        }),
+    }
 }
 
 fn same_value(left: ScalarRef, right: ScalarRef) -> bool {
@@ -598,17 +716,22 @@ pub(crate) fn split_runs(block: &DataBlock) -> Vec<(u64, DataBlock)> {
 #[cfg(test)]
 mod tests {
     use databend_common_catalog::plan::compute_row_id;
+    use databend_common_expression::ColumnBuilder;
     use databend_common_expression::ColumnRef;
     use databend_common_expression::Constant;
     use databend_common_expression::FromData;
     use databend_common_expression::Scalar;
     use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::AccessType;
+    use databend_common_expression::types::Bitmap;
     use databend_common_expression::types::F32;
+    use databend_common_expression::types::F64;
     use databend_common_expression::types::Float32Type;
+    use databend_common_expression::types::Float64Type;
     use databend_common_expression::types::Int32Type;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
+    use databend_common_expression::types::StringType;
     use databend_common_expression::types::UInt64Type;
     use itertools::Itertools;
 
@@ -712,6 +835,7 @@ mod tests {
         PatchSpec::try_create(
             &spec,
             &[int32(), int32(), int32()],
+            true,
             FunctionContext::default(),
         )
         .unwrap()
@@ -805,6 +929,7 @@ mod tests {
         let set_nothing = PatchSpec::try_create(
             &set_nothing,
             &[int32(), int32()],
+            true,
             FunctionContext::default(),
         )
         .unwrap();
@@ -872,7 +997,7 @@ mod tests {
             partial_update: None,
         };
         let types = vec![int32(), nullable_int32.clone(), nullable_int32.clone()];
-        let spec = PatchSpec::try_create(&spec, &types, FunctionContext::default()).unwrap();
+        let spec = PatchSpec::try_create(&spec, &types, true, FunctionContext::default()).unwrap();
 
         let row = |offset: u64, s1: Option<i32>, s2: Option<i32>| {
             DataBlock::new(
@@ -974,7 +1099,7 @@ mod tests {
             cluster_key_positions: vec![],
             partial_update: None,
         };
-        PatchSpec::try_create(&spec, &[int32(), int32()], FunctionContext::default()).unwrap()
+        PatchSpec::try_create(&spec, &[int32(), int32()], true, FunctionContext::default()).unwrap()
     }
 
     #[test]
@@ -1126,16 +1251,231 @@ mod tests {
         let array = |value: f32| Scalar::Array(Float32Type::from_data(vec![F32::from(value)]));
         assert!(same(&array(2.0), &array(2.0)));
         assert!(!same(&array(0.0), &array(-0.0)));
+    }
 
-        // Two NULLs are the same value; only the updated rows are compared.
-        let stored = BlockEntry::from(Int32Type::from_opt_data(vec![None, Some(1), Some(2)]));
-        let patched = BlockEntry::from(Int32Type::from_opt_data(vec![None, Some(1), None]));
-        assert!(same_updated_values(&stored, &patched, &[
-            UPDATED, UPDATED, UNTOUCHED
-        ]));
-        assert!(!same_updated_values(&stored, &patched, &[
-            UPDATED, UPDATED, UPDATED
-        ]));
+    #[test]
+    fn test_same_column_values_compares_representations() {
+        let same = |left: Column, right: Column| same_column_values(&left, &right);
+        let f32s = |values: &[f32]| {
+            Float32Type::from_data(values.iter().map(|v| F32::from(*v)).collect::<Vec<_>>())
+        };
+        let f64s = |values: &[f64]| {
+            Float64Type::from_data(values.iter().map(|v| F64::from(*v)).collect::<Vec<_>>())
+        };
+        assert!(same(f32s(&[1.5, f32::NAN]), f32s(&[1.5, f32::NAN])));
+        assert!(!same(f32s(&[1.5, 0.0]), f32s(&[1.5, -0.0])));
+        assert!(!same(f64s(&[-0.0]), f64s(&[0.0])));
+        assert!(same(f64s(&[f64::NAN]), f64s(&[f64::NAN])));
+        let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        assert!(!same(f64s(&[f64::NAN]), f64s(&[other_nan])));
+        assert!(!same(f64s(&[1.0]), f64s(&[1.0, 1.0])));
+        let strings = |values: &[&str]| StringType::from_data(values.to_vec());
+        assert!(same(
+            strings(&["a", "long string value"]),
+            strings(&["a", "long string value"])
+        ));
+        assert!(!same(
+            strings(&["a", "long string value"]),
+            strings(&["a", "long string valuf"])
+        ));
+
+        // Two NULLs are the same, whatever value is under them.
+        let nullable = |values: Column, validity: &[bool]| {
+            values.wrap_nullable(Some(Bitmap::from_iter(validity.iter().copied())))
+        };
+        let ints = |values: Vec<i32>| Int32Type::from_data(values);
+        assert!(same(
+            nullable(ints(vec![1, 2, 3]), &[true, false, true]),
+            nullable(ints(vec![1, 9, 3]), &[true, false, true])
+        ));
+        assert!(!same(
+            nullable(ints(vec![1, 2, 3]), &[true, false, true]),
+            nullable(ints(vec![1, 2, 4]), &[true, false, true])
+        ));
+        assert!(!same(
+            nullable(ints(vec![1, 2, 3]), &[true, true, true]),
+            nullable(ints(vec![1, 2, 3]), &[true, false, true])
+        ));
+        assert!(same(
+            nullable(strings(&["x", "y"]), &[false, true]),
+            nullable(strings(&["z", "y"]), &[false, true])
+        ));
+        assert!(!same(
+            nullable(f32s(&[0.0, 7.0]), &[true, false]),
+            nullable(f32s(&[-0.0, 7.0]), &[true, false])
+        ));
+
+        let tuple = |values: &[f32]| Column::Tuple(vec![ints(vec![1; values.len()]), f32s(values)]);
+        assert!(same(tuple(&[2.0]), tuple(&[2.0])));
+        assert!(!same(tuple(&[0.0]), tuple(&[-0.0])));
+        let array = |value: f32| {
+            ColumnBuilder::repeat(
+                &Scalar::Array(f32s(&[value])).as_ref(),
+                2,
+                &DataType::Array(Box::new(DataType::Number(NumberDataType::Float32))),
+            )
+            .build()
+        };
+        assert!(same(array(2.0), array(2.0)));
+        assert!(!same(array(0.0), array(-0.0)));
+    }
+
+    /// `WHEN MATCHED THEN UPDATE SET <column i> = s<i>` for every column of the stored types
+    /// `types`, over the payload `(_row_id, s0, s1, ...)`.
+    fn set_all_spec(
+        types: &[DataType],
+        cluster_key_positions: Vec<usize>,
+        partial_update: Option<PartialUpdateMode>,
+        can_skip_unchanged_block: bool,
+    ) -> PatchSpec {
+        let update_list = types
+            .iter()
+            .enumerate()
+            .map(|(i, data_type)| (i, column(i + 1, data_type.clone()).as_remote_expr()))
+            .collect();
+        let spec = InPlaceUpdateSpec {
+            payload_num_columns: types.len() + 1,
+            target_columns: vec![],
+            matched: vec![(None, Some(update_list))],
+            field_index_of_input_schema: HashMap::new(),
+            last_update: true,
+            update_columns: (0..types.len()).map(|i| (i, i)).collect(),
+            computed_columns: vec![],
+            any_columns: None,
+            cluster_key_positions,
+            partial_update,
+        };
+        PatchSpec::try_create(
+            &spec,
+            types,
+            can_skip_unchanged_block,
+            FunctionContext::default(),
+        )
+        .unwrap()
+    }
+
+    /// A payload of block `PREFIX`: `(_row_id, s0, s1, ...)`.
+    fn set_all_payload(offsets: &[u64], values: Vec<Column>) -> DataBlock {
+        let ids = offsets.iter().map(|offset| (PREFIX, *offset)).collect_vec();
+        let mut entries = vec![row_ids(&ids)];
+        entries.extend(values.into_iter().map(BlockEntry::from));
+        DataBlock::new(entries, offsets.len())
+    }
+
+    #[test]
+    fn test_patch_compares_updated_rows_in_any_order() {
+        // SET a = s0, b = s1 over a stored a = row, b = 0.0, exact changed columns.
+        let float64 = DataType::Number(NumberDataType::Float64);
+        let spec = set_all_spec(
+            &[int32(), float64.clone()],
+            vec![],
+            Some(PartialUpdateMode::ColumnGroup),
+            true,
+        );
+        let stored = || {
+            DataBlock::new(
+                vec![
+                    Int32Type::from_data((0..6).collect_vec()).into(),
+                    Float64Type::from_data(vec![F64::from(0.0); 6]).into(),
+                ],
+                6,
+            )
+        };
+        let rows = [(4, 0.0), (1, 0.0), (5, -0.0), (2, 0.0)];
+        for permutation in rows.iter().copied().permutations(rows.len()) {
+            for split in [1, 3, rows.len()] {
+                for b_changes in [false, true] {
+                    let mut patch = BlockPatch::new(stored());
+                    for run in permutation.chunks(split) {
+                        let offsets = run.iter().map(|(offset, _)| *offset).collect_vec();
+                        let a = Int32Type::from_data(
+                            offsets.iter().map(|o| *o as i32).collect::<Vec<_>>(),
+                        );
+                        let b = run
+                            .iter()
+                            .map(|(_, b)| F64::from(if b_changes { *b } else { 0.0 }))
+                            .collect::<Vec<_>>();
+                        let payload = set_all_payload(&offsets, vec![a, Float64Type::from_data(b)]);
+                        patch.apply(&spec, payload).unwrap();
+                    }
+                    let result = patch.finish(&spec).unwrap().unwrap();
+                    let block = result.block.unwrap();
+                    assert_eq!(result.updated_rows, 4);
+                    assert_eq!(int32_values(&block, 0), (0..6).collect_vec());
+                    let b = block.get_by_offset(1).to_column();
+                    let b = Float64Type::try_downcast_column(&b).unwrap();
+                    let bits = b.iter().map(|b| b.to_bits()).collect_vec();
+                    let mut expected = vec![0.0f64.to_bits(); 6];
+                    if b_changes {
+                        expected[5] = (-0.0f64).to_bits();
+                        assert_eq!(result.changed_columns, BTreeSet::from([1]));
+                    } else {
+                        assert_eq!(result.changed_columns, BTreeSet::new());
+                    }
+                    assert_eq!(bits, expected, "{permutation:?} {split} {b_changes}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_patch_compares_until_a_column_changes() {
+        // SET a = s0, b = s1, c = s2 over a stored (row, 0, 0); c is the cluster key.
+        let types = [int32(), int32(), int32()];
+        let run = |spec: &PatchSpec, a: i32, b: i32, c: i32| {
+            let mut stored = stored(4);
+            stored.add_entry(Int32Type::from_data(vec![0; 4]).into());
+            let mut patch = BlockPatch::new(stored);
+            let column = |value: i32| Int32Type::from_data(vec![value; 2]);
+            let payload = set_all_payload(&[3, 1], vec![
+                Int32Type::from_data(vec![3 + a, 1 + a]),
+                column(b),
+                column(c),
+            ]);
+            patch.apply(spec, payload).unwrap();
+            let result = patch.finish(spec).unwrap().unwrap();
+            let block = result.block.unwrap();
+            let values = (0..3).map(|i| int32_values(&block, i)).collect_vec();
+            (result.changed_columns, result.cluster_key_changed, values)
+        };
+        let whole = set_all_spec(&types, vec![2], None, true);
+        let set = |positions: &[usize]| BTreeSet::from_iter(positions.iter().copied());
+
+        // a changes: b is then not compared and counts as changed, c is still compared.
+        let (changed, key_changed, values) = run(&whole, 10, 0, 0);
+        assert_eq!((changed, key_changed), (set(&[0, 1]), false));
+        assert_eq!(values, vec![vec![0, 11, 2, 13], vec![0; 4], vec![0; 4]]);
+        let (changed, key_changed, values) = run(&whole, 10, 0, 5);
+        assert_eq!((changed, key_changed), (set(&[0, 1, 2]), true));
+        assert_eq!(values[2], vec![0, 5, 0, 5]);
+        // Nothing changes: the block is not written.
+        let (changed, key_changed, values) = run(&whole, 0, 0, 0);
+        assert_eq!((changed, key_changed), (set(&[]), false));
+        assert_eq!(values, vec![vec![0, 1, 2, 3], vec![0; 4], vec![0; 4]]);
+        // b changes after an unchanged a.
+        let (changed, _, values) = run(&whole, 0, 6, 0);
+        assert_eq!(changed, set(&[1]));
+        assert_eq!(values[1], vec![0, 6, 0, 6]);
+
+        // A table that takes partial updates tracks every changed column.
+        let exact = set_all_spec(&types, vec![2], Some(PartialUpdateMode::ColumnGroup), true);
+        assert_eq!(run(&exact, 10, 0, 0).0, set(&[0]));
+        assert_eq!(run(&exact, 0, 0, 5).0, set(&[2]));
+        // A block of a table with change tracking is always written: only the key is compared.
+        let tracked = set_all_spec(&types, vec![2], None, false);
+        assert_eq!(run(&tracked, 0, 0, 0).0, set(&[0, 1]));
+        assert_eq!(run(&tracked, 0, 0, 5).0, set(&[0, 1, 2]));
+
+        // A block with a deleted row is written whole: SET b = 0 is not compared then.
+        let result = patch(&spec(vec![]), 3, vec![payload(&[(1, 0), (2, -1)])])
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.changed_columns, set(&[1]));
+        assert_eq!(int32_values(&result.block.unwrap(), 1), vec![0, 0]);
+        let result = patch(&spec(vec![]), 3, vec![payload(&[(1, 0)])])
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.changed_columns, set(&[]));
     }
 
     #[test]
