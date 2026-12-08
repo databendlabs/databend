@@ -234,7 +234,7 @@ impl SortAndLimitPushDownOptimizer {
             return Ok(s_expr.child(0)?.clone());
         }
 
-        limit.limit = limit.limit.map(|v| v + limit.offset);
+        limit.limit = limit.limit.map(|v| v.saturating_add(limit.offset));
         limit.offset = 0;
         limit.before_exchange = true;
 
