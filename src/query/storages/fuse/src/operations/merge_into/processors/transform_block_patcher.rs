@@ -345,6 +345,7 @@ impl TransformBlockPatcher {
             updated_rows,
             deleted_rows,
             cluster_key_changed,
+            changed_columns,
         }) = patch.finish(&self.spec)?
         else {
             return Ok(());
@@ -370,6 +371,10 @@ impl TransformBlockPatcher {
             ));
             return Ok(());
         };
+        if deleted_rows == 0 && changed_columns.is_empty() && context.stream_ctx.is_none() {
+            // Every updated row keeps its stored values.
+            return Ok(());
+        }
         // The stream columns keep the position of each row in the stored block.
         if let Some(stream_ctx) = &context.stream_ctx {
             let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0)?;

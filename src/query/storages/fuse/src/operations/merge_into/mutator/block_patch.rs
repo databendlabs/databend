@@ -18,6 +18,7 @@
 //! grouped by target block. [`BlockPatch`] applies the matched clauses to one target block, read once, and
 //! produces the block with the updated rows in place and the deleted rows removed.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -242,6 +243,9 @@ pub(crate) struct PatchedBlock {
     /// one. If not, the stored cluster key columns are kept, and the block keeps the order
     /// of the stored block.
     pub cluster_key_changed: bool,
+    /// The positions of the assigned and computed columns whose updated rows hold other values
+    /// than the stored block. The others hold the stored columns.
+    pub changed_columns: BTreeSet<usize>,
 }
 
 /// One target block being patched. Fed the matched rows of the block, in any order and in any
@@ -369,8 +373,17 @@ impl BlockPatch {
 
         let num_rows = self.stored.num_rows();
         let mut entries = self.stored.take_columns();
-        let stored_keys = spec
-            .cluster_key_positions
+        let written = spec
+            .update_columns
+            .iter()
+            .map(|(_, position, _)| *position)
+            .chain(
+                spec.computed_columns
+                    .iter()
+                    .map(|(position, _, _)| *position),
+            )
+            .collect::<BTreeSet<_>>();
+        let stored_columns = written
             .iter()
             .map(|position| (*position, entries[*position].clone()))
             .collect::<Vec<_>>();
@@ -414,14 +427,17 @@ impl BlockPatch {
             }
         }
 
-        let cluster_key_changed = stored_keys.iter().any(|(position, stored)| {
-            !same_updated_values(stored, &entries[*position], &self.state)
-        });
-        if !cluster_key_changed {
-            for (position, stored) in stored_keys {
+        let mut changed_columns = written;
+        for (position, stored) in stored_columns {
+            if same_updated_values(&stored, &entries[position], &self.state) {
                 entries[position] = stored;
+                changed_columns.remove(&position);
             }
         }
+        let cluster_key_changed = spec
+            .cluster_key_positions
+            .iter()
+            .any(|position| changed_columns.contains(position));
 
         let mut block = DataBlock::new(entries, num_rows);
         if deleted_rows > 0 {
@@ -436,6 +452,7 @@ impl BlockPatch {
             updated_rows: updated_rows as u64,
             deleted_rows: deleted_rows as u64,
             cluster_key_changed,
+            changed_columns,
         }))
     }
 }
@@ -996,6 +1013,46 @@ mod tests {
             patch.apply(&spec, payload(&[(1, value)])).unwrap();
             let result = patch.finish(&spec).unwrap().unwrap();
             assert_eq!(result.cluster_key_changed, changed, "b = {value}");
+        }
+    }
+
+    #[test]
+    fn test_patch_keeps_unchanged_columns() {
+        // SET b = s over a stored b of 0: setting 0 keeps b.
+        let result = patch(&spec(vec![]), 5, vec![payload(&[(1, 0), (3, 0)])])
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.changed_columns, BTreeSet::new());
+        assert_eq!(result.updated_rows, 2);
+        assert_eq!(int32_values(&result.block.unwrap(), 1), vec![0; 5]);
+
+        // One updated row of another value changes the column.
+        let result = patch(&spec(vec![]), 5, vec![
+            payload(&[(1, 0)]),
+            payload(&[(3, 7)]),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.changed_columns, BTreeSet::from([1]));
+        assert_eq!(int32_values(&result.block.unwrap(), 1), vec![0, 0, 0, 7, 0]);
+
+        // A computed column is compared too: c = a + b keeps its values when b does.
+        let c = check_cast(
+            function("plus", vec![column(0, int32()), column(1, int32())]),
+            &int32(),
+        );
+        let spec = spec(vec![(2, c.as_remote_expr())]);
+        for (value, changed) in [(0, vec![]), (5, vec![1, 2])] {
+            let mut stored = stored(3);
+            stored.add_entry(Int32Type::from_data(vec![0, 1, 2]).into());
+            let mut patch = BlockPatch::new(stored);
+            patch.apply(&spec, payload(&[(1, value)])).unwrap();
+            let result = patch.finish(&spec).unwrap().unwrap();
+            assert_eq!(
+                result.changed_columns,
+                BTreeSet::from_iter(changed),
+                "b = {value}"
+            );
         }
     }
 

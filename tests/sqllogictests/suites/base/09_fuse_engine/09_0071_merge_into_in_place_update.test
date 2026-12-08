@@ -772,5 +772,45 @@ SELECT count(DISTINCT _block_name) FROM ct1 WHERE id IN (1, 3)
 ----
 2
 
+## A block whose updated rows keep their stored values is not written again. A block in which
+## one updated row changes a value is.
+statement ok
+CREATE OR REPLACE TABLE nop(id INT, v INT, s STRING) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO nop SELECT number, number, 's' || number::STRING FROM numbers(100)
+
+statement ok
+INSERT INTO nop SELECT number + 100, number, 's' || (number + 100)::STRING FROM numbers(100)
+
+statement ok
+CREATE OR REPLACE TABLE nop_blocks AS SELECT DISTINCT _block_name AS name FROM nop
+
+query I
+MERGE INTO nop USING (SELECT id, v, s FROM nop WHERE id % 10 = 0) src ON nop.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v, s = src.s
+----
+20
+
+query I
+SELECT count(*) FROM nop WHERE _block_name IN (SELECT name FROM nop_blocks)
+----
+200
+
+query I
+MERGE INTO nop USING (SELECT id, if(id = 150, v + 1, v) AS v FROM nop WHERE id % 10 = 0) src ON nop.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v
+----
+20
+
+query I
+SELECT count(*) FROM nop WHERE _block_name IN (SELECT name FROM nop_blocks)
+----
+100
+
+query II
+SELECT id, v FROM nop WHERE id IN (140, 150) ORDER BY id
+----
+140 40
+150 51
+
 statement ok
 DROP DATABASE test_in_place_update
