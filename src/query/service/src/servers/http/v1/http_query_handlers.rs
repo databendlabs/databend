@@ -79,6 +79,7 @@ use super::query::HttpQueryResponseInternal;
 use super::query::PageManager;
 use super::query::QueryStart;
 use super::query::ResponseState;
+use super::query::check_replay_safe;
 use super::query::execute_state::ARROW_FEATURE_NEGOTIATION_VERSION;
 use super::query::execute_state::LEGACY_ARROW_RESULT_VERSION;
 use super::query::execute_state::SERVER_MAX_ARROW_RESULT_VERSION;
@@ -804,6 +805,15 @@ pub(crate) async fn query_handler(
         let arrow_features = negotiate_arrow_features(&req, arrow_result_version);
 
         match HttpQuery::try_create(ctx, &req, arrow_result_version, arrow_features.clone()).await {
+            // The original may have run: a failure to restore its session says nothing about it.
+            Err(err) if require_read_only => {
+                info!(query_id = ctx.query_id; "Cannot restore the session of a retried submission: {err}");
+                Ok(submission_outcome_unknown(
+                    ctx,
+                    attempt,
+                    "no retained submission, and the session cannot be restored",
+                ))
+            }
             Err(err) => {
                 let err = err.display_with_sql(&sql);
                 log_start_query_error(&err, &sql);
@@ -811,6 +821,30 @@ pub(crate) async fn query_handler(
                 Ok(req.fail_to_start_sql(err).into_response())
             }
             Ok(query) => {
+                if require_read_only {
+                    // Decided before the query starts, so the response is 409 or the query runs.
+                    let query_ctx = query
+                        .starting_context()
+                        .map_err(HttpErrorCode::server_error)?;
+                    if let Err(err) = check_replay_safe(&query_ctx, &sql, req.params.as_ref()).await
+                    {
+                        let reason = if err.code() == ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN {
+                            err.message()
+                        } else {
+                            format!(
+                                "the statement cannot be checked for replay: {}",
+                                err.message()
+                            )
+                        };
+                        return Ok(submission_outcome_unknown(
+                            ctx,
+                            attempt,
+                            &format!("no retained submission, and {reason}"),
+                        ));
+                    }
+                    // In case the binder still finds SQL to run.
+                    query_ctx.forbid_nested_execution();
+                }
                 let query = match reservation.start(
                     query,
                     sql.clone(),
@@ -828,10 +862,13 @@ pub(crate) async fn query_handler(
                 let (query, page_manager) = query;
                 let resp = get_initial_query_response(ctx, &query, page_manager, &sql).await?;
                 if is_outcome_unknown(&resp) {
+                    // Refused by `check_replay_safe_plan` after the syntax check passed.
+                    // Retained, so later retries are refused too, but expires as a finished query.
+                    query.update_expire_time(false, true).await;
                     return Ok(submission_outcome_unknown(
                         ctx,
                         attempt,
-                        "no retained submission, and the statement may have side effects",
+                        "no retained submission, and the statement is not replay safe",
                     ));
                 }
                 if matches!(resp.state.state, ExecuteStateKind::Failed) {
@@ -933,16 +970,13 @@ async fn recover_submitted_query(
     if attempt.0.is_some() {
         query.check_client_session_id(&ctx.client_session_id)?;
     }
-    if let Some(closed) = query.check_closed() {
-        return if attempt.0.is_some() {
-            Ok(submission_outcome_unknown(
-                ctx,
-                attempt,
-                "original query is closed",
-            ))
-        } else {
-            Err(query_id_closed(&ctx.query_id, closed.reason))
-        };
+    // A legacy duplicate reads page 0 as before; only a marked one needs the original.
+    if attempt.0.is_some() && query.check_closed().is_some() {
+        return Ok(submission_outcome_unknown(
+            ctx,
+            attempt,
+            "original query is closed",
+        ));
     }
 
     let response = if attempt.0.is_some() {
@@ -964,11 +998,11 @@ async fn recover_submitted_query(
         }
     };
     // An earlier retry was registered but refused to run the statement.
-    if is_outcome_unknown(&resp) {
+    if attempt.0.is_some() && is_outcome_unknown(&resp) {
         return Ok(submission_outcome_unknown(
             ctx,
             attempt,
-            "no retained submission, and the statement may have side effects",
+            "no retained submission, and the statement is not replay safe",
         ));
     }
     let encoding = ResponseEncoding {
@@ -991,7 +1025,7 @@ async fn recover_submitted_query(
     ))
 }
 
-/// The initial response of a retry that was refused by `is_replay_safe`.
+/// The initial response of a retry that was refused by `check_replay_safe_plan`.
 fn is_outcome_unknown(resp: &HttpQueryResponseInternal) -> bool {
     resp.state
         .error

@@ -23,8 +23,8 @@ If the submission is still being prepared or is no longer recoverable, or a
 retry finds no submission and may not run it again, the server returns HTTP
 `409`, `QuerySubmissionOutcomeUnknown` (`1136`, SQLSTATE `08007`). This does not mean SQL was not
 executed. A client may back off and retry with a larger attempt: a submission
-that was still being prepared is then recovered, and a refused one keeps
-returning `1136` without running anything. Do not reset the attempt to `0` or
+that was still being prepared is then recovered, and a refused one is checked
+again, so it still runs only if it is replay safe. Do not reset the attempt to `0` or
 use a new ID to automatically execute SQL again. Reuse attempt `0` only when
 every earlier send is known not to have dispatched.
 
@@ -32,26 +32,43 @@ every earlier send is known not to have dispatched.
 
 A retry that finds no retained submission cannot tell whether the original ran
 on another node, before a restart, or not at all. It runs the statement again
-only if running it twice is harmless. The check is made after planning and
-answers no when in doubt. A statement is replay safe only if all of these hold:
+only if running it twice is harmless. The handler decides before it starts the
+query and answers no when in doubt, so a refused retry gets `1136` as the
+response to its POST, whatever its `wait_time_secs`. A failure to restore the
+session, to parse the statement or to resolve a name it reads is answered with
+`1136` too: it says nothing about the original.
+
+The decision is made from the syntax, not the bound plan, because binding can
+run SQL: a subquery in a table function argument or a time travel point, the
+values of `PIVOT`, and a materialized CTE are evaluated while binding. A
+statement is replay safe only if all of these hold:
 
 - It is a query (`SELECT`, including `WITH` and set operations). `EXPLAIN`,
   DML, DDL, `COPY`, `CALL` and scripts are not.
 - The session has no active transaction. A retry in an active transaction is
   refused before the stored transaction is touched, so the session can still
   continue it.
-- It calls no UDF of any kind, and no async function such as `nextval` or
-  `dict_get`.
-- Its only table functions are row generators: `numbers`, `numbers_mt`,
-  `numbers_local`, `generate_series` and `range`. Other table functions, such
-  as `fuse_vacuum2` or `send_notification`, may have side effects and are
-  refused even when a particular one is read only.
+- It has no table function (a UDTF may take the name of a row generator such
+  as `numbers`), no stage or URI source, no time travel or `CHANGES` clause, no
+  table `WITH` options (`consume` advances a stream), no `PIVOT` or `UNPIVOT`,
+  and no materialized CTE.
+- Every function it calls is built in, which a UDF cannot shadow, and none is
+  an async function such as `nextval`, `dict_get`, `read_file` or `sleep`.
+- Every name it reads is a CTE, or a table of the default catalog that is a
+  Fuse table, a system table, or a view whose definition is replay safe by
+  these rules, checked in the view's own namespace. Streams, materialized
+  views, tables with a masking or row access policy, and other engines are
+  refused. A name that may denote both a CTE and a table is refused.
 
-Tables, views, stages and system tables may be read. A replayed query may see
-newer data than the original would have.
+The handler resolves these names through the query's context, which keeps the
+table object it returns for the rest of the query. Binding then reads the same
+objects even if a name is redefined meanwhile. Two checks guard against a
+mismatch between this resolution and the binder's: planning a replayed
+statement may not run SQL of its own, and its bound plan is checked to read
+only such tables and call no UDF or async function. Either refuses with `1136`
+from the running query.
 
-A refused retry is registered under its query ID like any other submission, so
-later retries of the same ID return `1136` again without planning.
+A replayed query may see newer data than the original would have.
 
 ## Result requests
 

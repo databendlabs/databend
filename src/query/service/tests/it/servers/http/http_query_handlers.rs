@@ -3271,6 +3271,11 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     let response = request.do_request_raw(Method::POST, "/v1/query").await?;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_outcome_unknown(response.into_body().into_json().await?);
+    // A legacy duplicate of a closed query is answered as before the header existed.
+    request.headers.remove(HEADER_QUERY_ATTEMPT);
+    let response = request.do_request_raw(Method::POST, "/v1/query").await?;
+    assert_ne!(response.status(), StatusCode::BAD_REQUEST);
+    assert_ne!(response.status(), StatusCode::CONFLICT);
 
     let (status, count) = post_sql_to_endpoint_new_session(
         &ep,
@@ -3282,27 +3287,103 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     assert_eq!(status, StatusCode::OK);
     assert_eq!(count.data, vec![vec![Some("1".to_string())]]);
 
-    // A read-only query may run again when its submission is not retained.
-    let response = submit(
-        "attempt-read-only",
-        "1",
-        "SELECT COUNT(*) FROM query_attempt_t, numbers(2) WHERE a IN (SELECT 1)",
-    )?
-    .do_request_raw(Method::POST, "/v1/query")
-    .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let replayed: TestQueryResponse = response.into_body().into_json().await?;
-    assert_eq!(replayed.state, ExecuteStateKind::Succeeded, "{replayed:?}");
-    assert_eq!(replayed.data, vec![vec![Some("2".to_string())]]);
+    for sql in [
+        "CREATE VIEW query_attempt_v AS SELECT a FROM query_attempt_t",
+        "CREATE VIEW query_attempt_v2 AS SELECT a FROM query_attempt_v",
+        "CREATE VIEW query_attempt_numbers_v AS SELECT number FROM numbers(1)",
+        "CREATE SEQUENCE query_attempt_seq",
+    ] {
+        let (status, created) =
+            post_sql_to_endpoint_new_session(&ep, sql, 5, HeaderMap::new()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(created.error.is_none(), "{sql}: {created:?}");
+    }
 
-    // Other table functions are refused, even read-only ones.
-    let response = submit(
-        "attempt-table-function",
-        "1",
-        "SELECT * FROM fuse_snapshot('default', 'query_attempt_t')",
-    )?
-    .do_request_raw(Method::POST, "/v1/query")
+    // A read-only query may run again when its submission is not retained:
+    // it reads tables, CTEs and views of them, and calls built-in functions.
+    for (query_id, sql) in [
+        (
+            "attempt-read-only",
+            "SELECT COUNT(*) + 1 FROM query_attempt_t WHERE a IN (SELECT 1)",
+        ),
+        (
+            "attempt-read-only-cte",
+            "WITH c AS (SELECT a FROM query_attempt_t) SELECT COUNT(*) + 1 FROM c",
+        ),
+        (
+            "attempt-read-only-view",
+            "SELECT COUNT(*) + 1 FROM query_attempt_v2 JOIN query_attempt_t USING (a)",
+        ),
+    ] {
+        let response = submit(query_id, "1", sql)?
+            .do_request_raw(Method::POST, "/v1/query")
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{sql}");
+        let replayed: TestQueryResponse = response.into_body().into_json().await?;
+        assert_eq!(replayed.state, ExecuteStateKind::Succeeded, "{replayed:?}");
+        assert_eq!(replayed.data, vec![vec![Some("2".to_string())]], "{sql}");
+    }
+
+    // Refused before planning, so the binder does not run any part of them.
+    for (query_id, sql) in [
+        // Table functions, even row generators, which a UDTF may shadow.
+        (
+            "attempt-table-function",
+            "SELECT * FROM fuse_snapshot('default', 'query_attempt_t')",
+        ),
+        (
+            "attempt-nested-nextval",
+            "SELECT * FROM numbers((SELECT nextval(query_attempt_seq)))",
+        ),
+        ("attempt-nextval", "SELECT nextval(query_attempt_seq)"),
+        (
+            "attempt-view-table-function",
+            "SELECT * FROM query_attempt_numbers_v",
+        ),
+        (
+            "attempt-consume",
+            "SELECT * FROM query_attempt_t WITH (consume = true)",
+        ),
+        (
+            "attempt-materialized-cte",
+            "WITH c AS MATERIALIZED (SELECT a FROM query_attempt_t) SELECT * FROM c",
+        ),
+        ("attempt-call", "CALL SYSTEM$SEARCH_TABLES('query_attempt')"),
+        (
+            "attempt-unknown-table",
+            "SELECT * FROM query_attempt_missing",
+        ),
+    ] {
+        let response = submit(query_id, "1", sql)?
+            .do_request_raw(Method::POST, "/v1/query")
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{sql}");
+        assert_outcome_unknown(response.into_body().into_json().await?);
+    }
+    let (status, next) = post_sql_to_endpoint_new_session(
+        &ep,
+        "SELECT nextval(query_attempt_seq)",
+        5,
+        HeaderMap::new(),
+    )
     .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        next.data,
+        vec![vec![Some("1".to_string())]],
+        "a refused retry must not advance the sequence"
+    );
+
+    // The refusal is the POST response, even when the client does not wait.
+    let mut request = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": insert,
+        "pagination": {"wait_time_secs": 0},
+    }));
+    request
+        .headers
+        .insert(HEADER_QUERY_ID, "attempt-no-wait".parse()?);
+    request.headers.insert(HEADER_QUERY_ATTEMPT, "1".parse()?);
+    let response = request.do_request_raw(Method::POST, "/v1/query").await?;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_outcome_unknown(response.into_body().into_json().await?);
     Ok(())

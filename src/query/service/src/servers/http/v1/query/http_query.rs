@@ -82,6 +82,7 @@ use crate::servers::http::v1::http_query_handlers::ArrowFeatures;
 use crate::servers::http::v1::http_query_handlers::QueryResponseSettings;
 use crate::servers::http::v1::session::apply_session_settings;
 use crate::sessions::QueryAffect;
+use crate::sessions::QueryContext;
 use crate::sessions::Session;
 use crate::sessions::TableContextCluster;
 
@@ -966,8 +967,18 @@ impl HttpQuery {
         Ok(response)
     }
 
-    /// With `require_read_only`, the statement is planned but runs only if
-    /// it is a query without side effects, see `is_replay_safe`.
+    /// The context the query will run in, before it is started.
+    pub(crate) fn starting_context(&self) -> Result<Arc<QueryContext>> {
+        match &self.execute_state.lock().state {
+            ExecuteState::Starting(state) => Ok(state.ctx.clone()),
+            _ => Err(ErrorCode::Internal(
+                "Invalid query state: expected Starting state",
+            )),
+        }
+    }
+
+    /// With `require_read_only`, the statement runs only if its plan passes
+    /// `check_replay_safe_plan`. The caller has checked it with `check_replay_safe`.
     pub(crate) fn start_query(
         &mut self,
         sql: String,

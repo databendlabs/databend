@@ -44,7 +44,7 @@ use serde::Serialize;
 use super::http_query::HttpSessionConf;
 use super::http_query::ResponseState;
 use super::http_query_manager::HttpQueryManager;
-use super::replay_safety::is_replay_safe;
+use super::replay_safety::check_replay_safe_plan;
 use super::sized_spsc::SizedChannelSender;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterFactory;
@@ -460,12 +460,9 @@ impl ExecuteState {
             .map_err(|err| err.display_with_sql(&sql))
             .with_context(make_error)?;
 
-        if require_read_only && !is_replay_safe(&ctx, &plan).with_context(make_error)? {
-            return Err(ErrorCode::QuerySubmissionOutcomeUnknown(
-                "Query submission outcome unknown: no retained submission on this node, \
-                 and the statement may have side effects",
-            ))
-            .with_context(make_error);
+        // The handler approved this statement from its syntax; check what it bound to.
+        if require_read_only {
+            check_replay_safe_plan(&ctx, &plan).with_context(make_error)?;
         }
 
         Self::apply_settings(
