@@ -98,7 +98,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_3_arg::<NumberType<F64>, NumberType<F64>, NumberType<u8>, NumberType<u64>,_, _>(
         "geo_to_h3",
-        |_, _, _, _| FunctionDomain::Full,
+        |_, _, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_3_arg::<NumberType<F64>, NumberType<F64>, NumberType<u8>, NumberType<u64>, _>(
             |lon, lat, r, builder, _| {
                 let h3_cell = LatLng::new(lat.into(), lon.into()).map_err(|e| e.to_string()).and_then(|coord| {
@@ -139,7 +139,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<Float64Type, Float64Type, StringType, _, _>(
         "geohash_encode",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_row_builder_2_arg::<Float64Type, Float64Type, StringType, _>(
             PartialEvalPolicy::EvaluateAll,
             |lon, lat, builder, _| {
@@ -153,7 +153,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_3_arg::<Float64Type, Float64Type, UInt8Type,StringType, _, _>(
         "geohash_encode",
-        |_, _, _, _| FunctionDomain::Full,
+        |_, _, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_row_builder_3_arg::<Float64Type, Float64Type, UInt8Type, StringType, _>(PartialEvalPolicy::EvaluateAll,
             |lon, lat, precision, builder, _| {
                 let c = Coord { x: lon.0, y: lat.0 };
@@ -170,7 +170,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<StringType, KvPair<Float64Type, Float64Type>>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(try_vectorize_with_builder_1_arg::<
             StringType,
             KvPair<Float64Type, Float64Type>,

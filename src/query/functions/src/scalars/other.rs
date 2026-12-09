@@ -160,6 +160,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .scalar_builder("typeof")
         .function()
         .typed_1_arg::<GenericType<0>, StringType>()
+        .calc_domain(|_, _| FunctionDomain::Full)
         .vectorized(|_, ctx| Value::Scalar(ctx.generics[0].sql_name()))
         .register();
 

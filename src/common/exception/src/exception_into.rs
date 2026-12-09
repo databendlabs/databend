@@ -396,7 +396,9 @@ impl From<tonic::Status> for ErrorCode {
             // UNAVAILABLE: a connect error while reconnecting, a connection reset,
             // or an expired keep-alive PING. None of these is an application error.
             tonic::Code::Unavailable => ErrorCode::CannotConnectNode(status.to_string()),
-            _ => ErrorCode::Unimplemented(status.to_string()),
+            tonic::Code::Unimplemented => ErrorCode::Unimplemented(status.to_string()),
+            // Other RPC failures do not imply a missing feature or a retryable connection loss.
+            _ => ErrorCode::Internal(status.to_string()),
         }
     }
 }
