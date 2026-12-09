@@ -576,11 +576,14 @@ impl ScheduleQueue {
         }
 
         if !self.sync_queue.is_empty() {
-            self.schedule_sync(global, context);
-        }
-
-        if !self.sync_queue.is_empty() {
-            self.schedule_tail(global, context);
+            if global.has_completed_async_tasks() && context.should_yield_for_async() {
+                self.schedule_tail(global, context);
+            } else {
+                self.schedule_sync(global, context);
+                if !self.sync_queue.is_empty() {
+                    self.schedule_tail(global, context);
+                }
+            }
         }
     }
 

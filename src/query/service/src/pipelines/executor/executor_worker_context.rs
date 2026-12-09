@@ -63,11 +63,19 @@ impl CompletedAsyncTask {
     }
 }
 
+/// Yield a long-running sync chain back to the global queue once it has run for at
+/// least 1 ms and completed async tasks (e.g. network exchange / S3 I/O) are waiting.
+const SYNC_CHAIN_YIELD_NANOS: u128 = 1_000_000;
+/// Cap consecutive async completions per worker so heavy async streams cannot starve sync work.
+const MAX_CONSECUTIVE_ASYNC_TASKS: usize = 64;
+
 pub struct ExecutorWorkerContext {
     worker_id: usize,
     task: ExecutorTask,
     workers_condvar: Arc<WorkersCondvar>,
     perf_counters: Option<PerfCounters>,
+    sync_chain_nanos: u128,
+    consecutive_async_tasks: usize,
 }
 
 impl ExecutorWorkerContext {
@@ -77,7 +85,24 @@ impl ExecutorWorkerContext {
             workers_condvar,
             task: ExecutorTask::None,
             perf_counters: None,
+            sync_chain_nanos: 0,
+            consecutive_async_tasks: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn reset_sync_chain(&mut self) {
+        self.sync_chain_nanos = 0;
+    }
+
+    #[inline]
+    pub(crate) fn should_prefer_async(&self) -> bool {
+        self.consecutive_async_tasks < MAX_CONSECUTIVE_ASYNC_TASKS
+    }
+
+    #[inline]
+    pub(crate) fn should_yield_for_async(&self) -> bool {
+        self.sync_chain_nanos >= SYNC_CHAIN_YIELD_NANOS && self.should_prefer_async()
     }
 
     /// Initialize hardware performance counters for this worker thread.
@@ -121,13 +146,17 @@ impl ExecutorWorkerContext {
                 ExecutorTask::None => Err(Box::new(NodeErrorType::LocalError(
                     ErrorCode::Internal("Execute none task."),
                 ))),
-                ExecutorTask::Sync(processor) => self
-                    .execute_sync_task(processor)
-                    .map_err(|cause| Box::new(NodeErrorType::SyncProcessError(cause))),
-                ExecutorTask::AsyncCompleted(task) => task
-                    .res
-                    .map(|()| (task.id, task.graph))
-                    .map_err(|cause| Box::new(NodeErrorType::AsyncProcessError(cause))),
+                ExecutorTask::Sync(processor) => {
+                    self.consecutive_async_tasks = 0;
+                    self.execute_sync_task(processor)
+                        .map_err(|cause| Box::new(NodeErrorType::SyncProcessError(cause)))
+                }
+                ExecutorTask::AsyncCompleted(task) => {
+                    self.consecutive_async_tasks = self.consecutive_async_tasks.saturating_add(1);
+                    task.res
+                        .map(|()| (task.id, task.graph))
+                        .map_err(|cause| Box::new(NodeErrorType::AsyncProcessError(cause)))
+                }
             }
         }
     }
@@ -161,6 +190,7 @@ impl ExecutorWorkerContext {
             }
 
             let nanos = instant.elapsed().as_nanos();
+            self.sync_chain_nanos = self.sync_chain_nanos.saturating_add(nanos);
             assume(nanos < 18446744073709551615_u128);
             Profile::record_usize_profile(ProfileStatisticsName::CpuTime, nanos as usize);
             let process_rows = proc.process_rows;
