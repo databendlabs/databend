@@ -68,6 +68,8 @@ use databend_common_storage::DataOperator;
 use databend_common_storage::StorageMetrics;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
+use databend_storages_common_session::ResolvedTempTables;
+use databend_storages_common_session::SessionState;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -144,6 +146,9 @@ pub struct QueryContextShared {
     /// The ids of the databases this query read its tables from, by catalog and database name:
     /// the privilege checks reuse them instead of reading the databases again.
     database_ids: Mutex<HashMap<(String, String), u64>>,
+    /// The names this query resolved to a temporary table. The catalogs of this query refuse a
+    /// permanent table under one of them, see [`ResolvedTempTables`].
+    resolved_temp_tables: ResolvedTempTables,
     pub(super) streams_refs: Arc<RwLock<HashMap<DatabaseAndTable, bool>>>,
     affect: Arc<Mutex<Option<QueryAffect>>>,
     pub(super) catalog_manager: Arc<CatalogManager>,
@@ -288,6 +293,7 @@ impl QueryContextShared {
             abort_notify: Arc::new(WatchNotify::new()),
             tables_refs: Arc::new(Mutex::new(HashMap::new())),
             database_ids: Default::default(),
+            resolved_temp_tables: Default::default(),
             streams_refs: Default::default(),
             affect: Arc::new(Mutex::new(None)),
             executor: Arc::new(RwLock::new(Weak::new())),
@@ -530,6 +536,13 @@ impl QueryContextShared {
         self.session.get_settings()
     }
 
+    /// The session state for the catalogs of this query.
+    pub fn session_state(&self) -> Result<SessionState> {
+        let mut state = self.session.session_ctx.session_state()?;
+        state.resolved_temp_tables = self.resolved_temp_tables.clone();
+        Ok(state)
+    }
+
     pub fn attach_table(&self, catalog: &str, database: &str, name: &str, table: Arc<dyn Table>) {
         let mut tables_refs = self.tables_refs.lock();
         let table_meta_key = (catalog.to_string(), database.to_string(), name.to_string());
@@ -592,11 +605,7 @@ impl QueryContextShared {
         );
         let catalog = self
             .catalog_manager
-            .get_catalog(
-                tenant.tenant_name(),
-                catalog_name,
-                self.session.session_ctx.session_state()?,
-            )
+            .get_catalog(tenant.tenant_name(), catalog_name, self.session_state()?)
             .await?;
         let (cache_table, db_id) = catalog
             .get_table_with_db_id(&tenant, database, table)
