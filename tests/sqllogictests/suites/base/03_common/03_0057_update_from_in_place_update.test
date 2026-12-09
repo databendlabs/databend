@@ -374,6 +374,33 @@ SELECT id, b, a FROM wt WHERE id IN (2, 4, 6) ORDER BY id
 4 x2 11
 6 b6 6
 
+## Virtual columns: the updated block is written whole, with the values of the update.
+statement ok
+CREATE OR REPLACE TABLE vj(id INT, v VARIANT) ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO vj VALUES (1, '{"a": 1}'), (2, '{"a": 2}'), (3, '{"a": 3}')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR vj
+
+query I
+UPDATE vj SET v = s.v FROM (SELECT 2 AS id, '{"a": 20}'::VARIANT AS v) s WHERE vj.id = s.id
+----
+1
+
+query IT
+SELECT id, v['a'] FROM vj ORDER BY id
+----
+1 1
+2 20
+3 3
+
+query I
+SELECT count(DISTINCT _block_name) FROM vj
+----
+1
+
 statement ok
 DROP FUNCTION js_in_place_id
 

@@ -37,6 +37,7 @@ use databend_common_expression::RawExpr;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::type_check::check;
+use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::NumberColumn;
@@ -294,6 +295,8 @@ pub(crate) struct PatchedBlock {
     /// than the stored block. The others hold the stored columns. A column that
     /// [`PatchSpec::compares`] skips counts as changed.
     pub changed_columns: BTreeSet<usize>,
+    /// Per row of the stored block, whether `block` keeps it; `None` if no row was deleted.
+    pub kept_rows: Option<Bitmap>,
 }
 
 /// One target block being patched. Fed the matched rows of the block, in any order and in any
@@ -431,12 +434,15 @@ impl BlockPatch {
             .any(|position| changed_columns.contains(position));
 
         let mut block = DataBlock::new(entries, num_rows);
+        let mut kept_rows = None;
         if deleted_rows > 0 {
             let mut bitmap = MutableBitmap::with_capacity(num_rows);
             for state in &self.state {
                 bitmap.push(*state != DELETED);
             }
-            block = block.filter_with_bitmap(&bitmap.into())?;
+            let bitmap: Bitmap = bitmap.into();
+            block = block.filter_with_bitmap(&bitmap)?;
+            kept_rows = Some(bitmap);
         }
         Ok(Some(PatchedBlock {
             block: (!block.is_empty()).then_some(block),
@@ -444,6 +450,7 @@ impl BlockPatch {
             deleted_rows: deleted_rows as u64,
             cluster_key_changed,
             changed_columns,
+            kept_rows,
         }))
     }
 
@@ -870,6 +877,11 @@ mod tests {
                 assert_eq!(int32_values(&block, 0), vec![1, 2, 3]);
                 assert_eq!(int32_values(&block, 1), vec![10, 0, 30]);
                 assert_eq!((result.updated_rows, result.deleted_rows), (2, 2));
+                // The stored rows the block keeps, for the columns a patch did not read.
+                let kept = result.kept_rows.unwrap();
+                assert_eq!(kept.iter().collect_vec(), vec![
+                    false, true, true, true, false
+                ]);
             }
         }
     }
@@ -898,6 +910,10 @@ mod tests {
         .unwrap();
         assert_eq!((result.updated_rows, result.deleted_rows), (0, 1));
         assert_eq!(int32_values(&result.block.unwrap(), 0), vec![0, 2]);
+
+        // No deleted row, no bitmap.
+        let result = patch(&spec, 3, vec![payload(&[(1, 10)])]).unwrap().unwrap();
+        assert!(result.kept_rows.is_none());
     }
 
     #[test]

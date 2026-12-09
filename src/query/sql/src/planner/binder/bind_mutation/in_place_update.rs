@@ -55,7 +55,6 @@ use crate::plans::UDFLambdaCall;
 use crate::plans::Visitor;
 
 const FUSE_ENGINE: &str = "FUSE";
-const FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN: &str = "enable_virtual_column";
 
 /// The stored computed fields of `table` that depend on a field in `update_set`, with their
 /// expressions over the fields of `table.schema()`, cast to the field type.
@@ -351,15 +350,10 @@ impl Binder {
             MutationType::Update => update_from && *strategy == MutationStrategy::MatchedOnly,
             MutationType::Delete => false,
         };
-        let virtual_column = table
-            .options()
-            .get(FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN)
-            .is_some_and(|value| value.parse::<bool>().unwrap_or(false));
-        if !supported
-            || table.engine() != FUSE_ENGINE
-            || table.is_column_oriented()
-            || virtual_column
-        {
+        // A table with virtual columns is patched too: a block written whole gets the block
+        // meta of a new block, which, as after any other UPDATE or MERGE, has no virtual
+        // columns until they are refreshed. Its blocks get no column group files.
+        if !supported || table.engine() != FUSE_ENGINE || table.is_column_oriented() {
             return Ok(None);
         }
 

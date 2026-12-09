@@ -37,6 +37,7 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableSchema;
 use databend_common_expression::local_block_meta_serde;
+use databend_common_expression::types::Bitmap;
 use databend_common_metrics::storage::*;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
@@ -300,6 +301,8 @@ struct Patched {
     cluster_key_changed: bool,
     updated_rows: u64,
     deleted_rows: u64,
+    /// Per row of the stored block, whether `block` keeps it; `None` if no row was deleted.
+    kept_rows: Option<Bitmap>,
     permit: OwnedSemaphorePermit,
 }
 
@@ -470,6 +473,7 @@ impl TransformBlockPatcher {
             deleted_rows,
             cluster_key_changed,
             changed_columns,
+            kept_rows,
         }) = patch.finish(&self.spec)?
         else {
             return Ok(());
@@ -508,19 +512,15 @@ impl TransformBlockPatcher {
             cluster_key_changed,
             updated_rows,
             deleted_rows,
+            kept_rows,
             permit,
         };
         if self.writes_whole_block(&patched)
             && let Some(partial) = &self.shared.partial
             && partial.unread_columns.is_some()
         {
-            if deleted_rows > 0 {
-                return Err(ErrorCode::Internal(
-                    "in-place update: a column group patch deleted rows",
-                ));
-            }
-            // The cluster key values changed: the block is sorted and written whole, with the
-            // columns not read yet.
+            // The block is written whole, with the columns not read yet: its cluster key values
+            // changed, or rows were deleted from it.
             let read = Some(partial.leaf_columns.clone());
             let context = self.shared.config.aggregation_ctx.clone();
             self.io.reads.push(IoTask::spawn(async move {
@@ -583,31 +583,22 @@ impl TransformBlockPatcher {
     }
 
     /// Decodes the columns `patched` did not read, from `data`, into it, then starts its write.
+    /// They are decoded for every stored row, then the deleted rows are removed from them.
     fn patch_unread_columns(&mut self, mut patched: Patched, data: BlockReadResult) -> Result<()> {
         let context = &self.shared.config.aggregation_ctx;
         let partial = self.shared.partial.as_ref().ok_or_else(|| {
             ErrorCode::Internal("in-place update: unread columns of a full patch")
         })?;
-        let num_rows = patched.block.num_rows();
         let unread = context.block_reader.deserialize_files_with_field_levels(
-            num_rows,
+            patched.block_meta.row_count as usize,
             &patched.block_meta.data_files(),
             data.columns_chunks()?,
             &context.write_settings.storage_format,
             Some(&mut self.field_levels),
         )?;
-        let mut unread = unread.take_columns().into_iter();
-        let entries = patched
-            .block
-            .take_columns()
-            .into_iter()
-            .enumerate()
-            .map(|(position, entry)| match unread.next() {
-                Some(unread) if !partial.columns.contains(&position) => unread,
-                _ => entry,
-            })
-            .collect();
-        patched.block = DataBlock::new(entries, num_rows);
+        let block = std::mem::replace(&mut patched.block, DataBlock::empty());
+        patched.block =
+            stitch_unread_columns(block, unread, patched.kept_rows.as_ref(), &partial.columns)?;
         self.write(patched)
     }
 
@@ -623,6 +614,7 @@ impl TransformBlockPatcher {
             updated_rows,
             deleted_rows,
             permit,
+            ..
         } = patched;
         let context = self.shared.config.aggregation_ctx.clone();
         let origin_num_rows = block_meta.row_count as usize;
@@ -758,6 +750,45 @@ fn file_size_of(block: &BlockMeta, location: &str) -> u64 {
         .map_or(0, |group| group.file_size)
 }
 
+/// `patched`, a patched block of the stored schema, with its columns at the positions not in
+/// `read` taken from `unread`, those columns decoded for every row of the stored block.
+/// `kept_rows` are the stored rows `patched` keeps, `None` for all of them. The columns of
+/// `patched` after the stored ones, the origin row numbers of a table with change tracking,
+/// stay.
+fn stitch_unread_columns(
+    patched: DataBlock,
+    unread: DataBlock,
+    kept_rows: Option<&Bitmap>,
+    read: &BTreeSet<usize>,
+) -> Result<DataBlock> {
+    let num_rows = patched.num_rows();
+    let stored_rows = unread.num_rows();
+    let num_stored_columns = unread.num_columns();
+    let (positions, entries): (Vec<_>, Vec<_>) = unread
+        .take_columns()
+        .into_iter()
+        .enumerate()
+        .filter(|(position, _)| !read.contains(position))
+        .unzip();
+    let mut unread = DataBlock::new(entries, stored_rows);
+    if let Some(kept_rows) = kept_rows {
+        unread = unread.filter_with_bitmap(kept_rows)?;
+    }
+    if unread.num_rows() != num_rows || patched.num_columns() < num_stored_columns {
+        return Err(ErrorCode::Internal(format!(
+            "in-place update: {} rows of {num_stored_columns} unread columns for a patched block of \
+             {num_rows} rows and {} columns",
+            unread.num_rows(),
+            patched.num_columns()
+        )));
+    }
+    let mut entries = patched.take_columns();
+    for (position, entry) in positions.into_iter().zip(unread.take_columns()) {
+        entries[position] = entry;
+    }
+    Ok(DataBlock::new(entries, num_rows))
+}
+
 fn mutation_logs(
     entry: MutationLogEntry,
     logical_updated_rows: u64,
@@ -841,6 +872,9 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::AccessType;
+    use databend_common_expression::types::Int32Type;
     use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
     use databend_storages_common_table_meta::meta::ColumnMeta;
     use databend_storages_common_table_meta::meta::Compression;
@@ -934,6 +968,65 @@ mod tests {
             .await
             .expect("aborted task drops its future")
             .unwrap_err();
+        Ok(())
+    }
+
+    fn ints(values: &[i32]) -> databend_common_expression::BlockEntry {
+        Int32Type::from_data(values.to_vec()).into()
+    }
+
+    fn int_columns(block: &DataBlock) -> Vec<Vec<i32>> {
+        block
+            .columns()
+            .iter()
+            .map(|entry| {
+                Int32Type::try_downcast_column(&entry.to_column())
+                    .unwrap()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_stitch_unread_columns_of_a_block_with_deleted_rows() -> Result<()> {
+        let read = BTreeSet::from([0, 2]);
+        // A stored block of 4 rows and 3 columns; b was not read. The patched block keeps
+        // rows 1 and 3, with the origin row numbers of change tracking after the columns.
+        let patched = DataBlock::new(
+            vec![ints(&[1, 3]), ints(&[0, 0]), ints(&[-1, -3]), ints(&[1, 3])],
+            2,
+        );
+        let unread = DataBlock::new(
+            vec![ints(&[0; 4]), ints(&[10, 11, 12, 13]), ints(&[0; 4])],
+            4,
+        );
+        let kept = Bitmap::from([false, true, false, true]);
+        let block = stitch_unread_columns(patched.clone(), unread.clone(), Some(&kept), &read)?;
+        assert_eq!(block.num_rows(), 2);
+        assert_eq!(int_columns(&block), vec![
+            vec![1, 3],
+            vec![11, 13],
+            vec![-1, -3],
+            vec![1, 3]
+        ]);
+
+        // Without the deleted rows, the stored rows do not line up with the patched ones.
+        let err = stitch_unread_columns(patched, unread, None, &read).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::INTERNAL);
+        Ok(())
+    }
+
+    #[test]
+    fn test_stitch_unread_columns_of_a_block_with_all_its_rows() -> Result<()> {
+        let read = BTreeSet::from([1]);
+        let patched = DataBlock::new(vec![ints(&[0; 3]), ints(&[7, 8, 9]), ints(&[0; 3])], 3);
+        let unread = DataBlock::new(vec![ints(&[1, 2, 3]), ints(&[0; 3]), ints(&[4, 5, 6])], 3);
+        let block = stitch_unread_columns(patched, unread, None, &read)?;
+        assert_eq!(int_columns(&block), vec![
+            vec![1, 2, 3],
+            vec![7, 8, 9],
+            vec![4, 5, 6]
+        ]);
         Ok(())
     }
 

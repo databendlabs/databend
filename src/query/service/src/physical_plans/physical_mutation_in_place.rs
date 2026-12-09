@@ -525,15 +525,17 @@ impl PhysicalPlanBuilder {
             .collect::<Result<Vec<_>>>()?;
 
         // A table that takes partial updates gets column group files of the changed columns of
-        // the blocks that keep their cluster key values, unless a clause deletes rows. The
-        // patchers maintain computed columns, and the planner keeps cluster keys of a vector
-        // index and partition keys unassigned; table indexes, virtual columns and
+        // the blocks that keep their cluster key values and all their rows. A block from which
+        // a clause deletes rows is written whole. A dual write, which writes every block whole
+        // and reads all its columns anyway, keeps to the statements without a DELETE clause.
+        // The patchers maintain computed columns, and the planner keeps cluster keys of a
+        // vector index and partition keys unassigned; table indexes, virtual columns and
         // column-oriented segments are not maintained with column groups.
         let fuse_table = FuseTable::try_from_table(table)?;
-        let partial_update = match matched_evaluators
+        let deletes = matched_evaluators
             .iter()
-            .all(|evaluator| evaluator.update.is_some())
-            && !in_place.update_set.is_empty()
+            .any(|evaluator| evaluator.update.is_none());
+        let partial_update = match !in_place.update_set.is_empty()
             && fuse_table.enable_partial_update()
             && fuse_table.get_table_info().meta.indexes.is_empty()
             && !fuse_table.enable_virtual_column()
@@ -544,7 +546,7 @@ impl PhysicalPlanBuilder {
                 .get_settings()
                 .get_enable_partial_update_dual_write()? =>
             {
-                Some(PartialUpdateMode::DualWrite)
+                (!deletes).then_some(PartialUpdateMode::DualWrite)
             }
             true => Some(PartialUpdateMode::ColumnGroup),
             false => None,
