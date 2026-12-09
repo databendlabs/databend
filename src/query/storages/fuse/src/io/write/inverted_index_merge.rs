@@ -148,6 +148,11 @@ struct WindowStats {
     positions_bytes: AtomicU64,
     positions_count: AtomicU64,
     sources_active: AtomicU64,
+    pin_nanos: AtomicU64,
+    pins: AtomicU64,
+    pinned_bytes: AtomicU64,
+    pin_hits: AtomicU64,
+    pin_misses: AtomicU64,
 }
 
 impl WindowStats {
@@ -323,7 +328,9 @@ impl Drop for InvertedIndexMerger {
              read_postings_open={postings_open:?}, read_positions={positions:?}, \
              read_postings_docs={:?}, read_term_advance={term_merge:?}, \
              posting_lists={}, postings_bytes={}, positions_bytes={}, positions={}, \
-             window_sources_active={}, \
+             window_sources_active={}, window_pin={:?}, window_pins={}, \
+             window_pinned_bytes={}, window_pin_hits={}, window_pin_misses={}, \
+             window_pin_behind_reads={}, \
              stream_fetches={}, stream_fetched_bytes={}, reads_behind_stream={}, \
              stream_resident_peak_bytes={}, stream_lock_wait={:?}, stream_fetch={:?}, \
              stream_fetch_wait={:?}, stream_behind={:?}, stream_spanning_reads={}, \
@@ -341,6 +348,12 @@ impl Drop for InvertedIndexMerger {
             count(&stats.positions_bytes),
             count(&stats.positions_count),
             count(&stats.sources_active),
+            WindowStats::duration(&stats.pin_nanos),
+            count(&stats.pins),
+            count(&stats.pinned_bytes),
+            count(&stats.pin_hits),
+            count(&stats.pin_misses),
+            streams.pin_behind_reads,
             streams.fetches,
             streams.fetched_bytes,
             streams.behind_reads,
@@ -385,6 +398,7 @@ impl BlockIndexMerger for InvertedIndexMerger {
         WindowStats::add(&stats.postings_open_nanos, window_stats.postings_open);
         WindowStats::add(&stats.positions_nanos, window_stats.positions);
         WindowStats::add(&stats.term_merge_nanos, window_stats.term_merge);
+        WindowStats::add(&stats.pin_nanos, window_stats.pin);
         WindowStats::add(&stats.distribute_nanos, window_stats.distribute);
         WindowStats::add(&stats.total_nanos, window_stats.total);
         stats.terms.fetch_add(window_stats.terms, Ordering::Relaxed);
@@ -395,6 +409,10 @@ impl BlockIndexMerger for InvertedIndexMerger {
             (&stats.positions_bytes, window_stats.positions_bytes),
             (&stats.positions_count, window_stats.positions_count),
             (&stats.sources_active, window_stats.sources_active),
+            (&stats.pins, window_stats.pins.pins),
+            (&stats.pinned_bytes, window_stats.pins.pinned_bytes),
+            (&stats.pin_hits, window_stats.pins.hits),
+            (&stats.pin_misses, window_stats.pins.misses),
         ] {
             counter.fetch_add(value, Ordering::Relaxed);
         }

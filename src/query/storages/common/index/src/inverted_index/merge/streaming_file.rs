@@ -33,6 +33,9 @@ use tantivy::HasLen;
 use tantivy::directory::FileHandle;
 use tantivy::directory::OwnedBytes;
 
+use super::window_pins;
+use super::window_pins::PinnedRead;
+
 /// Bytes fetched per step of the stream; the same size the sequential merge readers used.
 pub const STREAMING_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 
@@ -65,6 +68,9 @@ pub struct StreamingReadStats {
     pub behind_nanos: AtomicU64,
     /// Reads spanning several chunks, copied; the others share the bytes of their chunk.
     pub spanning_reads: AtomicU64,
+    /// Ranges pinned by term windows that were behind the kept chunks, each fetched by one
+    /// request.
+    pub pin_behind_reads: AtomicU64,
 }
 
 impl StreamingReadStats {
@@ -102,6 +108,10 @@ impl StreamingReadStats {
 
     pub fn spanning_reads(&self) -> u64 {
         self.spanning_reads.load(Ordering::Relaxed)
+    }
+
+    pub fn pin_behind_reads(&self) -> u64 {
+        self.pin_behind_reads.load(Ordering::Relaxed)
     }
 
     fn add_time(counter: &AtomicU64, since: Instant) {
@@ -449,6 +459,32 @@ impl FileHandle for StreamingFileHandle {
             return Ok(OwnedBytes::empty());
         }
 
+        // The term window merged on this thread may have pinned the range; see
+        // `window_pins`.
+        let handle = self as *const Self as usize;
+        match window_pins::read(handle, &range) {
+            PinnedRead::Hit(bytes) => Ok(bytes),
+            PinnedRead::Capture => {
+                let (bytes, behind) = self.read_stream(range.clone())?;
+                if behind {
+                    self.stats.pin_behind_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                window_pins::pin(handle, range, &bytes);
+                Ok(bytes)
+            }
+            PinnedRead::Miss | PinnedRead::Outside => {
+                self.read_stream(range).map(|(bytes, _)| bytes)
+            }
+        }
+    }
+}
+
+impl StreamingFileHandle {
+    /// Reads `range` from the shared stream: from the kept chunks, by fetching ahead, or
+    /// behind them by one range request, which the second value tells.
+    fn read_stream(&self, range: Range<usize>) -> io::Result<(OwnedBytes, bool)> {
+        let start = range.start as u64;
+        let end = range.end as u64;
         let mut ring = self.lock();
         loop {
             let front_start = ring
@@ -460,10 +496,10 @@ impl FileHandle for StreamingFileHandle {
                 let since = Instant::now();
                 let bytes = self.read_behind(range);
                 StreamingReadStats::add_time(&self.stats.behind_nanos, since);
-                return bytes;
+                return bytes.map(|bytes| (bytes, true));
             }
             if ring.chunks.back().map_or(ring.stream_at, Chunk::end) >= end {
-                return Ok(self.kept_bytes(&ring, start, end));
+                return Ok((self.kept_bytes(&ring, start, end), false));
             }
             // One read fetches at a time, outside the lock: the reads its chunks already
             // hold go on meanwhile, the ones past them wait for it.
@@ -618,5 +654,34 @@ mod tests {
         let ring = handle.ring.lock().unwrap();
         assert!(!ring.fetching);
         assert!(ring.reader.is_some());
+    }
+
+    #[test]
+    fn test_window_pins_behind_the_stream_take_one_request() {
+        let data = pattern(10_000);
+        let handle = handle(&data, 0, 10_000, 1_000);
+        // Another window moved the stream on: the first chunks are gone.
+        handle.read_bytes(8_000..8_100).unwrap();
+        let pins = window_pins::WindowPinsGuard::install();
+        let pinned = pins.capture(|| handle.read_bytes(100..900)).unwrap();
+        assert_eq!(pinned.as_slice(), &data[100..900]);
+        assert_eq!(handle.stats().behind_reads(), 1);
+        assert_eq!(handle.stats().pin_behind_reads(), 1);
+        // The reads of the window inside its pin go to neither the stream nor storage.
+        for start in (100..900).step_by(80) {
+            assert_eq!(
+                handle.read_bytes(start..start + 80).unwrap().as_slice(),
+                &data[start..start + 80]
+            );
+        }
+        assert_eq!(handle.stats().behind_reads(), 1);
+        let counts = pins.counts();
+        assert_eq!((counts.pins, counts.hits, counts.misses), (1, 10, 0));
+        // Outside the pin, the shared stream serves the read.
+        assert_eq!(
+            handle.read_bytes(8_050..8_090).unwrap().as_slice(),
+            &data[8_050..8_090]
+        );
+        assert_eq!(pins.counts().misses, 1);
     }
 }

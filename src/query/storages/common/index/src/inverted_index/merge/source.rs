@@ -187,6 +187,7 @@ pub struct StreamingTotals {
     pub behind_reads: u64,
     pub peak_resident: u64,
     pub spanning_reads: u64,
+    pub pin_behind_reads: u64,
     pub lock_wait: Duration,
     pub fetch_time: Duration,
     pub fetch_wait: Duration,
@@ -200,6 +201,7 @@ impl StreamingTotals {
         self.behind_reads += stats.behind_reads();
         self.peak_resident += stats.peak_resident();
         self.spanning_reads += stats.spanning_reads();
+        self.pin_behind_reads += stats.pin_behind_reads();
         self.lock_wait += stats.lock_wait();
         self.fetch_time += stats.fetch_time();
         self.fetch_wait += stats.fetch_wait();
@@ -212,6 +214,7 @@ impl StreamingTotals {
         self.behind_reads += other.behind_reads;
         self.peak_resident += other.peak_resident;
         self.spanning_reads += other.spanning_reads;
+        self.pin_behind_reads += other.pin_behind_reads;
         self.lock_wait += other.lock_wait;
         self.fetch_time += other.fetch_time;
         self.fetch_wait += other.fetch_wait;

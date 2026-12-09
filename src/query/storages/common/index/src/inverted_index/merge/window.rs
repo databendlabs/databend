@@ -22,7 +22,9 @@ use std::time::Instant;
 
 use tantivy::DocSet;
 use tantivy::TERMINATED;
+use tantivy::index::InvertedIndexReader;
 use tantivy::postings::Postings;
+use tantivy::postings::TermInfo;
 use tantivy::schema::Field;
 use tantivy::schema::FieldType;
 use tantivy::schema::IndexRecordOption;
@@ -32,6 +34,8 @@ use super::invalid;
 use super::plan::TermWindow;
 use super::source::MergeSourceReader;
 use super::source::json_term_record_option;
+use super::window_pins::WindowPinCounts;
+use super::window_pins::WindowPinsGuard;
 use crate::RowMapping;
 
 /// One doc of a term in an output: its row there, its frequency and its delta-encoded
@@ -124,6 +128,10 @@ pub struct WindowMergeStats {
     /// Sources holding a term of the window. Every source's term stream is opened and merged
     /// whether it holds one or not.
     pub sources_active: u64,
+    /// Fetching, when the window starts, the postings and positions of the window in every
+    /// source; then what the reads of the window found in them.
+    pub pin: Duration,
+    pub pins: WindowPinCounts,
 }
 
 /// Decodes the postings of `window` from every source and distributes them to the outputs.
@@ -168,6 +176,17 @@ pub fn merge_window_with_stats(
     for source in sources {
         inverted.push(source.reader.inverted_index(field)?);
     }
+
+    // The posting lists of the window are read from its pins on this thread; see
+    // `window_pins`. Dropped when the window ends, on errors as well.
+    let pins = WindowPinsGuard::install();
+    let pin_start = Instant::now();
+    for reader in &inverted {
+        check_interrupt()?;
+        pin_window(&pins, reader, window, field_option)?;
+    }
+    stats.pin = pin_start.elapsed();
+
     let mut streams = Vec::with_capacity(inverted.len());
     for reader in &inverted {
         let mut builder = reader.terms().range();
@@ -285,6 +304,7 @@ pub fn merge_window_with_stats(
     }
     stats.docs = visited as u64;
     stats.sources_active = active.iter().filter(|active| **active).count() as u64;
+    stats.pins = pins.counts();
     stats.total = started.elapsed();
     Ok((
         buckets.into_iter().map(|bucket| bucket.slice).collect(),
@@ -295,4 +315,83 @@ pub fn merge_window_with_stats(
 struct Bucket {
     slice: OutputSlice,
     pending: Vec<SliceDoc>,
+}
+
+/// Reads the postings and positions of the terms of `window` in `reader`, one range each, with
+/// the reads pinned for the window.
+///
+/// Tantivy reads a posting list through the file of the field: reading one whose ranges span
+/// the window makes the file handles see the window's ranges in their own offsets, which the
+/// pins need. Its doc count is zero, so nothing of it is decoded beyond the position header.
+fn pin_window(
+    pins: &WindowPinsGuard,
+    reader: &InvertedIndexReader,
+    window: &TermWindow,
+    field_option: IndexRecordOption,
+) -> tantivy::Result<()> {
+    let Some(span) = window_span(reader, window)? else {
+        return Ok(());
+    };
+    // Positions are read, and their header parsed, only when the window has some.
+    let option = if field_option.has_positions() && !span.positions_range.is_empty() {
+        IndexRecordOption::WithFreqsAndPositions
+    } else {
+        IndexRecordOption::Basic
+    };
+    pins.capture(|| reader.read_postings_from_terminfo(&span, option))?;
+    Ok(())
+}
+
+/// The postings and positions of the terms of `window` in `reader`, as one term spanning them;
+/// `None` when the window holds none of its terms.
+///
+/// The ranges run from the first term of the window to the first term after it, or to the
+/// end of the last term of the field.
+fn window_span(reader: &InvertedIndexReader, window: &TermWindow) -> io::Result<Option<TermInfo>> {
+    let terms = reader.terms();
+    let mut builder = terms.range();
+    if let Some(lower) = &window.lower {
+        builder = builder.gt(lower.as_slice());
+    }
+    let mut first = builder.into_stream()?;
+    if !first.advance() {
+        return Ok(None);
+    }
+    if window
+        .upper
+        .as_ref()
+        .is_some_and(|upper| first.key() > upper.as_slice())
+    {
+        return Ok(None);
+    }
+    let start = first.value().clone();
+    let next = match &window.upper {
+        Some(upper) => {
+            let mut next = terms.range().gt(upper.as_slice()).into_stream()?;
+            next.advance().then(|| next.value().clone())
+        }
+        None => None,
+    };
+    let (postings_end, positions_end) = match next {
+        Some(next) => (next.postings_range.start, next.positions_range.start),
+        None => {
+            let mut key = Vec::new();
+            let last = terms.num_terms().saturating_sub(1) as u64;
+            if !terms.ord_to_term(last, &mut key)? {
+                return Err(invalid("a field with terms has no last term"));
+            }
+            let info = terms
+                .get(&key)?
+                .ok_or_else(|| invalid("the last term of a field has no term info"))?;
+            (info.postings_range.end, info.positions_range.end)
+        }
+    };
+    if postings_end < start.postings_range.start || positions_end < start.positions_range.start {
+        return Err(invalid("the terms of a window are out of order"));
+    }
+    Ok(Some(TermInfo {
+        doc_freq: 0,
+        postings_range: start.postings_range.start..postings_end,
+        positions_range: start.positions_range.start..positions_end,
+    }))
 }

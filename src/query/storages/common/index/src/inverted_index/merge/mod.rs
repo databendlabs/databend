@@ -18,6 +18,7 @@ mod plan;
 mod source;
 mod streaming_file;
 mod window;
+mod window_pins;
 
 pub use engine::MergeOptions;
 pub use engine::MergeOutput;

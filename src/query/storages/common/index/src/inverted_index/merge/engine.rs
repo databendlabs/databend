@@ -980,11 +980,13 @@ mod tests {
     #[test]
     fn test_window_stats_count_the_postings_read() {
         let operator = setup();
-        for (option, has_positions) in [
-            (IndexRecordOption::WithFreqsAndPositions, true),
-            (IndexRecordOption::WithFreqs, false),
+        // The JSON field mixes terms with and without frequencies and positions.
+        for (option, has_positions, json) in [
+            (IndexRecordOption::WithFreqsAndPositions, true, false),
+            (IndexRecordOption::WithFreqsAndPositions, true, true),
+            (IndexRecordOption::WithFreqs, false, false),
         ] {
-            let schema = schema(option, false);
+            let schema = schema(option, json);
             let sources = vec![
                 write_source(&operator, &schema, "s/a.index", &ids(0..300), usize::MAX),
                 write_source(&operator, &schema, "s/b.index", &ids(300..500), usize::MAX),
@@ -1025,16 +1027,30 @@ mod tests {
                 assert!(stats.sources_active <= readers.len() as u64);
                 assert!(stats.sources_active <= stats.posting_lists);
                 totals.sources_active += stats.sources_active;
+                // A window pins at most the postings and positions of every source, and its
+                // pins serve every read of its posting lists.
+                assert!(stats.pins.pins <= 2 * readers.len() as u64);
+                assert_eq!(stats.pins.misses, 0);
+                assert!(stats.pin <= stats.total);
+                totals.pins.pins += stats.pins.pins;
+                totals.pins.hits += stats.pins.hits;
             }
+            assert!(totals.pins.pins > 0);
+            // Every posting list read its postings, and its positions when it had some.
+            assert!(totals.pins.hits >= totals.posting_lists);
             assert!(totals.sources_active > 0);
             // Every term of a source is one posting list; terms in both sources count twice.
             assert!(totals.posting_lists >= totals.terms);
             assert!(totals.posting_lists < 2 * totals.terms);
             assert!(totals.docs >= totals.posting_lists);
             assert!(totals.postings_bytes > 0);
-            // A doc holds a term once at least: as many positions as docs, or none.
-            if has_positions {
+            // A doc holds a term once at least: as many positions as docs, or none; JSON
+            // number, bool and date terms have none.
+            if has_positions && !json {
                 assert!(totals.positions_count >= totals.docs);
+                assert!(totals.positions_bytes > 0);
+            } else if has_positions {
+                assert!(totals.positions_count > 0);
                 assert!(totals.positions_bytes > 0);
             } else {
                 assert_eq!(totals.positions_count, 0);
