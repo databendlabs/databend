@@ -347,7 +347,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get",
         |_, _, _| FunctionDomain::MayThrow,
-        super::variant_fast::get_by_name_fast,
+        super::variant_jsonb::get_by_name_fast,
     );
 
     registry.register_combine_nullable_2_arg::<VariantType, Int64Type, VariantType, _, _>(
@@ -583,7 +583,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get_path",
         |_, _, _| FunctionDomain::MayThrow,
-        super::variant_fast::get_path_fast,
+        super::variant_jsonb::get_path_fast,
     );
 
     registry.register_combine_nullable_2_arg::<StringType, StringType, StringType, _, _>(
@@ -2939,7 +2939,7 @@ fn object_construct_impl_fn(
     ctx: &mut EvalContext,
     keep_null: bool,
 ) -> Value<AnyType> {
-    if let Some(res) = super::variant_fast::try_object_construct_fast(args, ctx, keep_null) {
+    if let Some(res) = super::variant_jsonb::try_object_construct_fast(args, ctx, keep_null) {
         return res;
     }
     object_construct_impl_legacy(args, ctx, keep_null)
@@ -3117,7 +3117,7 @@ fn get_by_keypath_fn(
     ctx: &mut EvalContext,
     string_res: bool,
 ) -> Value<AnyType> {
-    if let Some(res) = super::variant_fast::try_get_by_keypath_fast(args, ctx, string_res) {
+    if let Some(res) = super::variant_jsonb::try_get_by_keypath_fast(args, ctx, string_res) {
         return res;
     }
     get_by_keypath_legacy(args, ctx, string_res)

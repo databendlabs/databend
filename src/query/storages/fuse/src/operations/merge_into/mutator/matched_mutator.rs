@@ -16,11 +16,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::fmt::Debug;
-use std::fmt::Formatter;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use ahash::AHashMap;
@@ -33,10 +29,8 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
-use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::NumberDataType;
@@ -45,23 +39,25 @@ use databend_common_sql::StreamContext;
 use databend_common_storage::MutationStatus;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
-use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
-use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use itertools::Itertools;
 use log::info;
-use opendal::Operator;
-use tokio::sync::OwnedSemaphorePermit;
-use tokio::sync::Semaphore;
 
+use super::cow_pipeline::BatchCompletion;
+use super::cow_pipeline::ByteBudget;
+use super::cow_pipeline::ByteBudgetPermit;
+use super::cow_pipeline::MatchedBlockMutationKind;
+use super::cow_pipeline::MatchedBlockMutationTask;
+use super::cow_pipeline::MatchedBlockUploadTask;
+use super::cow_pipeline::MatchedMutationBatch;
+use super::cow_pipeline::coalesce_cow_full_block_read_settings;
+use super::cow_pipeline::compute_matched_prefetch_width;
+use super::cow_pipeline::compute_matched_upload_width;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::BlockReadResult;
 use crate::io::BlockReader;
-use crate::io::BlockSerialization;
-use crate::io::BlockWriter;
 use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
@@ -74,58 +70,14 @@ use crate::operations::merge_into::processors::RowIdKind;
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
 
-fn matched_io_width(max_threads: usize, max_io: usize, mul: usize, cap: usize) -> usize {
-    let w = max_threads.max(1);
-    w.saturating_mul(mul).min(max_io.max(w)).min(cap).max(w)
-}
-pub fn compute_matched_prefetch_width(max_threads: usize, max_io_requests: usize) -> usize {
-    matched_io_width(max_threads, max_io_requests, 2, 32)
-}
-pub fn compute_matched_upload_width(max_threads: usize, max_io_requests: usize) -> usize {
-    matched_io_width(max_threads, max_io_requests, 4, 64)
-}
-fn coalesce_cow_full_block_read_settings(mut s: ReadSettings) -> ReadSettings {
-    s.max_range_size = s.max_range_size.max(32 * 1024 * 1024);
-    s.max_gap_size = s.max_gap_size.max(256 * 1024);
-    s
-}
-
-#[derive(Clone)]
-pub(crate) struct ByteBudget(pub(crate) Arc<Semaphore>, u32);
-pub(crate) type ByteBudgetPermit = OwnedSemaphorePermit;
-
-impl ByteBudget {
-    pub(crate) fn new(bytes: u64) -> Self {
-        let cap = bytes.div_ceil(1024).clamp(1, u32::MAX as u64) as u32;
-        Self(Arc::new(Semaphore::new(cap as usize)), cap)
-    }
-    fn units(&self, bytes: u64) -> u32 {
-        bytes.div_ceil(1024).clamp(1, self.1 as u64) as u32
-    }
-    pub(crate) fn try_acquire(&self, bytes: u64) -> Option<ByteBudgetPermit> {
-        self.0
-            .clone()
-            .try_acquire_many_owned(self.units(bytes))
-            .ok()
-    }
-    pub(crate) async fn acquire(&self, bytes: u64) -> Result<ByteBudgetPermit> {
-        let u = self.units(bytes);
-        self.0
-            .clone()
-            .acquire_many_owned(u)
-            .await
-            .map_err(|e| ErrorCode::Internal(e.to_string()))
-    }
-}
-
-pub(crate) struct AggregationContext {
+pub(super) struct AggregationContext {
     write_settings: WriteSettings,
-    read_settings: ReadSettings,
+    pub(super) read_settings: ReadSettings,
     block_builder: BlockBuilder,
-    block_reader: Arc<BlockReader>,
-    stream_ctx: Option<StreamContext>,
-    prefetch_budget: ByteBudget,
-    upload_budget: ByteBudget,
+    pub(super) block_reader: Arc<BlockReader>,
+    pub(super) stream_ctx: Option<StreamContext>,
+    pub(super) prefetch_budget: ByteBudget,
+    pub(super) upload_budget: ByteBudget,
 }
 
 type UpdateOffset = HashSet<usize>;
@@ -155,300 +107,6 @@ fn validate_matched_mutation_log(
         ));
     }
     Ok(())
-}
-
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) struct MatchedMutationBatch {
-    pub(crate) remaining: AtomicUsize,
-    started: Instant,
-}
-
-impl MatchedMutationBatch {
-    pub(crate) fn new(tasks: usize, started: Instant) -> Arc<Self> {
-        Arc::new(Self {
-            remaining: AtomicUsize::new(tasks),
-            started,
-        })
-    }
-
-    pub(crate) fn complete(&self) {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            metrics_inc_merge_into_apply_milliseconds(self.started.elapsed().as_millis() as u64);
-        }
-    }
-}
-
-enum MatchedBlockMutationKind {
-    Apply {
-        index: BlockMetaIndex,
-        block_meta: Arc<BlockMeta>,
-        modified_offsets: HashSet<usize>,
-        logical_updated_rows: u64,
-        logical_deleted_rows: u64,
-    },
-    Log {
-        entry: MutationLogEntry,
-        logical_updated_rows: u64,
-        logical_deleted_rows: u64,
-    },
-}
-
-pub(crate) struct MatchedBlockMutationTask {
-    context: Arc<AggregationContext>,
-    kind: MatchedBlockMutationKind,
-    batch: Arc<MatchedMutationBatch>,
-}
-
-impl Debug for MatchedBlockMutationTask {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MatchedBlockMutationTask").finish()
-    }
-}
-
-local_block_meta_serde!(MatchedBlockMutationTask);
-
-#[typetag::serde(name = "matched_block_mutation_task")]
-impl BlockMetaInfo for MatchedBlockMutationTask {}
-
-macro_rules! impl_stage_meta {
-    ($ty:ty, $tag:literal) => {
-        impl Debug for $ty {
-            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct(stringify!($ty)).finish()
-            }
-        }
-        local_block_meta_serde!($ty);
-        #[typetag::serde(name = $tag)]
-        impl BlockMetaInfo for $ty {}
-        impl $ty {
-            pub(crate) fn try_from(data: DataBlock) -> Result<Self> {
-                let meta = data
-                    .get_owned_meta()
-                    .ok_or_else(|| ErrorCode::Internal($tag))?;
-                Self::downcast_from(meta).ok_or_else(|| ErrorCode::Internal($tag))
-            }
-        }
-    };
-}
-
-pub(crate) enum MatchedBlockPrefetchedTask {
-    Log(MutationLogs, BatchCompletion),
-    Apply(MatchedBlockMutationTask, BlockReadResult, ByteBudgetPermit),
-}
-impl_stage_meta!(MatchedBlockPrefetchedTask, "matched_block_prefetched_task");
-
-pub(crate) type UploadPayload = (
-    Operator,
-    BlockMetaIndex,
-    BlockSerialization,
-    usize,
-    (u64, u64),
-    Option<ByteBudgetPermit>,
-);
-
-pub(crate) enum MatchedBlockUploadTask {
-    Log(MutationLogs, BatchCompletion),
-    Upload(Box<UploadPayload>, BatchCompletion),
-}
-impl_stage_meta!(MatchedBlockUploadTask, "matched_block_upload_task");
-
-fn is_full_block_deleted(
-    stream_ctx: &Option<StreamContext>,
-    meta: &BlockMeta,
-    modified: &HashSet<usize>,
-) -> bool {
-    stream_ctx.is_none()
-        && meta.row_count > 0
-        && modified.len() as u64 == meta.row_count
-        && modified.iter().all(|&r| (r as u64) < meta.row_count)
-}
-
-async fn write_down_block_concurrent(
-    dal: &Operator,
-    s: BlockSerialization,
-) -> Result<ExtendedBlockMeta> {
-    let loc = s.block_meta.location.0.clone();
-    let vcols = s
-        .virtual_column_state
-        .as_ref()
-        .and_then(|st| st.draft_virtual_block_meta.virtual_columns.clone());
-    let draft_virtual_block_meta =
-        (vcols.is_some() || s.path_statistics.is_some()).then_some(DraftVirtualBlockMeta {
-            virtual_columns: vcols,
-            path_statistics: s.path_statistics,
-        });
-    let meta = ExtendedBlockMeta {
-        block_meta: s.block_meta,
-        draft_virtual_block_meta,
-        column_hlls: s.column_hlls,
-        column_top_n: s.column_top_n,
-    };
-    tokio::try_join!(
-        BlockWriter::write_down_data_block(dal, s.block_raw_data, &loc),
-        BlockWriter::write_down_block_indexes(dal, s.block_indexes),
-        BlockWriter::write_down_virtual_column_state(dal, s.virtual_column_state),
-    )?;
-    Ok(meta)
-}
-
-impl MatchedBlockMutationTask {
-    pub(crate) fn try_from(data: DataBlock) -> Result<Self> {
-        let meta = data
-            .get_owned_meta()
-            .ok_or_else(|| ErrorCode::Internal("matched block mutation task has no metadata"))?;
-        Self::downcast_from(meta).ok_or_else(|| {
-            ErrorCode::Internal("matched block mutation task metadata has unexpected type")
-        })
-    }
-
-    pub(crate) fn try_take_without_io(
-        self,
-    ) -> std::result::Result<MatchedBlockPrefetchedTask, Self> {
-        let (entry, upd, del) = match self.kind {
-            MatchedBlockMutationKind::Log {
-                entry,
-                logical_updated_rows: u,
-                logical_deleted_rows: d,
-            } => (entry, u, d),
-            MatchedBlockMutationKind::Apply {
-                index,
-                block_meta,
-                modified_offsets,
-                logical_updated_rows: u,
-                logical_deleted_rows: d,
-            } if is_full_block_deleted(
-                &self.context.stream_ctx,
-                &block_meta,
-                &modified_offsets,
-            ) =>
-            {
-                metrics_inc_merge_into_deleted_blocks_counter(1);
-                metrics_inc_merge_into_deleted_blocks_rows_counter(block_meta.row_count as u32);
-                (MutationLogEntry::DeletedBlock { index }, u, d)
-            }
-            kind => {
-                return Err(Self {
-                    context: self.context,
-                    kind,
-                    batch: self.batch,
-                });
-            }
-        };
-        let logs = MutationLogs {
-            entries: vec![entry],
-            logical_updated_rows: upd,
-            logical_deleted_rows: del,
-        };
-        Ok(MatchedBlockPrefetchedTask::Log(
-            logs,
-            BatchCompletion(Some(self.batch)),
-        ))
-    }
-
-    #[async_backtrace::framed]
-    pub(crate) async fn prefetch(self) -> Result<MatchedBlockPrefetchedTask> {
-        let task = match self.try_take_without_io() {
-            Ok(ready) => return Ok(ready),
-            Err(task) => task,
-        };
-        let MatchedBlockMutationKind::Apply { ref block_meta, .. } = task.kind else {
-            unreachable!()
-        };
-        let ctx = &task.context;
-        let permit = ctx.prefetch_budget.acquire(block_meta.file_size).await?;
-        let read = ctx
-            .block_reader
-            .read_files_by_merge_io(&ctx.read_settings, &block_meta.data_files(), &None)
-            .await?;
-        Ok(MatchedBlockPrefetchedTask::Apply(task, read, permit))
-    }
-}
-
-pub(crate) struct BatchCompletion(pub(crate) Option<Arc<MatchedMutationBatch>>);
-
-impl BatchCompletion {
-    pub(crate) fn complete(mut self) {
-        if let Some(batch) = self.0.take() {
-            batch.complete();
-        }
-    }
-}
-
-impl MatchedBlockPrefetchedTask {
-    pub(crate) fn upload_budget_req(&self) -> Option<(ByteBudget, u64)> {
-        if let Self::Apply(t, ..) = self
-            && let MatchedBlockMutationKind::Apply { block_meta: m, .. } = &t.kind
-        {
-            return Some((
-                t.context.upload_budget.clone(),
-                m.file_size.saturating_add(m.bloom_filter_index_size),
-            ));
-        }
-        None
-    }
-
-    pub(crate) fn build_upload_task(
-        self,
-        upload_permit: Option<ByteBudgetPermit>,
-    ) -> Result<MatchedBlockUploadTask> {
-        match self {
-            Self::Log(logs, c) => Ok(MatchedBlockUploadTask::Log(logs, c)),
-            Self::Apply(t, read, p_permit) => t.context.apply_update_and_deletion_to_data_block(
-                t.kind,
-                read,
-                p_permit,
-                upload_permit,
-                BatchCompletion(Some(t.batch)),
-            ),
-        }
-    }
-}
-
-impl MatchedBlockUploadTask {
-    #[async_backtrace::framed]
-    pub(crate) async fn write_down(self) -> Result<(MutationLogs, BatchCompletion)> {
-        match self {
-            Self::Log(logs, c) => Ok((logs, c)),
-            Self::Upload(u, completion) => {
-                let (dal, index, serialized, origin_num_rows, (upd, del), permit) = *u;
-                let meta = write_down_block_concurrent(&dal, serialized).await?;
-                drop(permit);
-                metrics_inc_merge_into_replace_blocks_counter(1);
-                metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
-                let entries = vec![MutationLogEntry::ReplacedBlock {
-                    index,
-                    block_meta: Arc::new(meta),
-                }];
-                Ok((
-                    MutationLogs {
-                        entries,
-                        logical_updated_rows: upd,
-                        logical_deleted_rows: del,
-                    },
-                    completion,
-                ))
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_test_upload(
-        dal: Operator,
-        bp: &str,
-        fp: &str,
-        permit: Option<ByteBudgetPermit>,
-        batch: Arc<MatchedMutationBatch>,
-    ) -> Self {
-        let idx = BlockMetaIndex {
-            segment_idx: 2,
-            block_idx: 5,
-        };
-        let ser = tests::make_test_serialized(bp, b"pq", fp, b"bf");
-        Self::Upload(
-            Box::new((dal, idx, ser, 8, (3, 1), permit)),
-            BatchCompletion(Some(batch)),
-        )
-    }
 }
 
 pub struct MatchedAggregatorConfig {
@@ -759,7 +417,7 @@ impl MatchedAggregator {
 }
 
 impl AggregationContext {
-    fn apply_update_and_deletion_to_data_block(
+    pub(super) fn apply_update_and_deletion_to_data_block(
         self: &Arc<Self>,
         kind: MatchedBlockMutationKind,
         read_result: BlockReadResult,
@@ -899,104 +557,5 @@ mod tests {
             logical_deleted_rows: 1,
         };
         assert!(validate_matched_mutation_log(true, &with_deletes).is_err());
-    }
-
-    pub(super) fn make_test_serialized(
-        bp: &str,
-        bb: &[u8],
-        fp: &str,
-        fb: &[u8],
-    ) -> BlockSerialization {
-        use crate::io::block_index::*;
-        let block_meta = BlockMeta::new(
-            8,
-            128,
-            bb.len() as u64,
-            HashMap::new(),
-            HashMap::new(),
-            None,
-            (bp.into(), 1),
-            Some((fp.into(), 1)),
-            fb.len() as u64,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            databend_storages_common_table_meta::meta::Compression::Zstd,
-            None,
-        );
-        BlockSerialization {
-            block_raw_data: opendal::Buffer::from(bb.to_vec()),
-            block_meta,
-            block_indexes: PendingBlockIndexOutput {
-                bloom: Some(PendingBloomIndex {
-                    file: PendingIndexFile {
-                        location: (fp.into(), 1),
-                        data: opendal::Buffer::from(fb.to_vec()),
-                    },
-                    ngram_size: None,
-                    column_distinct_count: HashMap::new(),
-                }),
-                ..Default::default()
-            },
-            virtual_column_state: None,
-            path_statistics: None,
-            column_hlls: None,
-            column_top_n: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn test_cow_pipeline_invariants() {
-        use databend_common_base::rangemap::RangeMerger;
-        assert_eq!(compute_matched_prefetch_width(16, 64), 32);
-        assert_eq!(compute_matched_upload_width(16, 64), 64);
-        assert_eq!(compute_matched_prefetch_width(4, 4), 4);
-        assert_eq!(compute_matched_upload_width(0, 64), 4);
-        let base = ReadSettings {
-            max_gap_size: 48,
-            max_range_size: 512 * 1024,
-            parquet_fast_read_bytes: 0,
-        };
-        let coal = coalesce_cow_full_block_read_settings(base);
-        let r: Vec<_> = (0..120u64)
-            .map(|i| (i * 150 * 1024)..((i + 1) * 150 * 1024))
-            .collect();
-        let m0 = RangeMerger::from_iter(r.clone(), base.max_gap_size, base.max_range_size);
-        let m1 = RangeMerger::from_iter(r, coal.max_gap_size, coal.max_range_size);
-        assert!(m0.ranges().len() >= 30 && m1.ranges().len() == 1);
-
-        let meta = make_test_serialized("b.pq", b"x", "b.bf", b"y").block_meta;
-        assert!(is_full_block_deleted(&None, &meta, &(0..8).collect()));
-        assert!(!is_full_block_deleted(&None, &meta, &(0..7).collect()));
-
-        let b = ByteBudget::new(4 * 1024);
-        let p1 = b.try_acquire(3 * 1024).unwrap();
-        assert!(b.try_acquire(2 * 1024).is_none());
-        let b2 = b.clone();
-        let w = databend_common_base::runtime::spawn(async move { b2.acquire(2 * 1024).await });
-        tokio::task::yield_now().await;
-        drop(p1);
-        drop(w.await.unwrap().unwrap());
-        let big = b.acquire(16 * 1024).await.unwrap();
-        assert_eq!(b.0.available_permits(), 0);
-        drop(big);
-        assert_eq!(b.0.available_permits(), 4);
-
-        let op = Operator::new(opendal::services::Memory::default())
-            .unwrap()
-            .finish();
-        let s = make_test_serialized("b.pq", b"pq", "b.bf", b"bf");
-        write_down_block_concurrent(&op, s).await.unwrap();
-        assert_eq!(op.read("b.pq").await.unwrap().to_vec(), b"pq");
-        assert_eq!(op.read("b.bf").await.unwrap().to_vec(), b"bf");
-        let e1 = make_test_serialized("ok.pq", b"a", "d/", b"b");
-        let e2 = make_test_serialized("d/", b"a", "ok.bf", b"b");
-        assert!(write_down_block_concurrent(&op, e1).await.is_err());
-        assert!(write_down_block_concurrent(&op, e2).await.is_err());
     }
 }

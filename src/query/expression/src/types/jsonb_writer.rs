@@ -29,82 +29,8 @@ use jsonb::Error;
 use jsonb::OwnedJsonb;
 use jsonb::RawJsonb;
 
-// Container header tags (top 3 bits).
-pub const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
-pub const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
-pub const SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
-pub const CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
-pub const CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
+use super::jsonb_codec::*;
 
-// JEntry type tags (bits 28..31) and 28-bit length mask.
-pub const NULL_JENTRY: u32 = 0x0000_0000;
-pub const STRING_TAG: u32 = 0x1000_0000;
-pub const NUMBER_TAG: u32 = 0x2000_0000;
-pub const FALSE_JENTRY: u32 = 0x3000_0000;
-pub const TRUE_JENTRY: u32 = 0x4000_0000;
-pub const CONTAINER_TAG: u32 = 0x5000_0000;
-pub const EXTENSION_TAG: u32 = 0x6000_0000;
-pub const JENTRY_TYPE_MASK: u32 = 0x7000_0000;
-pub const JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
-
-#[inline(always)]
-pub fn read_be_u32(b: &[u8], off: usize) -> Option<u32> {
-    b.get(off..off + 4)?.try_into().ok().map(u32::from_be_bytes)
-}
-
-#[inline(always)]
-pub fn decode_jentry(e: u32) -> Option<(u32, usize)> {
-    let (tc, len) = (e & JENTRY_TYPE_MASK, (e & JENTRY_LEN_MASK) as usize);
-    (tc != JENTRY_TYPE_MASK
-        && (len == 0 || !matches!(tc, NULL_JENTRY | FALSE_JENTRY | TRUE_JENTRY)))
-    .then_some((tc, len))
-}
-
-#[inline(always)]
-pub fn write_scalar_bytes(buf: &mut Vec<u8>, je: u32, payload: &[u8]) {
-    buf.extend_from_slice(&SCALAR_CONTAINER_TAG.to_be_bytes());
-    buf.extend_from_slice(&je.to_be_bytes());
-    buf.extend_from_slice(payload);
-}
-
-#[inline(always)]
-pub fn validate_header(b: &[u8]) -> Option<(u32, usize)> {
-    let h = read_be_u32(b, 0)?;
-    let (t, n) = (
-        h & CONTAINER_HEADER_TYPE_MASK,
-        (h & CONTAINER_HEADER_LEN_MASK) as usize,
-    );
-    match t {
-        SCALAR_CONTAINER_TAG => (n == 0).then_some((t, 0)),
-        ARRAY_CONTAINER_TAG if n <= (b.len() - 4) / 4 => Some((t, n)),
-        OBJECT_CONTAINER_TAG if n <= (b.len() - 4) / 8 => Some((t, n)),
-        _ => None,
-    }
-}
-
-// Number payload type tags (matching jsonb::core::databend::constants).
-pub const NUMBER_ZERO: u8 = 0x00;
-pub const NUMBER_NAN: u8 = 0x10;
-pub const NUMBER_INF: u8 = 0x20;
-pub const NUMBER_NEG_INF: u8 = 0x30;
-pub const NUMBER_INT: u8 = 0x40;
-pub const NUMBER_UINT: u8 = 0x50;
-pub const NUMBER_FLOAT: u8 = 0x60;
-pub const NUMBER_DECIMAL: u8 = 0x70;
-
-// Extension payload type tags (matching jsonb::core::databend::constants).
-pub const EXTENSION_BINARY: u8 = 0x00;
-pub const EXTENSION_DATE: u8 = 0x10;
-pub const EXTENSION_TIMESTAMP: u8 = 0x20;
-pub const EXTENSION_TIMESTAMP_TZ: u8 = 0x30;
-pub const EXTENSION_INTERVAL: u8 = 0x40;
-pub const EXTENSION_TIMESTAMP_NTZ: u8 = 0x50;
-
-/// Maximum container nesting depth, matching `jsonb::constants::MAX_NESTING_DEPTH`.
-pub const MAX_NESTING_DEPTH: usize = 512;
-
-/// Pre-encoded JSONB bytes for top-level scalar `null`.
-pub const JSONB_NULL_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 /// Pre-encoded JSONB bytes for top-level scalar `false`.
 const JSONB_FALSE_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00];
 /// Pre-encoded JSONB bytes for top-level scalar `true`.
@@ -161,74 +87,6 @@ impl ObjectTemplate {
             val_jentries_offset,
         })
     }
-}
-
-#[inline]
-pub fn enter_depth(depth: usize) -> Result<usize, Error> {
-    if depth >= MAX_NESTING_DEPTH {
-        Err(Error::RecursionLimitExceeded)
-    } else {
-        Ok(depth + 1)
-    }
-}
-
-/// Verifies that an already-encoded JSONB container does not exceed `MAX_NESTING_DEPTH`
-/// when embedded at `depth` enclosing containers.
-///
-/// Only checks container nesting depth: scalar headers return in O(1), and truncated or
-/// malformed inputs return `Ok(())` so structural validation remains with the container
-/// builder / surviving-entry check.
-pub fn check_raw_depth(raw: &[u8], depth: usize) -> Result<(), Error> {
-    let Some(header_bytes) = raw.get(0..4) else {
-        return Ok(());
-    };
-    let header = u32::from_be_bytes(header_bytes.try_into().unwrap());
-    let tag = header & CONTAINER_HEADER_TYPE_MASK;
-    let len = (header & CONTAINER_HEADER_LEN_MASK) as usize;
-    let (val_jentry_start, payload_start) = match tag {
-        ARRAY_CONTAINER_TAG => (4usize, 4usize.saturating_add(4usize.saturating_mul(len))),
-        OBJECT_CONTAINER_TAG => (
-            4usize.saturating_add(4usize.saturating_mul(len)),
-            4usize.saturating_add(8usize.saturating_mul(len)),
-        ),
-        _ => return Ok(()),
-    };
-    let next_depth = enter_depth(depth)?;
-    if payload_start > raw.len() {
-        return Ok(());
-    }
-
-    let mut offset = payload_start;
-    if tag == OBJECT_CONTAINER_TAG {
-        for i in 0..len {
-            let jpos = 4 + 4 * i;
-            let entry = u32::from_be_bytes(raw[jpos..jpos + 4].try_into().unwrap());
-            let Some(next_off) = offset.checked_add((entry & JENTRY_LEN_MASK) as usize) else {
-                return Ok(());
-            };
-            offset = next_off;
-        }
-        if offset > raw.len() {
-            return Ok(());
-        }
-    }
-
-    for i in 0..len {
-        let jpos = val_jentry_start + 4 * i;
-        let entry = u32::from_be_bytes(raw[jpos..jpos + 4].try_into().unwrap());
-        let elen = (entry & JENTRY_LEN_MASK) as usize;
-        let Some(end) = offset.checked_add(elen) else {
-            return Ok(());
-        };
-        if end > raw.len() {
-            return Ok(());
-        }
-        if entry & JENTRY_TYPE_MASK == CONTAINER_TAG {
-            check_raw_depth(&raw[offset..end], next_depth)?;
-        }
-        offset = end;
-    }
-    Ok(())
 }
 
 #[inline]

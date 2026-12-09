@@ -24,7 +24,6 @@ use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
-use databend_common_expression::RemoteExpr;
 use databend_common_expression::Value;
 use databend_common_expression::types::BooleanType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -35,7 +34,6 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_sql::IndexType;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 use databend_common_storage::MutationStatus;
@@ -131,56 +129,8 @@ pub struct MatchedSplitProcessor {
 }
 
 impl MatchedSplitProcessor {
-    pub fn try_update_column_only(
-        update_projections: &mut Vec<usize>,
-        matched: MatchExpr,
-        field_index_of_input_schema: HashMap<FieldIndex, usize>,
-        output_field_indices: &[FieldIndex],
-    ) -> bool {
-        assert_eq!(matched.len(), 1);
-        let item = &matched[0];
-        // there is no condition
-        assert!(item.0.is_none());
-        // it's update not delete.
-        assert!(item.1.is_some());
-        let update_exprs = item.1.as_ref().unwrap();
-        let mut update_field_indexes: HashMap<FieldIndex, IndexType> =
-            HashMap::with_capacity(update_exprs.len());
-        for item in update_exprs.iter() {
-            let mut update_set_expr = if let RemoteExpr::FunctionCall { id, args, .. } = &item.1 {
-                assert_eq!(id.name(), "if");
-                // the predcate is always true.
-                &args[1]
-            } else {
-                unreachable!()
-            };
-            // in `generate_update_list` we will do `wrap_cast_expr` to cast `left` into dest_type,
-            // but after that, we will do a `type_check` in `scalar.as_expr`, if the cast's dest_type
-            // is the same, we will deref the `cast`.
-            if let RemoteExpr::Cast { expr, .. } = update_set_expr {
-                update_set_expr = expr.as_ref();
-            }
-
-            if let RemoteExpr::ColumnRef { id, .. } = update_set_expr {
-                // (field_index,project_idx)
-                update_field_indexes.insert(item.0, *id);
-            } else {
-                return false;
-            }
-        }
-
-        for &field_index in output_field_indices {
-            if update_field_indexes.contains_key(&field_index) {
-                update_projections.push(*update_field_indexes.get(&field_index).unwrap());
-            } else {
-                update_projections.push(*field_index_of_input_schema.get(&field_index).unwrap());
-            }
-        }
-        true
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub fn create_with_direct_update(
+    pub fn create(
         ctx: Arc<dyn TableContext>,
         row_id_idx: usize,
         matched: MatchExpr,
@@ -188,7 +138,6 @@ impl MatchedSplitProcessor {
         input_schema: DataSchemaRef,
         target_table_schema: DataSchemaRef,
         target_build_optimization: bool,
-        can_try_update_column_only: bool,
         direct_update_without_predicate: bool,
     ) -> Result<Self> {
         let (out_indices, out_fields): (Vec<_>, Vec<_>) = target_table_schema
@@ -205,20 +154,17 @@ impl MatchedSplitProcessor {
         let (mut enable_update_column_only, mut direct_update) = (false, None);
 
         if direct_update_without_predicate {
-            let plan =
-                DirectUpdatePlan::build(&matched, &field_index_of_input_schema, &out_indices)?;
+            let plan = DirectUpdatePlan::build(
+                &matched,
+                &field_index_of_input_schema,
+                &out_indices,
+                &output_target_schema,
+            )?;
             if let Some(p) = plan.try_into_input_projections() {
                 (update_projections, enable_update_column_only) = (p, true);
             } else {
                 direct_update = Some(plan);
             }
-        } else if can_try_update_column_only {
-            enable_update_column_only = MatchedSplitProcessor::try_update_column_only(
-                &mut update_projections,
-                matched.clone(),
-                field_index_of_input_schema.clone(),
-                &out_indices,
-            );
         }
 
         if !enable_update_column_only && direct_update.is_none() {

@@ -12,14 +12,169 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! JSONB binary wire-format constants, reader/cursor primitives, validators,
+//! and zero-copy container slicing helpers.
+
+use jsonb::Error;
+
 use crate::types::BinaryColumn;
 use crate::types::binary::BinaryColumnBuilder;
-use crate::types::jsonb_writer::*;
 use crate::types::string::StringColumnBuilder;
-use crate::types::variant::JSONB_NULL;
+
+// Container header tags (top 3 bits).
+pub const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
+pub const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+pub const SCALAR_CONTAINER_TAG: u32 = 0x2000_0000;
+pub const CONTAINER_HEADER_TYPE_MASK: u32 = 0xE000_0000;
+pub const CONTAINER_HEADER_LEN_MASK: u32 = 0x1FFF_FFFF;
+
+// JEntry type tags (bits 28..31) and 28-bit length mask.
+pub const NULL_JENTRY: u32 = 0x0000_0000;
+pub const STRING_TAG: u32 = 0x1000_0000;
+pub const NUMBER_TAG: u32 = 0x2000_0000;
+pub const FALSE_JENTRY: u32 = 0x3000_0000;
+pub const TRUE_JENTRY: u32 = 0x4000_0000;
+pub const CONTAINER_TAG: u32 = 0x5000_0000;
+pub const EXTENSION_TAG: u32 = 0x6000_0000;
+pub const JENTRY_TYPE_MASK: u32 = 0x7000_0000;
+pub const JENTRY_LEN_MASK: u32 = 0x0FFF_FFFF;
+
+// Number payload type tags (matching jsonb::core::databend::constants).
+pub const NUMBER_ZERO: u8 = 0x00;
+pub const NUMBER_NAN: u8 = 0x10;
+pub const NUMBER_INF: u8 = 0x20;
+pub const NUMBER_NEG_INF: u8 = 0x30;
+pub const NUMBER_INT: u8 = 0x40;
+pub const NUMBER_UINT: u8 = 0x50;
+pub const NUMBER_FLOAT: u8 = 0x60;
+pub const NUMBER_DECIMAL: u8 = 0x70;
+
+// Extension payload type tags (matching jsonb::core::databend::constants).
+pub const EXTENSION_BINARY: u8 = 0x00;
+pub const EXTENSION_DATE: u8 = 0x10;
+pub const EXTENSION_TIMESTAMP: u8 = 0x20;
+pub const EXTENSION_TIMESTAMP_TZ: u8 = 0x30;
+pub const EXTENSION_INTERVAL: u8 = 0x40;
+pub const EXTENSION_TIMESTAMP_NTZ: u8 = 0x50;
+
+/// Maximum container nesting depth, matching `jsonb::constants::MAX_NESTING_DEPTH`.
+pub const MAX_NESTING_DEPTH: usize = 512;
+
+/// Pre-encoded JSONB bytes for top-level scalar `null`.
+pub const JSONB_NULL_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+/// Result of looking up a member inside a raw JSONB container.
+pub enum MemberLookup<'a> {
+    Found(u32, &'a [u8]),
+    NotFound,
+    Invalid,
+}
 
 #[inline(always)]
-fn validate_number(p: &[u8]) -> bool {
+pub fn read_be_u32(b: &[u8], off: usize) -> Option<u32> {
+    b.get(off..off + 4)?.try_into().ok().map(u32::from_be_bytes)
+}
+
+#[inline(always)]
+pub fn decode_jentry(e: u32) -> Option<(u32, usize)> {
+    let (tc, len) = (e & JENTRY_TYPE_MASK, (e & JENTRY_LEN_MASK) as usize);
+    (tc != JENTRY_TYPE_MASK
+        && (len == 0 || !matches!(tc, NULL_JENTRY | FALSE_JENTRY | TRUE_JENTRY)))
+    .then_some((tc, len))
+}
+
+#[inline(always)]
+pub fn write_scalar_bytes(buf: &mut Vec<u8>, je: u32, payload: &[u8]) {
+    buf.extend_from_slice(&SCALAR_CONTAINER_TAG.to_be_bytes());
+    buf.extend_from_slice(&je.to_be_bytes());
+    buf.extend_from_slice(payload);
+}
+
+#[inline(always)]
+pub fn validate_header(b: &[u8]) -> Option<(u32, usize)> {
+    let h = read_be_u32(b, 0)?;
+    let (t, n) = (
+        h & CONTAINER_HEADER_TYPE_MASK,
+        (h & CONTAINER_HEADER_LEN_MASK) as usize,
+    );
+    match t {
+        SCALAR_CONTAINER_TAG => (n == 0).then_some((t, 0)),
+        ARRAY_CONTAINER_TAG if n <= (b.len() - 4) / 4 => Some((t, n)),
+        OBJECT_CONTAINER_TAG if n <= (b.len() - 4) / 8 => Some((t, n)),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn enter_depth(depth: usize) -> Result<usize, Error> {
+    if depth >= MAX_NESTING_DEPTH {
+        Err(Error::RecursionLimitExceeded)
+    } else {
+        Ok(depth + 1)
+    }
+}
+
+/// Verifies that an already-encoded JSONB container does not exceed `MAX_NESTING_DEPTH`
+/// when embedded at `depth` enclosing containers.
+///
+/// Only checks container nesting depth: scalar headers return in O(1), and truncated or
+/// malformed inputs return `Ok(())` so structural validation remains with the container
+/// builder / surviving-entry check.
+pub fn check_raw_depth(raw: &[u8], depth: usize) -> Result<(), Error> {
+    let Some(header_bytes) = raw.get(0..4) else {
+        return Ok(());
+    };
+    let header = u32::from_be_bytes(header_bytes.try_into().unwrap());
+    let tag = header & CONTAINER_HEADER_TYPE_MASK;
+    let len = (header & CONTAINER_HEADER_LEN_MASK) as usize;
+    let (val_jentry_start, payload_start) = match tag {
+        ARRAY_CONTAINER_TAG => (4usize, 4usize.saturating_add(4usize.saturating_mul(len))),
+        OBJECT_CONTAINER_TAG => (
+            4usize.saturating_add(4usize.saturating_mul(len)),
+            4usize.saturating_add(8usize.saturating_mul(len)),
+        ),
+        _ => return Ok(()),
+    };
+    let next_depth = enter_depth(depth)?;
+    if payload_start > raw.len() {
+        return Ok(());
+    }
+
+    let mut offset = payload_start;
+    if tag == OBJECT_CONTAINER_TAG {
+        for i in 0..len {
+            let jpos = 4 + 4 * i;
+            let entry = u32::from_be_bytes(raw[jpos..jpos + 4].try_into().unwrap());
+            let Some(next_off) = offset.checked_add((entry & JENTRY_LEN_MASK) as usize) else {
+                return Ok(());
+            };
+            offset = next_off;
+        }
+        if offset > raw.len() {
+            return Ok(());
+        }
+    }
+
+    for i in 0..len {
+        let jpos = val_jentry_start + 4 * i;
+        let entry = u32::from_be_bytes(raw[jpos..jpos + 4].try_into().unwrap());
+        let elen = (entry & JENTRY_LEN_MASK) as usize;
+        let Some(end) = offset.checked_add(elen) else {
+            return Ok(());
+        };
+        if end > raw.len() {
+            return Ok(());
+        }
+        if entry & JENTRY_TYPE_MASK == CONTAINER_TAG {
+            check_raw_depth(&raw[offset..end], next_depth)?;
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub fn validate_number(p: &[u8]) -> bool {
     let Some((&ty, rest)) = p.split_first() else {
         return false;
     };
@@ -34,7 +189,7 @@ fn validate_number(p: &[u8]) -> bool {
 }
 
 #[inline(always)]
-fn validate_extension(p: &[u8]) -> bool {
+pub fn validate_extension(p: &[u8]) -> bool {
     let Some((&ty, rest)) = p.split_first() else {
         return false;
     };
@@ -50,10 +205,88 @@ fn validate_extension(p: &[u8]) -> bool {
 }
 
 #[inline(always)]
-fn validate_utf8(p: &[u8]) -> bool {
+pub fn validate_utf8(p: &[u8]) -> bool {
     p.is_ascii() || std::str::from_utf8(p).is_ok()
 }
 
+#[inline]
+pub fn decode_member(raw: &[u8], je: usize, off: usize) -> Option<(u32, &[u8])> {
+    let (tc, len) = decode_jentry(read_be_u32(raw, je)?)?;
+    let d = raw.get(off..off.checked_add(len)?)?;
+    match tc {
+        NULL_JENTRY | FALSE_JENTRY | TRUE_JENTRY => Some((tc, &[])),
+        STRING_TAG if validate_utf8(d) => Some((tc | len as u32, d)),
+        NUMBER_TAG | EXTENSION_TAG => Some((tc | len as u32, d)),
+        CONTAINER_TAG => Some((CONTAINER_TAG, d)),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn skip_jentries(
+    raw: &[u8],
+    mut je: usize,
+    mut off: usize,
+    n: usize,
+) -> Option<(usize, usize)> {
+    for _ in 0..n {
+        let len = decode_jentry(read_be_u32(raw, je)?)?.1;
+        (je, off) = (je + 4, off.checked_add(len)?);
+    }
+    Some((je, off))
+}
+
+#[inline]
+pub fn find_object_member<'a>(raw: &'a [u8], len: usize, key: &[u8]) -> MemberLookup<'a> {
+    let (mut je, mut off) = (4, 4 + 8 * len);
+    for _ in 0..len {
+        let Some((tc, kl)) = read_be_u32(raw, je).and_then(decode_jentry) else {
+            return MemberLookup::Invalid;
+        };
+        if tc != STRING_TAG {
+            return MemberLookup::Invalid;
+        }
+        je += 4;
+        let Some(end) = off.checked_add(kl) else {
+            return MemberLookup::Invalid;
+        };
+        if kl == key.len() {
+            let Some(kbytes) = raw.get(off..end) else {
+                return MemberLookup::Invalid;
+            };
+            if kbytes == key {
+                return match skip_jentries(raw, je, end, len - 1)
+                    .and_then(|(je, off)| decode_member(raw, je, off))
+                {
+                    Some((tc, p)) => MemberLookup::Found(tc, p),
+                    None => MemberLookup::Invalid,
+                };
+            }
+        }
+        off = end;
+    }
+    MemberLookup::NotFound
+}
+
+#[inline]
+pub fn get_array_member<'a>(raw: &'a [u8], len: usize, idx: i32) -> MemberLookup<'a> {
+    let p = if idx >= 0 {
+        idx as i64
+    } else {
+        len as i64 + idx as i64
+    };
+    if p < 0 || p >= len as i64 {
+        return MemberLookup::NotFound;
+    }
+    match skip_jentries(raw, 4, 4 + 4 * len, p as usize)
+        .and_then(|(je, off)| decode_member(raw, je, off))
+    {
+        Some((tc, d)) => MemberLookup::Found(tc, d),
+        None => MemberLookup::Invalid,
+    }
+}
+
+#[recursive::recursive]
 fn validate_container(x: &[u8], depth: usize) -> Option<()> {
     if depth >= MAX_NESTING_DEPTH {
         return None;
@@ -115,7 +348,7 @@ fn push_mem(b: &mut BinaryColumnBuilder, tc: u32, p: &[u8]) {
 
 #[inline]
 fn container_len(x: &[u8], want: u32, other: u32) -> Option<Option<usize>> {
-    if x == JSONB_NULL {
+    if x == JSONB_NULL_BYTES {
         return Some(None);
     }
     match validate_header(x)? {
@@ -131,13 +364,13 @@ fn container_len(x: &[u8], want: u32, other: u32) -> Option<Option<usize>> {
     }
 }
 
-pub(super) fn builder_for(c: &BinaryColumn) -> BinaryColumnBuilder {
+pub(crate) fn builder_for(c: &BinaryColumn) -> BinaryColumnBuilder {
     let cap = c.memory_size().saturating_sub(c.len() * 8).min(256 << 20);
     BinaryColumnBuilder::with_capacity(c.len(), cap)
 }
 
 #[inline]
-pub(super) fn slice_array(x: &[u8], b: &mut BinaryColumnBuilder) -> Option<()> {
+pub(crate) fn slice_array(x: &[u8], b: &mut BinaryColumnBuilder) -> Option<()> {
     let Some(n) = container_len(x, ARRAY_CONTAINER_TAG, OBJECT_CONTAINER_TAG)? else {
         return Some(());
     };
@@ -156,7 +389,7 @@ pub(super) fn slice_array(x: &[u8], b: &mut BinaryColumnBuilder) -> Option<()> {
 }
 
 #[inline]
-pub(super) fn slice_object(
+pub(crate) fn slice_object(
     x: &[u8],
     kb: &mut StringColumnBuilder,
     vb: &mut BinaryColumnBuilder,
@@ -234,7 +467,7 @@ mod tests {
         let acol = bcol(&[
             a_mix,
             enc("[]"),
-            JSONB_NULL.to_vec(),
+            JSONB_NULL_BYTES.to_vec(),
             enc(r#"{"k":1}"#),
             enc("123"),
             vec![9; 2],
@@ -250,7 +483,7 @@ mod tests {
         let ocol = bcol(&[
             o_mix,
             enc("{}"),
-            JSONB_NULL.to_vec(),
+            JSONB_NULL_BYTES.to_vec(),
             enc("[1,2]"),
             enc("42"),
             vec![9; 2],
@@ -281,6 +514,16 @@ mod tests {
 
     #[test]
     fn test_jsonb_slice_validation_parity_with_from_slice() {
+        // Run on a 16 MiB stack because debug builds of `jsonb::from_slice` recurse 512 frames.
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(run_jsonb_slice_validation_parity_with_from_slice)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn run_jsonb_slice_validation_parity_with_from_slice() {
         let w = |ws: &[u32], t: &[u8]| {
             let mut v: Vec<u8> = ws.iter().flat_map(|x| x.to_be_bytes()).collect();
             v.extend_from_slice(t);

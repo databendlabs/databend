@@ -213,7 +213,6 @@ fn merge_eval_errors(target: &mut Option<EvalErrors>, source: Option<EvalErrors>
     });
 }
 
-mod jsonb_slice;
 mod lambda;
 
 pub struct Evaluator<'a> {
@@ -1441,18 +1440,18 @@ impl<'a> Evaluator<'a> {
     /// not an array has no elements, and neither has a row outside `validity`. A value that is
     /// not valid JSON is an error, or, with `invalid_as_null`, a row without elements that is
     /// unset in the returned bitmap, which is `None` when every value is valid.
-    fn variant_array_elements(
+    pub(crate) fn variant_array_elements(
         col: &BinaryColumn,
         validity: Option<&Bitmap>,
         invalid_as_null: bool,
     ) -> Result<(Column, Vec<u64>, Option<Bitmap>)> {
         let mut offsets = Vec::with_capacity(col.len() + 1);
         offsets.push(0);
-        let mut builder = jsonb_slice::builder_for(col);
+        let mut builder = crate::types::jsonb_codec::builder_for(col);
         let mut invalid_rows: Option<MutableBitmap> = None;
         for (idx, x) in col.iter().enumerate() {
             if validity.is_none_or(|validity| validity.get_bit(idx))
-                && jsonb_slice::slice_array(x, &mut builder).is_none()
+                && crate::types::jsonb_codec::slice_array(x, &mut builder).is_none()
             {
                 match jsonb::from_slice(x) {
                     Ok(value) => {
@@ -1486,7 +1485,7 @@ impl<'a> Evaluator<'a> {
 
     /// The keys and values of each JSON object in `col`, with the offsets of each row, following
     /// the rules of [`Self::variant_array_elements`].
-    fn variant_object_entries(
+    pub(crate) fn variant_object_entries(
         col: &BinaryColumn,
         validity: Option<&Bitmap>,
         invalid_as_null: bool,
@@ -1494,11 +1493,12 @@ impl<'a> Evaluator<'a> {
         let mut offsets = Vec::with_capacity(col.len() + 1);
         offsets.push(0);
         let mut key_builder = StringType::create_builder(col.len(), &[]);
-        let mut value_builder = jsonb_slice::builder_for(col);
+        let mut value_builder = crate::types::jsonb_codec::builder_for(col);
         let mut invalid_rows: Option<MutableBitmap> = None;
         for (idx, x) in col.iter().enumerate() {
             if validity.is_none_or(|validity| validity.get_bit(idx))
-                && jsonb_slice::slice_object(x, &mut key_builder, &mut value_builder).is_none()
+                && crate::types::jsonb_codec::slice_object(x, &mut key_builder, &mut value_builder)
+                    .is_none()
             {
                 match jsonb::from_slice(x) {
                     Ok(value) => {

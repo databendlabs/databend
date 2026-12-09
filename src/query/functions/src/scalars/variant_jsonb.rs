@@ -14,7 +14,9 @@
 
 use databend_common_expression::display::error_value;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
-use databend_common_expression::types::jsonb_writer::*;
+use databend_common_expression::types::jsonb_codec::*;
+use databend_common_expression::types::jsonb_writer::JsonbBufWriter;
+use databend_common_expression::types::jsonb_writer::ObjectTemplate;
 use databend_common_expression::types::nullable::NullableColumnBuilder;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::types::variant::*;
@@ -205,28 +207,6 @@ enum Ext<'a> {
 }
 
 #[inline]
-fn dec_mem(raw: &[u8], je: usize, off: usize) -> Option<(u32, &[u8])> {
-    let (tc, len) = decode_jentry(read_be_u32(raw, je)?)?;
-    let d = raw.get(off..off.checked_add(len)?)?;
-    match tc {
-        NULL_JENTRY | FALSE_JENTRY | TRUE_JENTRY => Some((tc, &[])),
-        STRING_TAG if std::str::from_utf8(d).is_ok() => Some((tc | len as u32, d)),
-        NUMBER_TAG | EXTENSION_TAG => Some((tc | len as u32, d)),
-        CONTAINER_TAG => Some((CONTAINER_TAG, d)),
-        _ => None,
-    }
-}
-
-#[inline]
-fn skip_je(raw: &[u8], mut je: usize, mut off: usize, n: usize) -> Result<(usize, usize), ()> {
-    for _ in 0..n {
-        let len = decode_jentry(read_be_u32(raw, je).ok_or(())?).ok_or(())?.1;
-        (je, off) = (je + 4, off.checked_add(len).ok_or(())?);
-    }
-    Ok((je, off))
-}
-
-#[inline]
 fn extract_kp<'a>(raw: &'a [u8], steps: &[Step<'_>]) -> Result<Option<Ext<'a>>, ()> {
     if steps.is_empty() {
         return Ok(Some(Ext::Raw(raw)));
@@ -240,40 +220,15 @@ fn extract_kp<'a>(raw: &'a [u8], steps: &[Step<'_>]) -> Result<Option<Ext<'a>>, 
                     Step::Name(k) => *k,
                     Step::Index(_, s) => s.as_bytes(),
                 };
-                let (mut je, mut off, mut hit) = (4, 4 + 8 * len, None);
-                for _ in 0..len {
-                    let (tc, kl) = decode_jentry(read_be_u32(cur, je).ok_or(())?).ok_or(())?;
-                    if tc != STRING_TAG {
-                        return Err(());
-                    }
-                    je += 4;
-                    let end = off.checked_add(kl).ok_or(())?;
-                    if kl == k.len() && cur.get(off..end).ok_or(())? == k {
-                        let (je, off) = skip_je(cur, je, end, len - 1)?;
-                        hit = Some(dec_mem(cur, je, off).ok_or(())?);
-                        break;
-                    }
-                    off = end;
-                }
-                hit
+                find_object_member(cur, len, k)
             }
-            (ARRAY_CONTAINER_TAG, Step::Index(idx, _)) => {
-                let p = if *idx >= 0 {
-                    *idx as i64
-                } else {
-                    len as i64 + *idx as i64
-                };
-                if p < 0 || p >= len as i64 {
-                    None
-                } else {
-                    let (je, off) = skip_je(cur, 4, 4 + 4 * len, p as usize)?;
-                    Some(dec_mem(cur, je, off).ok_or(())?)
-                }
-            }
+            (ARRAY_CONTAINER_TAG, Step::Index(idx, _)) => get_array_member(cur, len, *idx),
             _ => return Ok(None),
         };
-        let Some((tc, p)) = found else {
-            return Ok(None);
+        let (tc, p) = match found {
+            MemberLookup::Found(tc, p) => (tc, p),
+            MemberLookup::NotFound => return Ok(None),
+            MemberLookup::Invalid => return Err(()),
         };
         if tc == CONTAINER_TAG {
             if si < last {
@@ -526,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn test_variant_fast() {
+    fn test_variant_jsonb() {
         let fctx = FunctionContext::default();
         let ss = |s: &str| Value::Scalar(Scalar::String(s.into()));
         let mut vb = BinaryColumnBuilder::with_capacity(3, 64);

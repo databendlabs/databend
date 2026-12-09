@@ -25,7 +25,7 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 
-use super::window_top1::hash_top1_kept_indices;
+use super::window_partition_top1::hash_top1_kept_indices;
 use crate::physical_plans::WindowPartitionTopNFunc;
 
 /// A block is small when, scattered into the window partitions, each piece

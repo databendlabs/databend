@@ -45,10 +45,10 @@ use super::binary::BinaryColumnIter;
 use super::column_type_error;
 use super::date::date_to_string;
 use super::domain_type_error;
+use super::jsonb_codec::check_raw_depth;
+use super::jsonb_codec::enter_depth;
 use super::jsonb_writer::JsonbBufWriter;
 use super::jsonb_writer::ObjectTemplate;
-use super::jsonb_writer::check_raw_depth;
-use super::jsonb_writer::enter_depth;
 use super::map::KvPair;
 use super::number::NumberScalar;
 use super::scalar_type_error;
@@ -62,7 +62,7 @@ use crate::values::ScalarRef;
 use crate::with_vector_number_type;
 
 /// JSONB bytes representation of `null`.
-pub const JSONB_NULL: &[u8] = &super::jsonb_writer::JSONB_NULL_BYTES;
+pub const JSONB_NULL: &[u8] = &super::jsonb_codec::JSONB_NULL_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantType;

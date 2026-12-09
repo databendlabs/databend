@@ -43,7 +43,7 @@ mod string_multi_args;
 mod topk_count;
 mod tuple;
 mod variant;
-mod variant_fast;
+mod variant_jsonb;
 mod vector;
 
 pub use comparison::ALL_COMP_FUNC_NAMES;

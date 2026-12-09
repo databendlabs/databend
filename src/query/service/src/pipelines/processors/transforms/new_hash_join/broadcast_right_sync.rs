@@ -19,13 +19,14 @@ use std::sync::atomic::Ordering;
 
 use async_channel::Receiver;
 use async_channel::Sender;
+use databend_common_catalog::table_context::TableContextCluster;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::types::*;
 use databend_common_expression::*;
 use databend_common_sql::plans::JoinType;
 
-use crate::physical_plans::compute_local_node_rank_and_count;
+use crate::clusters::ClusterHelper;
 use crate::pipelines::processors::transforms::BasicHashJoinState;
 use crate::sessions::QueryContext;
 
@@ -113,7 +114,7 @@ impl BroadcastRightSyncDesc {
         }
     }
     pub async fn sync_scan_map(&self, st: &BasicHashJoinState) -> Result<()> {
-        let (rank, n) = compute_local_node_rank_and_count(&self.0);
+        let (rank, n) = self.0.get_cluster().ordered_rank_and_count();
         let local = collect_local_matched_ids(st);
         let tx = self.0.broadcast_source_sender(self.1);
         let rx = self.0.broadcast_sink_receiver(self.1);

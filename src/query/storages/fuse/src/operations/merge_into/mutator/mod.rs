@@ -12,26 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cow_pipeline;
 mod delete_by_expr_mutator;
 mod matched_mutator;
 mod merge_into_split_mutator;
 mod split_by_expr_mutator;
 mod update_by_expr_mutator;
 mod utils;
-pub use delete_by_expr_mutator::DeleteByExprMutator;
-pub(crate) use matched_mutator::BatchCompletion;
+pub(crate) use cow_pipeline::BatchCompletion;
 #[cfg(test)]
-pub(crate) use matched_mutator::ByteBudget;
-pub(crate) use matched_mutator::ByteBudgetPermit;
+pub(crate) use cow_pipeline::ByteBudget;
+pub(crate) use cow_pipeline::ByteBudgetPermit;
+pub(crate) use cow_pipeline::MatchedBlockMutationTask;
+pub(crate) use cow_pipeline::MatchedBlockPrefetchedTask;
+pub(crate) use cow_pipeline::MatchedBlockUploadTask;
+#[cfg(test)]
+pub(crate) use cow_pipeline::MatchedMutationBatch;
+pub use cow_pipeline::compute_matched_prefetch_width;
+pub use cow_pipeline::compute_matched_upload_width;
+pub use delete_by_expr_mutator::DeleteByExprMutator;
 pub use matched_mutator::MatchedAggregator;
 pub use matched_mutator::MatchedAggregatorConfig;
-pub(crate) use matched_mutator::MatchedBlockMutationTask;
-pub(crate) use matched_mutator::MatchedBlockPrefetchedTask;
-pub(crate) use matched_mutator::MatchedBlockUploadTask;
-#[cfg(test)]
-pub(crate) use matched_mutator::MatchedMutationBatch;
-pub use matched_mutator::compute_matched_prefetch_width;
-pub use matched_mutator::compute_matched_upload_width;
 pub use merge_into_split_mutator::MutationSplitMutator;
 pub use split_by_expr_mutator::SplitByExprMutator;
 pub use update_by_expr_mutator::UpdateByExprMutator;

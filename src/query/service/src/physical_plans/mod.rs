@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod index_top_n;
+mod mutation_guard;
 mod physical_adaptive_topk_count;
 mod physical_add_stream_column;
 mod physical_aggregate_expand;
@@ -45,7 +46,6 @@ mod physical_join;
 mod physical_limit;
 mod physical_multi_table_insert;
 mod physical_mutation;
-mod physical_mutation_guard;
 mod physical_mutation_into_organize;
 mod physical_mutation_into_split;
 mod physical_mutation_manipulate;
@@ -78,7 +78,6 @@ pub use physical_aggregate_final::AggregateFinal;
 pub use physical_aggregate_partial::AggregatePartial;
 pub use physical_async_func::AsyncFunction;
 pub use physical_attach_broadcast_row_id::AttachBroadcastRowId;
-pub use physical_attach_broadcast_row_id::compute_local_node_rank_and_count;
 pub use physical_broadcast::BroadcastSink;
 pub use physical_broadcast::*;
 pub use physical_cache_scan::CacheScan;

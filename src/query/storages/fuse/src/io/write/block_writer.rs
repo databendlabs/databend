@@ -405,6 +405,46 @@ impl BlockWriter {
         Ok(extended_block_meta)
     }
 
+    /// Concurrent counterpart to [`Self::write_down`]: writes the serialized data block,
+    /// block indexes, and virtual column state in parallel.
+    pub async fn write_down_serialized_block_concurrent(
+        dal: &Operator,
+        serialized: BlockSerialization,
+    ) -> Result<ExtendedBlockMeta> {
+        let block_meta = serialized.block_meta;
+        let column_hlls = serialized.column_hlls;
+        let column_top_n = serialized.column_top_n;
+        let block_location = block_meta.location.0.clone();
+
+        let draft_virtual_block_meta = match (
+            serialized
+                .virtual_column_state
+                .as_ref()
+                .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone()),
+            serialized.path_statistics.clone(),
+        ) {
+            (None, None) => None,
+            (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
+                virtual_columns,
+                path_statistics,
+            }),
+        };
+        let extended_block_meta = ExtendedBlockMeta {
+            block_meta,
+            draft_virtual_block_meta,
+            column_hlls,
+            column_top_n,
+        };
+
+        tokio::try_join!(
+            Self::write_down_data_block(dal, serialized.block_raw_data, &block_location),
+            Self::write_down_block_indexes(dal, serialized.block_indexes),
+            Self::write_down_virtual_column_state(dal, serialized.virtual_column_state),
+        )?;
+
+        Ok(extended_block_meta)
+    }
+
     pub async fn write_down_block_indexes(
         dal: &Operator,
         block_indexes: PendingBlockIndexOutput,

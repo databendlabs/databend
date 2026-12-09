@@ -35,7 +35,7 @@ use databend_common_settings::Settings;
 
 use super::WindowPartitionMeta;
 use super::window_partition_buffer::WindowPartitionBuffer;
-use super::window_top1::WindowPartitionTop1;
+use super::window_partition_top1::WindowPartitionTop1;
 use crate::physical_plans::WindowPartitionTopNFunc;
 use crate::pipelines::processors::transforms::DataProcessorStrategy;
 use crate::sessions::QueryContext;

@@ -82,7 +82,7 @@ use itertools::Itertools;
 
 use super::ColumnMutation;
 use super::CommitType;
-use super::physical_mutation_guard;
+use super::mutation_guard;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::Filter;
@@ -415,7 +415,6 @@ impl PhysicalPlanBuilder {
             predicate_column_index,
             row_id_index,
             row_id_shuffle,
-            can_try_update_column_only,
             no_effect,
             truncate_table,
             direct_filter,
@@ -497,9 +496,9 @@ impl PhysicalPlanBuilder {
         required.extend(required_udf_ids);
 
         let all_matched_guarded =
-            physical_mutation_guard::all_matched_clauses_guarded(strategy, matched_evaluators);
+            mutation_guard::all_matched_clauses_guarded(strategy, matched_evaluators);
         if all_matched_guarded {
-            physical_mutation_guard::extend_required_eager_guard_columns(
+            mutation_guard::extend_required_eager_guard_columns(
                 &self.metadata,
                 *target_table_index,
                 matched_evaluators,
@@ -651,7 +650,7 @@ impl PhysicalPlanBuilder {
         // Try building a combined matched guard predicate on `mutation_input_schema` (before
         // both distributed block_id shuffle for MatchedOnly and RowFetch).
         let pre_row_fetch_guard: Option<RemoteExpr> = if all_matched_guarded {
-            physical_mutation_guard::build_matched_pre_filter(
+            mutation_guard::build_matched_pre_filter(
                 &self.ctx.get_function_context()?,
                 matched_evaluators,
                 mutation_input_schema.as_ref(),
@@ -698,9 +697,8 @@ impl PhysicalPlanBuilder {
             .read()
             .get_table_lazy_columns(target_table_index)
             .filter(|cols| !cols.is_empty());
-        let computed_fields =
-            physical_mutation_guard::computed_field_indices(&table.schema_with_stream());
-        let lazy_columns = physical_mutation_guard::prune_lazy_columns(
+        let computed_fields = mutation_guard::computed_field_indices(&table.schema_with_stream());
+        let lazy_columns = mutation_guard::prune_lazy_columns(
             raw_lazy_columns,
             matched_evaluators,
             field_index_map,
@@ -788,10 +786,6 @@ impl PhysicalPlanBuilder {
                 None
             };
 
-            if *can_try_update_column_only {
-                assert!(condition.is_none());
-            }
-
             // update
             let update_list = if let Some(update_list) = &item.update {
                 // When `direct_update_without_predicate` is active, pass empty `col_indices` so
@@ -863,8 +857,6 @@ impl PhysicalPlanBuilder {
             field_index_of_input_schema: field_index_of_input_schema.clone(),
             strategy: strategy.clone(),
             row_id_idx: row_id_offset,
-            can_try_update_column_only: *can_try_update_column_only
-                && !direct_update_without_predicate,
             unmatched_schema: mutation_input_schema,
             meta: PhysicalPlanMeta::new("MutationManipulate"),
             target_table_index: *target_table_index,

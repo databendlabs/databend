@@ -27,6 +27,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::ColumnSet;
 use crate::Symbol;
+use crate::optimizer::cost::eval_bcast;
 use crate::optimizer::ir::Distribution;
 use crate::optimizer::ir::JoinStatsEstimator;
 use crate::optimizer::ir::PhysicalProperty;
@@ -44,7 +45,6 @@ use crate::plans::ScalarExpr;
 use crate::plans::SpatialJoinCandidate;
 use crate::plans::has_spatial_join_preconditions;
 use crate::plans::is_spatial_join_shape;
-use crate::plans::join_broadcast::eval_bcast;
 use crate::plans::spatial_join_gate;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]

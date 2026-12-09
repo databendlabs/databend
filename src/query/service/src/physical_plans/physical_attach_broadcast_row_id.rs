@@ -14,23 +14,15 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::table_context::TableContextCluster;
 use databend_common_exception::Result;
 use databend_common_expression::types::*;
 use databend_common_expression::*;
 
 use crate::clusters::ClusterHelper;
 use crate::physical_plans::physical_plan::*;
-use crate::sessions::*;
 
 pub const BROADCAST_ROW_ID_COL_NAME: &str = "__broadcast_row_id";
-pub fn compute_local_node_rank_and_count(ctx: &QueryContext) -> (usize, usize) {
-    let c = ctx.get_cluster();
-    let mut ids: Vec<_> = c.get_nodes().into_iter().map(|n| n.id.clone()).collect();
-    ids.sort();
-    ids.dedup();
-    let rank = ids.iter().position(|id| id == &c.local_id()).unwrap_or(0);
-    (rank, ids.len().max(1))
-}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AttachBroadcastRowId {
     pub meta: PhysicalPlanMeta,
@@ -73,7 +65,7 @@ impl IPhysicalPlan for AttachBroadcastRowId {
     }
     fn build_pipeline2(&self, b: &mut crate::pipelines::PipelineBuilder) -> Result<()> {
         self.input.build_pipeline(b)?;
-        let prefix = (compute_local_node_rank_and_count(&b.ctx).0 as u64) << 48;
+        let prefix = (b.ctx.get_cluster().ordered_rank_and_count().0 as u64) << 48;
         let ctr = Arc::new(std::sync::atomic::AtomicU64::new(0));
         b.main_pipeline.add_transform(move |i, o| {
             let t = TransformAttachBroadcastRowId(prefix, ctr.clone());
