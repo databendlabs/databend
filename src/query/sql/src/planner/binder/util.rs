@@ -39,6 +39,46 @@ pub fn illegal_ident_name(ident_name: &str) -> bool {
         .any(|c| c == '\'' || c == '\"' || c == '\u{000C}' || c == '\u{0008}')
 }
 
+/// Hint for a query denied because a column is bound to a masking policy that was dropped.
+/// Names are always quoted so the command can be run as shown.
+pub(crate) fn missing_masking_policy_hint(
+    dialect: Dialect,
+    database: &str,
+    table: &str,
+    column: &str,
+    policy_id: u64,
+) -> String {
+    let quote = dialect.default_ident_quote();
+    let table = format!(
+        "{}.{}",
+        QuotedIdent(database, quote),
+        QuotedIdent(table, quote)
+    );
+    let column = QuotedIdent(column, quote);
+    format!(
+        "Column {column} of table {table} is bound to masking policy {policy_id}, which no longer exists. To remove the binding, run: ALTER TABLE {table} MODIFY COLUMN {column} UNSET MASKING POLICY"
+    )
+}
+
+/// Hint for a query denied because the table is bound to a row access policy that was dropped.
+/// Names are always quoted so the command can be run as shown.
+pub(crate) fn missing_row_access_policy_hint(
+    dialect: Dialect,
+    database: &str,
+    table: &str,
+    policy_id: u64,
+) -> String {
+    let quote = dialect.default_ident_quote();
+    let table = format!(
+        "{}.{}",
+        QuotedIdent(database, quote),
+        QuotedIdent(table, quote)
+    );
+    format!(
+        "Table {table} is bound to row access policy {policy_id}, which no longer exists. Query denied to prevent potential data leakage. To remove the binding, run: ALTER TABLE {table} DROP ALL ROW ACCESS POLICIES"
+    )
+}
+
 impl Binder {
     // Find all recursive cte scans
     #[allow(clippy::only_used_in_recursion)]
@@ -246,5 +286,31 @@ impl TableIdentifier {
             }
             _ => err,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_ast::parser::Dialect;
+
+    use super::missing_masking_policy_hint;
+    use super::missing_row_access_policy_hint;
+
+    #[test]
+    fn dangling_policy_hints_quote_names() {
+        let hint =
+            missing_masking_policy_hint(Dialect::PostgreSQL, "Db", "My-\"T\"", "Secret Col", 7);
+        assert!(
+            hint.ends_with(
+                r#"run: ALTER TABLE "Db"."My-""T""" MODIFY COLUMN "Secret Col" UNSET MASKING POLICY"#
+            ),
+            "{hint}"
+        );
+
+        let hint = missing_row_access_policy_hint(Dialect::MySQL, "db", "select", 8);
+        assert!(
+            hint.ends_with("run: ALTER TABLE `db`.`select` DROP ALL ROW ACCESS POLICIES"),
+            "{hint}"
+        );
     }
 }

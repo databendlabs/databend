@@ -1026,7 +1026,7 @@ DROP MASKING POLICY mask_ssn_conditional;
 statement ok
 UNDROP TABLE employees;
 
-statement error 1134
+statement error (?s)1134.*ALTER TABLE "\w+"\."employees" MODIFY COLUMN "ssn" UNSET MASKING POLICY
 select * from employees;
 
 query IT
@@ -1194,3 +1194,55 @@ DROP ROLE rap_role_7_day;
 
 statement ok
 DROP ROLE rap_role_1_day;
+
+## The hints for dangling policy bindings quote the names, so they run as shown.
+statement ok
+CREATE TABLE "Dangling-T"(id INT, "Secret Col" STRING);
+
+statement ok
+INSERT INTO "Dangling-T" VALUES (1, 'raw-one'), (5, 'raw-five');
+
+statement ok
+CREATE MASKING POLICY dangling_quoted_mask AS (val STRING) RETURNS STRING -> '***';
+
+statement ok
+CREATE ROW ACCESS POLICY dangling_quoted_rows AS (id INT) RETURNS BOOLEAN -> id < 3;
+
+statement ok
+ALTER TABLE "Dangling-T" MODIFY COLUMN "Secret Col" SET MASKING POLICY dangling_quoted_mask;
+
+statement ok
+ALTER TABLE "Dangling-T" ADD ROW ACCESS POLICY dangling_quoted_rows ON (id);
+
+statement ok
+DROP TABLE "Dangling-T";
+
+statement ok
+DROP MASKING POLICY dangling_quoted_mask;
+
+statement ok
+DROP ROW ACCESS POLICY dangling_quoted_rows;
+
+statement ok
+UNDROP TABLE "Dangling-T";
+
+statement error (?s)1131.*ALTER TABLE "\w+"\."Dangling-T" DROP ALL ROW ACCESS POLICIES
+SELECT id FROM "Dangling-T";
+
+statement ok
+ALTER TABLE "Dangling-T" DROP ALL ROW ACCESS POLICIES;
+
+statement error (?s)1134.*ALTER TABLE "\w+"\."Dangling-T" MODIFY COLUMN "Secret Col" UNSET MASKING POLICY
+SELECT "Secret Col" FROM "Dangling-T";
+
+statement ok
+ALTER TABLE "Dangling-T" MODIFY COLUMN "Secret Col" UNSET MASKING POLICY;
+
+query IT
+SELECT id, "Secret Col" FROM "Dangling-T" ORDER BY id;
+----
+1 raw-one
+5 raw-five
+
+statement ok
+DROP TABLE "Dangling-T";

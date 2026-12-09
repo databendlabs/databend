@@ -76,6 +76,7 @@ use crate::binder::CteInfo;
 use crate::binder::ExprContext;
 use crate::binder::Visibility;
 use crate::binder::conjunctions;
+use crate::binder::missing_row_access_policy_hint;
 use crate::binder::table_args::execute_subquery_for_scalar;
 use crate::optimizer::ir::SExpr;
 use crate::planner::semantic::TypeChecker;
@@ -566,31 +567,35 @@ impl Binder {
         let cache = SecurityPolicyCacheManager::instance();
         let meta_api = UserApiProvider::instance().get_meta_store_client();
         let tenant_clone = tenant.clone();
-        let res = cache.get_cached_or_load_sync(
-            PolicyType::RowAccessPolicy,
-            &tenant,
-            policy,
-            || async move {
-                let handler = get_row_access_policy_handler();
-                let seq_v = handler
-                    .get_row_access_policy_by_id(meta_api, &tenant_clone, policy)
-                    .await?;
-                let meta = seq_v.data;
-                Ok(RawPolicyDef {
-                    body: meta.body,
-                    args: meta.args,
-                })
-            },
-        )
-        .map_err(|err| {
-            if err.code() == ErrorCode::UNKNOWN_ROW_ACCESS_POLICY {
-                err.add_message_back(format!(
-                    "Table '{database_name}.{table_name}' is bound to row access policy {policy}, which no longer exists. Query denied to prevent potential data leakage. Run `ALTER TABLE {database_name}.{table_name} DROP ALL ROW ACCESS POLICIES` to remove the binding"
-                ))
-            } else {
-                err
-            }
-        })?;
+        let res = cache
+            .get_cached_or_load_sync(
+                PolicyType::RowAccessPolicy,
+                &tenant,
+                policy,
+                || async move {
+                    let handler = get_row_access_policy_handler();
+                    let seq_v = handler
+                        .get_row_access_policy_by_id(meta_api, &tenant_clone, policy)
+                        .await?;
+                    let meta = seq_v.data;
+                    Ok(RawPolicyDef {
+                        body: meta.body,
+                        args: meta.args,
+                    })
+                },
+            )
+            .map_err(|err| {
+                if err.code() == ErrorCode::UNKNOWN_ROW_ACCESS_POLICY {
+                    err.add_message_back(missing_row_access_policy_hint(
+                        self.dialect,
+                        database_name,
+                        table_name,
+                        policy,
+                    ))
+                } else {
+                    err
+                }
+            })?;
 
         let args_map: HashMap<&str, &Expr> = res
             .args

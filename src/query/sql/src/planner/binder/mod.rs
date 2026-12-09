@@ -118,6 +118,8 @@ pub use stage_location::validate_stage_files_path_traversal;
 pub use stage_location::validate_stage_path_traversal;
 pub use stage_location::validate_stage_path_traversal_policy;
 pub use stream_column_factory::STREAM_COLUMN_FACTORY;
+pub(crate) use util::missing_masking_policy_hint;
+pub(crate) use util::missing_row_access_policy_hint;
 pub use window::WindowFunctionInfo;
 pub use window::WindowOrderByInfo;
 pub use window::bind_window_function_info;

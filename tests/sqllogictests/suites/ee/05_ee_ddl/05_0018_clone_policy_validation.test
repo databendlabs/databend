@@ -200,7 +200,7 @@ SELECT id FROM parked_clone
 statement ok
 ALTER TABLE parked_clone DROP ALL ROW ACCESS POLICIES
 
-statement error 1134
+statement error (?s)1134.*ALTER TABLE "db_clone_policy_validation"\."parked_clone" MODIFY COLUMN "secret" UNSET MASKING POLICY
 SELECT id, secret FROM parked_clone
 
 query I
