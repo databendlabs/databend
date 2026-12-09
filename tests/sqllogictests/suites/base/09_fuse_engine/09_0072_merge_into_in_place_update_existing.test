@@ -18,13 +18,25 @@ include ./09_0040_merge_into_issue_15643.test
 
 include ./09_0042_merge_into_issue_16588.test
 
+## 09_0042 drops the database it uses, and 09_0045 runs in the current database.
+statement ok
+USE default
+
 include ./09_0045_merge_into_issue_16581.test
 
 include ./09_0051_merge_into_block_id_repartition.test
 
+## 09_0051 drops the database it uses, and 09_0061 runs in the current database.
+statement ok
+USE default
+
 include ./09_0061_mutation_key_matrix.test
 
 include ./09_0070_mutation_ndv.test
+
+## 09_0070 drops the database it uses, and the next files run in the current database.
+statement ok
+USE default
 
 statement ok
 set enable_mutation_in_place_update = 1

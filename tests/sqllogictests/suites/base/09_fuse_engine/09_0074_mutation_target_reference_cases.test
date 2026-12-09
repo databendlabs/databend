@@ -223,7 +223,7 @@ SELECT count(*), sum(v) FROM c6_t
 
 ## A MERGE in a transaction and a compaction of the same table from another session: the
 ## compaction rewrites the blocks the MERGE replaces, so the commit of the MERGE fails with
-## 4001 and the table keeps the compacted rows.
+## 4027 and the table keeps the compacted rows.
 statement ok
 CREATE TABLE c7_t(id INT, v INT)
 
@@ -249,7 +249,7 @@ connection compactor
 statement ok
 OPTIMIZE TABLE c7_t COMPACT
 
-statement error 4001
+statement error 4027
 COMMIT
 
 query II

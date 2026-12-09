@@ -26,7 +26,7 @@ statement ok
 set enable_mutation_in_place_update = 1
 
 statement ok
-CREATE TABLE t1(id INT, a INT, b INT, s INT AS (a + b) STORED, v INT AS (a * 2) VIRTUAL, c INT AS (b * 10) STORED)
+CREATE TABLE t1(id INT, a INT, b INT, s BIGINT AS (a + b) STORED, v BIGINT AS (a * 2) VIRTUAL, c BIGINT AS (b * 10) STORED)
 
 statement ok
 INSERT INTO t1 (id, a, b) VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)
@@ -147,7 +147,7 @@ statement ok
 set enable_mutation_in_place_update = 0
 
 statement ok
-CREATE TABLE t0(id INT, a INT, b INT, s INT AS (a + b) STORED, v INT AS (a * 2) VIRTUAL, c INT AS (b * 10) STORED)
+CREATE TABLE t0(id INT, a INT, b INT, s BIGINT AS (a + b) STORED, v BIGINT AS (a * 2) VIRTUAL, c BIGINT AS (b * 10) STORED)
 
 statement ok
 INSERT INTO t0 (id, a, b) VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)
@@ -210,10 +210,13 @@ SELECT id, a, b, s, v, c FROM t0 ORDER BY id
 ## columns, the stored computed columns recomputed from them included. A block whose updated
 ## rows keep their values is not written.
 statement ok
+set enable_mutation_in_place_update = 1
+
+statement ok
 set enable_partial_update_dual_write = 0
 
 statement ok
-CREATE OR REPLACE TABLE tp(id INT, a INT, b INT, s INT AS (a + b) STORED, v INT AS (a * 2) VIRTUAL, c INT AS (b * 10) STORED) ENABLE_PARTIAL_UPDATE = true
+CREATE OR REPLACE TABLE tp(id INT, a INT, b INT, s BIGINT AS (a + b) STORED, v BIGINT AS (a * 2) VIRTUAL, c BIGINT AS (b * 10) STORED) ENABLE_PARTIAL_UPDATE = true
 
 statement ok
 INSERT INTO tp (id, a, b) VALUES (1, 1, 10), (2, 2, 20)

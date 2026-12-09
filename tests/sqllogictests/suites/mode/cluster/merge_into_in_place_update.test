@@ -22,6 +22,10 @@ include ../../base/09_fuse_engine/09_0037_target_build_merge_into_without_distri
 
 include ../../base/09_fuse_engine/09_0051_merge_into_block_id_repartition.test
 
+## 09_0051 drops the database it uses, and 09_0061 runs in the current database.
+statement ok
+USE default
+
 include ../../base/09_fuse_engine/09_0061_mutation_key_matrix.test
 
 include ../../base/09_fuse_engine/09_0071_merge_into_in_place_update.test
