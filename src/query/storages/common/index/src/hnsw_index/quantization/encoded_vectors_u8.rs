@@ -378,10 +378,7 @@ impl<TStorage: EncodedStorage> EncodedVectors<EncodedQueryU8> for EncodedVectors
         // Scoring reads `metadata.actual_dim` codes per vector and per query, so the
         // stored layout must be the one the caller expects.
         let stored = &metadata.vector_parameters;
-        if stored.dim != vector_parameters.dim
-            || stored.count != vector_parameters.count
-            || stored.distance_type != vector_parameters.distance_type
-            || stored.invert != vector_parameters.invert
+        if stored != vector_parameters
             || metadata.actual_dim != Self::get_actual_dim(vector_parameters)
         {
             return Err(ErrorCode::StorageOther(format!(

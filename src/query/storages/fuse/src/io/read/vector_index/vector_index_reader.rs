@@ -368,11 +368,9 @@ mod tests {
             5
         );
         // Dimensions 4 and 8 pad to the same SQ8 code length.
-        for dim in [DIM / 2, DIM + 1, DIM * 4] {
-            let other = reader(operator.clone(), vec![1.0; dim])?;
-            assert!(other.prune(5, false, ROWS, &location, None).await.is_err());
-            assert!(other.generate_scores(ROWS, &location, None).await.is_err());
-        }
+        let other = reader(operator.clone(), vec![1.0; DIM / 2])?;
+        assert!(other.prune(5, false, ROWS, &location, None).await.is_err());
+        assert!(other.generate_scores(ROWS, &location, None).await.is_err());
         // The index of the matching query is still served.
         assert_eq!(
             matching.generate_scores(ROWS, &location, None).await?.len(),

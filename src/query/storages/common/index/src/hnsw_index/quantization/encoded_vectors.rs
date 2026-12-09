@@ -39,7 +39,7 @@ impl Display for DistanceType {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct VectorParameters {
     pub dim: usize,
     pub count: usize,
