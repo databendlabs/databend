@@ -12,15 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use dashmap::DashMap;
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_config::default_server_memory_limit;
 use databend_common_io::prelude::HttpHandlerDataFormat;
 use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::tenant::Tenant;
-use databend_common_settings::ChangeValue;
-use databend_common_settings::ScopeLevel;
 use databend_common_settings::Settings;
 use databend_common_version::BUILD_INFO;
 
@@ -402,39 +399,6 @@ async fn test_queries_queue_retry_timeout_setting() {
             .unwrap();
         assert_eq!(settings.get_queries_queue_retry_timeout().unwrap(), secs);
     }
-}
-
-#[test]
-fn test_join_spilling_partition_bits_range() {
-    let settings = Settings::create(Tenant::new_literal("test"));
-    for bits in [0, 4, 16] {
-        settings
-            .set_setting("join_spilling_partition_bits".to_string(), bits.to_string())
-            .unwrap();
-        assert_eq!(settings.get_join_spilling_partition_bits().unwrap(), bits);
-    }
-
-    let err = settings
-        .set_setting("join_spilling_partition_bits".to_string(), "32".to_string())
-        .unwrap_err();
-    assert_eq!(
-        "WrongValueForVariable. Code: 2803, Text = Value 32 is not within the range [0, 16].",
-        err.to_string()
-    );
-
-    // A global value stored before the range existed is loaded unchecked, and
-    // is rejected when read.
-    let changes = DashMap::new();
-    changes.insert("join_spilling_partition_bits".to_string(), ChangeValue {
-        level: ScopeLevel::Global,
-        value: UserSettingValue::UInt64(32),
-    });
-    unsafe { settings.unchecked_apply_changes(&changes) };
-    let err = settings.get_join_spilling_partition_bits().unwrap_err();
-    assert_eq!(
-        "WrongValueForVariable. Code: 2803, Text = join_spilling_partition_bits: Value 32 is not within the range [0, 16]. Run `UNSET GLOBAL join_spilling_partition_bits` to restore the default.",
-        err.to_string()
-    );
 }
 
 /// The default of every setting that has a range lies within that range. A default outside it

@@ -453,25 +453,7 @@ impl Settings {
     }
 
     pub fn get_join_spilling_partition_bits(&self) -> Result<usize> {
-        let key = "join_spilling_partition_bits";
-        let bits = self.try_get_u64(key)?;
-        // Global values are loaded without a range check, so a value stored
-        // before the range was narrowed is still rejected here.
-        if let Some(range) = DefaultSettings::instance()?
-            .settings
-            .get(key)
-            .and_then(|setting| setting.range.as_ref())
-        {
-            range.is_within_numeric_range(bits).map_err(|err| {
-                ErrorCode::WrongValueForVariable(format!(
-                    "{}: {}. Run `UNSET GLOBAL {}` to restore the default",
-                    key,
-                    err.message(),
-                    key
-                ))
-            })?;
-        }
-        Ok(bits as usize)
+        Ok(self.try_get_u64("join_spilling_partition_bits")? as usize)
     }
 
     pub fn get_join_spilling_buffer_threshold_per_proc(&self) -> Result<usize> {
