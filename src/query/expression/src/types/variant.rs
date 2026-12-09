@@ -646,6 +646,9 @@ impl<'a> NestedVariantWriter<'a> {
 
     #[inline]
     pub fn write_dynamic_member(&mut self, col: &Column, row: usize) -> Option<u32> {
+        if row >= col.len() {
+            return None;
+        }
         match col {
             Column::Variant(c) => self
                 .writer
@@ -2081,5 +2084,22 @@ mod tests {
             ],
         };
         assert_matches_scalar_path(&large_struct, Some(&ty));
+
+        // Out-of-bounds row on public `write_dynamic_member` must return `None` without mutating
+        // the writer or invoking unchecked variant indexing.
+        let mut raw = Vec::new();
+        jsonb::Value::Number(jsonb::Number::Int64(7))
+            .write_to_vec(&mut raw)
+            .unwrap();
+        let mut vb = BinaryColumnBuilder::with_capacity(1, raw.len());
+        vb.put_slice(&raw);
+        vb.commit_row();
+        let one_var = Column::Variant(vb.build());
+        let mut w = NestedVariantWriter::with_capacity(&UTC, 16);
+        assert!(w.write_dynamic_member(&one_var, 1).is_none());
+        assert!(w.write_dynamic_member(&one_var, usize::MAX).is_none());
+        assert_eq!(w.writer.len(), 0);
+        assert!(w.write_dynamic_member(&one_var, 0).is_some());
+        assert!(w.writer.len() > 0);
     }
 }

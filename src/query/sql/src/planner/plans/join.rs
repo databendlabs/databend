@@ -491,6 +491,7 @@ impl Join {
             Full | LeftMark | RightSingle | InnerAny | LeftAny | RightAny | Asof | LeftAsof
             | RightAsof | FullAsof => Ok(false),
             Right | RightAnti | RightSemi => Ok(s.get_enable_experimental_new_join()?
+                && !s.get_force_join_data_spill()?
                 && !self.equi_conditions.is_empty()
                 && self.single_to_inner.is_none()),
             _ => Ok(true),

@@ -649,7 +649,7 @@ WITH pts(k, g) AS (
 )
 SELECT
     (SELECT st_astext(g) FROM pts QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY g) = 1),
-    (SELECT st_astext(g) FROM (SELECT g, ROW_NUMBER() OVER (PARTITION BY k ORDER BY g) AS rn FROM pts WHERE rn <= 2) WHERE rn = 1)
+    (SELECT st_astext(g) FROM (SELECT g, ROW_NUMBER() OVER (PARTITION BY k ORDER BY g) AS rn FROM pts QUALIFY rn <= 2) WHERE rn = 1)
 ----
 POINT(2 0) POINT(2 0)
 

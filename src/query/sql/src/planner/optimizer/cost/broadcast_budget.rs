@@ -51,7 +51,10 @@ fn ty_width(ty: &DataType) -> (f64, u8) {
         Array(i) => ((32.0 + 4.0 * w(i)).max(128.0), 2),
         Map(i) => ((64.0 + 4.0 * w(i)).max(256.0), 2),
         Tuple(fs) => (fs.iter().map(w).sum::<f64>().max(32.0), 2),
-        Nullable(i) => (1.0 + ty_width(i).0, ty_width(i).1),
+        Nullable(i) => {
+            let (width, kind) = ty_width(i);
+            (1.0 + width, kind)
+        }
         Bitmap | Geometry | Geography => (256.0, 2),
         Vector(_) => (512.0, 2),
         _ => (32.0, 0),
@@ -433,5 +436,13 @@ mod tests {
             },
         };
         assert!(eval_budget(Right, &c12, &st_empty, &s_unknown, 32 * GIB).0);
+
+        // Deeply nested alternating `Nullable(Array(Nullable(...)))` must evaluate linearly.
+        let mut deep = Number(NumberDataType::Int64);
+        for _ in 0..40 {
+            deep = Nullable(Box::new(Array(Box::new(Nullable(Box::new(deep))))));
+        }
+        let (deep_w, deep_kind) = ty_width(&deep);
+        assert!(deep_w > 0.0 && deep_kind == 2);
     }
 }

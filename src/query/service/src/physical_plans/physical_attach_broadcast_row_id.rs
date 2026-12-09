@@ -181,11 +181,10 @@ fn finalize_broadcast_right_fragment(
             plan_is_distributed,
             next_sync_id,
         )?;
-        let mut updated = join.clone();
-        updated.probe = probe;
-        if updated.broadcast_right_sync_id.is_none()
+        let mut sync_update = None;
+        if join.broadcast_right_sync_id.is_none()
             && matches!(
-                updated.join_type,
+                join.join_type,
                 JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
             )
             && Exchange::from_physical_plan(&build)
@@ -196,17 +195,19 @@ fn finalize_broadcast_right_fragment(
             } else {
                 Distribution::Serial
             };
-            let (sync_id, row_id_off) = configure_broadcast_right_build(
-                updated.join_type,
+            sync_update = Some(configure_broadcast_right_build(
+                join.join_type,
                 &probe_dist,
                 Some(&databend_common_sql::plans::Exchange::Broadcast),
                 &mut build,
                 next_sync_id,
-            )?;
+            )?);
+        }
+        let mut updated = join.clone_with_children(probe, build);
+        if let Some((sync_id, row_id_off)) = sync_update {
             updated.broadcast_right_sync_id = sync_id;
             updated.broadcast_row_id_offset = row_id_off;
         }
-        updated.build = build;
         return Ok(PhysicalPlan::new(updated));
     }
 

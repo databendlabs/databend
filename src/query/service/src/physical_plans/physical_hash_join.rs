@@ -139,6 +139,35 @@ pub struct HashJoin {
     pub broadcast_row_id_offset: Option<usize>,
 }
 
+impl HashJoin {
+    pub(super) fn clone_with_children(&self, probe: PhysicalPlan, build: PhysicalPlan) -> Self {
+        HashJoin {
+            build,
+            probe,
+            meta: self.meta.clone(),
+            projections: self.projections.clone(),
+            probe_projections: self.probe_projections.clone(),
+            build_projections: self.build_projections.clone(),
+            build_keys: self.build_keys.clone(),
+            probe_keys: self.probe_keys.clone(),
+            is_null_equal: self.is_null_equal.clone(),
+            non_equi_conditions: self.non_equi_conditions.clone(),
+            join_type: self.join_type,
+            marker_index: self.marker_index,
+            from_correlated_subquery: self.from_correlated_subquery,
+            probe_to_build: self.probe_to_build.clone(),
+            output_schema: self.output_schema.clone(),
+            stat_info: self.stat_info.clone(),
+            single_to_inner: self.single_to_inner,
+            build_side_cache_info: self.build_side_cache_info.clone(),
+            runtime_filter: self.runtime_filter.clone(),
+            broadcast_id: self.broadcast_id,
+            broadcast_right_sync_id: self.broadcast_right_sync_id,
+            broadcast_row_id_offset: self.broadcast_row_id_offset,
+        }
+    }
+}
+
 #[typetag::serde]
 impl IPhysicalPlan for HashJoin {
     fn as_any(&self) -> &dyn Any {
@@ -234,32 +263,7 @@ impl IPhysicalPlan for HashJoin {
         let probe_child = children.remove(0);
         let build_child = children.remove(0);
 
-        PhysicalPlan::new(HashJoin {
-            build: build_child,
-            probe: probe_child,
-
-            meta: self.meta.clone(),
-            projections: self.projections.clone(),
-            probe_projections: self.probe_projections.clone(),
-            build_projections: self.build_projections.clone(),
-
-            build_keys: self.build_keys.clone(),
-            probe_keys: self.probe_keys.clone(),
-            is_null_equal: self.is_null_equal.clone(),
-            non_equi_conditions: self.non_equi_conditions.clone(),
-            join_type: self.join_type,
-            marker_index: self.marker_index,
-            from_correlated_subquery: self.from_correlated_subquery,
-            probe_to_build: self.probe_to_build.clone(),
-            output_schema: self.output_schema.clone(),
-            stat_info: self.stat_info.clone(),
-            single_to_inner: self.single_to_inner,
-            build_side_cache_info: self.build_side_cache_info.clone(),
-            runtime_filter: self.runtime_filter.clone(),
-            broadcast_id: self.broadcast_id,
-            broadcast_right_sync_id: self.broadcast_right_sync_id,
-            broadcast_row_id_offset: self.broadcast_row_id_offset,
-        })
+        PhysicalPlan::new(self.clone_with_children(probe_child, build_child))
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
