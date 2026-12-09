@@ -46,48 +46,26 @@ use crate::types::NumberColumn;
 use crate::types::NumberDataType;
 use crate::types::NumberScalar;
 use crate::types::NumberType;
+use crate::types::OpaqueColumn;
+use crate::types::OpaqueType;
 use crate::types::StringType;
 use crate::types::TimestampNtzType;
 use crate::types::TimestampType;
+use crate::types::TimestampTzType;
 use crate::types::decimal::Decimal;
 use crate::types::decimal::DecimalColumn;
 use crate::types::i256;
+use crate::types::opaque::OpaqueScalar;
 use crate::utils::bitmap::is_hybrid_encoding;
 use crate::with_decimal_mapped_type;
 use crate::with_number_mapped_type;
+use crate::with_opaque_mapped_type;
+use crate::with_opaque_size;
+use crate::with_opaque_type;
 
+/// The bytes the group values of the type take in a row, besides their validity.
 pub(super) fn rowformat_size(data_type: &DataType) -> usize {
-    match data_type {
-        DataType::Null | DataType::EmptyArray | DataType::EmptyMap => 0,
-        DataType::Boolean => 1,
-        DataType::Number(n) => n.bit_width() as usize / 8,
-        DataType::Decimal(size) => {
-            if size.can_carried_by_64() {
-                8
-            } else if size.can_carried_by_128() {
-                16
-            } else {
-                32
-            }
-        }
-        DataType::Timestamp => 8,
-        DataType::TimestampTz => 16,
-        DataType::TimestampNtz => 8,
-        DataType::Date => 4,
-        DataType::Interval => 16,
-        // use address instead
-        DataType::Binary
-        | DataType::String
-        | DataType::Bitmap
-        | DataType::Variant
-        | DataType::Geometry
-        | DataType::Geography => 4 + 8, // u32 len + address
-        DataType::Nullable(x) => rowformat_size(x),
-        DataType::Array(_) | DataType::Map(_) | DataType::Tuple(_) | DataType::Vector(_) => 4 + 8,
-        DataType::Generic(_) | DataType::StageLocation => unreachable!(),
-        DataType::Opaque(size) => size * 8,
-        DataType::AggregateState(state) => rowformat_size(state.physical_type()),
-    }
+    visit_row_type(&data_type.remove_nullable(), RowSize)
 }
 
 /// Runs `$body` with `$T` the value type of a frame of reference / dictionary encodable
@@ -281,6 +259,13 @@ pub(super) unsafe fn serialize_column_to_rowformat(
                 }
             }
         }
+        Column::TimestampTz(buffer) => {
+            for row in select_vector {
+                unsafe {
+                    address[*row].write(offset, &buffer[*row]);
+                }
+            }
+        }
         Column::Interval(buffer) => {
             for row in select_vector {
                 unsafe {
@@ -299,8 +284,11 @@ pub(super) unsafe fn serialize_column_to_rowformat(
             )
         },
 
-        // for complex column
-        other => {
+        other @ (Column::Array(_)
+        | Column::Map(_)
+        | Column::Tuple(_)
+        | Column::Vector(_)
+        | Column::Geography(_)) => {
             for row in select_vector {
                 let s = unsafe { other.index_unchecked(row.to_usize()) }.to_owned();
                 scratch.clear();
@@ -312,6 +300,16 @@ pub(super) unsafe fn serialize_column_to_rowformat(
                 }
             }
         }
+        Column::Opaque(column) => with_opaque_mapped_type!(|T| match column {
+            OpaqueColumn::T(buffer) => unsafe {
+                serialize_fixed_size_column_to_rowformat::<OpaqueType<T>>(
+                    buffer,
+                    select_vector,
+                    address,
+                    offset,
+                );
+            },
+        }),
     }
 }
 
@@ -381,6 +379,11 @@ pub(super) unsafe fn serialize_const_column_to_rowformat(
                     address[*row].write(offset, value);
                 }
             }
+            Scalar::TimestampTz(value) => {
+                for row in select_vector {
+                    address[*row].write(offset, value);
+                }
+            }
             Scalar::Interval(value) => {
                 for row in select_vector {
                     address[*row].write(offset, value);
@@ -402,7 +405,11 @@ pub(super) unsafe fn serialize_const_column_to_rowformat(
                     address[*row].write_bytes(offset, data);
                 }
             }
-            other => {
+            other @ (Scalar::Array(_)
+            | Scalar::Map(_)
+            | Scalar::Tuple(_)
+            | Scalar::Vector(_)
+            | Scalar::Geography(_)) => {
                 scratch.clear();
                 bincode_serialize_into_buf(scratch, other).unwrap();
                 let data = arena.alloc_slice_copy(scratch);
@@ -410,6 +417,13 @@ pub(super) unsafe fn serialize_const_column_to_rowformat(
                     address[*row].write_bytes(offset, data);
                 }
             }
+            Scalar::Opaque(scalar) => with_opaque_type!(|T| match scalar {
+                OpaqueScalar::T(value) => {
+                    for row in select_vector {
+                        address[*row].write(offset, value);
+                    }
+                }
+            }),
         }
     }
 }
@@ -560,6 +574,9 @@ impl<'s> CompareState<'s> {
             Column::TimestampNtz(buffer) => {
                 self.match_column_type::<TimestampNtzType>(buffer, col_offset, validity, counts)
             }
+            Column::TimestampTz(buffer) => {
+                self.match_column_type::<TimestampTzType>(buffer, col_offset, validity, counts)
+            }
             Column::Date(buffer) => {
                 self.match_column_type::<DateType>(buffer, col_offset, validity, counts)
             }
@@ -578,12 +595,23 @@ impl<'s> CompareState<'s> {
                 })
             }
             Column::Nullable(_) | Column::Null { .. } => unreachable!(),
-            column => self.match_validity_with(counts, validity, |row, row_ptr| {
-                let value = unsafe { AnyType::index_column_unchecked(column, row.to_usize()) };
-                let scalar = unsafe { row_ptr.read_bytes(col_offset) };
-                let scalar: Scalar = bincode_deserialize_from_slice(scalar).unwrap();
+            column @ (Column::Array(_)
+            | Column::Map(_)
+            | Column::Tuple(_)
+            | Column::Vector(_)
+            | Column::Geography(_)) => {
+                self.match_validity_with(counts, validity, |row, row_ptr| {
+                    let value = unsafe { AnyType::index_column_unchecked(column, row.to_usize()) };
+                    let scalar = unsafe { row_ptr.read_bytes(col_offset) };
+                    let scalar: Scalar = bincode_deserialize_from_slice(scalar).unwrap();
 
-                scalar.as_ref() == value
+                    scalar.as_ref() == value
+                })
+            }
+            Column::Opaque(column) => with_opaque_mapped_type!(|T| match column {
+                OpaqueColumn::T(buffer) => {
+                    self.match_column_type::<OpaqueType<T>>(buffer, col_offset, validity, counts)
+                }
             }),
         }
     }
@@ -628,6 +656,9 @@ impl<'s> CompareState<'s> {
     ) -> (usize, usize) {
         match scalar {
             Scalar::Null => unreachable!(),
+            // Nothing is stored in the row, see `rowformat_size`: a nullable constant only has
+            // its validity, which `match_entry` has compared.
+            Scalar::EmptyArray | Scalar::EmptyMap => counts,
             Scalar::Number(scalar) => with_number_mapped_type!(|NUM_TYPE| match scalar {
                 NumberScalar::NUM_TYPE(scalar) => {
                     self.match_scalar_type::<NumberType<NUM_TYPE>>(scalar, col_offset, counts)
@@ -657,6 +688,9 @@ impl<'s> CompareState<'s> {
             Scalar::TimestampNtz(value) => {
                 self.match_scalar_type::<TimestampNtzType>(value, col_offset, counts)
             }
+            Scalar::TimestampTz(value) => {
+                self.match_scalar_type::<TimestampTzType>(value, col_offset, counts)
+            }
             Scalar::Date(value) => self.match_scalar_type::<DateType>(value, col_offset, counts),
             Scalar::Interval(value) => {
                 self.match_scalar_type::<IntervalType>(value, col_offset, counts)
@@ -669,10 +703,19 @@ impl<'s> CompareState<'s> {
                     row_ptr.is_bytes_eq(col_offset, v)
                 })
             }
-            _ => self.match_with(counts, |_, row_ptr| {
+            Scalar::Array(_)
+            | Scalar::Map(_)
+            | Scalar::Tuple(_)
+            | Scalar::Vector(_)
+            | Scalar::Geography(_) => self.match_with(counts, |_, row_ptr| {
                 let row_data = unsafe { row_ptr.read_bytes(col_offset) };
                 let stored: Scalar = bincode_deserialize_from_slice(row_data).unwrap();
                 &stored == scalar
+            }),
+            Scalar::Opaque(scalar) => with_opaque_mapped_type!(|T| match scalar {
+                OpaqueScalar::T(value) => {
+                    self.match_scalar_type::<OpaqueType<T>>(value, col_offset, counts)
+                }
             }),
         }
     }
@@ -827,8 +870,9 @@ impl<'s> CompareState<'s> {
     }
 }
 
-/// How `serialize_column_to_rowformat` stores the group values of a type, not nullable, in a
-/// row. Dispatched by `visit_row_type`.
+/// How the group values of a type, not nullable, are stored in a row. `visit_row_type` decides
+/// it for every type, `rowformat_size` and the readers of the rows follow it, and the writers
+/// and comparisons by column or scalar must agree with it.
 pub(super) trait RowTypeVisitor {
     type Output;
 
@@ -864,6 +908,7 @@ pub(super) fn visit_row_type<V: RowTypeVisitor>(data_type: &DataType, visitor: V
         },
         DataType::Timestamp => visitor.visit_fixed::<TimestampType>(),
         DataType::TimestampNtz => visitor.visit_fixed::<TimestampNtzType>(),
+        DataType::TimestampTz => visitor.visit_fixed::<TimestampTzType>(),
         DataType::Date => visitor.visit_fixed::<DateType>(),
         DataType::Interval => visitor.visit_fixed::<IntervalType>(),
         DataType::Binary
@@ -871,8 +916,47 @@ pub(super) fn visit_row_type<V: RowTypeVisitor>(data_type: &DataType, visitor: V
         | DataType::Bitmap
         | DataType::Variant
         | DataType::Geometry => visitor.visit_bytes(data_type),
+        DataType::Array(_)
+        | DataType::Map(_)
+        | DataType::Tuple(_)
+        | DataType::Vector(_)
+        | DataType::Geography => visitor.visit_serialized(data_type),
+        // A state is the column of its physical type, and is stored as such.
+        DataType::AggregateState(state) => visit_row_type(state.physical_type(), visitor),
+        DataType::Opaque(size) => with_opaque_size!(|N| match *size {
+            N => visitor.visit_fixed::<OpaqueType<N>>(),
+            _ => unreachable!("Unsupported Opaque size: {size}"),
+        }),
         DataType::Nullable(_) => unreachable!(),
-        _ => visitor.visit_serialized(data_type),
+        DataType::Generic(_) | DataType::StageLocation => {
+            unreachable!("{data_type} is not a group key type")
+        }
+    }
+}
+
+struct RowSize;
+
+impl RowTypeVisitor for RowSize {
+    type Output = usize;
+
+    fn visit_empty(self, _: &DataType) -> usize {
+        0
+    }
+
+    fn visit_fixed<T: ArgType>(self) -> usize {
+        size_of::<T::Scalar>()
+    }
+
+    fn visit_decimal<Num: Decimal>(self, _: DecimalSize) -> usize {
+        size_of::<Num>()
+    }
+
+    fn visit_bytes(self, _: &DataType) -> usize {
+        4 + 8
+    }
+
+    fn visit_serialized(self, _: &DataType) -> usize {
+        4 + 8
     }
 }
 
