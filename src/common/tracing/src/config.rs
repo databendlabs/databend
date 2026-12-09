@@ -491,11 +491,66 @@ impl HistoryConfig {
             .any(|table| table.table_name.eq_ignore_ascii_case(table_name))
     }
 
+    /// Whether user queries must not read `system_history.<table_name>`.
+    ///
+    /// Internal tables (e.g. `lineage_history`) follow their own flag. Without `on`, the user
+    /// has not enabled system history, so every other table is invisible regardless of its
+    /// `invisible` flag: such a table exists only as a source of an internal table
+    /// (`log_history` feeds `lineage_history`) or is left over from an earlier enablement.
     pub fn is_invisible(&self, table_name: &str) -> bool {
-        self.tables
-            .iter()
-            .chain(self.internal_tables.iter())
-            .find(|table| table.table_name.eq_ignore_ascii_case(table_name))
-            .is_some_and(|table| table.invisible)
+        let find = |tables: &[HistoryTableConfig]| {
+            tables
+                .iter()
+                .find(|table| table.table_name.eq_ignore_ascii_case(table_name))
+                .map(|table| table.invisible)
+        };
+        if let Some(invisible) = find(&self.internal_tables) {
+            return invisible;
+        }
+        if !self.on {
+            return true;
+        }
+        find(&self.tables).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(name: &str, invisible: bool) -> HistoryTableConfig {
+        HistoryTableConfig {
+            table_name: name.to_string(),
+            retention: None,
+            invisible,
+        }
+    }
+
+    #[test]
+    fn test_history_table_invisible() {
+        // Lineage on, system history off: only the internal table is visible, even when
+        // `log_history` is listed with `invisible = false`.
+        let lineage_only = HistoryConfig {
+            on: false,
+            tables: vec![table("log_history", false), table("query_history", false)],
+            internal_tables: vec![table("lineage_history", false)],
+            ..Default::default()
+        };
+        assert!(!lineage_only.is_invisible("lineage_history"));
+        assert!(!lineage_only.is_invisible("LINEAGE_HISTORY"));
+        assert!(lineage_only.is_invisible("log_history"));
+        assert!(lineage_only.is_invisible("query_history"));
+
+        // System history on: the explicit flag decides; unlisted tables stay visible.
+        let history_on = HistoryConfig {
+            on: true,
+            tables: vec![table("log_history", true), table("query_history", false)],
+            internal_tables: vec![table("lineage_history", false)],
+            ..Default::default()
+        };
+        assert!(history_on.is_invisible("LOG_HISTORY"));
+        assert!(!history_on.is_invisible("query_history"));
+        assert!(!history_on.is_invisible("profile_history"));
+        assert!(!history_on.is_invisible("lineage_history"));
     }
 }

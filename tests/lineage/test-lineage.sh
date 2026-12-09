@@ -187,6 +187,16 @@ wait_for_lineage \
     "SELECT count(*) FROM system_history.lineage_history WHERE target_database = 'lineage_history_legacy' AND target_name = 'legacy_dt' AND lineage_kind = 'CREATE_DYNAMIC_TABLE' AND query_info['backfilled_at'] IS NOT NULL" \
     "Refreshed legacy dynamic table lineage"
 
+# Lineage keeps log_history as its source table, but system history is off, so user queries
+# must not read it. Lineage itself kept transforming above, so internal jobs still can.
+log_history_response=$(execute_query 8000 "SELECT count(*) FROM system_history.log_history")
+if [ "$(echo "$log_history_response" | jq -r '.state')" != "Failed" ] \
+    || ! echo "$log_history_response" | jq -r '.error.message' | grep -q "is invisible"; then
+    echo "log_history should be invisible when only lineage is enabled"
+    echo "$log_history_response"
+    exit 1
+fi
+
 bash ./tests/lineage/test_external_catalog_fields.sh
 run_lineage_suite check 8000
 

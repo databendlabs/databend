@@ -16,6 +16,21 @@ use databend_common_meta_app::schema::LockKey;
 
 use super::*;
 
+/// Rejects user access to a `system_history` table that the history config hides.
+/// Internal history jobs run with log capture off and are exempt.
+fn check_history_table_visible(database: &str, table: &str) -> Result<()> {
+    if database.eq_ignore_ascii_case("system_history")
+        && ThreadTracker::capture_log_settings().is_none()
+        && GlobalConfig::instance().log.history.is_invisible(table)
+    {
+        return Err(ErrorCode::InvalidArgument(format!(
+            "history table `{}` is invisible",
+            table
+        )));
+    }
+    Ok(())
+}
+
 impl TableContextTableFactory for QueryContext {
     fn build_table_from_source_plan(&self, plan: &DataSourcePlan) -> Result<Arc<dyn Table>> {
         match &plan.source_info {
@@ -79,14 +94,8 @@ impl TableContextTableAccess for QueryContext {
         {
             LicenseManagerSwitch::instance()
                 .check_enterprise_enabled(self.get_license_key(), Feature::SystemHistory)?;
-
-            if GlobalConfig::instance().log.history.is_invisible(table) {
-                return Err(ErrorCode::InvalidArgument(format!(
-                    "history table `{}` is configured as invisible",
-                    table
-                )));
-            }
         }
+        check_history_table_visible(database, table)?;
 
         self.get_table_from_shared(catalog, database, table, None)
             .await
@@ -112,6 +121,8 @@ impl TableContextTableAccess for QueryContext {
             }
         };
 
+        // The binder resolves query tables here rather than through `get_table`.
+        check_history_table_visible(database, table)?;
         let table = self
             .get_table_from_shared(catalog, database, table, final_batch_size)
             .await?;
