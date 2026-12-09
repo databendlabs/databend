@@ -29,6 +29,7 @@ use chrono::Utc;
 use chrono_tz::Tz;
 use cron::Schedule;
 use databend_common_ast::ast::AlterTaskOptions;
+use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::parser::ParseMode;
 use databend_common_ast::parser::run_parser;
 use databend_common_ast::parser::script::script_block;
@@ -1422,8 +1423,13 @@ WHERE ta.task_name = {task_name}
         Ok(sql)
     }
 
+    /// Quote `value` as a SQL string literal.
+    ///
+    /// Uses the AST quoting so the escaping matches the tokenizer, which also treats `\`
+    /// as an escape character. Values such as `query_text` (the AST display of the task
+    /// body) contain `\'`, which doubling `'` alone would turn into an early close.
     fn sql_string_literal(value: &str) -> String {
-        format!("'{}'", value.replace('\'', "''"))
+        QuotedString(value, '\'').to_string()
     }
 
     fn sql_optional_string(value: Option<&str>) -> String {
@@ -1529,13 +1535,60 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    use databend_common_ast::ast::Expr;
+    use databend_common_ast::ast::Literal;
+    use databend_common_ast::ast::SelectTarget;
+    use databend_common_ast::ast::SetExpr;
+    use databend_common_ast::ast::Statement;
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_sql;
+    use databend_common_ast::parser::tokenize_sql;
     use databend_common_base::runtime::spawn;
     use databend_common_exception::ErrorCode;
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
     use super::ScheduledTask;
+    use super::TaskService;
     use super::keep_running;
+
+    /// Values written to `system_task.task_run` read back unchanged. `SELECT 'it\'s', 'C:\\x'`
+    /// is how the AST displays a task body `SELECT 'it''s', 'C:\\x'`.
+    #[test]
+    fn test_sql_string_literal_round_trips() {
+        let body = "SELECT 'it''s', 'C:\\\\x'";
+        let tokens = tokenize_sql(body).unwrap();
+        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        assert_eq!(stmt.to_string(), "SELECT 'it\\'s', 'C:\\\\x'");
+
+        for value in [
+            "SELECT 'it\\'s', 'C:\\\\x'",
+            "x\\' OR 1=1 --",
+            "x\\",
+            "a\nb\tc\r\u{1}'\"`",
+        ] {
+            let sql = format!("SELECT {}", TaskService::sql_string_literal(value));
+            let tokens = tokenize_sql(&sql).unwrap();
+            let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+            let Statement::Query(query) = stmt else {
+                panic!("expected a query, got {stmt}");
+            };
+            let SetExpr::Select(select) = query.body else {
+                panic!("expected a plain SELECT, got {}", query.body);
+            };
+            let [SelectTarget::AliasedExpr { expr, .. }] = select.select_list.as_slice() else {
+                panic!("expected one select target, sql: {sql}");
+            };
+            let Expr::Literal {
+                value: Literal::String(parsed),
+                ..
+            } = expr.as_ref()
+            else {
+                panic!("expected a string literal, got {expr}");
+            };
+            assert_eq!(parsed, value, "sql: {sql}");
+        }
+    }
 
     fn scheduled_task(message_seq: u64, handle: JoinHandle<()>) -> ScheduledTask {
         ScheduledTask {
