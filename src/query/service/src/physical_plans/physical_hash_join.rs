@@ -40,7 +40,10 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
+use databend_common_sql::executor::physical_plans::FragmentKind;
+use databend_common_sql::optimizer::ir::Distribution;
 use databend_common_sql::optimizer::ir::PExpr;
+use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinType;
 use tokio::sync::Barrier;
@@ -1227,30 +1230,20 @@ impl PhysicalPlanBuilder {
         // build-side row with a globally unique `__broadcast_row_id` before `Exchange(Broadcast)`
         // and allocate a `broadcast_registry` sync channel to reconcile global match state across
         // all executors so every unmatched (or semi-matched) build row is emitted exactly once.
+        // If the probe side is `Serial` (single-node execution), convert the build exchange to
+        // `Merge` and skip sync / row-id tagging so execution completes locally with no deadlock
+        // or `rid % N` row drops.
         let mut build_side = build_side;
-        let mut broadcast_right_sync_id = None;
-        let mut broadcast_row_id_offset = None;
-        if matches!(
+        let probe_distribution = RelExpr::with_p_expr(s_expr.probe_side_child())
+            .derive_physical_prop()?
+            .distribution;
+        let (broadcast_right_sync_id, broadcast_row_id_offset) = configure_broadcast_right_build(
             join.join_type,
-            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
-        ) && matches!(
-            build_side_data_distribution,
-            Some(databend_common_sql::plans::Exchange::Broadcast)
-        ) {
-            let Some(build_exchange) = Exchange::from_mut_physical_plan(&mut build_side) else {
-                return Err(ErrorCode::Internal(
-                    "broadcast right join build side must be an Exchange node",
-                ));
-            };
-            let orig_num_fields = build_exchange.output_schema()?.num_fields();
-            let inner = build_exchange.input.clone();
-            build_exchange.input = PhysicalPlan::new(AttachBroadcastRowId {
-                meta: PhysicalPlanMeta::new("AttachBroadcastRowId"),
-                input: inner,
-            });
-            broadcast_right_sync_id = Some(self.ctx.broadcast_registry().next_broadcast_id());
-            broadcast_row_id_offset = Some(orig_num_fields);
-        }
+            &probe_distribution,
+            build_side_data_distribution.as_ref(),
+            &mut build_side,
+            || self.ctx.broadcast_registry().next_broadcast_id(),
+        )?;
 
         let mut hash_join = HashJoin {
             projections,
@@ -1279,6 +1272,42 @@ impl PhysicalPlanBuilder {
         hash_join.build_zero_column_side();
         Ok(PhysicalPlan::new(hash_join))
     }
+}
+
+fn configure_broadcast_right_build(
+    join_type: JoinType,
+    probe_distribution: &Distribution,
+    build_side_data_distribution: Option<&databend_common_sql::plans::Exchange>,
+    build_side: &mut PhysicalPlan,
+    next_sync_id: impl FnOnce() -> u32,
+) -> Result<(Option<u32>, Option<usize>)> {
+    if !matches!(
+        join_type,
+        JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
+    ) || !matches!(
+        build_side_data_distribution,
+        Some(databend_common_sql::plans::Exchange::Broadcast)
+    ) {
+        return Ok((None, None));
+    }
+
+    let Some(build_exchange) = Exchange::from_mut_physical_plan(build_side) else {
+        return Err(ErrorCode::Internal(
+            "broadcast right join build side must be an Exchange node",
+        ));
+    };
+    if *probe_distribution == Distribution::Serial {
+        build_exchange.kind = FragmentKind::Merge;
+        return Ok((None, None));
+    }
+
+    let orig_num_fields = build_exchange.output_schema()?.num_fields();
+    let inner = build_exchange.input.clone();
+    build_exchange.input = PhysicalPlan::new(AttachBroadcastRowId {
+        meta: PhysicalPlanMeta::new("AttachBroadcastRowId"),
+        input: inner,
+    });
+    Ok((Some(next_sync_id()), Some(orig_num_fields)))
 }
 
 #[cfg(test)]
@@ -1499,6 +1528,55 @@ mod tests {
 
         let condition = JoinEquiCondition::new(integer.clone(), string.clone(), false);
         assert_eq!(condition.canonical_keys(), (&integer, &string));
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_right_join_with_serial_probe_downgrades_to_merge() -> Result<()> {
+        let mk_build = || {
+            let scan = PhysicalPlan::new(ConstantTableScan {
+                meta: PhysicalPlanMeta::new("ConstantTableScan"),
+                values: vec![],
+                num_rows: 0,
+                output_schema: DataSchemaRefExt::create(vec![DataField::new("k", int64_type())]),
+            });
+            PhysicalPlan::new(Exchange {
+                input: scan,
+                kind: FragmentKind::Expansive,
+                keys: vec![],
+                allow_adjust_parallelism: true,
+                ignore_exchange: false,
+                meta: PhysicalPlanMeta::new("Exchange"),
+            })
+        };
+
+        for jt in [JoinType::Right, JoinType::RightAnti, JoinType::RightSemi] {
+            let mut serial_build = mk_build();
+            let (sync_id, row_id_off) = configure_broadcast_right_build(
+                jt,
+                &Distribution::Serial,
+                Some(&databend_common_sql::plans::Exchange::Broadcast),
+                &mut serial_build,
+                || 99,
+            )?;
+            assert_eq!((sync_id, row_id_off), (None, None));
+            let ex = Exchange::from_physical_plan(&serial_build).unwrap();
+            assert_eq!(ex.kind, FragmentKind::Merge);
+            assert!(!AttachBroadcastRowId::check_physical_plan(&ex.input));
+
+            let mut dist_build = mk_build();
+            let (sync_id, row_id_off) = configure_broadcast_right_build(
+                jt,
+                &Distribution::Random,
+                Some(&databend_common_sql::plans::Exchange::Broadcast),
+                &mut dist_build,
+                || 42,
+            )?;
+            assert_eq!((sync_id, row_id_off), (Some(42), Some(1)));
+            let ex = Exchange::from_physical_plan(&dist_build).unwrap();
+            assert_eq!(ex.kind, FragmentKind::Expansive);
+            assert!(AttachBroadcastRowId::check_physical_plan(&ex.input));
+        }
         Ok(())
     }
 }

@@ -175,7 +175,9 @@ impl ReadDataTransform {
         st: RuntimeScanStatistics<'_>,
         cond: Option<&condition_cache::CachedCondition>,
     ) -> Result<Option<Option<ParquetDataSource>>> {
-        if self.read_block_context.has_virtual_reader() || info.nums_rows == 0 {
+        // Defer prewhere scans to ReadState so static prewhere runs before RF and remain decode.
+        if self.has_prewhere || self.read_block_context.has_virtual_reader() || info.nums_rows == 0
+        {
             return Ok(None);
         }
         let rfs = self.context.get_runtime_filters(self.scan_id);
@@ -187,7 +189,6 @@ impl ReadDataTransform {
                 fmt,
                 &self.block_reader,
                 &rfs,
-                self.has_prewhere,
                 &self.func_ctx,
             )?;
             self.late_rf = (plan, Some(fp), LateRfAdaptive::default());
@@ -219,7 +220,7 @@ impl ReadDataTransform {
         else {
             return Ok(Some(None));
         };
-        if !matches!(pref, Some(PrefilteredRf::Decoded(..))) {
+        if pref.is_none() {
             rem.data = BlockReadResult::merge(vec![p1.data, rem.data]);
         }
         rem.prefiltered_rf = pref;

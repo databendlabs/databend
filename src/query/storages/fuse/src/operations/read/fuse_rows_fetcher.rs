@@ -83,6 +83,9 @@ pub fn row_fetch_processor(
             let max_io_requests = max_threads
                 .max(ctx.get_settings().get_max_storage_io_requests()? as usize)
                 .max(1);
+            // Share decode concurrency cap across all RowFetch lanes to bound in-RAM decoded blocks
+            // while keeping high object-storage I/O concurrency via `io_semaphore`.
+            let decode_semaphore = Arc::new(Semaphore::new((2 * max_threads).max(1)));
             let block_threshold = BlockThreshold {
                 max_rows: ctx.get_settings().get_max_block_size()? as usize,
                 max_bytes: ctx.get_settings().get_max_block_bytes()? as usize,
@@ -102,6 +105,7 @@ pub fn row_fetch_processor(
                         read_settings,
                         max_io_requests,
                         io_semaphore.clone(),
+                        decode_semaphore.clone(),
                     ),
                     need_wrap_nullable,
                     fetched_data_types.clone(),

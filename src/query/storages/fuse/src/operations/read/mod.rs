@@ -23,7 +23,7 @@ mod parquet_rows_fetcher;
 mod read_block_context;
 mod read_data_transform;
 mod read_state;
-pub(crate) mod runtime_filter_late_read;
+pub mod runtime_filter_late_read;
 pub(crate) mod runtime_filter_wait;
 pub mod top_n_boundary_cache;
 

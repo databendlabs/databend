@@ -55,7 +55,9 @@ pub fn read_be_u32(b: &[u8], off: usize) -> Option<u32> {
 #[inline(always)]
 pub fn decode_jentry(e: u32) -> Option<(u32, usize)> {
     let (tc, len) = (e & JENTRY_TYPE_MASK, (e & JENTRY_LEN_MASK) as usize);
-    (len == 0 || !matches!(tc, NULL_JENTRY | FALSE_JENTRY | TRUE_JENTRY)).then_some((tc, len))
+    (tc != JENTRY_TYPE_MASK
+        && (len == 0 || !matches!(tc, NULL_JENTRY | FALSE_JENTRY | TRUE_JENTRY)))
+    .then_some((tc, len))
 }
 
 #[inline(always)]
@@ -81,25 +83,25 @@ pub fn validate_header(b: &[u8]) -> Option<(u32, usize)> {
 }
 
 // Number payload type tags (matching jsonb::core::databend::constants).
-const NUMBER_ZERO: u8 = 0x00;
-const NUMBER_NAN: u8 = 0x10;
-const NUMBER_INF: u8 = 0x20;
-const NUMBER_NEG_INF: u8 = 0x30;
-const NUMBER_INT: u8 = 0x40;
-const NUMBER_UINT: u8 = 0x50;
-const NUMBER_FLOAT: u8 = 0x60;
-const NUMBER_DECIMAL: u8 = 0x70;
+pub const NUMBER_ZERO: u8 = 0x00;
+pub const NUMBER_NAN: u8 = 0x10;
+pub const NUMBER_INF: u8 = 0x20;
+pub const NUMBER_NEG_INF: u8 = 0x30;
+pub const NUMBER_INT: u8 = 0x40;
+pub const NUMBER_UINT: u8 = 0x50;
+pub const NUMBER_FLOAT: u8 = 0x60;
+pub const NUMBER_DECIMAL: u8 = 0x70;
 
 // Extension payload type tags (matching jsonb::core::databend::constants).
-const EXTENSION_BINARY: u8 = 0x00;
-const EXTENSION_DATE: u8 = 0x10;
-const EXTENSION_TIMESTAMP: u8 = 0x20;
-const EXTENSION_TIMESTAMP_TZ: u8 = 0x30;
-const EXTENSION_INTERVAL: u8 = 0x40;
-const EXTENSION_TIMESTAMP_NTZ: u8 = 0x50;
+pub const EXTENSION_BINARY: u8 = 0x00;
+pub const EXTENSION_DATE: u8 = 0x10;
+pub const EXTENSION_TIMESTAMP: u8 = 0x20;
+pub const EXTENSION_TIMESTAMP_TZ: u8 = 0x30;
+pub const EXTENSION_INTERVAL: u8 = 0x40;
+pub const EXTENSION_TIMESTAMP_NTZ: u8 = 0x50;
 
 /// Maximum container nesting depth, matching `jsonb::constants::MAX_NESTING_DEPTH`.
-const MAX_NESTING_DEPTH: usize = 512;
+pub const MAX_NESTING_DEPTH: usize = 512;
 
 /// Pre-encoded JSONB bytes for top-level scalar `null`.
 pub const JSONB_NULL_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];

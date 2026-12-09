@@ -476,7 +476,7 @@ target_table: default.default.target
             ├── limit: NONE
             └── runtime filters: [#0: target.k (#2)]
 
-mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=false, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 === insert_only_merge ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.

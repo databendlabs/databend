@@ -15,6 +15,7 @@
 use std::collections::*;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use databend_common_catalog::runtime_filter_info::*;
 use databend_common_column::bitmap::*;
@@ -26,7 +27,7 @@ use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtable
 use crate::pipelines::processors::transforms::*;
 
 pub struct HashJoinExactKeyFilter {
-    state: Arc<BasicHashJoinState>,
+    state: Weak<BasicHashJoinState>,
     is_null_equal: Vec<bool>,
 }
 
@@ -60,7 +61,10 @@ impl ExactKeyFilter for HashJoinExactKeyFilter {
         if n == 0 {
             return Ok(Bitmap::new());
         }
-        if *self.state.build_rows == 0 {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(Bitmap::new_constant(true, n));
+        };
+        if *state.build_rows == 0 {
             return Ok(Bitmap::new_constant(false, n));
         }
         if cols.len() != self.is_null_equal.len() {
@@ -91,7 +95,7 @@ impl ExactKeyFilter for HashJoinExactKeyFilter {
             }
             entries.push(e);
         }
-        with_join_hash_method!(|T| match self.state.hash_table.deref() {
+        with_join_hash_method!(|T| match state.hash_table.deref() {
             HashJoinHashTable::T(t) =>
                 probe_contains(&t.hash_table, &t.hash_method, &entries, valids, n),
             HashJoinHashTable::Null => Ok(Bitmap::new_constant(false, n)),
@@ -156,7 +160,7 @@ pub fn collect_exact_filter_targets(
         return HashMap::new();
     }
     let f: Arc<dyn ExactKeyFilter> = Arc::new(HashJoinExactKeyFilter {
-        state: state.clone(),
+        state: Arc::downgrade(state),
         is_null_equal: neq.to_vec(),
     });
     let mut out = HashMap::new();
@@ -197,17 +201,23 @@ mod tests {
     use crate::pipelines::processors::transforms::hash_join_table::BinaryHashJoinHashMap;
     use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashMap;
 
-    fn mk(n: usize, tbl: HashJoinHashTable, a: Vec<u8>, neq: &[bool]) -> HashJoinExactKeyFilter {
+    fn mk(
+        n: usize,
+        tbl: HashJoinHashTable,
+        a: Vec<u8>,
+        neq: &[bool],
+    ) -> (Arc<BasicHashJoinState>, HashJoinExactKeyFilter) {
         let s = Arc::new(BasicHashJoinState::create());
         *s.build_rows.as_mut() = n;
         *s.hash_table.as_mut() = tbl;
         if a.capacity() != 0 {
             s.arenas.as_mut().push(a);
         }
-        HashJoinExactKeyFilter {
-            state: s,
+        let f = HashJoinExactKeyFilter {
+            state: Arc::downgrade(&s),
             is_null_equal: neq.to_vec(),
-        }
+        };
+        (s, f)
     }
     fn nc(c: Column, v: &[bool]) -> Column {
         Column::Nullable(Box::new(NullableColumn::new(
@@ -229,7 +239,7 @@ mod tests {
         let b0 = Int64Type::from_data((0..1000).map(|i| i * 10).collect::<Vec<_>>());
         t.insert(DataBlock::new_from_columns(vec![b0]), 0, &mut a)
             .unwrap();
-        let f = mk(1000, HashJoinHashTable::KeysU64(t), a, &[false]);
+        let (_s1, f) = mk(1000, HashJoinHashTable::KeysU64(t), a, &[false]);
         let miss = Int64Type::from_data((0..20_000).map(|i| i * 10 + 1).collect::<Vec<_>>());
         assert_eq!(
             f.filter_columns(&[miss], 20_000).unwrap().null_count(),
@@ -251,7 +261,7 @@ mod tests {
         ];
         t.insert(DataBlock::new_from_columns(bc), 0, &mut a)
             .unwrap();
-        let f = mk(3, HashJoinHashTable::Serializer(t), a, &[false, false]);
+        let (_s2, f) = mk(3, HashJoinHashTable::Serializer(t), a, &[false, false]);
         let p0 = nc(Int64Type::from_data(vec![100, 100, 200, 300, 300, 999]), &[
             true, true, true, false, true, true,
         ]);
@@ -271,7 +281,7 @@ mod tests {
         let b = BinaryType::from_data(vec![b"a".as_slice(), b"b", b"c"]);
         t.insert(DataBlock::new_from_columns(vec![b]), 0, &mut a)
             .unwrap();
-        let f = mk(3, HashJoinHashTable::SingleBinary(t), a, &[false]);
+        let (s3, f) = mk(3, HashJoinHashTable::SingleBinary(t), a, &[false]);
         let p = BinaryType::from_data(vec![b"d".as_slice(), b"b", b"a", b"z"]);
         assert_eq!(bits(&f, &[p], 4), vec![false, true, true, false]);
 
@@ -309,7 +319,7 @@ mod tests {
             rf(11, 1, vec![(cn("k2", ts_t), 7)]),
         ];
         assert!(can_have_exact_filter_targets(&ds, &bks, &[false, false]));
-        let ts = collect_exact_filter_targets(&ds, &bks, &[false, false], 400_000, 10, &f.state);
+        let ts = collect_exact_filter_targets(&ds, &bks, &[false, false], 400_000, 10, &s3);
         assert_eq!(
             (
                 ts.len(),
@@ -318,5 +328,11 @@ mod tests {
             ),
             (1, 10, &vec![10, 11])
         );
+        // Dropping the owning BasicHashJoinState must release it and make Weak filter return all-true.
+        let weak_check = Arc::downgrade(&s3);
+        drop(s3);
+        assert_eq!(Weak::strong_count(&weak_check), 0);
+        let p = BinaryType::from_data(vec![b"d".as_slice(), b"z"]);
+        assert_eq!(bits(&f, &[p], 2), vec![true, true]);
     }
 }

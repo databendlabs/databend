@@ -19,10 +19,8 @@ use databend_common_catalog::plan::Projection;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
-use databend_common_expression::filter_helper::FilterHelpers;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::*;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use super::block_format::FuseParquetBlockFormat;
 use super::read_block_context::ReadBlockContext;
@@ -34,23 +32,15 @@ use crate::*;
 /// so tiny blocks do not pay an extra object-storage GET round trip.
 pub const MIN_LATE_RF_REMAIN_BYTES: u64 = 64 * 1024;
 
-pub type RfFingerprint = Vec<(usize, bool, bool, bool)>;
+pub type RfFingerprint = Vec<(usize, bool, bool)>;
 pub fn rf_fingerprint(rfs: &[RuntimeFilterEntry]) -> RfFingerprint {
     rfs.iter()
-        .map(|e| {
-            (
-                e.id,
-                e.bloom.is_some(),
-                e.inlist.is_some(),
-                e.exact.is_some(),
-            )
-        })
+        .map(|e| (e.id, e.bloom.is_some(), e.exact.is_some()))
         .collect()
 }
 
 pub enum PrefilteredRf {
     Decoded(Bitmap, DataBlock, DataSchema, usize, Arc<BlockReader>),
-    SelectionOnly(Bitmap),
 }
 
 #[derive(Default)]
@@ -93,8 +83,6 @@ pub struct LateRfPlan {
     leaves: (HashSet<ColumnId>, HashSet<ColumnId>),
     rf_fl: FieldLevelsCache,
     rf_filters: Vec<BloomRuntimeFilterRef>,
-    inlists: Vec<Expr<FieldIndex>>,
-    has_prewhere: bool,
     func_ctx: FunctionContext,
 }
 
@@ -104,7 +92,6 @@ impl LateRfPlan {
         fmt: FuseStorageFormat,
         reader: &Arc<BlockReader>,
         rfs: &[RuntimeFilterEntry],
-        has_prewhere: bool,
         func_ctx: &FunctionContext,
     ) -> Result<Option<Self>> {
         if !matches!(fmt, FuseStorageFormat::Parquet) || rfs.is_empty() {
@@ -146,9 +133,6 @@ impl LateRfPlan {
             }
             if bl {
                 add(&e.probe_expr);
-                if !ex && let Some(il) = &e.inlist {
-                    add(il);
-                }
             }
             if refs.is_empty() || !refs.iter().all(|n| ok(n)) {
                 continue;
@@ -190,29 +174,20 @@ impl LateRfPlan {
         }
 
         let rf_schema = rf_reader.data_schema();
-        let (mut rf_filters, mut blooms, mut inlists) = (vec![], vec![], vec![]);
+        let (mut rf_filters, mut blooms) = (vec![], vec![]);
         for (e, ex, bl) in usable {
             if ex && let Some(f) = project_rf(e, &rf_schema, true) {
                 rf_filters.push(f);
             }
-            if bl {
-                if let Some(f) = project_rf(e, &rf_schema, false)
-                    && matches!(f.kind, RuntimeFilterPredicateRef::Bloom { .. })
-                {
-                    blooms.push(f);
-                }
-                if !ex
-                    && let Some(il) = e
-                        .inlist
-                        .as_ref()
-                        .and_then(|p| p.clone().project_column_ref(|n| rf_schema.index_of(n)).ok())
-                {
-                    inlists.push(il);
-                }
+            if bl
+                && let Some(f) = project_rf(e, &rf_schema, false)
+                && matches!(f.kind, RuntimeFilterPredicateRef::Bloom { .. })
+            {
+                blooms.push(f);
             }
         }
         rf_filters.extend(blooms);
-        if rf_filters.is_empty() && inlists.is_empty() {
+        if rf_filters.is_empty() {
             return Ok(None);
         }
         let mk = |r: &Arc<BlockReader>| {
@@ -239,14 +214,12 @@ impl LateRfPlan {
             leaves,
             rf_fl,
             rf_filters,
-            inlists,
-            has_prewhere,
             func_ctx,
         }))
     }
 
     pub fn has_active(&self) -> bool {
-        self.rf_filters.iter().any(|f| !f.stats.bloom_disabled()) || !self.inlists.is_empty()
+        self.rf_filters.iter().any(|f| !f.stats.bloom_disabled())
     }
 
     pub fn remain_compressed_bytes(&self, part: &FuseBlockPartInfo) -> u64 {
@@ -282,25 +255,8 @@ impl LateRfPlan {
             Some(&mut self.rf_fl),
         )?;
         let (n, bytes) = (blk.num_rows(), blk.memory_size());
-        let mut sel: Option<Bitmap> =
+        let sel: Option<Bitmap> =
             eval_runtime_filters(&self.rf_filters, &self.func_ctx, &blk, n)?.map(Bitmap::from);
-        if !sel.as_ref().is_some_and(|b| b.null_count() == b.len()) && !self.inlists.is_empty() {
-            let ev = Evaluator::new(&blk, &self.func_ctx, &BUILTIN_FUNCTIONS);
-            for il in &self.inlists {
-                let pred = match ev
-                    .partial_run(il, None, &mut EvaluateOptions::default(), false)
-                    .map_err(|e| Evaluator::map_err(e, il))?
-                {
-                    Value::Column(Column::Null { .. }) => Value::Scalar(false),
-                    other => FilterHelpers::decode_predicate(other),
-                };
-                let bm: Bitmap = FilterHelpers::filter_to_bitmap(pred, n).into();
-                sel = Some(sel.map_or(bm.clone(), |a| &a & &bm));
-                if sel.as_ref().is_some_and(|b| b.null_count() == b.len()) {
-                    break;
-                }
-            }
-        }
         let Some(rf_sel) = sel else {
             return Ok((Some(None), None));
         };
@@ -317,9 +273,6 @@ impl LateRfPlan {
         );
         if surv == 0 {
             return Ok((None, Some(0)));
-        }
-        if self.has_prewhere {
-            return Ok((Some(Some(PrefilteredRf::SelectionOnly(rf_sel))), Some(surv)));
         }
         let blk = if eff.null_count() == 0 {
             blk

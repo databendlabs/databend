@@ -121,6 +121,7 @@ impl Processor for TransformHashJoin {
                         sync_desc.flush_local_and_close_broadcast(basic_state);
                     }
                 }
+                self.broadcast_right_sync = None;
             }
 
             return Ok(Event::Finished);
@@ -288,6 +289,7 @@ impl Processor for TransformHashJoin {
                     self.joined_port.finish();
 
                     self.join = FinishedJoin::create();
+                    self.broadcast_right_sync = None;
 
                     Stage::Finished
                 } else {
@@ -325,6 +327,7 @@ impl Processor for TransformHashJoin {
                     let mut finished = FinishedJoin::create();
                     std::mem::swap(&mut finished, &mut self.join);
                     drop(finished);
+                    self.broadcast_right_sync = None;
 
                     Stage::Finished
                 }

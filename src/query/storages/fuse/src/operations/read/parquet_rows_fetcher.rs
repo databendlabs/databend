@@ -130,6 +130,8 @@ pub(super) struct ParquetRowsFetcher {
     max_io_requests: usize,
     // Query-wide cap on concurrent S3 reads; permits are dropped before CPU decode.
     io_semaphore: Arc<Semaphore>,
+    // Cross-lane cap on concurrent in-RAM Parquet block decodes (`2 * max_threads`).
+    decode_semaphore: Arc<Semaphore>,
 
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
@@ -284,6 +286,7 @@ impl ParquetRowsFetcher {
         settings: ReadSettings,
         max_io_requests: usize,
         io_semaphore: Arc<Semaphore>,
+        decode_semaphore: Arc<Semaphore>,
     ) -> Self {
         let schema = table.schema();
         let operator = table.operator.clone();
@@ -300,6 +303,7 @@ impl ParquetRowsFetcher {
             settings,
             max_io_requests: max_io_requests.max(1),
             io_semaphore,
+            decode_semaphore,
             segment_cache,
             fetched_segments: RowFetchSegmentCache::new(SEGMENT_CACHE_CAPACITY),
         }
@@ -344,16 +348,23 @@ impl ParquetRowsFetcher {
             let settings = self.settings;
             let reader = self.reader.clone();
             let io_semaphore = self.io_semaphore.clone();
+            let decode_semaphore = self.decode_semaphore.clone();
             async move {
-                // Drop I/O permit before CPU Parquet decode.
-                let permit = io_semaphore
+                // Drop I/O permit before CPU Parquet decode, then bound concurrent in-RAM
+                // decoded blocks via the shared cross-lane `decode_semaphore`.
+                let io_permit = io_semaphore
                     .acquire_owned()
                     .await
                     .expect("row-fetch io semaphore never closed");
                 let chunk = reader
                     .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
                     .await?;
-                drop(permit);
+                drop(io_permit);
+
+                let _decode_permit = decode_semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("row-fetch decode semaphore never closed");
                 let block = Self::build_block(&reader, &metadata, chunk)?;
                 check_take_indices(&block, &take_indices, &metadata.location)?;
 
@@ -577,5 +588,42 @@ mod tests {
             .unwrap();
         drop(permit);
         assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn decode_semaphore_caps_concurrent_decodes_below_io_concurrency() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let io_sem = Arc::new(Semaphore::new(16));
+        let decode_cap = 3usize;
+        let decode_sem = Arc::new(Semaphore::new(decode_cap));
+        let active_decodes = Arc::new(AtomicUsize::new(0));
+        let max_decodes = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..24 {
+            let io_sem = io_sem.clone();
+            let decode_sem = decode_sem.clone();
+            let active_decodes = active_decodes.clone();
+            let max_decodes = max_decodes.clone();
+            handles.push(spawn(async move {
+                let io_permit = io_sem.acquire_owned().await.unwrap();
+                tokio::task::yield_now().await;
+                drop(io_permit);
+
+                let _decode_permit = decode_sem.acquire_owned().await.unwrap();
+                let cur = active_decodes.fetch_add(1, Ordering::SeqCst) + 1;
+                max_decodes.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                active_decodes.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(max_decodes.load(Ordering::SeqCst) <= decode_cap);
+        assert_eq!(decode_sem.available_permits(), decode_cap);
     }
 }

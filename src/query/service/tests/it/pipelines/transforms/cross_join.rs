@@ -552,3 +552,66 @@ async fn test_cross_join_rejected_batches_and_zero_column_inputs() -> anyhow::Re
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_transform_hash_join_releases_basic_state_on_stage_finished() -> anyhow::Result<()> {
+    use std::sync::Weak;
+
+    use databend_common_base::base::Barrier;
+    use databend_common_pipeline::core::Event;
+    use databend_common_pipeline::core::InputPort;
+    use databend_common_pipeline::core::OutputPort;
+    use databend_query::pipelines::processors::HashJoinDesc;
+    use databend_query::pipelines::processors::transforms::BroadcastRightSyncDesc;
+    use databend_query::pipelines::processors::transforms::HashJoinFactory;
+    use databend_query::pipelines::processors::transforms::RuntimeFiltersDesc;
+    use databend_query::pipelines::processors::transforms::TransformHashJoin;
+
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let join = cross_join(int_block(vec![1, 2]), int_block(vec![1, 2]), None);
+    let desc = Arc::new(HashJoinDesc::create(&join)?);
+    let method =
+        DataBlock::choose_hash_method_with_types(&[DataType::Number(NumberDataType::Int64)])?;
+    let factory = HashJoinFactory::create(
+        ctx.clone(),
+        ctx.get_function_context()?,
+        method,
+        desc.clone(),
+    );
+    let level_states = factory.create_level_states(0)?;
+    let weak_basic_state = Arc::downgrade(&level_states.basic);
+    let rf_desc = RuntimeFiltersDesc::create(&ctx, &join, desc, level_states.clone())?;
+    let broadcast_right_sync = Some((
+        BroadcastRightSyncDesc::create(ctx.clone(), 0, JoinType::Right),
+        level_states.basic.clone(),
+    ));
+    let join_impl = factory.create_hash_join(JoinType::Right, level_states)?;
+    // `level_states` is moved into `join_impl`; only `join_impl` and `broadcast_right_sync`
+    // hold strong references to `BasicHashJoinState` (`rf_desc` holds only a `Weak`).
+    assert_eq!(Weak::strong_count(&weak_basic_state), 2);
+
+    let build_port = InputPort::create();
+    let probe_port = InputPort::create();
+    let joined_port = OutputPort::create();
+    let mut proc = TransformHashJoin::create(
+        build_port,
+        probe_port,
+        joined_port.clone(),
+        join_impl,
+        Arc::new(Barrier::new(1)),
+        BTreeSet::from([0]),
+        rf_desc.clone(),
+        broadcast_right_sync,
+    )?;
+
+    // Downstream closes early -> TransformHashJoin enters Stage::Finished immediately.
+    joined_port.finish();
+    assert!(matches!(proc.event()?, Event::Finished));
+    // Before `proc`, `rf_desc`, or `ctx` runtime filters are dropped/cleared, BasicHashJoinState
+    // must already have 0 strong references.
+    assert_eq!(Weak::strong_count(&weak_basic_state), 0);
+    drop(proc);
+    drop(rf_desc);
+    Ok(())
+}

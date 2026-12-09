@@ -742,9 +742,10 @@ impl PhysicalOperator for Join {
             return Ok(required);
         }
 
-        // Try to use broadcast join
-        if (self.supports_broadcast_build(&ctx.get_settings())?
-            || self.join_type == JoinType::RightSingle)
+        // Try to use broadcast join (never pair a Broadcast probe with a Broadcast build).
+        if probe_physical_prop.distribution != Distribution::Broadcast
+            && (self.supports_broadcast_build(&ctx.get_settings())?
+                || self.join_type == JoinType::RightSingle)
             && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
         {
             required.distribution = if child_index == 1 {
@@ -843,8 +844,9 @@ impl PhysicalOperator for Join {
             && (settings.get_enforce_broadcast_join()?
                 || eval_bcast(ctx.as_ref(), rel_expr, self.join_type)?.0)
         {
-            // (Any, Broadcast)
-            let left_distribution = Distribution::Any;
+            // (NonBroadcast, Broadcast): never replicate the probe side when the build side
+            // is already broadcast, which would duplicate matched rows across all executors.
+            let left_distribution = Distribution::NonBroadcast;
             let right_distribution = Distribution::Broadcast;
             children_required.push(vec![
                 RequiredProperty {

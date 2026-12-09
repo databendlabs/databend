@@ -675,7 +675,13 @@ impl FuseTable {
             .options()
             .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
             .and_then(|s| s.parse::<BloomIndexColumns>().ok())
-            .unwrap_or(BloomIndexColumns::All)
+            .unwrap_or_else(|| {
+                if is_temp_table_by_table_info(table_info) {
+                    BloomIndexColumns::None
+                } else {
+                    BloomIndexColumns::All
+                }
+            })
     }
 
     /// This table, as named in the error of a missing file of it.
@@ -2188,29 +2194,18 @@ mod tests {
             BloomIndexColumns::All
         ));
 
-        // Legacy TRANSIENT tables created without `bloom_index_columns` keep Bloom pruning.
-        let mut legacy_transient = table_info_with_db("default");
-        legacy_transient
+        // TRANSIENT tables without explicit `bloom_index_columns` keep BloomIndexColumns::All.
+        let mut transient = table_info_with_db("default");
+        transient
             .meta
             .options
             .insert("TRANSIENT".to_owned(), "T".to_owned());
         assert!(matches!(
-            FuseTable::resolve_bloom_index_cols(&legacy_transient),
+            FuseTable::resolve_bloom_index_cols(&transient),
             BloomIndexColumns::All
         ));
 
-        // Newly created TRANSIENT/TEMP tables have `bloom_index_columns = ''` injected at CREATE time.
-        let mut new_transient = legacy_transient.clone();
-        new_transient
-            .meta
-            .options
-            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), String::new());
-        assert!(matches!(
-            FuseTable::resolve_bloom_index_cols(&new_transient),
-            BloomIndexColumns::None
-        ));
-
-        let mut transient_explicit = legacy_transient.clone();
+        let mut transient_explicit = transient.clone();
         transient_explicit
             .meta
             .options
@@ -2220,13 +2215,10 @@ mod tests {
             _ => panic!("expected explicit BloomIndexColumns::Specify for TRANSIENT table"),
         }
 
-        let mut new_temp = temp_table_info();
-        new_temp
-            .meta
-            .options
-            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), String::new());
+        // TEMP tables (including materialized CTEs) default to BloomIndexColumns::None.
+        let temp = temp_table_info();
         assert!(matches!(
-            FuseTable::resolve_bloom_index_cols(&new_temp),
+            FuseTable::resolve_bloom_index_cols(&temp),
             BloomIndexColumns::None
         ));
 

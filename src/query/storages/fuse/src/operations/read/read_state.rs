@@ -697,7 +697,6 @@ impl ReadState {
         no_output_columns: bool,
         condition: Option<&CachedCondition>,
         io_skipped: bool,
-        prefiltered_rf: Option<&Bitmap>,
     ) -> Result<ReadStateOutput> {
         // The condition cache entry of the block, looked up before it was read: the rows where
         // the filter can select rows, or exactly the rows it selects. Without an entry of the
@@ -738,7 +737,6 @@ impl ReadState {
             && condition.is_none()
             && self.filters_deterministic
             && self.runtime_filters.is_empty()
-            && prefiltered_rf.is_none()
             && self.remain_column_ids.is_empty()
             && part.nums_rows > MIN_BATCH_ROWS
             && self.pre_reader.can_parquet_batches()
@@ -885,11 +883,6 @@ impl ReadState {
             condition_cache::insert(key, part, &bitmap);
         }
         let runtime_filter_bitmap = match &filter_bitmap {
-            _ if let Some(rf) = prefiltered_rf => Some(
-                candidates
-                    .as_ref()
-                    .map_or_else(|| rf.clone(), |c| compress_selection(c, rf)),
-            ),
             // Expensive probe expressions are evaluated only for rows surviving the static
             // prewhere predicate. Expand their bitmap back to the rows of `preread_block`.
             Some(filter_bitmap) if !self.runtime_filters.is_empty() => {

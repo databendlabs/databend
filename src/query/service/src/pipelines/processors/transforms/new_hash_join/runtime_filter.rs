@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -25,7 +26,9 @@ use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
 
 use super::exact_filter::*;
+use super::hybrid::HybridHashJoinState;
 use super::hybrid::HybridLevelStates;
+use super::memory::BasicHashJoinState;
 use crate::physical_plans::HashJoin;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::JoinRuntimeFilterPacket;
@@ -62,7 +65,8 @@ pub struct RuntimeFiltersDesc {
     pub filters_desc: Vec<RuntimeFilterDesc>,
     runtime_filters_ready: Vec<Arc<RuntimeFilterReady>>,
     join_desc: Arc<HashJoinDesc>,
-    level_states: HybridLevelStates,
+    basic_state: Weak<BasicHashJoinState>,
+    hybrid_state: Weak<HybridHashJoinState>,
 }
 
 impl RuntimeFiltersDesc {
@@ -114,7 +118,8 @@ impl RuntimeFiltersDesc {
             build_rows: AtomicUsize::new(0),
             packets: Mutex::new(Vec::new()),
             join_desc,
-            level_states,
+            basic_state: Arc::downgrade(&level_states.basic),
+            hybrid_state: Arc::downgrade(&level_states.hybrid),
         }))
     }
 
@@ -179,7 +184,10 @@ impl RuntimeFiltersDesc {
     pub fn should_defer_globalization_for_exact(&self) -> bool {
         let jd = &self.join_desc;
         self.broadcast_id.is_none()
-            && !self.level_states.hybrid.check_spilled()
+            && self
+                .hybrid_state
+                .upgrade()
+                .is_some_and(|h| !h.check_spilled())
             && self.build_rows.load(Ordering::Acquire) > 0
             && can_have_exact_filter_targets(&self.filters_desc, &jd.build_keys, &jd.is_null_equal)
     }
@@ -203,7 +211,11 @@ impl RuntimeFiltersDesc {
         let jd = &self.join_desc;
         let exacts = if hash_table_ready
             && self.broadcast_id.is_none()
-            && !self.level_states.hybrid.check_spilled()
+            && self
+                .hybrid_state
+                .upgrade()
+                .is_some_and(|h| !h.check_spilled())
+            && let Some(basic) = self.basic_state.upgrade()
         {
             collect_exact_filter_targets(
                 &self.filters_desc,
@@ -211,7 +223,7 @@ impl RuntimeFiltersDesc {
                 &jd.is_null_equal,
                 packet.build_rows,
                 self.selectivity_threshold,
-                &self.level_states.basic,
+                &basic,
             )
         } else {
             Default::default()
