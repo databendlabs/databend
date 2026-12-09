@@ -724,6 +724,8 @@ impl PhysicalOperator for Join {
         if ctx.get_cluster().nodes.len() > 1
             && build_physical_prop.distribution == Distribution::Serial
             && probe_physical_prop.distribution != Distribution::Serial
+            && (self.nullable_mark_join_distributions().is_some()
+                || probe_physical_prop.distribution != Distribution::Broadcast)
             && (!has_only_non_equi_conditions || non_equi_ok)
             && self.supports_broadcast_build(&ctx.get_settings())?
             && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?

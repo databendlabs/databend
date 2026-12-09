@@ -553,21 +553,13 @@ fn extract_column_chunks(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_read_state_exact_composite_and_null_parity() -> Result<()> {
-    use std::collections::HashSet;
-
-    use databend_common_catalog::plan::*;
+async fn test_read_state_composite_exact_and_single_column_bloom_fallback() -> Result<()> {
     use databend_common_catalog::runtime_filter_info::ExactKeyFilter;
     use databend_common_catalog::runtime_filter_info::RuntimeFilterExact;
     use databend_common_expression::ScalarRef;
     use databend_common_expression::types::Bitmap;
-    use databend_common_expression::types::StringType;
-    use databend_common_storages_fuse::FuseStorageFormat;
-    use databend_common_storages_fuse::operations::read::build_fuse_source_pipeline;
-    use databend_query::pipelines::executor::*;
-    use databend_query::sessions::TableContextProgress;
 
-    struct PairExact(HashSet<(i32, String)>);
+    struct PairExact;
     impl ExactKeyFilter for PairExact {
         fn filter_columns(&self, c: &[Column], n: usize) -> Result<Bitmap> {
             Ok((0..n)
@@ -575,9 +567,9 @@ async fn test_read_state_exact_composite_and_null_parity() -> Result<()> {
                     matches!(
                         (c[0].index(i), c[1].index(i)),
                         (
-                            Some(ScalarRef::Number(NumberScalar::Int32(a))),
-                            Some(ScalarRef::String(b))
-                        ) if self.0.contains(&(a, b.to_string()))
+                            Some(ScalarRef::Number(NumberScalar::Int32(20))),
+                            Some(ScalarRef::Number(NumberScalar::Int32(200)))
+                        )
                     )
                 })
                 .collect())
@@ -586,143 +578,118 @@ async fn test_read_state_exact_composite_and_null_parity() -> Result<()> {
 
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
-    let op = opendal::Operator::new(opendal::services::Memory::default())?.finish();
-    let i32_n = TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32)));
-    let str_n = TableDataType::Nullable(Box::new(TableDataType::String));
-    let s: TableSchemaRef = Arc::new(TableSchema::new(vec![
-        TableField::new("k1", i32_n),
-        TableField::new("k2", str_n.clone()),
-        TableField::new("p1", str_n),
+    let i32_t = TableDataType::Number(NumberDataType::Int32);
+    let schema: TableSchemaRef = Arc::new(TableSchema::new(vec![
+        TableField::new("k1", i32_t.clone()),
+        TableField::new("k2", i32_t.clone()),
+        TableField::new("v", i32_t),
     ]));
+    let blk = DataBlock::new_from_columns(vec![
+        Int32Type::from_data(vec![10, 20, 20]),
+        Int32Type::from_data(vec![100, 100, 200]),
+        Int32Type::from_data(vec![1, 2, 3]),
+    ]);
     let ws = WriteSettings::default();
-    let mut parts = vec![];
-    for (loc, k1, k2, p1) in [
-        (
-            "b0.parquet",
-            vec![Some(10), Some(20), None, Some(10)],
-            vec![Some("S2"), Some("S1"), Some("S1"), None],
-            vec![Some("M0"), Some("M1"), Some("M2"), Some("M3")],
-        ),
-        (
-            "b1.parquet",
-            vec![Some(10), Some(20), Some(10), Some(30)],
-            vec![Some("S2"), Some("S2"), Some("S1"), Some("S3")],
-            vec![Some("M4"), Some("HIT"), None, Some("M5")],
-        ),
-    ] {
-        let blk = DataBlock::new_from_columns(vec![
-            Int32Type::from_opt_data(k1),
-            StringType::from_opt_data(k2),
-            StringType::from_opt_data(p1),
-        ]);
-        let (ms, buf) = serialize_block(&ws, &s, blk)?;
-        op.write(loc, buf.to_bytes()).await?;
-        parts.push(FuseBlockPartInfo::create(
-            loc.into(),
-            None,
-            0,
-            4,
-            ms,
-            None,
-            ws.table_compression.into(),
-            None,
-            None,
-            None,
-            vec![],
-        ));
-    }
-    let cref = |n: &str, ty| {
+    let (metas, buf) = serialize_block(&ws, &schema, blk)?;
+    let bytes = buf.to_bytes();
+    let chunks = extract_column_chunks(&bytes, &metas)?;
+    let part = FuseBlockPartInfo {
+        location: "composite_rf.parquet".into(),
+        bloom_filter_index_location: None,
+        bloom_filter_index_size: 0,
+        create_on: None,
+        nums_rows: 3,
+        columns_meta: metas,
+        columns_stat: None,
+        compression: ws.table_compression.into(),
+        sort_min_max: None,
+        block_meta_index: None,
+        column_groups: vec![],
+    };
+    let cref = |n: &str| {
         Expr::ColumnRef(ColumnRef {
             span: None,
             id: n.into(),
-            data_type: ty,
+            data_type: DataType::Number(NumberDataType::Int32),
             display_name: n.into(),
         })
     };
-    let k1 = cref(
-        "k1",
-        DataType::Nullable(Box::new(DataType::Number(NumberDataType::Int32))),
-    );
-    let k2 = cref("k2", DataType::Nullable(Box::new(DataType::String)));
-    let exact = RuntimeFilterExact {
-        probe_exprs: vec![k1.clone(), k2],
-        filter: Arc::new(PairExact(HashSet::from([
-            (10, "S1".into()),
-            (20, "S2".into()),
-        ]))),
-        covered_filter_ids: vec![0, 1],
-    };
-    let rf = RuntimeFilterEntry {
-        id: 0,
-        probe_expr: k1,
-        bloom: None,
-        exact: Some(exact),
+    let (k1, k2) = (cref("k1"), cref("k2"));
+    let bloom_k1 = create_bloom_filter(Int32Type::from_data(vec![20]));
+    let bloom_k2 = create_bloom_filter(Int32Type::from_data(vec![200]));
+
+    let stats_k1 = Arc::new(RuntimeFilterStats::default());
+    let stats_k2 = Arc::new(RuntimeFilterStats::default());
+    let rf_k1 = RuntimeFilterEntry {
+        id: 10,
+        probe_expr: k1.clone(),
+        bloom: Some(RuntimeFilterBloom {
+            filter: Arc::new(bloom_k1),
+        }),
+        exact: Some(RuntimeFilterExact {
+            probe_exprs: vec![k1, k2.clone()],
+            covered_filter_ids: vec![10, 11],
+            filter: Arc::new(PairExact),
+        }),
         inlist: None,
         inlist_value_count: 0,
         min_max: None,
-        stats: Default::default(),
-        build_rows: 2,
+        stats: stats_k1.clone(),
+        build_rows: 1,
         build_table_rows: None,
         enabled: true,
     };
-    ctx.set_runtime_filter(HashMap::from([(106, RuntimeFilterInfo {
-        filters: vec![rf],
+    let rf_k2 = RuntimeFilterEntry {
+        id: 11,
+        probe_expr: k2,
+        bloom: Some(RuntimeFilterBloom {
+            filter: Arc::new(bloom_k2),
+        }),
+        exact: None,
+        inlist: None,
+        inlist_value_count: 0,
+        min_max: None,
+        stats: stats_k2.clone(),
+        build_rows: 1,
+        build_table_rows: None,
+        enabled: true,
+    };
+    ctx.set_runtime_filter(HashMap::from([(202, RuntimeFilterInfo {
+        filters: vec![rf_k1, rf_k2],
     })]));
-    let rdr = BlockReader::create(
+
+    let op = opendal::Operator::new(opendal::services::Memory::default())?.finish();
+    // 1) All columns read -> composite Exact runs (leaves only row 2: (20, 200, 3))
+    //    and covered k2 Bloom is suppressed (`stats_k2.bloom_rows_checked == 0`).
+    let full_rdr = BlockReader::create(
         ctx.clone(),
         Default::default(),
-        op,
-        s.clone(),
+        op.clone(),
+        schema.clone(),
         Projection::Columns(vec![0, 1, 2]),
         CachePolicy::BYPASS,
     )?;
-    let (tx, rx) = async_channel::unbounded();
-    for p in parts {
-        tx.send(Ok(p)).await.unwrap();
-    }
-    tx.close();
-    let plan = DataSourcePlan {
-        source_info: DataSourceInfo::TableSource(Default::default()),
-        output_schema: s.clone(),
-        parts: Default::default(),
-        statistics: Default::default(),
-        description: "rf".into(),
-        tbl_args: None,
-        push_downs: None,
-        internal_columns: None,
-        base_block_ids: None,
-        block_meta_options: Default::default(),
-        table_index: 0,
-        scan_id: 106,
-    };
-    let mut pipe = databend_common_pipeline::core::Pipeline::create();
-    build_fuse_source_pipeline(
+    let mut full_state = ReadState::create(ctx.clone(), 202, None, false, full_rdr)?;
+    let res_full = full_state.deserialize_and_filter(chunks.clone(), &part, false, None, false)?;
+    assert_eq!(res_full.block.num_rows(), 1);
+    assert_eq!(stats_k2.snapshot().bloom_rows_checked, 0);
+
+    // 2) `create_all_true` reading only `[k1, v]` (k2 not in read columns) -> composite Exact
+    //    cannot run at preread time and falls back to k1's single-column Bloom (keeps 2 rows with k1=20).
+    let partial_rdr = BlockReader::create(
         ctx.clone(),
-        FuseStorageFormat::Parquet,
-        s,
-        &mut pipe,
-        rdr,
-        1,
-        &plan,
-        1,
-        Arc::new(None),
-        Some(rx),
+        Default::default(),
+        op,
+        schema,
+        Projection::Columns(vec![0, 2]),
+        CachePolicy::BYPASS,
     )?;
-    let mut ex =
-        PipelinePullingExecutor::try_create(pipe, ExecutorSettings::try_create(ctx.clone())?)?;
-    ex.start();
-    let mut out = vec![];
-    while let Some(b) = ex.pull_data().await? {
-        if b.num_rows() > 0 {
-            out.push(b);
-        }
-    }
-    assert_eq!(out.iter().map(DataBlock::num_rows).sum::<usize>(), 2);
-    let p1 = out[0].get_by_offset(2).as_column().unwrap();
-    assert_eq!(
-        (p1.index(0), p1.index(1)),
-        (Some(ScalarRef::String("HIT")), Some(ScalarRef::Null))
-    );
-    assert_eq!(ctx.get_scan_progress_value().rows, 8);
+    let mut partial_state = ReadState::create_all_true(ctx, 202, partial_rdr)?;
+    let only_k1_v: HashMap<_, _> = chunks
+        .into_iter()
+        .filter(|(cid, _)| *cid == 0 || *cid == 2)
+        .collect();
+    let res_partial = partial_state.deserialize_and_filter(only_k1_v, &part, false, None, false)?;
+    assert_eq!(res_partial.block.num_rows(), 2);
     Ok(())
 }

@@ -67,8 +67,10 @@ impl ExactKeyFilter for HashJoinExactKeyFilter {
         if *state.build_rows == 0 {
             return Ok(Bitmap::new_constant(false, n));
         }
-        if cols.len() != self.is_null_equal.len() {
-            return Err(ErrorCode::Internal("ExactKeyFilter key arity mismatch"));
+        if cols.len() != self.is_null_equal.len() || cols.iter().any(|c| c.len() != n) {
+            return Err(ErrorCode::Internal(
+                "ExactKeyFilter key arity or column length mismatch",
+            ));
         }
         let mut valids = None;
         for (c, &neq) in cols.iter().zip(&self.is_null_equal) {
@@ -194,8 +196,8 @@ pub fn collect_exact_filter_targets(
         if let Some(anchor_filter_id) = anchor_filter_id {
             let exact = RuntimeFilterExact {
                 probe_exprs,
-                filter: f.clone(),
                 covered_filter_ids: ids,
+                filter: f.clone(),
             };
             out.insert(sid, ExactRuntimeFilterTarget {
                 anchor_filter_id,

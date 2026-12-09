@@ -86,6 +86,7 @@ impl QueryExecutorTasksQueue {
                 .store(workers_tasks.completed_async_tasks_size, Ordering::Release);
 
             context.reset_sync_chain();
+            context.on_global_task_popped(&task);
             context.set_task(task);
 
             let workers_condvar = context.get_workers_condvar();

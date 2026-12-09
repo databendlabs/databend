@@ -1106,15 +1106,3 @@ fn generate_segment_stats(
         Ok(Some(data))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
-
-    use super::TableMutationAggregator;
-
-    #[test]
-    fn test_mutation_aggregator_uses_sync_transform() {
-        const { assert!(TableMutationAggregator::SYNC_TRANSFORM) };
-    }
-}

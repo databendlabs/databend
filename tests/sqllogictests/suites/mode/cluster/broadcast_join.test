@@ -582,7 +582,7 @@ SELECT x FROM (SELECT 0 AS x UNION ALL SELECT r.k AS x FROM t_serial_probe_l l R
 # Recursive CTE containing broadcast RIGHT OUTER JOIN (must strip exchange cleanly without sync deadlock)
 query II
 WITH RECURSIVE rec(step, val) AS (
-    SELECT 0, 1
+    SELECT CAST(0 AS INT NULL), 1
     UNION ALL
     SELECT rec.step + 1, r.k
     FROM rec

@@ -48,11 +48,21 @@ fn consistent_order_type(ty: &DataType) -> bool {
 }
 
 #[inline]
+fn scalar_cmp(a: ScalarRef<'_>, b: ScalarRef<'_>) -> Ordering {
+    match (a, b) {
+        (ScalarRef::Decimal(x), ScalarRef::Decimal(y)) if x.size() == y.size() => x
+            .partial_cmp(&y)
+            .unwrap_or_else(|| x.as_decimal::<i256>().cmp(&y.as_decimal())),
+        (a, b) => a.cmp(&b),
+    }
+}
+
+#[inline]
 fn scmp(a: Option<ScalarRef<'_>>, b: Option<ScalarRef<'_>>, asc: bool, nf: bool) -> Ordering {
     let ok = |s: &ScalarRef<'_>| !matches!(s, ScalarRef::Null);
     match (a.filter(ok), b.filter(ok)) {
-        (Some(a), Some(b)) if asc => a.cmp(&b),
-        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(a), Some(b)) if asc => scalar_cmp(a, b),
+        (Some(a), Some(b)) => scalar_cmp(b, a),
         (a, b) if nf => b.is_none().cmp(&a.is_none()),
         (a, b) => a.is_none().cmp(&b.is_none()),
     }
@@ -73,6 +83,14 @@ fn entry_cmp(a: Row<'_>, b: Row<'_>, off: usize, asc: bool, nf: bool) -> Orderin
         | (BlockEntry::Column(TimestampNtz(x)), BlockEntry::Column(TimestampNtz(y))) => {
             x[a.1].cmp(&y[b.1])
         }
+        (BlockEntry::Column(Decimal(x)), BlockEntry::Column(Decimal(y)))
+            if x.size() == y.size() =>
+        {
+            with_decimal_type!(|D| match (x, y) {
+                (DecimalColumn::D(x, _), DecimalColumn::D(y, _)) => x[a.1].cmp(&y[b.1]),
+                _ => return scmp(ea.index(a.1), eb.index(b.1), asc, nf),
+            })
+        }
         (BlockEntry::Column(Number(x)), BlockEntry::Column(Number(y))) => {
             with_number_type!(|T| match (x, y) {
                 (NumberColumn::T(x), NumberColumn::T(y)) => x[a.1].cmp(&y[b.1]),
@@ -82,6 +100,51 @@ fn entry_cmp(a: Row<'_>, b: Row<'_>, off: usize, asc: bool, nf: bool) -> Orderin
         _ => return scmp(ea.index(a.1), eb.index(b.1), asc, nf),
     };
     if asc { o } else { o.reverse() }
+}
+
+fn is_for_encoded(col: &Column) -> bool {
+    match col {
+        Column::Encoded(enc) => matches!(enc.as_ref(), EncodedColumn::For(_)),
+        Column::Nullable(n) => is_for_encoded(n.column()),
+        _ => false,
+    }
+}
+
+fn is_oversized_dict(col: &Column, max_rows: usize) -> bool {
+    match col {
+        Column::Encoded(enc) => {
+            matches!(enc.as_ref(), EncodedColumn::Dict(d) if d.values.len() > max_rows)
+        }
+        Column::Nullable(n) => is_oversized_dict(n.column(), max_rows),
+        _ => false,
+    }
+}
+
+fn decode_for_columns(
+    blk: &DataBlock,
+    keys: &[usize],
+    ord: &[SortColumnDescription],
+) -> Option<DataBlock> {
+    let needs =
+        |off: usize| matches!(blk.get_by_offset(off), BlockEntry::Column(c) if is_for_encoded(c));
+    if !keys.iter().copied().any(needs) && !ord.iter().map(|d| d.offset).any(needs) {
+        return None;
+    }
+    let entries = blk
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(i, e)| match e {
+            BlockEntry::Column(c)
+                if is_for_encoded(c)
+                    && (keys.contains(&i) || ord.iter().any(|d| d.offset == i)) =>
+            {
+                BlockEntry::Column(c.clone().decode_owned())
+            }
+            _ => e.clone(),
+        })
+        .collect();
+    Some(DataBlock::new(entries, blk.num_rows()))
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +157,26 @@ fn compact_entries(blk: &DataBlock, entries: &mut [Winner], idxs: &mut [u32]) ->
         .enumerate()
         .map(|(r, &e)| std::mem::replace(&mut entries[e as usize].2, r as u32))
         .collect();
-    blk.take(rows.as_slice())
+    let taken = blk.take(rows.as_slice())?;
+    let nr = taken.num_rows();
+    if !taken
+        .columns()
+        .iter()
+        .any(|e| matches!(e, BlockEntry::Column(c) if is_oversized_dict(c, nr)))
+    {
+        return Ok(taken);
+    }
+    let cols = taken
+        .take_columns()
+        .into_iter()
+        .map(|e| match e {
+            BlockEntry::Column(c) if is_oversized_dict(&c, nr) => {
+                BlockEntry::Column(c.decode_owned())
+            }
+            other => other,
+        })
+        .collect();
+    Ok(DataBlock::new(cols, nr))
 }
 
 #[derive(Default)]
@@ -142,8 +224,16 @@ impl Top1HashTable {
     #[inline]
     fn memory_size(&self) -> usize {
         self.bytes
+            + self.blocks.capacity() * std::mem::size_of::<(DataBlock, usize)>()
             + self.entries.capacity() * std::mem::size_of::<Winner>()
             + self.slots.capacity() * std::mem::size_of::<u32>()
+    }
+
+    #[inline]
+    fn has_dead(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|(b, l)| *l > 0 && *l * 4 < b.num_rows() * 3)
     }
 
     fn insert(
@@ -234,6 +324,7 @@ impl Top1HashTable {
         keys: &[usize],
         ord: &[SortColumnDescription],
     ) -> Result<()> {
+        let block = decode_for_columns(&block, keys, ord).unwrap_or(block);
         let (rows, mut added) = (block.num_rows(), self.insert(&block, keys, ord));
         let live = added.len();
         if live == 0 {
@@ -297,36 +388,46 @@ impl Top1HashTable {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Top1BatchResult {
+    Unsupported,
+    KeepAll,
+    Kept(Vec<u32>),
+}
+
 pub(super) fn hash_top1_kept_indices(
     blk: &DataBlock,
     keys: &[usize],
     ord: &[SortColumnDescription],
-) -> Option<Vec<u32>> {
-    if blk.num_rows() <= 1 {
-        return None;
-    }
-    if !keys
-        .iter()
-        .all(|&o| consistent_order_type(&blk.get_by_offset(o).data_type()))
+) -> Top1BatchResult {
+    if keys.is_empty()
+        || !keys
+            .iter()
+            .all(|&o| consistent_order_type(&blk.get_by_offset(o).data_type()))
         || !ord
             .iter()
             .all(|d| consistent_order_type(&blk.get_by_offset(d.offset).data_type()))
     {
-        return None;
+        return Top1BatchResult::Unsupported;
+    }
+    if blk.num_rows() <= 1 {
+        return Top1BatchResult::KeepAll;
     }
     let ord: Vec<_> = ord
         .iter()
         .filter(|d| !keys.contains(&d.offset))
         .cloned()
         .collect();
+    let decoded = decode_for_columns(blk, keys, &ord);
+    let work = decoded.as_ref().unwrap_or(blk);
     let mut t = Top1HashTable::default();
-    t.insert(blk, keys, &ord);
-    if t.entries.len() == blk.num_rows() {
-        return None;
+    t.insert(work, keys, &ord);
+    if t.entries.len() == work.num_rows() {
+        return Top1BatchResult::KeepAll;
     }
     let mut kept: Vec<u32> = t.entries.into_iter().map(|w| w.2).collect();
     kept.sort_unstable();
-    Some(kept)
+    Top1BatchResult::Kept(kept)
 }
 
 pub(super) struct WindowPartitionTop1 {
@@ -389,6 +490,12 @@ impl WindowPartitionTop1 {
         }
     }
 
+    pub(super) fn has_in_memory_slots(&self) -> bool {
+        self.slots[self.next..]
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|t| !t.entries.is_empty()))
+    }
+
     pub(super) fn maybe_reclaim_or_spill(
         &mut self,
         buf: &mut WindowPartitionBuffer,
@@ -397,31 +504,44 @@ impl WindowPartitionTop1 {
         while buf.need_spill() {
             buf.spill(st)?;
         }
+        if !buf.check_spill() {
+            return Ok(());
+        }
+        // First reclaim dead rows across all in-memory slots regardless of per-slot `min_spill`
+        // so 256 medium slots cannot pin gigabytes of superseded rows without spilling.
+        for t in self.slots[self.next..].iter_mut().flatten() {
+            if t.has_dead() {
+                t.compact_dead()?;
+                if !buf.check_spill() {
+                    return Ok(());
+                }
+            }
+        }
         while buf.check_spill() {
             let mut best = None;
-            for (i, s) in self.slots.iter().enumerate() {
-                if let Some(t) = s {
+            let mut fallback = None;
+            for (offset, s) in self.slots[self.next..].iter().enumerate() {
+                if let Some(t) = s
+                    && !t.entries.is_empty()
+                {
+                    let i = self.next + offset;
                     let sz = t.memory_size();
                     if sz >= self.min_spill && best.is_none_or(|(_, b)| sz > b) {
                         best = Some((i, sz));
+                    } else if best.is_none() && fallback.is_none_or(|(_, b)| sz > b) {
+                        fallback = Some((i, sz));
                     }
                 }
             }
-            let Some((i, _)) = best else {
+            let Some((i, _)) = best.or(fallback) else {
                 break;
             };
-            self.slots[i].as_mut().unwrap().compact_dead()?;
-            if !buf.check_spill() {
-                break;
-            }
-            if self.slots[i].as_ref().unwrap().memory_size() >= self.min_spill {
-                let ws: Vec<_> = self.slots[i]
-                    .take()
-                    .unwrap()
-                    .into_blocks()
-                    .collect::<Result<_>>()?;
-                buf.spill_partition_blocks(i, ws, st)?;
-            }
+            let ws: Vec<_> = self.slots[i]
+                .take()
+                .unwrap()
+                .into_blocks()
+                .collect::<Result<_>>()?;
+            buf.spill_partition_blocks(i, ws, st)?;
         }
         Ok(())
     }
@@ -494,11 +614,17 @@ mod tests {
             (false, true, vec![1, 4, 6]),
         ] {
             let got = hash_top1_kept_indices(&blk, &[0, 1], &[sd(2, asc, nf), sd(3, true, false)]);
-            assert_eq!(got, Some(exp));
+            assert_eq!(got, Top1BatchResult::Kept(exp));
         }
-        assert_eq!(hash_top1_kept_indices(&blk, &[0], &[]), Some(vec![0, 3, 5]));
+        assert_eq!(
+            hash_top1_kept_indices(&blk, &[0], &[]),
+            Top1BatchResult::Kept(vec![0, 3, 5])
+        );
         let ublk = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1, 2, 3])]);
-        assert!(hash_top1_kept_indices(&ublk, &[0], &[]).is_none());
+        assert_eq!(
+            hash_top1_kept_indices(&ublk, &[0], &[]),
+            Top1BatchResult::KeepAll
+        );
         let ns = DataType::Nullable(Box::new(DataType::String));
         assert!(canonical_hash(&ns) && !canonical_hash(&DataType::Variant));
 
@@ -632,7 +758,10 @@ mod tests {
             StringType::from_data(vec!["p", "p"]),
             GeometryType::from_data(vec![pt10, pt2]),
         ]);
-        assert!(hash_top1_kept_indices(&geom_blk, &[0], &[sd(1, true, false)]).is_none());
+        assert_eq!(
+            hash_top1_kept_indices(&geom_blk, &[0], &[sd(1, true, false)]),
+            Top1BatchResult::Unsupported
+        );
 
         // Encoded inner Array column must also bypass hash_top1_kept_indices.
         let dict_inner = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn {
@@ -645,7 +774,53 @@ mod tests {
         )));
         let arr_blk =
             DataBlock::new_from_columns(vec![StringType::from_data(vec!["p", "p"]), arr_col]);
-        assert!(hash_top1_kept_indices(&arr_blk, &[0], &[sd(1, true, false)]).is_none());
+        assert_eq!(
+            hash_top1_kept_indices(&arr_blk, &[0], &[sd(1, true, false)]),
+            Top1BatchResult::Unsupported
+        );
+
+        // Cross-width Decimal comparison (Decimal64(100) vs non-strict Decimal256(1) of same DecimalSize(10, 2)).
+        let dec_size = DecimalSize::new(10, 2)?;
+        let dec64_blk = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec!["k"]),
+            Column::Decimal(DecimalColumn::Decimal64(vec![100i64].into(), dec_size)),
+        ]);
+        let dec256_blk = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec!["k"]),
+            Column::Decimal(DecimalColumn::Decimal256(
+                vec![i256::from(1)].into(),
+                dec_size,
+            )),
+        ]);
+        for (asc, expected) in [(true, i256::from(1)), (false, i256::from(100))] {
+            let mut dt = Top1HashTable::default();
+            dt.add_block(dec64_blk.clone(), &[0], &[sd(1, asc, false)])?;
+            dt.add_block(dec256_blk.clone(), &[0], &[sd(1, asc, false)])?;
+            let out: Vec<_> = dt.into_blocks().collect::<Result<_>>()?;
+            assert_eq!(out.len(), 1);
+            let got = out[0]
+                .get_by_offset(1)
+                .index(0)
+                .and_then(|s| match s {
+                    ScalarRef::Decimal(d) => Some(d.as_decimal::<i256>()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(got, expected);
+        }
+
+        // Oversized DictColumn dictionary is released upon sparse compaction.
+        let big_dict_vals: Vec<String> = (0..1024).map(|i| format!("dict_val_{i:04}")).collect();
+        let dict_col = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn {
+            keys: NarrowBuffer::U16(vec![3u16, 3, 3, 3].into()),
+            values: StringType::from_data(big_dict_vals),
+        })));
+        let dict_blk =
+            DataBlock::new_from_columns(vec![dict_col, Int64Type::from_data(vec![40, 10, 20, 30])]);
+        let mut dict_tbl = Top1HashTable::default();
+        dict_tbl.add_block(dict_blk, &[0], &[sd(1, true, false)])?;
+        assert!(!dict_tbl.blocks[0].0.get_by_offset(0).is_dict_encoded());
+        assert!(dict_tbl.bytes < 256);
 
         // Multi-slot spill & metadata memory accounting under max_memory_usage = 0:
         // single maybe_reclaim_or_spill call must drain all >= min_spill slots (even after dead-row

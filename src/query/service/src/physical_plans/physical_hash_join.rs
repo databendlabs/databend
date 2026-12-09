@@ -50,7 +50,6 @@ use tokio::sync::Barrier;
 
 use super::PhysicalPlanCast;
 use super::runtime_filter::PhysicalRuntimeFilters;
-use crate::physical_plans::AttachBroadcastRowId;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::explain::PlanStatsInfo;
@@ -289,6 +288,12 @@ impl IPhysicalPlan for HashJoin {
             && !enable_optimization
         {
             return self.build_new_join_pipeline(builder, desc);
+        }
+
+        if self.broadcast_right_sync_id.is_some() {
+            return Err(ErrorCode::Internal(
+                "Broadcast RIGHT join requires experimental new hash join pipeline",
+            ));
         }
 
         // Create the join state with optimization flags
@@ -1277,160 +1282,6 @@ impl PhysicalPlanBuilder {
     }
 }
 
-pub fn finalize_broadcast_right_joins(
-    plan: &PhysicalPlan,
-    mut next_sync_id: impl FnMut() -> u32,
-) -> Result<PhysicalPlan> {
-    let plan_is_distributed = plan.is_distributed_plan();
-    finalize_broadcast_right_fragment(plan, false, plan_is_distributed, &mut next_sync_id)
-}
-
-#[recursive::recursive]
-fn fragment_has_merge_input(plan: &PhysicalPlan) -> bool {
-    if let Some(exchange) = Exchange::from_physical_plan(plan) {
-        return exchange.kind == FragmentKind::Merge;
-    }
-    if crate::physical_plans::MaterializedCTE::check_physical_plan(plan) {
-        return false;
-    }
-    if let Some(seq) = crate::physical_plans::Sequence::from_physical_plan(plan) {
-        return fragment_has_merge_input(&seq.right);
-    }
-    plan.children().any(fragment_has_merge_input)
-}
-
-#[recursive::recursive]
-fn finalize_broadcast_right_fragment(
-    plan: &PhysicalPlan,
-    runs_on_all_executors: bool,
-    plan_is_distributed: bool,
-    next_sync_id: &mut dyn FnMut() -> u32,
-) -> Result<PhysicalPlan> {
-    if let Some(exchange) = Exchange::from_physical_plan(plan) {
-        let child_all_executors = plan_is_distributed && !fragment_has_merge_input(&exchange.input);
-        let input = finalize_broadcast_right_fragment(
-            &exchange.input,
-            child_all_executors,
-            plan_is_distributed,
-            next_sync_id,
-        )?;
-        return Ok(exchange.derive(vec![input]));
-    }
-    if let Some(cte) = crate::physical_plans::MaterializedCTE::from_physical_plan(plan) {
-        let child_all_executors = plan_is_distributed && !fragment_has_merge_input(&cte.input);
-        let input = finalize_broadcast_right_fragment(
-            &cte.input,
-            child_all_executors,
-            plan_is_distributed,
-            next_sync_id,
-        )?;
-        return Ok(cte.derive(vec![input]));
-    }
-    if let Some(seq) = crate::physical_plans::Sequence::from_physical_plan(plan) {
-        let left = finalize_broadcast_right_fragment(
-            &seq.left,
-            runs_on_all_executors,
-            plan_is_distributed,
-            next_sync_id,
-        )?;
-        let right = finalize_broadcast_right_fragment(
-            &seq.right,
-            runs_on_all_executors,
-            plan_is_distributed,
-            next_sync_id,
-        )?;
-        return Ok(seq.derive(vec![left, right]));
-    }
-    if let Some(join) = HashJoin::from_physical_plan(plan) {
-        let probe = finalize_broadcast_right_fragment(
-            &join.probe,
-            runs_on_all_executors,
-            plan_is_distributed,
-            next_sync_id,
-        )?;
-        let mut build = finalize_broadcast_right_fragment(
-            &join.build,
-            runs_on_all_executors,
-            plan_is_distributed,
-            next_sync_id,
-        )?;
-        let mut updated = join.clone();
-        updated.probe = probe;
-        if updated.broadcast_right_sync_id.is_none()
-            && matches!(
-                updated.join_type,
-                JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
-            )
-            && Exchange::from_physical_plan(&build)
-                .is_some_and(|ex| ex.kind == FragmentKind::Expansive)
-        {
-            let probe_dist = if runs_on_all_executors {
-                Distribution::Random
-            } else {
-                Distribution::Serial
-            };
-            let (sync_id, row_id_off) = configure_broadcast_right_build(
-                updated.join_type,
-                &probe_dist,
-                Some(&databend_common_sql::plans::Exchange::Broadcast),
-                &mut build,
-                next_sync_id,
-            )?;
-            updated.broadcast_right_sync_id = sync_id;
-            updated.broadcast_row_id_offset = row_id_off;
-        }
-        updated.build = build;
-        return Ok(PhysicalPlan::new(updated));
-    }
-
-    let mut children = Vec::new();
-    for child in plan.children() {
-        children.push(finalize_broadcast_right_fragment(
-            child,
-            runs_on_all_executors,
-            plan_is_distributed,
-            next_sync_id,
-        )?);
-    }
-    Ok(plan.derive(children))
-}
-
-fn configure_broadcast_right_build(
-    join_type: JoinType,
-    probe_distribution: &Distribution,
-    build_side_data_distribution: Option<&databend_common_sql::plans::Exchange>,
-    build_side: &mut PhysicalPlan,
-    next_sync_id: impl FnOnce() -> u32,
-) -> Result<(Option<u32>, Option<usize>)> {
-    if !matches!(
-        join_type,
-        JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
-    ) || !matches!(
-        build_side_data_distribution,
-        Some(databend_common_sql::plans::Exchange::Broadcast)
-    ) {
-        return Ok((None, None));
-    }
-
-    let Some(build_exchange) = Exchange::from_mut_physical_plan(build_side) else {
-        return Err(ErrorCode::Internal(
-            "broadcast right join build side must be an Exchange node",
-        ));
-    };
-    if *probe_distribution == Distribution::Serial {
-        build_exchange.kind = FragmentKind::Merge;
-        return Ok((None, None));
-    }
-
-    let orig_num_fields = build_exchange.output_schema()?.num_fields();
-    let inner = build_exchange.input.clone();
-    build_exchange.input = PhysicalPlan::new(AttachBroadcastRowId {
-        meta: PhysicalPlanMeta::new("AttachBroadcastRowId"),
-        input: inner,
-    });
-    Ok((Some(next_sync_id()), Some(orig_num_fields)))
-}
-
 #[cfg(test)]
 mod tests {
     use databend_common_expression::types::DecimalSize;
@@ -1649,154 +1500,6 @@ mod tests {
 
         let condition = JoinEquiCondition::new(integer.clone(), string.clone(), false);
         assert_eq!(condition.canonical_keys(), (&integer, &string));
-        Ok(())
-    }
-
-    #[test]
-    fn broadcast_right_join_with_serial_probe_downgrades_to_merge() -> Result<()> {
-        let mk_build = || {
-            let scan = PhysicalPlan::new(ConstantTableScan {
-                meta: PhysicalPlanMeta::new("ConstantTableScan"),
-                values: vec![],
-                num_rows: 0,
-                output_schema: DataSchemaRefExt::create(vec![DataField::new("k", int64_type())]),
-            });
-            PhysicalPlan::new(Exchange {
-                input: scan,
-                kind: FragmentKind::Expansive,
-                keys: vec![],
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("Exchange"),
-            })
-        };
-
-        for jt in [JoinType::Right, JoinType::RightAnti, JoinType::RightSemi] {
-            let mut serial_build = mk_build();
-            let (sync_id, row_id_off) = configure_broadcast_right_build(
-                jt,
-                &Distribution::Serial,
-                Some(&databend_common_sql::plans::Exchange::Broadcast),
-                &mut serial_build,
-                || 99,
-            )?;
-            assert_eq!((sync_id, row_id_off), (None, None));
-            let ex = Exchange::from_physical_plan(&serial_build).unwrap();
-            assert_eq!(ex.kind, FragmentKind::Merge);
-            assert!(!AttachBroadcastRowId::check_physical_plan(&ex.input));
-
-            let mut dist_build = mk_build();
-            let (sync_id, row_id_off) = configure_broadcast_right_build(
-                jt,
-                &Distribution::Random,
-                Some(&databend_common_sql::plans::Exchange::Broadcast),
-                &mut dist_build,
-                || 42,
-            )?;
-            assert_eq!((sync_id, row_id_off), (Some(42), Some(1)));
-            let ex = Exchange::from_physical_plan(&dist_build).unwrap();
-            assert_eq!(ex.kind, FragmentKind::Expansive);
-            assert!(AttachBroadcastRowId::check_physical_plan(&ex.input));
-        }
-
-        // Verify fragment-level finalization:
-        // 1) Root fragment (e.g. `SELECT 1 UNION ALL SELECT ... RIGHT JOIN ...`) downgrades to Merge;
-        // 2) Non-root fragment with a sibling `Exchange(Merge)` input downgrades all broadcast RIGHT*
-        //    joins in that fragment to Merge without allocating any broadcast sync ID;
-        // 3) Non-root fragment without `Merge` inputs attaches `AttachBroadcastRowId` and allocates sync ID.
-        let mk_right_join = |build_kind: FragmentKind| {
-            let probe = cross_join(BTreeSet::from([0])).probe;
-            let build_scan = PhysicalPlan::new(ConstantTableScan {
-                meta: PhysicalPlanMeta::new("ConstantTableScan"),
-                values: vec![],
-                num_rows: 0,
-                output_schema: DataSchemaRefExt::create(vec![DataField::new("k", int64_type())]),
-            });
-            let build = PhysicalPlan::new(Exchange {
-                input: build_scan,
-                kind: build_kind,
-                keys: vec![],
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("Exchange"),
-            });
-            let mut j = cross_join(BTreeSet::from([0]));
-            j.join_type = JoinType::Right;
-            j.probe = probe;
-            j.build = build;
-            PhysicalPlan::new(j)
-        };
-
-        let mut allocated = 0u32;
-        let root_join =
-            finalize_broadcast_right_joins(&mk_right_join(FragmentKind::Expansive), || {
-                let id = allocated;
-                allocated += 1;
-                id
-            })?;
-        assert_eq!(allocated, 0);
-        let rj = HashJoin::from_physical_plan(&root_join).unwrap();
-        assert_eq!(rj.broadcast_right_sync_id, None);
-        assert_eq!(
-            Exchange::from_physical_plan(&rj.build).unwrap().kind,
-            FragmentKind::Merge
-        );
-
-        // Dual join in one non-root fragment where left join already downgraded its build to Merge:
-        // sibling right join must also downgrade to Merge and allocate 0 sync IDs.
-        let mut sibling_outer = cross_join(BTreeSet::from([0]));
-        sibling_outer.join_type = JoinType::Inner;
-        sibling_outer.probe = mk_right_join(FragmentKind::Merge);
-        sibling_outer.build = mk_right_join(FragmentKind::Expansive);
-        let wrapped_merge_frag = PhysicalPlan::new(Exchange {
-            input: PhysicalPlan::new(sibling_outer),
-            kind: FragmentKind::Merge,
-            keys: vec![],
-            allow_adjust_parallelism: true,
-            ignore_exchange: false,
-            meta: PhysicalPlanMeta::new("Exchange"),
-        });
-        let finalized_merge_frag = finalize_broadcast_right_joins(&wrapped_merge_frag, || {
-            let id = allocated;
-            allocated += 1;
-            id
-        })?;
-        assert_eq!(allocated, 0);
-        let outer_ex = Exchange::from_physical_plan(&finalized_merge_frag).unwrap();
-        let outer_j = HashJoin::from_physical_plan(&outer_ex.input).unwrap();
-        let right_sibling = HashJoin::from_physical_plan(&outer_j.build).unwrap();
-        assert_eq!(right_sibling.broadcast_right_sync_id, None);
-        assert_eq!(
-            Exchange::from_physical_plan(&right_sibling.build)
-                .unwrap()
-                .kind,
-            FragmentKind::Merge
-        );
-
-        // True distributed non-root fragment without Merge inputs allocates sync ID.
-        let dist_plan = PhysicalPlan::new(Exchange {
-            input: mk_right_join(FragmentKind::Expansive),
-            kind: FragmentKind::Merge,
-            keys: vec![],
-            allow_adjust_parallelism: true,
-            ignore_exchange: false,
-            meta: PhysicalPlanMeta::new("Exchange"),
-        });
-        let finalized_dist = finalize_broadcast_right_joins(&dist_plan, || {
-            let id = allocated;
-            allocated += 1;
-            id
-        })?;
-        assert_eq!(allocated, 1);
-        let dist_ex = Exchange::from_physical_plan(&finalized_dist).unwrap();
-        let dist_j = HashJoin::from_physical_plan(&dist_ex.input).unwrap();
-        assert_eq!(dist_j.broadcast_right_sync_id, Some(0));
-        assert_eq!(dist_j.broadcast_row_id_offset, Some(1));
-        assert_eq!(
-            Exchange::from_physical_plan(&dist_j.build).unwrap().kind,
-            FragmentKind::Expansive
-        );
-
         Ok(())
     }
 }

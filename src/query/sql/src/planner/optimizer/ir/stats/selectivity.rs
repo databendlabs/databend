@@ -122,7 +122,7 @@ impl FilterAndStrategy {
                         b *= s.powf(e);
                         e *= 0.5;
                     }
-                    return b.clamp(prod, sels[0]);
+                    return b.min(1e-4).clamp(prod, sels[0]);
                 }
                 prod
             }
@@ -1600,7 +1600,10 @@ mod tests {
     fn test_multi_range_backoff_and_proven_empty() -> Result<()> {
         let s = |i| ColumnSet::from([Symbol::new(i)]);
         let bo = FilterAndStrategy::Independent.combine(&[(1e-3, s(0)), (1e-3, s(1))]);
-        assert!(bo > 1e-6 && bo <= 1e-3);
+        assert!(bo > 1e-6 && bo <= 1e-4);
+        let above = FilterAndStrategy::Independent.combine(&[(0.01, s(0)), (0.01001, s(1))]);
+        let below = FilterAndStrategy::Independent.combine(&[(0.00999, s(0)), (0.01, s(1))]);
+        assert!(below <= above);
         let col = |s, ty| {
             let (sym, bt, v) = (Symbol::new(s), Box::new(ty), Visibility::Visible);
             let column = ColumnBindingBuilder::new("c".into(), sym, bt, v).build();

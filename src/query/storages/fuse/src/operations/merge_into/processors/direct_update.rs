@@ -111,7 +111,7 @@ pub(super) fn cast_blk(f: &FunctionContext, t: &DataSchemaRef, b: DataBlock) -> 
         .iter()
         .zip(&t.fields)
         .all(|(c, f)| &c.data_type() == f.data_type());
-    if b.is_empty() || ok {
+    if ok {
         return Ok(b);
     }
     let ev = Evaluator::new(&b, f, &BUILTIN_FUNCTIONS);

@@ -15,9 +15,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_catalog::runtime_filter_info::ExactRuntimeFilterTarget;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterBloom;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
-use databend_common_catalog::runtime_filter_info::RuntimeFilterExact;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
 use databend_common_catalog::sbbf::Sbbf;
@@ -51,12 +51,6 @@ const RUNTIME_BLOOM_FILTER_FPP: f64 = 0.01;
 ///
 /// Each runtime filter (identified by packet.id) is built once and then applied to multiple scans.
 /// The probe_targets in RuntimeFilterDesc specify all (probe_key, scan_id) pairs where this filter should be applied.
-#[derive(Clone)]
-pub struct ExactRuntimeFilterTarget {
-    pub anchor_filter_id: usize,
-    pub exact: RuntimeFilterExact,
-}
-
 pub async fn build_runtime_filter_infos(
     p: JoinRuntimeFilterPacket,
     d: HashMap<usize, &RuntimeFilterDesc>,
@@ -81,18 +75,25 @@ pub async fn build_runtime_filter_infos_with_exact(
             .get(&t.anchor_filter_id)
             .is_some_and(|d| should_enable_runtime_filter(d, total_build_rows, sel))
     });
-    let cov = |ex: &HashMap<usize, ExactRuntimeFilterTarget>, sid, id| {
-        ex.get(&sid)
-            .is_some_and(|t| t.exact.covered_filter_ids.contains(&id))
+    let single_cov = |ex: &HashMap<usize, ExactRuntimeFilterTarget>,
+                      sid: usize,
+                      id: usize,
+                      pk: &Expr<String>| {
+        ex.get(&sid).is_some_and(|t| {
+            t.exact.covered_filter_ids.as_slice() == [id]
+                && t.exact.probe_exprs.len() == 1
+                && &t.exact.probe_exprs[0] == pk
+        })
     };
     for packet in packet.packets.into_iter().flat_map(|p| p.into_values()) {
         let desc = descs[&packet.id];
-        let all_cov = !desc.probe_targets.is_empty()
+        let all_single_cov = !desc.probe_targets.is_empty()
             && desc
                 .probe_targets
                 .iter()
-                .all(|(_, s)| cov(&exacts, *s, desc.id));
-        let bloom_enabled = !all_cov && should_enable_runtime_filter(desc, total_build_rows, sel);
+                .all(|(pk, s)| single_cov(&exacts, *s, desc.id, pk));
+        let bloom_enabled =
+            !all_single_cov && should_enable_runtime_filter(desc, total_build_rows, sel);
         // The bloom filter depends only on the build side, so all probe targets
         // of this packet share one immutable filter.
         let bloom = match packet.bloom {
@@ -122,7 +123,7 @@ pub async fn build_runtime_filter_infos_with_exact(
             } else {
                 None
             };
-            let bloom = (!cov(&exacts, *scan_id, desc.id))
+            let bloom = (!single_cov(&exacts, *scan_id, desc.id, probe_key))
                 .then(|| bloom.clone())
                 .flatten();
             let exact = exacts

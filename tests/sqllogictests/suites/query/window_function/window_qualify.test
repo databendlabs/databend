@@ -57,6 +57,48 @@ SELECT i, p, o, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS row_num FROM qt
 3 B 1 1
 4 B 2 2
 
+# Multi-block Top-1 ROW_NUMBER() across Decimal, Nullable, String, and complex Array fallback
+statement ok
+CREATE TABLE qt_top1_types (
+    pk VARCHAR,
+    dec_v DECIMAL(10, 2) NULL,
+    ts_v BIGINT,
+    tags ARRAY(VARCHAR),
+    payload VARCHAR
+)
+
+statement ok
+INSERT INTO qt_top1_types VALUES
+    ('k1', 100.50, 20, ['z'], 'old_k1'),
+    ('k2', NULL, 10, ['b', 'a'], 'null_k2'),
+    ('k3', 5.25, 30, ['m'], 'only_k3')
+
+statement ok
+INSERT INTO qt_top1_types VALUES
+    ('k1', 1.25, 15, ['a'], 'best_k1'),
+    ('k2', 9.99, 5, ['a'], 'non_null_k2')
+
+query TTR rowsort
+SELECT pk, payload, dec_v
+FROM qt_top1_types
+QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY dec_v ASC NULLS LAST, ts_v ASC) = 1
+----
+k1 best_k1 1.25
+k2 non_null_k2 9.99
+k3 only_k3 5.25
+
+query TT rowsort
+SELECT pk, payload
+FROM qt_top1_types
+QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY tags ASC) = 1
+----
+k1 best_k1
+k2 non_null_k2
+k3 only_k3
+
+statement ok
+DROP TABLE qt_top1_types
+
 statement ok
 USE default
 

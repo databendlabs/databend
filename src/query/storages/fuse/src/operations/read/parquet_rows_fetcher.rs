@@ -128,9 +128,11 @@ pub(super) struct ParquetRowsFetcher {
     reader: Arc<BlockReader>,
     // Per-lane cap on concurrent S3 block/metadata requests (`max(max_threads, max_storage_io_requests)`).
     max_io_requests: usize,
+    // Query-wide cap on total in-flight raw + decoding blocks across all lanes.
+    in_flight_semaphore: Arc<Semaphore>,
     // Query-wide cap on concurrent S3 reads; permits are dropped before CPU decode.
     io_semaphore: Arc<Semaphore>,
-    // Cross-lane cap on concurrent in-RAM Parquet block decodes (`2 * max_threads`).
+    // Cross-lane cap on concurrent in-RAM Parquet block decodes (`max_threads`).
     decode_semaphore: Arc<Semaphore>,
 
     segment_cache: SegmentCache,
@@ -285,6 +287,7 @@ impl ParquetRowsFetcher {
         reader: Arc<BlockReader>,
         settings: ReadSettings,
         max_io_requests: usize,
+        in_flight_semaphore: Arc<Semaphore>,
         io_semaphore: Arc<Semaphore>,
         decode_semaphore: Arc<Semaphore>,
     ) -> Self {
@@ -302,6 +305,7 @@ impl ParquetRowsFetcher {
             reader,
             settings,
             max_io_requests: max_io_requests.max(1),
+            in_flight_semaphore,
             io_semaphore,
             decode_semaphore,
             segment_cache,
@@ -347,28 +351,26 @@ impl ParquetRowsFetcher {
         {
             let settings = self.settings;
             let reader = self.reader.clone();
+            let in_flight_semaphore = self.in_flight_semaphore.clone();
             let io_semaphore = self.io_semaphore.clone();
             let decode_semaphore = self.decode_semaphore.clone();
             async move {
-                // Drop I/O permit before CPU Parquet decode, then bound concurrent in-RAM
-                // decoded blocks via the shared cross-lane `decode_semaphore`.
-                let io_permit = io_semaphore
-                    .acquire_owned()
-                    .await
-                    .expect("row-fetch io semaphore never closed");
-                let chunk = reader
-                    .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
-                    .await?;
-                drop(io_permit);
-
-                let _decode_permit = decode_semaphore
-                    .acquire_owned()
-                    .await
-                    .expect("row-fetch decode semaphore never closed");
-                let block = Self::build_block(&reader, &metadata, chunk)?;
-                check_take_indices(&block, &take_indices, &metadata.location)?;
-
-                Ok((final_index, block.take(take_indices.as_slice())?))
+                run_staged_fetch_step(
+                    in_flight_semaphore,
+                    io_semaphore,
+                    decode_semaphore,
+                    async {
+                        reader
+                            .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
+                            .await
+                    },
+                    |chunk| {
+                        let block = Self::build_block(&reader, &metadata, chunk)?;
+                        check_take_indices(&block, &take_indices, &metadata.location)?;
+                        Ok((final_index, block.take(take_indices.as_slice())?))
+                    },
+                )
+                .await
             }
         }
     }
@@ -429,6 +431,35 @@ impl ParquetRowsFetcher {
 
 /// A block that a row id points to holds at least that row. The row size estimate of
 /// [`ParquetRowsFetcher::build_metadata`] divides by the row count of the block.
+async fn run_staged_fetch_step<Chunk, Out, ReadFut, DecodeFn>(
+    in_flight_semaphore: Arc<Semaphore>,
+    io_semaphore: Arc<Semaphore>,
+    decode_semaphore: Arc<Semaphore>,
+    read_fut: ReadFut,
+    decode_fn: DecodeFn,
+) -> Result<Out>
+where
+    ReadFut: Future<Output = Result<Chunk>>,
+    DecodeFn: FnOnce(Chunk) -> Result<Out>,
+{
+    let _in_flight_permit = in_flight_semaphore
+        .acquire_owned()
+        .await
+        .expect("row-fetch in-flight semaphore never closed");
+    let io_permit = io_semaphore
+        .acquire_owned()
+        .await
+        .expect("row-fetch io semaphore never closed");
+    let chunk = read_fut.await?;
+    drop(io_permit);
+
+    let _decode_permit = decode_semaphore
+        .acquire_owned()
+        .await
+        .expect("row-fetch decode semaphore never closed");
+    decode_fn(chunk)
+}
+
 fn check_block_row_count(block_meta: &BlockMeta) -> Result<()> {
     if block_meta.row_count == 0 {
         return Err(ErrorCode::Internal(format!(
@@ -591,39 +622,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decode_semaphore_caps_concurrent_decodes_below_io_concurrency() {
+    async fn staged_fetch_step_caps_in_flight_chunks_and_decodes() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
 
-        let io_sem = Arc::new(Semaphore::new(16));
-        let decode_cap = 3usize;
+        let in_flight_cap = 6usize;
+        let io_cap = 4usize;
+        let decode_cap = 2usize;
+        let in_flight_sem = Arc::new(Semaphore::new(in_flight_cap));
+        let io_sem = Arc::new(Semaphore::new(io_cap));
         let decode_sem = Arc::new(Semaphore::new(decode_cap));
+
+        let resident_chunks = Arc::new(AtomicUsize::new(0));
+        let max_resident = Arc::new(AtomicUsize::new(0));
         let active_decodes = Arc::new(AtomicUsize::new(0));
         let max_decodes = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::new();
 
-        for _ in 0..24 {
+        struct TrackedChunk(Arc<AtomicUsize>);
+        impl Drop for TrackedChunk {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut handles = Vec::new();
+        for i in 0..32usize {
+            let in_flight_sem = in_flight_sem.clone();
             let io_sem = io_sem.clone();
             let decode_sem = decode_sem.clone();
+            let resident_chunks = resident_chunks.clone();
+            let max_resident = max_resident.clone();
             let active_decodes = active_decodes.clone();
             let max_decodes = max_decodes.clone();
             handles.push(spawn(async move {
-                let io_permit = io_sem.acquire_owned().await.unwrap();
-                tokio::task::yield_now().await;
-                drop(io_permit);
-
-                let _decode_permit = decode_sem.acquire_owned().await.unwrap();
-                let cur = active_decodes.fetch_add(1, Ordering::SeqCst) + 1;
-                max_decodes.fetch_max(cur, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                active_decodes.fetch_sub(1, Ordering::SeqCst);
+                run_staged_fetch_step(
+                    in_flight_sem,
+                    io_sem,
+                    decode_sem,
+                    async {
+                        tokio::task::yield_now().await;
+                        let cur = resident_chunks.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_resident.fetch_max(cur, Ordering::SeqCst);
+                        Ok((i, TrackedChunk(resident_chunks)))
+                    },
+                    |(idx, chunk)| {
+                        let cur = active_decodes.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_decodes.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        active_decodes.fetch_sub(1, Ordering::SeqCst);
+                        drop(chunk);
+                        Ok(idx)
+                    },
+                )
+                .await
+                .unwrap()
             }));
         }
 
-        for h in handles {
-            h.await.unwrap();
+        for (i, h) in handles.into_iter().enumerate() {
+            assert_eq!(h.await.unwrap(), i);
         }
+        assert!(max_resident.load(Ordering::SeqCst) <= in_flight_cap);
         assert!(max_decodes.load(Ordering::SeqCst) <= decode_cap);
+        assert_eq!(resident_chunks.load(Ordering::SeqCst), 0);
+        assert_eq!(in_flight_sem.available_permits(), in_flight_cap);
+        assert_eq!(io_sem.available_permits(), io_cap);
         assert_eq!(decode_sem.available_permits(), decode_cap);
     }
 }

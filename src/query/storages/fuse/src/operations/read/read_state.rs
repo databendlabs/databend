@@ -84,24 +84,14 @@ pub struct BloomRuntimeFilterRef {
     pub sample_rows: u64,
 }
 
-fn exact_covered_ids(rfs: &[RuntimeFilterEntry], ok: &impl Fn(&str) -> bool) -> HashSet<usize> {
-    let mut out = HashSet::new();
-    for e in rfs {
-        if let Some(x) = &e.exact
-            && !x.probe_exprs.is_empty()
-            && x.probe_exprs
-                .iter()
-                .all(|p| p.column_refs().keys().all(|n| ok(n)))
-        {
-            out.extend(x.covered_filter_ids.iter().copied());
-        }
-    }
-    out
-}
-
-fn project_rf(e: &RuntimeFilterEntry, sc: &DataSchema) -> Option<BloomRuntimeFilterRef> {
+fn project_rf(
+    e: &RuntimeFilterEntry,
+    use_exact: bool,
+    sc: &DataSchema,
+) -> Option<BloomRuntimeFilterRef> {
     let pj = |p: &Expr<String>| p.clone().project_column_ref(|n| sc.index_of(n)).ok();
-    let kind = if let Some(x) = &e.exact {
+    let kind = if use_exact {
+        let x = e.exact.as_ref()?;
         let probe_exprs = x.probe_exprs.iter().map(pj).collect::<Option<_>>()?;
         RuntimeFilterPredicateRef::Exact {
             probe_exprs,
@@ -425,29 +415,41 @@ impl ReadState {
                     || runtime_filter_column_is_read(&block_reader, n))
         };
         let all_rf = ctx.get_runtime_filters(scan_id);
-        let cov = exact_covered_ids(&all_rf, &ok);
+        let exact_usable = |e: &RuntimeFilterEntry| {
+            e.exact.as_ref().is_some_and(|x| {
+                !x.probe_exprs.is_empty()
+                    && x.probe_exprs
+                        .iter()
+                        .all(|p| p.column_refs().keys().all(|n| ok(n)))
+            })
+        };
+        let mut active_exact_cov = std::collections::HashSet::new();
+        for e in &all_rf {
+            if exact_usable(e)
+                && let Some(x) = &e.exact
+            {
+                active_exact_cov.extend(x.covered_filter_ids.iter().copied());
+            }
+        }
         let (mut runtime_filter_entries, mut runtime_filter_column_names) = (vec![], vec![]);
         for e in all_rf {
-            let ps = e
-                .exact
-                .as_ref()
-                .map_or(std::slice::from_ref(&e.probe_expr), |x| {
-                    x.probe_exprs.as_slice()
-                });
-            let use_e = if e.exact.is_some() {
-                !ps.is_empty()
+            let use_exact = exact_usable(&e);
+            let ps = if use_exact {
+                e.exact.as_ref().unwrap().probe_exprs.as_slice()
+            } else if !active_exact_cov.contains(&e.id)
+                && e.bloom.is_some()
+                && e.probe_expr.column_refs().keys().all(|n| ok(n))
+            {
+                std::slice::from_ref(&e.probe_expr)
             } else {
-                !cov.contains(&e.id) && e.bloom.is_some()
-            };
-            if !use_e || !ps.iter().all(|p| p.column_refs().keys().all(|n| ok(n))) {
                 continue;
-            }
+            };
             for n in ps.iter().flat_map(|p| p.column_refs().into_keys()) {
                 if !runtime_filter_column_names.contains(&n) {
                     runtime_filter_column_names.push(n);
                 }
             }
-            runtime_filter_entries.push(e);
+            runtime_filter_entries.push((e, use_exact));
         }
         let runtime_filter_column_names: Vec<_> = runtime_filter_column_names.iter().collect();
         // The columns read only for their lengths: those the plan above the scan reads so, and the
@@ -559,7 +561,7 @@ impl ReadState {
 
         let runtime_filters: Vec<_> = runtime_filter_entries
             .iter()
-            .filter_map(|e| project_rf(e, &prewhere_schema))
+            .filter_map(|(e, use_exact)| project_rf(e, *use_exact, &prewhere_schema))
             .collect();
 
         let prewhere_filter = match late_filter {

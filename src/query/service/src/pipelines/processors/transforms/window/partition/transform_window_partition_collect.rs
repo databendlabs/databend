@@ -173,7 +173,10 @@ impl<S: DataProcessorStrategy> Processor for TransformWindowPartitionCollect<S> 
                 Ok(Event::NeedData)
             }
             Step::Output => {
-                if self.buffer.need_spill() {
+                if self.buffer.need_spill()
+                    || (self.top1.as_ref().is_some_and(|t| t.has_in_memory_slots())
+                        && self.buffer.check_spill())
+                {
                     return Ok(Event::Sync);
                 }
 
@@ -215,6 +218,13 @@ impl<S: DataProcessorStrategy> Processor for TransformWindowPartitionCollect<S> 
                 Ok(())
             }
             Step::Output => {
+                if let Some(top1) = &mut self.top1
+                    && (self.buffer.need_spill()
+                        || (top1.has_in_memory_slots() && self.buffer.check_spill()))
+                {
+                    top1.maybe_reclaim_or_spill(&mut self.buffer, &self.strategy)?;
+                    return Ok(());
+                }
                 if self.buffer.need_spill() {
                     self.buffer.spill(&self.strategy)?;
                     return Ok(());

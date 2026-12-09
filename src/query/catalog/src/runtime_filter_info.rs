@@ -462,8 +462,14 @@ pub trait ExactKeyFilter: Send + Sync {
 #[derive(Clone)]
 pub struct RuntimeFilterExact {
     pub probe_exprs: Vec<Expr<String>>,
-    pub filter: Arc<dyn ExactKeyFilter>,
     pub covered_filter_ids: Vec<usize>,
+    pub filter: Arc<dyn ExactKeyFilter>,
+}
+
+#[derive(Clone)]
+pub struct ExactRuntimeFilterTarget {
+    pub anchor_filter_id: usize,
+    pub exact: RuntimeFilterExact,
 }
 
 #[derive(Clone)]

@@ -102,7 +102,18 @@ impl ExecutorWorkerContext {
 
     #[inline]
     pub(crate) fn should_yield_for_async(&self) -> bool {
-        self.sync_chain_nanos >= SYNC_CHAIN_YIELD_NANOS && self.should_prefer_async()
+        self.sync_chain_nanos >= SYNC_CHAIN_YIELD_NANOS
+    }
+
+    #[inline]
+    pub(crate) fn on_global_task_popped(&mut self, task: &ExecutorTask) {
+        match task {
+            ExecutorTask::Sync(_) => self.consecutive_async_tasks = 0,
+            ExecutorTask::AsyncCompleted(_) => {
+                self.consecutive_async_tasks = self.consecutive_async_tasks.saturating_add(1);
+            }
+            ExecutorTask::None => {}
+        }
     }
 
     /// Initialize hardware performance counters for this worker thread.
@@ -146,17 +157,13 @@ impl ExecutorWorkerContext {
                 ExecutorTask::None => Err(Box::new(NodeErrorType::LocalError(
                     ErrorCode::Internal("Execute none task."),
                 ))),
-                ExecutorTask::Sync(processor) => {
-                    self.consecutive_async_tasks = 0;
-                    self.execute_sync_task(processor)
-                        .map_err(|cause| Box::new(NodeErrorType::SyncProcessError(cause)))
-                }
-                ExecutorTask::AsyncCompleted(task) => {
-                    self.consecutive_async_tasks = self.consecutive_async_tasks.saturating_add(1);
-                    task.res
-                        .map(|()| (task.id, task.graph))
-                        .map_err(|cause| Box::new(NodeErrorType::AsyncProcessError(cause)))
-                }
+                ExecutorTask::Sync(processor) => self
+                    .execute_sync_task(processor)
+                    .map_err(|cause| Box::new(NodeErrorType::SyncProcessError(cause))),
+                ExecutorTask::AsyncCompleted(task) => task
+                    .res
+                    .map(|()| (task.id, task.graph))
+                    .map_err(|cause| Box::new(NodeErrorType::AsyncProcessError(cause))),
             }
         }
     }

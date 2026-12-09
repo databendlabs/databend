@@ -369,21 +369,17 @@ impl BlockBuilder {
 pub struct BlockWriter;
 
 impl BlockWriter {
-    pub async fn write_down(
-        dal: &Operator,
-        serialized: BlockSerialization,
-    ) -> Result<ExtendedBlockMeta> {
-        let block_meta = serialized.block_meta;
-        let column_hlls = serialized.column_hlls;
-        let column_top_n = serialized.column_top_n;
-        let block_location = block_meta.location.0.clone();
-
+    fn build_extended_block_meta(
+        block_meta: BlockMeta,
+        column_hlls: Option<BlockHLLState>,
+        column_top_n: Option<BlockTopN>,
+        virtual_column_state: Option<&VirtualColumnState>,
+        path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
+    ) -> ExtendedBlockMeta {
         let draft_virtual_block_meta = match (
-            serialized
-                .virtual_column_state
-                .as_ref()
+            virtual_column_state
                 .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone()),
-            serialized.path_statistics.clone(),
+            path_statistics,
         ) {
             (None, None) => None,
             (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
@@ -391,12 +387,26 @@ impl BlockWriter {
                 path_statistics,
             }),
         };
-        let extended_block_meta = ExtendedBlockMeta {
+        ExtendedBlockMeta {
             block_meta,
             draft_virtual_block_meta,
             column_hlls,
             column_top_n,
-        };
+        }
+    }
+
+    pub async fn write_down(
+        dal: &Operator,
+        serialized: BlockSerialization,
+    ) -> Result<ExtendedBlockMeta> {
+        let block_location = serialized.block_meta.location.0.clone();
+        let extended_block_meta = Self::build_extended_block_meta(
+            serialized.block_meta,
+            serialized.column_hlls,
+            serialized.column_top_n,
+            serialized.virtual_column_state.as_ref(),
+            serialized.path_statistics,
+        );
 
         Self::write_down_data_block(dal, serialized.block_raw_data, &block_location).await?;
         Self::write_down_block_indexes(dal, serialized.block_indexes).await?;
@@ -411,30 +421,14 @@ impl BlockWriter {
         dal: &Operator,
         serialized: BlockSerialization,
     ) -> Result<ExtendedBlockMeta> {
-        let block_meta = serialized.block_meta;
-        let column_hlls = serialized.column_hlls;
-        let column_top_n = serialized.column_top_n;
-        let block_location = block_meta.location.0.clone();
-
-        let draft_virtual_block_meta = match (
-            serialized
-                .virtual_column_state
-                .as_ref()
-                .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone()),
-            serialized.path_statistics.clone(),
-        ) {
-            (None, None) => None,
-            (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
-                virtual_columns,
-                path_statistics,
-            }),
-        };
-        let extended_block_meta = ExtendedBlockMeta {
-            block_meta,
-            draft_virtual_block_meta,
-            column_hlls,
-            column_top_n,
-        };
+        let block_location = serialized.block_meta.location.0.clone();
+        let extended_block_meta = Self::build_extended_block_meta(
+            serialized.block_meta,
+            serialized.column_hlls,
+            serialized.column_top_n,
+            serialized.virtual_column_state.as_ref(),
+            serialized.path_statistics,
+        );
 
         tokio::try_join!(
             Self::write_down_data_block(dal, serialized.block_raw_data, &block_location),

@@ -25,6 +25,7 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 
+use super::window_partition_top1::Top1BatchResult;
 use super::window_partition_top1::hash_top1_kept_indices;
 use crate::physical_plans::WindowPartitionTopNFunc;
 
@@ -175,6 +176,13 @@ impl PartitionTopN {
     /// Keeps the rows of `block` returned by `top_n_rows`, and returns
     /// `block` itself when it keeps all of them.
     fn truncate(&self, block: DataBlock) -> Result<DataBlock> {
+        if let Some(order_by) = self.row_number_top1_order_by() {
+            match hash_top1_kept_indices(&block, &self.partition_indices, order_by) {
+                Top1BatchResult::KeepAll => return Ok(block),
+                Top1BatchResult::Kept(rows) => return block.take(rows.as_slice()),
+                Top1BatchResult::Unsupported => {}
+            }
+        }
         let rows = self.top_n_rows(&block);
         if rows.len() == block.num_rows() {
             return Ok(block);
@@ -196,8 +204,11 @@ impl PartitionTopN {
     /// ranks within `top`.
     fn top_n_rows(&self, block: &DataBlock) -> Vec<u32> {
         if let Some(order_by) = self.row_number_top1_order_by() {
-            return hash_top1_kept_indices(block, &self.partition_indices, order_by)
-                .unwrap_or_else(|| (0..block.num_rows() as u32).collect());
+            match hash_top1_kept_indices(block, &self.partition_indices, order_by) {
+                Top1BatchResult::KeepAll => return (0..block.num_rows() as u32).collect(),
+                Top1BatchResult::Kept(rows) => return rows,
+                Top1BatchResult::Unsupported => {}
+            }
         }
         let rows = block.num_rows();
         let mut sort_compare = SortCompare::with_force_equality(self.sort_desc.to_vec(), rows);
@@ -529,6 +540,38 @@ mod tests {
         // Each row may be the first of its window partition, so both are kept.
         let rows = top_n_rows(vec![1], 1, WindowPartitionTopNFunc::RowNumber, &data);
         assert_eq!(rows, vec![0, 1]);
+
+        // Complex types rejected by hash_top1_kept_indices fall back to SortCompare pre-dedup.
+        let arr_col = databend_common_expression::Column::Array(Box::new(
+            databend_common_expression::types::array::ArrayColumn::new(
+                StringType::from_data(vec!["z", "a"]),
+                vec![0u64, 1, 2].into(),
+            ),
+        ));
+        let complex = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec!["same_p", "same_p"]),
+            arr_col,
+        ]);
+        let sort_desc = vec![
+            SortColumnDescription {
+                offset: 0,
+                asc: true,
+                nulls_first: false,
+            },
+            SortColumnDescription {
+                offset: 0,
+                asc: true,
+                nulls_first: false,
+            },
+            SortColumnDescription {
+                offset: 1,
+                asc: true,
+                nulls_first: false,
+            },
+        ];
+        let top_n = PartitionTopN::new(vec![0], sort_desc, 1, WindowPartitionTopNFunc::RowNumber);
+        let truncated = top_n.truncate(complex)?;
+        assert_eq!(truncated.num_rows(), 1);
         Ok(())
     }
 }
