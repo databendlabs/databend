@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -41,15 +41,19 @@ use databend_common_meta_app::schema::SourceTableMVIdent;
 use databend_common_meta_app::schema::TableCloneBinding;
 use databend_common_meta_app::schema::TableCloneByGroupIdent;
 use databend_common_meta_app::schema::TableId;
+use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::storage::StorageParams;
+use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_store::MetaStore;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::FuseTable;
 use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::do_vacuum_drop_table;
+use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::fallback_storage_params;
+use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::remove_dir_with_fallback;
 use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::vacuum_drop_tables_by_table_info;
 use databend_enterprise_query::storages::fuse::operations::vacuum_temporary_files::do_vacuum_temporary_files;
 use databend_enterprise_query::storages::fuse::vacuum_drop_tables;
@@ -64,6 +68,7 @@ use databend_query::test_kits::*;
 use databend_storages_common_io::Files;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_SEGMENT_FORMAT;
+use databend_storages_common_table_meta::table::OPT_KEY_STORAGE_PREFIX;
 use databend_storages_common_table_meta::table::OPT_KEY_TABLE_COMPRESSION;
 use opendal::EntryMode;
 use opendal::ErrorKind;
@@ -118,7 +123,6 @@ async fn test_fuse_do_vacuum_drop_tables() -> anyhow::Result<()> {
             threads_nums,
             vec![table.get_table_info().clone()],
             HashSet::new(),
-            HashMap::new(),
         )
         .await?;
 
@@ -184,24 +188,14 @@ async fn test_vacuum_drop_clone_group_reclaims_only_authorized_leaf() -> anyhow:
         OPT_KEY_CLONE_GROUP_ID.to_string(),
         "not-a-table-id".to_string(),
     );
-    let failed = vacuum_drop_tables(
-        1,
-        vec![malformed_info],
-        HashSet::from([source.get_id()]),
-        HashMap::new(),
-    )
-    .await?;
+    let failed =
+        vacuum_drop_tables(1, vec![malformed_info], HashSet::from([source.get_id()])).await?;
     assert_eq!(failed, HashSet::from([source.get_id()]));
     source_fuse.get_operator_ref().stat(&source_marker).await?;
 
     // An ancestor is deferred unless the coordinator proves it has no existing clone child.
-    let failed = vacuum_drop_tables(
-        1,
-        vec![source.get_table_info().clone()],
-        HashSet::new(),
-        HashMap::new(),
-    )
-    .await?;
+    let failed =
+        vacuum_drop_tables(1, vec![source.get_table_info().clone()], HashSet::new()).await?;
     assert_eq!(failed, HashSet::from([source.get_id()]));
     source_fuse.get_operator_ref().stat(&source_marker).await?;
     clone_fuse.get_operator_ref().stat(&clone_marker).await?;
@@ -211,7 +205,6 @@ async fn test_vacuum_drop_clone_group_reclaims_only_authorized_leaf() -> anyhow:
         1,
         vec![clone.get_table_info().clone()],
         HashSet::from([clone.get_id()]),
-        HashMap::new(),
     )
     .await?;
     assert!(failed.is_empty());
@@ -691,7 +684,7 @@ async fn test_fuse_do_vacuum_drop_table_deletion_error() -> anyhow::Result<()> {
     let faulty_accessor = std::sync::Arc::new(AccessorFaultyDeletion::with_delete_fault());
     let operator = OperatorBuilder::new(faulty_accessor.clone()).finish();
 
-    let tables = vec![(table_info, operator, None)];
+    let tables = vec![(table_info, operator)];
     let failed_tables = do_vacuum_drop_table(tables).await?;
     assert!(!failed_tables.is_empty());
     // verify that accessor.delete() was called
@@ -715,7 +708,7 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
         let faulty_accessor = std::sync::Arc::new(AccessorFaultyDeletion::with_delete_fault());
         let operator = OperatorBuilder::new(faulty_accessor.clone()).finish();
 
-        let table = (table_info.clone(), operator, None);
+        let table = (table_info.clone(), operator);
 
         // with one table and one thread, `vacuum_drop_tables_by_table_info` will NOT run in parallel
         let tables = vec![table];
@@ -733,7 +726,7 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
         let faulty_accessor = std::sync::Arc::new(AccessorFaultyDeletion::with_delete_fault());
         let operator = OperatorBuilder::new(faulty_accessor.clone()).finish();
 
-        let table = (table_info, operator, None);
+        let table = (table_info, operator);
         // with 2 tables and 2 threads, `vacuum_drop_tables_by_table_info` will run in parallel (one table per thread)
         let tables = vec![table.clone(), table];
         let num_threads = 2;
@@ -748,69 +741,143 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fuse_do_vacuum_drop_table_retry_with_fallback_operator() -> anyhow::Result<()> {
-    let mut table_info = TableInfo::default();
-    table_info
-        .meta
-        .options
-        .insert(OPT_KEY_DATABASE_ID.to_owned(), "1".to_owned());
-    table_info.desc = "`default`.`t`".to_string();
+async fn test_fuse_remove_dir_with_fallback() -> anyhow::Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
     use test_accessor::AccessorFaultyDeletion;
 
+    let table_info = TableInfo::default();
+    let dir = "1/2/";
+    let file = "1/2/_b/a.parquet";
     let memory = || -> anyhow::Result<opendal::Operator> {
         Ok(opendal::Operator::new(opendal::services::Memory::default())?.finish())
     };
+    let faulty = |kind| {
+        let accessor = Arc::new(AccessorFaultyDeletion::with_delete_fault_kind(kind));
+        (OperatorBuilder::new(accessor.clone()).finish(), accessor)
+    };
+
+    // The first attempt succeeds: no fallback lookup.
+    let called = AtomicBool::new(false);
+    let operator = memory()?;
+    operator.write(file, vec![1u8]).await?;
+    remove_dir_with_fallback(&table_info, dir, operator.clone(), || async {
+        called.store(true, Ordering::Release);
+        Ok(None)
+    })
+    .await?;
+    assert!(!called.load(Ordering::Acquire));
+    assert!(!operator.exists(file).await?);
 
     // PermissionDenied: retried with the fallback operator, which succeeds.
-    {
-        let denied = Arc::new(AccessorFaultyDeletion::with_delete_fault_kind(
-            ErrorKind::PermissionDenied,
-        ));
-        let operator = OperatorBuilder::new(denied.clone()).finish();
-        let fallback = memory()?;
-        fallback.write("1/0/_b/a.parquet", vec![1u8]).await?;
-        let failed =
-            do_vacuum_drop_table(vec![(table_info.clone(), operator, Some(fallback.clone()))])
-                .await?;
-        assert!(denied.hit_delete_operation());
-        assert!(failed.is_empty());
-        assert!(!fallback.exists("1/0/_b/a.parquet").await?);
-    }
+    let (operator, denied) = faulty(ErrorKind::PermissionDenied);
+    let fallback = memory()?;
+    fallback.write(file, vec![1u8]).await?;
+    remove_dir_with_fallback(&table_info, dir, operator, || async {
+        Ok(Some(fallback.clone()))
+    })
+    .await?;
+    assert!(denied.hit_delete_operation());
+    assert!(!fallback.exists(file).await?);
 
-    // PermissionDenied: the fallback operator fails too, so the table stays failed.
-    {
-        let denied = Arc::new(AccessorFaultyDeletion::with_delete_fault_kind(
-            ErrorKind::PermissionDenied,
-        ));
-        let fallback = Arc::new(AccessorFaultyDeletion::with_delete_fault_kind(
-            ErrorKind::PermissionDenied,
-        ));
-        let failed = do_vacuum_drop_table(vec![(
-            table_info.clone(),
-            OperatorBuilder::new(denied.clone()).finish(),
-            Some(OperatorBuilder::new(fallback.clone()).finish()),
-        )])
-        .await?;
-        assert!(fallback.hit_delete_operation());
-        assert_eq!(failed, HashSet::from([table_info.ident.table_id]));
-    }
+    // PermissionDenied, and the fallback operator is denied too.
+    let (operator, _) = faulty(ErrorKind::PermissionDenied);
+    let (fallback, fallback_accessor) = faulty(ErrorKind::PermissionDenied);
+    let res =
+        remove_dir_with_fallback(&table_info, dir, operator, || async { Ok(Some(fallback)) }).await;
+    assert!(res.is_err());
+    assert!(fallback_accessor.hit_delete_operation());
 
-    // Other errors are not retried with the fallback operator.
-    {
-        let faulty = Arc::new(AccessorFaultyDeletion::with_delete_fault());
-        let fallback = Arc::new(AccessorFaultyDeletion::with_delete_fault());
-        let failed = do_vacuum_drop_table(vec![(
-            table_info.clone(),
-            OperatorBuilder::new(faulty.clone()).finish(),
-            Some(OperatorBuilder::new(fallback.clone()).finish()),
-        )])
-        .await?;
-        assert!(faulty.hit_delete_operation());
-        assert!(!fallback.hit_delete_operation());
-        assert_eq!(failed, HashSet::from([table_info.ident.table_id]));
-    }
+    // PermissionDenied, and there is no fallback.
+    let (operator, _) = faulty(ErrorKind::PermissionDenied);
+    let res = remove_dir_with_fallback(&table_info, dir, operator, || async { Ok(None) }).await;
+    assert!(res.is_err());
+
+    // Other errors do not look up a fallback.
+    let called = AtomicBool::new(false);
+    let (operator, _) = faulty(ErrorKind::Unexpected);
+    let res = remove_dir_with_fallback(&table_info, dir, operator, || async {
+        called.store(true, Ordering::Release);
+        Ok(None)
+    })
+    .await;
+    assert!(res.is_err());
+    assert!(!called.load(Ordering::Acquire));
 
     Ok(())
+}
+
+#[test]
+fn test_fuse_vacuum_fallback_storage_params() {
+    let s3 = |root: &str, ak: &str, role_arn: &str| StorageS3Config {
+        endpoint_url: "https://s3.amazonaws.com".to_string(),
+        bucket: "b".to_string(),
+        root: root.to_string(),
+        access_key_id: ak.to_string(),
+        secret_access_key: format!("{ak}-sk"),
+        role_arn: role_arn.to_string(),
+        ..Default::default()
+    };
+    let meta = |config: StorageS3Config, storage_prefix: Option<&str>| {
+        let mut options = BTreeMap::from([(OPT_KEY_DATABASE_ID.to_string(), "1".to_string())]);
+        if let Some(prefix) = storage_prefix {
+            options.insert(OPT_KEY_STORAGE_PREFIX.to_string(), prefix.to_string());
+        }
+        TableMeta {
+            storage_params: Some(StorageParams::S3(config)),
+            options,
+            ..Default::default()
+        }
+    };
+    let dropped = TableInfo {
+        ident: TableIdent::new(10, 0),
+        meta: meta(s3("/t/", "old", ""), None),
+        ..Default::default()
+    };
+
+    // Same bucket and endpoint: credentials from the current table, location from the dropped.
+    let mut current = s3("/other/", "", "arn:role");
+    current.endpoint_url = "https://s3.amazonaws.com/".to_string();
+    current.external_id = "ext".to_string();
+    let Some(StorageParams::S3(params)) =
+        fallback_storage_params(&dropped, 20, &meta(current, None))
+    else {
+        panic!("expected S3 fallback params");
+    };
+    let mut expected = s3("/t/", "", "arn:role");
+    expected.external_id = "ext".to_string();
+    assert_eq!(params, expected);
+
+    // Different bucket or endpoint.
+    let mut other_bucket = s3("/t/", "new", "");
+    other_bucket.bucket = "b2".to_string();
+    assert!(fallback_storage_params(&dropped, 20, &meta(other_bucket, None)).is_none());
+    let mut other_endpoint = s3("/t/", "new", "");
+    other_endpoint.endpoint_url = "https://minio:9000".to_string();
+    assert!(fallback_storage_params(&dropped, 20, &meta(other_endpoint, None)).is_none());
+
+    // Same credentials.
+    assert!(fallback_storage_params(&dropped, 20, &meta(s3("/t/", "old", ""), None)).is_none());
+
+    // The current table's data is inside the dropped table's directory `t/1/10/`, or contains it.
+    let nested = meta(s3("//t/1/10/x", "new", ""), None);
+    assert!(fallback_storage_params(&dropped, 20, &nested).is_none());
+    let attached = meta(s3("/t/", "new", ""), Some(" 1/10"));
+    assert!(fallback_storage_params(&dropped, 20, &attached).is_none());
+    let parent = meta(s3("/", "new", ""), Some("t"));
+    assert!(fallback_storage_params(&dropped, 20, &parent).is_none());
+
+    // A sibling directory such as `t/1/100/` does not overlap.
+    let sibling = meta(s3("/t/", "new", ""), None);
+    assert!(fallback_storage_params(&dropped, 100, &sibling).is_some());
+
+    // Not S3.
+    let fs = TableMeta {
+        storage_params: Some(StorageParams::default()),
+        ..Default::default()
+    };
+    assert!(fallback_storage_params(&dropped, 20, &fs).is_none());
 }
 
 // fuse table on external storage is same as internal storage.
@@ -833,7 +900,7 @@ async fn test_fuse_do_vacuum_drop_table_external_storage() -> anyhow::Result<()>
     let accessor = std::sync::Arc::new(AccessorFaultyDeletion::with_delete_fault());
     let operator = OperatorBuilder::new(accessor.clone()).finish();
 
-    let tables = vec![(table_info, operator, None)];
+    let tables = vec![(table_info, operator)];
     let failed_tables = do_vacuum_drop_table(tables).await?;
     assert!(!failed_tables.is_empty());
 

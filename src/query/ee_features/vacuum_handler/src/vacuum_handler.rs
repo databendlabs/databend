@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +22,6 @@ use databend_common_catalog::table_context::AbortChecker;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableInfo;
-use databend_common_meta_app::storage::StorageParams;
 // ids of the tables whose data failed to be removed
 pub type VacuumDropTablesResult = Result<HashSet<u64>>;
 
@@ -36,14 +34,11 @@ pub trait VacuumHandler: Sync + Send {
         respect_flash_back: bool,
     ) -> Result<()>;
 
-    /// `fallback_storage_params` maps a table id to storage params to retry with when removing
-    /// the table's directory is denied access with its own storage params.
     async fn do_vacuum_drop_tables(
         &self,
         threads_nums: usize,
         tables: Vec<TableInfo>,
         safe_clone_table_ids: HashSet<u64>,
-        fallback_storage_params: HashMap<u64, StorageParams>,
     ) -> VacuumDropTablesResult;
 
     /// Returns the share of `vacuum_limit` used: files known to be removed plus those of failed
@@ -96,15 +91,9 @@ impl VacuumHandlerWrapper {
         threads_nums: usize,
         tables: Vec<TableInfo>,
         safe_clone_table_ids: HashSet<u64>,
-        fallback_storage_params: HashMap<u64, StorageParams>,
     ) -> VacuumDropTablesResult {
         self.handler
-            .do_vacuum_drop_tables(
-                threads_nums,
-                tables,
-                safe_clone_table_ids,
-                fallback_storage_params,
-            )
+            .do_vacuum_drop_tables(threads_nums, tables, safe_clone_table_ids)
             .await
     }
 

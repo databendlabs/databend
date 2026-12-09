@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -24,27 +23,18 @@ use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_api::GarbageCollectionApi;
-use databend_common_meta_api::TableApi;
-use databend_common_meta_app::schema::DBIdTableName;
 use databend_common_meta_app::schema::DroppedId;
 use databend_common_meta_app::schema::GcDroppedTableReq;
 use databend_common_meta_app::schema::ListDroppedTableReq;
-use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::parse_clone_group_id;
-use databend_common_meta_app::storage::StorageParams;
-use databend_common_meta_store::MetaStore;
 use databend_common_sql::plans::VacuumDropTablePlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_users::UserApiProvider;
 use databend_enterprise_vacuum_handler::get_vacuum_handler;
-use databend_storages_common_table_meta::meta::parse_storage_prefix;
 use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use databend_storages_common_table_meta::table::is_retired_engine;
 use log::info;
 use log::warn;
-use opendal::raw::build_abs_path;
-use opendal::raw::normalize_path;
-use opendal::raw::normalize_root;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::log_lineage_object_deletion;
@@ -78,84 +68,6 @@ impl VacuumDropTablesInterpreter {
         deferred.sort_unstable();
         failed.sort_unstable();
         (deferred, failed)
-    }
-
-    /// For each dropped S3 external table, find the table that now has its name in the same
-    /// database. If that table uses the same bucket and endpoint, return the dropped table's
-    /// storage params with the whole credential group (AK, SK, token, role ARN, external ID)
-    /// taken from the current table. Vacuum retries with them when the dropped table's own
-    /// credentials are denied access, e.g. after `CREATE OR REPLACE` moved the table from an
-    /// AK/SK to an IAM role and the old AK/SK was deleted.
-    async fn fallback_storage_params(
-        meta_api: &MetaStore,
-        fuse_tables: &[TableInfo],
-        containing_db: &BTreeMap<u64, u64>,
-    ) -> HashMap<u64, StorageParams> {
-        let mut fallbacks = HashMap::new();
-        for table_info in fuse_tables {
-            let table_id = table_info.ident.table_id;
-            let Some(StorageParams::S3(dropped)) = &table_info.meta.storage_params else {
-                continue;
-            };
-            let Some(db_id) = containing_db.get(&table_id) else {
-                continue;
-            };
-            let name = DBIdTableName::new(*db_id, &table_info.name);
-            let current = match meta_api.get_table_in_db(&name).await {
-                Ok(Some(current)) => current,
-                Ok(None) => continue,
-                Err(err) => {
-                    warn!(
-                        "failed to get the current table {} for dropped table {}: {}",
-                        name, table_id, err
-                    );
-                    continue;
-                }
-            };
-            let (_, current_id, current_meta) = current.unpack();
-            let Some(StorageParams::S3(current)) = &current_meta.data.storage_params else {
-                continue;
-            };
-            if current.bucket != dropped.bucket
-                || current.endpoint_url.trim_end_matches('/')
-                    != dropped.endpoint_url.trim_end_matches('/')
-            {
-                continue;
-            }
-            // The retry removes the dropped table's directory recursively. Do not let it reach
-            // the current table's data, e.g. when the current table's location is inside it.
-            let dropped_dir = data_dir(&dropped.root, &table_info.meta.options, table_id);
-            let current_dir = data_dir(
-                &current.root,
-                &current_meta.data.options,
-                current_id.table_id,
-            );
-            let (Some(dropped_dir), Some(current_dir)) = (dropped_dir, current_dir) else {
-                continue;
-            };
-            if current_dir.starts_with(&dropped_dir) || dropped_dir.starts_with(&current_dir) {
-                warn!(
-                    "skip credential fallback for dropped table {}: its directory {} overlaps {} of current table {}",
-                    table_id, dropped_dir, current_dir, current_id.table_id
-                );
-                continue;
-            }
-            let mut params = dropped.clone();
-            params.access_key_id = current.access_key_id.clone();
-            params.secret_access_key = current.secret_access_key.clone();
-            params.security_token = current.security_token.clone();
-            params.role_arn = current.role_arn.clone();
-            params.external_id = current.external_id.clone();
-            if params == *dropped {
-                continue;
-            }
-            info!(
-                "dropped table {} may retry vacuum with the credentials of current table {}",
-                table_id, current_id.table_id
-            );
-            fallbacks.insert(table_id, StorageParams::S3(params));
-        }
-        fallbacks
     }
 
     /// Vacuum metadata of dropped tables and databases.
@@ -393,17 +305,10 @@ impl Interpreter for VacuumDropTablesInterpreter {
                 }
             }
 
-            let fallback_storage_params =
-                Self::fallback_storage_params(&meta_api, &fuse_tables, &containing_db).await;
             let handler = get_vacuum_handler();
             let threads_nums = self.ctx.get_settings().get_max_vacuum_threads()? as usize;
             let unreclaimed_fuse_table_ids = handler
-                .do_vacuum_drop_tables(
-                    threads_nums,
-                    fuse_tables,
-                    safe_clone_table_ids,
-                    fallback_storage_params,
-                )
+                .do_vacuum_drop_tables(threads_nums, fuse_tables, safe_clone_table_ids)
                 .await?;
             // A clone member that still has descendants is deferred, not failed: its metadata is
             // retained until the lineage lets it go, so do not warn about it on every run.
@@ -480,12 +385,4 @@ impl Interpreter for VacuumDropTablesInterpreter {
             Ok(PipelineBuildResult::create())
         })
     }
-}
-
-/// The data directory of a Fuse table in its bucket, as `a/b/c/`, normalized the way OpenDAL
-/// resolves the path that vacuum removes.
-fn data_dir(root: &str, options: &BTreeMap<String, String>, table_id: u64) -> Option<String> {
-    let prefix = parse_storage_prefix(options, table_id).ok()?;
-    let path = normalize_path(&format!("{prefix}/"));
-    Some(build_abs_path(&normalize_root(root), &path))
 }

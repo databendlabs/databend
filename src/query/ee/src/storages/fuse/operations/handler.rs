@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -22,7 +21,6 @@ use databend_common_catalog::table_context::AbortChecker;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableInfo;
-use databend_common_meta_app::storage::StorageParams;
 use databend_enterprise_vacuum_handler::VacuumHandler;
 use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
 use databend_enterprise_vacuum_handler::vacuum_handler::VacuumDropTablesResult;
@@ -49,15 +47,8 @@ impl VacuumHandler for RealVacuumHandler {
         threads_nums: usize,
         tables: Vec<TableInfo>,
         safe_clone_table_ids: HashSet<u64>,
-        fallback_storage_params: HashMap<u64, StorageParams>,
     ) -> VacuumDropTablesResult {
-        vacuum_drop_tables(
-            threads_nums,
-            tables,
-            safe_clone_table_ids,
-            fallback_storage_params,
-        )
-        .await
+        vacuum_drop_tables(threads_nums, tables, safe_clone_table_ids).await
     }
 
     async fn do_vacuum_temporary_files(
