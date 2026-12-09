@@ -168,6 +168,7 @@ use uuid::Uuid;
 use crate::catalogs::Catalog;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterHelper;
+use crate::history_tables::session::get_history_log_user;
 use crate::interpreters::common::LineageOrigin;
 use crate::locks::CoordinationManager;
 use crate::pipelines::executor::QueryPipelineExecutor;
@@ -756,6 +757,34 @@ impl QueryContext {
             self.get_id(),
             node_index
         )
+    }
+
+    /// Rejects user access to a `system_history` table that the history config hides.
+    /// Internal history jobs run as the history log user and are exempt, matching
+    /// `PrivilegeAccess::access_system_history`.
+    fn check_history_table_visible(
+        &self,
+        catalog: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<()> {
+        if catalog != CATALOG_DEFAULT
+            || !database.eq_ignore_ascii_case("system_history")
+            || !GlobalConfig::instance().log.history.is_invisible(table)
+        {
+            return Ok(());
+        }
+        let config = GlobalConfig::instance();
+        let cluster_id = self.get_cluster().get_cluster_id().unwrap_or_default();
+        let history_log_user =
+            get_history_log_user(config.query.tenant_id.tenant_name(), &cluster_id);
+        if self.get_current_user()?.identity() == history_log_user.identity() {
+            return Ok(());
+        }
+        Err(ErrorCode::InvalidArgument(format!(
+            "history table `{}` is invisible",
+            table
+        )))
     }
 
     #[async_backtrace::framed]
