@@ -331,9 +331,17 @@ impl ReadState {
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
         prewhere_info: Option<&PrewhereInfo>,
+        condition_cache: bool,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
-        Self::new(ctx, scan_id, prewhere_info, block_reader, false)
+        Self::new(
+            ctx,
+            scan_id,
+            prewhere_info,
+            condition_cache,
+            block_reader,
+            false,
+        )
     }
 
     /// The read state of the blocks where the statistics show the prewhere filter true for every
@@ -346,13 +354,14 @@ impl ReadState {
         scan_id: usize,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
-        Self::new(ctx, scan_id, None, block_reader, true)
+        Self::new(ctx, scan_id, None, false, block_reader, true)
     }
 
     fn new(
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
         prewhere_info: Option<&PrewhereInfo>,
+        condition_cache: bool,
         block_reader: Arc<BlockReader>,
         runtime_filters_on_read_columns: bool,
     ) -> Result<Self> {
@@ -521,7 +530,7 @@ impl ReadState {
             .as_ref()
             .is_some_and(|filter| filter.is_deterministic(&BUILTIN_FUNCTIONS));
         let condition_keys = match prewhere_info {
-            Some(prewhere_info) if ctx.get_settings().get_enable_condition_cache()? => {
+            Some(prewhere_info) if condition_cache => {
                 condition_cache::condition_keys(prewhere_info, original_schema, &func_ctx)
             }
             _ => None,

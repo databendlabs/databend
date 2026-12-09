@@ -2058,10 +2058,11 @@ async fn test_affect() -> anyhow::Result<()> {
                 database: Some("default".to_string()),
                 role: Some(BUILTIN_ROLE_ACCOUNT_ADMIN.to_string()),
                 secondary_roles: None,
-                settings: Some(BTreeMap::from([(
-                    "timezone".to_string(),
-                    "Asia/Shanghai".to_string(),
-                )])),
+                // The session value has a higher priority than the global value.
+                settings: Some(BTreeMap::from([
+                    ("max_threads".to_string(), "4".to_string()),
+                    ("timezone".to_string(), "Asia/Shanghai".to_string()),
+                ])),
                 txn_state: Some(TxnState::AutoCommit),
                 need_sticky: false,
                 need_keep_alive: false,

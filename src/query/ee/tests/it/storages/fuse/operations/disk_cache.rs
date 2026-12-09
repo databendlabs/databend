@@ -45,7 +45,6 @@ use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::DiskCache;
 use databend_storages_common_cache::DiskCachedStorage;
-use databend_storages_common_cache::DiskKey;
 use databend_storages_common_cache::SegmentInfo;
 use databend_storages_common_cache::kinds::bloom;
 use databend_storages_common_cache::kinds::column;
@@ -302,11 +301,9 @@ async fn fill(
     path: &str,
     range: Option<std::ops::Range<u64>>,
 ) -> Result<()> {
-    let key = match &range {
-        Some(range) => DiskKey::range(path, range.clone()),
-        None => DiskKey::whole(path),
-    };
-    DiskCachedStorage::new(op.clone())
+    let storage = DiskCachedStorage::new(op.clone());
+    let key = storage.key(path, range.clone());
+    storage
         .read(kind, path, range, CacheFill::ReadWrite)
         .await?;
     settle().await;
@@ -551,7 +548,8 @@ async fn test_cancelled_delete_still_evicts() -> anyhow::Result<()> {
     assert!(op.exists(&snapshot).await?, "deleted before its delay");
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while op.exists(&snapshot).await? || disk().contains(kind, &DiskKey::whole(&snapshot)) {
+    let key = DiskCachedStorage::new(op.clone()).key(&snapshot, None);
+    while op.exists(&snapshot).await? || disk().contains(kind, &key) {
         assert!(
             Instant::now() < deadline,
             "the cancelled delete did not go through"

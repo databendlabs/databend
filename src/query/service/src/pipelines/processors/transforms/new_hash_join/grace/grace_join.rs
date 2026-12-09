@@ -322,7 +322,7 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
             *hash = get_partition_id(*hash, self.shift_bits);
         }
 
-        Ok(self.build_partition_stream.partition(hashes, data, true))
+        self.build_partition_stream.partition(hashes, data, true)
     }
 
     fn partition_probe_data(&mut self, data: DataBlock) -> Result<Vec<(usize, DataBlock)>> {
@@ -343,7 +343,7 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
             *hash = get_partition_id(*hash, self.shift_bits);
         }
 
-        Ok(self.probe_partition_stream.partition(hashes, data, true))
+        self.probe_partition_stream.partition(hashes, data, true)
     }
 
     fn finalize_build_data(&mut self) -> Vec<(usize, DataBlock)> {

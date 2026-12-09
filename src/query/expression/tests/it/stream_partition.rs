@@ -87,8 +87,10 @@ fn assert_same_as_expanded(
     let mut output = Vec::new();
     for block in blocks {
         let indices = (0..block.num_rows()).map(&indices_of).collect::<Vec<_>>();
-        let actual = stream.partition(indices.clone(), block.clone(), true);
-        let expected = reference.partition(indices, expanded(block), true);
+        let actual = stream
+            .partition(indices.clone(), block.clone(), true)
+            .unwrap();
+        let expected = reference.partition(indices, expanded(block), true).unwrap();
         assert_eq!(actual.len(), expected.len());
         for ((id, a), (expected_id, e)) in actual.iter().zip(expected.iter()) {
             assert_eq!(id, expected_id);
@@ -125,7 +127,9 @@ fn test_concat_stream_cuts_as_one_partition() {
     let mut reference = BlockPartitionStream::create(10, 0, 1);
     for block in &blocks {
         let actual = stream.push(block.clone());
-        let mut expected = reference.partition(vec![0; block.num_rows()], block.clone(), true);
+        let mut expected = reference
+            .partition(vec![0; block.num_rows()], block.clone(), true)
+            .unwrap();
         assert_eq!(actual.is_some(), expected.len() == 1);
         if let (Some(a), Some((_, e))) = (&actual, expected.pop()) {
             assert_same_values(a, &e);
@@ -196,6 +200,7 @@ fn test_partition_preserves_timezone_representations() {
                 assert!(
                     stream
                         .partition(vec![0, 1], make_block(offset, constant), false)
+                        .unwrap()
                         .is_empty()
                 );
             }
@@ -325,7 +330,7 @@ fn test_take_partitions_keeps_constants() {
     let mut stream = BlockPartitionStream::create(0, 0, 3);
     let block = const_block(6, 0, "x");
     let indices = vec![0, 1, 0, 1, 0, 1];
-    assert!(stream.partition(indices, block, false).is_empty());
+    assert!(stream.partition(indices, block, false).unwrap().is_empty());
     assert_eq!(stream.partition_ids(), vec![0, 1]);
 
     let taken = stream.take_partitions(&HashSet::from([1]));
@@ -338,4 +343,23 @@ fn test_take_partitions_keeps_constants() {
     assert_eq!((*id, block.num_rows()), (2, 0));
     assert_eq!(stream.partition_ids(), vec![1]);
     assert_eq!(stream.finalize_partition(1).unwrap().num_rows(), 3);
+}
+
+#[test]
+fn test_partition_rejects_index_not_below_scatter_size() {
+    let mut stream = BlockPartitionStream::create(0, 0, 2);
+    let block = column_block(3, 0);
+    assert!(
+        stream
+            .partition(vec![0, 2, 1], block.clone(), false)
+            .is_err()
+    );
+    // The stream is still usable after the error.
+    assert!(
+        stream
+            .partition(vec![0, 1, 1], block, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(stream.finalize_partition(1).unwrap().num_rows(), 2);
 }

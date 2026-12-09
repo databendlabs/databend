@@ -1,0 +1,8 @@
+=== fuse_vacuum_drop_inverted_index ===
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required to invoke table function [fuse_vacuum_drop_inverted_index] for user 'vacuum_index_user'@'%' with roles [public]
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required to invoke table function [fuse_vacuum_drop_inverted_index] for user 'vacuum_index_user'@'%' with roles [public]
+0
+=== fuse_vacuum_drop_aggregating_index ===
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required to invoke table function [fuse_vacuum_drop_aggregating_index] for user 'vacuum_index_user'@'%' with roles [public]
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Super] is required to invoke table function [fuse_vacuum_drop_aggregating_index] for user 'vacuum_index_user'@'%' with roles [public]
+1
