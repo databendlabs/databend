@@ -68,6 +68,9 @@ pub struct FunctionProperty {
     /// preceding rows. Removing input rows before the function is evaluated can change its
     /// result for the rows that remain, so a filter must not be moved below it.
     pub depends_on_other_rows: bool,
+    /// First argument index (`Some(start)`) from which an overload expects scalar (constant)
+    /// arguments and may error or change behavior when given a column.
+    pub scalar_args_from: Option<usize>,
     /// Pure, row-local scalar functions that may be evaluated once per dictionary entry.
     /// Reducing the number of calls, or evaluating unreferenced entries, must have no side
     /// effects. Errors in unreferenced entries are ignored; referenced errors report
@@ -108,6 +111,11 @@ impl FunctionProperty {
         self
     }
 
+    pub fn scalar_args_from(mut self, start: usize) -> Self {
+        self.scalar_args_from = Some(start);
+        self
+    }
+
     pub fn monotonicity(mut self) -> Self {
         self.monotonicity = true;
         self
@@ -135,6 +143,7 @@ impl Default for FunctionProperty {
             non_deterministic: false,
             context_deps: ContextDeps::EMPTY,
             depends_on_other_rows: false,
+            scalar_args_from: None,
             dictionary_eval: false,
             monotonicity: false,
             monotonicity_by_type: vec![],

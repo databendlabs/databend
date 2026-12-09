@@ -1867,6 +1867,13 @@ fn register_like(registry: &mut FunctionRegistry) {
         .entry("like".to_string())
         .or_default()
         .dictionary_eval = true;
+    for (name, start) in [("like", 2), ("ilike", 2), ("like_any", 1), ("ilike_any", 1)] {
+        registry
+            .properties
+            .entry(name.to_string())
+            .or_default()
+            .scalar_args_from = Some(start);
+    }
     registry.register_aliases("regexp", &["rlike"]);
 
     registry.register_passthrough_nullable_2_arg::<VariantType, StringType, BooleanType, _, _>(

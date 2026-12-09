@@ -27,12 +27,16 @@ use crate::pipelines::processors::transforms::DataProcessorStrategy;
 const EMPTY: u32 = u32::MAX;
 type Row<'a> = (&'a DataBlock, usize);
 
+fn is_non_float_number(ty: &NumberDataType) -> bool {
+    !matches!(ty, NumberDataType::Float32 | NumberDataType::Float64)
+}
+
 fn canonical_hash(ty: &DataType) -> bool {
     use DataType::*;
     match ty {
         Nullable(t) => canonical_hash(t),
-        Null | Boolean | Number(_) | Date | Timestamp | TimestampNtz | String | Binary
-        | Decimal(_) => true,
+        Null | Boolean | Date | Timestamp | TimestampNtz | String | Binary | Decimal(_) => true,
+        Number(n) => is_non_float_number(n),
         _ => false,
     }
 }
@@ -41,8 +45,9 @@ fn consistent_order_type(ty: &DataType) -> bool {
     use DataType::*;
     match ty {
         Nullable(t) => consistent_order_type(t),
-        Null | Boolean | Number(_) | Decimal(_) | Date | Timestamp | TimestampTz | TimestampNtz
-        | Interval | String | Binary | Variant => true,
+        Null | Boolean | Decimal(_) | Date | Timestamp | TimestampTz | TimestampNtz | Interval
+        | String | Binary | Variant => true,
+        Number(n) => is_non_float_number(n),
         _ => false,
     }
 }
@@ -732,11 +737,65 @@ mod tests {
         assert!(consistent_order_type(&DataType::TimestampTz));
         assert!(consistent_order_type(&DataType::Interval));
 
+        // Float32 / Float64 (including nullable forms) must bypass both hash Top-1 paths so
+        // -0.0 vs +0.0 ordering matches sorted-merge row encoding.
+        let tn = Some((1, WindowPartitionTopNFunc::RowNumber));
+        for fty in [
+            DataType::Number(NumberDataType::Float32),
+            DataType::Number(NumberDataType::Float64),
+            DataType::Nullable(Box::new(DataType::Number(NumberDataType::Float32))),
+            DataType::Nullable(Box::new(DataType::Number(NumberDataType::Float64))),
+        ] {
+            assert!(!canonical_hash(&fty));
+            assert!(!consistent_order_type(&fty));
+            let f_ord_schema = DataSchema::new(vec![
+                DataField::new("k", DataType::String),
+                DataField::new("f", fty.clone()),
+                DataField::new("id", DataType::Number(NumberDataType::Int64)),
+            ]);
+            assert!(
+                WindowPartitionTop1::try_new(
+                    1,
+                    &f_ord_schema,
+                    &[0],
+                    &[sd(0, true, false), sd(1, true, false), sd(2, true, false)],
+                    tn,
+                )
+                .is_none()
+            );
+            let f_key_schema = DataSchema::new(vec![
+                DataField::new("f", fty),
+                DataField::new("id", DataType::Number(NumberDataType::Int64)),
+            ]);
+            assert!(
+                WindowPartitionTop1::try_new(
+                    1,
+                    &f_key_schema,
+                    &[0],
+                    &[sd(0, true, false), sd(1, true, false)],
+                    tn,
+                )
+                .is_none()
+            );
+        }
+        let float_blk = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec!["p", "p"]),
+            Float64Type::from_opt_data(vec![Some(-0.0), Some(0.0)]),
+            Int64Type::from_data(vec![2, 1]),
+        ]);
+        assert_eq!(
+            hash_top1_kept_indices(&float_blk, &[0], &[sd(1, true, false), sd(2, true, false)]),
+            Top1BatchResult::Unsupported
+        );
+        assert_eq!(
+            hash_top1_kept_indices(&float_blk, &[1], &[sd(2, true, false)]),
+            Top1BatchResult::Unsupported
+        );
+
         let geom_schema = DataSchema::new(vec![
             DataField::new("k", DataType::String),
             DataField::new("g", DataType::Geometry),
         ]);
-        let tn = Some((1, WindowPartitionTopNFunc::RowNumber));
         assert!(
             WindowPartitionTop1::try_new(
                 1,

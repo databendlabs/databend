@@ -37,24 +37,60 @@ pub(super) fn filter_bitmap(col: Column) -> Bitmap {
 }
 
 #[recursive::recursive]
-fn needs_per_array_eval(reg: &FunctionRegistry, seeded_rand: bool, expr: &Expr) -> bool {
+fn uses_captured_col(captured_cols: &[bool], expr: &Expr) -> bool {
+    match expr {
+        Expr::Constant(_) => false,
+        Expr::ColumnRef(c) => captured_cols.get(c.id).copied().unwrap_or(false),
+        Expr::Cast(c) => uses_captured_col(captured_cols, &c.expr),
+        Expr::FunctionCall(c) => c.args.iter().any(|a| uses_captured_col(captured_cols, a)),
+        Expr::LambdaFunctionCall(c) => c.args.iter().any(|a| uses_captured_col(captured_cols, a)),
+    }
+}
+
+#[recursive::recursive]
+fn needs_per_array_eval(
+    reg: &FunctionRegistry,
+    seeded_rand: bool,
+    captured_cols: &[bool],
+    expr: &Expr,
+) -> bool {
     match expr {
         Expr::Constant(_) | Expr::ColumnRef(_) => false,
-        Expr::Cast(c) => needs_per_array_eval(reg, seeded_rand, &c.expr),
+        Expr::Cast(c) => needs_per_array_eval(reg, seeded_rand, captured_cols, &c.expr),
         Expr::FunctionCall(c) => {
             (seeded_rand && c.args.is_empty() && c.function.signature.name == "rand")
                 || reg
                     .get_property(&c.function.signature.name)
-                    .is_some_and(|p| p.depends_on_other_rows)
+                    .is_some_and(|p| {
+                        p.depends_on_other_rows
+                            || p.scalar_args_from.is_some_and(|start| {
+                                c.args.get(start..).is_some_and(|tail| {
+                                    tail.iter().any(|a| uses_captured_col(captured_cols, a))
+                                })
+                            })
+                    })
                 || c.args
                     .iter()
-                    .any(|a| needs_per_array_eval(reg, seeded_rand, a))
+                    .any(|a| needs_per_array_eval(reg, seeded_rand, captured_cols, a))
         }
         Expr::LambdaFunctionCall(c) => {
-            c.args
+            if c.args
                 .iter()
-                .any(|a| needs_per_array_eval(reg, seeded_rand, a))
-                || needs_per_array_eval(reg, seeded_rand, &c.lambda_expr)
+                .any(|a| needs_per_array_eval(reg, seeded_rand, captured_cols, a))
+            {
+                return true;
+            }
+            let inner_captured: Vec<bool> = if c.name == "json_path_transform" {
+                c.args
+                    .get(2..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|a| uses_captured_col(captured_cols, a))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            needs_per_array_eval(reg, seeded_rand, &inner_captured, &c.lambda_expr)
         }
     }
 }
@@ -94,7 +130,8 @@ pub(super) fn prepare(
     li: usize,
     expr: &Expr,
 ) -> Result<Option<VectorizedLambda>> {
-    if needs_per_array_eval(reg, seeded_rand, expr) {
+    let captured_cols: Vec<bool> = args[..li].iter().map(|a| a.as_column().is_some()).collect();
+    if needs_per_array_eval(reg, seeded_rand, &captured_cols, expr) {
         return Ok(None);
     }
     let (col, raw_val) = match &args[li] {
@@ -205,6 +242,31 @@ mod tests {
             |_| FunctionDomain::Full,
             |ctx| Value::Column((0..ctx.num_rows as i64).collect::<Vec<_>>().into()),
         );
+        r.properties.insert(
+            "fmt_fn".into(),
+            FunctionProperty::default().scalar_args_from(1),
+        );
+        r.register_2_arg_core::<Int64Type, Int64Type, Int64Type, _, _>(
+            "fmt_fn",
+            |_, _, _| FunctionDomain::MayThrow,
+            |v, fmt, ctx| {
+                let Some(f) = fmt.as_scalar().copied() else {
+                    ctx.set_all_error("format must be scalar");
+                    return Value::Scalar(0);
+                };
+                match v {
+                    Value::Scalar(x) => Value::Scalar(x + f),
+                    Value::Column(c) => {
+                        Value::Column(c.iter().map(|&x| x + f).collect::<Vec<_>>().into())
+                    }
+                }
+            },
+        );
+        r.register_1_arg::<Int64Type, Int64Type, _>(
+            "inc",
+            |_, _| FunctionDomain::Full,
+            |x, _| x + 1,
+        );
         let it = DataType::Number(NumberDataType::Int64);
         let at = DataType::Array(Box::new(it.clone()));
         let nit = DataType::Nullable(Box::new(it.clone()));
@@ -272,9 +334,36 @@ mod tests {
         };
         let crd = check(crd_e, &r).unwrap();
         let rand0 = check(fc("rand", vec![]), &r).unwrap();
-        assert!(!needs_per_array_eval(&r, false, &agt));
-        assert!(needs_per_array_eval(&r, false, &rd) && needs_per_array_eval(&r, false, &crd));
-        assert!(!needs_per_array_eval(&r, false, &rand0) && needs_per_array_eval(&r, true, &rand0));
+        let fmt_cap = check(fc("fmt_fn", vec![cr(1, it.clone()), cr(0, it.clone())]), &r).unwrap();
+        let fmt_wrap = check(
+            fc("fmt_fn", vec![
+                cr(1, it.clone()),
+                fc("inc", vec![cr(0, it.clone())]),
+            ]),
+            &r,
+        )
+        .unwrap();
+        let fmt_const = check(
+            fc("fmt_fn", vec![cr(1, it.clone()), RawExpr::Constant {
+                span: None,
+                scalar: Scalar::Number(NumberScalar::Int64(7)),
+                data_type: None,
+            }]),
+            &r,
+        )
+        .unwrap();
+        assert!(!needs_per_array_eval(&r, false, &[], &agt));
+        assert!(
+            needs_per_array_eval(&r, false, &[], &rd) && needs_per_array_eval(&r, false, &[], &crd)
+        );
+        assert!(
+            !needs_per_array_eval(&r, false, &[], &rand0)
+                && needs_per_array_eval(&r, true, &[], &rand0)
+        );
+        assert!(needs_per_array_eval(&r, false, &[true], &fmt_cap));
+        assert!(needs_per_array_eval(&r, false, &[true], &fmt_wrap));
+        assert!(!needs_per_array_eval(&r, false, &[false], &fmt_cap));
+        assert!(!needs_per_array_eval(&r, false, &[true], &fmt_const));
 
         let id1 = check(cr(1, it.clone()), &r).unwrap();
         let prep =
@@ -387,12 +476,28 @@ mod tests {
             .run_lambda(
                 "array_transform",
                 cap_rand_args.to_vec(),
-                vec![it, at.clone()],
+                vec![it.clone(), at.clone()],
                 &rand0,
                 &at,
                 None,
             )
             .unwrap();
         assert_eq!(r_rand, Value::Column(arr(&[&[0], &[0]])));
+        let r_fmt = run(
+            "array_transform",
+            cap_rand_args.to_vec(),
+            vec![it.clone(), at.clone()],
+            &fmt_cap,
+            &at,
+        );
+        assert_eq!(r_fmt, Value::Column(arr(&[&[11], &[22]])));
+        let r_fmt_wrap = run(
+            "array_transform",
+            cap_rand_args.to_vec(),
+            vec![it, at.clone()],
+            &fmt_wrap,
+            &at,
+        );
+        assert_eq!(r_fmt_wrap, Value::Column(arr(&[&[12], &[23]])));
     }
 }

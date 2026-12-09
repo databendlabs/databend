@@ -99,6 +99,52 @@ k3 only_k3
 statement ok
 DROP TABLE qt_top1_types
 
+# Multi-run float ORDER BY with -0.0 vs +0.0 and secondary key must match full window ordering
+statement ok
+SET max_threads = 1
+
+statement ok
+SET window_num_partitions = 1
+
+statement ok
+SET window_partition_sort_block_size = 1
+
+statement ok
+CREATE TABLE qt_top1_float (k INT, f DOUBLE NULL, id INT)
+
+statement ok
+INSERT INTO qt_top1_float
+SELECT 1, -CAST(0.0 AS DOUBLE), 2
+UNION ALL
+SELECT number + 10, CAST(number AS DOUBLE), number FROM numbers(80)
+
+statement ok
+INSERT INTO qt_top1_float
+SELECT 1, CAST(0.0 AS DOUBLE), 1
+UNION ALL
+SELECT number + 200, CAST(number AS DOUBLE), number FROM numbers(80)
+
+query II
+SELECT
+    (SELECT SUM(CASE WHEN k = 1 THEN id ELSE 0 END)
+     FROM (SELECT k, id FROM qt_top1_float QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY f ASC, id ASC) = 1)),
+    (SELECT SUM(CASE WHEN k = 1 AND rn = 1 THEN id ELSE 0 END)
+     FROM (SELECT k, id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY f ASC, id ASC) AS rn FROM qt_top1_float QUALIFY rn <= 2))
+----
+2 2
+
+statement ok
+DROP TABLE qt_top1_float
+
+statement ok
+UNSET window_partition_sort_block_size
+
+statement ok
+UNSET window_num_partitions
+
+statement ok
+UNSET max_threads
+
 statement ok
 USE default
 

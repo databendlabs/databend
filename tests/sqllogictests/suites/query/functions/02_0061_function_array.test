@@ -911,6 +911,23 @@ FROM (VALUES (1, [0.0]), (10, [0.0])) AS t(id, arr)
 statement ok
 SET random_function_seed = 0
 
+# Captured column passed to scalar-only format argument must stay on per-array path
+query IT
+SELECT id, ARRAY_MAP(a, x -> TO_STRING(TO_BINARY(x, fmt), 'hex'))
+FROM (VALUES (1, ['41'], 'hex'), (2, ['Qg=='], 'base64')) AS t(id, a, fmt)
+ORDER BY id
+----
+1 ["41"]
+2 ["42"]
+
+query IT
+SELECT id, ARRAY_MAP(a, x -> TO_STRING(TO_BINARY(x, LOWER(fmt)), 'hex'))
+FROM (VALUES (1, ['41'], 'HEX'), (2, ['Qg=='], 'BASE64')) AS t(id, a, fmt)
+ORDER BY id
+----
+1 ["41"]
+2 ["42"]
+
 statement ok
 DROP TABLE lambda_jsonb_capture_t
 

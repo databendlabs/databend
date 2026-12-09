@@ -153,6 +153,14 @@ pub fn register(registry: &mut FunctionRegistry) {
         ),
     );
 
+    for name in ["parse_json", "try_parse_json"] {
+        registry
+            .properties
+            .entry(name.to_string())
+            .or_default()
+            .scalar_args_from = Some(1);
+    }
+
     // The nullable forms handle NULL themselves, so the parameter is checked
     // even when every input is NULL, and a NULL parameter fails. An invalid
     // parameter fails even in `try_parse_json`.
