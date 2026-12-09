@@ -3325,40 +3325,61 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     }
 
     // Refused before planning, so the binder does not run any part of them.
-    for (query_id, sql) in [
+    for (query_id, sql, reason) in [
         // Table functions, even row generators, which a UDTF may shadow.
         (
             "attempt-table-function",
             "SELECT * FROM fuse_snapshot('default', 'query_attempt_t')",
+            "table function `fuse_snapshot`",
         ),
         (
             "attempt-nested-nextval",
             "SELECT * FROM numbers((SELECT nextval(query_attempt_seq)))",
+            "table function `numbers`",
         ),
-        ("attempt-nextval", "SELECT nextval(query_attempt_seq)"),
+        (
+            "attempt-nextval",
+            "SELECT nextval(query_attempt_seq)",
+            "calls `nextval`",
+        ),
         (
             "attempt-view-table-function",
             "SELECT * FROM query_attempt_numbers_v",
+            "table function `numbers`",
         ),
         (
             "attempt-consume",
             "SELECT * FROM query_attempt_t WITH (consume = true)",
+            "with options",
         ),
         (
             "attempt-materialized-cte",
             "WITH c AS MATERIALIZED (SELECT a FROM query_attempt_t) SELECT * FROM c",
+            "materialized CTE",
         ),
-        ("attempt-call", "CALL SYSTEM$SEARCH_TABLES('query_attempt')"),
+        (
+            "attempt-call",
+            "CALL SYSTEM$SEARCH_TABLES('query_attempt')",
+            "not a query",
+        ),
         (
             "attempt-unknown-table",
             "SELECT * FROM query_attempt_missing",
+            "cannot be checked for replay",
         ),
     ] {
         let response = submit(query_id, "1", sql)?
             .do_request_raw(Method::POST, "/v1/query")
             .await?;
         assert_eq!(response.status(), StatusCode::CONFLICT, "{sql}");
-        assert_outcome_unknown(response.into_body().into_json().await?);
+        let body: serde_json::Value = response.into_body().into_json().await?;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(reason)),
+            "{sql}: {body}"
+        );
+        assert_outcome_unknown(body);
     }
     let (status, next) = post_sql_to_endpoint_new_session(
         &ep,
