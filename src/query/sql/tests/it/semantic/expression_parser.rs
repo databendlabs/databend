@@ -181,6 +181,49 @@ async fn test_parse_cluster_keys_for_stats_pre_folding_context_independence() ->
     assert!(cast_keys.into_stats_keys()[0].is_context_independent(&BUILTIN_FUNCTIONS));
     assert_eq!(cast_indep, vec![false]);
 
+    // Zero-based `substr` start index depends on `sql_dialect` (Hive rewrites 0 -> 1, MySQL keeps 0),
+    // so `add_days(d, length(substr('12345', 0, 1)))` must be flagged before folding in both dialects.
+    let hive_ctx = LiteTableContext::create().await?;
+    hive_ctx
+        .get_settings()
+        .set_setting("sql_dialect".into(), "Hive".into())?;
+    hive_ctx
+        .register_table_sql("CREATE TABLE dialect_cluster_test(d DATE)")
+        .await?;
+    let hive_table = hive_ctx
+        .get_table("default", "default", "dialect_cluster_test")
+        .await?;
+
+    let mysql_ctx = LiteTableContext::create().await?;
+    mysql_ctx
+        .get_settings()
+        .set_setting("sql_dialect".into(), "MySQL".into())?;
+    mysql_ctx
+        .register_table_sql("CREATE TABLE dialect_cluster_test(d DATE)")
+        .await?;
+    let mysql_table = mysql_ctx
+        .get_table("default", "default", "dialect_cluster_test")
+        .await?;
+
+    let dialect_asts = parse_cluster_key_exprs("(add_days(d, length(substr('12345', 0, 1))))")?;
+    let (hive_keys, hive_indep) =
+        parse_cluster_keys_for_stats(hive_ctx, hive_table, dialect_asts.clone())?;
+    let (mysql_keys, mysql_indep) =
+        parse_cluster_keys_for_stats(mysql_ctx.clone(), mysql_table.clone(), dialect_asts)?;
+    let hive_expr = &hive_keys.into_stats_keys()[0];
+    let mysql_expr = &mysql_keys.into_stats_keys()[0];
+    assert!(hive_expr.is_context_independent(&BUILTIN_FUNCTIONS));
+    assert!(mysql_expr.is_context_independent(&BUILTIN_FUNCTIONS));
+    assert_ne!(hive_expr.to_string(), mysql_expr.to_string());
+    assert_eq!(hive_indep, vec![false]);
+    assert_eq!(mysql_indep, vec![false]);
+
+    // 1-based `substr` does not depend on `sql_dialect` and remains context-independent.
+    let one_based_asts = parse_cluster_key_exprs("(add_days(d, length(substr('12345', 1, 1))))")?;
+    let (_, one_based_indep) =
+        parse_cluster_keys_for_stats(mysql_ctx, mysql_table, one_based_asts)?;
+    assert_eq!(one_based_indep, vec![true]);
+
     let pure_asts = parse_cluster_key_exprs("(add_hours(ts, 1), d + 1)")?;
     let (_, pure_indep) =
         parse_cluster_keys_for_stats(utc_ctx.clone(), utc_table.clone(), pure_asts)?;

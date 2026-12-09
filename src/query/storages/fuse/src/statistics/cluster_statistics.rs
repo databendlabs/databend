@@ -1347,6 +1347,69 @@ mod tests {
                 "reconstructed [{g_min}, {g_max}] missed Tokyo writer key {k}"
             );
         }
+
+        // Cross-dialect `add_days(d, length(substr('12345', 0, 1)))`: Hive folds to `add_days(d, 1)`
+        // (Jan 1..=2 -> Jan 2..=3), MySQL folds to `add_days(d, 0)` (Jan 1..=2). With the pre-folding
+        // flag `false`, MySQL reconstruction still covers Jan 3.
+        let mk_add_days = |days: i64| {
+            check_function(
+                None,
+                "add_days",
+                &[],
+                vec![
+                    Expr::ColumnRef(ColumnRef {
+                        span: None,
+                        id: 0,
+                        data_type: DataType::Date,
+                        display_name: "d".into(),
+                    }),
+                    Expr::Constant(Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int64(days)),
+                        data_type: DataType::Number(NumberDataType::Int64),
+                    }),
+                ],
+                &BUILTIN_FUNCTIONS,
+            )
+            .unwrap()
+        };
+        let (jan1, jan2, jan3) = (20454, 20455, 20456);
+        let d_block = DataBlock::new_from_columns(vec![Column::Date(vec![jan1, jan2].into())]);
+        let hive_written = Evaluator::new(&d_block, &utc_ctx, &BUILTIN_FUNCTIONS)
+            .run(&mk_add_days(1))
+            .unwrap()
+            .into_column()
+            .unwrap()
+            .into_date()
+            .unwrap();
+        assert_eq!(hive_written.iter().copied().collect::<Vec<_>>(), vec![
+            jan2, jan3
+        ]);
+        let d_stats = HashMap::from([(0u32, ColumnStatistics {
+            min: Scalar::Date(jan1),
+            max: Scalar::Date(jan2),
+            null_count: 0,
+            in_memory_size: 8,
+            distinct_of_values: Some(2),
+        })]);
+        let mysql_bound = mk_add_days(0);
+        let unguarded_d = prepare_cluster_key_exprs_with_context_independence(
+            std::slice::from_ref(&mysql_bound),
+            &[true],
+            &d_schema,
+        );
+        let (_, u_d_hi) = get_min_max_stats(&unguarded_d, &d_stats, 2, None, Some(0));
+        assert_eq!(u_d_hi, vec![Scalar::Date(jan2)]);
+        let guarded_d = prepare_cluster_key_exprs_with_context_independence(
+            &[mysql_bound],
+            &[false],
+            &d_schema,
+        );
+        let (g_d_lo, g_d_hi) = get_min_max_stats(&guarded_d, &d_stats, 2, None, Some(0));
+        let (Scalar::Date(d_lo), Scalar::Date(d_hi)) = (&g_d_lo[0], &g_d_hi[0]) else {
+            panic!("expected date bounds");
+        };
+        assert!((*d_lo..=*d_hi).contains(&jan3));
     }
 
     #[test]
