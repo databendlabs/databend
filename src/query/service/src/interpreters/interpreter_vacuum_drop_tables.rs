@@ -42,6 +42,9 @@ use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use databend_storages_common_table_meta::table::is_retired_engine;
 use log::info;
 use log::warn;
+use opendal::raw::build_abs_path;
+use opendal::raw::normalize_path;
+use opendal::raw::normalize_root;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::log_lineage_object_deletion;
@@ -113,7 +116,10 @@ impl VacuumDropTablesInterpreter {
             let Some(StorageParams::S3(current)) = &current_meta.data.storage_params else {
                 continue;
             };
-            if current.bucket != dropped.bucket || current.endpoint_url != dropped.endpoint_url {
+            if current.bucket != dropped.bucket
+                || current.endpoint_url.trim_end_matches('/')
+                    != dropped.endpoint_url.trim_end_matches('/')
+            {
                 continue;
             }
             // The retry removes the dropped table's directory recursively. Do not let it reach
@@ -476,9 +482,10 @@ impl Interpreter for VacuumDropTablesInterpreter {
     }
 }
 
-/// The data directory of a Fuse table in its bucket, as `a/b/c/`.
+/// The data directory of a Fuse table in its bucket, as `a/b/c/`, normalized the way OpenDAL
+/// resolves the path that vacuum removes.
 fn data_dir(root: &str, options: &BTreeMap<String, String>, table_id: u64) -> Option<String> {
     let prefix = parse_storage_prefix(options, table_id).ok()?;
-    let dir = format!("{}/{}", root.trim_matches('/'), prefix.trim_matches('/'));
-    Some(format!("{}/", dir.trim_start_matches('/')))
+    let path = normalize_path(&format!("{prefix}/"));
+    Some(build_abs_path(&normalize_root(root), &path))
 }
