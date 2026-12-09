@@ -87,14 +87,15 @@ impl UnSetInterpreter {
         settings.load_changes().await?;
 
         // Report the values now in effect. Write-only settings are not listed and report "".
-        let mut effective_values = settings
+        let effective_values = settings
             .as_ref()
             .into_iter()
             .filter(|item| unset_keys.iter().any(|(_, key)| key == &item.name))
             .map(|item| (item.name, item.user_value.to_string()))
             .collect::<HashMap<_, _>>();
         for (var, key) in unset_keys {
-            values.push(effective_values.remove(&key).unwrap_or_default());
+            // The same key may be listed more than once.
+            values.push(effective_values.get(&key).cloned().unwrap_or_default());
             keys.push(var);
             is_globals.push(false);
         }

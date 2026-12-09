@@ -392,6 +392,7 @@ mod tests {
 
     use dashmap::DashMap;
     use databend_common_exception::Result;
+    use databend_common_meta_app::principal::UserSetting;
     use databend_common_meta_app::principal::UserSettingValue;
     use databend_common_meta_app::tenant::Tenant;
 
@@ -545,6 +546,31 @@ mod tests {
         assert_eq!(settings.get_max_threads()?, 5);
         settings.unset_setting(key);
         assert_eq!(settings.get_max_threads()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_reload_forgets_dropped_global_values() -> Result<()> {
+        let global = |name: &str, value: u64| UserSetting {
+            name: name.to_string(),
+            value: UserSettingValue::UInt64(value),
+        };
+        let settings = settings_with_configs(HashMap::new());
+        settings.apply_global_changes(vec![
+            global("max_threads", 2),
+            global("max_block_size", 1024),
+        ])?;
+        settings.set_setting("max_block_size".to_string(), "2048".to_string())?;
+        assert_eq!(settings.get_max_threads()?, 2);
+
+        // Another session dropped both global values.
+        settings.apply_global_changes(vec![])?;
+        assert_eq!(
+            settings.get_max_threads()?,
+            DefaultSettings::try_get_u64("max_threads")?
+        );
+        // The session value is kept.
+        assert_eq!(settings.get_max_block_size()?, 2048);
         Ok(())
     }
 
