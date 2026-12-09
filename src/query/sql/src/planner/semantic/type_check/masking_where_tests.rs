@@ -200,5 +200,21 @@ fn where_uses_original_only_for_authorized_base_columns() -> Result<()> {
     };
     let identifier = raw_column.column.column_name.replace('"', "\"\"");
     assert!(resolve(&mut context, &format!("\"{identifier}\""), false, &[], &[]).is_err());
+
+    // A JOIN USING key is bound from its column binding and is masked like JOIN ON,
+    // even for a column whose WHERE may use the original value.
+    for name in ["v", "w"] {
+        let binding = context
+            .columns
+            .iter()
+            .find(|binding| binding.column_name == name)
+            .unwrap()
+            .clone();
+        let mut binder =
+            ScalarBinder::with_adapter(&mut context, adapter.clone(), &names, metadata.clone(), &[
+            ]);
+        let (key, _) = binder.bind_column_binding(None, &binding)?;
+        assert!(format_scalar(&key).contains("object_delete"));
+    }
     Ok(())
 }

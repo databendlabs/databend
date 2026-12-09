@@ -1014,15 +1014,12 @@ impl<'a> JoinConditionResolver<'a> {
         };
         for (index, (span, join_key)) in using_columns.iter().enumerate() {
             let join_key_name = join_key.as_str();
-            let left_scalar = if let Some(col_binding) = self.join_context.columns
+            let left_binding = if let Some(col_binding) = self.join_context.columns
                 [0..left_columns_len]
                 .iter()
                 .find(|col_binding| col_binding.column_name == join_key_name)
             {
-                ScalarExpr::BoundColumnRef(BoundColumnRef {
-                    span: *span,
-                    column: col_binding.clone(),
-                })
+                col_binding.clone()
             } else {
                 return Err(ErrorCode::SemanticError(format!(
                     "column {} specified in USING clause does not exist in left table",
@@ -1031,15 +1028,12 @@ impl<'a> JoinConditionResolver<'a> {
                 .set_span(*span));
             };
 
-            let right_scalar = if let Some(col_binding) = self.join_context.columns
+            let right_binding = if let Some(col_binding) = self.join_context.columns
                 [left_columns_len..]
                 .iter()
                 .find(|col_binding| col_binding.column_name == join_key_name)
             {
-                ScalarExpr::BoundColumnRef(BoundColumnRef {
-                    span: *span,
-                    column: col_binding.clone(),
-                })
+                col_binding.clone()
             } else {
                 return Err(ErrorCode::SemanticError(format!(
                     "column {} specified in USING clause does not exist in right table",
@@ -1047,6 +1041,20 @@ impl<'a> JoinConditionResolver<'a> {
                 ))
                 .set_span(*span));
             };
+            // Bind the keys like the columns of an ON condition, so the join compares
+            // the values the current role is allowed to see under masking policies.
+            let mut join_context = (*self.join_context).clone();
+            let mut scalar_binder = ScalarBinder::new(
+                &mut join_context,
+                self.ctx.clone(),
+                self.name_resolution_ctx,
+                self.metadata.clone(),
+                &[],
+            );
+            let (left_scalar, _) = scalar_binder.bind_column_binding(*span, &left_binding)?;
+            let (right_scalar, _) = scalar_binder.bind_column_binding(*span, &right_binding)?;
+            self.merge_bound_virtual_columns(&join_context);
+
             let idx =
                 !matches!(join_op, JoinOperator::RightOuter | JoinOperator::RightAsof) as usize;
             if let Some(col_binding) = self
@@ -1070,13 +1078,19 @@ impl<'a> JoinConditionResolver<'a> {
                     vec![],
                     vec![left_scalar, right_scalar],
                 )?));
-            } else {
-                self.add_equi_conditions(
-                    left_scalar,
-                    right_scalar,
-                    left_join_conditions,
-                    right_join_conditions,
-                )?;
+            } else if !self.add_equi_conditions(
+                left_scalar.clone(),
+                right_scalar.clone(),
+                left_join_conditions,
+                right_join_conditions,
+            )? {
+                // A masked key may not reference its own side, e.g. a constant mask.
+                non_equi_conditions.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                    *span,
+                    "eq".to_string(),
+                    vec![],
+                    vec![left_scalar, right_scalar],
+                )?));
             }
         }
         Ok(())

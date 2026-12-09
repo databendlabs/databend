@@ -14,12 +14,14 @@
 
 use std::sync::Arc;
 
+use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::types::DataType;
 
+use crate::ColumnBinding;
 use crate::MetadataRef;
 use crate::planner::binder::BindContext;
 use crate::planner::binder::SelectItems;
@@ -136,6 +138,23 @@ impl<'a, A: TypeCheckAdapter> ScalarBinder<'a, A> {
 
     pub fn bind(&mut self, expr: &Expr) -> Result<(ScalarExpr, DataType)> {
         self.with_type_checker(None, |type_checker| type_checker.resolve(expr))
+    }
+
+    /// Bind a column already resolved by name, applying the same masking policy
+    /// as a column reference qualified by the binding's database and table.
+    pub fn bind_column_binding(
+        &mut self,
+        span: Span,
+        column: &ColumnBinding,
+    ) -> Result<(ScalarExpr, DataType)> {
+        self.with_type_checker(None, |type_checker| {
+            type_checker.resolve_bound_column(
+                span,
+                column.clone(),
+                column.database_name.as_deref(),
+                column.table_name.as_deref(),
+            )
+        })
     }
 
     /// Bind the node `root` of an expression lowered by the caller, letting

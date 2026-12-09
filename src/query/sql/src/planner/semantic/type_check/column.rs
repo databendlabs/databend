@@ -29,6 +29,7 @@ use derive_visitor::VisitorMut;
 
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use crate::ColumnBinding;
 use crate::ColumnEntry;
 use crate::binder::NameResolutionResult;
 use crate::planner::semantic::normalize_identifier;
@@ -97,136 +98,12 @@ where A: TypeCheckAdapter
 
         let (scalar, data_type) = match result {
             NameResolutionResult::Column(column) => {
-                // A path expression constructs virtual bindings internally. An SQL identifier
-                // must not expose those raw bindings after a policy or WHERE created them.
-                let raw_masked_virtual = {
-                    let metadata = self.metadata.read();
-                    match metadata.columns().get(column.index.as_usize()) {
-                        Some(ColumnEntry::VirtualColumn(virtual_column)) => metadata
-                            .table(virtual_column.table_index)
-                            .table()
-                            .get_table_info()
-                            .meta
-                            .column_mask_policy_columns_ids
-                            .contains_key(&virtual_column.source_column_id),
-                        _ => false,
-                    }
-                };
-                if raw_masked_virtual {
-                    return Err(ErrorCode::SemanticError(
-                        "Internal virtual columns of masked columns cannot be referenced by name",
-                    )
-                    .set_span(span));
-                }
-                if let Some(virtual_expr) = column.virtual_expr {
-                    if self.forbid_virtual_computed_column {
-                        return Err(ErrorCode::SemanticError(
-                            "TTL expression must not reference a virtual computed column",
-                        ));
-                    }
-                    let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
-                    let expr = parse_expr(&sql_tokens, self.dialect)?;
-                    return self.resolve(&expr);
-                } else {
-                    // Fast path: Check if table has any masking policies at all before doing expensive async work
-                    // BUT: skip masking policy application if we're already resolving a masking policy expression
-                    // to prevent infinite recursion (e.g., policy references the masked column itself)
-                    let has_masking_policy = self.apply_masking_policy
-                        && !self.in_masking_policy
-                        // Does this column reference a table with masking policy?
-                        && column
-                            .table_index
-                            .and_then(|table_index| {
-                                // IMPORTANT: Extract all needed data before releasing the lock
-                                // to avoid holding the lock during fallback resolution
-                                let (table_entry_opt, db_name, tbl_name) = {
-                                    let metadata = self.metadata.read();
-                                    let entry = metadata.tables().get(table_index);
-                                    (
-                                        entry.is_some(),
-                                        column.database_name.clone(),
-                                        column.table_name.clone(),
-                                    )
-                                }; // metadata lock is released here
-
-                                // Now handle the fallback case without holding the lock
-                                let final_table_index = if table_entry_opt {
-                                    Some(table_index)
-                                } else {
-                                    // table_index invalid - try fallback by name
-                                    // This can happen in complex queries (e.g., REPLACE INTO with source columns)
-                                    // where metadata context differs between binding phases
-                                    if let (Some(db), Some(tbl)) =
-                                        (db_name.as_ref(), tbl_name.as_ref())
-                                    {
-                                        // Re-acquire lock for lookup
-                                        let metadata = self.metadata.read();
-                                        metadata.get_table_index(Some(db), tbl)
-                                    } else {
-                                        None
-                                    }
-                                };
-
-                                // Re-acquire lock to get table info
-                                final_table_index.and_then(|idx| {
-                                    let metadata = self.metadata.read();
-                                    let table_entry = metadata.tables().get(idx)?;
-                                    let table_ref = table_entry.table();
-                                    let table_info = table_ref.get_table_info();
-                                    let table_schema = table_ref.schema();
-
-                                    if table_info.meta.column_mask_policy_columns_ids.is_empty() {
-                                        return None;
-                                    }
-                                    table_schema
-                                        .fields()
-                                        .iter()
-                                        .find(|f| f.name == column.column_name)
-                                        .and_then(|field| {
-                                            if self.masking_where_aliases.is_some()
-                                                && table_info.meta.masking_where_use_unmasked_value.contains(&field.column_id)
-                                                && matches!(metadata.columns().get(column.index.as_usize()), Some(ColumnEntry::BaseTableColumn(_)))
-                                            {
-                                                return None;
-                                            }
-                                            table_info
-                                                .meta
-                                                .column_mask_policy_columns_ids
-                                                .contains_key(&field.column_id)
-                                                .then_some(())
-                                        })
-                                })
-                            })
-                            .is_some();
-
-                    if has_masking_policy {
-                        // Only load the policy definition after table metadata proves this
-                        // column has an attached masking policy.
-                        let mask_expr = self.get_masking_policy_expr_for_column(
-                            &column,
-                            database.as_deref(),
-                            table.as_deref(),
-                        )?;
-
-                        if let Some(mask_expr) = mask_expr {
-                            // Set flag to prevent recursive masking policy application
-                            let old_in_masking_policy = self.in_masking_policy;
-                            self.in_masking_policy = true;
-
-                            // Recursively resolve the masking policy expression
-                            let result = self.resolve(&mask_expr);
-
-                            // Restore flag
-                            self.in_masking_policy = old_in_masking_policy;
-
-                            return result;
-                        }
-                    }
-
-                    self.check_grouping_column(span, &column)?;
-                    let data_type = *column.data_type.clone();
-                    (BoundColumnRef { span, column }.into(), data_type)
-                }
+                return self.resolve_bound_column(
+                    span,
+                    column,
+                    database.as_deref(),
+                    table.as_deref(),
+                );
             }
             NameResolutionResult::InternalColumn(column) => {
                 // add internal column binding into `BindContext`
@@ -266,6 +143,146 @@ where A: TypeCheckAdapter
         };
 
         Ok(Box::new((scalar, data_type)))
+    }
+
+    /// Resolve a column binding found by name resolution, applying its masking
+    /// policy. `database` and `table` qualify the masking policy arguments.
+    pub(crate) fn resolve_bound_column(
+        &mut self,
+        span: Span,
+        column: ColumnBinding,
+        database: Option<&str>,
+        table: Option<&str>,
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        // A path expression constructs virtual bindings internally. An SQL identifier
+        // must not expose those raw bindings after a policy or WHERE created them.
+        let raw_masked_virtual = {
+            let metadata = self.metadata.read();
+            match metadata.columns().get(column.index.as_usize()) {
+                Some(ColumnEntry::VirtualColumn(virtual_column)) => metadata
+                    .table(virtual_column.table_index)
+                    .table()
+                    .get_table_info()
+                    .meta
+                    .column_mask_policy_columns_ids
+                    .contains_key(&virtual_column.source_column_id),
+                _ => false,
+            }
+        };
+        if raw_masked_virtual {
+            return Err(ErrorCode::SemanticError(
+                "Internal virtual columns of masked columns cannot be referenced by name",
+            )
+            .set_span(span));
+        }
+        if let Some(virtual_expr) = column.virtual_expr {
+            if self.forbid_virtual_computed_column {
+                return Err(ErrorCode::SemanticError(
+                    "TTL expression must not reference a virtual computed column",
+                ));
+            }
+            let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
+            let expr = parse_expr(&sql_tokens, self.dialect)?;
+            return self.resolve(&expr);
+        }
+
+        // Fast path: Check if table has any masking policies at all before doing expensive async work
+        // BUT: skip masking policy application if we're already resolving a masking policy expression
+        // to prevent infinite recursion (e.g., policy references the masked column itself)
+        let has_masking_policy = self.apply_masking_policy
+            && !self.in_masking_policy
+            // Does this column reference a table with masking policy?
+            && column
+                .table_index
+                .and_then(|table_index| {
+                    // IMPORTANT: Extract all needed data before releasing the lock
+                    // to avoid holding the lock during fallback resolution
+                    let (table_entry_opt, db_name, tbl_name) = {
+                        let metadata = self.metadata.read();
+                        let entry = metadata.tables().get(table_index);
+                        (
+                            entry.is_some(),
+                            column.database_name.clone(),
+                            column.table_name.clone(),
+                        )
+                    }; // metadata lock is released here
+
+                    // Now handle the fallback case without holding the lock
+                    let final_table_index = if table_entry_opt {
+                        Some(table_index)
+                    } else {
+                        // table_index invalid - try fallback by name
+                        // This can happen in complex queries (e.g., REPLACE INTO with source columns)
+                        // where metadata context differs between binding phases
+                        if let (Some(db), Some(tbl)) =
+                            (db_name.as_ref(), tbl_name.as_ref())
+                        {
+                            // Re-acquire lock for lookup
+                            let metadata = self.metadata.read();
+                            metadata.get_table_index(Some(db), tbl)
+                        } else {
+                            None
+                        }
+                    };
+
+                    // Re-acquire lock to get table info
+                    final_table_index.and_then(|idx| {
+                        let metadata = self.metadata.read();
+                        let table_entry = metadata.tables().get(idx)?;
+                        let table_ref = table_entry.table();
+                        let table_info = table_ref.get_table_info();
+                        let table_schema = table_ref.schema();
+
+                        if table_info.meta.column_mask_policy_columns_ids.is_empty() {
+                            return None;
+                        }
+                        table_schema
+                            .fields()
+                            .iter()
+                            .find(|f| f.name == column.column_name)
+                            .and_then(|field| {
+                                if self.masking_where_aliases.is_some()
+                                    && table_info.meta.masking_where_use_unmasked_value.contains(&field.column_id)
+                                    && matches!(metadata.columns().get(column.index.as_usize()), Some(ColumnEntry::BaseTableColumn(_)))
+                                {
+                                    return None;
+                                }
+                                table_info
+                                    .meta
+                                    .column_mask_policy_columns_ids
+                                    .contains_key(&field.column_id)
+                                    .then_some(())
+                            })
+                    })
+                })
+                .is_some();
+
+        if has_masking_policy {
+            // Only load the policy definition after table metadata proves this
+            // column has an attached masking policy.
+            let mask_expr = self.get_masking_policy_expr_for_column(&column, database, table)?;
+
+            if let Some(mask_expr) = mask_expr {
+                // Set flag to prevent recursive masking policy application
+                let old_in_masking_policy = self.in_masking_policy;
+                self.in_masking_policy = true;
+
+                // Recursively resolve the masking policy expression
+                let result = self.resolve(&mask_expr);
+
+                // Restore flag
+                self.in_masking_policy = old_in_masking_policy;
+
+                return result;
+            }
+        }
+
+        self.check_grouping_column(span, &column)?;
+        let data_type = *column.data_type.clone();
+        Ok(Box::new((
+            BoundColumnRef { span, column }.into(),
+            data_type,
+        )))
     }
 
     /// In a SELECT WHERE that uses unmasked values, an alias stands for its

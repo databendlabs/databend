@@ -753,6 +753,145 @@ order by department;
 ----
 Engineering 160000.0
 
+## Test 27: JOIN USING and NATURAL JOIN compare masked values, like JOIN ON
+## Matching raw values would let a role infer masked data from row counts.
+statement ok
+DROP TABLE IF EXISTS masking_using_const
+
+statement ok
+DROP TABLE IF EXISTS masking_using_expr
+
+statement ok
+DROP TABLE IF EXISTS masking_using_plain
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_using_const_policy
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_using_expr_policy
+
+statement ok
+CREATE MASKING POLICY masking_using_const_policy AS (val INT) RETURNS INT -> -1
+
+statement ok
+CREATE MASKING POLICY masking_using_expr_policy AS (val INT) RETURNS INT -> val * 10
+
+statement ok
+CREATE TABLE masking_using_const(id INT, secret INT)
+
+statement ok
+INSERT INTO masking_using_const VALUES (1, 5), (2, 7), (3, 9)
+
+statement ok
+ALTER TABLE masking_using_const MODIFY COLUMN secret SET MASKING POLICY masking_using_const_policy
+
+statement ok
+CREATE TABLE masking_using_expr(id INT, secret INT)
+
+statement ok
+INSERT INTO masking_using_expr VALUES (1, 5), (2, 7), (3, 9)
+
+statement ok
+ALTER TABLE masking_using_expr MODIFY COLUMN secret SET MASKING POLICY masking_using_expr_policy
+
+statement ok
+CREATE TABLE masking_using_plain(id INT, secret INT)
+
+statement ok
+INSERT INTO masking_using_plain VALUES (1, 5), (2, 70)
+
+## A constant mask: the key does not reference its own table.
+query I
+SELECT count(*) FROM masking_using_const JOIN (SELECT 5 AS secret) s ON masking_using_const.secret = s.secret
+----
+0
+
+query I
+SELECT count(*) FROM masking_using_const JOIN (SELECT 5 AS secret) s USING (secret)
+----
+0
+
+query I
+SELECT count(*) FROM masking_using_const JOIN (SELECT -1 AS secret) s USING (secret)
+----
+3
+
+query I
+SELECT count(*) FROM masking_using_const NATURAL JOIN (SELECT 5 AS secret) s
+----
+0
+
+query II
+SELECT id, s.flag FROM masking_using_const LEFT JOIN (SELECT 5 AS secret, 1 AS flag) s USING (secret) ORDER BY id
+----
+1 NULL
+2 NULL
+3 NULL
+
+## A mask over the column: the key stays an equi-join key on the masked value.
+query I
+SELECT count(*) FROM masking_using_expr JOIN (SELECT 5 AS secret) s USING (secret)
+----
+0
+
+query I
+SELECT id FROM masking_using_expr JOIN (SELECT 70 AS secret) s USING (secret)
+----
+2
+
+query II
+SELECT masking_using_expr.id, p.id FROM masking_using_expr JOIN masking_using_plain p USING (secret)
+----
+2 2
+
+## NATURAL JOIN uses both id and the masked secret.
+query I
+SELECT id FROM masking_using_expr NATURAL JOIN masking_using_plain
+----
+2
+
+## ASOF USING compares the masked value in its range key.
+query I
+SELECT masking_using_expr.id FROM masking_using_expr ASOF JOIN masking_using_plain p USING (id, secret) ORDER BY masking_using_expr.id
+----
+1
+2
+
+## A derived column carries the masked value already and is not masked again.
+query I
+SELECT count(*) FROM (SELECT secret FROM masking_using_expr) e JOIN (SELECT 50 AS secret) s USING (secret)
+----
+1
+
+## The raw WHERE exception does not apply to JOIN USING.
+statement ok
+ALTER TABLE masking_using_expr MODIFY COLUMN secret SET MASKING POLICY masking_using_expr_policy OPTIONS (where_use_unmasked_value = true)
+
+query I
+SELECT count(*) FROM masking_using_expr WHERE secret = 5
+----
+1
+
+query I
+SELECT count(*) FROM masking_using_expr JOIN (SELECT 5 AS secret) s USING (secret)
+----
+0
+
+statement ok
+DROP TABLE masking_using_const
+
+statement ok
+DROP TABLE masking_using_expr
+
+statement ok
+DROP TABLE masking_using_plain
+
+statement ok
+DROP MASKING POLICY masking_using_const_policy
+
+statement ok
+DROP MASKING POLICY masking_using_expr_policy
+
 ## Cleanup
 statement ok
 drop table employees;
