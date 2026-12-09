@@ -12,7 +12,7 @@ CREATE CATALOG ctl TYPE=ICEBERG CONNECTION=(
     "s3.endpoint"='http://127.0.0.1:9002'
 );
 
-query IT rowsort
+query IR rowsort
 SELECT k, d FROM ctl.test.t_decimal_physical ORDER BY k;
 ----
 1 123.45
@@ -29,7 +29,7 @@ SELECT k FROM ctl.test.t_decimal_physical ORDER BY k;
 3
 4
 
-query IT
+query IR
 SELECT k, d FROM ctl.test.t_decimal_physical WHERE d > 0 ORDER BY k DESC LIMIT 2;
 ----
 4 42.00

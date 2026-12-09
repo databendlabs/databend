@@ -27,12 +27,12 @@ select a, b from @s1/t1;
 ----
 1 2
 
-query
+query II
 select a, `B` from @s1/t1;
 ----
 1 2
 
-query
+query II
 select a, b from @s1/t1(case_sensitive=>true);
 ----
 1 2
@@ -143,12 +143,12 @@ select a, b from @s1/t1;
 ----
 1 2
 
-query
+query II
 select a, `B` from @s1/t1;
 ----
 1 2
 
-query
+query II
 select a, b from @s1/t1(case_sensitive=>true);
 ----
 1 2
@@ -170,7 +170,7 @@ copy into t1 from @s1/t1 return_failed_only=true column_match_mode=CaseSensitive
 query error ambiguous
 select a from @s1/t2;
 
-query
+query II
 select `a`, `A` from @s1/t2(case_sensitive=>true);
 ----
 1 2

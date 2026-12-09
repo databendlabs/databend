@@ -868,7 +868,7 @@ select subtract_minutes('2026-09-26 08:34:00', 5)
 ----
 2026-09-26 08:29:00.000000
 
-query IIIIII
+query BBBBBB
 select
     add_hours('2026-09-26 08:34:00', 1) = add_hours(to_timestamp('2026-09-26 08:34:00'), 1),
     add_minutes('2026-09-26 08:34:00', 1) = add_minutes(to_timestamp('2026-09-26 08:34:00'), 1),

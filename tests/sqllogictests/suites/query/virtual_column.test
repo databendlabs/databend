@@ -29,7 +29,7 @@ show virtual columns from t1 like 'a''b%'
 statement ok
 insert into t1 values(4, '{"a":44,"b":4,"c":"value"}'), (5, '{"a":55,"b":5,"c":"bend"}'), (6, '6')
 
-query ITIT
+query ITTT
 select id, val['a'], val['b'], val['c'] from t1 order by id
 ----
 1 11 1 "test"
@@ -39,7 +39,7 @@ select id, val['a'], val['b'], val['c'] from t1 order by id
 5 55 5 "bend"
 6 NULL NULL NULL
 
-query ITITT
+query ITTTT
 select id, val['a'], val['b'], val['c'], val from t1 order by id
 ----
 1 11 1 "test" {"a":11,"b":1,"c":"test"}
@@ -49,7 +49,7 @@ select id, val['a'], val['b'], val['c'], val from t1 order by id
 5 55 5 "bend" {"a":55,"b":5,"c":"bend"}
 6 NULL NULL NULL 6
 
-query ITITT
+query ITTTT
 select id, val['a'], val['b'], val['c'], val['d'] from t1 order by id
 ----
 1 11 1 "test" NULL
@@ -59,7 +59,7 @@ select id, val['a'], val['b'], val['c'], val['d'] from t1 order by id
 5 55 5 "bend" NULL
 6 NULL NULL NULL NULL
 
-query ITIT
+query ITTT
 select id, val['a'], val['b'], val['c'] from t1 where val=3 or val=6 order by id
 ----
 3 NULL NULL NULL
@@ -71,13 +71,13 @@ select id, val['a'], val['b'], val from t1 where val=3 or val=6 order by id
 3 NULL NULL 3
 6 NULL NULL 6
 
-query ITIT
+query ITTT
 select id, val['a'], val['b'], val['c'] from t1 where val['a']=11 or val['a']=44 order by id
 ----
 1 11 1 "test"
 4 44 4 "value"
 
-query ITITT
+query ITTTT
 select id, val['a'], val['b'], val['c'], val from t1 where val['a']=11 or val['a']=44 order by id
 ----
 1 11 1 "test" {"a":11,"b":1,"c":"test"}
@@ -100,7 +100,7 @@ select t11.id, t11.a, t12.id, t12.a from(select id, val:a as a from t1)t11 join 
 4 44 4 44
 5 55 5 55
 
-query ITITI
+query ITTTT
 SELECT r.id, r.val['a'], r.val['b'], r.nval:a, r.nval:b FROM ( SELECT r.id, r.val, r.val as nval FROM t1 AS r) AS r order by id
 ----
 1 11 1 11 1
@@ -169,7 +169,7 @@ insert into t2 values(4, '{"a":44,"b":4,"c":"value"}'), (5, '{"a":55,"b":5,"c":"
 statement ok
 refresh virtual column on t2
 
-query ITIT
+query ITTT
 select id, val['a'], val['b'], val['c'] from t2 order by id
 ----
 1 11 1 "test"
@@ -179,7 +179,7 @@ select id, val['a'], val['b'], val['c'] from t2 order by id
 5 55 5 "bend"
 6 NULL NULL NULL
 
-query ITITT
+query ITTTT
 select id, val['a'], val['b'], val['c'], val from t2 order by id
 ----
 1 11 1 "test" {"a":11,"b":1,"c":"test"}
@@ -189,7 +189,7 @@ select id, val['a'], val['b'], val['c'], val from t2 order by id
 5 55 5 "bend" {"a":55,"b":5,"c":"bend"}
 6 NULL NULL NULL 6
 
-query ITITT
+query ITTTT
 select id, val['a'], val['b'], val['c'], val['d'] from t2 order by id
 ----
 1 11 1 "test" NULL
@@ -199,7 +199,7 @@ select id, val['a'], val['b'], val['c'], val['d'] from t2 order by id
 5 55 5 "bend" NULL
 6 NULL NULL NULL NULL
 
-query ITIT
+query ITTT
 select id, val['a'], val['b'], val['c'] from t2 where val=3 or val=6 order by id
 ----
 3 NULL NULL NULL
@@ -211,13 +211,13 @@ select id, val['a'], val['b'], val from t2 where val=3 or val=6 order by id
 3 NULL NULL 3
 6 NULL NULL 6
 
-query ITIT
+query ITTT
 select id, val['a'], val['b'], val['c'] from t2 where val['a']=11 or val['a']=44 order by id
 ----
 1 11 1 "test"
 4 44 4 "value"
 
-query ITITT
+query ITTTT
 select id, val['a'], val['b'], val['c'], val from t2 where val['a']=11 or val['a']=44 order by id
 ----
 1 11 1 "test" {"a":11,"b":1,"c":"test"}
@@ -240,7 +240,7 @@ select t21.id, t21.a, t22.id, t22.a from(select id, val:a as a from t2)t21 join 
 4 44 4 44
 5 55 5 55
 
-query ITITI
+query ITTTT
 SELECT r.id, r.val['a'], r.val['b'], r.nval:a, r.nval:b FROM ( SELECT r.id, r.val, r.val as nval FROM t2 AS r) AS r order by id
 ----
 1 11 1 11 1
@@ -300,7 +300,7 @@ test_virtual_column tweets data replies UInt64
 test_virtual_column tweets data text String
 test_virtual_column tweets data user.id UInt64
 
-query IITTIITF
+query ITTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL
@@ -333,7 +333,7 @@ test_virtual_column tweets data tags Variant
 test_virtual_column tweets data text String
 test_virtual_column tweets data user.id UInt64
 
-query IITTIITFIT
+query ITTTTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'], data['likes'], data['tags'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL NULL NULL
@@ -372,7 +372,7 @@ select virtual_column_size, row_count, virtual_columns_complete, virtual_column_
 2011 8 1 [{"column_id":0,"column_stat":{"in_memory_size":129,"max":"6/07","min":"1/08","null_count":0},"data_type":"String","len":66,"num_values":8,"offset":4,"path":"data.create"},{"column_id":1,"column_stat":null,"data_type":"Variant","len":36,"num_values":8,"offset":70,"path":"data.geo"},{"column_id":2,"column_stat":{"in_memory_size":65,"max":3.5,"min":1.9,"null_count":5},"data_type":"Decimal(18, 1)","len":71,"num_values":8,"offset":106,"path":"data.geo.lat"},{"column_id":3,"column_stat":{"in_memory_size":65,"max":8,"min":1,"null_count":0},"data_type":"UInt64","len":63,"num_values":8,"offset":177,"path":"data.id"},{"column_id":4,"column_stat":{"in_memory_size":65,"max":10,"min":0,"null_count":3},"data_type":"UInt64","len":55,"num_values":8,"offset":240,"path":"data.replies"},{"column_id":5,"column_stat":{"in_memory_size":129,"max":"x","min":"a","null_count":0},"data_type":"String","len":51,"num_values":8,"offset":295,"path":"data.text"},{"column_id":6,"column_stat":{"in_memory_size":65,"max":7,"min":1,"null_count":0},"data_type":"UInt64","len":72,"num_values":8,"offset":346,"path":"data.user.id"}]
 
 
-query IITTIITFIT
+query ITTTTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'], data['likes'], data['tags'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL NULL NULL
@@ -389,7 +389,7 @@ select id, data['id'], data['create'], data['text'], data['user']['id'], data['r
 statement ok
 UPDATE tweets SET data = '{"id":1, "create": "3/06", "text": "a", "user": {"id": 1}, "likes": 100}' WHERE id = 1;
 
-query IITTIITFIT
+query ITTTTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'], data['likes'], data['tags'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL 100 NULL
@@ -406,7 +406,7 @@ select id, data['id'], data['create'], data['text'], data['user']['id'], data['r
 statement ok
 DELETE FROM tweets WHERE id = 8;
 
-query IITTIITFIT
+query ITTTTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'], data['likes'], data['tags'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL 100 NULL
@@ -424,7 +424,7 @@ INSERT INTO tweets (id, data) VALUES
 (11, '{"id":11, "create": "3/16", "text": "w", "user": {"id": 9}, "replies": 2, "geo": {"lat": 1.5}}'),
 (12, '{"id":12, "create": "3/17", "text": "v", "user": {"id": 11}, "replies": 4, "geo": {"lat": 2.0}}');
 
-query IITTIITFIT
+query ITTTTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'], data['likes'], data['tags'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL 100 NULL
@@ -448,7 +448,7 @@ WHEN MATCHED THEN
 WHEN NOT MATCHED THEN
   INSERT (id, data) VALUES (source.id, source.data);
 
-query IITTIITFIT
+query ITTTTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'], data['likes'], data['tags'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL 100 NULL
@@ -476,7 +476,7 @@ WHEN NOT MATCHED THEN
 statement ok
 refresh virtual column on tweets
 
-query IITTIITFIT
+query ITTTTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'], data['likes'], data['tags'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL 100 NULL
@@ -523,7 +523,7 @@ select sum(row_count) from fuse_virtual_column_block_meta('test_virtual_column',
 ----
 24
 
-query IITTIITFIT
+query ITTTTTTTTT
 select id, data['id'], data['create'], data['text'], data['user']['id'], data['replies'], data['geo'], data['geo']['lat'], data['likes'], data['tags'] from tweets order by id;
 ----
 1 1 "3/06" "a" 1 NULL NULL NULL 100 NULL
@@ -923,7 +923,7 @@ refresh virtual column on t_prewhere_source
 statement ok
 insert into t_prewhere_source values (1, '{"a":44}', '{"a":-4}', 40), (3, '{"a":55}', '{"a":-5}', 50)
 
-query IT
+query TT
 select val['a'], w from t_prewhere_source where x = 1 and y > 0 order by y
 ----
 11 {"a":-1}

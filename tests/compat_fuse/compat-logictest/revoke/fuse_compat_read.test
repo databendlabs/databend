@@ -1,4 +1,4 @@
-query T
+query TTTTTT
 show grants for a;
 ----
 INSERT default.default.t NULL USER a GRANT INSERT ON 'default'.'default'.'t' TO 'a'@'%'
