@@ -5193,15 +5193,37 @@ impl SchemaApiTestSuite {
             "policy metadata should be gone after drop"
         );
 
-        // Undrop the table; masking policy entries should disappear.
+        // Undrop the table; the binding to the dropped policy is kept so that reads fail
+        // closed, and no table-policy reference is restored for it.
         mt.undrop_table(UndropTableReq {
             name_ident: table_name_ident.clone(),
         })
         .await?;
         table_info = util.get_table().await?;
+        let policy_entry = table_info
+            .meta
+            .column_mask_policy_columns_ids
+            .get(&number_column_id)
+            .expect("undropped table should keep the binding to the dropped policy");
+        assert_eq!(mask_cleanup_id, policy_entry.policy_id);
+        assert!(
+            mt.get_pb(&binding_ident).await?.is_none(),
+            "no table-policy reference should be restored for a dropped policy"
+        );
+
+        // The dangling binding can still be unset.
+        mt.set_table_column_mask_policy(SetTableColumnMaskPolicyReq {
+            tenant: tenant.clone(),
+            seq: MatchSeq::Exact(table_info.ident.seq),
+            table_id,
+            action: SetSecurityPolicyAction::Unset(u64::from(number_column_id)),
+            where_use_unmasked_value: false,
+        })
+        .await?;
+        table_info = util.get_table().await?;
         assert!(
             table_info.meta.column_mask_policy_columns_ids.is_empty(),
-            "undropped table should no longer reference the dropped policy"
+            "unset should remove the binding to the dropped policy"
         );
 
         // Create another masking policy and bind it.
@@ -5357,15 +5379,35 @@ impl SchemaApiTestSuite {
             "policy metadata should be gone after drop"
         );
 
-        // Undrop the table; row access policy entries should disappear.
+        // Undrop the table; the binding to the dropped policy is kept so that reads fail
+        // closed, and no table-policy reference is restored for it.
         mt.undrop_table(UndropTableReq {
             name_ident: table_name_ident.clone(),
         })
         .await?;
         table_info = util.get_table().await?;
+        let policy_entry = table_info
+            .meta
+            .row_access_policy_columns_ids
+            .as_ref()
+            .expect("undropped table should keep the binding to the dropped row access policy");
+        assert_eq!(cleanup_policy_id, policy_entry.policy_id);
+        assert!(
+            mt.get_pb(&binding_ident).await?.is_none(),
+            "no table-policy reference should be restored for a dropped policy"
+        );
+
+        // The dangling binding can still be unset by policy id.
+        mt.set_table_row_access_policy(SetTableRowAccessPolicyReq {
+            tenant: tenant.clone(),
+            table_id,
+            action: SetSecurityPolicyAction::Unset(cleanup_policy_id),
+        })
+        .await??;
+        table_info = util.get_table().await?;
         assert!(
             table_info.meta.row_access_policy_columns_ids.is_none(),
-            "undropped table should no longer reference the dropped row access policy"
+            "unset should remove the binding to the dropped row access policy"
         );
 
         // Create another row access policy and bind it.
