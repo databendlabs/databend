@@ -28,11 +28,13 @@ use databend_common_storages_fuse::operations::cleanup_vacuum_virtual_column_fil
 use databend_common_storages_fuse::operations::do_vacuum_virtual_column;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::check_expected_table_id;
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextTableAccess;
+use crate::sessions::TableContextTableManagement;
 
 pub struct VacuumVirtualColumnInterpreter {
     ctx: Arc<QueryContext>,
@@ -62,25 +64,41 @@ impl Interpreter for VacuumVirtualColumnInterpreter {
     #[async_backtrace::framed]
     fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
         Box::pin(async move {
-            let table = self
+            let mut table = self
                 .ctx
                 .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
                 .await?;
 
             table.check_mutable()?;
+            let _ = FuseTable::try_from_table(table.as_ref())?;
+            let is_temp = table.is_temp();
+            let expected_table_id = table.get_id();
 
-            let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-
-            let lock_guard = self
-                .ctx
-                .clone()
-                .acquire_table_lock(
+            let mut lock_guard = None;
+            if !is_temp {
+                drop(table);
+                lock_guard = self
+                    .ctx
+                    .clone()
+                    .acquire_table_lock_by_id(
+                        &self.plan.catalog,
+                        expected_table_id,
+                        &LockTableOption::LockWithRetry,
+                    )
+                    .await?;
+                self.ctx.evict_table_from_cache(
                     &self.plan.catalog,
                     &self.plan.database,
                     &self.plan.table,
-                    &LockTableOption::LockWithRetry,
-                )
-                .await?;
+                )?;
+                table = self
+                    .ctx
+                    .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
+                    .await?;
+                check_expected_table_id(table.get_id(), Some(expected_table_id))?;
+                table.check_mutable()?;
+            }
+            let fuse_table = FuseTable::try_from_table(table.as_ref())?;
 
             let mut build_res = PipelineBuildResult::create();
             let vacuum_result = do_vacuum_virtual_column(
