@@ -307,7 +307,7 @@ mod tests {
         let (fctx, blk) = (FunctionContext::default(), DataBlock::empty());
         let ev = Evaluator::new(&blk, &fctx, &r);
         let run = |f, a, t, e, rt| ev.run_lambda(f, a, t, e, rt, None).unwrap();
-        let thr = Value::Column(Int64Type::from_opt_data(vec![Some(2), None, Some(10)]));
+        let lim = Value::Column(Int64Type::from_opt_data(vec![Some(2), None, Some(10)]));
         let fa = Value::Column(arr(&[&[1, 3, 5], &[1, 2], &[5, 15]]));
         let fm = Value::Column(map(&[&[("a", 1), ("b", 4)], &[("c", 9)], &[
             ("d", 5),
@@ -315,7 +315,7 @@ mod tests {
         ]]));
         let r1 = run(
             "array_filter",
-            vec![thr.clone(), fa],
+            vec![lim.clone(), fa],
             vec![nit.clone(), at.clone()],
             &agt,
             &at,
@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(r1, Value::Column(arr(&[&[3, 5], &[], &[15]])));
         let r2 = run(
             "map_filter",
-            vec![thr, fm],
+            vec![lim, fm],
             vec![nit, mt.clone()],
             &mgt,
             &mt,

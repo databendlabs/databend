@@ -580,7 +580,7 @@ mod tests {
             connect(&down, &o);
         }
         let calls = Arc::new(AtomicUsize::new(0));
-        let thr = BlockThreshold {
+        let lim = BlockThreshold {
             max_rows,
             max_bytes: usize::MAX,
             cur_rows: 0,
@@ -588,7 +588,7 @@ mod tests {
         };
         let dt = vec![DataType::Number(NumberDataType::UInt64)];
         let mut ptr =
-            TransformRowsFetcher::create(i, o, 0, MockFetcher(calls.clone(), bar), false, dt, thr);
+            TransformRowsFetcher::create(i, o, 0, MockFetcher(calls.clone(), bar), false, dt, lim);
         let p = unsafe { ptr.as_any() }
             .downcast_mut::<TransformRowsFetcher<MockFetcher>>()
             .unwrap();

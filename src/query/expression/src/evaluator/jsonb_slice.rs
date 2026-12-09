@@ -141,7 +141,7 @@ mod tests {
             }
             b.build()
         };
-        let (at, ot, sc) = (
+        let (at, obj, sc) = (
             ARRAY_CONTAINER_TAG,
             OBJECT_CONTAINER_TAG,
             SCALAR_CONTAINER_TAG,
@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(dec(&el), r#"null,true,false,42,"hi",[1,2],{"a":"b"}"#);
         assert_eq!((off, inv), (vec![0, 7, 7, 7, 7, 7, 7, 7], inv_e.clone()));
 
-        let bad_o = w(&[ot | 2, st | 1, st | 1, tr, st | 50], b"km");
+        let bad_o = w(&[obj | 2, st | 1, st | 1, tr, st | 50], b"km");
         let o_mix = enc(r#"{"a":1,"b":"hi","c":null,"d":[10],"e":{"x":true}}"#);
         let ocol = bcol(&[
             o_mix,
@@ -194,7 +194,7 @@ mod tests {
         }
         let mut kb = StringColumnBuilder::with_capacity(4);
         let mut vb = BinaryColumnBuilder::with_capacity(4, 32);
-        for b in [bad_o, w(&[ot | 1, tr, nl], &[])] {
+        for b in [bad_o, w(&[obj | 1, tr, nl], &[])] {
             assert!(slice_object(&b, &mut kb, &mut vb).is_none() && kb.len() == 0 && vb.is_empty());
         }
     }
