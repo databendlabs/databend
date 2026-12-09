@@ -932,5 +932,77 @@ select val['a'], w from t_prewhere_source where x = 1 and y > 0 order by y
 statement ok
 drop table t_prewhere_source
 
+# Legacy blocks written while enable_virtual_column = false have no persisted
+# virtual_path_statistics. Enabling virtual columns and running REFRESH VIRTUAL
+# COLUMN must sample/build segment layouts in one pass, return exact refreshed
+# block counts, preserve zero-copy nested arrays/empty objects/explicit JSON
+# nulls, and support idempotent re-runs, LIMIT, and OVERWRITE.
+statement ok
+create or replace table t_refresh_legacy_and_nested(id int, data variant) storage_format = 'parquet' enable_virtual_column = false
+
+statement ok
+insert into t_refresh_legacy_and_nested values
+  (1, '{"item":{"id":101,"title":"phone","variations":[{"sku":"s1","qty":3},{"sku":"s2","qty":0}],"empty_meta":{},"nullable_tag":null,"mixed":10}}'),
+  (2, '{"item":{"id":102,"title":"laptop","variations":[{"sku":"s3","qty":7}],"empty_meta":{},"nullable_tag":"vip","mixed":"twenty"}}')
+
+statement ok
+insert into t_refresh_legacy_and_nested values
+  (3, '{"item":{"id":103,"title":"tablet","variations":[]," tail_only":"rare_1"}}'),
+  (4, '{"item":{"id":104,"title":"watch","variations":[{"sku":"s4","qty":1}],"mixed":40.5}}')
+
+statement ok
+alter table t_refresh_legacy_and_nested set options(enable_virtual_column = true)
+
+# LIMIT 1 refreshes only the first 1-block segment and returns 1.
+query I
+refresh virtual column for t_refresh_legacy_and_nested limit 1
+----
+1
+
+# A subsequent refresh without OVERWRITE refreshes only the remaining 1-block segment.
+query I
+refresh virtual column for t_refresh_legacy_and_nested
+----
+1
+
+# All blocks now have sidecars: another refresh without OVERWRITE does 0 work.
+query I
+refresh virtual column for t_refresh_legacy_and_nested
+----
+0
+
+# OVERWRITE rebuilds all 2 blocks across both segments.
+query I
+refresh virtual column for t_refresh_legacy_and_nested overwrite
+----
+2
+
+query IITTTTT
+select
+  id,
+  data['item']['id']::int,
+  data['item']['title']::string,
+  data['item']['variations'][0]['sku']::string,
+  data['item']['empty_meta'],
+  data['item']['nullable_tag'],
+  data['item']['mixed']
+from t_refresh_legacy_and_nested
+order by id
+----
+1 101 phone s1 {} null 10
+2 102 laptop s3 {} "vip" "twenty"
+3 103 tablet NULL NULL NULL NULL
+4 104 watch s4 NULL NULL 40.5
+
+# Whole-object reconstruction must remain lossless alongside virtual-column pruning.
+query IT
+select id, data['item'] from t_refresh_legacy_and_nested where data['item']['id']::int >= 103 order by id
+----
+3 {" tail_only":"rare_1","id":103,"title":"tablet","variations":[]}
+4 {"id":104,"mixed":40.5,"title":"watch","variations":[{"qty":1,"sku":"s4"}]}
+
+statement ok
+drop table t_refresh_legacy_and_nested
+
 statement ok
 DROP DATABASE test_virtual_column

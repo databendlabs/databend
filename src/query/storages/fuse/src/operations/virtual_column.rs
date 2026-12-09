@@ -12,29 +12,48 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use databend_common_base::base::Progress;
+use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::execute_futures_in_parallel;
+use databend_common_catalog::plan::PartInfo;
+use databend_common_catalog::plan::PartInfoPtr;
+use databend_common_catalog::plan::PartInfoType;
+use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockMetaInfo;
+use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
+use databend_common_expression::TableSchemaRef;
+use databend_common_expression::local_block_meta_serde;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_nums;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::OneBlockSource;
+use databend_common_pipeline::sources::PrefetchAsyncSource;
+use databend_common_pipeline_transforms::processors::AsyncTransform;
+use databend_common_pipeline_transforms::processors::BlockMetaTransform;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
+use databend_common_pipeline_transforms::processors::UnknownMode;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::RefreshSelection;
 use databend_storages_common_cache::CachePolicy;
@@ -52,7 +71,9 @@ use log::debug;
 use log::info;
 use opendal::ErrorKind;
 use opendal::Operator;
+use parking_lot::Mutex;
 
+use crate::BlockReadResult;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX;
@@ -65,6 +86,7 @@ use crate::io::TableFiles;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnBuilder;
 use crate::io::VirtualColumnLayoutPlanner;
+use crate::io::VirtualColumnState;
 use crate::io::WriteSettings;
 use crate::io::read::read_segment_stats;
 use crate::io::write_data;
@@ -75,6 +97,13 @@ use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
 use crate::operations::TableMutationAggregator;
 use crate::operations::ensure_legacy_block;
+
+/// Number of equidistant blocks sampled per legacy segment when persisted path
+/// statistics are absent. Sampled `DataBlock`s are retained locally so local
+/// workers build `_vb_v2` directly from memory without re-reading S3.
+const LEGACY_LAYOUT_SAMPLE_BLOCKS: usize = 8;
+
+const VIRTUAL_COLUMN_PROGRESS_LOG_STEP: usize = 10;
 
 #[derive(Clone, Debug)]
 pub struct VirtualColumnRefreshResult {
@@ -90,39 +119,62 @@ pub struct VirtualColumnVacuumResult {
     pub need_cleanup: bool,
 }
 
-// Refresh virtual columns in two phases:
-// 1) Prepare virtual column files for selected blocks (slow path, no commit).
-// 2) Re-read the latest snapshot and commit updated block metas (fast path).
+/// Fine-grained 1-block partition unit for distributed virtual-column sidecar
+/// generation. Segment-wide `VirtualColumnLayout`s are carried once per node on
+/// `SidecarRefreshSource` rather than duplicated per block.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Clone, Debug)]
+pub struct VirtualColumnRefreshPartInfo {
+    pub index: BlockMetaIndex,
+    pub block_meta: Arc<BlockMeta>,
+}
 
-// Prepare is intentionally lock-free: it only writes virtual files and returns draft metas.
-#[async_backtrace::framed]
-pub async fn prepare_refresh_virtual_column(
-    ctx: Arc<dyn TableContext>,
-    fuse_table: &FuseTable,
-    limit: Option<u64>,
-    overwrite: bool,
-    selection: Option<RefreshSelection>,
-) -> Result<Vec<VirtualColumnRefreshResult>> {
-    if !fuse_table.enable_virtual_column() {
-        return Err(ErrorCode::VirtualColumnError(
-            "Virtual column write is disabled for table, set table option enable_virtual_column=true first",
-        ));
+#[typetag::serde(name = "virtual_column_refresh_part")]
+impl PartInfo for VirtualColumnRefreshPartInfo {
+    fn as_any(&self) -> &dyn Any {
+        self
     }
-    let start = Instant::now();
-    let Some(snapshot) = fuse_table
-        .read_table_snapshot_with_policy(ctx.cache_policy())
-        .await?
-    else {
-        // no snapshot
-        info!(
-            "Prepare virtual column refresh finished in {} ms (no snapshot)",
-            start.elapsed().as_millis()
-        );
-        return Ok(vec![]);
-    };
-    let table_schema = fuse_table.schema();
 
-    // Collect source fields used by virtual columns.
+    fn equals(&self, info: &Box<dyn PartInfo>) -> bool {
+        info.as_any()
+            .downcast_ref::<VirtualColumnRefreshPartInfo>()
+            .is_some_and(|other| self == other)
+    }
+
+    fn hash(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.index.segment_idx.hash(&mut hasher);
+        self.index.block_idx.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn part_type(&self) -> PartInfoType {
+        PartInfoType::BlockLevel
+    }
+}
+
+impl VirtualColumnRefreshPartInfo {
+    pub fn create(index: BlockMetaIndex, block_meta: Arc<BlockMeta>) -> PartInfoPtr {
+        Arc::new(Box::new(Self { index, block_meta }))
+    }
+
+    pub fn from_part(info: &PartInfoPtr) -> Result<&Self> {
+        info.as_any().downcast_ref::<Self>().ok_or_else(|| {
+            ErrorCode::Internal("Cannot downcast PartInfo to VirtualColumnRefreshPartInfo")
+        })
+    }
+}
+
+/// Planned round of distributed virtual-column sidecar generation.
+pub struct PlannedVirtualColumnRefresh {
+    pub snapshot: Arc<TableSnapshot>,
+    pub parts: Partitions,
+    pub segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
+    pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
+    pub planned_block_locations: Vec<String>,
+    pub has_more: bool,
+}
+
+pub fn virtual_column_source_fields(table_schema: &TableSchemaRef) -> (TableSchemaRef, Vec<usize>) {
     let mut fields = Vec::new();
     let mut field_indices = Vec::new();
     for (i, f) in table_schema.fields().iter().enumerate() {
@@ -134,37 +186,57 @@ pub async fn prepare_refresh_virtual_column(
         fields.push(f.clone());
         field_indices.push(i);
     }
-
     let source_schema = Arc::new(TableSchema {
         fields,
         ..table_schema.as_ref().clone()
     });
+    (source_schema, field_indices)
+}
 
-    let virtual_column_builder = VirtualColumnBuilder::try_create(
+/// Plans one bounded round of virtual-column sidecar work using:
+/// 1. Concurrent `SegmentInfo` reads (`CachePolicy::READ_ONLY`), zero `SegmentStatistics` reads.
+/// 2. `O(1)` metadata-first `VirtualColumnLayoutPlanner::add_blocks` (0 block reads whenever
+///    persisted `virtual_path_statistics` or `virtual_block_meta` cover `>= min(N, 8)` blocks).
+/// 3. Constant `K = min(N, 8)` equidistant block sampling for legacy segments without metadata,
+///    forwarding those decoded `DataBlock`s in `presampled_blocks` to avoid local re-reads.
+#[async_backtrace::framed]
+pub async fn plan_refresh_virtual_column(
+    ctx: Arc<dyn TableContext>,
+    fuse_table: &FuseTable,
+    limit: Option<u64>,
+    overwrite: bool,
+    selection: Option<RefreshSelection>,
+    round_block_budget: Option<usize>,
+    excluded_blocks: &HashSet<String>,
+) -> Result<Option<PlannedVirtualColumnRefresh>> {
+    if !fuse_table.enable_virtual_column() {
+        return Err(ErrorCode::VirtualColumnError(
+            "Virtual column write is disabled for table, set table option enable_virtual_column=true first",
+        ));
+    }
+    let start = Instant::now();
+    let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
+    let Some(snapshot) = fuse_table.read_table_snapshot_with_policy(policy).await? else {
+        info!(
+            "Plan virtual column refresh finished in {} ms (no snapshot)",
+            start.elapsed().as_millis()
+        );
+        return Ok(None);
+    };
+
+    let table_schema = fuse_table.schema();
+    let (source_schema, field_indices) = virtual_column_source_fields(&table_schema);
+    if field_indices.is_empty() {
+        return Err(ErrorCode::VirtualColumnError(
+            "Virtual column only support variant type, but this table don't have variant type fields",
+        ));
+    }
+    // Validate builder creation early (same error semantics as before).
+    let _ = VirtualColumnBuilder::try_create(
         source_schema.clone(),
         fuse_table.virtual_column_layout_policy(),
     )?;
-    info!(
-        "Preparing virtual column refresh for table_id={} with {} variant source fields",
-        fuse_table.get_id(),
-        field_indices.len()
-    );
 
-    let projection = Projection::Columns(field_indices);
-    let block_reader =
-        fuse_table.create_block_reader(ctx.clone(), projection, CachePolicy::READ_ONLY)?;
-
-    let segment_reader = SegmentInfoReader::new(fuse_table.get_operator(), table_schema);
-    let file_owner = fuse_table.file_owner();
-    let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
-    let segment_cache = FuseCaches::instance().segments.with_policy(policy);
-
-    let write_settings = fuse_table.get_write_settings();
-    let storage_format = write_settings.storage_format;
-
-    let operator = fuse_table.get_operator_ref();
-
-    let limit = limit.unwrap_or_default() as usize;
     let segment_filter = selection.as_ref().and_then(|sel| match sel {
         RefreshSelection::SegmentLocation(loc) => Some(loc.clone()),
         _ => None,
@@ -173,51 +245,90 @@ pub async fn prepare_refresh_virtual_column(
         RefreshSelection::BlockLocation(loc) => Some(loc.clone()),
         _ => None,
     });
+
+    let mut candidate_segments = Vec::new();
     let mut matched_selection = false;
-    let mut reached_limit = false;
-    let mut skipped_has_sidecar = 0usize;
-    let mut selected_blocks = 0usize;
-    let settings = ReadSettings::from_ctx(&ctx)?;
-    // Refresh plans one complete segment at a time. All blocks rebuilt in a
-    // segment share one adaptive direct/shared layout, while materialization is
-    // deferred to bounded workers without retaining decoded source blocks.
-    let mut virtual_column_tasks = Vec::new();
-    for (location, ver) in snapshot.segments.iter() {
-        if reached_limit {
-            break;
-        }
+    for (segment_idx, (location, ver)) in snapshot.segments.iter().enumerate() {
         if let Some(target) = segment_filter.as_ref() {
             if location != target {
                 continue;
             }
             matched_selection = true;
         }
-        let segment_info = segment_cache
-            .get_for_table(&file_owner, &segment_reader, &(location.to_string(), *ver))
-            .await?;
+        candidate_segments.push((segment_idx, (location.clone(), *ver)));
+    }
+
+    if candidate_segments.is_empty() {
+        if let Some(RefreshSelection::SegmentLocation(loc)) = selection.as_ref() {
+            return Err(ErrorCode::VirtualColumnError(format!(
+                "segment_location '{loc}' not found"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
+    let seg_workers = max_threads.min(candidate_segments.len()).max(1);
+    let operator = fuse_table.get_operator();
+    let file_owner = fuse_table.file_owner();
+
+    let loaded_segments = execute_futures_in_parallel(
+        candidate_segments
+            .into_iter()
+            .map(|(segment_idx, loc_ver)| {
+                let operator = operator.clone();
+                let schema = table_schema.clone();
+                let file_owner = file_owner.clone();
+                async move {
+                    let segment_reader = SegmentInfoReader::new(operator, schema);
+                    let segment_cache = FuseCaches::instance().segments.with_policy(policy);
+                    let seg = segment_cache
+                        .get_for_table(&file_owner, &segment_reader, &loc_ver)
+                        .await?;
+                    Result::<_>::Ok((segment_idx, seg))
+                }
+            }),
+        seg_workers,
+        seg_workers * 2,
+        "vc-refresh-read-segments".to_owned(),
+    )
+    .await?
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+
+    let user_limit = limit.unwrap_or_default() as usize;
+    let effective_budget = match (user_limit > 0, round_block_budget) {
+        (true, _) => user_limit,
+        (false, Some(budget)) => budget,
+        (false, None) => 0,
+    };
+
+    let layout_policy = fuse_table.virtual_column_layout_policy();
+    let storage_format = fuse_table.get_write_settings().storage_format;
+    let read_settings = ReadSettings::from_ctx(&ctx)?;
+    let mut lazy_block_reader: Option<Arc<BlockReader>> = None;
+
+    let mut part_infos = Vec::new();
+    let mut segment_layouts = HashMap::new();
+    let mut presampled_map = HashMap::new();
+    let mut planned_locations = Vec::new();
+    let mut selected_blocks = 0usize;
+    let mut has_more = false;
+
+    for (segment_idx, segment_info) in loaded_segments {
         let block_metas = segment_info.block_metas()?;
-        let stats = match segment_info.summary.additional_stats_loc() {
-            Some(loc) => {
-                let mut stats =
-                    Arc::unwrap_or_clone(read_segment_stats(operator.clone(), loc, policy).await?);
-                stats.align_to_blocks(block_metas.len())?;
-                Some(stats)
-            }
-            _ => None,
-        };
         if let Some(target) = block_filter.as_ref() {
-            if !block_metas
-                .iter()
-                .any(|block_meta| &block_meta.location.0 == target)
-            {
+            if !block_metas.iter().any(|bm| &bm.location.0 == target) {
                 continue;
             }
-            // A block selection identifies its owning segment. Refresh planning
-            // and materialization remain segment-scoped.
             matched_selection = true;
         }
-        let mut segment_blocks = Vec::new();
+
+        let mut segment_selected: Vec<(usize, Arc<BlockMeta>)> = Vec::new();
         for (block_idx, block_meta) in block_metas.iter().enumerate() {
+            if excluded_blocks.contains(&block_meta.location.0) {
+                continue;
+            }
             let mut has_legacy_virtual = false;
             let has_sidecar_data = block_meta.virtual_block_meta.as_ref().is_some_and(|meta| {
                 if TableMetaLocationGenerator::is_legacy_virtual_block_location(
@@ -228,97 +339,133 @@ pub async fn prepare_refresh_virtual_column(
                 meta.virtual_column_size > 0
             });
             if !overwrite && has_sidecar_data && !has_legacy_virtual {
-                skipped_has_sidecar += 1;
                 continue;
             }
-
-            segment_blocks.push((
-                block_meta.clone(),
-                stats
-                    .as_ref()
-                    .and_then(|value| value.block_hlls.get(block_idx))
-                    .cloned(),
-            ));
+            ensure_legacy_block(block_meta, "virtual column refresh")?;
+            segment_selected.push((block_idx, block_meta.clone()));
         }
-        if segment_blocks.is_empty() {
+
+        if segment_selected.is_empty() {
             if block_filter.is_some() && matched_selection {
-                reached_limit = true;
+                break;
             }
             continue;
         }
-        // LIMIT is segment-granular: never split the work of one segment.
-        if limit > 0 && selected_blocks > 0 && selected_blocks + segment_blocks.len() > limit {
+
+        // Segment-granular limit / round budget: never split one segment across commits.
+        if effective_budget > 0
+            && selected_blocks > 0
+            && selected_blocks + segment_selected.len() > effective_budget
+        {
+            if user_limit == 0 {
+                has_more = true;
+            }
             break;
         }
 
-        // Reuse complete segment-local path metadata when available. Otherwise
-        // scan one source block at a time, collect bounded statistics, and release
-        // the decoded Variant data before continuing.
-        let mut planner =
-            VirtualColumnLayoutPlanner::create(fuse_table.virtual_column_layout_policy());
-        let mut scanned_path_builder = None;
-        let mut scanned_rows = 0u64;
-        let mut metadata_reused_blocks = 0usize;
-        let mut scanned_blocks = 0usize;
-        let selected_locations = segment_blocks
-            .iter()
-            .map(|(meta, _)| meta.location.0.clone())
-            .collect::<HashSet<_>>();
-        let mut build_tasks = Vec::with_capacity(segment_blocks.len());
-        for (block_meta, column_hlls) in segment_blocks {
-            if !planner.add_block_if_complete(
-                segment_info.summary.virtual_segment_schema.as_ref(),
-                &block_meta,
-            ) {
-                ensure_legacy_block(&block_meta, "virtual column refresh")?;
-                let block = block_reader
-                    .read_by_meta(&settings, &block_meta, &storage_format)
-                    .await?;
-                if scanned_path_builder.is_none() {
-                    scanned_path_builder = Some(JsonPathStatisticsBuilder::try_create(
-                        source_schema.clone(),
-                        fuse_table.virtual_column_layout_policy(),
-                    )?);
-                }
-                scanned_path_builder.as_mut().unwrap().add_block(&block)?;
-                scanned_rows += block.num_rows() as u64;
-                scanned_blocks += 1;
-            } else {
-                metadata_reused_blocks += 1;
-            }
-            build_tasks.push(VirtualColumnBuildTask {
-                block_location: block_meta.location.0.clone(),
-                block_meta,
-                column_hlls,
-            });
-        }
-        if let Some(mut scanned_path_builder) = scanned_path_builder {
-            let scanned_statistics = scanned_path_builder.finalize();
-            planner.add_draft_statistics(&scanned_statistics, scanned_rows);
-        }
-        debug!(
-            "Virtual column refresh planning reused metadata for {} blocks and scanned {} blocks",
-            metadata_reused_blocks, scanned_blocks
-        );
+        // Metadata-first layout planning (reuses direct column stats + persisted path stats).
+        let mut planner = VirtualColumnLayoutPlanner::create(layout_policy);
         planner.add_blocks(
             segment_info.summary.virtual_segment_schema.as_ref(),
-            block_metas
-                .iter()
-                .filter(|meta| !selected_locations.contains(meta.location.0.as_str()))
-                .map(AsRef::as_ref),
+            block_metas.iter().map(AsRef::as_ref),
         );
-        let Some(layout) = planner.build() else {
-            continue;
-        };
-        selected_blocks += build_tasks.len();
-        virtual_column_tasks.push(VirtualColumnSegmentBuildTask {
-            layout: Arc::new(layout),
-            blocks: build_tasks,
-        });
-        if limit > 0 && selected_blocks >= limit || block_filter.is_some() {
-            reached_limit = true;
+
+        let blocks_with_meta = block_metas
+            .iter()
+            .filter(|bm| {
+                bm.virtual_block_meta.is_some()
+                    || bm
+                        .virtual_path_statistics
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty())
+            })
+            .count();
+        let min_meta_needed = block_metas.len().min(LEGACY_LAYOUT_SAMPLE_BLOCKS);
+
+        if blocks_with_meta < min_meta_needed {
+            // Legacy segment without persisted path statistics: sample up to K=8
+            // equidistant blocks concurrently and cache decoded DataBlocks for reuse.
+            let reader = match &lazy_block_reader {
+                Some(r) => r.clone(),
+                None => {
+                    let r = fuse_table.create_block_reader(
+                        ctx.clone(),
+                        Projection::Columns(field_indices.clone()),
+                        CachePolicy::READ_ONLY,
+                    )?;
+                    lazy_block_reader = Some(r.clone());
+                    r
+                }
+            };
+            let sample_count = segment_selected.len().min(LEGACY_LAYOUT_SAMPLE_BLOCKS);
+            let sample_targets: Vec<Arc<BlockMeta>> = (0..sample_count)
+                .map(|i| {
+                    let pos = i * segment_selected.len() / sample_count;
+                    segment_selected[pos].1.clone()
+                })
+                .collect();
+            let sample_workers = max_threads.min(sample_targets.len()).max(1);
+            let sampled_blocks = execute_futures_in_parallel(
+                sample_targets.into_iter().map(|bm| {
+                    let reader = reader.clone();
+                    let settings = read_settings;
+                    async move {
+                        let block = reader.read_by_meta(&settings, &bm, &storage_format).await?;
+                        Result::<_>::Ok((bm.location.0.clone(), block))
+                    }
+                }),
+                sample_workers,
+                sample_workers * 2,
+                "vc-refresh-sample-layout".to_owned(),
+            )
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+
+            let mut path_builder =
+                JsonPathStatisticsBuilder::try_create(source_schema.clone(), layout_policy)?;
+            let mut sampled_rows = 0u64;
+            for (loc, block) in sampled_blocks {
+                path_builder.add_block(&block)?;
+                sampled_rows += block.num_rows() as u64;
+                presampled_map.insert(loc, block);
+            }
+            let draft_stats = path_builder.finalize();
+            planner.add_draft_statistics(&draft_stats, sampled_rows);
+            debug!(
+                "Virtual column refresh sampled {} blocks ({} rows) for segment {}",
+                sample_count, sampled_rows, segment_idx
+            );
+        }
+
+        if let Some(layout) = planner.build() {
+            segment_layouts.insert(segment_idx, Arc::new(layout));
+        }
+
+        selected_blocks += segment_selected.len();
+        for (block_idx, block_meta) in segment_selected {
+            planned_locations.push(block_meta.location.0.clone());
+            part_infos.push(VirtualColumnRefreshPartInfo::create(
+                BlockMetaIndex {
+                    segment_idx,
+                    block_idx,
+                },
+                block_meta,
+            ));
+        }
+
+        if block_filter.is_some() {
+            break;
+        }
+        if effective_budget > 0 && selected_blocks >= effective_budget {
+            if user_limit == 0 {
+                // Check whether subsequent segments still have unrefreshed work.
+                has_more = true;
+            }
+            break;
         }
     }
+
     if let (Some(sel), false) = (selection.as_ref(), matched_selection) {
         let message = match sel {
             RefreshSelection::SegmentLocation(loc) => {
@@ -331,44 +478,398 @@ pub async fn prepare_refresh_virtual_column(
         return Err(ErrorCode::VirtualColumnError(message));
     }
 
-    if virtual_column_tasks.is_empty() {
-        info!(
-            "Prepare virtual column refresh finished in {} ms (no tasks, skipped: {} with sidecar)",
-            start.elapsed().as_millis(),
-            skipped_has_sidecar,
-        );
-        return Ok(vec![]);
+    if part_infos.is_empty() {
+        return Ok(None);
     }
 
-    let block_nums = virtual_column_tasks
-        .iter()
-        .map(|segment| segment.blocks.len())
-        .sum::<usize>();
     info!(
-        "Prepared {} blocks for virtual column refresh (limit={}, overwrite={})",
-        block_nums, limit, overwrite
+        "Planned {} blocks across {} segments for virtual column refresh in {} ms",
+        part_infos.len(),
+        segment_layouts.len().max(1),
+        start.elapsed().as_millis()
     );
 
-    let result = build_virtual_columns(
-        ctx,
-        block_reader,
-        storage_format,
-        operator.clone(),
-        write_settings.clone(),
-        virtual_column_builder,
-        virtual_column_tasks,
-    )
-    .await;
-    if result.is_ok() {
-        info!(
-            "Prepare virtual column refresh finished in {} ms",
-            start.elapsed().as_millis()
-        );
-    }
-    result
+    Ok(Some(PlannedVirtualColumnRefresh {
+        snapshot,
+        parts: Partitions::create(PartitionsShuffleKind::Mod, part_infos),
+        segment_layouts,
+        presampled_blocks: Arc::new(Mutex::new(presampled_map)),
+        planned_block_locations: planned_locations,
+        has_more,
+    }))
 }
 
-// Commit is a short phase that only updates snapshot metadata using the prepared drafts.
+pub enum VirtualColumnRefreshInput {
+    Raw {
+        index: BlockMetaIndex,
+        block_meta: Arc<BlockMeta>,
+        read_res: BlockReadResult,
+    },
+    PreDecoded {
+        index: BlockMetaIndex,
+        block_meta: Arc<BlockMeta>,
+        block: DataBlock,
+    },
+}
+
+local_block_meta_serde!(VirtualColumnRefreshInput);
+
+#[typetag::serde(name = "virtual_column_refresh_input")]
+impl BlockMetaInfo for VirtualColumnRefreshInput {}
+
+impl std::fmt::Debug for VirtualColumnRefreshInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VirtualColumnRefreshInput").finish()
+    }
+}
+
+pub struct BuiltVirtualColumnSidecar {
+    pub index: BlockMetaIndex,
+    pub block_meta: Arc<BlockMeta>,
+    pub state: VirtualColumnState,
+}
+
+local_block_meta_serde!(BuiltVirtualColumnSidecar);
+
+#[typetag::serde(name = "built_virtual_column_sidecar")]
+impl BlockMetaInfo for BuiltVirtualColumnSidecar {}
+
+impl std::fmt::Debug for BuiltVirtualColumnSidecar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltVirtualColumnSidecar").finish()
+    }
+}
+
+/// Async source processor: downloads raw compressed Parquet Variant column
+/// chunks from S3 (`CachePolicy::READ_ONLY`) without blocking async threads on
+/// decompression, and reuses any locally pre-sampled `DataBlock`s in-memory.
+pub struct VirtualColumnRefreshSource {
+    ctx: Arc<dyn TableContext>,
+    block_reader: Arc<BlockReader>,
+    presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
+    prefetch_num: usize,
+}
+
+impl VirtualColumnRefreshSource {
+    pub fn create(
+        ctx: Arc<dyn TableContext>,
+        block_reader: Arc<BlockReader>,
+        presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
+        prefetch_num: usize,
+    ) -> Self {
+        Self {
+            ctx,
+            block_reader,
+            presampled_blocks,
+            prefetch_num,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PrefetchAsyncSource for VirtualColumnRefreshSource {
+    const NAME: &'static str = "VirtualColumnRefreshSource";
+    const SKIP_EMPTY_DATA_BLOCK: bool = false;
+
+    fn is_full(&self, prefetched: &[DataBlock]) -> bool {
+        prefetched.len() >= self.prefetch_num
+    }
+
+    async fn generate(&mut self) -> Result<Option<DataBlock>> {
+        let Some(part) = self.ctx.get_partition() else {
+            return Ok(None);
+        };
+        let part = VirtualColumnRefreshPartInfo::from_part(&part)?;
+        ensure_legacy_block(&part.block_meta, "virtual column refresh")?;
+
+        let cached = self
+            .presampled_blocks
+            .lock()
+            .remove(&part.block_meta.location.0);
+        if let Some(block) = cached {
+            return Ok(Some(DataBlock::empty_with_meta(Box::new(
+                VirtualColumnRefreshInput::PreDecoded {
+                    index: part.index.clone(),
+                    block_meta: part.block_meta.clone(),
+                    block,
+                },
+            ))));
+        }
+
+        let settings = ReadSettings::from_ctx(&self.ctx)?;
+        let read_res = self
+            .block_reader
+            .read_files_by_merge_io(&settings, &part.block_meta.data_files(), &None)
+            .await?;
+        Ok(Some(DataBlock::empty_with_meta(Box::new(
+            VirtualColumnRefreshInput::Raw {
+                index: part.index.clone(),
+                block_meta: part.block_meta.clone(),
+                read_res,
+            },
+        ))))
+    }
+}
+
+/// Synchronous CPU transform: decompresses source Parquet chunks, runs the
+/// zero-copy `VirtualColumnBuilder`, releases the source `DataBlock`, and emits
+/// the serialized `_vb_v2` Parquet buffer to the async upload stage.
+pub struct BuildVirtualColumnTransform {
+    scan_progress: Arc<Progress>,
+    block_reader: Arc<BlockReader>,
+    storage_format: FuseStorageFormat,
+    write_settings: WriteSettings,
+    builder_template: VirtualColumnBuilder,
+    segment_layouts: Arc<HashMap<usize, Arc<VirtualColumnLayout>>>,
+}
+
+impl BuildVirtualColumnTransform {
+    pub fn create(
+        ctx: Arc<dyn TableContext>,
+        block_reader: Arc<BlockReader>,
+        storage_format: FuseStorageFormat,
+        write_settings: WriteSettings,
+        builder_template: VirtualColumnBuilder,
+        segment_layouts: Arc<HashMap<usize, Arc<VirtualColumnLayout>>>,
+    ) -> Self {
+        Self {
+            scan_progress: ctx.get_scan_progress(),
+            block_reader,
+            storage_format,
+            write_settings,
+            builder_template,
+            segment_layouts,
+        }
+    }
+}
+
+impl BlockMetaTransform<VirtualColumnRefreshInput> for BuildVirtualColumnTransform {
+    const UNKNOWN_MODE: UnknownMode = UnknownMode::Pass;
+    const NAME: &'static str = "BuildVirtualColumnTransform";
+
+    fn transform(&mut self, input: VirtualColumnRefreshInput) -> Result<Vec<DataBlock>> {
+        let (index, block_meta, block) = match input {
+            VirtualColumnRefreshInput::Raw {
+                index,
+                block_meta,
+                read_res,
+            } => {
+                let block = self.block_reader.deserialize_files(
+                    block_meta.row_count as usize,
+                    &block_meta.data_files(),
+                    read_res.columns_chunks()?,
+                    &self.storage_format,
+                )?;
+                (index, block_meta, block)
+            }
+            VirtualColumnRefreshInput::PreDecoded {
+                index,
+                block_meta,
+                block,
+            } => (index, block_meta, block),
+        };
+
+        self.scan_progress.incr(&ProgressValues {
+            rows: block.num_rows(),
+            bytes: block.memory_size(),
+        });
+
+        let mut vc_builder = match self.segment_layouts.get(&index.segment_idx) {
+            Some(layout) => self
+                .builder_template
+                .clone()
+                .with_adaptive_layout(layout.clone()),
+            None => self.builder_template.clone(),
+        };
+        vc_builder.add_block(&block)?;
+        drop(block);
+        let state = vc_builder.finalize(&self.write_settings, &block_meta.location)?;
+
+        Ok(vec![DataBlock::empty_with_meta(Box::new(
+            BuiltVirtualColumnSidecar {
+                index,
+                block_meta,
+                state,
+            },
+        ))])
+    }
+}
+
+/// Async upload transform: writes `_vb_v2` Parquet bytes to object storage and
+/// emits standard `MutationLogs` (`ReplacedBlock`) for `Exchange` / `CommitSink`.
+pub struct WriteVirtualColumnTransform {
+    operator: Operator,
+    processed: Arc<AtomicUsize>,
+    total_blocks: usize,
+}
+
+impl WriteVirtualColumnTransform {
+    pub fn create(operator: Operator, processed: Arc<AtomicUsize>, total_blocks: usize) -> Self {
+        Self {
+            operator,
+            processed,
+            total_blocks,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncTransform for WriteVirtualColumnTransform {
+    const NAME: &'static str = "WriteVirtualColumnTransform";
+
+    async fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
+        let built = block
+            .get_owned_meta()
+            .and_then(BuiltVirtualColumnSidecar::downcast_from)
+            .ok_or_else(|| ErrorCode::Internal("Missing BuiltVirtualColumnSidecar meta"))?;
+
+        if let Some(virtual_columns) = &built.state.draft_virtual_block_meta.virtual_columns
+            && virtual_columns.virtual_column_size > 0
+        {
+            let start = Instant::now();
+            let virtual_column_size = virtual_columns.virtual_column_size;
+            let location = &virtual_columns.virtual_location.0;
+            write_data(built.state.data, &self.operator, location).await?;
+
+            metrics_inc_block_virtual_column_write_nums(1);
+            metrics_inc_block_virtual_column_write_bytes(virtual_column_size);
+            metrics_inc_block_virtual_column_write_milliseconds(start.elapsed().as_millis() as u64);
+        }
+
+        let done = self.processed.fetch_add(1, Ordering::Relaxed) + 1;
+        if done == 1
+            || done == self.total_blocks
+            || done.is_multiple_of(VIRTUAL_COLUMN_PROGRESS_LOG_STEP)
+        {
+            info!(
+                "Virtual column build progress: {}/{}",
+                done, self.total_blocks
+            );
+        } else {
+            debug!(
+                "Virtual column build progress: {}/{}",
+                done, self.total_blocks
+            );
+        }
+
+        let extended = ExtendedBlockMeta {
+            block_meta: Arc::unwrap_or_clone(built.block_meta),
+            draft_virtual_block_meta: Some(built.state.draft_virtual_block_meta),
+            column_hlls: None,
+            column_top_n: None,
+        };
+        let entry = MutationLogEntry::ReplacedBlock {
+            index: built.index,
+            block_meta: Arc::new(extended),
+        };
+        Ok(DataBlock::from(MutationLogs {
+            entries: vec![entry],
+            ..Default::default()
+        }))
+    }
+}
+
+/// Library-level helper preserved for standalone storage integration tests;
+/// shares the exact single-pass `plan_refresh_virtual_column` planner and
+/// zero-copy `VirtualColumnBuilder`.
+#[async_backtrace::framed]
+pub async fn prepare_refresh_virtual_column(
+    ctx: Arc<dyn TableContext>,
+    fuse_table: &FuseTable,
+    limit: Option<u64>,
+    overwrite: bool,
+    selection: Option<RefreshSelection>,
+) -> Result<Vec<VirtualColumnRefreshResult>> {
+    let Some(planned) = plan_refresh_virtual_column(
+        ctx.clone(),
+        fuse_table,
+        limit,
+        overwrite,
+        selection,
+        None,
+        &HashSet::new(),
+    )
+    .await?
+    else {
+        return Ok(vec![]);
+    };
+
+    let table_schema = fuse_table.schema();
+    let (source_schema, field_indices) = virtual_column_source_fields(&table_schema);
+    let builder_template =
+        VirtualColumnBuilder::try_create(source_schema, fuse_table.virtual_column_layout_policy())?;
+    let block_reader = fuse_table.create_block_reader(
+        ctx.clone(),
+        Projection::Columns(field_indices),
+        CachePolicy::READ_ONLY,
+    )?;
+    let write_settings = fuse_table.get_write_settings();
+    let storage_format = write_settings.storage_format;
+    let operator = fuse_table.get_operator();
+    let settings = ReadSettings::from_ctx(&ctx)?;
+
+    let block_nums = planned.parts.len();
+    let max_threads = (ctx.get_settings().get_max_threads()? as usize)
+        .min(block_nums)
+        .max(1);
+    let segment_layouts = Arc::new(planned.segment_layouts);
+    let presampled = planned.presampled_blocks;
+
+    let results = execute_futures_in_parallel(
+        planned.parts.partitions.into_iter().map(|part_ptr| {
+            let block_reader = block_reader.clone();
+            let operator = operator.clone();
+            let write_settings = write_settings.clone();
+            let builder_template = builder_template.clone();
+            let segment_layouts = segment_layouts.clone();
+            let presampled = presampled.clone();
+            async move {
+                let part = VirtualColumnRefreshPartInfo::from_part(&part_ptr)?;
+                let cached = presampled.lock().remove(&part.block_meta.location.0);
+                let block = match cached {
+                    Some(b) => b,
+                    None => {
+                        block_reader
+                            .read_by_meta(&settings, &part.block_meta, &storage_format)
+                            .await?
+                    }
+                };
+                let mut vc_builder = match segment_layouts.get(&part.index.segment_idx) {
+                    Some(layout) => builder_template.with_adaptive_layout(layout.clone()),
+                    None => builder_template,
+                };
+                vc_builder.add_block(&block)?;
+                drop(block);
+                let state = vc_builder.finalize(&write_settings, &part.block_meta.location)?;
+                if let Some(vc) = &state.draft_virtual_block_meta.virtual_columns
+                    && vc.virtual_column_size > 0
+                {
+                    let start = Instant::now();
+                    write_data(state.data, &operator, &vc.virtual_location.0).await?;
+                    metrics_inc_block_virtual_column_write_nums(1);
+                    metrics_inc_block_virtual_column_write_bytes(vc.virtual_column_size);
+                    metrics_inc_block_virtual_column_write_milliseconds(
+                        start.elapsed().as_millis() as u64,
+                    );
+                }
+                Result::<_>::Ok(VirtualColumnRefreshResult {
+                    block_location: part.block_meta.location.0.clone(),
+                    draft_virtual_block_meta: state.draft_virtual_block_meta,
+                    column_hlls: None,
+                })
+            }
+        }),
+        max_threads,
+        max_threads * 2,
+        "virtual-column-refresh-worker".to_owned(),
+    )
+    .await?
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+
+    Ok(results)
+}
+
 #[async_backtrace::framed]
 pub async fn commit_refresh_virtual_column(
     ctx: Arc<dyn TableContext>,
@@ -376,29 +877,17 @@ pub async fn commit_refresh_virtual_column(
     pipeline: &mut Pipeline,
     results: Vec<VirtualColumnRefreshResult>,
 ) -> Result<u64> {
-    let start = Instant::now();
     if results.is_empty() {
-        info!(
-            "Commit virtual column refresh finished in {} ms (empty results)",
-            start.elapsed().as_millis()
-        );
         return Ok(0);
     }
 
-    let Some(latest_snapshot) = fuse_table
-        .read_table_snapshot_with_policy(ctx.cache_policy())
-        .await?
-    else {
-        info!(
-            "Commit virtual column refresh finished in {} ms (no snapshot)",
-            start.elapsed().as_millis()
-        );
+    let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
+    let Some(latest_snapshot) = fuse_table.read_table_snapshot_with_policy(policy).await? else {
         return Ok(0);
     };
     let table_schema = fuse_table.schema();
     let segment_reader = SegmentInfoReader::new(fuse_table.get_operator(), table_schema);
     let file_owner = fuse_table.file_owner();
-    let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
     let segment_cache = FuseCaches::instance().segments.with_policy(policy);
 
     let mut results_by_block = HashMap::with_capacity(results.len());
@@ -407,14 +896,13 @@ pub async fn commit_refresh_virtual_column(
     }
 
     let mut mutation_entries = Vec::new();
-    let mut applied_blocks = 0;
+    let mut applied_blocks = 0u64;
     for (segment_idx, (location, ver)) in latest_snapshot.segments.iter().enumerate() {
         let segment_info = segment_cache
             .get_for_table(&file_owner, &segment_reader, &(location.to_string(), *ver))
             .await?;
         for (block_idx, block_meta) in segment_info.block_metas()?.into_iter().enumerate() {
-            let block_location = &block_meta.location.0;
-            let Some(result) = results_by_block.get(block_location) else {
+            let Some(result) = results_by_block.get(&block_meta.location.0) else {
                 continue;
             };
             applied_blocks += 1;
@@ -424,35 +912,24 @@ pub async fn commit_refresh_virtual_column(
                 column_hlls: result.column_hlls.clone().map(BlockHLLState::Serialized),
                 column_top_n: None,
             };
-            let entry = MutationLogEntry::ReplacedBlock {
+            mutation_entries.push(MutationLogEntry::ReplacedBlock {
                 index: BlockMetaIndex {
                     segment_idx,
                     block_idx,
                 },
                 block_meta: Arc::new(extended_block_meta),
-            };
-            mutation_entries.push(entry);
+            });
         }
     }
 
     if mutation_entries.is_empty() {
-        info!(
-            "Commit virtual column refresh finished in {} ms (no updates)",
-            start.elapsed().as_millis()
-        );
         return Ok(0);
     }
 
-    info!(
-        "Prepared {} block meta updates for virtual column refresh",
-        applied_blocks
-    );
-
-    let meta = MutationLogs {
+    let block = DataBlock::from(MutationLogs {
         entries: mutation_entries,
         ..Default::default()
-    };
-    let block = DataBlock::from(meta);
+    });
     pipeline.add_source(
         move |output| OneBlockSource::create(output, block.clone()),
         1,
@@ -475,7 +952,6 @@ pub async fn commit_refresh_virtual_column(
 
     let snapshot_gen = MutationGenerator::new(Some(latest_snapshot), MutationKind::Refresh);
     pipeline.add_sink(|input| {
-        // Allow OCC retries so concurrent inserts do not fail refresh commits.
         CommitSink::try_create(
             fuse_table,
             ctx.clone(),
@@ -491,11 +967,6 @@ pub async fn commit_refresh_virtual_column(
         )
     })?;
 
-    let applied_blocks = applied_blocks as u64;
-    info!(
-        "Commit virtual column refresh finished in {} ms",
-        start.elapsed().as_millis()
-    );
     Ok(applied_blocks)
 }
 
@@ -585,23 +1056,18 @@ pub async fn cleanup_vacuum_virtual_column_files(
     ctx: Arc<dyn TableContext>,
     fuse_table: &FuseTable,
 ) -> Result<u64> {
-    // Unconditionally remove legacy virtual column files. Safe even if historical
-    // snapshots still reference them — missing virtual columns are tolerated and
-    // queries fall back to reading from the original variant column.
     let operator = fuse_table.get_operator();
     let table_data_prefix = fuse_table
         .meta_location_generator()
         .prefix()
         .trim_start_matches('/');
 
-    // remove legacy virtual column dir
     let v1_prefix = format!(
         "{}/{}/",
         table_data_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1
     );
     operator.remove_all(&v1_prefix).await?;
 
-    // remove orphan virtual column files
     let Some(snapshot_referenced_segments) = fuse_table
         .get_snapshot_referenced_segments(ctx.clone(), |status| ctx.set_status_info(&status))
         .await?
@@ -736,6 +1202,7 @@ async fn prepare_vacuum_virtual_column_mutations(
 
     Ok(mutation_entries)
 }
+
 #[async_backtrace::framed]
 async fn collect_virtual_locations(
     operator: &Operator,
@@ -755,128 +1222,6 @@ async fn collect_virtual_locations(
         files.push(entry.path().to_string());
     }
     Ok(())
-}
-
-const VIRTUAL_COLUMN_PROGRESS_LOG_STEP: usize = 10;
-
-struct VirtualColumnSegmentBuildTask {
-    blocks: Vec<VirtualColumnBuildTask>,
-    layout: Arc<VirtualColumnLayout>,
-}
-
-struct VirtualColumnBuildTask {
-    block_location: String,
-    block_meta: Arc<BlockMeta>,
-    column_hlls: Option<RawBlockHLL>,
-}
-
-#[async_backtrace::framed]
-async fn build_virtual_columns(
-    ctx: Arc<dyn TableContext>,
-    block_reader: Arc<BlockReader>,
-    storage_format: FuseStorageFormat,
-    operator: Operator,
-    write_settings: WriteSettings,
-    virtual_column_builder: VirtualColumnBuilder,
-    tasks: Vec<VirtualColumnSegmentBuildTask>,
-) -> Result<Vec<VirtualColumnRefreshResult>> {
-    let block_nums = tasks.iter().map(|task| task.blocks.len()).sum::<usize>();
-    let max_threads = ctx.get_settings().get_max_threads()? as usize;
-    let max_threads = std::cmp::min(block_nums, max_threads).max(1);
-    info!(
-        "Virtual column build will process {} blocks with {} async workers",
-        block_nums, max_threads
-    );
-    let processed = Arc::new(AtomicUsize::new(0));
-    let settings = ReadSettings::from_ctx(&ctx)?;
-
-    let results: Vec<Result<_, _>> = execute_futures_in_parallel(
-        tasks.into_iter().flat_map(|segment_task| {
-            segment_task.blocks.into_iter().map(move |task| {
-                (task, segment_task.layout.clone())
-            })
-        }).map(move |(task, layout)| {
-            let block_reader = block_reader.clone();
-            let operator = operator.clone();
-            let write_settings = write_settings.clone();
-            let mut virtual_column_builder = virtual_column_builder
-                .clone()
-                .with_adaptive_layout(layout);
-            let processed = processed.clone();
-            let storage_format = storage_format;
-            let settings = settings;
-            async move {
-                ensure_legacy_block(&task.block_meta, "virtual column refresh")?;
-                let block = block_reader
-                    .read_by_meta(&settings, &task.block_meta, &storage_format)
-                    .await?;
-                virtual_column_builder.add_block(&block)?;
-                let virtual_column_state =
-                    virtual_column_builder.finalize(&write_settings, &task.block_meta.location)?;
-
-                if let Some(virtual_columns) = &virtual_column_state
-                    .draft_virtual_block_meta
-                    .virtual_columns
-                    && virtual_columns.virtual_column_size > 0
-                {
-                    let start = Instant::now();
-
-                    let virtual_column_size = virtual_columns.virtual_column_size;
-                    let location = &virtual_columns.virtual_location.0;
-
-                    write_data(virtual_column_state.data, &operator, location).await?;
-
-                    metrics_inc_block_virtual_column_write_nums(1);
-                    metrics_inc_block_virtual_column_write_bytes(virtual_column_size);
-                    metrics_inc_block_virtual_column_write_milliseconds(
-                        start.elapsed().as_millis() as u64,
-                    );
-                    info!(
-                        "Virtual column written for block {} at {} ({} bytes)",
-                        task.block_location, location, virtual_column_size
-                    );
-                } else {
-                    info!(
-                        "No virtual column data produced for block {} (rows={}); no sidecar file will be written",
-                        task.block_location,
-                        block.num_rows()
-                    );
-                }
-
-                let processed_blocks = processed.fetch_add(1, Ordering::Relaxed) + 1;
-                if processed_blocks == 1
-                    || processed_blocks == block_nums
-                    || processed_blocks.is_multiple_of(VIRTUAL_COLUMN_PROGRESS_LOG_STEP)
-                {
-                    info!(
-                        "Virtual column build progress: {}/{}",
-                        processed_blocks, block_nums
-                    );
-                } else {
-                    debug!(
-                        "Virtual column build progress: {}/{}",
-                        processed_blocks, block_nums
-                    );
-                }
-
-                Ok(VirtualColumnRefreshResult {
-                    block_location: task.block_location,
-                    draft_virtual_block_meta: virtual_column_state.draft_virtual_block_meta,
-                    column_hlls: task.column_hlls,
-                })
-            }
-        }),
-        max_threads,
-        max_threads * 2,
-        "virtual-column-refresh-worker".to_owned(),
-    )
-    .await?;
-
-    let mut output = Vec::with_capacity(results.len());
-    for result in results {
-        output.push(result?);
-    }
-    Ok(output)
 }
 
 #[cfg(test)]
