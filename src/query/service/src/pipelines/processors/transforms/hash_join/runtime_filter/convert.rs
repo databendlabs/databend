@@ -35,16 +35,14 @@ use databend_common_expression::types::NumberScalar;
 use databend_common_functions::local_fn;
 
 use super::builder::should_enable_runtime_filter;
-use super::packet::BloomFilterPayload;
 use super::packet::JoinRuntimeFilterPacket;
-use super::packet::MAX_RUNTIME_BLOOM_FILTER_BYTES;
-use super::packet::RUNTIME_BLOOM_FILTER_FPP;
 use super::packet::SerializableDomain;
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
 use crate::pipelines::processors::transforms::hash_join::util::min_max_filter;
 
-/// Minimum hash count to use multi-threaded atomic SBBF construction from raw hashes.
-const PARALLEL_BLOOM_BUILD_THRESHOLD: usize = 3_000_000;
+/// Target false positive probability of runtime bloom filters, used both to size the filter
+/// and to decide how far it can be folded after all hashes are inserted.
+const RUNTIME_BLOOM_FILTER_FPP: f64 = 0.01;
 
 /// # Note
 ///
@@ -53,7 +51,6 @@ const PARALLEL_BLOOM_BUILD_THRESHOLD: usize = 3_000_000;
 ///
 /// Each runtime filter (identified by packet.id) is built once and then applied to multiple scans.
 /// The probe_targets in RuntimeFilterDesc specify all (probe_key, scan_id) pairs where this filter should be applied.
-/// Exact 0%-FPP runtime filter attachment for a specific probe `scan_id`.
 #[derive(Clone)]
 pub struct ExactRuntimeFilterTarget {
     pub anchor_filter_id: usize,
@@ -61,156 +58,120 @@ pub struct ExactRuntimeFilterTarget {
 }
 
 pub async fn build_runtime_filter_infos(
-    packet: JoinRuntimeFilterPacket,
-    runtime_filter_descs: HashMap<usize, &RuntimeFilterDesc>,
-    selectivity_threshold: u64,
-    max_threads: usize,
+    p: JoinRuntimeFilterPacket,
+    d: HashMap<usize, &RuntimeFilterDesc>,
+    s: u64,
+    t: usize,
 ) -> Result<HashMap<usize, RuntimeFilterInfo>> {
-    build_runtime_filter_infos_with_exact(
-        packet,
-        runtime_filter_descs,
-        selectivity_threshold,
-        max_threads,
-        HashMap::new(),
-    )
-    .await
+    build_runtime_filter_infos_with_exact(p, d, s, t, HashMap::new()).await
 }
 
 pub async fn build_runtime_filter_infos_with_exact(
     packet: JoinRuntimeFilterPacket,
-    runtime_filter_descs: HashMap<usize, &RuntimeFilterDesc>,
-    selectivity_threshold: u64,
+    descs: HashMap<usize, &RuntimeFilterDesc>,
+    sel: u64,
     max_threads: usize,
-    mut exact_targets: HashMap<usize, ExactRuntimeFilterTarget>,
+    mut exacts: HashMap<usize, ExactRuntimeFilterTarget>,
 ) -> Result<HashMap<usize, RuntimeFilterInfo>> {
     let total_build_rows = packet.build_rows;
     let mut filters: HashMap<usize, RuntimeFilterInfo> = HashMap::new();
-    let mut attached_exact_scans = std::collections::HashSet::new();
-    exact_targets.retain(|_, target| {
-        runtime_filter_descs
-            .get(&target.anchor_filter_id)
-            .is_some_and(|desc| {
-                should_enable_runtime_filter(desc, total_build_rows, selectivity_threshold)
-            })
+    let mut done = std::collections::HashSet::new();
+    exacts.retain(|_, t| {
+        descs
+            .get(&t.anchor_filter_id)
+            .is_some_and(|d| should_enable_runtime_filter(d, total_build_rows, sel))
     });
+    let cov = |ex: &HashMap<usize, ExactRuntimeFilterTarget>, sid, id| {
+        ex.get(&sid)
+            .is_some_and(|t| t.exact.covered_filter_ids.contains(&id))
+    };
+    for packet in packet.packets.into_iter().flat_map(|p| p.into_values()) {
+        let desc = descs[&packet.id];
+        let all_cov = !desc.probe_targets.is_empty()
+            && desc
+                .probe_targets
+                .iter()
+                .all(|(_, s)| cov(&exacts, *s, desc.id));
+        let bloom_enabled = !all_cov && should_enable_runtime_filter(desc, total_build_rows, sel);
+        // The bloom filter depends only on the build side, so all probe targets
+        // of this packet share one immutable filter.
+        let bloom = match packet.bloom {
+            Some(hashes) if bloom_enabled => {
+                Some(build_bloom_filter(hashes, max_threads, desc.id).await?)
+            }
+            _ => None,
+        };
 
-    if let Some(packets) = packet.packets {
-        // Iterate over all runtime filter packets
-        for packet in packets.into_values() {
-            let desc = runtime_filter_descs.get(&packet.id).unwrap();
-            let bloom_enabled =
-                should_enable_runtime_filter(desc, total_build_rows, selectivity_threshold);
-            // Skip building the lossy Bloom filter when every probe target of this RF is
-            // already superseded by a 0%-FPP exact broadcast filter on the same scan.
-            let all_targets_covered_by_exact = !desc.probe_targets.is_empty()
-                && desc.probe_targets.iter().all(|(_, scan_id)| {
-                    exact_targets
-                        .get(scan_id)
-                        .is_some_and(|t| t.exact.covered_filter_ids.contains(&desc.id))
-                });
-            // The bloom filter depends only on the build side, so all probe targets
-            // of this packet share one immutable filter.
-            let bloom = match packet.bloom {
-                Some(payload) if bloom_enabled && !all_targets_covered_by_exact => {
-                    Some(build_bloom_filter(payload, max_threads, desc.id).await?)
-                }
-                _ => None,
+        // Apply this single runtime filter to all probe targets (scan_id, probe_key pairs)
+        // This implements the design goal: "one runtime filter built once, pushed down to multiple scans"
+        for (probe_key, scan_id) in &desc.probe_targets {
+            let entry = filters.entry(*scan_id).or_default();
+
+            let (inlist, inlist_value_count) = if let Some(ref inlist) = packet.inlist {
+                let (expr, value_count) = build_inlist_filter(inlist.clone(), probe_key)?;
+                (Some(expr), value_count)
+            } else {
+                (None, 0)
+            };
+            let min_max = if let Some(ref min_max) = packet.min_max {
+                Some(build_min_max_filter(
+                    min_max.clone(),
+                    probe_key,
+                    &desc.build_key,
+                )?)
+            } else {
+                None
+            };
+            let bloom = (!cov(&exacts, *scan_id, desc.id))
+                .then(|| bloom.clone())
+                .flatten();
+            let exact = exacts
+                .get(scan_id)
+                .filter(|t| t.anchor_filter_id == desc.id && done.insert(*scan_id))
+                .map(|t| t.exact.clone());
+            let enabled =
+                bloom.is_some() || exact.is_some() || inlist.is_some() || min_max.is_some();
+
+            let runtime_entry = RuntimeFilterEntry {
+                id: desc.id,
+                probe_expr: probe_key.clone(),
+                bloom,
+                exact,
+                inlist,
+                inlist_value_count,
+                min_max,
+                stats: Arc::new(RuntimeFilterStats::new()),
+                build_rows: total_build_rows,
+                build_table_rows: desc.build_table_rows,
+                enabled,
             };
 
-            // Apply this single runtime filter to all probe targets (scan_id, probe_key pairs)
-            // This implements the design goal: "one runtime filter built once, pushed down to multiple scans"
-            for (probe_key, scan_id) in &desc.probe_targets {
-                let entry = filters.entry(*scan_id).or_default();
-
-                let (inlist, inlist_value_count) = if let Some(ref inlist) = packet.inlist {
-                    let (expr, value_count) = build_inlist_filter(inlist.clone(), probe_key)?;
-                    (Some(expr), value_count)
-                } else {
-                    (None, 0)
-                };
-                let min_max = if let Some(ref min_max) = packet.min_max {
-                    Some(build_min_max_filter(
-                        min_max.clone(),
-                        probe_key,
-                        &desc.build_key,
-                    )?)
-                } else {
-                    None
-                };
-
-                let covered_by_exact = exact_targets
-                    .get(scan_id)
-                    .is_some_and(|t| t.exact.covered_filter_ids.contains(&desc.id));
-                let target_bloom = if covered_by_exact {
-                    None
-                } else {
-                    bloom.clone()
-                };
-                let exact = if !attached_exact_scans.contains(scan_id)
-                    && exact_targets
-                        .get(scan_id)
-                        .is_some_and(|t| t.anchor_filter_id == desc.id)
-                {
-                    attached_exact_scans.insert(*scan_id);
-                    exact_targets.get(scan_id).map(|t| t.exact.clone())
-                } else {
-                    None
-                };
-                let enabled = target_bloom.is_some()
-                    || exact.is_some()
-                    || inlist.is_some()
-                    || min_max.is_some();
-
-                let runtime_entry = RuntimeFilterEntry {
-                    id: desc.id,
-                    probe_expr: probe_key.clone(),
-                    bloom: target_bloom,
-                    exact,
-                    inlist,
-                    inlist_value_count,
-                    min_max,
-                    stats: Arc::new(RuntimeFilterStats::new()),
-                    build_rows: total_build_rows,
-                    build_table_rows: desc.build_table_rows,
-                    enabled,
-                };
-
-                entry.filters.push(runtime_entry);
-            }
+            entry.filters.push(runtime_entry);
         }
     }
-
-    // Also attach any exact target whose RF packet was omitted (e.g. build rows above
-    // bloom/inlist/min_max thresholds while the local broadcast hash table still fits in RAM).
-    for (scan_id, target) in exact_targets.drain() {
-        if attached_exact_scans.contains(&scan_id) {
-            continue;
-        }
-        let Some(probe_expr) = target.exact.probe_exprs.first().cloned() else {
-            continue;
-        };
-        let build_table_rows = runtime_filter_descs
-            .get(&target.anchor_filter_id)
-            .and_then(|d| d.build_table_rows);
-        filters
-            .entry(scan_id)
-            .or_default()
-            .filters
-            .push(RuntimeFilterEntry {
-                id: target.anchor_filter_id,
+    for (sid, t) in exacts {
+        if !done.contains(&sid)
+            && let Some(probe_expr) = t.exact.probe_exprs.first().cloned()
+        {
+            let btr = descs
+                .get(&t.anchor_filter_id)
+                .and_then(|d| d.build_table_rows);
+            let e = RuntimeFilterEntry {
+                id: t.anchor_filter_id,
                 probe_expr,
                 bloom: None,
-                exact: Some(target.exact),
+                exact: Some(t.exact),
                 inlist: None,
                 inlist_value_count: 0,
                 min_max: None,
-                stats: Arc::new(RuntimeFilterStats::new()),
+                stats: Default::default(),
                 build_rows: total_build_rows,
-                build_table_rows,
+                build_table_rows: btr,
                 enabled: true,
-            });
+            };
+            filters.entry(sid).or_default().filters.push(e);
+        }
     }
-
     Ok(filters)
 }
 
@@ -332,36 +293,15 @@ fn build_min_max_filter(
 }
 
 async fn build_bloom_filter(
-    payload: BloomFilterPayload,
+    bloom: Vec<u64>,
     max_threads: usize,
     filter_id: usize,
 ) -> Result<RuntimeFilterBloom> {
-    let bloom = match payload {
-        BloomFilterPayload::Sbbf(mut filter) => {
-            let unfolded_size = filter.estimated_memory_size();
-            filter.fold_to_target_fpp(RUNTIME_BLOOM_FILTER_FPP);
-            log::info!(
-                "filter_id: {}, prebuilt sbbf folded size: {} -> {} bytes",
-                filter_id,
-                unfolded_size,
-                filter.estimated_memory_size()
-            );
-            return Ok(RuntimeFilterBloom {
-                filter: Arc::new(filter),
-            });
-        }
-        BloomFilterPayload::Hashes(hashes) => hashes,
-    };
-
     let total_items = bloom.len();
 
-    if total_items < PARALLEL_BLOOM_BUILD_THRESHOLD {
-        let mut filter = Sbbf::new_with_ndv_fpp_max_bytes(
-            total_items as u64,
-            RUNTIME_BLOOM_FILTER_FPP,
-            MAX_RUNTIME_BLOOM_FILTER_BYTES,
-        )
-        .map_err(ErrorCode::Internal)?;
+    if total_items < 3_000_000 {
+        let mut filter = Sbbf::new_with_ndv_fpp(total_items as u64, RUNTIME_BLOOM_FILTER_FPP)
+            .map_err(ErrorCode::Internal)?;
         filter.insert_hash_batch(&bloom);
         filter.fold_to_target_fpp(RUNTIME_BLOOM_FILTER_FPP);
         return Ok(RuntimeFilterBloom {
@@ -370,13 +310,9 @@ async fn build_bloom_filter(
     }
 
     let start = std::time::Instant::now();
-    let builder = SbbfAtomic::new_with_ndv_fpp_max_bytes(
-        total_items as u64,
-        RUNTIME_BLOOM_FILTER_FPP,
-        MAX_RUNTIME_BLOOM_FILTER_BYTES,
-    )
-    .map_err(ErrorCode::Internal)?
-    .insert_hash_batch_parallel(bloom, max_threads);
+    let builder = SbbfAtomic::new_with_ndv_fpp(total_items as u64, RUNTIME_BLOOM_FILTER_FPP)
+        .map_err(ErrorCode::Internal)?
+        .insert_hash_batch_parallel(bloom, max_threads);
     let mut filter = builder.finish();
     let unfolded_size = filter.estimated_memory_size();
     filter.fold_to_target_fpp(RUNTIME_BLOOM_FILTER_FPP);
@@ -426,7 +362,6 @@ mod tests {
     use super::build_min_max_filter;
     use super::build_runtime_filter_infos;
     use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
-    use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::BloomFilterPayload;
     use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
     use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::RuntimeFilterPacket;
     use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::SerializableDomain;
@@ -471,7 +406,7 @@ mod tests {
                 min: Scalar::Number(1i32.into()),
                 max: Scalar::Number(10i32.into()),
             }),
-            bloom: Some(BloomFilterPayload::Hashes(vec![11, 22])),
+            bloom: Some(vec![11, 22]),
         });
 
         let runtime_filter_infos = build_runtime_filter_infos(
@@ -631,13 +566,13 @@ mod tests {
                 id: 0,
                 inlist: None,
                 min_max: None,
-                bloom: Some(BloomFilterPayload::Hashes(vec![11, 22])),
+                bloom: Some(vec![11, 22]),
             }),
             (1, RuntimeFilterPacket {
                 id: 1,
                 inlist: None,
                 min_max: None,
-                bloom: Some(BloomFilterPayload::Hashes(vec![33, 44])),
+                bloom: Some(vec![33, 44]),
             }),
         ]);
 
@@ -965,9 +900,7 @@ mod tests {
             .unwrap()
             .estimated_memory_size();
 
-        let bloom = build_bloom_filter(BloomFilterPayload::Hashes(bloom), 1, 0)
-            .await
-            .unwrap();
+        let bloom = build_bloom_filter(bloom, 1, 0).await.unwrap();
 
         let folded_size = bloom.filter.estimated_memory_size();
         assert!(

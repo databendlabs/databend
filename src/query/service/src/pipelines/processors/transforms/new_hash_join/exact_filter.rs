@@ -12,456 +12,311 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
-use std::collections::HashMap;
+use std::collections::*;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use databend_common_catalog::runtime_filter_info::ExactKeyFilter;
-use databend_common_catalog::runtime_filter_info::RuntimeFilterExact;
-use databend_common_column::bitmap::Bitmap;
-use databend_common_exception::ErrorCode;
-use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
-use databend_common_expression::Column;
-use databend_common_expression::Expr;
+use databend_common_catalog::runtime_filter_info::*;
+use databend_common_column::bitmap::*;
+use databend_common_exception::*;
 use databend_common_expression::arrow::and_validities;
-use databend_common_expression::with_join_hash_method;
+use databend_common_expression::*;
 
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::ExactRuntimeFilterTarget;
-use crate::pipelines::processors::transforms::HashJoinHashTable;
-use crate::pipelines::processors::transforms::RuntimeFilterDesc;
-use crate::pipelines::processors::transforms::should_enable_runtime_filter;
+use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtableLike;
+use crate::pipelines::processors::transforms::*;
 
-/// Zero-copy read-only exact runtime filter backed directly by an already-built local
-/// [`BasicHashJoinState`] hash table (e.g. Broadcast / local HashJoin).
-///
-/// Holding `Arc<BasicHashJoinState>` keeps the immutable hash table and its entry arenas alive
-/// for as long as any scan worker evaluates this filter, with zero extra memory allocation.
 pub struct HashJoinExactKeyFilter {
     state: Arc<BasicHashJoinState>,
     is_null_equal: Vec<bool>,
 }
 
-impl HashJoinExactKeyFilter {
-    pub fn new(state: Arc<BasicHashJoinState>, is_null_equal: Vec<bool>) -> Self {
-        Self {
-            state,
-            is_null_equal,
+fn probe_contains<K: ?Sized, M: HashMethod<HashKey = K>, H: HashJoinHashtableLike<Key = K>>(
+    tbl: &H,
+    m: &M,
+    cols: &[BlockEntry],
+    valids: Option<Bitmap>,
+    n: usize,
+) -> Result<Bitmap> {
+    let mut hashes = Vec::with_capacity(n);
+    let ks = m.build_keys_state(ProjectedBlock::from(cols), n)?;
+    m.build_keys_hashes(&ks, &mut hashes);
+    let acc = m.build_keys_accessor(ks)?;
+    let mut sel = Vec::with_capacity(n);
+    if tbl.early_filtering_matched_probe(&mut hashes, valids, &mut sel) == 0 {
+        return Ok(Bitmap::new_constant(false, n));
+    }
+    let mut bm = MutableBitmap::from_len_zeroed(n);
+    for idx in sel {
+        let i = idx as usize;
+        if tbl.next_contains(unsafe { acc.key_unchecked(i) }, hashes[i]) {
+            bm.set(i, true);
         }
     }
+    Ok(bm.into())
 }
 
 impl ExactKeyFilter for HashJoinExactKeyFilter {
-    fn filter_columns(&self, probe_columns: &[Column], num_rows: usize) -> Result<Bitmap> {
-        if num_rows == 0 {
+    fn filter_columns(&self, cols: &[Column], n: usize) -> Result<Bitmap> {
+        if n == 0 {
             return Ok(Bitmap::new());
         }
         if *self.state.build_rows == 0 {
-            return Ok(Bitmap::new_constant(false, num_rows));
+            return Ok(Bitmap::new_constant(false, n));
         }
-        if probe_columns.len() != self.is_null_equal.len() {
-            return Err(ErrorCode::Internal(format!(
-                "ExactKeyFilter key arity mismatch: got {}, expected {}",
-                probe_columns.len(),
-                self.is_null_equal.len()
-            )));
+        if cols.len() != self.is_null_equal.len() {
+            return Err(ErrorCode::Internal("ExactKeyFilter key arity mismatch"));
         }
-
-        let mut valids: Option<Bitmap> = None;
-        for (col, &null_equals) in probe_columns.iter().zip(self.is_null_equal.iter()) {
-            if !null_equals {
-                let (is_all_null, col_valids) = col.validity();
-                if is_all_null {
-                    return Ok(Bitmap::new_constant(false, num_rows));
+        let mut valids = None;
+        for (c, &neq) in cols.iter().zip(&self.is_null_equal) {
+            if !neq {
+                let (all_null, v) = c.validity();
+                if all_null {
+                    return Ok(Bitmap::new_constant(false, n));
                 }
-                valids = and_validities(valids, col_valids.cloned());
-                if let Some(bitmap) = valids.as_ref() {
-                    if bitmap.null_count() == bitmap.len() {
-                        return Ok(Bitmap::new_constant(false, num_rows));
-                    }
-                    if bitmap.null_count() == 0 {
-                        valids = None;
-                    }
+                valids = and_validities(valids, v.cloned());
+                if valids.as_ref().is_some_and(|b| b.null_count() == b.len()) {
+                    return Ok(Bitmap::new_constant(false, n));
                 }
+                valids = valids.filter(|b| b.null_count() > 0);
             }
         }
-
-        let allow_encoded = probe_columns.len() == 1
-            && matches!(
-                self.state.hash_table.deref(),
-                HashJoinHashTable::Serializer(_) | HashJoinHashTable::UniqueSerializer(_)
-            );
-        let mut entries = Vec::with_capacity(probe_columns.len());
-        for (col, &null_equals) in probe_columns.iter().zip(self.is_null_equal.iter()) {
-            let mut entry = BlockEntry::from(col.clone());
-            if !null_equals && entry.data_type().is_nullable() {
-                entry = entry.remove_nullable();
+        let mut entries = Vec::with_capacity(cols.len());
+        for (c, &neq) in cols.iter().zip(&self.is_null_equal) {
+            let mut e = BlockEntry::from(c.clone());
+            if !neq && e.data_type().is_nullable() {
+                e = e.remove_nullable();
             }
-            if !allow_encoded && let BlockEntry::Column(Column::Encoded(encoded)) = entry {
-                entry = BlockEntry::from(encoded.decode());
+            if let BlockEntry::Column(Column::Encoded(enc)) = e {
+                e = BlockEntry::from(enc.decode());
             }
-            entries.push(entry);
+            entries.push(e);
         }
-
         with_join_hash_method!(|T| match self.state.hash_table.deref() {
-            HashJoinHashTable::T(table) => table.contains_bitmap(&entries, valids, num_rows),
-            HashJoinHashTable::Null => Ok(Bitmap::new_constant(false, num_rows)),
+            HashJoinHashTable::T(t) =>
+                probe_contains(&t.hash_table, &t.hash_method, &entries, valids, n),
+            HashJoinHashTable::Null => Ok(Bitmap::new_constant(false, n)),
         })
     }
 }
 
-/// Fast structural check: can at least one probe scan receive a complete exact key tuple for
-/// this join? Used at the end of `Stage::Build` to decide whether to defer runtime filter
-/// publication until `Stage::BuildFinal` finishes populating the local hash table.
-pub fn can_have_exact_filter_targets(
-    filters_desc: &[RuntimeFilterDesc],
-    build_keys: &[Expr],
-    is_null_equal: &[bool],
-) -> bool {
-    if build_keys.is_empty()
-        || build_keys.len() != is_null_equal.len()
-        || is_null_equal.iter().any(|&v| v)
-        || filters_desc.is_empty()
-    {
-        return false;
+type MatchedScan<'a> = (usize, Vec<Expr<String>>, Vec<&'a RuntimeFilterDesc>);
+
+fn match_scans<'a>(
+    descs: &'a [RuntimeFilterDesc],
+    bks: &[Expr],
+    neq: &[bool],
+) -> Vec<MatchedScan<'a>> {
+    if bks.is_empty() || bks.len() != neq.len() || neq.iter().any(|&v| v) || descs.is_empty() {
+        return vec![];
     }
-
-    let mut scan_ids = BTreeSet::new();
-    for desc in filters_desc {
-        for &(_, scan_id) in &desc.probe_targets {
-            scan_ids.insert(scan_id);
-        }
-    }
-
-    scan_ids.into_iter().any(|scan_id| {
-        (0..build_keys.len()).all(|key_idx| {
-            let expected_ty = build_keys[key_idx].data_type().remove_nullable();
-            filters_desc.iter().any(|desc| {
-                desc.build_key_index == Some(key_idx)
-                    && desc.probe_targets.iter().any(|(probe_key, target_scan)| {
-                        *target_scan == scan_id
-                            && probe_key.data_type().remove_nullable() == expected_ty
-                    })
-            })
-        })
-    })
-}
-
-/// Match each probe `scan_id` that receives all equi-join keys of this join to an
-/// [`ExactRuntimeFilterTarget`] backed by `filter`.
-pub fn collect_exact_filter_targets(
-    filters_desc: &[RuntimeFilterDesc],
-    build_keys: &[Expr],
-    is_null_equal: &[bool],
-    build_rows: usize,
-    selectivity_threshold: u64,
-    filter: Arc<dyn ExactKeyFilter>,
-) -> HashMap<usize, ExactRuntimeFilterTarget> {
-    let mut targets = HashMap::new();
-    if build_rows == 0
-        || build_keys.is_empty()
-        || build_keys.len() != is_null_equal.len()
-        || is_null_equal.iter().any(|&v| v)
-        || filters_desc.is_empty()
-    {
-        return targets;
-    }
-
-    let mut scan_ids = BTreeSet::new();
-    for desc in filters_desc {
-        for &(_, scan_id) in &desc.probe_targets {
-            scan_ids.insert(scan_id);
-        }
-    }
-
-    for scan_id in scan_ids {
-        let mut probe_exprs = Vec::with_capacity(build_keys.len());
-        let mut covered_filter_ids = Vec::with_capacity(build_keys.len());
-        let mut selectivity_ok = false;
-        let mut complete = true;
-
-        for (key_idx, build_key) in build_keys.iter().enumerate() {
-            let expected_ty = build_key.data_type().remove_nullable();
-            let matched = filters_desc.iter().find_map(|desc| {
-                if desc.build_key_index != Some(key_idx) {
-                    return None;
-                }
-                desc.probe_targets
+    let scans: BTreeSet<_> = descs
+        .iter()
+        .flat_map(|d| d.probe_targets.iter().map(|t| t.1))
+        .collect();
+    let mut out = vec![];
+    's: for sid in scans {
+        let (mut ps, mut ds) = (vec![], vec![]);
+        for (i, bk) in bks.iter().enumerate() {
+            let ty = bk.data_type().remove_nullable();
+            let mut hit = None;
+            for d in descs.iter().filter(|d| d.build_key_index == Some(i)) {
+                if let Some((p, _)) = d
+                    .probe_targets
                     .iter()
-                    .find(|(probe_key, target_scan)| {
-                        *target_scan == scan_id
-                            && probe_key.data_type().remove_nullable() == expected_ty
-                    })
-                    .map(|(probe_key, _)| (desc, probe_key.clone()))
-            });
-
-            let Some((desc, probe_key)) = matched else {
-                complete = false;
-                break;
-            };
-            if should_enable_runtime_filter(desc, build_rows, selectivity_threshold) {
-                selectivity_ok = true;
+                    .find(|(p, s)| *s == sid && p.data_type().remove_nullable() == ty)
+                {
+                    hit = Some((d, p.clone()));
+                    break;
+                }
             }
-            probe_exprs.push(probe_key);
-            if !covered_filter_ids.contains(&desc.id) {
-                covered_filter_ids.push(desc.id);
+            let Some((d, pk)) = hit else {
+                continue 's;
+            };
+            ps.push(pk);
+            ds.push(d);
+        }
+        out.push((sid, ps, ds));
+    }
+    out
+}
+
+pub fn can_have_exact_filter_targets(d: &[RuntimeFilterDesc], b: &[Expr], n: &[bool]) -> bool {
+    !match_scans(d, b, n).is_empty()
+}
+
+pub fn collect_exact_filter_targets(
+    descs: &[RuntimeFilterDesc],
+    bks: &[Expr],
+    neq: &[bool],
+    build_rows: usize,
+    sel: u64,
+    state: &Arc<BasicHashJoinState>,
+) -> HashMap<usize, ExactRuntimeFilterTarget> {
+    if build_rows == 0 || matches!(state.hash_table.deref(), HashJoinHashTable::Null) {
+        return HashMap::new();
+    }
+    let f: Arc<dyn ExactKeyFilter> = Arc::new(HashJoinExactKeyFilter {
+        state: state.clone(),
+        is_null_equal: neq.to_vec(),
+    });
+    let mut out = HashMap::new();
+    for (sid, probe_exprs, ds) in match_scans(descs, bks, neq) {
+        if !ds
+            .iter()
+            .any(|d| should_enable_runtime_filter(d, build_rows, sel))
+        {
+            continue;
+        }
+        let mut ids = vec![];
+        for d in ds {
+            if !ids.contains(&d.id) {
+                ids.push(d.id);
             }
         }
-
-        if complete
-            && selectivity_ok
-            && let Some(&anchor_filter_id) = covered_filter_ids.first()
-        {
-            targets.insert(scan_id, ExactRuntimeFilterTarget {
+        if let Some(&anchor_filter_id) = ids.first() {
+            let exact = RuntimeFilterExact {
+                probe_exprs,
+                filter: f.clone(),
+                covered_filter_ids: ids,
+            };
+            out.insert(sid, ExactRuntimeFilterTarget {
                 anchor_filter_id,
-                exact: RuntimeFilterExact {
-                    probe_exprs,
-                    filter: filter.clone(),
-                    covered_filter_ids,
-                },
+                exact,
             });
         }
     }
-
-    targets
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use databend_common_catalog::runtime_filter_info::ExactKeyFilter;
-    use databend_common_expression::BlockEntry;
-    use databend_common_expression::Column;
-    use databend_common_expression::ColumnRef;
-    use databend_common_expression::DataBlock;
-    use databend_common_expression::Expr;
-    use databend_common_expression::FromData;
-    use databend_common_expression::HashMethodFixedKeys;
-    use databend_common_expression::HashMethodSerializer;
-    use databend_common_expression::HashMethodSingleBinary;
-    use databend_common_expression::types::BinaryType;
-    use databend_common_expression::types::DataType;
-    use databend_common_expression::types::Int64Type;
-    use databend_common_expression::types::NumberDataType;
-    use databend_common_expression::types::StringType;
     use databend_common_expression::types::nullable::NullableColumn;
+    use databend_common_expression::types::*;
 
     use super::*;
-    use crate::pipelines::processors::transforms::FixedKeyHashJoinHashTable;
-    use crate::pipelines::processors::transforms::SerializerHashJoinHashTable;
-    use crate::pipelines::processors::transforms::SingleBinaryHashJoinHashTable;
     use crate::pipelines::processors::transforms::hash_join_table::BinaryHashJoinHashMap;
     use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashMap;
 
-    fn build_fixed_u64_state(keys: Vec<i64>) -> Arc<BasicHashJoinState> {
-        let state = Arc::new(BasicHashJoinState::create());
-        let n = keys.len();
-        *state.build_rows.as_mut() = n;
-        let table = FixedKeyHashJoinHashTable::<u64, false>::new(
-            HashJoinHashMap::<u64>::with_build_row_num(n),
-            HashMethodFixedKeys::<u64>::default(),
-        );
-        let col = Int64Type::from_data(keys);
-        let block = DataBlock::new(vec![BlockEntry::from(col)], n);
-        let mut arena = Vec::new();
-        table.insert(block, 0, &mut arena).unwrap();
-        *state.hash_table.as_mut() = HashJoinHashTable::KeysU64(table);
-        if arena.capacity() != 0 {
-            state.arenas.as_mut().push(arena);
+    fn mk(n: usize, tbl: HashJoinHashTable, a: Vec<u8>, neq: &[bool]) -> HashJoinExactKeyFilter {
+        let s = Arc::new(BasicHashJoinState::create());
+        *s.build_rows.as_mut() = n;
+        *s.hash_table.as_mut() = tbl;
+        if a.capacity() != 0 {
+            s.arenas.as_mut().push(a);
         }
-        state
+        HashJoinExactKeyFilter {
+            state: s,
+            is_null_equal: neq.to_vec(),
+        }
     }
-
-    fn build_composite_serializer_state(
-        ids: Vec<i64>,
-        sites: Vec<&str>,
-    ) -> Arc<BasicHashJoinState> {
-        let state = Arc::new(BasicHashJoinState::create());
-        let n = ids.len();
-        *state.build_rows.as_mut() = n;
-        let table = SerializerHashJoinHashTable::<false>::new(
-            BinaryHashJoinHashMap::with_build_row_num(n),
-            HashMethodSerializer::default(),
-        );
-        let col_id = Int64Type::from_data(ids);
-        let col_site = StringType::from_data(sites);
-        let block = DataBlock::new(
-            vec![BlockEntry::from(col_id), BlockEntry::from(col_site)],
-            n,
-        );
-        let mut arena = Vec::new();
-        table.insert(block, 0, &mut arena).unwrap();
-        *state.hash_table.as_mut() = HashJoinHashTable::Serializer(table);
-        if arena.capacity() != 0 {
-            state.arenas.as_mut().push(arena);
-        }
-        state
+    fn nc(c: Column, v: &[bool]) -> Column {
+        Column::Nullable(Box::new(NullableColumn::new(
+            c,
+            Bitmap::from_iter(v.iter().copied()),
+        )))
     }
-
-    fn build_single_binary_state(keys: Vec<&[u8]>) -> Arc<BasicHashJoinState> {
-        let state = Arc::new(BasicHashJoinState::create());
-        let n = keys.len();
-        *state.build_rows.as_mut() = n;
-        let table = SingleBinaryHashJoinHashTable::<false>::new(
-            BinaryHashJoinHashMap::with_build_row_num(n),
-            HashMethodSingleBinary::default(),
-        );
-        let col = BinaryType::from_data(keys);
-        let block = DataBlock::new(vec![BlockEntry::from(col)], n);
-        let mut arena = Vec::new();
-        table.insert(block, 0, &mut arena).unwrap();
-        *state.hash_table.as_mut() = HashJoinHashTable::SingleBinary(table);
-        if arena.capacity() != 0 {
-            state.arenas.as_mut().push(arena);
-        }
-        state
+    fn bits(f: &HashJoinExactKeyFilter, p: &[Column], n: usize) -> Vec<bool> {
+        f.filter_columns(p, n).unwrap().iter().collect()
     }
 
     #[test]
-    fn test_exact_filter_single_fixed_key_zero_fp_and_nulls() {
-        let state = build_fixed_u64_state((0..1000).map(|i| i * 10).collect());
-        let filter = HashJoinExactKeyFilter::new(state, vec![false]);
-
-        // 20,000 non-matching probe keys -> strictly 0 survivors (0% FPP!).
-        let non_matching: Vec<i64> = (0..20_000).map(|i| i * 10 + 1).collect();
-        let probe_col = Int64Type::from_data(non_matching);
-        let mask = filter.filter_columns(&[probe_col], 20_000).unwrap();
-        assert_eq!(mask.len(), 20_000);
+    fn test_exact_filter_and_targets() {
+        let mut a = vec![];
+        let t = FixedKeyHashJoinHashTable::<u64, false>::new(
+            HashJoinHashMap::with_build_row_num(1000),
+            Default::default(),
+        );
+        let b0 = Int64Type::from_data((0..1000).map(|i| i * 10).collect::<Vec<_>>());
+        t.insert(DataBlock::new_from_columns(vec![b0]), 0, &mut a)
+            .unwrap();
+        let f = mk(1000, HashJoinHashTable::KeysU64(t), a, &[false]);
+        let miss = Int64Type::from_data((0..20_000).map(|i| i * 10 + 1).collect::<Vec<_>>());
         assert_eq!(
-            mask.null_count(),
-            20_000,
-            "0% FPP required on non-matching block"
+            f.filter_columns(&[miss], 20_000).unwrap().null_count(),
+            20_000
         );
+        let p = nc(Int64Type::from_data(vec![20, 20, 21, 9990]), &[
+            true, false, true, true,
+        ]);
+        assert_eq!(bits(&f, &[p], 4), vec![true, false, false, true]);
 
-        // Mixed nullable probe keys: row 0 = 20 (match), row 1 = NULL (no match),
-        // row 2 = 21 (no match), row 3 = 9990 (match).
-        let inner = Int64Type::from_data(vec![20, 20, 21, 9990]);
-        let validity = Bitmap::from([true, false, true, true]);
-        let nullable_col = Column::Nullable(Box::new(NullableColumn::new(inner, validity)));
-        let mask = filter.filter_columns(&[nullable_col], 4).unwrap();
-        let bits: Vec<bool> = mask.iter().collect();
-        assert_eq!(bits, vec![true, false, false, true]);
-    }
+        let mut a = vec![];
+        let t = SerializerHashJoinHashTable::<false>::new(
+            BinaryHashJoinHashMap::with_build_row_num(3),
+            Default::default(),
+        );
+        let bc = vec![
+            Int64Type::from_data(vec![100, 200, 300]),
+            StringType::from_data(vec!["US", "EU", "AP"]),
+        ];
+        t.insert(DataBlock::new_from_columns(bc), 0, &mut a)
+            .unwrap();
+        let f = mk(3, HashJoinHashTable::Serializer(t), a, &[false, false]);
+        let p0 = nc(Int64Type::from_data(vec![100, 100, 200, 300, 300, 999]), &[
+            true, true, true, false, true, true,
+        ]);
+        let p1 = nc(
+            StringType::from_data(vec!["US", "EU", "EU", "AP", "AP", "US"]),
+            &[true, true, false, true, true, true],
+        );
+        assert_eq!(bits(&f, &[p0, p1], 6), vec![
+            true, false, false, false, true, false
+        ]);
 
-    #[test]
-    fn test_exact_filter_composite_key_and_nulls() {
-        // Build tuples: (100, "US1"), (200, "EU1"), (300, "AP1").
-        let state =
-            build_composite_serializer_state(vec![100, 200, 300], vec!["US1", "EU1", "AP1"]);
-        let filter = HashJoinExactKeyFilter::new(state, vec![false, false]);
+        let mut a = vec![];
+        let t = SingleBinaryHashJoinHashTable::<false>::new(
+            BinaryHashJoinHashMap::with_build_row_num(3),
+            Default::default(),
+        );
+        let b = BinaryType::from_data(vec![b"a".as_slice(), b"b", b"c"]);
+        t.insert(DataBlock::new_from_columns(vec![b]), 0, &mut a)
+            .unwrap();
+        let f = mk(3, HashJoinHashTable::SingleBinary(t), a, &[false]);
+        let p = BinaryType::from_data(vec![b"d".as_slice(), b"b", b"a", b"z"]);
+        assert_eq!(bits(&f, &[p], 4), vec![false, true, true, false]);
 
-        // Probe:
-        // 0: (100, "US1") -> TRUE (exact pair match)
-        // 1: (100, "EU1") -> FALSE (cross-product mismatch! Per-column Bloom would FP!)
-        // 2: (200, NULL)  -> FALSE (NULL != anything in SQL equijoin)
-        // 3: (NULL, "AP1") -> FALSE
-        // 4: (300, "AP1") -> TRUE
-        // 5: (999, "US1") -> FALSE
-        let probe_ids = Column::Nullable(Box::new(NullableColumn::new(
-            Int64Type::from_data(vec![100, 100, 200, 300, 300, 999]),
-            Bitmap::from([true, true, true, false, true, true]),
-        )));
-        let probe_sites = Column::Nullable(Box::new(NullableColumn::new(
-            StringType::from_data(vec!["US1", "EU1", "EU1", "AP1", "AP1", "US1"]),
-            Bitmap::from([true, true, false, true, true, true]),
-        )));
-
-        let mask = filter.filter_columns(&[probe_ids, probe_sites], 6).unwrap();
-        let bits: Vec<bool> = mask.iter().collect();
-        assert_eq!(bits, vec![true, false, false, false, true, false]);
-    }
-
-    #[test]
-    fn test_exact_filter_single_binary_key() {
-        let state = build_single_binary_state(vec![b"alpha".as_slice(), b"beta", b"gamma"]);
-        let filter = HashJoinExactKeyFilter::new(state, vec![false]);
-
-        let probe = BinaryType::from_data(vec![b"delta".as_slice(), b"beta", b"alpha", b"zz"]);
-        let mask = filter.filter_columns(&[probe], 4).unwrap();
-        let bits: Vec<bool> = mask.iter().collect();
-        assert_eq!(bits, vec![false, true, true, false]);
-    }
-
-    #[test]
-    fn test_collect_exact_filter_targets_composite() {
-        let state = build_composite_serializer_state(vec![1], vec!["US1"]);
-        let exact_filter: Arc<dyn ExactKeyFilter> =
-            Arc::new(HashJoinExactKeyFilter::new(state, vec![false, false]));
-
-        let col_ref_idx = |idx: usize, ty: DataType| {
+        let (ti, ts_t) = (DataType::Number(NumberDataType::Int64), DataType::String);
+        let ci = |id, data_type| {
             Expr::ColumnRef(ColumnRef {
                 span: None,
-                id: idx,
-                data_type: ty,
-                display_name: format!("c{idx}"),
+                id,
+                data_type,
+                display_name: "".into(),
             })
         };
-        let col_ref_name = |name: &str, ty: DataType| {
+        let cn = |s: &str, data_type| {
             Expr::ColumnRef(ColumnRef {
                 span: None,
-                id: name.to_string(),
-                data_type: ty,
-                display_name: name.to_string(),
+                id: s.into(),
+                data_type,
+                display_name: s.into(),
             })
         };
-
-        let i64_ty = DataType::Number(NumberDataType::Int64);
-        let str_ty = DataType::String;
-        let build_keys = vec![
-            col_ref_idx(0, i64_ty.clone()),
-            col_ref_idx(1, str_ty.clone()),
+        let bks = vec![ci(0, ti.clone()), ci(1, ts_t.clone())];
+        let rf = |id, ki, probe_targets| RuntimeFilterDesc {
+            id,
+            build_key_index: Some(ki),
+            build_key: bks[ki].clone(),
+            probe_targets,
+            build_table_rows: Some(400_000),
+            probe_table_rows: Some(15_000_000),
+            enable_bloom_runtime_filter: true,
+            enable_inlist_runtime_filter: true,
+            enable_min_max_runtime_filter: true,
+        };
+        let ds = vec![
+            rf(10, 0, vec![(cn("k1", ti.clone()), 7), (cn("k1", ti), 8)]),
+            rf(11, 1, vec![(cn("k2", ts_t), 7)]),
         ];
-        let is_null_equal = vec![false, false];
-
-        let filters_desc = vec![
-            RuntimeFilterDesc {
-                id: 10,
-                build_key_index: Some(0),
-                build_key: build_keys[0].clone(),
-                probe_targets: vec![
-                    (col_ref_name("ite_item_id", i64_ty.clone()), 7),
-                    (col_ref_name("other_id", i64_ty.clone()), 8),
-                ],
-                build_table_rows: Some(400_000),
-                probe_table_rows: Some(15_000_000),
-                enable_bloom_runtime_filter: true,
-                enable_inlist_runtime_filter: true,
-                enable_min_max_runtime_filter: true,
-            },
-            RuntimeFilterDesc {
-                id: 11,
-                build_key_index: Some(1),
-                build_key: build_keys[1].clone(),
-                probe_targets: vec![(col_ref_name("sit_site_id", str_ty.clone()), 7)],
-                build_table_rows: Some(400_000),
-                probe_table_rows: Some(15_000_000),
-                enable_bloom_runtime_filter: true,
-                enable_inlist_runtime_filter: true,
-                enable_min_max_runtime_filter: true,
-            },
-        ];
-
-        assert!(can_have_exact_filter_targets(
-            &filters_desc,
-            &build_keys,
-            &is_null_equal
-        ));
-        let targets = collect_exact_filter_targets(
-            &filters_desc,
-            &build_keys,
-            &is_null_equal,
-            400_000,
-            10,
-            exact_filter,
+        assert!(can_have_exact_filter_targets(&ds, &bks, &[false, false]));
+        let ts = collect_exact_filter_targets(&ds, &bks, &[false, false], 400_000, 10, &f.state);
+        assert_eq!(
+            (
+                ts.len(),
+                ts[&7].anchor_filter_id,
+                &ts[&7].exact.covered_filter_ids
+            ),
+            (1, 10, &vec![10, 11])
         );
-        // Scan 7 has BOTH keys -> exact filter attached; scan 8 only had key 0 -> excluded.
-        assert_eq!(targets.len(), 1);
-        let t = targets.get(&7).unwrap();
-        assert_eq!(t.anchor_filter_id, 10);
-        assert_eq!(t.exact.covered_filter_ids, vec![10, 11]);
-        assert_eq!(t.exact.probe_exprs.len(), 2);
     }
 }

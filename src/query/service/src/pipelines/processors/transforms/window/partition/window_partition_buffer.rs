@@ -404,12 +404,9 @@ impl WindowPartitionBuffer {
             return Ok(());
         }
         let p = &mut self.partitions[index];
-        let spilled_size = p.spilled_size;
+        let spilled = p.spilled_size;
         p.spilled_size += written_size(&blocks);
-        let run = strategy.sort_run(
-            concat_data_blocks(blocks, self.sort_block_size)?,
-            spilled_size,
-        )?;
+        let run = strategy.sort_run(concat_data_blocks(blocks, self.sort_block_size)?, spilled)?;
         p.spill_blocks(&self.ctx, &self.prefix, self.writer_pool_bytes, run)
     }
 
@@ -424,11 +421,11 @@ impl WindowPartitionBuffer {
         for reader in p.take_readers(&self.ctx)? {
             runs.extend(reader.open_runs()?);
         }
-        if let Some(blocks) = p.take_blocks(None)
-            && !blocks.is_empty()
+        if let Some(bs) = p.take_blocks(None)
+            && !bs.is_empty()
         {
             runs.push(strategy.sort_run(
-                concat_data_blocks(blocks, self.sort_block_size)?,
+                concat_data_blocks(bs, self.sort_block_size)?,
                 p.spilled_size,
             )?);
         }

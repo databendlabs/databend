@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use databend_common_base::hints::assume;
-use databend_common_column::bitmap::Bitmap;
-use databend_common_column::bitmap::MutableBitmap;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
@@ -104,37 +102,6 @@ impl<const UNIQUE: bool> SerializerHashJoinHashTable<UNIQUE> {
         }
 
         Ok(())
-    }
-
-    pub fn contains_bitmap(
-        &self,
-        columns: &[BlockEntry],
-        valids: Option<Bitmap>,
-        num_rows: usize,
-    ) -> Result<Bitmap> {
-        if num_rows == 0 {
-            return Ok(Bitmap::new());
-        }
-        let mut hashes = Vec::with_capacity(num_rows);
-        let accessor = Self::probe_keys(&self.hash_method, columns, num_rows, &mut hashes)?;
-
-        let mut selection = Vec::with_capacity(num_rows);
-        let matched =
-            self.hash_table
-                .early_filtering_matched_probe(&mut hashes, valids, &mut selection);
-        if matched == 0 {
-            return Ok(Bitmap::new_constant(false, num_rows));
-        }
-
-        let mut bitmap = MutableBitmap::from_len_zeroed(num_rows);
-        for idx in selection {
-            let idx = idx as usize;
-            let key = unsafe { accessor.key_unchecked(idx) };
-            if self.hash_table.next_contains(key, hashes[idx]) {
-                bitmap.set(idx, true);
-            }
-        }
-        Ok(bitmap.into())
     }
 
     pub fn probe_matched<'a>(&'a self, data: ProbeData<'a>) -> Result<Box<dyn ProbeStream + 'a>> {

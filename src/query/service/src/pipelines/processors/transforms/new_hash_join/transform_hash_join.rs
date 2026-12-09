@@ -241,14 +241,8 @@ impl Processor for TransformHashJoin {
                 let _wait_res = self.stage_sync_barrier.wait().await;
                 let before_wait = self.instant.elapsed();
 
-                let defer_for_exact = self.rf_desc.should_defer_globalization_for_exact();
-                if defer_for_exact {
+                if self.rf_desc.should_defer_globalization_for_exact() {
                     self.deferred_rf_globalization = true;
-                    if wait_res.is_leader() {
-                        info!(
-                            "HashJoin build stage finished; deferring runtime filter publication until BuildFinal completes for exact broadcast RF"
-                        );
-                    }
                 } else {
                     if wait_res.is_leader() {
                         info!("HashJoin build stage finished");

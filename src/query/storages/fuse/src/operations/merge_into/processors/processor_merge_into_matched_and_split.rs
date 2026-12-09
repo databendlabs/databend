@@ -41,7 +41,7 @@ use databend_common_sql::executor::physical_plans::MatchExpr;
 use databend_common_storage::MutationStatus;
 
 use super::direct_update::DirectUpdatePlan;
-use super::direct_update::cast_block_to_target_schema;
+use super::direct_update::cast_blk;
 use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogs;
 use crate::operations::merge_into::mutator::DeleteByExprMutator;
@@ -180,30 +180,6 @@ impl MatchedSplitProcessor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn create(
-        ctx: Arc<dyn TableContext>,
-        row_id_idx: usize,
-        matched: MatchExpr,
-        field_index_of_input_schema: HashMap<FieldIndex, usize>,
-        input_schema: DataSchemaRef,
-        target_table_schema: DataSchemaRef,
-        target_build_optimization: bool,
-        can_try_update_column_only: bool,
-    ) -> Result<Self> {
-        Self::create_with_direct_update(
-            ctx,
-            row_id_idx,
-            matched,
-            field_index_of_input_schema,
-            input_schema,
-            target_table_schema,
-            target_build_optimization,
-            can_try_update_column_only,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn create_with_direct_update(
         ctx: Arc<dyn TableContext>,
         row_id_idx: usize,
@@ -215,89 +191,72 @@ impl MatchedSplitProcessor {
         can_try_update_column_only: bool,
         direct_update_without_predicate: bool,
     ) -> Result<Self> {
-        // Emit only non-computed target columns; `TransformAddComputedColumns` recomputes
-        // all `STORED` generated columns downstream so `RowFetch` never needs to fetch them.
-        let output_field_indices: Vec<FieldIndex> = target_table_schema
+        let (out_indices, out_fields): (Vec<_>, Vec<_>) = target_table_schema
             .fields()
             .iter()
             .enumerate()
-            .filter(|(_, field)| field.computed_expr().is_none())
-            .map(|(idx, _)| idx)
-            .collect();
-        let output_target_schema = Arc::new(databend_common_expression::DataSchema::new(
-            output_field_indices
-                .iter()
-                .map(|&idx| target_table_schema.field(idx).clone())
-                .collect(),
-        ));
-
-        let mut update_projections = Vec::with_capacity(output_field_indices.len());
+            .filter(|(_, f)| f.computed_expr().is_none())
+            .map(|(i, f)| (i, f.clone()))
+            .unzip();
+        let output_target_schema =
+            Arc::new(databend_common_expression::DataSchema::new(out_fields));
+        let mut update_projections = Vec::with_capacity(out_indices.len());
         let mut ops = Vec::<MutationKind>::new();
-        let mut enable_update_column_only = false;
-        let mut direct_update = None;
+        let (mut enable_update_column_only, mut direct_update) = (false, None);
 
         if direct_update_without_predicate {
-            let plan = DirectUpdatePlan::build(
-                &matched,
-                &field_index_of_input_schema,
-                &output_field_indices,
-            )?;
-            if let Some(projections) = plan.try_into_input_projections() {
-                update_projections = projections;
-                enable_update_column_only = true;
+            let plan =
+                DirectUpdatePlan::build(&matched, &field_index_of_input_schema, &out_indices)?;
+            if let Some(p) = plan.try_into_input_projections() {
+                (update_projections, enable_update_column_only) = (p, true);
             } else {
                 direct_update = Some(plan);
             }
-        } else {
-            if can_try_update_column_only {
-                enable_update_column_only = MatchedSplitProcessor::try_update_column_only(
-                    &mut update_projections,
-                    matched.clone(),
-                    field_index_of_input_schema.clone(),
-                    &output_field_indices,
-                );
+        } else if can_try_update_column_only {
+            enable_update_column_only = MatchedSplitProcessor::try_update_column_only(
+                &mut update_projections,
+                matched.clone(),
+                field_index_of_input_schema.clone(),
+                &out_indices,
+            );
+        }
+
+        if !enable_update_column_only && direct_update.is_none() {
+            for item in matched.iter() {
+                // delete
+                if item.1.is_none() {
+                    let filter = item.0.as_ref().map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS));
+                    ops.push(MutationKind::Delete(DeleteDataBlockMutation {
+                        delete_mutator: DeleteByExprMutator::create(
+                            filter,
+                            ctx.get_function_context()?,
+                            row_id_idx,
+                            input_schema.num_fields(),
+                            target_build_optimization,
+                        ),
+                    }))
+                } else {
+                    let update_lists = item.1.as_ref().unwrap();
+                    let filter = item
+                        .0
+                        .as_ref()
+                        .map(|condition| condition.as_expr(&BUILTIN_FUNCTIONS));
+
+                    ops.push(MutationKind::Update(UpdateDataBlockMutation {
+                        update_mutator: UpdateByExprMutator::create(
+                            filter,
+                            ctx.get_function_context()?,
+                            field_index_of_input_schema.clone(),
+                            update_lists.clone(),
+                            input_schema.num_fields(),
+                        ),
+                    }))
+                }
             }
 
-            if !enable_update_column_only {
-                let mut has_update = false;
-                for item in matched.iter() {
-                    // delete
-                    if item.1.is_none() {
-                        let filter = item.0.as_ref().map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS));
-                        ops.push(MutationKind::Delete(DeleteDataBlockMutation {
-                            delete_mutator: DeleteByExprMutator::create(
-                                filter,
-                                ctx.get_function_context()?,
-                                row_id_idx,
-                                input_schema.num_fields(),
-                                target_build_optimization,
-                            ),
-                        }))
-                    } else {
-                        has_update = true;
-                        let update_lists = item.1.as_ref().unwrap();
-                        let filter = item
-                            .0
-                            .as_ref()
-                            .map(|condition| condition.as_expr(&BUILTIN_FUNCTIONS));
-
-                        ops.push(MutationKind::Update(UpdateDataBlockMutation {
-                            update_mutator: UpdateByExprMutator::create(
-                                filter,
-                                ctx.get_function_context()?,
-                                field_index_of_input_schema.clone(),
-                                update_lists.clone(),
-                                input_schema.num_fields(),
-                            ),
-                        }))
-                    }
-                }
-
-                if has_update {
-                    for &field_index in &output_field_indices {
-                        update_projections
-                            .push(*field_index_of_input_schema.get(&field_index).unwrap());
-                    }
+            if ops.iter().any(|op| matches!(op, MutationKind::Update(_))) {
+                for &idx in &out_indices {
+                    update_projections.push(*field_index_of_input_schema.get(&idx).unwrap());
                 }
             }
         }
@@ -487,19 +446,19 @@ impl Processor for MatchedSplitProcessor {
                         })));
                 }
 
-                if let Some(direct) = &self.direct_update {
-                    current_block =
-                        direct.execute(&self.ctx.get_function_context()?, &current_block)?;
+                let fctx = self.ctx.get_function_context()?;
+                current_block = if let Some(d) = &self.direct_update {
+                    d.execute(&fctx, &current_block)?
                 } else {
                     let op = BlockOperator::Project {
                         projection: self.update_projections.clone(),
                     };
-                    current_block = op.execute(&self.ctx.get_function_context()?, current_block)?;
-                }
+                    op.execute(&fctx, current_block)?
+                };
                 metrics_inc_merge_into_append_blocks_counter(1);
                 metrics_inc_merge_into_append_blocks_rows_counter(current_block.num_rows() as u32);
 
-                current_block = self.cast_data_type_for_merge(current_block)?;
+                current_block = cast_blk(&fctx, &self.target_table_schema, current_block)?;
 
                 // no need to give source schema, the data block's schema is complete, so we won'f fill default
                 // field values.The computed field will be processed in `TransformResortAddOnWithoutSourceSchema`.
@@ -509,15 +468,5 @@ impl Processor for MatchedSplitProcessor {
             merge_into_matched_operation_milliseconds(elapsed_time);
         }
         Ok(())
-    }
-}
-
-impl MatchedSplitProcessor {
-    fn cast_data_type_for_merge(&self, current_block: DataBlock) -> Result<DataBlock> {
-        cast_block_to_target_schema(
-            &self.ctx.get_function_context()?,
-            &self.target_table_schema,
-            current_block,
-        )
     }
 }

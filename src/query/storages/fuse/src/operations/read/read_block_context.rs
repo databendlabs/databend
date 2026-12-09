@@ -56,13 +56,9 @@ impl ReadBlockContext {
     pub fn read_settings(&self) -> ReadSettings {
         self.read_settings
     }
-
-    #[inline]
     pub fn storage_format(&self) -> FuseStorageFormat {
         self.storage_format
     }
-
-    #[inline]
     pub fn has_virtual_reader(&self) -> bool {
         self.virtual_reader.is_some()
     }

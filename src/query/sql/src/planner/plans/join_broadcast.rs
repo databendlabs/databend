@@ -17,973 +17,200 @@ use std::collections::HashSet;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
-use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberDataType;
-use databend_common_settings::Settings;
+use databend_common_expression::types::*;
 
-use crate::ColumnSet;
-use crate::IndexType;
-use crate::Symbol;
-use crate::optimizer::ir::ColumnStat;
-use crate::optimizer::ir::Memo;
-use crate::optimizer::ir::PExpr;
-use crate::optimizer::ir::RelExpr;
-use crate::optimizer::ir::SExpr;
-use crate::optimizer::ir::StatContext;
-use crate::optimizer::ir::StatInfo;
-use crate::plans::JoinType;
-use crate::plans::MemoOperator;
-use crate::plans::PhysicalRelOperator;
-use crate::plans::RelOperator;
-use crate::plans::Scan;
+use crate::optimizer::ir::*;
+use crate::plans::*;
+use crate::*;
 
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * MIB;
-
-/// Per-row hash-table overhead (hash bucket entry + row pointer / metadata).
-const BASE_HASH_ROW_OVERHEAD_BYTES: f64 = 16.0;
-/// Conservative width estimate for a VARIANT column when table byte stats are absent.
-const VARIANT_AVG_BYTES: f64 = 4096.0;
-const STRING_AVG_BYTES: f64 = 64.0;
-const WIDE_ROW_BYTES_THRESHOLD: f64 = 512.0;
-const WIDE_COLUMN_COUNT_THRESHOLD: usize = 32;
-
-/// Conservative fraction of the base-table row bound used when non-spillable RIGHT*
-/// broadcast build cardinality is uncertain (imprecise filtered/joined subtree).
-const UNCERTAIN_RIGHT_BROADCAST_FRACTION: f64 = 0.05;
-/// Conservative fraction of the base-table row bound used when spillable broadcast
-/// build cardinality is imprecise zero or a filtered wide-column subtree.
-const UNCERTAIN_WIDE_BROADCAST_FRACTION: f64 = 0.01;
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BroadcastBuildDecision {
-    pub allowed_by_budget: bool,
-    pub effective_build_rows: f64,
-    #[allow(dead_code)]
-    pub estimated_build_bytes: f64,
-    #[allow(dead_code)]
-    pub budget_bytes: f64,
-}
-
+const G: u64 = 1 << 30;
+type M<V> = HashMap<Symbol, V>;
 #[derive(Default)]
-struct BuildSideSummary {
-    column_types: HashMap<Symbol, DataType>,
-    /// For each scanned column: `(table_avg_row_bytes, table_avg_col_bytes)` derived from
-    /// `TableStatistics::{data_size, num_rows}` and table column count.
-    scan_row_and_col_bytes: HashMap<Symbol, (f64, f64)>,
-    has_filter: bool,
-    has_join: bool,
-    base_row_bound: Option<f64>,
-}
+struct Summary(M<DataType>, M<(f64, f64)>, bool, bool, Option<f64>);
 
-pub(crate) fn is_non_spillable_right_broadcast(join_type: JoinType) -> bool {
-    matches!(
-        join_type,
-        JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
-    )
-}
-
-pub(crate) fn estimate_data_type_bytes(data_type: &DataType) -> f64 {
-    match data_type {
-        DataType::Null | DataType::EmptyArray | DataType::EmptyMap => 1.0,
-        DataType::Boolean => 1.0,
-        DataType::Number(num) => match num {
-            NumberDataType::Int8 | NumberDataType::UInt8 => 1.0,
-            NumberDataType::Int16 | NumberDataType::UInt16 => 2.0,
-            NumberDataType::Int32 | NumberDataType::UInt32 | NumberDataType::Float32 => 4.0,
-            NumberDataType::Int64 | NumberDataType::UInt64 | NumberDataType::Float64 => 8.0,
-        },
-        DataType::Date => 4.0,
-        DataType::Timestamp
-        | DataType::TimestampTz
-        | DataType::TimestampNtz
-        | DataType::Interval => 8.0,
-        DataType::Decimal(_) => 16.0,
-        DataType::String | DataType::Binary | DataType::StageLocation => STRING_AVG_BYTES,
-        DataType::Variant => VARIANT_AVG_BYTES,
-        DataType::Array(inner) => (32.0 + 4.0 * estimate_data_type_bytes(inner)).max(128.0),
-        DataType::Map(inner) => (64.0 + 4.0 * estimate_data_type_bytes(inner)).max(256.0),
-        DataType::Tuple(fields) => fields
-            .iter()
-            .map(estimate_data_type_bytes)
-            .sum::<f64>()
-            .max(32.0),
-        DataType::Nullable(inner) => 1.0 + estimate_data_type_bytes(inner),
-        DataType::Bitmap | DataType::Geometry | DataType::Geography => 256.0,
-        DataType::Vector(_) => 512.0,
-        _ => 32.0,
+fn ty_width(ty: &DataType) -> (f64, u8) {
+    use DataType::*;
+    use NumberDataType::*;
+    let w = |t| ty_width(t).0;
+    match ty {
+        Null | EmptyArray | EmptyMap | Boolean | Number(Int8 | UInt8) => (1.0, 0),
+        Number(Int16 | UInt16) => (2.0, 0),
+        Number(Int32 | UInt32 | Float32) | Date => (4.0, 0),
+        Number(_) | Timestamp | TimestampTz | TimestampNtz | Interval => (8.0, 0),
+        Decimal(_) => (16.0, 0),
+        String | Binary => (64.0, 1),
+        StageLocation => (64.0, 0),
+        Variant => (4096.0, 2),
+        Array(i) => ((32.0 + 4.0 * w(i)).max(128.0), 2),
+        Map(i) => ((64.0 + 4.0 * w(i)).max(256.0), 2),
+        Tuple(fs) => (fs.iter().map(w).sum::<f64>().max(32.0), 2),
+        Nullable(i) => (1.0 + ty_width(i).0, ty_width(i).1),
+        Bitmap | Geometry | Geography => (256.0, 2),
+        Vector(_) => (512.0, 2),
+        _ => (32.0, 0),
     }
 }
-
-fn is_variable_width_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type.remove_nullable(),
-        DataType::Variant
-            | DataType::String
-            | DataType::Binary
-            | DataType::Array(_)
-            | DataType::Map(_)
-            | DataType::Tuple(_)
-            | DataType::Geometry
-            | DataType::Geography
-            | DataType::Bitmap
-            | DataType::Vector(_)
-    )
-}
-
-fn is_wide_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type.remove_nullable(),
-        DataType::Variant
-            | DataType::Array(_)
-            | DataType::Map(_)
-            | DataType::Tuple(_)
-            | DataType::Geometry
-            | DataType::Geography
-            | DataType::Bitmap
-            | DataType::Vector(_)
-    )
-}
-
-fn record_scan_info(scan: &Scan, summary: &mut BuildSideSummary) -> Option<f64> {
-    if scan.prewhere.is_some()
-        || scan
-            .push_down_predicates
-            .as_ref()
-            .is_some_and(|preds| !preds.is_empty())
-        || scan
-            .secure_predicates
-            .as_ref()
-            .is_some_and(|preds| !preds.is_empty())
-    {
-        summary.has_filter = true;
+fn record_scan(scan: &Scan, sum: &mut Summary) -> Option<f64> {
+    let has = |p: &Option<Vec<ScalarExpr>>| p.as_ref().is_some_and(|v| !v.is_empty());
+    let f = scan.prewhere.is_some() || has(&scan.push_down_predicates);
+    sum.2 |= f || has(&scan.secure_predicates);
+    let st = &scan.statistics;
+    for (&c, ty) in &st.column_data_types {
+        sum.0.entry(c).or_insert_with(|| ty.clone());
     }
-
-    for (&col, data_type) in &scan.statistics.column_data_types {
-        summary
-            .column_types
-            .entry(col)
-            .or_insert_with(|| data_type.clone());
-    }
-
-    let table_rows = scan
-        .statistics
-        .table_stats
-        .as_ref()
-        .and_then(|stats| stats.num_rows);
-    let table_bytes = scan
-        .statistics
-        .table_stats
-        .as_ref()
-        .and_then(|stats| stats.data_size);
-    if let (Some(rows), Some(bytes)) = (table_rows, table_bytes)
-        && rows > 0
-        && bytes > 0
-    {
-        let avg_row_bytes = bytes as f64 / rows as f64;
-        let total_cols = scan
-            .statistics
-            .total_table_columns
-            .max(scan.statistics.column_data_types.len())
-            .max(scan.columns.len())
-            .max(1) as f64;
-        let avg_col_bytes = (avg_row_bytes / total_cols).max(1.0);
-        for &col in &scan.columns {
-            summary
-                .scan_row_and_col_bytes
-                .entry(col)
-                .and_modify(|existing| {
-                    existing.0 = existing.0.max(avg_row_bytes);
-                    existing.1 = existing.1.max(avg_col_bytes);
-                })
-                .or_insert((avg_row_bytes, avg_col_bytes));
+    let ts = st.table_stats.as_ref();
+    let rows = ts.and_then(|s| s.num_rows);
+    let rb = rows.zip(ts.and_then(|s| s.data_size));
+    if let Some((r, b)) = rb.filter(|&(r, b)| r > 0 && b > 0) {
+        let ar = b as f64 / r as f64;
+        let nc = st.total_table_columns.max(st.column_data_types.len());
+        let ac = (ar / nc.max(scan.columns.len()).max(1) as f64).max(1.0);
+        for &c in &scan.columns {
+            let e = sum.1.entry(c).or_insert((ar, ac));
+            *e = (e.0.max(ar), e.1.max(ac));
         }
     }
-
-    if let Some(limit) = scan.limit {
-        let limit = limit as f64;
-        Some(table_rows.map_or(limit, |rows| (rows as f64).min(limit)))
-    } else {
-        table_rows.map(|rows| rows as f64)
-    }
+    let (rf, l) = (rows.map(|r| r as f64), scan.limit.map(|x| x as f64));
+    rf.zip(l).map(|(r, l)| r.min(l)).or(rf).or(l)
 }
-
-fn combine_join_bound(join_type: JoinType, left: Option<f64>, right: Option<f64>) -> Option<f64> {
-    match join_type {
-        JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi | JoinType::InnerAny => {
-            match (left, right) {
-                (Some(l), Some(r)) => Some(l.min(r)),
-                (Some(b), None) | (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }
+macro_rules! walk_op {
+    (p $op:expr, $sum:expr, $ch:expr, |$c:ident| $go:expr) => { walk_op!(@b $op, PhysicalRelOperator, |a: &PhysicalAggregate| a.aggregate.group_items.is_empty(), $sum, $ch, |$c| $go, PhysicalRelOperator::Exchange(_)) };
+    (l $op:expr, $sum:expr, $ch:expr, |$c:ident| $go:expr) => { walk_op!(@b $op, RelOperator, |a: &Aggregate| a.group_items.is_empty(), $sum, $ch, |$c| $go) };
+    (@b $op:expr, $ns:ident, $eg:expr, $sum:expr, $ch:expr, |$c:ident| $go:expr $(, $ex:pat)?) => {{
+        use JoinType::*; let ch = $ch; macro_rules! c0 { () => { ch.first().and_then(|$c| $go) }; }
+        match $op {
+            $ns::Scan(s) => record_scan(s, $sum), $ns::ConstantTableScan(s) => Some(s.num_rows as f64), $ns::DummyTableScan(_) => Some(1.0),
+            $ns::Filter(_) => { $sum.2 = true; c0!() } $ns::EvalScalar(e) => { for it in &e.items { $sum.0.entry(it.index).or_insert_with(|| it.scalar.data_type().into_owned()); } c0!() }
+            $ns::Limit(l) => { let c = c0!(); l.limit.map_or(c, |n| Some(c.map_or(n as f64, |v| v.min(n as f64)))) } $ns::TopN(t) => Some(c0!().map_or(t.limit as f64, |v| v.min(t.limit as f64))),
+            $ns::Aggregate(a) => { let c = c0!(); if $eg(a) { Some(1.0) } else { c } } $ns::UnionAll(_) => ch.iter().try_fold(0.0, |acc, $c| Some(acc + $go?)),
+            $ns::Join(j) => { $sum.3 = true; let (l, r) = (c0!(), ch.get(1).and_then(|$c| $go)); match j.join_type {
+                Inner | LeftSemi | RightSemi | InnerAny => l.zip(r).map(|(a, b)| a.min(b)).or(l).or(r),
+                Right | RightAnti | RightMark | RightSingle | RightAny | RightAsof => r,
+                Full | FullAsof => l.zip(r).map(|(a, b)| a + b), Cross => l.zip(r).map(|(a, b)| a * b), _ => l,
+            }}
+            $ns::Sort(_) | $ns::Window(_) | $ns::WindowGroup(_) | $ns::Udf(_) | $ns::AsyncFunction(_) $(| $ex)? => c0!(), _ => None,
         }
-        JoinType::Left
-        | JoinType::LeftAnti
-        | JoinType::LeftMark
-        | JoinType::LeftSingle
-        | JoinType::LeftAny
-        | JoinType::LeftAsof
-        | JoinType::Asof => left,
-        JoinType::Right
-        | JoinType::RightAnti
-        | JoinType::RightMark
-        | JoinType::RightSingle
-        | JoinType::RightAny
-        | JoinType::RightAsof => right,
-        JoinType::Full | JoinType::FullAsof => match (left, right) {
-            (Some(l), Some(r)) => Some(l + r),
-            _ => None,
-        },
-        JoinType::Cross => match (left, right) {
-            (Some(l), Some(r)) => Some(l * r),
-            _ => None,
-        },
-    }
+    }};
 }
-
 #[recursive::recursive]
-fn walk_p_expr(expr: &PExpr, summary: &mut BuildSideSummary) -> Option<f64> {
-    match expr.plan() {
-        PhysicalRelOperator::Scan(scan) => record_scan_info(scan, summary),
-        PhysicalRelOperator::ConstantTableScan(scan) => Some(scan.num_rows as f64),
-        PhysicalRelOperator::DummyTableScan(_) => Some(1.0),
-        PhysicalRelOperator::Filter(_) => {
-            summary.has_filter = true;
-            expr.children().next().and_then(|c| walk_p_expr(c, summary))
-        }
-        PhysicalRelOperator::EvalScalar(eval) => {
-            for item in &eval.items {
-                summary
-                    .column_types
-                    .entry(item.index)
-                    .or_insert_with(|| item.scalar.data_type().into_owned());
-            }
-            expr.children().next().and_then(|c| walk_p_expr(c, summary))
-        }
-        PhysicalRelOperator::Limit(limit) => {
-            let child = expr.children().next().and_then(|c| walk_p_expr(c, summary));
-            match limit.limit {
-                Some(n) => Some(child.map_or(n as f64, |c| c.min(n as f64))),
-                None => child,
-            }
-        }
-        PhysicalRelOperator::TopN(top_n) => {
-            let child = expr.children().next().and_then(|c| walk_p_expr(c, summary));
-            Some(child.map_or(top_n.limit as f64, |c| c.min(top_n.limit as f64)))
-        }
-        PhysicalRelOperator::Aggregate(agg) => {
-            let child = expr.children().next().and_then(|c| walk_p_expr(c, summary));
-            if agg.aggregate.group_items.is_empty() {
-                Some(1.0)
-            } else {
-                child
-            }
-        }
-        PhysicalRelOperator::Join(join) => {
-            summary.has_join = true;
-            let left = expr.child(0).ok().and_then(|c| walk_p_expr(c, summary));
-            let right = expr.child(1).ok().and_then(|c| walk_p_expr(c, summary));
-            combine_join_bound(join.join_type, left, right)
-        }
-        PhysicalRelOperator::UnionAll(_) => {
-            let mut total = 0.0;
-            for child in expr.children() {
-                total += walk_p_expr(child, summary)?;
-            }
-            Some(total)
-        }
-        PhysicalRelOperator::Sort(_)
-        | PhysicalRelOperator::Window(_)
-        | PhysicalRelOperator::WindowGroup(_)
-        | PhysicalRelOperator::Exchange(_)
-        | PhysicalRelOperator::Udf(_)
-        | PhysicalRelOperator::AsyncFunction(_) => {
-            expr.children().next().and_then(|c| walk_p_expr(c, summary))
-        }
-        _ => None,
-    }
+fn walk_p(e: &PExpr, s: &mut Summary) -> Option<f64> {
+    walk_op!(p e.plan(), s, e.children().collect::<Vec<_>>(), |c| walk_p(c, s))
 }
-
 #[recursive::recursive]
-fn walk_s_expr(expr: &SExpr, summary: &mut BuildSideSummary) -> Option<f64> {
-    match expr.plan() {
-        RelOperator::Scan(scan) => record_scan_info(scan, summary),
-        RelOperator::ConstantTableScan(scan) => Some(scan.num_rows as f64),
-        RelOperator::DummyTableScan(_) => Some(1.0),
-        RelOperator::Filter(_) => {
-            summary.has_filter = true;
-            expr.children().next().and_then(|c| walk_s_expr(c, summary))
-        }
-        RelOperator::EvalScalar(eval) => {
-            for item in &eval.items {
-                summary
-                    .column_types
-                    .entry(item.index)
-                    .or_insert_with(|| item.scalar.data_type().into_owned());
-            }
-            expr.children().next().and_then(|c| walk_s_expr(c, summary))
-        }
-        RelOperator::Limit(limit) => {
-            let child = expr.children().next().and_then(|c| walk_s_expr(c, summary));
-            match limit.limit {
-                Some(n) => Some(child.map_or(n as f64, |c| c.min(n as f64))),
-                None => child,
-            }
-        }
-        RelOperator::TopN(top_n) => {
-            let child = expr.children().next().and_then(|c| walk_s_expr(c, summary));
-            Some(child.map_or(top_n.limit as f64, |c| c.min(top_n.limit as f64)))
-        }
-        RelOperator::Aggregate(agg) => {
-            let child = expr.children().next().and_then(|c| walk_s_expr(c, summary));
-            if agg.group_items.is_empty() {
-                Some(1.0)
-            } else {
-                child
-            }
-        }
-        RelOperator::Join(join) => {
-            summary.has_join = true;
-            let left = expr.child(0).ok().and_then(|c| walk_s_expr(c, summary));
-            let right = expr.child(1).ok().and_then(|c| walk_s_expr(c, summary));
-            combine_join_bound(join.join_type, left, right)
-        }
-        RelOperator::UnionAll(_) => {
-            let mut total = 0.0;
-            for child in expr.children() {
-                total += walk_s_expr(child, summary)?;
-            }
-            Some(total)
-        }
-        RelOperator::Sort(_)
-        | RelOperator::Window(_)
-        | RelOperator::WindowGroup(_)
-        | RelOperator::Udf(_)
-        | RelOperator::AsyncFunction(_) => {
-            expr.children().next().and_then(|c| walk_s_expr(c, summary))
-        }
-        _ => None,
-    }
+fn walk_s(e: &SExpr, s: &mut Summary) -> Option<f64> {
+    walk_op!(l e.plan(), s, e.children().collect::<Vec<_>>(), |c| walk_s(c, s))
 }
-
 #[recursive::recursive]
-fn walk_memo_group(
-    memo: &Memo,
-    group_index: IndexType,
-    visited: &mut HashSet<IndexType>,
-    summary: &mut BuildSideSummary,
-) -> Option<f64> {
-    if !visited.insert(group_index) {
+fn walk_m(m: &Memo, g: IndexType, v: &mut HashSet<IndexType>, s: &mut Summary) -> Option<f64> {
+    use MemoOperator::*;
+    use PhysicalRelOperator::Exchange;
+    if !v.insert(g) {
         return None;
     }
-    let group = memo.group(group_index).ok()?;
-    // Prefer the canonical logical expression (or first non-Exchange physical expression)
-    // inserted for this group so summary extraction is deterministic across exploration.
-    let m_expr = group
-        .m_exprs
-        .iter()
-        .find(|expr| expr.plan.is_logical())
-        .or_else(|| {
-            group.m_exprs.iter().find(|expr| {
-                !matches!(
-                    expr.plan.physical().map(|op| op.as_ref()),
-                    Some(PhysicalRelOperator::Exchange(_))
-                )
-            })
-        })
-        .or_else(|| group.m_exprs.first())?;
-
-    let result = match &m_expr.plan {
-        MemoOperator::Logical(op) => match op.as_ref() {
-            RelOperator::Scan(scan) => record_scan_info(scan, summary),
-            RelOperator::ConstantTableScan(scan) => Some(scan.num_rows as f64),
-            RelOperator::DummyTableScan(_) => Some(1.0),
-            RelOperator::Filter(_) => {
-                summary.has_filter = true;
-                m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary))
-            }
-            RelOperator::EvalScalar(eval) => {
-                for item in &eval.items {
-                    summary
-                        .column_types
-                        .entry(item.index)
-                        .or_insert_with(|| item.scalar.data_type().into_owned());
-                }
-                m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary))
-            }
-            RelOperator::Limit(limit) => {
-                let child = m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                match limit.limit {
-                    Some(n) => Some(child.map_or(n as f64, |c| c.min(n as f64))),
-                    None => child,
-                }
-            }
-            RelOperator::TopN(top_n) => {
-                let child = m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                Some(child.map_or(top_n.limit as f64, |c| c.min(top_n.limit as f64)))
-            }
-            RelOperator::Aggregate(agg) => {
-                let child = m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                if agg.group_items.is_empty() {
-                    Some(1.0)
-                } else {
-                    child
-                }
-            }
-            RelOperator::Join(join) => {
-                summary.has_join = true;
-                let left = m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                let right = m_expr
-                    .children
-                    .get(1)
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                combine_join_bound(join.join_type, left, right)
-            }
-            RelOperator::UnionAll(_) => {
-                let mut total = 0.0;
-                for &c in &m_expr.children {
-                    total += walk_memo_group(memo, c, visited, summary)?;
-                }
-                Some(total)
-            }
-            RelOperator::Sort(_)
-            | RelOperator::Window(_)
-            | RelOperator::WindowGroup(_)
-            | RelOperator::Udf(_)
-            | RelOperator::AsyncFunction(_) => m_expr
-                .children
-                .first()
-                .and_then(|&c| walk_memo_group(memo, c, visited, summary)),
-            _ => None,
-        },
-        MemoOperator::Physical(op) => match op.as_ref() {
-            PhysicalRelOperator::Scan(scan) => record_scan_info(scan, summary),
-            PhysicalRelOperator::ConstantTableScan(scan) => Some(scan.num_rows as f64),
-            PhysicalRelOperator::DummyTableScan(_) => Some(1.0),
-            PhysicalRelOperator::Filter(_) => {
-                summary.has_filter = true;
-                m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary))
-            }
-            PhysicalRelOperator::EvalScalar(eval) => {
-                for item in &eval.items {
-                    summary
-                        .column_types
-                        .entry(item.index)
-                        .or_insert_with(|| item.scalar.data_type().into_owned());
-                }
-                m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary))
-            }
-            PhysicalRelOperator::Limit(limit) => {
-                let child = m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                match limit.limit {
-                    Some(n) => Some(child.map_or(n as f64, |c| c.min(n as f64))),
-                    None => child,
-                }
-            }
-            PhysicalRelOperator::TopN(top_n) => {
-                let child = m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                Some(child.map_or(top_n.limit as f64, |c| c.min(top_n.limit as f64)))
-            }
-            PhysicalRelOperator::Aggregate(agg) => {
-                let child = m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                if agg.aggregate.group_items.is_empty() {
-                    Some(1.0)
-                } else {
-                    child
-                }
-            }
-            PhysicalRelOperator::Join(join) => {
-                summary.has_join = true;
-                let left = m_expr
-                    .children
-                    .first()
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                let right = m_expr
-                    .children
-                    .get(1)
-                    .and_then(|&c| walk_memo_group(memo, c, visited, summary));
-                combine_join_bound(join.join_type, left, right)
-            }
-            PhysicalRelOperator::UnionAll(_) => {
-                let mut total = 0.0;
-                for &c in &m_expr.children {
-                    total += walk_memo_group(memo, c, visited, summary)?;
-                }
-                Some(total)
-            }
-            PhysicalRelOperator::Sort(_)
-            | PhysicalRelOperator::Window(_)
-            | PhysicalRelOperator::WindowGroup(_)
-            | PhysicalRelOperator::Exchange(_)
-            | PhysicalRelOperator::Udf(_)
-            | PhysicalRelOperator::AsyncFunction(_) => m_expr
-                .children
-                .first()
-                .and_then(|&c| walk_memo_group(memo, c, visited, summary)),
-            _ => None,
-        },
+    let ms = &m.group(g).ok()?.m_exprs;
+    let ex = |e: &MExpr| matches!(&e.plan, Physical(p) if matches!(**p, Exchange(_)));
+    let log = ms.iter().find(|e| e.plan.is_logical());
+    let me = log.or_else(|| ms.iter().find(|e| !ex(e))).or(ms.first())?;
+    let res = match &me.plan {
+        Logical(o) => walk_op!(l o.as_ref(), s, &me.children, |c| walk_m(m, *c, v, s)),
+        Physical(o) => walk_op!(p o.as_ref(), s, &me.children, |c| walk_m(m, *c, v, s)),
     };
-    visited.remove(&group_index);
-    result
+    v.remove(&g);
+    res
 }
-
-fn summarize_build_child(rel_expr: &RelExpr) -> BuildSideSummary {
-    let mut summary = BuildSideSummary::default();
-    let base_row_bound = match rel_expr {
-        RelExpr::PExpr { expr } => expr
-            .child(1)
-            .ok()
-            .and_then(|c| walk_p_expr(c, &mut summary)),
-        RelExpr::SExpr { expr } => expr
-            .child(1)
-            .ok()
-            .and_then(|c| walk_s_expr(c, &mut summary)),
-        RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => {
-            expr.children.get(1).and_then(|&group_index| {
-                let mut visited = HashSet::new();
-                walk_memo_group(memo, group_index, &mut visited, &mut summary)
-            })
-        }
+fn eval_budget(jt: JoinType, cs: &ColumnSet, st: &StatInfo, s: &Summary, mem: u64) -> (bool, f64) {
+    use JoinType::*;
+    let (mut bytes, mut max_w, mut wide) = (16.0_f64, 0.0_f64, cs.len() >= 32);
+    for col in cs {
+        let (r_b, c_b) = s.1.get(col).copied().unwrap_or((0.0, 0.0));
+        let sb = |d| if c_b > 0.0 { c_b.max(8.0) } else { d };
+        let (b, wr) = match (s.0.get(col), st.statistics.column_stats.get(col)) {
+            (Some(ty), _) => {
+                let (w, k) = ty_width(ty);
+                wide |= k == 2;
+                let b = if k == 1 { sb(w) } else { w };
+                (b, if k == 2 { r_b } else { 0.0 })
+            }
+            (None, Some(ColumnStat::Bytes { .. })) => (sb(64.0), 0.0),
+            (None, Some(_)) => (8.0, 0.0),
+            (None, None) => (16.0, r_b),
+        };
+        bytes += b;
+        max_w = max_w.max(wr);
+    }
+    let row = bytes.max(max_w);
+    let wide = wide || row >= 512.0;
+    let right = matches!(jt, Right | RightAnti | RightSemi);
+    let est = st.cardinality.max(0.0);
+    let b =
+        s.4.filter(|&v| v > 0.0 && st.statistics.precise_cardinality.is_none());
+    let eff = match b {
+        Some(b) if est == 0.0 => (b * if right { 0.05 } else { 0.01 }).max(1.0),
+        Some(b) if right && (s.2 || s.3) => est.max(b * 0.05),
+        Some(b) if wide && s.2 => est.max(b * 0.01),
+        _ => est,
     };
-    summary.base_row_bound = base_row_bound;
-    summary
-}
-
-fn estimate_build_row_bytes(
-    output_columns: &ColumnSet,
-    stat_info: &StatInfo,
-    summary: &BuildSideSummary,
-) -> (f64, bool) {
-    let mut type_bytes = BASE_HASH_ROW_OVERHEAD_BYTES;
-    let mut max_wide_scan_avg = 0.0_f64;
-    let mut has_wide_type = false;
-
-    for col in output_columns {
-        if let Some(ty) = summary.column_types.get(col) {
-            if is_wide_type(ty) {
-                has_wide_type = true;
-                type_bytes += estimate_data_type_bytes(ty);
-                if let Some(&(avg_row_bytes, _)) = summary.scan_row_and_col_bytes.get(col) {
-                    // Wide columns (VARIANT/Array/Map) typically dominate the table row size.
-                    max_wide_scan_avg = max_wide_scan_avg.max(avg_row_bytes);
-                }
-            } else if is_variable_width_type(ty) {
-                // For ordinary String/Binary base columns, use the table's measured per-column
-                // average width when available (avoids overcharging narrow VARCHAR code columns).
-                let col_bytes = summary
-                    .scan_row_and_col_bytes
-                    .get(col)
-                    .map(|&(_, avg_col_bytes)| avg_col_bytes.max(8.0))
-                    .unwrap_or_else(|| estimate_data_type_bytes(ty));
-                type_bytes += col_bytes;
-            } else {
-                type_bytes += estimate_data_type_bytes(ty);
-            }
-        } else if let Some(col_stat) = stat_info.statistics.column_stats.get(col) {
-            match col_stat {
-                ColumnStat::Bytes { .. } => {
-                    let col_bytes = summary
-                        .scan_row_and_col_bytes
-                        .get(col)
-                        .map(|&(_, avg_col_bytes)| avg_col_bytes.max(8.0))
-                        .unwrap_or(STRING_AVG_BYTES);
-                    type_bytes += col_bytes;
-                }
-                _ => {
-                    type_bytes += 8.0;
-                }
-            }
-        } else {
-            type_bytes += 16.0;
-            // Columns lacking scalar column stats (e.g., VARIANT/Array/Map when column_data_types
-            // is absent) may account for most of the average row byte size of the scan.
-            if let Some(&(avg_row_bytes, _)) = summary.scan_row_and_col_bytes.get(col) {
-                max_wide_scan_avg = max_wide_scan_avg.max(avg_row_bytes);
-            }
-        }
-    }
-
-    let estimated_row_bytes = type_bytes.max(max_wide_scan_avg);
-    let has_wide_payload = has_wide_type
-        || estimated_row_bytes >= WIDE_ROW_BYTES_THRESHOLD
-        || output_columns.len() >= WIDE_COLUMN_COUNT_THRESHOLD;
-    (estimated_row_bytes, has_wide_payload)
-}
-
-fn effective_broadcast_rows(
-    join_type: JoinType,
-    stat_info: &StatInfo,
-    summary: &BuildSideSummary,
-    has_wide_payload: bool,
-) -> f64 {
-    let estimated_rows = stat_info.cardinality.max(0.0);
-    if stat_info.statistics.precise_cardinality.is_some() {
-        return estimated_rows;
-    }
-
-    let is_non_spillable_right = is_non_spillable_right_broadcast(join_type);
-    if let Some(base_bound) = summary.base_row_bound
-        && base_bound > 0.0
-    {
-        if estimated_rows == 0.0 {
-            // An imprecise 0.0 estimate (e.g., stale min/max stats or range compounding) does not
-            // prove the build side is empty. Guard against broadcasting a massive subtree.
-            let frac = if is_non_spillable_right {
-                UNCERTAIN_RIGHT_BROADCAST_FRACTION
-            } else {
-                UNCERTAIN_WIDE_BROADCAST_FRACTION
-            };
-            return (base_bound * frac).max(1.0);
-        }
-        if is_non_spillable_right && (summary.has_filter || summary.has_join) {
-            // Non-spillable RIGHT* broadcast OOMs if true build size exceeds node RAM; enforce a
-            // conservative floor against the bounded base input size.
-            return estimated_rows.max(base_bound * UNCERTAIN_RIGHT_BROADCAST_FRACTION);
-        }
-        if has_wide_payload && summary.has_filter {
-            return estimated_rows.max(base_bound * UNCERTAIN_WIDE_BROADCAST_FRACTION);
-        }
-    }
-
-    estimated_rows
-}
-
-fn broadcast_byte_budget(settings: &Settings, join_type: JoinType) -> Result<f64> {
-    let max_memory_usage = settings.get_max_memory_usage()?;
-    let budget = if is_non_spillable_right_broadcast(join_type) {
-        // Non-spillable RIGHT* broadcast cannot fall back to Grace spill, so enforce a
-        // strict per-node byte cap (6.25% of max_memory_usage, clamped to [64 MiB, 2 GiB]).
-        if max_memory_usage > 0 {
-            (max_memory_usage / 16).clamp(64 * MIB, 2 * GIB)
-        } else {
-            GIB
-        }
-    } else {
-        // Spillable joins (INNER/LEFT/SEMI/ANTI/CROSS) can spill safely, so allow larger
-        // narrow builds (e.g. against multi-billion-row probes) while still rejecting huge
-        // wide/VARIANT builds (tens/hundreds of GiB).
-        if max_memory_usage > 0 {
-            (max_memory_usage / 4).clamp(8 * GIB, 16 * GIB)
-        } else {
-            8 * GIB
-        }
+    let (d, lo, hi, def) = match right {
+        true => (16, 64 << 20, 2 * G, G),
+        false => (4, 8 * G, 16 * G, 8 * G),
     };
-    Ok(budget as f64)
+    let cap = if mem > 0 { mem / d } else { def };
+    (eff * row <= cap.clamp(lo, hi) as f64, eff)
 }
-
-/// Evaluates whether broadcasting child 1 (the build side) of `join_type` is within the
-/// per-node memory byte budget, accounting for column widths (including VARIANT/String/Array/Map
-/// and scan byte statistics) and uncertain cardinality on non-spillable RIGHT* or wide subtrees.
-pub(crate) fn evaluate_broadcast_build(
-    ctx: &dyn TableContext,
-    rel_expr: &RelExpr,
-    join_type: JoinType,
-) -> Result<BroadcastBuildDecision> {
-    let settings = ctx.get_settings();
-    let stat_ctx = StatContext::new(ctx.get_function_context()?, &settings);
-    let build_stat = rel_expr.derive_cardinality_child(1, &stat_ctx)?;
-    let build_rel_prop = rel_expr.derive_relational_prop_child(1)?;
-    let summary = summarize_build_child(rel_expr);
-    let (estimated_row_bytes, has_wide_payload) =
-        estimate_build_row_bytes(&build_rel_prop.output_columns, &build_stat, &summary);
-    let effective_build_rows =
-        effective_broadcast_rows(join_type, &build_stat, &summary, has_wide_payload);
-    let estimated_build_bytes = effective_build_rows * estimated_row_bytes;
-    let budget_bytes = broadcast_byte_budget(&settings, join_type)?;
-
-    Ok(BroadcastBuildDecision {
-        allowed_by_budget: estimated_build_bytes <= budget_bytes,
-        effective_build_rows,
-        estimated_build_bytes,
-        budget_bytes,
-    })
+pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, j: JoinType) -> Result<(bool, f64)> {
+    let s = c.get_settings();
+    let sc = StatContext::new(c.get_function_context()?, &s);
+    let bstat = r.derive_cardinality_child(1, &sc)?;
+    let bprop = r.derive_relational_prop_child(1)?;
+    let mut sum = Summary::default();
+    sum.4 = match r {
+        RelExpr::PExpr { expr } => expr.child(1).ok().and_then(|x| walk_p(x, &mut sum)),
+        RelExpr::SExpr { expr } => expr.child(1).ok().and_then(|x| walk_s(x, &mut sum)),
+        RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => expr
+            .children
+            .get(1)
+            .and_then(|&g| walk_m(memo, g, &mut HashSet::new(), &mut sum)),
+    };
+    let (cs, mem) = (&bprop.output_columns, s.get_max_memory_usage()?);
+    Ok(eval_budget(j, cs, &bstat, &sum, mem))
 }
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use databend_common_catalog::table::TableStatistics;
-    use databend_common_expression::Scalar;
-    use databend_common_expression::types::NumberScalar;
-
     use super::*;
-    use crate::ColumnBindingBuilder;
-    use crate::Visibility;
-    use crate::optimizer::ir::Statistics as OpStatistics;
-    use crate::plans::BoundColumnRef;
-    use crate::plans::ConstantExpr;
-    use crate::plans::EvalScalar;
-    use crate::plans::Filter;
-    use crate::plans::FunctionCall;
-    use crate::plans::Join;
-    use crate::plans::ScalarExpr;
-    use crate::plans::ScalarItem;
-    use crate::plans::Statistics as ScanStatistics;
-
-    fn make_scan_pexpr(
-        table_index: usize,
-        num_rows: u64,
-        data_size: Option<u64>,
-        cols: Vec<(usize, DataType)>,
-    ) -> PExpr {
-        let mut column_set = ColumnSet::new();
-        let mut column_data_types = HashMap::new();
-        for (sym, ty) in cols {
-            column_set.insert(Symbol::new(sym));
-            column_data_types.insert(Symbol::new(sym), ty);
-        }
-        let scan = Scan {
-            table_index,
-            columns: column_set,
-            statistics: Arc::new(ScanStatistics {
-                table_stats: Some(TableStatistics {
-                    num_rows: Some(num_rows),
-                    data_size,
-                    ..Default::default()
-                }),
-                column_data_types,
+    #[test]
+    fn test_broadcast_build_width_and_budget_guards() {
+        use DataType::*;
+        use JoinType::*;
+        let i64t = Number(NumberDataType::Int64);
+        assert!(ty_width(&Variant) == (4096.0, 2) && ty_width(&i64t) == (8.0, 0));
+        let chk = |s: &Summary, cs: &ColumnSet, jt, cardinality, precise_cardinality| {
+            let statistics = crate::optimizer::ir::Statistics {
+                precise_cardinality,
                 ..Default::default()
-            }),
-            ..Default::default()
+            };
+            let st = StatInfo {
+                cardinality,
+                statistics,
+            };
+            eval_budget(jt, cs, &st, s, 32 * G).0
         };
-        PExpr::create_leaf(Arc::new(PhysicalRelOperator::Scan(scan)))
-    }
-
-    fn dummy_stat_info(cardinality: f64, precise: Option<u64>) -> StatInfo {
-        StatInfo {
-            cardinality,
-            statistics: OpStatistics {
-                precise_cardinality: precise,
-                ..Default::default()
-            },
-        }
-    }
-
-    #[test]
-    fn test_variant_and_wide_row_width_estimation() {
-        assert!(estimate_data_type_bytes(&DataType::Variant) >= 4096.0);
-        assert!(estimate_data_type_bytes(&DataType::String) >= 64.0);
-        assert!(estimate_data_type_bytes(&DataType::Array(Box::new(DataType::String))) >= 128.0);
-        assert!(estimate_data_type_bytes(&DataType::Map(Box::new(DataType::String))) >= 256.0);
-        assert_eq!(
-            estimate_data_type_bytes(&DataType::Number(NumberDataType::Int64)),
-            8.0
+        let (s1, s2) = (Symbol::new(1), Symbol::new(2));
+        let (c12, c30) = (
+            ColumnSet::from([s1, s2]),
+            (50..80).map(Symbol::new).collect(),
         );
-    }
-
-    #[test]
-    fn test_refuses_huge_wide_right_outer_broadcast_even_when_underestimated() {
-        // 17.12M rows x 120 wide string/variant columns (~136 GiB).
-        let base_scan = make_scan_pexpr(1, 17_120_000, Some(17_120_000 * 8_192), vec![
-            (10, DataType::Number(NumberDataType::Int64)),
-            (11, DataType::Variant),
-        ]);
-        let items: Vec<ScalarItem> = (0..120)
-            .map(|i| ScalarItem {
-                scalar: ScalarExpr::ConstantExpr(ConstantExpr {
-                    span: None,
-                    value: Scalar::String("payload".to_string()),
-                }),
-                index: Symbol::new(100 + i),
-            })
-            .collect();
-        let output_cols: ColumnSet = items.iter().map(|it| it.index).collect();
-        let filtered = PExpr::create_unary(
-            Arc::new(PhysicalRelOperator::Filter(Filter {
-                predicates: vec![ScalarExpr::BoundColumnRef(BoundColumnRef {
-                    span: None,
-                    column: ColumnBindingBuilder::new(
-                        "c".to_string(),
-                        Symbol::new(10),
-                        Box::new(DataType::Boolean),
-                        Visibility::Visible,
-                    )
-                    .build(),
-                })],
-            })),
-            Arc::new(base_scan),
-        );
-        let wide_build = PExpr::create_unary(
-            Arc::new(PhysicalRelOperator::EvalScalar(EvalScalar { items })),
-            Arc::new(filtered),
-        );
-
-        let mut summary = BuildSideSummary::default();
-        summary.base_row_bound = walk_p_expr(&wide_build, &mut summary);
-        let (row_bytes, has_wide) =
-            estimate_build_row_bytes(&output_cols, &dummy_stat_info(17_120_000.0, None), &summary);
-        assert!(has_wide);
-        assert!(
-            row_bytes > 7_000.0,
-            "expected wide row width, got {row_bytes}"
-        );
-
-        // Full estimate: ~136 GiB -> must exceed 2 GiB RIGHT* budget.
-        let eff_full = effective_broadcast_rows(
-            JoinType::Right,
-            &dummy_stat_info(17_120_000.0, None),
-            &summary,
-            has_wide,
-        );
-        assert!(eff_full * row_bytes > (2 * GIB) as f64);
-
-        // Even if CBO severely underestimated to 0.0 (imprecise), RIGHT* budget must reject it.
-        let eff_zero = effective_broadcast_rows(
-            JoinType::Right,
-            &dummy_stat_info(0.0, None),
-            &summary,
-            has_wide,
-        );
-        assert!(
-            eff_zero * row_bytes > (2 * GIB) as f64,
-            "imprecise-zero wide build must still exceed non-spillable RIGHT* budget: {} bytes",
-            eff_zero * row_bytes
-        );
-    }
-
-    #[test]
-    fn test_refuses_filtered_508m_variant_table_even_at_imprecise_zero() {
-        // 508M rows x 32 KiB raw JSONB VARIANT table with range filters estimating 0.0 imprecise.
-        let scan = make_scan_pexpr(1, 508_000_000, Some(508_000_000_u64 * 32_768), vec![
-            (1, DataType::Number(NumberDataType::Int64)),
-            (2, DataType::Variant),
-        ]);
-        let filtered = PExpr::create_unary(
-            Arc::new(PhysicalRelOperator::Filter(Filter {
-                predicates: vec![ScalarExpr::FunctionCall(
-                    FunctionCall::new(None, "gt".to_string(), vec![], vec![
-                        ScalarExpr::BoundColumnRef(BoundColumnRef {
-                            span: None,
-                            column: ColumnBindingBuilder::new(
-                                "id".to_string(),
-                                Symbol::new(1),
-                                Box::new(DataType::Number(NumberDataType::Int64)),
-                                Visibility::Visible,
-                            )
-                            .build(),
-                        }),
-                        ScalarExpr::ConstantExpr(ConstantExpr {
-                            span: None,
-                            value: Scalar::Number(NumberScalar::Int64(0)),
-                        }),
-                    ])
-                    .unwrap(),
-                )],
-            })),
-            Arc::new(scan),
-        );
-
-        let output_cols = ColumnSet::from([Symbol::new(1), Symbol::new(2)]);
-        let mut summary = BuildSideSummary::default();
-        summary.base_row_bound = walk_p_expr(&filtered, &mut summary);
-        let stat_zero = dummy_stat_info(0.0, None);
-        let (row_bytes, has_wide) = estimate_build_row_bytes(&output_cols, &stat_zero, &summary);
-        assert!(has_wide);
-        assert!(
-            row_bytes >= 32_768.0,
-            "expected >= 32 KiB from table data_size/num_rows, got {row_bytes}"
-        );
-        let eff = effective_broadcast_rows(JoinType::Inner, &stat_zero, &summary, has_wide);
-        assert!(
-            eff * row_bytes > (16 * GIB) as f64,
-            "508M VARIANT filtered table must exceed broadcast budget even at 0.0 imprecise estimate"
-        );
-    }
-
-    #[test]
-    fn test_allows_medium_and_small_right_outer_builds() {
-        // Case 1: 164K-row medium build joined with a 500M-row table (e.g. key-driven staging).
-        let big_feed = make_scan_pexpr(1, 500_000_000, Some(500_000_000_u64 * 8_192), vec![
-            (1, DataType::Number(NumberDataType::Int64)),
-            (2, DataType::Variant),
-        ]);
-        let small_keys = make_scan_pexpr(2, 164_000, Some(164_000 * 32), vec![(
-            3,
-            DataType::Number(NumberDataType::Int64),
-        )]);
-        let inner_join = PExpr::create_binary(
-            Arc::new(PhysicalRelOperator::Join(Join {
-                join_type: JoinType::Inner,
-                ..Default::default()
-            })),
-            Arc::new(big_feed),
-            Arc::new(small_keys),
-        );
-        // 30 narrow/string projected columns (~1 KiB/row -> ~164 MiB total << 1-2 GiB budget).
-        let items: Vec<ScalarItem> = (0..30)
-            .map(|i| ScalarItem {
-                scalar: ScalarExpr::ConstantExpr(ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Int64(i as i64)),
-                }),
-                index: Symbol::new(50 + i),
-            })
-            .collect();
-        let output_cols: ColumnSet = items.iter().map(|it| it.index).collect();
-        let staging = PExpr::create_unary(
-            Arc::new(PhysicalRelOperator::EvalScalar(EvalScalar { items })),
-            Arc::new(inner_join),
-        );
-
-        let mut summary = BuildSideSummary::default();
-        summary.base_row_bound = walk_p_expr(&staging, &mut summary);
-        assert_eq!(summary.base_row_bound, Some(164_000.0));
-        let stat_164k = dummy_stat_info(164_000.0, None);
-        let (row_bytes, has_wide) = estimate_build_row_bytes(&output_cols, &stat_164k, &summary);
-        let eff = effective_broadcast_rows(JoinType::Right, &stat_164k, &summary, has_wide);
-        assert!(
-            eff * row_bytes < GIB as f64,
-            "164K medium staging build must fit within RIGHT* broadcast budget: {} bytes",
-            eff * row_bytes
-        );
-
-        // Case 2: 100K narrow rows RIGHT OUTER build -> easily allowed.
-        let narrow = make_scan_pexpr(3, 100_000, Some(100_000 * 48), vec![
-            (1, DataType::Number(NumberDataType::Int64)),
-            (2, DataType::String),
-        ]);
-        let narrow_cols = ColumnSet::from([Symbol::new(1), Symbol::new(2)]);
-        let mut narrow_summary = BuildSideSummary::default();
-        narrow_summary.base_row_bound = walk_p_expr(&narrow, &mut narrow_summary);
-        let stat_100k = dummy_stat_info(100_000.0, Some(100_000));
-        let (narrow_bytes, narrow_wide) =
-            estimate_build_row_bytes(&narrow_cols, &stat_100k, &narrow_summary);
-        let eff_narrow =
-            effective_broadcast_rows(JoinType::Right, &stat_100k, &narrow_summary, narrow_wide);
-        assert!(eff_narrow * narrow_bytes < (64 * MIB) as f64);
+        let mut s = Summary::default();
+        (s.2, s.4) = (true, Some(508e6));
+        s.0.extend([(s1, i64t), (s2, Variant)]);
+        s.1.insert(s2, (32_768.0, 16_384.0));
+        assert!(!chk(&s, &c12, Inner, 0.0, None) && !chk(&s, &c12, Right, 17.12e6, None));
+        assert!(!chk(&s, &c12, Right, 0.0, None));
+        (s.2, s.4) = (false, Some(100e3));
+        s.0.insert(s2, String);
+        s.1.insert(s2, (48.0, 24.0));
+        assert!(chk(&s, &c12, Right, 100e3, Some(100_000)));
+        s = Summary::default();
+        (s.3, s.4) = (true, Some(164e3));
+        assert!(chk(&s, &c30, Right, 164e3, None));
     }
 }

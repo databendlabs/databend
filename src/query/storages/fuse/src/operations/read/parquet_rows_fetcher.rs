@@ -126,13 +126,9 @@ pub(super) struct ParquetRowsFetcher {
     settings: ReadSettings,
 
     reader: Arc<BlockReader>,
-    // Per-lane cap on concurrent S3 block/metadata requests spawned at once, sized
-    // from `max_storage_io_requests` (at least `max_threads`).
+    // Per-lane cap on concurrent S3 block/metadata requests (`max(max_threads, max_storage_io_requests)`).
     max_io_requests: usize,
-    // Shared across every RowFetch lane of the query to cap aggregate in-flight
-    // object-storage reads to `max_storage_io_requests` (at least `max_threads`).
-    // Permits are released immediately once object bytes are fetched, before
-    // synchronous CPU Parquet decoding runs.
+    // Query-wide cap on concurrent S3 reads; permits are dropped before CPU decode.
     io_semaphore: Arc<Semaphore>,
 
     segment_cache: SegmentCache,
@@ -159,34 +155,29 @@ impl RowsFetcher for ParquetRowsFetcher {
         Ok(Arc::new(self.build_metadata(&blocks[block_idx])?))
     }
 
-    fn metadata_fetch_concurrency(&self) -> usize {
-        self.max_io_requests
-    }
-
     async fn fetch_metadata_batch(&self, block_ids: &[u64]) -> Result<Vec<(u64, Self::Metadata)>> {
-        let unique_segments: Vec<u64> = block_ids
+        let segs: Vec<u64> = block_ids
             .iter()
-            .map(|block_id| split_prefix(*block_id).0)
+            .map(|id| split_prefix(*id).0)
             .unique()
             .collect();
-
-        let loaded_segments: HashMap<u64, BlockMetas> = futures_util::stream::iter(unique_segments)
-            .map(|segment| async move {
-                let blocks = self.load_segment_blocks(segment).await?;
-                Ok::<_, ErrorCode>((segment, blocks))
+        let loaded: HashMap<u64, BlockMetas> =
+            futures_util::stream::iter(segs)
+                .map(|seg| async move {
+                    Ok::<_, ErrorCode>((seg, self.load_segment_blocks(seg).await?))
+                })
+                .buffer_unordered(self.max_io_requests)
+                .try_collect()
+                .await?;
+        block_ids
+            .iter()
+            .map(|&id| {
+                let (seg, blk) = split_prefix(id);
+                let blocks = &loaded[&seg];
+                let idx = block_idx_in_segment(blocks.len(), blk as usize);
+                Ok((id, Arc::new(self.build_metadata(&blocks[idx])?)))
             })
-            .buffer_unordered(self.max_io_requests)
-            .try_collect()
-            .await?;
-
-        let mut results = Vec::with_capacity(block_ids.len());
-        for &block_id in block_ids {
-            let (segment, block) = split_prefix(block_id);
-            let blocks = &loaded_segments[&segment];
-            let block_idx = block_idx_in_segment(blocks.len(), block as usize);
-            results.push((block_id, Arc::new(self.build_metadata(&blocks[block_idx])?)));
-        }
-        Ok(results)
+            .collect()
     }
 
     #[async_backtrace::framed]
@@ -195,8 +186,7 @@ impl RowsFetcher for ParquetRowsFetcher {
         row_ids: &[u64],
         metadata: &HashMap<u64, Self::Metadata>,
     ) -> Result<DataBlock> {
-        // Assign dense output block indices only for blocks referenced by this batch so
-        // cached metadata entries retained across flushes never shift indices.
+        // Dense output block indices for blocks in this batch (cached metadata stays separate).
         let mut tasks_indices: HashMap<u64, (u32, Vec<u32>)> = HashMap::new();
         // take rows from blocks
         let mut final_indices = Vec::with_capacity(row_ids.len());
@@ -221,13 +211,7 @@ impl RowsFetcher for ParquetRowsFetcher {
 
         let mut final_blocks = HashMap::with_capacity(tasks_indices.len());
 
-        // Concurrency is bounded in two layers:
-        //   1. This per-lane window (FuturesUnordered) caps how many fetch tasks
-        //      one `fetch()` call keeps in flight, draining by completion order
-        //      so S3 tail latency on one block does not stall the window.
-        //   2. `io_semaphore` (shared across all RowFetch lanes of the query) caps
-        //      concurrent object-storage reads to `max_storage_io_requests`
-        //      (at least `max_threads`), releasing each permit before CPU decoding.
+        // Two-layer cap: per-lane FuturesUnordered window + shared io_semaphore (released before decode).
         let max_concurrency = self.max_io_requests;
         let mut in_flight = AbortOnDropTasks::new();
         let mut tasks_indices = tasks_indices.into_iter();
@@ -339,17 +323,15 @@ impl ParquetRowsFetcher {
             let reader = self.reader.clone();
             let io_semaphore = self.io_semaphore.clone();
             async move {
-                // Release the I/O permit as soon as object-storage bytes are fetched so
-                // concurrent S3 GETs are not blocked behind synchronous Parquet decoding.
-                let chunk = {
-                    let _permit = io_semaphore
-                        .acquire_owned()
-                        .await
-                        .expect("row-fetch io semaphore never closed");
-                    reader
-                        .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
-                        .await?
-                };
+                // Drop I/O permit before CPU Parquet decode.
+                let permit = io_semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("row-fetch io semaphore never closed");
+                let chunk = reader
+                    .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
+                    .await?;
+                drop(permit);
 
                 Ok((
                     final_index,

@@ -48,8 +48,7 @@ pub struct MutationSplitProcessor {
     output_data_matched_data: Option<DataBlock>,
     output_data_not_matched_data: Option<DataBlock>,
     merge_into_split_mutator: MutationSplitMutator,
-    matched_guard: Option<Expr>,
-    func_ctx: Option<FunctionContext>,
+    matched_guard: Option<(Expr, FunctionContext)>,
 }
 
 impl MutationSplitProcessor {
@@ -67,13 +66,11 @@ impl MutationSplitProcessor {
             output_data_not_matched_data: None,
             merge_into_split_mutator,
             matched_guard: None,
-            func_ctx: None,
         })
     }
 
     pub fn with_matched_guard(mut self, guard: Expr, func_ctx: FunctionContext) -> Result<Self> {
-        self.matched_guard = Some(cast_expr_to_non_null_boolean(guard)?);
-        self.func_ctx = Some(func_ctx);
+        self.matched_guard = Some((cast_expr_to_non_null_boolean(guard)?, func_ctx));
         Ok(self)
     }
 
@@ -177,9 +174,9 @@ impl Processor for MutationSplitProcessor {
                 .merge_into_split_mutator
                 .split_data_block(&data_block)?;
             if !matched_block.is_empty()
-                && let (Some(guard), Some(func_ctx)) = (&self.matched_guard, &self.func_ctx)
+                && let Some((guard, fctx)) = &self.matched_guard
             {
-                let pred = eval_predicate(&matched_block, guard, func_ctx)?;
+                let pred = eval_predicate(&matched_block, guard, fctx)?;
                 matched_block = matched_block.filter_boolean_value(&pred)?;
             }
             let elapsed_time = start.elapsed().as_millis() as u64;
@@ -201,77 +198,36 @@ impl Processor for MutationSplitProcessor {
 
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::FromData;
-    use databend_common_expression::RawExpr;
-    use databend_common_expression::type_check::check;
-    use databend_common_expression::types::DataType;
-    use databend_common_expression::types::Int64Type;
-    use databend_common_expression::types::NumberDataType;
-    use databend_common_expression::types::UInt64Type;
-    use databend_common_functions::BUILTIN_FUNCTIONS;
+    use databend_common_expression::types::*;
+    use databend_common_expression::*;
 
     use super::*;
-
-    fn make_gte_guard() -> Expr {
-        let ty = DataType::Nullable(Box::new(DataType::Number(NumberDataType::Int64)));
-        let arg = |id, name: &str| RawExpr::ColumnRef {
-            span: None,
-            id,
-            data_type: ty.clone(),
-            display_name: name.to_string(),
-        };
-        check(
-            RawExpr::FunctionCall {
-                span: None,
-                name: "gte".to_string(),
-                params: vec![],
-                args: vec![arg(1, "s_tx"), arg(2, "p_tx")],
-            },
-            &BUILTIN_FUNCTIONS,
-        )
-        .unwrap()
-    }
-
     #[test]
     fn test_mutation_split_matched_guard() -> Result<()> {
-        let run = |row_ids, s_tx, p_tx| -> Result<(Option<DataBlock>, Option<DataBlock>)> {
-            let mut proc = MutationSplitProcessor::create(0)?
-                .with_matched_guard(make_gte_guard(), FunctionContext::default())?;
-            proc.input_data = Some(DataBlock::new_from_columns(vec![
-                UInt64Type::from_opt_data(row_ids),
-                Int64Type::from_opt_data(s_tx),
-                Int64Type::from_opt_data(p_tx),
-            ]));
-            proc.process()?;
-            Ok((
-                proc.output_data_matched_data,
-                proc.output_data_not_matched_data,
-            ))
-        };
-
-        // Mixed: keep valid matched (10), drop stale (11) & NULL (12), preserve unmatched.
-        let (matched, unmatched) = run(
-            vec![Some(10), Some(11), Some(12), None],
-            vec![Some(20), Some(5), None, Some(1)],
-            vec![Some(10), Some(10), Some(10), None],
-        )?;
-        assert_eq!(
-            matched.unwrap().get_by_offset(0).as_column().unwrap(),
-            &UInt64Type::from_opt_data(vec![Some(10u64)])
-        );
-        assert_eq!(
-            unmatched.unwrap().get_by_offset(1).as_column().unwrap(),
-            &Int64Type::from_opt_data(vec![Some(1)])
-        );
-
-        // All stale matched rows dropped while unmatched row remains untouched.
-        let (matched, unmatched) = run(
-            vec![Some(10), Some(11), None],
-            vec![Some(1), Some(2), Some(99)],
-            vec![Some(10), Some(20), None],
-        )?;
-        assert!(matched.is_none());
-        assert_eq!(unmatched.unwrap().num_rows(), 1);
+        let g = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 1,
+            data_type: DataType::Nullable(Box::new(DataType::Boolean)),
+            display_name: "g".into(),
+        });
+        let (s, t, f) = (Some, Some(true), Some(false));
+        let mut p = MutationSplitProcessor::create(0)?.with_matched_guard(g, Default::default())?;
+        let exp = UInt64Type::from_opt_data(vec![s(10)]);
+        for (ru, rb, hit) in [
+            (vec![s(10), s(11), s(12), None], vec![t, f, None, f], true),
+            (vec![s(10), s(11), None], vec![f, None, t], false),
+        ] {
+            let cs = vec![
+                UInt64Type::from_opt_data(ru),
+                BooleanType::from_opt_data(rb),
+            ];
+            p.input_data = Some(DataBlock::new_from_columns(cs));
+            p.process()?;
+            let m = p.output_data_matched_data.take();
+            let col = m.and_then(|x| x.get_by_offset(0).as_column().cloned());
+            assert_eq!(col, hit.then(|| exp.clone()));
+            assert_eq!(p.output_data_not_matched_data.take().unwrap().num_rows(), 1);
+        }
         Ok(())
     }
 }

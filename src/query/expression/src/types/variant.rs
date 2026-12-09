@@ -499,20 +499,8 @@ pub fn try_cast_scalar_to_variant(
     buf: &mut Vec<u8>,
     table_data_type: Option<&TableDataType>,
 ) -> Result<()> {
-    try_cast_scalar_to_variant_with_depth(scalar, tz, buf, table_data_type, 0)
-}
-
-/// Appends the JSONB encoding of `scalar` to `buf`, starting at `depth` enclosing
-/// JSONB containers so the 512-level nesting limit is enforced across container boundaries.
-pub fn try_cast_scalar_to_variant_with_depth(
-    scalar: ScalarRef,
-    tz: &Tz,
-    buf: &mut Vec<u8>,
-    table_data_type: Option<&TableDataType>,
-    depth: usize,
-) -> Result<()> {
     let start = buf.len();
-    write_variant_with_depth(scalar, tz, buf, table_data_type, depth).map_err(|err| {
+    write_variant(scalar, tz, buf, table_data_type).map_err(|err| {
         buf.truncate(start);
         jsonb_encode_error(err)
     })
@@ -633,9 +621,9 @@ impl NestedVariantLayout {
 }
 
 /// Writes JSONB values of a column straight into one buffer using [`JsonbBufWriter`].
-struct NestedVariantWriter<'a> {
+pub struct NestedVariantWriter<'a> {
     tz: &'a Tz,
-    writer: JsonbBufWriter,
+    pub writer: JsonbBufWriter,
     // Reused scratch buffer for rare fallback leaf types (e.g., Geometry/Bitmap/Encoded).
     scratch: Vec<u8>,
     // Reused stack buffers for sorting/deduplicating MAP keys without per-row allocations.
@@ -645,7 +633,7 @@ struct NestedVariantWriter<'a> {
 }
 
 impl<'a> NestedVariantWriter<'a> {
-    fn with_capacity(tz: &'a Tz, cap: usize) -> Self {
+    pub fn with_capacity(tz: &'a Tz, cap: usize) -> Self {
         Self {
             tz,
             writer: JsonbBufWriter::with_capacity(cap),
@@ -653,6 +641,18 @@ impl<'a> NestedVariantWriter<'a> {
             map_indices: Vec::new(),
             map_key_buf: Vec::new(),
             map_key_spans: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn write_dynamic_member(&mut self, col: &Column, row: usize) -> Option<u32> {
+        match col {
+            Column::Variant(c) => self
+                .writer
+                .append_raw_member(unsafe { c.index_unchecked(row) }),
+            _ => self
+                .write_member(&NestedVariantLayout::Dynamic, col, row, 0)
+                .ok(),
         }
     }
 

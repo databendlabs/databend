@@ -23,9 +23,8 @@ use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
-use databend_common_catalog::runtime_filter_info::ExactKeyFilter;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
+use databend_common_catalog::runtime_filter_info::*;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_column::bitmap::utils::SlicesIterator;
 use databend_common_exception::Result;
@@ -83,6 +82,54 @@ pub struct BloomRuntimeFilterRef {
     pub kind: RuntimeFilterPredicateRef,
     pub stats: Arc<RuntimeFilterStats>,
     pub sample_rows: u64,
+}
+
+pub(super) fn exact_covered_ids(
+    rfs: &[RuntimeFilterEntry],
+    ok: &impl Fn(&str) -> bool,
+    active: bool,
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for e in rfs {
+        if (!active || !e.stats.bloom_disabled())
+            && let Some(x) = &e.exact
+            && !x.probe_exprs.is_empty()
+            && x.probe_exprs
+                .iter()
+                .all(|p| p.column_refs().keys().all(|n| ok(n)))
+        {
+            out.extend(x.covered_filter_ids.iter().copied());
+        }
+    }
+    out
+}
+
+pub(super) fn project_rf(
+    e: &RuntimeFilterEntry,
+    sc: &DataSchema,
+    exact_only: bool,
+) -> Option<BloomRuntimeFilterRef> {
+    let pj = |p: &Expr<String>| p.clone().project_column_ref(|n| sc.index_of(n)).ok();
+    let kind = if let Some(x) = &e.exact {
+        let probe_exprs = x.probe_exprs.iter().map(pj).collect::<Option<_>>()?;
+        RuntimeFilterPredicateRef::Exact {
+            probe_exprs,
+            filter: x.filter.clone(),
+        }
+    } else if !exact_only {
+        RuntimeFilterPredicateRef::Bloom {
+            probe_expr: pj(&e.probe_expr)?,
+            filter: e.bloom.as_ref()?.filter.clone(),
+        }
+    } else {
+        return None;
+    };
+    let sample_rows = RuntimeFilterStats::bloom_sample_rows(e.build_rows);
+    Some(BloomRuntimeFilterRef {
+        kind,
+        stats: e.stats.clone(),
+        sample_rows,
+    })
 }
 
 fn prewhere_executor(
@@ -374,61 +421,35 @@ impl ReadState {
             prewhere_info.is_some() && prewhere_selectivity_threshold == 0;
         let original_schema = block_reader.original_schema.as_ref();
 
-        let all_rf_entries = ctx.get_runtime_filters(scan_id);
-        let col_usable = |name: &str| {
-            runtime_filter_column_is_projectable(original_schema, name)
+        let ok = |n: &str| {
+            runtime_filter_column_is_projectable(original_schema, n)
                 && (!runtime_filters_on_read_columns
-                    || runtime_filter_column_is_read(&block_reader, name))
+                    || runtime_filter_column_is_read(&block_reader, n))
         };
-        let mut covered_bloom_ids = HashSet::new();
-        for entry in &all_rf_entries {
-            if let Some(exact) = &entry.exact
-                && !exact.probe_exprs.is_empty()
-                && exact
-                    .probe_exprs
-                    .iter()
-                    .all(|expr| expr.column_refs().keys().all(|name| col_usable(name)))
-            {
-                covered_bloom_ids.extend(exact.covered_filter_ids.iter().copied());
-            }
-        }
-        let runtime_filter_entries: Vec<_> = all_rf_entries
-            .into_iter()
-            .filter(|entry| {
-                let exact_ok = entry.exact.as_ref().is_some_and(|exact| {
-                    !exact.probe_exprs.is_empty()
-                        && exact
-                            .probe_exprs
-                            .iter()
-                            .all(|expr| expr.column_refs().keys().all(|name| col_usable(name)))
+        let all_rf = ctx.get_runtime_filters(scan_id);
+        let cov = exact_covered_ids(&all_rf, &ok, false);
+        let (mut runtime_filter_entries, mut runtime_filter_column_names) = (vec![], vec![]);
+        for e in all_rf {
+            let ps = e
+                .exact
+                .as_ref()
+                .map_or(std::slice::from_ref(&e.probe_expr), |x| {
+                    x.probe_exprs.as_slice()
                 });
-                let bloom_ok = !covered_bloom_ids.contains(&entry.id)
-                    && entry.bloom.is_some()
-                    && entry
-                        .probe_expr
-                        .column_refs()
-                        .keys()
-                        .all(|name| col_usable(name));
-                exact_ok || bloom_ok
-            })
-            .collect();
-        let mut runtime_filter_column_names = Vec::new();
-        for entry in &runtime_filter_entries {
-            if let Some(exact) = &entry.exact {
-                for expr in &exact.probe_exprs {
-                    for name in expr.column_refs().into_keys() {
-                        if !runtime_filter_column_names.contains(&name) {
-                            runtime_filter_column_names.push(name);
-                        }
-                    }
-                }
+            let use_e = if e.exact.is_some() {
+                !ps.is_empty()
             } else {
-                for name in entry.probe_expr.column_refs().into_keys() {
-                    if !runtime_filter_column_names.contains(&name) {
-                        runtime_filter_column_names.push(name);
-                    }
+                !cov.contains(&e.id) && e.bloom.is_some()
+            };
+            if !use_e || !ps.iter().all(|p| p.column_refs().keys().all(|n| ok(n))) {
+                continue;
+            }
+            for n in ps.iter().flat_map(|p| p.column_refs().into_keys()) {
+                if !runtime_filter_column_names.contains(&n) {
+                    runtime_filter_column_names.push(n);
                 }
             }
+            runtime_filter_entries.push(e);
         }
         let runtime_filter_column_names: Vec<_> = runtime_filter_column_names.iter().collect();
         // The columns read only for their lengths: those the plan above the scan reads so, and the
@@ -538,42 +559,10 @@ impl ReadState {
         // Order matches the block: newly decoded late columns, followed by retained early columns.
         let prewhere_schema = DataSchema::new(prewhere_fields);
 
-        let mut runtime_filters: Vec<BloomRuntimeFilterRef> = Vec::new();
-        for entry in runtime_filter_entries {
-            if let Some(exact) = entry.exact {
-                let projected: Option<Vec<_>> = exact
-                    .probe_exprs
-                    .into_iter()
-                    .map(|expr| {
-                        expr.project_column_ref(|name| prewhere_schema.index_of(name))
-                            .ok()
-                    })
-                    .collect();
-                if let Some(probe_exprs) = projected {
-                    runtime_filters.push(BloomRuntimeFilterRef {
-                        kind: RuntimeFilterPredicateRef::Exact {
-                            probe_exprs,
-                            filter: exact.filter,
-                        },
-                        stats: entry.stats,
-                        sample_rows: RuntimeFilterStats::bloom_sample_rows(entry.build_rows),
-                    });
-                }
-            } else if let Some(bloom) = entry.bloom
-                && let Ok(probe_expr) = entry
-                    .probe_expr
-                    .project_column_ref(|name| prewhere_schema.index_of(name))
-            {
-                runtime_filters.push(BloomRuntimeFilterRef {
-                    kind: RuntimeFilterPredicateRef::Bloom {
-                        probe_expr,
-                        filter: bloom.filter,
-                    },
-                    stats: entry.stats,
-                    sample_rows: RuntimeFilterStats::bloom_sample_rows(entry.build_rows),
-                });
-            }
-        }
+        let runtime_filters: Vec<_> = runtime_filter_entries
+            .iter()
+            .filter_map(|e| project_rf(e, &prewhere_schema, false))
+            .collect();
 
         let prewhere_filter = match late_filter {
             Some(late_filter) => late_filter,
@@ -694,30 +683,12 @@ impl ReadState {
 
     pub fn deserialize_and_filter(
         &mut self,
-        columns_chunks: HashMap<ColumnId, DataItem>,
-        part: &FuseBlockPartInfo,
-        no_output_columns: bool,
-        condition: Option<&CachedCondition>,
-        io_skipped: bool,
-    ) -> Result<ReadStateOutput> {
-        self.deserialize_and_filter_with_rf(
-            columns_chunks,
-            part,
-            no_output_columns,
-            condition,
-            io_skipped,
-            None,
-        )
-    }
-
-    pub(crate) fn deserialize_and_filter_with_rf(
-        &mut self,
         mut columns_chunks: HashMap<ColumnId, DataItem>,
         part: &FuseBlockPartInfo,
         no_output_columns: bool,
         condition: Option<&CachedCondition>,
         io_skipped: bool,
-        prefiltered_rf_selection: Option<&Bitmap>,
+        prefiltered_rf: Option<&Bitmap>,
     ) -> Result<ReadStateOutput> {
         // The condition cache entry of the block, looked up before it was read: the rows where
         // the filter can select rows, or exactly the rows it selects. Without an entry of the
@@ -758,7 +729,7 @@ impl ReadState {
             && condition.is_none()
             && self.filters_deterministic
             && self.runtime_filters.is_empty()
-            && prefiltered_rf_selection.is_none()
+            && prefiltered_rf.is_none()
             && self.remain_column_ids.is_empty()
             && part.nums_rows > MIN_BATCH_ROWS
             && self.pre_reader.can_parquet_batches()
@@ -904,26 +875,24 @@ impl ReadState {
             };
             condition_cache::insert(key, part, &bitmap);
         }
-        let runtime_filter_bitmap = if let Some(rf_sel) = prefiltered_rf_selection {
-            Some(match &candidates {
-                Some(candidates) => compress_selection(candidates, rf_sel),
-                None => rf_sel.clone(),
-            })
-        } else {
-            match &filter_bitmap {
-                // Expensive probe expressions are evaluated only for rows surviving the static
-                // prewhere predicate. Expand their bitmap back to the rows of `preread_block`.
-                Some(filter_bitmap) if !self.runtime_filters.is_empty() => {
-                    let filtered_block = preread_block.clone().filter_with_bitmap(filter_bitmap)?;
-                    self.runtime_filter(&filtered_block, filtered_block.num_rows())?
-                        .map(|bitmap| expand_selection(filter_bitmap, &bitmap.into()))
-                }
-                // Also called without Bloom filters, to preserve the profile entry emitted before
-                // expression probes were supported.
-                _ => self
-                    .runtime_filter(&preread_block, num_rows)?
-                    .map(Bitmap::from),
+        let runtime_filter_bitmap = match &filter_bitmap {
+            _ if let Some(rf) = prefiltered_rf => Some(
+                candidates
+                    .as_ref()
+                    .map_or_else(|| rf.clone(), |c| compress_selection(c, rf)),
+            ),
+            // Expensive probe expressions are evaluated only for rows surviving the static
+            // prewhere predicate. Expand their bitmap back to the rows of `preread_block`.
+            Some(filter_bitmap) if !self.runtime_filters.is_empty() => {
+                let filtered_block = preread_block.clone().filter_with_bitmap(filter_bitmap)?;
+                self.runtime_filter(&filtered_block, filtered_block.num_rows())?
+                    .map(|bitmap| expand_selection(filter_bitmap, &bitmap.into()))
             }
+            // Also called without Bloom filters, to preserve the profile entry emitted before
+            // expression probes were supported.
+            _ => self
+                .runtime_filter(&preread_block, num_rows)?
+                .map(Bitmap::from),
         };
 
         let mut bitmap_selection = and_selection(filter_bitmap, runtime_filter_bitmap);
@@ -2138,7 +2107,7 @@ impl FilterEvaluator<'_> {
     }
 }
 
-fn eval_runtime_filters(
+pub(super) fn eval_runtime_filters(
     runtime_filters: &[BloomRuntimeFilterRef],
     func_ctx: &FunctionContext,
     block: &DataBlock,
@@ -2148,36 +2117,33 @@ fn eval_runtime_filters(
 
     let mut bitmaps = vec![];
     let evaluator = Evaluator::new(block, func_ctx, &BUILTIN_FUNCTIONS);
+    let eval_c = |e: &Expr<FieldIndex>, enc| -> Result<_> {
+        let v = evaluator
+            .partial_run(e, None, &mut EvaluateOptions::default(), enc)
+            .map_err(|err| Evaluator::map_err(err, e))?;
+        Ok(v.convert_to_full_column(e.data_type(), num_rows))
+    };
     for runtime_filter in runtime_filters {
-        // The shared state is per target entry, not per RF id. Disabling
-        // only skips this Bloom optimization; other filters still apply.
         if runtime_filter.stats.bloom_disabled() {
             continue;
         }
         let filter_start = Instant::now();
         let bitmap = match &runtime_filter.kind {
             RuntimeFilterPredicateRef::Bloom { probe_expr, filter } => {
-                // The bloom filter hashes encoded columns without decoding them.
-                let probe_column = evaluator
-                    .partial_run(probe_expr, None, &mut EvaluateOptions::default(), true)
-                    .map_err(|err| Evaluator::map_err(err, probe_expr))?
-                    .convert_to_full_column(probe_expr.data_type(), num_rows);
-                ExprBloomFilter::new(filter).apply(probe_column)?
+                ExprBloomFilter::new(filter).apply(eval_c(probe_expr, true)?)?
             }
             RuntimeFilterPredicateRef::Exact {
                 probe_exprs,
                 filter,
             } => {
-                let mut probe_cols = Vec::with_capacity(probe_exprs.len());
-                for probe_expr in probe_exprs {
-                    let col = evaluator
-                        .partial_run(probe_expr, None, &mut EvaluateOptions::default(), false)
-                        .map_err(|err| Evaluator::map_err(err, probe_expr))?
-                        .convert_to_full_column(probe_expr.data_type(), num_rows);
-                    probe_cols.push(col);
-                }
-                let exact_bm = filter.filter_columns(&probe_cols, num_rows)?;
-                exact_bm.into_mut().right_or_else(|b| b.iter().collect())
+                let cols = probe_exprs
+                    .iter()
+                    .map(|e| eval_c(e, false))
+                    .collect::<Result<Vec<_>>>()?;
+                filter
+                    .filter_columns(&cols, num_rows)?
+                    .into_mut()
+                    .right_or_else(|b| b.iter().collect())
             }
         };
         runtime_filter.stats.record_bloom(

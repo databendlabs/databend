@@ -26,11 +26,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use databend_common_exception::Result;
-use databend_common_expression::Column;
-use databend_common_expression::ColumnId;
 use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::Bitmap;
+use databend_common_expression::*;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -452,27 +451,18 @@ impl RuntimeFilterInfo {
     pub fn is_blooms_empty(&self) -> bool {
         self.filters
             .iter()
-            .all(|entry| entry.bloom.is_none() && entry.exact.is_none())
+            .all(|e| e.bloom.is_none() && e.exact.is_none())
     }
 }
 
-/// Zero-copy, read-only exact membership filter backed by an already-built local join hash table
-/// (e.g. Broadcast / local HashJoin). Produces 0% false positives on single or composite join keys.
 pub trait ExactKeyFilter: Send + Sync {
-    /// Evaluate exact key membership for `probe_columns` (in join build-key order and data types).
-    /// Returns a `Bitmap` of length `num_rows` where `true` indicates a key match in the build
-    /// hash table (NULL keys follow SQL equijoin semantics).
     fn filter_columns(&self, probe_columns: &[Column], num_rows: usize) -> Result<Bitmap>;
 }
 
 #[derive(Clone)]
 pub struct RuntimeFilterExact {
-    /// Probe key expressions on the target scan, in exact join `build_keys` order and data types.
     pub probe_exprs: Vec<Expr<String>>,
-    /// Zero-copy reference to the local in-memory join hash table.
     pub filter: Arc<dyn ExactKeyFilter>,
-    /// Runtime filter IDs of the same join whose lossy per-key Bloom filters are superseded by
-    /// this 0%-FPP exact filter.
     pub covered_filter_ids: Vec<usize>,
 }
 

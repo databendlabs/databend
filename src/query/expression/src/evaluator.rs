@@ -1448,33 +1448,30 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(Column, Vec<u64>, Option<Bitmap>)> {
         let mut offsets = Vec::with_capacity(col.len() + 1);
         offsets.push(0);
-        let mut builder = jsonb_slice::variant_builder_for(col);
+        let mut builder = jsonb_slice::builder_for(col);
         let mut invalid_rows: Option<MutableBitmap> = None;
         for (idx, x) in col.iter().enumerate() {
-            if validity.is_none_or(|validity| validity.get_bit(idx)) {
-                let (saved_data, saved_rows) = (builder.data.len(), builder.len());
-                if jsonb_slice::try_slice_jsonb_array_elements(x, &mut builder).is_none() {
-                    builder.data.truncate(saved_data);
-                    builder.offsets.truncate(saved_rows + 1);
-                    match jsonb::from_slice(x) {
-                        Ok(value) => {
-                            for v in value.as_array().into_iter().flatten() {
-                                v.write_to_vec(&mut builder.data).map_err(|e| {
-                                    ErrorCode::BadArguments(format!(
-                                        "failed to encode json value: {e:?}"
-                                    ))
-                                })?;
-                                builder.commit_row();
-                            }
+            if validity.is_none_or(|validity| validity.get_bit(idx))
+                && jsonb_slice::slice_array(x, &mut builder).is_none()
+            {
+                match jsonb::from_slice(x) {
+                    Ok(value) => {
+                        for v in value.as_array().into_iter().flatten() {
+                            v.write_to_vec(&mut builder.data).map_err(|e| {
+                                ErrorCode::BadArguments(format!(
+                                    "failed to encode json value: {e:?}"
+                                ))
+                            })?;
+                            builder.commit_row();
                         }
-                        Err(_) if invalid_as_null => invalid_rows
-                            .get_or_insert_with(|| MutableBitmap::from_len_set(col.len()))
-                            .set(idx, false),
-                        Err(e) => {
-                            return Err(ErrorCode::BadArguments(format!(
-                                "Expect to be valid json, got err: {e:?}"
-                            )));
-                        }
+                    }
+                    Err(_) if invalid_as_null => invalid_rows
+                        .get_or_insert_with(|| MutableBitmap::from_len_set(col.len()))
+                        .set(idx, false),
+                    Err(e) => {
+                        return Err(ErrorCode::BadArguments(format!(
+                            "Expect to be valid json, got err: {e:?}"
+                        )));
                     }
                 }
             }
@@ -1497,16 +1494,11 @@ impl<'a> Evaluator<'a> {
         let mut offsets = Vec::with_capacity(col.len() + 1);
         offsets.push(0);
         let mut key_builder = StringType::create_builder(col.len(), &[]);
-        let mut value_builder = jsonb_slice::variant_builder_for(col);
+        let mut value_builder = jsonb_slice::builder_for(col);
         let mut invalid_rows: Option<MutableBitmap> = None;
         for (idx, x) in col.iter().enumerate() {
             if validity.is_none_or(|validity| validity.get_bit(idx))
-                && jsonb_slice::try_slice_jsonb_object_entries(
-                    x,
-                    &mut key_builder,
-                    &mut value_builder,
-                )
-                .is_none()
+                && jsonb_slice::slice_object(x, &mut key_builder, &mut value_builder).is_none()
             {
                 match jsonb::from_slice(x) {
                     Ok(value) => {
@@ -2114,17 +2106,9 @@ impl<'a> Evaluator<'a> {
             return Ok(res);
         }
 
-        // Vectorized fast path: flatten the target Array/Map column once per block and expand
-        // any captured outer columns via offsets (`RepeatIndex`).
         let lambda_idx = args.len() - 1;
-        if let Some((inner_col, offsets, outer_validity, mut entries)) =
-            lambda::try_prepare_vectorized_lambda(
-                self.fn_registry,
-                &args,
-                &data_types,
-                lambda_idx,
-                expr,
-            )?
+        if let Some((inner_col, offsets, validity, mut entries)) =
+            lambda::prepare(self.fn_registry, &args, &data_types, lambda_idx, expr)?
         {
             if matches!(
                 func_name,
@@ -2161,7 +2145,7 @@ impl<'a> Evaluator<'a> {
                     }
                     _ => unreachable!(),
                 };
-                return Ok(Self::wrap_lambda_column(map_col, outer_validity));
+                return Ok(Self::wrap_lambda_column(map_col, validity));
             } else {
                 entries.push(inner_col.clone().into());
                 let block = DataBlock::new(entries, inner_col.len());
@@ -2178,7 +2162,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     Column::Array(Box::new(ArrayColumn::new(result_col, offsets)))
                 };
-                return Ok(Self::wrap_lambda_column(array_col, outer_validity));
+                return Ok(Self::wrap_lambda_column(array_col, validity));
             }
         }
 

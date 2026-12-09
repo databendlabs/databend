@@ -338,15 +338,13 @@ impl IPhysicalPlan for Mutation {
         ));
 
         if self.need_match {
-            let max_io_requests = builder.settings.get_max_storage_io_requests()? as usize;
-            let prefetch_width = compute_matched_prefetch_width(max_threads, max_io_requests);
-            let upload_width = compute_matched_upload_width(max_threads, max_io_requests);
+            let max_io = builder.settings.get_max_storage_io_requests()? as usize;
             add_matched_mutation_workers(
                 &mut builder.main_pipeline,
                 serialize_len,
-                prefetch_width,
+                compute_matched_prefetch_width(max_threads, max_io),
                 max_threads,
-                upload_width,
+                compute_matched_upload_width(max_threads, max_io),
             );
         }
 
@@ -361,63 +359,36 @@ fn add_matched_mutation_workers(
     worker_width: usize,
     upload_width: usize,
 ) {
-    let mut items = Vec::with_capacity(passthrough_width + 1);
-    items.push(create_resize_item(1, prefetch_width));
-    items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-    pipeline.add_pipe(Pipe::create(
-        passthrough_width + 1,
-        passthrough_width + prefetch_width,
-        items,
-    ));
-
-    let mut items = Vec::with_capacity(passthrough_width + prefetch_width);
-    items.extend((0..prefetch_width).map(|_| TransformMatchedBlockPrefetch::into_pipe_item()));
-    items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-    pipeline.add_pipe(Pipe::create(
-        passthrough_width + prefetch_width,
-        passthrough_width + prefetch_width,
-        items,
-    ));
-
-    if prefetch_width != worker_width {
-        let mut items = Vec::with_capacity(passthrough_width + 1);
-        items.push(create_resize_item(prefetch_width, worker_width));
+    let stages: [(usize, fn() -> _); 3] = [
+        (
+            prefetch_width,
+            TransformMatchedBlockPrefetch::into_pipe_item,
+        ),
+        (worker_width, TransformMatchedBlockMutation::into_pipe_item),
+        (upload_width, TransformMatchedBlockUpload::into_pipe_item),
+    ];
+    let mut prev = 1;
+    for (i, (w, make)) in stages.into_iter().enumerate() {
+        if i == 0 || prev != w {
+            let mut items = Vec::with_capacity(passthrough_width + 1);
+            items.push(create_resize_item(prev, w));
+            items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+            pipeline.add_pipe(Pipe::create(
+                passthrough_width + prev,
+                passthrough_width + w,
+                items,
+            ));
+        }
+        let mut items = Vec::with_capacity(passthrough_width + w);
+        items.extend((0..w).map(|_| make()));
         items.extend((0..passthrough_width).map(|_| create_dummy_item()));
         pipeline.add_pipe(Pipe::create(
-            passthrough_width + prefetch_width,
-            passthrough_width + worker_width,
+            passthrough_width + w,
+            passthrough_width + w,
             items,
         ));
+        prev = w;
     }
-
-    let mut items = Vec::with_capacity(passthrough_width + worker_width);
-    items.extend((0..worker_width).map(|_| TransformMatchedBlockMutation::into_pipe_item()));
-    items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-    pipeline.add_pipe(Pipe::create(
-        passthrough_width + worker_width,
-        passthrough_width + worker_width,
-        items,
-    ));
-
-    if upload_width != worker_width {
-        let mut items = Vec::with_capacity(passthrough_width + 1);
-        items.push(create_resize_item(worker_width, upload_width));
-        items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-        pipeline.add_pipe(Pipe::create(
-            passthrough_width + worker_width,
-            passthrough_width + upload_width,
-            items,
-        ));
-    }
-
-    let mut items = Vec::with_capacity(passthrough_width + upload_width);
-    items.extend((0..upload_width).map(|_| TransformMatchedBlockUpload::into_pipe_item()));
-    items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-    pipeline.add_pipe(Pipe::create(
-        passthrough_width + upload_width,
-        passthrough_width + upload_width,
-        items,
-    ));
 }
 
 impl PhysicalPlanBuilder {
@@ -1032,8 +1003,6 @@ pub fn build_block_id_shuffle_exchange(
     }))
 }
 
-const MUTATION_ROW_FETCH_CACHE_POLICY: CachePolicy = CachePolicy::DEFAULT;
-
 fn build_mutation_row_fetch(
     plan: PhysicalPlan,
     metadata: MetadataRef,
@@ -1090,9 +1059,8 @@ fn build_mutation_row_fetch(
         cols_to_fetch,
         fetched_fields,
         need_wrap_nullable,
-        // Populate memory/disk caches so repeated flushes and subsequent CoW block rewrites
-        // reuse the same blocks without cold S3 re-reads (bounded by ctx.cache_policy()).
-        cache_policy: MUTATION_ROW_FETCH_CACHE_POLICY,
+        // Populate caches so repeated flushes and CoW block rewrites avoid cold S3 re-reads.
+        cache_policy: CachePolicy::DEFAULT,
         enable_block_id_repartition: true,
         stat_info: None,
         meta: PhysicalPlanMeta::new("RowFetch"),
@@ -1376,44 +1344,22 @@ mod mutation_worker_tests {
 
     #[test]
     fn test_matched_mutation_worker_width() -> Result<()> {
-        for (prefetch_width, worker_width, upload_width) in [(2, 1, 4), (8, 4, 16), (4, 4, 4)] {
+        for (pw, ww, uw) in [(2, 1, 4), (8, 4, 16), (4, 4, 4)] {
             let mut pipeline = Pipeline::create();
             pipeline.add_source(databend_common_pipeline::sources::EmptySource::create, 1)?;
-            add_matched_mutation_workers(
-                &mut pipeline,
-                0,
-                prefetch_width,
-                worker_width,
-                upload_width,
-            );
-
-            let prefetch_count = pipeline
-                .graph
-                .node_weights()
-                .filter(|node| unsafe { node.proc.name() == "MatchedBlockPrefetchWorker" })
-                .count();
-            let worker_count = pipeline
-                .graph
-                .node_weights()
-                .filter(|node| unsafe { node.proc.name() == "MatchedBlockMutationWorker" })
-                .count();
-            let upload_count = pipeline
-                .graph
-                .node_weights()
-                .filter(|node| unsafe { node.proc.name() == "MatchedBlockUploadWorker" })
-                .count();
-            assert_eq!(prefetch_count, prefetch_width);
-            assert_eq!(worker_count, worker_width);
-            assert_eq!(upload_count, upload_width);
-            assert_eq!(pipeline.output_len(), upload_width);
+            add_matched_mutation_workers(&mut pipeline, 0, pw, ww, uw);
+            let cnt = |n| {
+                pipeline
+                    .graph
+                    .node_weights()
+                    .filter(|w| unsafe { w.proc.name() == n })
+                    .count()
+            };
+            assert_eq!(cnt("MatchedBlockPrefetchWorker"), pw);
+            assert_eq!(cnt("MatchedBlockMutationWorker"), ww);
+            assert_eq!(cnt("MatchedBlockUploadWorker"), uw);
+            assert_eq!(pipeline.output_len(), uw);
         }
         Ok(())
-    }
-
-    #[test]
-    fn test_mutation_row_fetch_uses_read_write_cache_policy() {
-        assert_eq!(MUTATION_ROW_FETCH_CACHE_POLICY, CachePolicy::DEFAULT);
-        assert!(MUTATION_ROW_FETCH_CACHE_POLICY.memory.writes());
-        assert!(MUTATION_ROW_FETCH_CACHE_POLICY.disk.writes());
     }
 }

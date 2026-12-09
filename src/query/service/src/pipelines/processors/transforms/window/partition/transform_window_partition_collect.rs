@@ -116,17 +116,12 @@ impl<S: DataProcessorStrategy> TransformWindowPartitionCollect<S> {
     pub fn maybe_with_top1(
         mut self,
         schema: &DataSchema,
-        partition_by: &[usize],
-        order_by: &[SortColumnDescription],
+        pby: &[usize],
+        oby: &[SortColumnDescription],
         top_n: Option<(usize, WindowPartitionTopNFunc)>,
     ) -> Self {
-        self.top1 = WindowPartitionTop1::try_new(
-            self.buffer.num_partitions(),
-            schema,
-            partition_by,
-            order_by,
-            top_n,
-        );
+        self.top1 =
+            WindowPartitionTop1::try_new(self.buffer.num_partitions(), schema, pby, oby, top_n);
         self
     }
 
@@ -194,7 +189,7 @@ impl<S: DataProcessorStrategy> Processor for TransformWindowPartitionCollect<S> 
                 let done = self
                     .top1
                     .as_ref()
-                    .map_or(self.buffer.is_empty(), WindowPartitionTop1::is_exhausted);
+                    .map_or(self.buffer.is_empty(), |t| t.is_exhausted());
                 if self.current.is_none() && done {
                     self.output.finish();
                     return Ok(Event::Finished);

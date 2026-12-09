@@ -83,9 +83,7 @@ pub struct Statistics {
     /// rows they summarize. Only a hint for heuristics, see
     /// `ColumnStatisticsProvider::approx_top_n`.
     pub approx_top_n: HashMap<Symbol, (ColumnTopN, u64)>,
-    /// Logical data types of base table columns for row-width estimation in CBO.
     pub column_data_types: HashMap<Symbol, DataType>,
-    /// Total number of base table columns before projection pruning.
     pub total_table_columns: usize,
 }
 

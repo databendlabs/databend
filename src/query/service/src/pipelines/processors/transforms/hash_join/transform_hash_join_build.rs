@@ -26,7 +26,7 @@ use databend_common_pipeline_transforms::MemorySettings;
 
 use super::runtime_filter::RuntimeFilterLocalBuilder;
 use super::runtime_filter::build_and_push_down_runtime_filter;
-use super::runtime_filter::merge_join_runtime_filter_packets_with_shared;
+use super::runtime_filter::merge_join_runtime_filter_packets;
 use crate::pipelines::processors::transforms::hash_join::HashJoinBuildState;
 use crate::pipelines::processors::transforms::hash_join::HashJoinSpiller;
 use crate::sessions::TableContextSettings;
@@ -132,13 +132,12 @@ impl TransformHashJoinBuild {
         let runtime_filter_builder = {
             let descs = build_state.runtime_filter_desc().to_vec();
             let settings = build_state.ctx.get_settings();
-            RuntimeFilterLocalBuilder::try_create_with_shared(
+            RuntimeFilterLocalBuilder::try_create(
                 &build_state.func_ctx,
                 descs,
                 settings.get_inlist_runtime_filter_threshold()? as usize,
                 settings.get_bloom_runtime_filter_threshold()? as usize,
                 settings.get_min_max_runtime_filter_threshold()? as usize,
-                Some(build_state.shared_bloom.clone()),
             )?
         };
 
@@ -334,9 +333,8 @@ impl Processor for TransformHashJoinBuild {
                 {
                     let packets = self.build_state.take_runtime_filter_packets();
                     let settings = self.build_state.ctx.get_settings();
-                    let packet = merge_join_runtime_filter_packets_with_shared(
+                    let packet = merge_join_runtime_filter_packets(
                         packets,
-                        Some(&self.build_state.shared_bloom),
                         settings.get_inlist_runtime_filter_threshold()? as usize,
                         settings.get_bloom_runtime_filter_threshold()? as usize,
                         settings.get_min_max_runtime_filter_threshold()? as usize,

@@ -44,7 +44,7 @@ use crate::plans::ScalarExpr;
 use crate::plans::SpatialJoinCandidate;
 use crate::plans::has_spatial_join_preconditions;
 use crate::plans::is_spatial_join_shape;
-use crate::plans::join_broadcast::evaluate_broadcast_build;
+use crate::plans::join_broadcast::eval_bcast;
 use crate::plans::spatial_join_gate;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -485,35 +485,16 @@ impl Join {
             && self.spatial_join_candidate(rel_expr)?.is_some())
     }
 
-    fn supports_broadcast_build(
-        &self,
-        settings: &databend_common_settings::Settings,
-    ) -> Result<bool> {
-        let base_unsupported = matches!(
-            self.join_type,
-            JoinType::Full
-                | JoinType::LeftMark
-                | JoinType::RightSingle
-                | JoinType::InnerAny
-                | JoinType::LeftAny
-                | JoinType::RightAny
-                | JoinType::Asof
-                | JoinType::LeftAsof
-                | JoinType::RightAsof
-                | JoinType::FullAsof
-        );
-        if base_unsupported {
-            return Ok(false);
-        }
-        if matches!(
-            self.join_type,
-            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
-        ) {
-            return Ok(settings.get_enable_experimental_new_join()?
+    fn supports_broadcast_build(&self, s: &databend_common_settings::Settings) -> Result<bool> {
+        use JoinType::*;
+        match self.join_type {
+            Full | LeftMark | RightSingle | InnerAny | LeftAny | RightAny | Asof | LeftAsof
+            | RightAsof | FullAsof => Ok(false),
+            Right | RightAnti | RightSemi => Ok(s.get_enable_experimental_new_join()?
                 && !self.equi_conditions.is_empty()
-                && self.single_to_inner.is_none());
+                && self.single_to_inner.is_none()),
+            _ => Ok(true),
         }
-        Ok(true)
     }
 
     fn broadcast_build_is_preferred(
@@ -528,9 +509,8 @@ impl Join {
         if settings.get_enforce_broadcast_join()? {
             return Ok(true);
         }
-
-        let decision = evaluate_broadcast_build(ctx, rel_expr, self.join_type)?;
-        if !decision.allowed_by_budget {
+        let (allowed, eff_rows) = eval_bcast(ctx, rel_expr, self.join_type)?;
+        if !allowed {
             return Ok(false);
         }
 
@@ -543,7 +523,7 @@ impl Join {
             1000.0
         };
 
-        Ok(decision.effective_build_rows * broadcast_join_threshold < left_cardinality)
+        Ok(eff_rows * broadcast_join_threshold < left_cardinality)
     }
 }
 
@@ -725,18 +705,12 @@ impl PhysicalOperator for Join {
         // keeps the probe distributed instead of propagating Serial to both sides.
         let has_only_non_equi_conditions =
             self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty();
-        let non_equi_supports_broadcast = matches!(
-            self.join_type,
-            JoinType::Inner
-                | JoinType::Left
-                | JoinType::Cross
-                | JoinType::LeftSemi
-                | JoinType::LeftAnti
-        );
+        use JoinType::*;
+        let non_equi_ok = matches!(self.join_type, Inner | Left | Cross | LeftSemi | LeftAnti);
         if ctx.get_cluster().nodes.len() > 1
             && build_physical_prop.distribution == Distribution::Serial
             && probe_physical_prop.distribution != Distribution::Serial
-            && (!has_only_non_equi_conditions || non_equi_supports_broadcast)
+            && (!has_only_non_equi_conditions || non_equi_ok)
             && self.supports_broadcast_build(&ctx.get_settings())?
             && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
         {
@@ -867,8 +841,7 @@ impl PhysicalOperator for Join {
         if self.supports_broadcast_build(&settings)?
             && !settings.get_enforce_shuffle_join()?
             && (settings.get_enforce_broadcast_join()?
-                || evaluate_broadcast_build(ctx.as_ref(), rel_expr, self.join_type)?
-                    .allowed_by_budget)
+                || eval_bcast(ctx.as_ref(), rel_expr, self.join_type)?.0)
         {
             // (Any, Broadcast)
             let left_distribution = Distribution::Any;

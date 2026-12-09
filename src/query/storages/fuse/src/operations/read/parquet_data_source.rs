@@ -29,7 +29,6 @@ pub struct ParquetDataSource {
     /// Whether the block was not read, as the scan outputs no column and the rows are known:
     /// those of its entry, or every row where the prewhere filter is true for all.
     pub io_skipped: bool,
-    /// Optional Phase 1 runtime-filter evaluation result from two-phase late-column reading.
     pub prefiltered_rf: Option<PrefilteredRf>,
 }
 

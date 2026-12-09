@@ -185,9 +185,9 @@ impl IPhysicalPlan for RowFetch {
 }
 
 pub(crate) fn row_fetch_io_concurrency(settings: &Settings) -> Result<usize> {
-    let max_threads = settings.get_max_threads()? as usize;
-    let max_storage_io_requests = settings.get_max_storage_io_requests()? as usize;
-    Ok(max_threads.max(max_storage_io_requests).max(1))
+    Ok((settings.get_max_threads()? as usize)
+        .max(settings.get_max_storage_io_requests()? as usize)
+        .max(1))
 }
 
 #[cfg(test)]
@@ -196,17 +196,13 @@ mod tests {
 
     #[test]
     fn test_row_fetch_io_concurrency_uses_storage_io_requests() -> Result<()> {
-        let settings = Settings::create(databend_common_meta_app::tenant::Tenant::new_literal(
-            "test",
-        ));
-        settings.set_max_threads(16)?;
-        settings.set_max_storage_io_requests(64)?;
-        assert_eq!(row_fetch_io_concurrency(&settings)?, 64);
-
-        settings.set_max_threads(32)?;
-        settings.set_max_storage_io_requests(8)?;
-        assert_eq!(row_fetch_io_concurrency(&settings)?, 32);
-
+        let s = Settings::create(databend_common_meta_app::tenant::Tenant::new_literal("t"));
+        s.set_max_threads(16)?;
+        s.set_max_storage_io_requests(64)?;
+        assert_eq!(row_fetch_io_concurrency(&s)?, 64);
+        s.set_max_threads(32)?;
+        s.set_max_storage_io_requests(8)?;
+        assert_eq!(row_fetch_io_concurrency(&s)?, 32);
         Ok(())
     }
 }

@@ -345,9 +345,9 @@ impl QueryContextShared {
         }))
     }
 
-    pub(super) fn get_row_fetch_io_semaphore(&self, max_io_requests: usize) -> Arc<Semaphore> {
+    pub(super) fn get_row_fetch_io_semaphore(&self, max_threads: usize) -> Arc<Semaphore> {
         self.row_fetch_io_semaphore
-            .get_or_init(|| Arc::new(Semaphore::new(max_io_requests.max(1))))
+            .get_or_init(|| Arc::new(Semaphore::new(max_threads.max(1))))
             .clone()
     }
 
