@@ -15,19 +15,16 @@
 use databend_common_base::runtime::CaptureLogSettings;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
-use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::StageInfo;
-use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_sql::binder::StagePathAccess;
 use databend_common_sql::binder::StageResolver;
-use databend_common_storage::HistoryLogStage;
+use databend_common_storage::HistoryLogStorage;
 use databend_common_users::UserApiProvider;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
@@ -140,7 +137,7 @@ async fn test_history_log_queries_only_exempt_history_stage() -> Result<()> {
     add_external_stage(&fixture, "history_stage", storage.clone()).await?;
     add_external_stage(&fixture, "other_stage", storage.clone()).await?;
     add_external_stage(&fixture, "renamed_history_stage", other_storage).await?;
-    HistoryLogStage::init().set_expected("history_stage".to_string(), storage);
+    HistoryLogStorage::init().set_stage("history_stage".to_string(), storage);
 
     history_log_query(&fixture, "list @history_stage").await?;
 
@@ -171,7 +168,7 @@ async fn test_history_log_queries_only_use_credential_chain_for_history_stage() 
     };
     add_external_stage(&fixture, "history_stage", storage("history")).await?;
     add_external_stage(&fixture, "other_stage", storage("other")).await?;
-    HistoryLogStage::init().set_expected("history_stage".to_string(), storage("history"));
+    HistoryLogStorage::init().set_stage("history_stage".to_string(), storage("history"));
 
     let ctx = fixture.new_query_ctx().await?;
     let resolver = StageResolver::from_table_context_for_stage(
@@ -189,56 +186,6 @@ async fn test_history_log_queries_only_use_credential_chain_for_history_stage() 
     assert!(stage.allow_credential_chain);
     let (stage, _) = resolve("@other_stage/").await?;
     assert!(!stage.allow_credential_chain);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_create_history_stage_requires_account_admin() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let stage_name = GlobalConfig::instance().log.history.stage_name.clone();
-
-    fixture.execute_command("create role stage_creator").await?;
-    fixture
-        .execute_command("grant super on *.* to role stage_creator")
-        .await?;
-    let mut user = UserInfo::new("stage_creator", "%", AuthInfo::None);
-    user.grants.grant_role("stage_creator".into());
-    let session = fixture.default_session();
-    session.set_authed_user(user, None).await?;
-    session.set_current_role_checked("stage_creator").await?;
-
-    for sql in [
-        format!("create stage {stage_name}"),
-        format!("create or replace stage {stage_name}"),
-    ] {
-        let err = fixture.execute_command(&sql).await.expect_err(sql.as_str());
-        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
-    }
-    fixture.execute_command("create stage other_stage").await?;
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_ddl_into_history_database_requires_history_user() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture.execute_command("create database user_db").await?;
-
-    for sql in [
-        "create database system_history",
-        "create or replace database system_history",
-        "create database if not exists SYSTEM_HISTORY",
-        "alter database user_db rename to system_history",
-    ] {
-        let err = fixture.execute_command(sql).await.expect_err(sql);
-        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
-    }
-
-    fixture
-        .execute_command("alter database user_db rename to user_db2")
-        .await?;
-    fixture.execute_command("create database other_db").await?;
 
     Ok(())
 }

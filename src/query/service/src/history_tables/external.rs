@@ -261,7 +261,7 @@ mod tests {
     use databend_common_base::runtime::TrackingPayloadExt;
     use databend_common_meta_app::storage::StorageFsConfig;
     use databend_common_meta_app::storage::StorageS3Config;
-    use databend_common_storage::HistoryLogStage;
+    use databend_common_storage::HistoryLogStorage;
     use databend_common_users::UserApiProvider;
 
     use super::*;
@@ -339,7 +339,7 @@ mod tests {
             ),
         ];
 
-        let expected_stage = HistoryLogStage::init();
+        let expected_storage = HistoryLogStorage::init();
         for (stage_name, history_storage) in cases {
             let connection = get_external_storage_connection(&history_storage);
             let table_names = ["log_history".to_string(), "query_history".to_string()];
@@ -371,7 +371,7 @@ mod tests {
             if stage_name == "fs_root" {
                 continue;
             }
-            expected_stage.set_expected(stage_name.to_string(), expected.stage);
+            expected_storage.set_stage(stage_name.to_string(), expected.stage);
             let mut payload = ThreadTracker::new_tracking_payload();
             payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
             payload
@@ -381,7 +381,10 @@ mod tests {
             let stage = UserApiProvider::instance()
                 .get_stage(&fixture.default_tenant(), stage_name)
                 .await?;
-            assert!(expected_stage.matches(&stage), "{stage_name}: {stage:?}");
+            assert!(
+                expected_storage.matches_stage(&stage),
+                "{stage_name}: {stage:?}"
+            );
         }
         Ok(())
     }

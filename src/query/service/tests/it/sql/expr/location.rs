@@ -39,7 +39,7 @@ use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_app::storage::StorageWebhdfsConfig;
 use databend_common_sql::planner::binder::parse_history_log_uri_location;
 use databend_common_sql::planner::binder::parse_uri_location;
-use databend_common_storage::HistoryLogTables;
+use databend_common_storage::HistoryLogStorage;
 use databend_common_version::BUILD_INFO;
 
 #[tokio::test]
@@ -507,7 +507,7 @@ async fn test_parse_uri_location_in_history_scope() -> anyhow::Result<()> {
     }
     let (sp, _) = parse_history_log_uri_location(&mut fs_location("/history/")).await?;
     expected.insert("fs_table".to_string(), sp);
-    HistoryLogTables::init().set_expected(expected);
+    HistoryLogStorage::init().set_tables(expected);
 
     // History log queries trust the configured locations.
     for location in locations("history") {

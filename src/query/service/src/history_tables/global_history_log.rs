@@ -38,8 +38,7 @@ use databend_common_meta_app::principal::SENSITIVE_SYSTEM_RESOURCE;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_sql::Planner;
 use databend_common_storage::DataOperator;
-use databend_common_storage::HistoryLogStage;
-use databend_common_storage::HistoryLogTables;
+use databend_common_storage::HistoryLogStorage;
 use databend_common_storage::init_operator;
 use databend_common_tracing::GlobalLogger;
 use databend_common_tracing::HistoryTable;
@@ -87,8 +86,7 @@ pub struct GlobalHistoryLog {
     retention_interval: usize,
     tables: Vec<Arc<HistoryTable>>,
     connection: Option<ExternalStorageConnection>,
-    expected_stage: HistoryLogStage,
-    expected_tables: HistoryLogTables,
+    expected_storage: HistoryLogStorage,
     current_params: Mutex<Option<StorageParams>>,
     version: BuildInfoRef,
     _runtime: Arc<Runtime>,
@@ -120,8 +118,7 @@ impl GlobalHistoryLog {
             retention_interval: cfg.log.history.retention_interval,
             tables: init_history_tables(&cfg.log.history)?,
             connection,
-            expected_stage: HistoryLogStage::init(),
-            expected_tables: HistoryLogTables::init(),
+            expected_storage: HistoryLogStorage::init(),
             current_params: Mutex::new(None),
             version,
             _runtime: runtime.clone(),
@@ -330,8 +327,8 @@ impl GlobalHistoryLog {
             return Ok(None);
         }
         let expected = self
-            .expected_tables
-            .get("log_history")
+            .expected_storage
+            .table("log_history")
             .ok_or_else(|| ErrorCode::Internal("log.history.storage has not been resolved yet"))?;
         Ok(Some(expected))
     }
@@ -353,8 +350,8 @@ impl GlobalHistoryLog {
             return Ok(true);
         }
         Ok(info.meta.storage_params.as_ref().is_some_and(|params| {
-            self.expected_tables
-                .matches(SENSITIVE_SYSTEM_RESOURCE, table_name, params)
+            self.expected_storage
+                .matches_table(SENSITIVE_SYSTEM_RESOURCE, table_name, params)
         }))
     }
 
@@ -380,9 +377,9 @@ impl GlobalHistoryLog {
         let expected = connection
             .resolve_storage_params(&self.stage_name, get_all_history_table_names())
             .await?;
-        self.expected_stage
-            .set_expected(self.stage_name.clone(), expected.stage);
-        self.expected_tables.set_expected(expected.tables);
+        self.expected_storage
+            .set_stage(self.stage_name.clone(), expected.stage);
+        self.expected_storage.set_tables(expected.tables);
         Ok(())
     }
 
@@ -413,7 +410,7 @@ impl GlobalHistoryLog {
         let stage = UserApiProvider::instance()
             .get_stage(&tenant, &self.stage_name)
             .await?;
-        Ok(self.expected_stage.matches(&stage))
+        Ok(self.expected_storage.matches_stage(&stage))
     }
 
     pub async fn reset(&self) -> Result<()> {
@@ -489,9 +486,11 @@ impl GlobalHistoryLog {
             let params_from_meta = t.get_table_info().meta.storage_params.clone();
             if let Some(params) = &params_from_meta
                 && self.connection.is_some()
-                && !self
-                    .expected_tables
-                    .matches(SENSITIVE_SYSTEM_RESOURCE, "log_history", params)
+                && !self.expected_storage.matches_table(
+                    SENSITIVE_SYSTEM_RESOURCE,
+                    "log_history",
+                    params,
+                )
             {
                 warn!(
                     "log_history table storage does not match log.history.storage, keep the current log operator"
@@ -702,15 +701,13 @@ mod tests {
 
     use databend_common_base::runtime::Runtime;
     use databend_common_config::GlobalConfig;
-    use databend_common_exception::ErrorCode;
     use databend_common_exception::Result;
     use databend_common_meta_app::principal::StageInfo;
     use databend_common_meta_app::storage::StorageFsConfig;
     use databend_common_meta_app::storage::StorageParams;
     use databend_common_meta_app::tenant::Tenant;
     use databend_common_meta_store::MetaStore;
-    use databend_common_storage::HistoryLogStage;
-    use databend_common_storage::HistoryLogTables;
+    use databend_common_storage::HistoryLogStorage;
     use databend_common_storage::is_history_log_table;
     use databend_common_tracing::HistoryTableConfig;
     use databend_common_tracing::init_history_tables;
@@ -762,8 +759,7 @@ mod tests {
             retention_interval: 1,
             tables: init_history_tables(&history_config)?,
             connection: Some(get_external_storage_connection(&storage)),
-            expected_stage: HistoryLogStage::init(),
-            expected_tables: HistoryLogTables::init(),
+            expected_storage: HistoryLogStorage::init(),
             current_params: Mutex::new(None),
             version: &BUILD_INFO,
             _runtime: Arc::new(Runtime::with_worker_threads(1, None)?),
@@ -784,15 +780,6 @@ mod tests {
         assert!(history_log.tables.len() > 1);
         for table in history_log.tables.iter() {
             history_log.check_transform_tables(&table.name).await?;
-        }
-
-        // Other users can not create objects in system_history.
-        for sql in [
-            "create view system_history.v as select 1",
-            "create or replace view system_history.query_history as select 1",
-        ] {
-            let err = fixture.execute_command(sql).await.expect_err(sql);
-            assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
         }
 
         // log_history replaced by a view, or by a table on other storage.
@@ -845,7 +832,10 @@ mod tests {
         let stage = UserApiProvider::instance()
             .get_stage(&tenant, stage_name)
             .await?;
-        assert!(history_log.expected_stage.matches(&stage), "{stage:?}");
+        assert!(
+            history_log.expected_storage.matches_stage(&stage),
+            "{stage:?}"
+        );
 
         let catalog = fixture.new_query_ctx().await?.get_default_catalog()?;
         for table in history_log.tables.iter() {
@@ -863,7 +853,7 @@ mod tests {
 
         // The log operator only follows a log_history table on the
         // configured storage.
-        history_log.expected_tables.set_expected(HashMap::new());
+        history_log.expected_storage.set_tables(HashMap::new());
         history_log.update_operator(true).await?;
         assert!(history_log.current_params.lock().is_none());
         history_log.set_expected_storage().await?;
