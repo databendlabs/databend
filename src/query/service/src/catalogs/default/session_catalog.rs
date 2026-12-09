@@ -544,7 +544,9 @@ impl Catalog for SessionCatalog {
             Some(r) => Ok(r),
             None => {
                 // The catalog renames by name: not the permanent table under a name this query
-                // resolved to a temporary table.
+                // resolved to a temporary table. `get_table` refuses such a name already; this
+                // covers a temporary table dropped between that `get_table` and this rename,
+                // see `test_rename_refuses_permanent_table_after_temp_resolve`.
                 let name = &req.name_ident;
                 self.resolved_temp_tables
                     .resolve(&name.db_name, &name.table_name, false)?;

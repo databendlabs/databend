@@ -100,11 +100,18 @@ impl ResolvedTempTables {
     /// Records that the name resolved to a temporary table or not. Fails if it resolved to a
     /// temporary table earlier in this query and no longer does.
     pub fn resolve(&self, database_name: &str, table_name: &str, is_temp: bool) -> Result<()> {
-        let desc = TempTblMgr::temp_table_desc(database_name, table_name);
         let mut resolved = self.0.lock();
         if is_temp {
-            resolved.insert(desc);
-        } else if resolved.contains(&desc) {
+            resolved.insert(TempTblMgr::temp_table_desc(database_name, table_name));
+            return Ok(());
+        }
+        // A permanent table fails only under a name this query resolved to a temporary table.
+        // Most queries resolve none; skip building the name for them.
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        let desc = TempTblMgr::temp_table_desc(database_name, table_name);
+        if resolved.contains(&desc) {
             return Err(ErrorCode::UnknownTable(format!(
                 "Temporary table {desc} was dropped or renamed while the statement was running. Retry the statement."
             )));

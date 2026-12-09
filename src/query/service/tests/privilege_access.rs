@@ -31,6 +31,8 @@ use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::CreateOption;
+use databend_common_meta_app::schema::RenameTableReq;
+use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::Object;
 use databend_common_users::RoleCacheManager;
@@ -966,5 +968,54 @@ async fn test_temp_table_exemption_follows_resolved_table() -> anyhow::Result<()
     fixture
         .execute_command("SELECT a FROM select_access.t")
         .await?;
+    Ok(())
+}
+
+/// `RenameTableInterpreter` resolves the table and then renames it by name. If another query
+/// of the session drops the temporary table between the two, the catalog must not rename the
+/// permanent table the temporary one shadowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_rename_refuses_permanent_table_after_temp_resolve() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup_table(&fixture).await?;
+    // Temporary tables need a client session.
+    let session = fixture.new_session_with_type(SessionType::MySQL).await?;
+    execute_in_session(&session, "CREATE TEMP TABLE select_access.t(a INT)").await?;
+
+    let ctx = session.create_query_context(&BUILD_INFO).await?;
+    let tenant = fixture.default_tenant();
+    let catalog = ctx.get_catalog("default").await?;
+    let table = catalog.get_table(&tenant, "select_access", "t").await?;
+    assert!(table.is_temp());
+
+    execute_in_session(&session, "DROP TABLE select_access.t").await?;
+    let error = catalog
+        .rename_table(RenameTableReq {
+            if_exists: false,
+            name_ident: TableNameIdent {
+                tenant: tenant.clone(),
+                db_name: "select_access".to_string(),
+                table_name: "t".to_string(),
+            },
+            new_db_name: "select_access".to_string(),
+            new_table_name: "renamed".to_string(),
+        })
+        .await
+        .expect_err("rename must not reach the permanent table");
+    assert_eq!(error.code(), ErrorCode::UNKNOWN_TABLE, "{error}");
+    assert!(
+        error.message().contains("was dropped or renamed"),
+        "{error}"
+    );
+
+    // The permanent table keeps its name.
+    let catalog = fixture.new_query_ctx().await?.get_default_catalog()?;
+    let table = catalog.get_table(&tenant, "select_access", "t").await?;
+    assert!(!table.is_temp());
+    let renamed = catalog.get_table(&tenant, "select_access", "renamed").await;
+    assert_eq!(
+        renamed.err().map(|e| e.code()),
+        Some(ErrorCode::UNKNOWN_TABLE)
+    );
     Ok(())
 }
