@@ -1117,7 +1117,8 @@ mod tests {
     fn rolling_update(limit: &OverlayLimit) -> (Option<usize>, BlockMeta) {
         let mut block = block(30);
         for round in 1..=15 {
-            let ids = (round as ColumnId..round as ColumnId + 4).collect::<Vec<_>>();
+            let first = ColumnId::try_from(round).unwrap();
+            let ids = (first..first + 4).collect::<Vec<_>>();
             if limit.exceeded(&block, &ids.iter().copied().collect()) {
                 return (Some(round), block);
             }
