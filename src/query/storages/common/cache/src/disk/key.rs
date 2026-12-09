@@ -38,6 +38,8 @@ enum Unit {
 }
 
 impl DiskKey {
+    /// The whole object at `path`, named as it is. An object read through `DiskCachedStorage`
+    /// is under `DiskCachedStorage::key`, which adds the storage to the path.
     pub fn whole(path: impl Into<String>) -> Self {
         DiskKey {
             path: path.into(),
@@ -45,6 +47,7 @@ impl DiskKey {
         }
     }
 
+    /// `range` of the object at `path`. See [`Self::whole`] for the path.
     pub fn range(path: impl Into<String>, range: Range<u64>) -> Self {
         DiskKey {
             path: path.into(),
