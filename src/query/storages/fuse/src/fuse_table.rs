@@ -1240,7 +1240,9 @@ impl Table for FuseTable {
     }
 
     fn supported_lazy_materialize(&self) -> bool {
-        !self.table_info.is_shared()
+        // The `_row_id` of a CHANGES scan does not address blocks of the table snapshot, see
+        // `FusePruner::stream_pruning`, so its rows can not be fetched back by row id.
+        !self.table_info.is_shared() && self.changes_desc.is_none()
     }
 
     fn support_column_projection(&self) -> bool {

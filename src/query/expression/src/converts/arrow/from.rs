@@ -266,14 +266,6 @@ impl DataBlock {
         batch: &RecordBatch,
         keep_null_const: bool,
     ) -> Result<Self> {
-        assert_eq!(
-            schema.num_fields(),
-            batch.num_columns(),
-            "expect schema: {:?}, actual schema: {:?}",
-            schema.fields,
-            batch.schema().fields
-        );
-
         if schema.fields().len() != batch.num_columns() {
             return Err(ErrorCode::Internal(format!(
                 "conversion from RecordBatch to DataBlock failed, schema fields len: {}, RecordBatch columns len: {}",
@@ -307,7 +299,7 @@ impl DataBlock {
 
 impl Value<AnyType> {
     pub fn from_arrow_rs(array: ArrayRef, data_type: &DataType) -> Result<Self> {
-        if array.null_count() == array.len() {
+        if array.null_count() == array.len() && data_type.is_nullable_or_null() {
             return Ok(Value::Scalar(Scalar::Null));
         }
         Ok(Value::Column(Column::from_arrow_rs(array, data_type)?))
@@ -329,14 +321,25 @@ impl Column {
             DataType::Null => Column::Null { len: array.len() },
             DataType::EmptyArray => Column::EmptyArray { len: array.len() },
             DataType::EmptyMap => Column::EmptyMap { len: array.len() },
-            DataType::Number(_ty) => {
+            DataType::Number(ty) => {
                 let col = NumberColumn::try_from_arrow_data(array.to_data())?;
+                if col.data_type() != *ty {
+                    return Err(arrow_type_mismatch(array.data_type(), data_type));
+                }
                 Column::Number(col)
             }
-            DataType::Boolean => Column::Boolean(Bitmap::from_array_data(array.to_data())),
+            DataType::Boolean => {
+                if array.data_type() != &ArrowDataType::Boolean {
+                    return Err(arrow_type_mismatch(array.data_type(), data_type));
+                }
+                Column::Boolean(Bitmap::from_array_data(array.to_data()))
+            }
             DataType::String => Column::String(try_to_string_column(array)?),
-            DataType::Decimal(_) => {
+            DataType::Decimal(size) => {
                 let col = DecimalColumn::try_from_arrow_data(array.to_data())?;
+                if col.size() != *size {
+                    return Err(arrow_type_mismatch(array.data_type(), data_type));
+                }
                 Column::Decimal(col.strict_decimal())
             }
             DataType::Timestamp => {
@@ -433,6 +436,9 @@ impl Column {
                             array
                         ))
                     })?;
+                if array.num_columns() != ts.len() {
+                    return Err(arrow_type_mismatch(array.data_type(), data_type));
+                }
                 let columns = array
                     .columns()
                     .iter()
@@ -493,6 +499,12 @@ impl Column {
 
         Ok(column)
     }
+}
+
+fn arrow_type_mismatch(arrow_type: &ArrowDataType, data_type: &DataType) -> ErrorCode {
+    ErrorCode::BadDataValueType(format!(
+        "cannot convert arrow array of type {arrow_type:?} into column of type {data_type}"
+    ))
 }
 
 // Convert from `ArrayData` into BinaryColumn ignores the validity

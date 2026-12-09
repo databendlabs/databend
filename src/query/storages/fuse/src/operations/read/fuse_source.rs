@@ -36,6 +36,7 @@ use databend_common_pipeline::core::SourcePipeBuilder;
 use log::info;
 
 use super::block_format::FuseParquetBlockFormat;
+use super::condition_cache;
 use super::read_block_context::ReadBlockContext;
 use super::read_data_transform::ReadDataTransform;
 use crate::FuseStorageFormat;
@@ -200,6 +201,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
     } else {
         None
     };
+    let condition_cache = condition_cache::enabled(ctx.as_ref(), plan)?;
     pipeline.add_transform(|input, output| {
         ReadDataTransform::create(
             plan.scan_id,
@@ -211,6 +213,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             all_true_read_block_context.clone(),
             record_partitions,
             prewhere_info,
+            condition_cache,
             outputs_columns,
             input,
             output,

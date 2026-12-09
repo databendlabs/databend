@@ -446,6 +446,8 @@ impl SchemaApiTestSuite {
             .await?;
         self.table_index_create_drop(&b.build().await).await?;
         self.index_create_list_drop(&b.build().await).await?;
+        self.marked_deleted_indexes_scoped_by_tenant(&b.build().await)
+            .await?;
         self.table_lock_revision(&b.build().await).await?;
         self.gc_dropped_db_after_undrop(&b.build().await).await?;
         self.catalog_create_get_list_drop(&b.build().await).await?;
@@ -9379,6 +9381,121 @@ impl SchemaApiTestSuite {
 
             assert_eq!(resp.index_meta, index_meta_2);
         }
+
+        Ok(())
+    }
+
+    /// Dropped index entries are listed only for tables of the requesting tenant.
+    async fn marked_deleted_indexes_scoped_by_tenant<MT>(&self, mt: &MT) -> anyhow::Result<()>
+    where MT: kvapi::KVApi<Error = MetaError> + DatabaseApi + TableApi + IndexApi {
+        let mut util1 = DbTableHarness::new(mt, "tenant1", "db1", "tb1", "eng1");
+        let mut util2 = DbTableHarness::new(mt, "tenant2", "db1", "tb1", "eng1");
+        let tenant1 = util1.tenant();
+        let tenant2 = util2.tenant();
+
+        info!("--- prepare one table in each tenant");
+        util1.create_db().await?;
+        let (table_id_1, _) = util1.create_table().await?;
+        util2.create_db().await?;
+        let (table_id_2, _) = util2.create_table().await?;
+
+        info!("--- create and drop an inverted index and an aggregating index in each tenant");
+        for (tenant, table_id) in [(&tenant1, table_id_1), (&tenant2, table_id_2)] {
+            mt.create_table_index(CreateTableIndexReq {
+                create_option: CreateOption::Create,
+                index_type: TableIndexType::Inverted,
+                tenant: tenant.clone(),
+                table_id,
+                name: "idx_inverted".to_string(),
+                column_ids: vec![0],
+                sync_creation: true,
+                options: BTreeMap::new(),
+            })
+            .await?;
+            mt.drop_table_index(DropTableIndexReq {
+                index_type: TableIndexType::Inverted,
+                tenant: tenant.clone(),
+                if_exists: false,
+                table_id,
+                name: "idx_inverted".to_string(),
+            })
+            .await?;
+
+            let name_ident = IndexNameIdent::new(tenant, "idx_agg");
+            mt.create_index(CreateIndexReq {
+                override_existing: false,
+                name_ident: name_ident.clone(),
+                meta: IndexMeta {
+                    table_id,
+                    index_type: IndexType::AGGREGATING,
+                    created_on: Utc::now(),
+                    dropped_on: None,
+                    updated_on: None,
+                    original_query: "SELECT a".to_string(),
+                    query: "SELECT a".to_string(),
+                    sync_creation: false,
+                },
+            })
+            .await?;
+            mt.drop_index(&name_ident).await?;
+        }
+
+        info!("--- each tenant lists only the entries of its own table");
+        for (tenant, own_table_id, other_table_id) in [
+            (&tenant1, table_id_1, table_id_2),
+            (&tenant2, table_id_2, table_id_1),
+        ] {
+            let res = mt.list_marked_deleted_table_indexes(tenant, None).await?;
+            assert_eq!(res.table_indexes.keys().copied().collect::<Vec<_>>(), vec![
+                own_table_id
+            ]);
+            let res = mt
+                .list_marked_deleted_table_indexes(tenant, Some(own_table_id))
+                .await?;
+            assert_eq!(res.table_indexes.len(), 1);
+            let res = mt
+                .list_marked_deleted_table_indexes(tenant, Some(other_table_id))
+                .await?;
+            assert!(res.table_indexes.is_empty());
+
+            let res = mt.list_marked_deleted_indexes(tenant, None).await?;
+            assert_eq!(res.table_indexes.keys().copied().collect::<Vec<_>>(), vec![
+                own_table_id
+            ]);
+            let res = mt
+                .list_marked_deleted_indexes(tenant, Some(own_table_id))
+                .await?;
+            assert_eq!(res.table_indexes.len(), 1);
+            let res = mt
+                .list_marked_deleted_indexes(tenant, Some(other_table_id))
+                .await?;
+            assert!(res.table_indexes.is_empty());
+        }
+
+        info!("--- entries whose owner cannot be resolved are listed by no tenant");
+        delete_test_data(mt, &TableIdToName {
+            table_id: table_id_1,
+        })
+        .await?;
+        for tenant in [&tenant1, &tenant2] {
+            let res = mt.list_marked_deleted_table_indexes(tenant, None).await?;
+            assert!(!res.table_indexes.contains_key(&table_id_1));
+            let res = mt
+                .list_marked_deleted_table_indexes(tenant, Some(table_id_1))
+                .await?;
+            assert!(res.table_indexes.is_empty());
+
+            let res = mt.list_marked_deleted_indexes(tenant, None).await?;
+            assert!(!res.table_indexes.contains_key(&table_id_1));
+            let res = mt
+                .list_marked_deleted_indexes(tenant, Some(table_id_1))
+                .await?;
+            assert!(res.table_indexes.is_empty());
+        }
+        let res = mt.list_marked_deleted_table_indexes(&tenant2, None).await?;
+        assert_eq!(res.table_indexes.keys().copied().collect::<Vec<_>>(), vec![
+            table_id_2
+        ]);
 
         Ok(())
     }
