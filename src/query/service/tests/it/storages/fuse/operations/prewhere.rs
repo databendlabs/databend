@@ -636,20 +636,40 @@ async fn test_late_rf_exact_composite_zero_phase2_and_null_parity() -> Result<()
         TableField::new("k2", str_n.clone()),
         TableField::new("p1", str_n),
     ]));
-    let (ws, w) = (WriteSettings::default(), "W".repeat(512));
+    let ws = WriteSettings::default();
+    // Incompressible distinct payloads so `p1` exceeds `MIN_LATE_RF_REMAIN_BYTES` (64 KiB)
+    // and exercises the two-phase late-column read path.
+    let wide_rows: Vec<String> = (0..4u64)
+        .map(|seed| {
+            let mut x = seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            (0..24 * 1024)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (b'!' + (x % 90) as u8) as char
+                })
+                .collect()
+        })
+        .collect();
     let (mut parts, mut p1_r) = (vec![], 0..0u64);
     for (loc, k1, k2, p1) in [
         (
             "b0.parquet",
             vec![Some(10), Some(20), None, Some(10)],
             vec![Some("S2"), Some("S1"), Some("S1"), None],
-            vec![Some(w.as_str()); 4],
+            wide_rows.iter().map(|s| Some(s.as_str())).collect(),
         ),
         (
             "b1.parquet",
             vec![Some(10), Some(20), Some(10), Some(30)],
             vec![Some("S2"), Some("S2"), Some("S1"), Some("S3")],
-            vec![Some(w.as_str()), Some("HIT"), None, Some(w.as_str())],
+            vec![
+                Some(wide_rows[0].as_str()),
+                Some("HIT"),
+                None,
+                Some(wide_rows[1].as_str()),
+            ],
         ),
     ] {
         let blk = DataBlock::new_from_columns(vec![
@@ -674,6 +694,7 @@ async fn test_late_rf_exact_composite_zero_phase2_and_null_parity() -> Result<()
         ));
         if loc == "b0.parquet" {
             let (o, l) = ms[&s.field(2).column_id()].offset_length();
+            assert!(l >= 64 * 1024, "expected wide p1 chunk >= 64 KiB, got {l}");
             p1_r = o..o + l;
         }
     }
