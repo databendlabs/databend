@@ -276,7 +276,13 @@ enum ObjectId {
 }
 
 // table functions that need `Super` privilege
-const SYSTEM_TABLE_FUNCTIONS: [&str; 3] = ["fuse_amend", "set_cache_capacity", "send_notification"];
+const SYSTEM_TABLE_FUNCTIONS: [&str; 5] = [
+    "fuse_amend",
+    "set_cache_capacity",
+    "send_notification",
+    "fuse_vacuum_drop_aggregating_index",
+    "fuse_vacuum_drop_inverted_index",
+];
 
 pub(crate) async fn validate_stage_write_access(
     ctx: Arc<QueryContext>,
