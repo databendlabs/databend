@@ -148,8 +148,8 @@ Memo
 │   └── #3 Exchange: (Hash(t_10.a (#1)::Int32 NULL)) [#1]
 ├── Group #2
 │   ├── Best properties
-│   │   ├── { dist: Any }: expr: #1, cost: <slt:ignore>, children: [{ dist: Any }, { dist: Broadcast }]
-│   │   └── { dist: Hash(t_1000.a (#0)::Int32 NULL) }: expr: #1, cost: <slt:ignore>, children: [{ dist: Hash(t_1000.a (#0)::Int32 NULL) }, { dist: Hash(t_10.a (#1)::Int32 NULL) }]
+│   │   ├── { dist: Hash(t_1000.a (#0)::Int32 NULL) }: expr: #1, cost: <slt:ignore>, children: [{ dist: Hash(t_1000.a (#0)::Int32 NULL) }, { dist: Hash(t_10.a (#1)::Int32 NULL) }]
+│   │   └── { dist: NonBroadcast }: expr: #1, cost: <slt:ignore>, children: [{ dist: Any }, { dist: Broadcast }]
 │   ├── #0 ~Join [#0, #1]
 │   ├── #1 Join [#0, #1]
 │   └── #2 Exchange: (Hash(t_1000.a (#0)::Int32 NULL)) [#2]
@@ -164,7 +164,7 @@ Memo
 │   └── #3 Exchange: (Broadcast) [#3]
 ├── Group #4
 │   ├── Best properties
-│   │   └── { dist: Any }: expr: #1, cost: <slt:ignore>, children: [{ dist: Any }, { dist: Broadcast }]
+│   │   └── { dist: Any }: expr: #1, cost: <slt:ignore>, children: [{ dist: NonBroadcast }, { dist: Broadcast }]
 │   ├── #0 ~Join [#2, #3]
 │   └── #1 Join [#2, #3]
 └── Group #5
