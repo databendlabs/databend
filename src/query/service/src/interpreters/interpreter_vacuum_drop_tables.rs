@@ -37,6 +37,7 @@ use databend_common_sql::plans::VacuumDropTablePlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_users::UserApiProvider;
 use databend_enterprise_vacuum_handler::get_vacuum_handler;
+use databend_storages_common_table_meta::meta::parse_storage_prefix;
 use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use databend_storages_common_table_meta::table::is_retired_engine;
 use log::info;
@@ -113,6 +114,24 @@ impl VacuumDropTablesInterpreter {
                 continue;
             };
             if current.bucket != dropped.bucket || current.endpoint_url != dropped.endpoint_url {
+                continue;
+            }
+            // The retry removes the dropped table's directory recursively. Do not let it reach
+            // the current table's data, e.g. when the current table's location is inside it.
+            let dropped_dir = data_dir(&dropped.root, &table_info.meta.options, table_id);
+            let current_dir = data_dir(
+                &current.root,
+                &current_meta.data.options,
+                current_id.table_id,
+            );
+            let (Some(dropped_dir), Some(current_dir)) = (dropped_dir, current_dir) else {
+                continue;
+            };
+            if current_dir.starts_with(&dropped_dir) || dropped_dir.starts_with(&current_dir) {
+                warn!(
+                    "skip credential fallback for dropped table {}: its directory {} overlaps {} of current table {}",
+                    table_id, dropped_dir, current_dir, current_id.table_id
+                );
                 continue;
             }
             let mut params = dropped.clone();
@@ -455,4 +474,11 @@ impl Interpreter for VacuumDropTablesInterpreter {
             Ok(PipelineBuildResult::create())
         })
     }
+}
+
+/// The data directory of a Fuse table in its bucket, as `a/b/c/`.
+fn data_dir(root: &str, options: &BTreeMap<String, String>, table_id: u64) -> Option<String> {
+    let prefix = parse_storage_prefix(options, table_id).ok()?;
+    let dir = format!("{}/{}", root.trim_matches('/'), prefix.trim_matches('/'));
+    Some(format!("{}/", dir.trim_start_matches('/')))
 }
