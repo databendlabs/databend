@@ -383,7 +383,7 @@ mod tests {
             base_rows: Some(508e6),
             ..Default::default()
         };
-        s.column_types.extend([(s1, i64t), (s2, Variant)]);
+        s.column_types.extend([(s1, i64t.clone()), (s2, Variant)]);
         s.column_widths.insert(s2, (32_768.0, 16_384.0));
         assert!(!chk(&s, &c12, Inner, 0.0, None) && !chk(&s, &c12, Right, 17.12e6, None));
         assert!(!chk(&s, &c12, Right, 0.0, None));

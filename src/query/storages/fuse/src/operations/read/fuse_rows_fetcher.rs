@@ -449,14 +449,14 @@ impl<'a> RowIdView<'a> {
                 Self::Dense(buf.as_slice())
             }
             BlockEntry::Column(Column::Nullable(n))
-                if matches!(&n.column, Column::Number(NumberColumn::UInt64(_))) =>
+                if matches!(n.column(), Column::Number(NumberColumn::UInt64(_))) =>
             {
-                let Column::Number(NumberColumn::UInt64(buf)) = &n.column else {
+                let Column::Number(NumberColumn::UInt64(buf)) = n.column() else {
                     unreachable!()
                 };
-                Self::Nullable(buf.as_slice(), &n.validity)
+                Self::Nullable(buf.as_slice(), n.validity())
             }
-            BlockEntry::Const(scalar, _, _) => match scalar.as_ref() {
+            BlockEntry::Const(scalar, _, _) => match scalar {
                 Scalar::Number(NumberScalar::UInt64(v)) => Self::Const(Some(*v)),
                 Scalar::Null => Self::Const(None),
                 _ => unreachable!("Row id column should be UInt64 or Nullable(UInt64)"),
