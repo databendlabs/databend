@@ -46,6 +46,8 @@ use crate::types::NumberColumn;
 use crate::types::NumberDataType;
 use crate::types::NumberScalar;
 use crate::types::NumberType;
+use crate::types::OpaqueColumn;
+use crate::types::OpaqueType;
 use crate::types::StringType;
 use crate::types::TimestampNtzType;
 use crate::types::TimestampType;
@@ -53,9 +55,13 @@ use crate::types::TimestampTzType;
 use crate::types::decimal::Decimal;
 use crate::types::decimal::DecimalColumn;
 use crate::types::i256;
+use crate::types::opaque::OpaqueScalar;
 use crate::utils::bitmap::is_hybrid_encoding;
 use crate::with_decimal_mapped_type;
 use crate::with_number_mapped_type;
+use crate::with_opaque_mapped_type;
+use crate::with_opaque_size;
+use crate::with_opaque_type;
 
 /// The bytes the group values of the type take in a row, besides their validity.
 pub(super) fn rowformat_size(data_type: &DataType) -> usize {
@@ -294,7 +300,16 @@ pub(super) unsafe fn serialize_column_to_rowformat(
                 }
             }
         }
-        Column::Opaque(_) => unreachable!("Opaque is not a group key type"),
+        Column::Opaque(column) => with_opaque_mapped_type!(|T| match column {
+            OpaqueColumn::T(buffer) => unsafe {
+                serialize_fixed_size_column_to_rowformat::<OpaqueType<T>>(
+                    buffer,
+                    select_vector,
+                    address,
+                    offset,
+                );
+            },
+        }),
     }
 }
 
@@ -402,7 +417,13 @@ pub(super) unsafe fn serialize_const_column_to_rowformat(
                     address[*row].write_bytes(offset, data);
                 }
             }
-            Scalar::Opaque(_) => unreachable!("Opaque is not a group key type"),
+            Scalar::Opaque(scalar) => with_opaque_type!(|T| match scalar {
+                OpaqueScalar::T(value) => {
+                    for row in select_vector {
+                        address[*row].write(offset, value);
+                    }
+                }
+            }),
         }
     }
 }
@@ -587,7 +608,11 @@ impl<'s> CompareState<'s> {
                     scalar.as_ref() == value
                 })
             }
-            Column::Opaque(_) => unreachable!("Opaque is not a group key type"),
+            Column::Opaque(column) => with_opaque_mapped_type!(|T| match column {
+                OpaqueColumn::T(buffer) => {
+                    self.match_column_type::<OpaqueType<T>>(buffer, col_offset, validity, counts)
+                }
+            }),
         }
     }
 
@@ -687,7 +712,11 @@ impl<'s> CompareState<'s> {
                 let stored: Scalar = bincode_deserialize_from_slice(row_data).unwrap();
                 &stored == scalar
             }),
-            Scalar::Opaque(_) => unreachable!("Opaque is not a group key type"),
+            Scalar::Opaque(scalar) => with_opaque_mapped_type!(|T| match scalar {
+                OpaqueScalar::T(value) => {
+                    self.match_scalar_type::<OpaqueType<T>>(value, col_offset, counts)
+                }
+            }),
         }
     }
 
@@ -894,8 +923,12 @@ pub(super) fn visit_row_type<V: RowTypeVisitor>(data_type: &DataType, visitor: V
         | DataType::Geography => visitor.visit_serialized(data_type),
         // A state is the column of its physical type, and is stored as such.
         DataType::AggregateState(state) => visit_row_type(state.physical_type(), visitor),
+        DataType::Opaque(size) => with_opaque_size!(|N| match *size {
+            N => visitor.visit_fixed::<OpaqueType<N>>(),
+            _ => unreachable!("Unsupported Opaque size: {size}"),
+        }),
         DataType::Nullable(_) => unreachable!(),
-        DataType::Opaque(_) | DataType::Generic(_) | DataType::StageLocation => {
+        DataType::Generic(_) | DataType::StageLocation => {
             unreachable!("{data_type} is not a group key type")
         }
     }

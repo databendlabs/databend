@@ -26,21 +26,30 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
+use databend_common_expression::FromData;
 use databend_common_expression::HashTableConfig;
 use databend_common_expression::PayloadFlushState;
 use databend_common_expression::ProbeState;
 use databend_common_expression::ProjectedBlock;
 use databend_common_expression::RandomOptions;
 use databend_common_expression::Scalar;
+use databend_common_expression::types::ALL_NUMERICS_TYPES;
 use databend_common_expression::types::AggregateStateDataType;
+use databend_common_expression::types::ArgType;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::DictColumn;
 use databend_common_expression::types::EncodedColumn;
 use databend_common_expression::types::ForColumn;
-use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::OpaqueType;
+use databend_common_expression::types::StringType;
+use databend_common_expression::types::UInt64Type;
+use databend_common_expression::types::VariantType;
 use databend_common_expression::types::VectorDataType;
+use databend_common_expression::with_opaque_size;
 use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
 
 const MAX_KEYS: usize = 4;
 const MAX_POOL: usize = 4;
@@ -53,8 +62,8 @@ enum Shape {
     Full,
     /// The first value of the batch, for all its rows.
     Const,
-    /// Dictionary or frame of reference encoded, full if the column cannot be.
-    Encoded,
+    /// Dictionary encoded when supported, full otherwise.
+    Dict,
 }
 
 #[derive(Debug, Clone)]
@@ -72,41 +81,34 @@ struct Case {
     batches: Vec<Batch>,
 }
 
-fn leaf_type() -> impl Strategy<Value = DataType> {
-    let numbers = [
-        NumberDataType::UInt8,
-        NumberDataType::UInt16,
-        NumberDataType::UInt32,
-        NumberDataType::UInt64,
-        NumberDataType::Int8,
-        NumberDataType::Int16,
-        NumberDataType::Int32,
-        NumberDataType::Int64,
-        NumberDataType::Float32,
-        NumberDataType::Float64,
+fn leaf_types() -> Vec<DataType> {
+    let mut types = vec![
+        DataType::Null,
+        DataType::EmptyArray,
+        DataType::EmptyMap,
+        DataType::Boolean,
+        DataType::String,
+        DataType::Binary,
+        DataType::Bitmap,
+        DataType::Variant,
+        DataType::Geometry,
+        DataType::Geography,
+        DataType::Timestamp,
+        DataType::TimestampNtz,
+        DataType::TimestampTz,
+        DataType::Date,
+        DataType::Interval,
+        DataType::Vector(VectorDataType::Int8(2)),
+        DataType::Vector(VectorDataType::Float32(3)),
     ];
-    prop_oneof![
-        Just(DataType::Null),
-        Just(DataType::EmptyArray),
-        Just(DataType::EmptyMap),
-        Just(DataType::Boolean),
-        Just(DataType::String),
-        Just(DataType::Binary),
-        Just(DataType::Bitmap),
-        Just(DataType::Variant),
-        Just(DataType::Geometry),
-        Just(DataType::Geography),
-        Just(DataType::Timestamp),
-        Just(DataType::TimestampNtz),
-        Just(DataType::TimestampTz),
-        Just(DataType::Date),
-        Just(DataType::Interval),
-        prop::sample::select(numbers.to_vec()).prop_map(DataType::Number),
-        prop::sample::select(vec![(10, 2), (30, 3), (60, 4)])
-            .prop_map(|(p, s)| DataType::Decimal(DecimalSize::new_unchecked(p, s))),
-        prop::sample::select(vec![VectorDataType::Int8(2), VectorDataType::Float32(3)])
-            .prop_map(DataType::Vector),
-    ]
+    types.extend(ALL_NUMERICS_TYPES.iter().copied().map(DataType::Number));
+    types.extend(
+        [(10, 2), (30, 3), (60, 4)]
+            .into_iter()
+            .map(|(p, s)| DataType::Decimal(DecimalSize::new_unchecked(p, s))),
+    );
+    types.extend((1..=6).map(DataType::Opaque));
+    types
 }
 
 /// A state stored as the type.
@@ -121,7 +123,7 @@ fn aggregate_state(state_type: DataType) -> DataType {
 }
 
 fn key_type() -> impl Strategy<Value = DataType> {
-    let data_type = leaf_type().prop_recursive(2, 6, 2, |inner| {
+    let data_type = prop::sample::select(leaf_types()).prop_recursive(2, 6, 2, |inner| {
         prop_oneof![
             inner.clone().prop_map(|ty| ty.wrap_nullable()),
             inner.clone().prop_map(|ty| DataType::Array(Box::new(ty))),
@@ -129,8 +131,7 @@ fn key_type() -> impl Strategy<Value = DataType> {
         ]
     });
     // A state is a column of its own, not a field of another value. Its state type is not
-    // nullable, and not `Null`, the server never makes such states. `Opaque` is internal, and not
-    // a group key type.
+    // nullable, and not `Null`, the server never makes such states.
     (data_type, any::<bool>(), any::<bool>()).prop_map(|(ty, state, nullable)| {
         let ty = match ty.remove_nullable() {
             DataType::Null => ty,
@@ -142,7 +143,7 @@ fn key_type() -> impl Strategy<Value = DataType> {
 }
 
 fn shape() -> impl Strategy<Value = Shape> {
-    prop_oneof![Just(Shape::Full), Just(Shape::Const), Just(Shape::Encoded)]
+    prop_oneof![Just(Shape::Full), Just(Shape::Const), Just(Shape::Dict)]
 }
 
 fn case() -> impl Strategy<Value = Case> {
@@ -228,7 +229,10 @@ impl Case {
                                 value(picks[0]).to_owned(),
                                 rows,
                             ),
-                            Shape::Encoded => BlockEntry::from(encode(&full)),
+                            Shape::Dict => DictColumn::try_encode(&full, MAX_POOL)
+                                .map(|dict| Column::Encoded(Box::new(EncodedColumn::Dict(dict))))
+                                .unwrap_or_else(|| full.clone())
+                                .into(),
                         };
                         (shaped, BlockEntry::from(full))
                     })
@@ -236,25 +240,6 @@ impl Case {
                 (DataBlock::new(shaped, rows), DataBlock::new(full, rows))
             })
             .collect()
-    }
-
-    fn new_table(&self) -> AggregateHashTable {
-        AggregateHashTable::new(
-            self.types.clone(),
-            vec![],
-            HashTableConfig::default(),
-            Arc::new(Bump::new()),
-        )
-    }
-}
-
-fn encode(column: &Column) -> Column {
-    if let Some(c) = DictColumn::try_encode(column, 1 << 16) {
-        Column::Encoded(Box::new(EncodedColumn::Dict(c)))
-    } else if let Some(c) = ForColumn::try_encode(column) {
-        Column::Encoded(Box::new(EncodedColumn::For(c)))
-    } else {
-        column.clone()
     }
 }
 
@@ -314,52 +299,158 @@ fn distinct(blocks: &[DataBlock]) -> Keys {
     Keys(distinct)
 }
 
+fn check_group_keys(types: &[DataType], blocks: Vec<(DataBlock, DataBlock)>) -> TestCaseResult {
+    let new_table = || {
+        AggregateHashTable::new(
+            types.to_vec(),
+            vec![],
+            HashTableConfig::default(),
+            Arc::new(Bump::new()),
+        )
+    };
+    let (shaped, full): (Vec<_>, Vec<_>) = blocks.into_iter().unzip();
+    let expected = distinct(&full);
+
+    // One group per distinct key, keeping the key.
+    let mut table = new_table();
+    for block in &full {
+        add(&mut table, block);
+    }
+    prop_assert_eq!(table.payload.len(), expected.0.len());
+    prop_assert_eq!(&keys(&table), &expected);
+
+    // The keys it gives back are its keys.
+    let flushed = table.payload.aggregate_flush_all().unwrap();
+    prop_assert_eq!(add(&mut table, &flushed), 0);
+    prop_assert_eq!(table.payload.len(), expected.0.len());
+
+    // Constant and encoded columns are their values.
+    let mut shaped_table = new_table();
+    for block in &shaped {
+        add(&mut shaped_table, block);
+    }
+    prop_assert_eq!(&keys(&shaped_table), &expected);
+    for (shaped, full) in shaped.iter().zip(&full) {
+        prop_assert_eq!(add(&mut table, shaped), 0);
+        prop_assert_eq!(add(&mut shaped_table, full), 0);
+    }
+
+    // Combining tables, into new groups then into the groups they made, is adding their rows.
+    let partials = shaped
+        .iter()
+        .map(|block| {
+            let mut partial = new_table();
+            add(&mut partial, block);
+            partial
+        })
+        .collect::<Vec<_>>();
+    let mut combined = new_table();
+    let mut flush_state = PayloadFlushState::default();
+    for _ in 0..2 {
+        for partial in &partials {
+            combined
+                .combine_payloads(&partial.payload, &mut flush_state)
+                .unwrap();
+        }
+        prop_assert_eq!(&keys(&combined), &expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_group_key_layouts() {
+    // Each leaf layout and wrapper runs on every invocation, regardless of the proptest seed.
+    for leaf in leaf_types() {
+        let samples = match &leaf {
+            DataType::Binary => BinaryType::from_data(vec![&b""[..], &b"\xff"[..]]),
+            DataType::String => StringType::from_data(vec!["", "é"]),
+            DataType::Variant => VariantType::from_data(
+                [b"1", b"2"]
+                    .map(|text| jsonb::parse_value(text).unwrap().to_vec().unwrap())
+                    .to_vec(),
+            ),
+            DataType::Opaque(width) => with_opaque_size!(|N| match *width {
+                N => {
+                    let a = [0; N];
+                    let mut b = a;
+                    b[N - 1] = 1;
+                    OpaqueType::<N>::upcast_column(vec![a, b].into())
+                }
+                _ => unreachable!(),
+            }),
+            _ => Column::random(
+                &leaf,
+                2,
+                Some(RandomOptions {
+                    seed: Some(42),
+                    ..RandomOptions::default()
+                }),
+            ),
+        };
+        let mut types = vec![leaf.clone()];
+        if leaf != DataType::Null {
+            let state = aggregate_state(leaf.clone());
+            types.extend([leaf.wrap_nullable(), state.clone(), state.wrap_nullable()]);
+        }
+        for ty in types {
+            check_group_keys(
+                &[ty.clone(), UInt64Type::data_type()],
+                layout_blocks(&ty, &samples),
+            )
+            .unwrap_or_else(|err| panic!("{ty:?}: {err}"));
+        }
+    }
+}
+
+fn layout_blocks(ty: &DataType, samples: &Column) -> Vec<(DataBlock, DataBlock)> {
+    let a = samples.index(0).unwrap();
+    let b = samples.index(1).unwrap();
+    let mut keys = ColumnBuilder::with_capacity(ty, 4);
+    keys.push(a.clone());
+    keys.push(b);
+    keys.push(a.clone());
+    keys.push(if ty.is_nullable() {
+        Scalar::Null.as_ref()
+    } else {
+        a.clone()
+    });
+    let keys = keys.build();
+    // Reuse one key with two tags to detect overlap with its neighboring slot.
+    let tags = UInt64Type::from_data(vec![7, 7, 8, 7]);
+    let full = DataBlock::new_from_columns(vec![keys.clone(), tags.clone()]);
+    let dict = DictColumn::try_encode(&tags, 2).unwrap();
+    let frame = ForColumn::try_encode(&tags).unwrap();
+    let encoded = [EncodedColumn::Dict(dict), EncodedColumn::For(frame)];
+    let mut blocks = vec![(full.clone(), full.clone())];
+    blocks.extend(encoded.map(|tags| {
+        let block =
+            DataBlock::new_from_columns(vec![keys.clone(), Column::Encoded(Box::new(tags))]);
+        (block, full.clone())
+    }));
+
+    let mut const_keys = vec![a.to_owned()];
+    if ty.is_nullable() {
+        const_keys.push(Scalar::Null);
+    }
+    for scalar in const_keys {
+        let shaped = DataBlock::new(
+            vec![
+                BlockEntry::new_const_column(ty.clone(), scalar, 2),
+                BlockEntry::new_const_column_arg::<UInt64Type>(7, 2),
+            ],
+            2,
+        );
+        let full = shaped.convert_to_full();
+        blocks.push((shaped, full));
+    }
+    blocks
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
     fn test_group_keys(case in case()) {
-        let (shaped, full): (Vec<_>, Vec<_>) = case.blocks().into_iter().unzip();
-        let expected = distinct(&full);
-
-        // One group per distinct key, keeping the key.
-        let mut table = case.new_table();
-        for block in &full {
-            add(&mut table, block);
-        }
-        prop_assert_eq!(table.payload.len(), expected.0.len());
-        prop_assert_eq!(&keys(&table), &expected);
-
-        // The keys it gives back are its keys.
-        let flushed = table.payload.aggregate_flush_all().unwrap();
-        prop_assert_eq!(add(&mut table, &flushed), 0);
-        prop_assert_eq!(table.payload.len(), expected.0.len());
-
-        // Constant and encoded columns are their values.
-        let mut shaped_table = case.new_table();
-        for block in &shaped {
-            add(&mut shaped_table, block);
-        }
-        prop_assert_eq!(&keys(&shaped_table), &expected);
-
-        // Combining tables, into new groups then into the groups they made, is adding their rows.
-        let partials = shaped
-            .iter()
-            .map(|block| {
-                let mut partial = case.new_table();
-                add(&mut partial, block);
-                partial
-            })
-            .collect::<Vec<_>>();
-        let mut combined = case.new_table();
-        let mut flush_state = PayloadFlushState::default();
-        for _ in 0..2 {
-            for partial in &partials {
-                combined
-                    .combine_payloads(&partial.payload, &mut flush_state)
-                    .unwrap();
-            }
-            prop_assert_eq!(&keys(&combined), &expected);
-        }
+        check_group_keys(&case.types, case.blocks())?;
     }
 }
