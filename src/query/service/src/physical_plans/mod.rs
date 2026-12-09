@@ -20,8 +20,8 @@ mod physical_aggregate_expand;
 mod physical_aggregate_final;
 mod physical_aggregate_partial;
 mod physical_async_func;
-#[allow(dead_code)]
 mod physical_attach_broadcast_row_id;
+#[allow(dead_code)]
 mod physical_broadcast;
 mod physical_cache_scan;
 mod physical_column_mutation;

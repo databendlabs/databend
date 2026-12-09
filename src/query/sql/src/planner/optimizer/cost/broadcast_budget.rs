@@ -307,6 +307,13 @@ fn eval_budget(
     let wide = wide || row_bytes >= 512.0;
     let is_right = matches!(jt, Right | RightAnti | RightSemi);
     let est = st.cardinality.max(0.0);
+    if is_right
+        && est == 0.0
+        && st.statistics.precise_cardinality.is_none()
+        && sum.base_rows.is_none()
+    {
+        return (false, 0.0);
+    }
     let base_rows = sum
         .base_rows
         .filter(|&v| v > 0.0 && st.statistics.precise_cardinality.is_none());
@@ -320,8 +327,12 @@ fn eval_budget(
         true => (16, 64 << 20, 2 * GIB, GIB),
         false => (4, 8 * GIB, 16 * GIB, 8 * GIB),
     };
-    let cap = if mem > 0 { mem / div } else { default_cap };
-    (eff * row_bytes <= cap.clamp(lo, hi) as f64, eff)
+    let cap = if mem > 0 {
+        (mem / div).min(hi)
+    } else {
+        default_cap.clamp(lo, hi)
+    };
+    (eff * row_bytes <= cap as f64, eff)
 }
 
 pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, j: JoinType) -> Result<(bool, f64)> {
@@ -387,5 +398,40 @@ mod tests {
             ..Default::default()
         };
         assert!(chk(&s, &c30, Right, 164e3, None));
+
+        // Explicit low `max_memory_usage` (32 MiB -> 2 MiB RIGHT* cap) must NOT be raised to the
+        // 64 MiB default floor, rejecting a 48 MiB estimated build (`1e6` rows * ~48 B).
+        let mut s_low = SubtreeSummary {
+            base_rows: Some(1e6),
+            ..Default::default()
+        };
+        s_low.column_types.extend([(s1, i64t), (s2, String)]);
+        s_low.column_widths.insert(s2, (24.0, 24.0));
+        let st_1m = StatInfo {
+            cardinality: 1e6,
+            statistics: crate::optimizer::ir::Statistics::default(),
+        };
+        assert!(eval_budget(Right, &c12, &st_1m, &s_low, 32 * GIB).0);
+        assert!(!eval_budget(Right, &c12, &st_1m, &s_low, 32 << 20).0);
+
+        // Unknown build cardinality (`est = 0`, `precise_cardinality = None`, `base_rows = None`,
+        // e.g. an unindexed stage source) must refuse non-spillable broadcast RIGHT*, while a
+        // proven-empty build (`precise_cardinality = Some(0)`) remains eligible.
+        let s_unknown = SubtreeSummary::default();
+        let st_unknown = StatInfo {
+            cardinality: 0.0,
+            statistics: crate::optimizer::ir::Statistics::default(),
+        };
+        assert!(!eval_budget(Right, &c12, &st_unknown, &s_unknown, 32 * GIB).0);
+        assert!(!eval_budget(RightAnti, &c12, &st_unknown, &s_unknown, 32 * GIB).0);
+        assert!(!eval_budget(RightSemi, &c12, &st_unknown, &s_unknown, 32 * GIB).0);
+        let st_empty = StatInfo {
+            cardinality: 0.0,
+            statistics: crate::optimizer::ir::Statistics {
+                precise_cardinality: Some(0),
+                ..Default::default()
+            },
+        };
+        assert!(eval_budget(Right, &c12, &st_empty, &s_unknown, 32 * GIB).0);
     }
 }

@@ -865,20 +865,22 @@ INSERT INTO lambda_jsonb_capture_t VALUES
     (2, NULL, PARSE_JSON('[{"sku":"D","qty":5}]')),
     (3, 1, PARSE_JSON('[]'))
 
-query IT rowsort
+query ITT rowsort
 SELECT
     id,
-    TO_JSON_STRING(
-        ARRAY_MAP(
-            ARRAY_FILTER(CAST(items AS ARRAY(VARIANT)), x -> TRY_CAST(GET(x, 'qty') AS INT) >= min_qty),
-            x -> OBJECT_CONSTRUCT('id', id, 'sku', GET(x, 'sku'))
-        )
+    ARRAY_MAP(
+        ARRAY_FILTER(CAST(items AS ARRAY(VARIANT)), x -> TRY_CAST(GET(x, 'qty') AS INT) >= min_qty),
+        x -> OBJECT_CONSTRUCT('id', id, 'sku', GET(x, 'sku'))
+    ),
+    ARRAY_MAP(
+        ARRAY_FILTER(items, x -> TRY_CAST(GET(x, 'qty') AS INT) >= min_qty),
+        x -> OBJECT_CONSTRUCT('id', id, 'sku', GET(x, 'sku'))
     )
 FROM lambda_jsonb_capture_t
 ----
-1 [{"id":1,"sku":"B"}]
-2 []
-3 []
+1 [{"id":1,"sku":"B"}] [{"id":1,"sku":"B"}]
+2 [] []
+3 [] []
 
 query IT rowsort
 SELECT id, ARRAY_MAP([10, 25, 30], x -> running_difference(x) + id)

@@ -29,13 +29,17 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_storage::ColumnNodes;
 use databend_storages_common_cache::CacheAccessor;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::CacheValue;
 use databend_storages_common_cache::InMemoryLruCache;
+use databend_storages_common_cache::Reader;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockDataFile;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
+use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Compression;
+use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use futures_util::TryStreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -171,14 +175,18 @@ impl RowsFetcher for ParquetRowsFetcher {
             .map(|id| split_prefix(*id).0)
             .unique()
             .collect();
-        let loaded: HashMap<u64, BlockMetas> =
-            futures_util::stream::iter(segs)
-                .map(|seg| async move {
-                    Ok::<_, ErrorCode>((seg, self.load_segment_blocks(seg).await?))
-                })
-                .buffer_unordered(self.max_io_requests)
-                .try_collect()
-                .await?;
+        let owner = self.table.file_owner();
+        let loaded = load_segments_unordered(
+            segs,
+            self.max_io_requests,
+            &self.fetched_segments,
+            &self.segment_cache,
+            &self.segment_reader,
+            &self.io_semaphore,
+            |seg| self.resolve_segment_location(seg),
+            |err| owner.missing_file_error("Segment file", err),
+        )
+        .await?;
         block_ids
             .iter()
             .map(|&id| {
@@ -313,33 +321,38 @@ impl ParquetRowsFetcher {
         }
     }
 
-    async fn load_segment_blocks(&self, segment: u64) -> Result<BlockMetas> {
-        let snapshot = self.snapshot.clone().ok_or_else(|| {
+    fn resolve_segment_location(&self, segment: u64) -> Result<Location> {
+        let snapshot = self.snapshot.as_ref().ok_or_else(|| {
             ErrorCode::Internal(format!(
                 "RowID is invalid, table {} has no snapshot",
                 self.table.name()
             ))
         })?;
-        let location = snapshot.segments.get(segment as usize).ok_or_else(|| {
-            ErrorCode::Internal(format!(
-                "RowID is invalid, segment idx {segment}, segments len {}",
-                snapshot.segments.len()
-            ))
-        })?;
-        self.fetched_segments
-            .get_or_load(segment, || async {
-                // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
-                if let Some(blocks) = self.segment_cache.lookup_block_metas(&location.0) {
-                    return Ok(blocks);
-                }
-                let compact_segment_info = self
-                    .segment_cache
-                    .get_for_table(&self.table.file_owner(), &self.segment_reader, location)
-                    .await?;
-                self.segment_cache
-                    .block_metas(&location.0, || compact_segment_info.block_metas())
+        snapshot
+            .segments
+            .get(segment as usize)
+            .cloned()
+            .ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "RowID is invalid, segment idx {segment}, segments len {}",
+                    snapshot.segments.len()
+                ))
             })
-            .await
+    }
+
+    async fn load_segment_blocks(&self, segment: u64) -> Result<BlockMetas> {
+        let location = self.resolve_segment_location(segment)?;
+        let owner = self.table.file_owner();
+        load_segment_blocks_cached(
+            &self.fetched_segments,
+            &self.segment_cache,
+            &self.segment_reader,
+            &self.io_semaphore,
+            segment,
+            &location,
+            |err| owner.missing_file_error("Segment file", err),
+        )
+        .await
     }
 
     fn fetch_block(
@@ -427,6 +440,100 @@ impl ParquetRowsFetcher {
             None,
         )
     }
+}
+
+/// Wraps a segment `Reader` so only actual cache-miss storage reads acquire a permit from the
+/// query-wide RowFetch `io_semaphore`, leaving in-memory cache hits, `SingleFlight` followers,
+/// and `block_metas` CPU deserialization outside the I/O budget.
+struct IoBudgetedReader<'a, R> {
+    inner: &'a R,
+    io_semaphore: &'a Semaphore,
+}
+
+impl<R: Reader> Reader for IoBudgetedReader<'_, R> {
+    type Key = R::Key;
+    type Item = R::Item;
+
+    fn cache_key<'a>(&self, key: &'a Self::Key) -> std::borrow::Cow<'a, str> {
+        self.inner.cache_key(key)
+    }
+
+    async fn read(&self, key: &Self::Key, policy: &CachePolicy) -> Result<Self::Item> {
+        let _permit = self
+            .io_semaphore
+            .acquire()
+            .await
+            .expect("row-fetch io semaphore never closed");
+        self.inner.read(key, policy).await
+    }
+}
+
+async fn load_segment_blocks_cached<R>(
+    fetched_segments: &RowFetchSegmentCache,
+    segment_cache: &SegmentCache,
+    reader: &R,
+    io_semaphore: &Semaphore,
+    segment: u64,
+    location: &Location,
+    map_read_err: impl Fn(ErrorCode) -> ErrorCode,
+) -> Result<BlockMetas>
+where
+    R: Reader<Key = Location, Item = Arc<CompactSegmentInfo>>,
+{
+    fetched_segments
+        .get_or_load(segment, || async {
+            // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
+            if let Some(blocks) = segment_cache.lookup_block_metas(&location.0) {
+                return Ok(blocks);
+            }
+            let budgeted_reader = IoBudgetedReader {
+                inner: reader,
+                io_semaphore,
+            };
+            let compact_segment_info = segment_cache
+                .get(&budgeted_reader, location.clone())
+                .await
+                .map_err(&map_read_err)?;
+            segment_cache.block_metas(&location.0, || compact_segment_info.block_metas())
+        })
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_segments_unordered<R>(
+    segs: Vec<u64>,
+    max_io_requests: usize,
+    fetched_segments: &RowFetchSegmentCache,
+    segment_cache: &SegmentCache,
+    reader: &R,
+    io_semaphore: &Semaphore,
+    resolve_location: impl Fn(u64) -> Result<Location>,
+    map_read_err: impl Fn(ErrorCode) -> ErrorCode + Copy,
+) -> Result<HashMap<u64, BlockMetas>>
+where
+    R: Reader<Key = Location, Item = Arc<CompactSegmentInfo>>,
+{
+    futures_util::stream::iter(segs)
+        .map(|seg| {
+            let loc_res = resolve_location(seg);
+            async move {
+                let loc = loc_res?;
+                let blocks = load_segment_blocks_cached(
+                    fetched_segments,
+                    segment_cache,
+                    reader,
+                    io_semaphore,
+                    seg,
+                    &loc,
+                    map_read_err,
+                )
+                .await?;
+                Ok::<_, ErrorCode>((seg, blocks))
+            }
+        })
+        .buffer_unordered(max_io_requests)
+        .try_collect()
+        .await
 }
 
 /// A block that a row id points to holds at least that row. The row size estimate of
@@ -688,5 +795,137 @@ mod tests {
         assert_eq!(in_flight_sem.available_permits(), in_flight_cap);
         assert_eq!(io_sem.available_permits(), io_cap);
         assert_eq!(decode_sem.available_permits(), decode_cap);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cold_segment_loads_share_io_budget_across_lanes_and_hits_bypass_it() -> Result<()> {
+        use std::borrow::Cow;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use databend_storages_common_cache::CacheKind;
+        use databend_storages_common_cache::CacheManager;
+        use databend_storages_common_cache::kinds::segment;
+        use databend_storages_common_cache::legacy::LegacyCapacity;
+        use databend_storages_common_cache::legacy::LegacyStore;
+        use databend_storages_common_table_meta::meta::SegmentInfo;
+        use databend_storages_common_table_meta::meta::Statistics;
+        use databend_storages_common_table_meta::meta::Versioned;
+
+        struct InstrumentedSegmentReader {
+            payload: Arc<CompactSegmentInfo>,
+            active: AtomicUsize,
+            peak: AtomicUsize,
+            total: AtomicUsize,
+        }
+
+        impl Reader for InstrumentedSegmentReader {
+            type Key = Location;
+            type Item = Arc<CompactSegmentInfo>;
+
+            fn cache_key<'a>(&self, key: &'a Self::Key) -> Cow<'a, str> {
+                Cow::Borrowed(&key.0)
+            }
+
+            async fn read(&self, _key: &Self::Key, _policy: &CachePolicy) -> Result<Self::Item> {
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                self.total.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(self.payload.clone())
+            }
+        }
+
+        let store = Arc::new(LegacyStore::new([
+            (
+                CacheKind::of::<segment::Info>(),
+                LegacyCapacity::Bytes(4 << 20),
+            ),
+            (
+                CacheKind::of::<segment::BlockMetas>(),
+                LegacyCapacity::Items(256),
+            ),
+        ]));
+        let segment_cache = FuseCaches::new(&CacheManager::new(store, None))
+            .segments
+            .clone();
+        let seg_bytes = SegmentInfo::new(vec![], Statistics::default()).to_bytes()?;
+        let payload = Arc::new(CompactSegmentInfo::from_reader(seg_bytes.as_slice())?);
+        let reader = Arc::new(InstrumentedSegmentReader {
+            payload,
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+        });
+
+        let io_cap = 4usize;
+        let io_sem = Arc::new(Semaphore::new(io_cap));
+        let lanes = 8usize;
+        let segs_per_lane = 8usize;
+
+        // 8 concurrent fetcher lanes * per-lane window 16 over 64 distinct cold segments would
+        // admit up to 64 concurrent reads without the shared `IoBudgetedReader`; with it, peak
+        // concurrent reads across all lanes must stay <= `io_cap` (4).
+        let mut handles = Vec::with_capacity(lanes);
+        for lane in 0..lanes {
+            let segment_cache = segment_cache.clone();
+            let reader = reader.clone();
+            let io_sem = io_sem.clone();
+            handles.push(spawn(async move {
+                let fetched_segments = RowFetchSegmentCache::new(SEGMENT_CACHE_CAPACITY);
+                let base = (lane * segs_per_lane) as u64;
+                let segs: Vec<u64> = (base..base + segs_per_lane as u64).collect();
+                load_segments_unordered(
+                    segs,
+                    16,
+                    &fetched_segments,
+                    &segment_cache,
+                    reader.as_ref(),
+                    &io_sem,
+                    |s| Ok((format!("1/2/_sg/{s}.mpk"), SegmentInfo::VERSION)),
+                    |e| e,
+                )
+                .await
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap()?.len(), segs_per_lane);
+        }
+
+        let peak = reader.peak.load(Ordering::SeqCst);
+        assert!(
+            peak <= io_cap,
+            "expected peak concurrent cold segment reads <= {io_cap}, got {peak}"
+        );
+        assert!(
+            peak >= 2,
+            "expected concurrent multi-lane contention, got {peak}"
+        );
+        assert_eq!(reader.total.load(Ordering::SeqCst), lanes * segs_per_lane);
+        assert_eq!(io_sem.available_permits(), io_cap);
+
+        // Warm cache hits in a fresh lane must NOT acquire any `io_semaphore` permits (even when
+        // 0 permits are available) and must not invoke the storage reader.
+        let zero_io_sem = Semaphore::new(0);
+        let warm_lane_cache = RowFetchSegmentCache::new(SEGMENT_CACHE_CAPACITY);
+        let warm = timeout(
+            Duration::from_secs(1),
+            load_segments_unordered(
+                (0..16).collect(),
+                16,
+                &warm_lane_cache,
+                &segment_cache,
+                reader.as_ref(),
+                &zero_io_sem,
+                |s| Ok((format!("1/2/_sg/{s}.mpk"), SegmentInfo::VERSION)),
+                |e| e,
+            ),
+        )
+        .await
+        .expect("warm segment cache hits must not block on 0-permit io_semaphore")?;
+        assert_eq!(warm.len(), 16);
+        assert_eq!(reader.total.load(Ordering::SeqCst), lanes * segs_per_lane);
+        Ok(())
     }
 }

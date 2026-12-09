@@ -26,7 +26,13 @@ use databend_common_sql::*;
 pub(super) fn all_matched_clauses_guarded(s: &MutationStrategy, evs: &[MatchedEvaluator]) -> bool {
     use MutationStrategy::*;
     let ok = matches!(s, MatchedOnly | MixedMatched);
-    ok && !evs.is_empty() && evs.iter().all(|e| e.condition.is_some())
+    let multi = evs.len() > 1;
+    ok && !evs.is_empty()
+        && evs.iter().all(|e| {
+            e.condition
+                .as_ref()
+                .is_some_and(|c| !c.depends_on_other_rows() && (!multi || c.is_deterministic()))
+        })
 }
 pub(super) fn extend_required_eager_guard_columns(
     metadata: &MetadataRef,
@@ -70,7 +76,7 @@ pub(super) fn build_matched_pre_filter(
         let mut used = BTreeSet::new();
         cond.collect_used_columns(&mut used);
         let miss = used.iter().any(|c| !schema.has_field(&c.to_string()));
-        if (evs.len() > 1 && !cond.is_deterministic()) || miss {
+        if cond.depends_on_other_rows() || (evs.len() > 1 && !cond.is_deterministic()) || miss {
             return Ok(None);
         }
         let expr = cond.type_check_in(schema)?;
@@ -177,6 +183,18 @@ mod tests {
             fc("div", vec![lit(10), col(10, i64t.clone())]),
             lit(1),
         ]);
+        // Single-clause row-dependent predicate (e.g. `running_difference(col) > 0`) must stay at
+        // the matched evaluator and never push before the `_row_id` block-ID shuffle, whereas a
+        // single row-local comparison still pushes down.
+        let rd = fc("gt", vec![
+            fc("running_difference", vec![col(10, i64t.clone())]),
+            lit(0),
+        ]);
+        let rd_ev = [ev(Some(rd), &[])];
+        assert!(!ok(&MatchedOnly, &rd_ev) && pf(&rd_ev, &sc).is_none());
+        let local_ev = [ev(Some(c1.clone()), &[])];
+        assert!(ok(&MatchedOnly, &local_ev) && pf(&local_ev, &sc).is_some());
+
         let pre = pf(&[ev(Some(c1), &[]), ev(Some(c2), &[])], &sc).unwrap();
         let blk = DataBlock::new_from_columns(vec![Int64Type::from_data(vec![0, 2, 10])]);
         let bf = &BUILTIN_FUNCTIONS;
