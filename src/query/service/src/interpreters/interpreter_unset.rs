@@ -20,7 +20,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_settings::DefaultSettings;
 use databend_common_settings::SettingScope;
-use databend_common_settings::is_rbac_upgrade_setting;
 use databend_common_sql::plans::UnsetPlan;
 use databend_common_users::UserApiProvider;
 
@@ -52,11 +51,12 @@ impl UnSetInterpreter {
         let session_level = self.unset.unset_type == SetType::SettingsSession;
         if session_level {
             // A session must not remove the tenant's override and expose a different config default.
-            for var in plan.vars.iter().filter(|var| is_rbac_upgrade_setting(var)) {
-                DefaultSettings::check_setting_scope(
-                    &var.to_ascii_lowercase(),
-                    SettingScope::Session,
-                )?;
+            for var in plan.vars.iter() {
+                let key = var.to_ascii_lowercase();
+                // Unknown settings only get a warning below.
+                if settings.has_setting(&key)? {
+                    DefaultSettings::check_setting_scope(&key, SettingScope::Session)?;
+                }
             }
         }
         settings.load_changes().await?;

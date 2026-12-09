@@ -493,7 +493,7 @@ pub fn test_divide_indices_by_scatter_size() -> databend_common_exception::Resul
             .map(|_| rng.gen_range(0..scatter_size) as u32)
             .collect_vec();
         let scatter_indices =
-            DataBlock::divide_indices_by_scatter_size(&random_indices, scatter_size);
+            DataBlock::divide_indices_by_scatter_size(&random_indices, scatter_size)?;
         let mut blocks_idx = 0;
         let mut row_idx = 0;
 
@@ -513,6 +513,22 @@ pub fn test_divide_indices_by_scatter_size() -> databend_common_exception::Resul
     }
 
     Ok(())
+}
+
+/// Indices not below the scatter size are reported as an error.
+#[test]
+pub fn test_scatter_rejects_index_not_below_scatter_size() {
+    use databend_common_expression::DataBlock;
+
+    let indices: Vec<u32> = vec![0, 1, 4];
+    let err = DataBlock::divide_indices_by_scatter_size(&indices, 4).unwrap_err();
+    assert!(err.message().contains("Scatter index 4"), "{err}");
+
+    let block = take_test_block(3);
+    assert!(block.scatter(&indices, 4).is_err());
+
+    let indices: Vec<u64> = vec![0, 1 << 32, 1];
+    assert!(DataBlock::divide_indices_by_scatter_size(&indices, 1).is_err());
 }
 
 /// This test covers scatter.rs.
@@ -1382,7 +1398,7 @@ fn test_take_by_runs_copies_strings() -> databend_common_exception::Result<()> {
 
 /// A non-strict decimal inside a tuple (e.g. `Decimal(10, 2)` carried by
 /// `Decimal128`) is converted to the strict width by the row-by-row take; the
-/// range takes keep that result.
+/// range takes and the filter keep that result.
 #[test]
 fn test_take_ranges_non_strict_nested_decimal() -> databend_common_exception::Result<()> {
     use databend_common_expression::types::DecimalColumn;
@@ -1397,7 +1413,7 @@ fn test_take_ranges_non_strict_nested_decimal() -> databend_common_exception::Re
         .clone()
         .wrap_nullable(Some(Bitmap::from_iter((0..len).map(|row| row % 3 != 0))));
     let block = DataBlock::new_from_columns(vec![tuple, nullable_tuple]);
-    let ranges = [10..100, 150..190];
+    let ranges = [10..140, 150..190];
     let indices = ranges.iter().cloned().flatten().collect::<Vec<u32>>();
 
     let expected = block.take(indices.as_slice())?;
@@ -1412,6 +1428,11 @@ fn test_take_ranges_non_strict_nested_decimal() -> databend_common_exception::Re
     assert_same_columns(&by_ranges, &expected, "take_ranges");
     let by_runs = block.take_with_optimize_size_by_runs(&indices)?;
     assert_same_columns(&by_runs, &expected, "take_with_optimize_size_by_runs");
+    // Rows 64..128 fill a whole mask word, which the filter copies as a run.
+    let mask =
+        Bitmap::from_iter((0..len as u32).map(|row| ranges.iter().any(|r| r.contains(&row))));
+    let by_filter = block.filter_with_bitmap(&mask)?;
+    assert_same_columns(&by_filter, &expected, "filter_with_bitmap");
     Ok(())
 }
 

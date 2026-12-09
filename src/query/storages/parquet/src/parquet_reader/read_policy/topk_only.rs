@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
@@ -33,6 +34,7 @@ use parquet::schema::types::SchemaDescriptor;
 use super::policy::ReadPolicy;
 use super::policy::ReadPolicyBuilder;
 use super::policy::ReadPolicyImpl;
+use super::utils::check_num_rows;
 use super::utils::evaluate_topk;
 use super::utils::read_all;
 use crate::parquet_reader::predicate::ParquetPredicate;
@@ -228,21 +230,25 @@ impl ReadPolicy for TopkOnlyPolicy {
     fn read_block(&mut self) -> Result<Option<DataBlock>> {
         let batch = self.reader.next().transpose()?;
         if let Some(batch) = batch {
-            debug_assert!(
-                self.prefetched.is_none() || !self.prefetched.as_ref().unwrap().is_empty()
-            );
             let mut block =
                 transform_record_batch(&self.remain_schema, &batch, &self.remain_read_plan)?;
             if let Some(q) = self.prefetched.as_mut() {
-                let prefetched = q.pop_front().unwrap();
+                let prefetched = q.pop_front().ok_or_else(|| {
+                    ErrorCode::ParquetFileInvalid(
+                        "parquet column chunks decoded to more rows than the TopK column",
+                    )
+                })?;
+                check_num_rows(block.num_rows(), prefetched.len())?;
                 block.add_entry(prefetched);
             }
             let block = block.resort(&self.src_schema, &self.dst_schema)?;
             Ok(Some(block))
         } else {
-            debug_assert!(
-                self.prefetched.is_none() || self.prefetched.as_ref().unwrap().is_empty()
-            );
+            if self.prefetched.as_ref().is_some_and(|q| !q.is_empty()) {
+                return Err(ErrorCode::ParquetFileInvalid(
+                    "parquet column chunks decoded to fewer rows than the TopK column",
+                ));
+            }
             Ok(None)
         }
     }

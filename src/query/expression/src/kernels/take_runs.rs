@@ -20,8 +20,8 @@ use std::simd::u32x16;
 
 use databend_common_exception::Result;
 
-use super::take::TakeVisitor;
-use super::take_ranges::TakeRangeVisitor;
+use super::take::IndexSelection;
+use super::take_ranges::RangeSelection;
 use crate::DataBlock;
 use crate::types::DataType;
 
@@ -140,17 +140,17 @@ impl DataBlock {
 
         let num_rows = indices.len();
         let avg_run_len = num_rows / ranges.len();
-        let mut range_taker = TakeRangeVisitor::new(&ranges, num_rows, true);
-        let mut row_taker = TakeVisitor::new(indices).with_optimize_size_enable(true);
+        let mut range_taker = RangeSelection::visitor(&ranges, num_rows, true);
+        let mut row_taker = IndexSelection::visitor(indices, true);
         let entries = self
             .columns()
             .iter()
             .zip(gains)
             .map(|(entry, gain)| {
                 if avg_run_len >= gain.min_run_len() {
-                    range_taker.take_entry(entry)
+                    range_taker.select_entry(entry)
                 } else {
-                    row_taker.take_entry(entry)
+                    row_taker.select_entry(entry)
                 }
             })
             .collect::<Result<Vec<_>>>()?;

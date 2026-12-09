@@ -444,6 +444,8 @@ mod tests {
         let thread = std::thread::current();
         GlobalInstance::init_testing(thread.name().unwrap());
 
+        // A failed run leaves the directory behind.
+        let _ = fs::remove_dir_all("test_data");
         fs::create_dir("test_data")?;
 
         let config = SpillConfig::new_for_test("test_data".to_string(), 0.01, 1 << 30);
@@ -482,6 +484,8 @@ mod tests {
         let thread = std::thread::current();
         GlobalInstance::init_testing(thread.name().unwrap());
 
+        // A failed run leaves the directory behind.
+        let _ = fs::remove_dir_all("test_data2");
         fs::create_dir("test_data2")?;
 
         let config = SpillConfig::new_for_test("test_data2".to_string(), 0.99, 1 << 30);

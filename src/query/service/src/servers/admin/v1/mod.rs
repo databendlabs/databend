@@ -13,7 +13,6 @@
 // limitations under the License.
 
 pub mod caches;
-pub mod cluster;
 pub mod clustering_information;
 pub mod config;
 pub mod instance_status;

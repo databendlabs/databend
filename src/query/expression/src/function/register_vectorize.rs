@@ -18,6 +18,7 @@ use std::fmt::Display;
 use databend_common_column::bitmap::Bitmap;
 
 use crate::EvalContext;
+use crate::property::Domain;
 use crate::types::array::ArrayColumnBuilder;
 use crate::types::binary::BinaryColumnBuilder;
 use crate::types::string::StringColumnBuilder;
@@ -39,6 +40,97 @@ pub trait VectorizedFn4<I1, I2, I3, I4, O: AccessType> = Fn(Value<I1>, Value<I2>
     + Copy
     + Send
     + Sync;
+
+/// The argument types of a typed scalar function, as a tuple: `()`, `(I1,)`, `(I1, I2)`,
+/// `(I1, I2, I3)` or `(I1, I2, I3, I4)`. The dispatchers of `register_vectorize` and the typed
+/// builders of `function_builder` are written once over it instead of once per arity.
+pub trait TypedArgs: 'static {
+    const ARITY: usize;
+
+    /// The values of the arguments: `(Value<I1>, ...)`.
+    type Values;
+    /// The values of the arguments in one row: `(I1::ScalarRef<'a>, ...)`.
+    type ScalarRefs<'a>;
+    /// The domains of the arguments: `(I1::Domain, ...)`.
+    type Domains;
+
+    fn downcast_values(args: &[Value<AnyType>]) -> Self::Values;
+
+    fn downcast_domains(domains: &[Domain]) -> Self::Domains;
+
+    /// Whether every argument is a scalar, so that a call computes one row for all the rows.
+    fn all_scalars(values: &Self::Values) -> bool;
+
+    /// The values of the arguments in the row `row`, a scalar argument being the same in
+    /// every row.
+    ///
+    /// # Safety
+    ///
+    /// `row` is in bounds of every column argument.
+    unsafe fn index_unchecked(values: &Self::Values, row: usize) -> Self::ScalarRefs<'_>;
+}
+
+/// [`TypedArgs`] whose types are [`ArgType`]s, so that they have their data types.
+pub trait TypedArgTypes: TypedArgs {
+    fn data_types() -> Vec<DataType>;
+}
+
+fn downcast_value<T: AccessType>(index: usize, value: &Value<AnyType>) -> Value<T> {
+    value.try_downcast().unwrap_or_else(|_| match value {
+        Value::Scalar(scalar) => {
+            unreachable!("can't downcast argument {index} from {scalar:?}")
+        }
+        Value::Column(column) => unreachable!(
+            "can't downcast argument {index} from {}",
+            column.data_type()
+        ),
+    })
+}
+
+macro_rules! impl_typed_args {
+    ($($I:ident $index:tt),*) => {
+        #[allow(unused_variables, unused_unsafe, clippy::unused_unit)]
+        impl<$($I: AccessType),*> TypedArgs for ($($I,)*) {
+            const ARITY: usize = 0 $(+ { let _ = $index; 1 })*;
+
+            type Values = ($(Value<$I>,)*);
+            type ScalarRefs<'a> = ($($I::ScalarRef<'a>,)*);
+            type Domains = ($($I::Domain,)*);
+
+            fn downcast_values(args: &[Value<AnyType>]) -> Self::Values {
+                debug_assert_eq!(args.len(), Self::ARITY, "wrong number of arguments");
+                ($(downcast_value::<$I>($index, &args[$index]),)*)
+            }
+
+            fn downcast_domains(domains: &[Domain]) -> Self::Domains {
+                debug_assert_eq!(domains.len(), Self::ARITY, "wrong number of argument domains");
+                ($($I::try_downcast_domain(&domains[$index]).unwrap(),)*)
+            }
+
+            #[inline(always)]
+            fn all_scalars(values: &Self::Values) -> bool {
+                true $(&& values.$index.as_scalar().is_some())*
+            }
+
+            #[inline(always)]
+            unsafe fn index_unchecked(values: &Self::Values, row: usize) -> Self::ScalarRefs<'_> {
+                unsafe { ($(values.$index.index_unchecked(row),)*) }
+            }
+        }
+
+        impl<$($I: ArgType),*> TypedArgTypes for ($($I,)*) {
+            fn data_types() -> Vec<DataType> {
+                vec![$($I::data_type()),*]
+            }
+        }
+    };
+}
+
+impl_typed_args!();
+impl_typed_args!(I1 0);
+impl_typed_args!(I1 0, I2 1);
+impl_typed_args!(I1 0, I2 1, I3 2);
+impl_typed_args!(I1 0, I2 1, I3 2, I4 3);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PartialEvalPolicy {
@@ -211,6 +303,282 @@ pub fn vectorize_2_arg_with_policy<I1: AccessType, I2: AccessType, O: ReturnType
     }
 }
 
+trait RowKernel<A: TypedArgs, O: ReturnType, E>: Copy + Send + Sync {
+    fn call(
+        &self,
+        row: A::ScalarRefs<'_>,
+        builder: &mut O::ColumnBuilder,
+        ctx: &mut EvalContext,
+    ) -> Result<(), E>;
+}
+
+fn try_vectorize_rows<A: TypedArgs, O: ReturnType, E: Display>(
+    policy: PartialEvalPolicy,
+    func: impl RowKernel<A, O, E>,
+) -> impl Fn(A::Values, &mut EvalContext) -> Value<O> + Copy + Send + Sync {
+    move |args, ctx| {
+        let generics = ctx.generics;
+        let active_rows = policy.active_rows(ctx);
+
+        if A::all_scalars(&args) {
+            let mut builder = O::create_builder(1, generics);
+            if !runs_row(active_rows.as_ref(), true, 0) {
+                O::push_default(&mut builder);
+            } else {
+                let row = unsafe { A::index_unchecked(&args, 0) };
+                if let Err(err) = func.call(row, &mut builder, ctx) {
+                    ctx.set_all_error(err);
+                }
+                debug_assert_pushed_row::<O>(&builder, 0);
+            }
+            return Value::Scalar(O::build_scalar(builder));
+        }
+
+        let mut builder = O::create_builder(ctx.num_rows, generics);
+        for index in 0..ctx.num_rows {
+            if !runs_row(active_rows.as_ref(), false, index) {
+                O::push_default(&mut builder);
+                continue;
+            }
+            let row = unsafe { A::index_unchecked(&args, index) };
+            if let Err(err) = func.call(row, &mut builder, ctx) {
+                ctx.set_error(index, err);
+            }
+            debug_assert_pushed_row::<O>(&builder, index);
+        }
+        Value::Column(O::build_column(builder))
+    }
+}
+
+/// Like `try_vectorize_with_builder_1_arg`, running the kernel only for the rows `policy` keeps.
+/// The kernel of one argument iterates a column rather than indexing it, as it is the most common
+/// one.
+pub fn try_vectorize_with_builder_1_arg_with_policy<I1: AccessType, O: ReturnType, E: Display>(
+    policy: PartialEvalPolicy,
+    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
+    + Copy
+    + Send
+    + Sync,
+) -> impl VectorizedFn1<I1, O> {
+    move |arg1, ctx| {
+        let generics = ctx.generics;
+        let active_rows = policy.active_rows(ctx);
+        match arg1 {
+            Value::Scalar(arg1) => {
+                let mut builder = O::create_builder(1, generics);
+                if !runs_row(active_rows.as_ref(), true, 0) {
+                    O::push_default(&mut builder);
+                } else {
+                    if let Err(err) = func(I1::to_scalar_ref(&arg1), &mut builder, ctx) {
+                        ctx.set_all_error(err);
+                    }
+                    debug_assert_pushed_row::<O>(&builder, 0);
+                }
+                Value::Scalar(O::build_scalar(builder))
+            }
+            Value::Column(arg1) => {
+                let mut builder = O::create_builder(ctx.num_rows, generics);
+                for (row, arg1) in I1::iter_column(&arg1).enumerate() {
+                    if !runs_row(active_rows.as_ref(), false, row) {
+                        O::push_default(&mut builder);
+                    } else {
+                        if let Err(err) = func(arg1, &mut builder, ctx) {
+                            ctx.set_error(row, err);
+                        }
+                        debug_assert_pushed_row::<O>(&builder, row);
+                    }
+                }
+                Value::Column(O::build_column(builder))
+            }
+        }
+    }
+}
+
+/// The dispatchers of a kernel of fixed arity, all of them views of
+/// `try_vectorize_with_builder_N_arg_with_policy`:
+///
+/// - `vectorize_with_builder_N_arg[_with_policy]` for a kernel that pushes its row into the
+///   builder and never fails.
+/// - `try_vectorize_with_builder_N_arg[_with_policy]` for a kernel that may fail, see
+///   [`try_vectorize_rows`].
+/// - `try_vectorize_with_row_builder_N_arg` for a kernel whose output builder builds a row in
+///   steps (`StringType`, `VariantType`, `ArrayType`, `MapType`, ...). The row is committed
+///   after the kernel returns, also when it fails, so a kernel that fails midway leaves no row
+///   open.
+macro_rules! impl_vectorize_with_builder {
+    (
+        $VectorizedFn:ident,
+        $vectorize_with_builder:ident,
+        $vectorize_with_builder_with_policy:ident,
+        $try_vectorize_with_builder:ident,
+        $try_vectorize_with_builder_with_policy:ident,
+        $try_vectorize_with_row_builder:ident,
+        $($I:ident $arg:ident),+
+    ) => {
+        pub fn $vectorize_with_builder<$($I: AccessType,)+ O: ReturnType>(
+            func: impl Fn($($I::ScalarRef<'_>,)+ &mut O::ColumnBuilder, &mut EvalContext)
+            + Copy
+            + Send
+            + Sync,
+        ) -> impl $VectorizedFn<$($I,)+ O> {
+            $vectorize_with_builder_with_policy(PartialEvalPolicy::EvaluateAll, func)
+        }
+
+        pub fn $vectorize_with_builder_with_policy<$($I: AccessType,)+ O: ReturnType>(
+            policy: PartialEvalPolicy,
+            func: impl Fn($($I::ScalarRef<'_>,)+ &mut O::ColumnBuilder, &mut EvalContext)
+            + Copy
+            + Send
+            + Sync,
+        ) -> impl $VectorizedFn<$($I,)+ O> {
+            $try_vectorize_with_builder_with_policy::<$($I,)+ O, Infallible>(
+                policy,
+                move |$($arg,)+ builder, ctx| {
+                    func($($arg,)+ builder, ctx);
+                    Ok(())
+                },
+            )
+        }
+
+        pub fn $try_vectorize_with_builder<$($I: AccessType,)+ O: ReturnType, E: Display>(
+            func: impl Fn($($I::ScalarRef<'_>,)+ &mut O::ColumnBuilder, &mut EvalContext)
+                -> Result<(), E>
+            + Copy
+            + Send
+            + Sync,
+        ) -> impl $VectorizedFn<$($I,)+ O> {
+            $try_vectorize_with_builder_with_policy(PartialEvalPolicy::EvaluateAll, func)
+        }
+
+        pub fn $try_vectorize_with_row_builder<
+            $($I: AccessType,)+
+            O: ReturnType<ColumnBuilder: RowBuilder>,
+            E: Display,
+        >(
+            policy: PartialEvalPolicy,
+            func: impl Fn($($I::ScalarRef<'_>,)+ &mut O::ColumnBuilder, &mut EvalContext)
+                -> Result<(), E>
+            + Copy
+            + Send
+            + Sync,
+        ) -> impl $VectorizedFn<$($I,)+ O> {
+            $try_vectorize_with_builder_with_policy::<$($I,)+ O, E>(
+                policy,
+                move |$($arg,)+ builder, ctx| {
+                    let result = func($($arg,)+ builder, ctx);
+                    builder.commit_row();
+                    result
+                },
+            )
+        }
+    };
+}
+
+impl_vectorize_with_builder!(
+    VectorizedFn1,
+    vectorize_with_builder_1_arg,
+    vectorize_with_builder_1_arg_with_policy,
+    try_vectorize_with_builder_1_arg,
+    try_vectorize_with_builder_1_arg_with_policy,
+    try_vectorize_with_row_builder_1_arg,
+    I1 arg1
+);
+impl_vectorize_with_builder!(
+    VectorizedFn2,
+    vectorize_with_builder_2_arg,
+    vectorize_with_builder_2_arg_with_policy,
+    try_vectorize_with_builder_2_arg,
+    try_vectorize_with_builder_2_arg_with_policy,
+    try_vectorize_with_row_builder_2_arg,
+    I1 arg1,
+    I2 arg2
+);
+impl_vectorize_with_builder!(
+    VectorizedFn3,
+    vectorize_with_builder_3_arg,
+    vectorize_with_builder_3_arg_with_policy,
+    try_vectorize_with_builder_3_arg,
+    try_vectorize_with_builder_3_arg_with_policy,
+    try_vectorize_with_row_builder_3_arg,
+    I1 arg1,
+    I2 arg2,
+    I3 arg3
+);
+impl_vectorize_with_builder!(
+    VectorizedFn4,
+    vectorize_with_builder_4_arg,
+    vectorize_with_builder_4_arg_with_policy,
+    try_vectorize_with_builder_4_arg,
+    try_vectorize_with_builder_4_arg_with_policy,
+    try_vectorize_with_row_builder_4_arg,
+    I1 arg1,
+    I2 arg2,
+    I3 arg3,
+    I4 arg4
+);
+
+/// `try_vectorize_with_builder_N_arg_with_policy` of [`try_vectorize_rows`], for 2 to 4
+/// arguments.
+macro_rules! impl_try_vectorize_with_builder_with_policy {
+    ($VectorizedFn:ident, $try_vectorize_with_builder_with_policy:ident, $($I:ident $arg:ident),+) => {
+        impl<F, $($I: AccessType,)+ O: ReturnType, E> RowKernel<($($I,)+), O, E> for F
+        where F: Fn($($I::ScalarRef<'_>,)+ &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
+                + Copy
+                + Send
+                + Sync
+        {
+            #[inline(always)]
+            fn call(
+                &self,
+                ($($arg,)+): ($($I::ScalarRef<'_>,)+),
+                builder: &mut O::ColumnBuilder,
+                ctx: &mut EvalContext,
+            ) -> Result<(), E> {
+                self($($arg,)+ builder, ctx)
+            }
+        }
+
+        /// Like `try_vectorize_with_builder_1_arg_with_policy`, for more arguments.
+        pub fn $try_vectorize_with_builder_with_policy<
+            $($I: AccessType,)+
+            O: ReturnType,
+            E: Display,
+        >(
+            policy: PartialEvalPolicy,
+            func: impl Fn($($I::ScalarRef<'_>,)+ &mut O::ColumnBuilder, &mut EvalContext)
+                -> Result<(), E>
+            + Copy
+            + Send
+            + Sync,
+        ) -> impl $VectorizedFn<$($I,)+ O> {
+            let eval = try_vectorize_rows::<($($I,)+), O, E>(policy, func);
+            move |$($arg,)+ ctx| eval(($($arg,)+), ctx)
+        }
+    };
+}
+
+impl_try_vectorize_with_builder_with_policy!(
+    VectorizedFn2,
+    try_vectorize_with_builder_2_arg_with_policy,
+    I1 arg1,
+    I2 arg2
+);
+impl_try_vectorize_with_builder_with_policy!(
+    VectorizedFn3,
+    try_vectorize_with_builder_3_arg_with_policy,
+    I1 arg1,
+    I2 arg2,
+    I3 arg3
+);
+impl_try_vectorize_with_builder_with_policy!(
+    VectorizedFn4,
+    try_vectorize_with_builder_4_arg_with_policy,
+    I1 arg1,
+    I2 arg2,
+    I3 arg3,
+    I4 arg4
+);
+
 pub fn vectorize_3_arg<I1: AccessType, I2: AccessType, I3: AccessType, O: ReturnType>(
     func: impl Fn(
         I1::ScalarRef<'_>,
@@ -287,9 +655,7 @@ pub fn vectorize_4_arg<
     }
 }
 
-/// Whether a dispatcher with the active rows `active_rows` of `PartialEvalPolicy::active_rows`
-/// runs its kernel for the row `index`. A call on scalars runs once for all the rows, when any of
-/// them is active. A row that does not run gets the default value of the output type.
+/// A call on scalars runs once, if any row is active.
 pub fn runs_row(active_rows: Option<&Bitmap>, input_all_scalars: bool, index: usize) -> bool {
     match active_rows {
         None => true,
@@ -298,444 +664,13 @@ pub fn runs_row(active_rows: Option<&Bitmap>, input_all_scalars: bool, index: us
     }
 }
 
-/// Checks that the kernel of a builder dispatcher pushed one value for the row `index`, also when
-/// it failed. A missing or extra value shifts every later row.
+/// A kernel pushes one value per row, also when it fails, or later rows shift.
 fn debug_assert_pushed_row<O: ReturnType>(builder: &O::ColumnBuilder, index: usize) {
     debug_assert_eq!(
         O::builder_len(builder),
         index + 1,
         "the kernel must push one value for row {index}, also when it fails"
     );
-}
-
-pub fn vectorize_with_builder_1_arg<I1: AccessType, O: ReturnType>(
-    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) + Copy + Send + Sync,
-) -> impl VectorizedFn1<I1, O> {
-    vectorize_with_builder_1_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
-}
-
-/// Like `vectorize_with_builder_1_arg`, running the kernel only for the rows `policy` keeps.
-pub fn vectorize_with_builder_1_arg_with_policy<I1: AccessType, O: ReturnType>(
-    policy: PartialEvalPolicy,
-    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) + Copy + Send + Sync,
-) -> impl VectorizedFn1<I1, O> {
-    try_vectorize_with_builder_1_arg_with_policy::<I1, O, Infallible>(
-        policy,
-        move |arg1, builder, ctx| {
-            func(arg1, builder, ctx);
-            Ok(())
-        },
-    )
-}
-
-pub fn vectorize_with_builder_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
-    func: impl Fn(I1::ScalarRef<'_>, I2::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext)
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn2<I1, I2, O> {
-    vectorize_with_builder_2_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
-}
-
-/// Like `vectorize_with_builder_2_arg`, running the kernel only for the rows `policy` keeps.
-pub fn vectorize_with_builder_2_arg_with_policy<I1: AccessType, I2: AccessType, O: ReturnType>(
-    policy: PartialEvalPolicy,
-    func: impl Fn(I1::ScalarRef<'_>, I2::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext)
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn2<I1, I2, O> {
-    try_vectorize_with_builder_2_arg_with_policy::<I1, I2, O, Infallible>(
-        policy,
-        move |arg1, arg2, builder, ctx| {
-            func(arg1, arg2, builder, ctx);
-            Ok(())
-        },
-    )
-}
-
-pub fn vectorize_with_builder_3_arg<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    O: ReturnType,
->(
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn3<I1, I2, I3, O> {
-    vectorize_with_builder_3_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
-}
-
-/// Like `vectorize_with_builder_3_arg`, running the kernel only for the rows `policy` keeps.
-pub fn vectorize_with_builder_3_arg_with_policy<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    O: ReturnType,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn3<I1, I2, I3, O> {
-    try_vectorize_with_builder_3_arg_with_policy::<I1, I2, I3, O, Infallible>(
-        policy,
-        move |arg1, arg2, arg3, builder, ctx| {
-            func(arg1, arg2, arg3, builder, ctx);
-            Ok(())
-        },
-    )
-}
-
-pub fn vectorize_with_builder_4_arg<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    I4: AccessType,
-    O: ReturnType,
->(
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        I4::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
-    vectorize_with_builder_4_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
-}
-
-/// Like `vectorize_with_builder_4_arg`, running the kernel only for the rows `policy` keeps.
-pub fn vectorize_with_builder_4_arg_with_policy<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    I4: AccessType,
-    O: ReturnType,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        I4::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
-    try_vectorize_with_builder_4_arg_with_policy::<I1, I2, I3, I4, O, Infallible>(
-        policy,
-        move |arg1, arg2, arg3, arg4, builder, ctx| {
-            func(arg1, arg2, arg3, arg4, builder, ctx);
-            Ok(())
-        },
-    )
-}
-
-/// Like `vectorize_with_builder_1_arg`, for a kernel that may fail. The kernel returns the error
-/// instead of reporting it: the dispatcher reports it for the row of the value, or for the whole
-/// call when the arguments are scalars. The kernel pushes a value for its row also when it fails;
-/// the value of a failed row is undefined (see `EvalErrors`), so it may be what the kernel wrote
-/// before it failed. A kernel that never fails uses `vectorize_with_builder_1_arg`.
-pub fn try_vectorize_with_builder_1_arg<I1: AccessType, O: ReturnType, E: Display>(
-    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn1<I1, O> {
-    try_vectorize_with_builder_1_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
-}
-
-/// Like `try_vectorize_with_builder_1_arg`, running the kernel only for the rows `policy` keeps.
-pub fn try_vectorize_with_builder_1_arg_with_policy<I1: AccessType, O: ReturnType, E: Display>(
-    policy: PartialEvalPolicy,
-    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn1<I1, O> {
-    move |arg1, ctx| {
-        let generics = ctx.generics;
-        let active_rows = policy.active_rows(ctx);
-        match arg1 {
-            Value::Scalar(arg1) => {
-                let mut builder = O::create_builder(1, generics);
-                if !runs_row(active_rows.as_ref(), true, 0) {
-                    O::push_default(&mut builder);
-                } else {
-                    if let Err(err) = func(I1::to_scalar_ref(&arg1), &mut builder, ctx) {
-                        ctx.set_all_error(err);
-                    }
-                    debug_assert_pushed_row::<O>(&builder, 0);
-                }
-                Value::Scalar(O::build_scalar(builder))
-            }
-            Value::Column(arg1) => {
-                let mut builder = O::create_builder(ctx.num_rows, generics);
-                for (row, arg1) in I1::iter_column(&arg1).enumerate() {
-                    if !runs_row(active_rows.as_ref(), false, row) {
-                        O::push_default(&mut builder);
-                    } else {
-                        if let Err(err) = func(arg1, &mut builder, ctx) {
-                            ctx.set_error(row, err);
-                        }
-                        debug_assert_pushed_row::<O>(&builder, row);
-                    }
-                }
-                Value::Column(O::build_column(builder))
-            }
-        }
-    }
-}
-
-/// Like `vectorize_with_builder_2_arg`, for a kernel that may fail, as
-/// `try_vectorize_with_builder_1_arg`.
-pub fn try_vectorize_with_builder_2_arg<
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType,
-    E: Display,
->(
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn2<I1, I2, O> {
-    try_vectorize_with_builder_2_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
-}
-
-/// Like `try_vectorize_with_builder_2_arg`, running the kernel only for the rows `policy` keeps.
-pub fn try_vectorize_with_builder_2_arg_with_policy<
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType,
-    E: Display,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn2<I1, I2, O> {
-    move |arg1, arg2, ctx| {
-        let generics = ctx.generics;
-        let active_rows = policy.active_rows(ctx);
-
-        let input_all_scalars = arg1.as_scalar().is_some() && arg2.as_scalar().is_some();
-        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
-
-        let mut builder = O::create_builder(process_rows, generics);
-        for index in 0..process_rows {
-            if !runs_row(active_rows.as_ref(), input_all_scalars, index) {
-                O::push_default(&mut builder);
-                continue;
-            }
-            let arg1 = unsafe { arg1.index_unchecked(index) };
-            let arg2 = unsafe { arg2.index_unchecked(index) };
-            if let Err(err) = func(arg1, arg2, &mut builder, ctx) {
-                if input_all_scalars {
-                    ctx.set_all_error(err);
-                } else {
-                    ctx.set_error(index, err);
-                }
-            }
-            debug_assert_pushed_row::<O>(&builder, index);
-        }
-        if input_all_scalars {
-            Value::Scalar(O::build_scalar(builder))
-        } else {
-            Value::Column(O::build_column(builder))
-        }
-    }
-}
-
-/// Like `vectorize_with_builder_3_arg`, for a kernel that may fail, as
-/// `try_vectorize_with_builder_1_arg`.
-pub fn try_vectorize_with_builder_3_arg<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    O: ReturnType,
-    E: Display,
->(
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn3<I1, I2, I3, O> {
-    try_vectorize_with_builder_3_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
-}
-
-/// Like `try_vectorize_with_builder_3_arg`, running the kernel only for the rows `policy` keeps.
-pub fn try_vectorize_with_builder_3_arg_with_policy<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    O: ReturnType,
-    E: Display,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn3<I1, I2, I3, O> {
-    move |arg1, arg2, arg3, ctx| {
-        let generics = ctx.generics;
-        let active_rows = policy.active_rows(ctx);
-
-        let input_all_scalars =
-            arg1.as_scalar().is_some() && arg2.as_scalar().is_some() && arg3.as_scalar().is_some();
-        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
-
-        let mut builder = O::create_builder(process_rows, generics);
-        for index in 0..process_rows {
-            if !runs_row(active_rows.as_ref(), input_all_scalars, index) {
-                O::push_default(&mut builder);
-                continue;
-            }
-            let arg1 = unsafe { arg1.index_unchecked(index) };
-            let arg2 = unsafe { arg2.index_unchecked(index) };
-            let arg3 = unsafe { arg3.index_unchecked(index) };
-            if let Err(err) = func(arg1, arg2, arg3, &mut builder, ctx) {
-                if input_all_scalars {
-                    ctx.set_all_error(err);
-                } else {
-                    ctx.set_error(index, err);
-                }
-            }
-            debug_assert_pushed_row::<O>(&builder, index);
-        }
-        if input_all_scalars {
-            Value::Scalar(O::build_scalar(builder))
-        } else {
-            Value::Column(O::build_column(builder))
-        }
-    }
-}
-
-/// Like `vectorize_with_builder_4_arg`, for a kernel that may fail, as
-/// `try_vectorize_with_builder_1_arg`.
-pub fn try_vectorize_with_builder_4_arg<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    I4: AccessType,
-    O: ReturnType,
-    E: Display,
->(
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        I4::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
-    try_vectorize_with_builder_4_arg_with_policy(PartialEvalPolicy::EvaluateAll, func)
-}
-
-/// Like `try_vectorize_with_builder_4_arg`, running the kernel only for the rows `policy` keeps.
-pub fn try_vectorize_with_builder_4_arg_with_policy<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    I4: AccessType,
-    O: ReturnType,
-    E: Display,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        I4::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
-    move |arg1, arg2, arg3, arg4, ctx| {
-        let generics = ctx.generics;
-        let active_rows = policy.active_rows(ctx);
-
-        let input_all_scalars = arg1.as_scalar().is_some()
-            && arg2.as_scalar().is_some()
-            && arg3.as_scalar().is_some()
-            && arg4.as_scalar().is_some();
-        let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
-
-        let mut builder = O::create_builder(process_rows, generics);
-        for index in 0..process_rows {
-            if !runs_row(active_rows.as_ref(), input_all_scalars, index) {
-                O::push_default(&mut builder);
-                continue;
-            }
-            let arg1 = unsafe { arg1.index_unchecked(index) };
-            let arg2 = unsafe { arg2.index_unchecked(index) };
-            let arg3 = unsafe { arg3.index_unchecked(index) };
-            let arg4 = unsafe { arg4.index_unchecked(index) };
-            if let Err(err) = func(arg1, arg2, arg3, arg4, &mut builder, ctx) {
-                if input_all_scalars {
-                    ctx.set_all_error(err);
-                } else {
-                    ctx.set_error(index, err);
-                }
-            }
-            debug_assert_pushed_row::<O>(&builder, index);
-        }
-        if input_all_scalars {
-            Value::Scalar(O::build_scalar(builder))
-        } else {
-            Value::Column(O::build_column(builder))
-        }
-    }
 }
 
 /// A column builder that builds a row in steps and ends it with `commit_row`.
@@ -758,292 +693,6 @@ impl RowBuilder for StringColumnBuilder {
 impl<T: ValueType> RowBuilder for ArrayColumnBuilder<T> {
     fn commit_row(&mut self) {
         ArrayColumnBuilder::commit_row(self)
-    }
-}
-
-/// Like `try_vectorize_with_builder_1_arg_with_policy`, for an output whose builder builds a row
-/// in steps (`StringType`, `VariantType`, `ArrayType`, `MapType`, ...). The kernel writes its row,
-/// and the row is committed after the kernel returns, also when it fails: the value of a failed
-/// row is undefined (see `EvalErrors`).
-pub fn try_vectorize_with_row_builder_1_arg<
-    I1: AccessType,
-    O: ReturnType<ColumnBuilder: RowBuilder>,
-    E: Display,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(I1::ScalarRef<'_>, &mut O::ColumnBuilder, &mut EvalContext) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn1<I1, O> {
-    try_vectorize_with_builder_1_arg_with_policy::<I1, O, E>(policy, move |arg1, builder, ctx| {
-        let result = func(arg1, builder, ctx);
-        builder.commit_row();
-        result
-    })
-}
-
-/// Like `try_vectorize_with_row_builder_1_arg`, for 2 arguments.
-pub fn try_vectorize_with_row_builder_2_arg<
-    I1: AccessType,
-    I2: AccessType,
-    O: ReturnType<ColumnBuilder: RowBuilder>,
-    E: Display,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn2<I1, I2, O> {
-    try_vectorize_with_builder_2_arg_with_policy::<I1, I2, O, E>(
-        policy,
-        move |arg1, arg2, builder, ctx| {
-            let result = func(arg1, arg2, builder, ctx);
-            builder.commit_row();
-            result
-        },
-    )
-}
-
-/// Like `try_vectorize_with_row_builder_1_arg`, for 3 arguments.
-pub fn try_vectorize_with_row_builder_3_arg<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    O: ReturnType<ColumnBuilder: RowBuilder>,
-    E: Display,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn3<I1, I2, I3, O> {
-    try_vectorize_with_builder_3_arg_with_policy::<I1, I2, I3, O, E>(
-        policy,
-        move |arg1, arg2, arg3, builder, ctx| {
-            let result = func(arg1, arg2, arg3, builder, ctx);
-            builder.commit_row();
-            result
-        },
-    )
-}
-
-/// Like `try_vectorize_with_row_builder_1_arg`, for 4 arguments.
-pub fn try_vectorize_with_row_builder_4_arg<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    I4: AccessType,
-    O: ReturnType<ColumnBuilder: RowBuilder>,
-    E: Display,
->(
-    policy: PartialEvalPolicy,
-    func: impl Fn(
-        I1::ScalarRef<'_>,
-        I2::ScalarRef<'_>,
-        I3::ScalarRef<'_>,
-        I4::ScalarRef<'_>,
-        &mut O::ColumnBuilder,
-        &mut EvalContext,
-    ) -> Result<(), E>
-    + Copy
-    + Send
-    + Sync,
-) -> impl VectorizedFn4<I1, I2, I3, I4, O> {
-    try_vectorize_with_builder_4_arg_with_policy::<I1, I2, I3, I4, O, E>(
-        policy,
-        move |arg1, arg2, arg3, arg4, builder, ctx| {
-            let result = func(arg1, arg2, arg3, arg4, builder, ctx);
-            builder.commit_row();
-            result
-        },
-    )
-}
-
-/// The output of a passthrough nullable wrapper whose call returned `out` for the rows of
-/// `validity`: the active rows whose arguments are not NULL. A call on columns is NULL in the
-/// other rows. A call on scalars keeps its value as a scalar for every row: the caller reads only
-/// its active rows, and the value stays a scalar argument of the calls that take it.
-fn passthrough_output<O: ReturnType>(
-    out: Value<O>,
-    on_scalars: bool,
-    validity: Bitmap,
-    generics: &GenericMap,
-) -> Value<NullableType<O>> {
-    match out {
-        Value::Scalar(scalar) if on_scalars => Value::Scalar(Some(scalar)),
-        out => NullableType::<O>::wrap_value(out, validity, generics),
-    }
-}
-
-/// Like `passthrough_output`, for a combine nullable wrapper, whose call returns a nullable value.
-fn combine_output<O: ReturnType>(
-    out: Value<NullableType<O>>,
-    on_scalars: bool,
-    validity: Bitmap,
-    generics: &GenericMap,
-) -> Value<NullableType<O>> {
-    match out {
-        Value::Scalar(scalar) if on_scalars => Value::Scalar(scalar),
-        out => NullableType::<O>::apply_validity(out, validity, generics),
-    }
-}
-
-pub fn passthrough_nullable_1_arg<I1: AccessType, O: ReturnType>(
-    func: impl VectorizedFn1<I1, O>,
-) -> impl VectorizedFn1<NullableType<I1>, NullableType<O>> {
-    move |arg1, ctx| {
-        let on_scalars = matches!(arg1, Value::Scalar(_));
-        let mut args_validity = arg1.validity(ctx.num_rows);
-        if let Some(validity) = ctx.validity.as_ref() {
-            args_validity = &args_validity & validity;
-        }
-        ctx.validity = Some(args_validity.clone());
-        match arg1.value() {
-            Some(arg1) => {
-                let out = func(arg1, ctx);
-                passthrough_output(out, on_scalars, args_validity, ctx.generics)
-            }
-            _ => Value::Scalar(None),
-        }
-    }
-}
-
-pub fn passthrough_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
-    func: impl VectorizedFn2<I1, I2, O>,
-) -> impl VectorizedFn2<NullableType<I1>, NullableType<I2>, NullableType<O>> {
-    move |arg1, arg2, ctx| {
-        let on_scalars = matches!(arg1, Value::Scalar(_)) && matches!(arg2, Value::Scalar(_));
-        let mut args_validity = arg1.validity(ctx.num_rows);
-        args_validity = &args_validity & &arg2.validity(ctx.num_rows);
-        if let Some(validity) = ctx.validity.as_ref() {
-            args_validity = &args_validity & validity;
-        }
-
-        ctx.validity = Some(args_validity.clone());
-        match (arg1.value(), arg2.value()) {
-            (Some(arg1), Some(arg2)) => {
-                let out = func(arg1, arg2, ctx);
-                passthrough_output(out, on_scalars, args_validity, ctx.generics)
-            }
-            _ => Value::Scalar(None),
-        }
-    }
-}
-
-pub fn passthrough_nullable_3_arg<I1: AccessType, I2: AccessType, I3: AccessType, O: ReturnType>(
-    func: impl VectorizedFn3<I1, I2, I3, O>,
-) -> impl VectorizedFn3<NullableType<I1>, NullableType<I2>, NullableType<I3>, NullableType<O>> {
-    move |arg1, arg2, arg3, ctx| {
-        let on_scalars = matches!(arg1, Value::Scalar(_))
-            && matches!(arg2, Value::Scalar(_))
-            && matches!(arg3, Value::Scalar(_));
-        let mut args_validity = arg1.validity(ctx.num_rows);
-        args_validity = &args_validity & &arg2.validity(ctx.num_rows);
-        args_validity = &args_validity & &arg3.validity(ctx.num_rows);
-        if let Some(validity) = ctx.validity.as_ref() {
-            args_validity = &args_validity & validity;
-        }
-        ctx.validity = Some(args_validity.clone());
-        match (arg1.value(), arg2.value(), arg3.value()) {
-            (Some(arg1), Some(arg2), Some(arg3)) => {
-                let out = func(arg1, arg2, arg3, ctx);
-                passthrough_output(out, on_scalars, args_validity, ctx.generics)
-            }
-            _ => Value::Scalar(None),
-        }
-    }
-}
-
-pub fn passthrough_nullable_4_arg<
-    I1: AccessType,
-    I2: AccessType,
-    I3: AccessType,
-    I4: AccessType,
-    O: ReturnType,
->(
-    func: impl VectorizedFn4<I1, I2, I3, I4, O>,
-) -> impl VectorizedFn4<
-    NullableType<I1>,
-    NullableType<I2>,
-    NullableType<I3>,
-    NullableType<I4>,
-    NullableType<O>,
-> {
-    move |arg1, arg2, arg3, arg4, ctx| {
-        let on_scalars = matches!(arg1, Value::Scalar(_))
-            && matches!(arg2, Value::Scalar(_))
-            && matches!(arg3, Value::Scalar(_))
-            && matches!(arg4, Value::Scalar(_));
-        let mut args_validity = arg1.validity(ctx.num_rows);
-        args_validity = &args_validity & &arg2.validity(ctx.num_rows);
-        args_validity = &args_validity & &arg3.validity(ctx.num_rows);
-        args_validity = &args_validity & &arg4.validity(ctx.num_rows);
-        if let Some(validity) = ctx.validity.as_ref() {
-            args_validity = &args_validity & validity;
-        }
-        ctx.validity = Some(args_validity.clone());
-        match (arg1.value(), arg2.value(), arg3.value(), arg4.value()) {
-            (Some(arg1), Some(arg2), Some(arg3), Some(arg4)) => {
-                let out = func(arg1, arg2, arg3, arg4, ctx);
-                passthrough_output(out, on_scalars, args_validity, ctx.generics)
-            }
-            _ => Value::Scalar(None),
-        }
-    }
-}
-
-pub fn combine_nullable_1_arg<I1: AccessType, O: ReturnType>(
-    func: impl Fn(Value<I1>, &mut EvalContext) -> Value<NullableType<O>> + Copy + Send + Sync,
-) -> impl VectorizedFn1<NullableType<I1>, NullableType<O>> {
-    move |arg1, ctx| {
-        let on_scalars = matches!(arg1, Value::Scalar(_));
-        let mut args_validity = arg1.validity(ctx.num_rows);
-        if let Some(validity) = ctx.validity.as_ref() {
-            args_validity = &args_validity & validity;
-        }
-        ctx.validity = Some(args_validity.clone());
-        match arg1.value() {
-            Some(arg1) => {
-                let out = func(arg1, ctx);
-                combine_output(out, on_scalars, args_validity, ctx.generics)
-            }
-            _ => Value::Scalar(None),
-        }
-    }
-}
-
-pub fn combine_nullable_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
-    func: impl Fn(Value<I1>, Value<I2>, &mut EvalContext) -> Value<NullableType<O>> + Copy + Send + Sync,
-) -> impl VectorizedFn2<NullableType<I1>, NullableType<I2>, NullableType<O>> {
-    move |arg1, arg2, ctx| {
-        let on_scalars = matches!(arg1, Value::Scalar(_)) && matches!(arg2, Value::Scalar(_));
-        let mut args_validity = arg1.validity(ctx.num_rows);
-        args_validity = &args_validity & &arg2.validity(ctx.num_rows);
-        if let Some(validity) = ctx.validity.as_ref() {
-            args_validity = &args_validity & validity;
-        }
-        ctx.validity = Some(args_validity.clone());
-        match (arg1.value(), arg2.value()) {
-            (Some(arg1), Some(arg2)) => {
-                let out = func(arg1, arg2, ctx);
-                combine_output(out, on_scalars, args_validity, ctx.generics)
-            }
-            _ => Value::Scalar(None),
-        }
     }
 }
 
@@ -1279,5 +928,34 @@ mod tests {
         try_vectorize_with_builder_1_arg::<BooleanType, BooleanType, &str>(|_, _, _| Err("failed"))(
             input, &mut ctx,
         );
+    }
+
+    /// The rows of a call skipped by `ctx.validity` are not evaluated by a kernel with the
+    /// `SkipInactiveRows` policy, see `PartialEvalPolicy`.
+    #[test]
+    fn test_try_vectorize_with_builder_3_arg_skips_inactive_rows() {
+        let kernel = try_vectorize_with_builder_3_arg_with_policy::<
+            Int64Type,
+            Int64Type,
+            Int64Type,
+            Int64Type,
+            &str,
+        >(
+            PartialEvalPolicy::SkipInactiveRows,
+            |a, b, c, builder, _| {
+                builder.push(a + b + c);
+                if a == 2 { Err("failed") } else { Ok(()) }
+            },
+        );
+        let func_ctx = FunctionContext::default();
+        let mut ctx = eval_context(&func_ctx, Bitmap::from_iter([true, false, true]));
+        let output = kernel(
+            Value::Column(vec![1, 2, 3].into()),
+            Value::Scalar(10),
+            Value::Column(vec![100, 200, 300].into()),
+            &mut ctx,
+        );
+        assert_eq!(output, Value::Column(vec![111, 0, 313].into()));
+        assert_eq!(ctx.errors, None);
     }
 }
