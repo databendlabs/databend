@@ -32,6 +32,7 @@ use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::mutation::BlockIndex;
+use crate::operations::mutation::DeletedSegmentInfo;
 use crate::operations::mutation::SegmentIndex;
 
 /// Compact segment part information.
@@ -39,6 +40,9 @@ use crate::operations::mutation::SegmentIndex;
 pub struct CompactLazyPartInfo {
     pub segment_indices: Vec<SegmentIndex>,
     pub compact_segments: Vec<Arc<CompactSegmentInfo>>,
+    /// A segment the TTL drops as a whole: `compact_segments` is empty, no task is built.
+    #[serde(default)]
+    pub deleted_segment: Option<DeletedSegmentInfo>,
 }
 
 #[typetag::serde(name = "compact_lazy")]
@@ -64,23 +68,12 @@ impl PartInfo for CompactLazyPartInfo {
     }
 }
 
-impl CompactLazyPartInfo {
-    pub fn create(
-        segment_indices: Vec<SegmentIndex>,
-        compact_segments: Vec<Arc<CompactSegmentInfo>>,
-    ) -> PartInfoPtr {
-        Arc::new(Box::new(CompactLazyPartInfo {
-            segment_indices,
-            compact_segments,
-        }))
-    }
-}
-
 /// Compact block part information.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub enum CompactBlockPartInfo {
     CompactExtraInfo(CompactExtraInfo),
     CompactTaskInfo(CompactTaskInfo),
+    DeletedSegment(DeletedSegmentInfo),
 }
 
 #[typetag::serde(name = "compact_part_info")]
@@ -99,6 +92,11 @@ impl PartInfo for CompactBlockPartInfo {
         match self {
             Self::CompactExtraInfo(extra) => extra.hash(),
             Self::CompactTaskInfo(task) => task.hash(),
+            Self::DeletedSegment(segment) => {
+                let mut s = DefaultHasher::new();
+                segment.index.hash(&mut s);
+                s.finish()
+            }
         }
     }
 }
@@ -152,6 +150,9 @@ pub struct CompactTaskInfo {
     pub blocks: Vec<Arc<BlockMeta>>,
     pub index: BlockMetaIndex,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
+    /// The rewrite removes the rows that expired by the TTL.
+    #[serde(default)]
+    pub ttl_filter: bool,
 }
 
 impl CompactTaskInfo {
@@ -159,11 +160,13 @@ impl CompactTaskInfo {
         blocks: Vec<Arc<BlockMeta>>,
         index: BlockMetaIndex,
         virtual_column_layout: Option<VirtualColumnLayout>,
+        ttl_filter: bool,
     ) -> Self {
         CompactTaskInfo {
             blocks,
             index,
             virtual_column_layout,
+            ttl_filter,
         }
     }
 

@@ -1502,6 +1502,7 @@ mod tests {
             kind: ReclusterTaskKind::MergeBlocks,
             overlap_depth: blocks.len(),
             virtual_column_layout: None,
+            ttl_filter: false,
             inverted_index_sources: blocks
                 .iter()
                 .map(|(_, block)| block.inverted_index_metas.clone().unwrap_or_default())

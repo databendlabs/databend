@@ -179,7 +179,11 @@ pub struct TableMutationAggregator {
     top_n: BlockTopN,
     logical_updated_rows: u64,
     logical_deleted_rows: u64,
+    /// A COMPACT or RECLUSTER that applies the TTL.
+    ttl_deletes: bool,
     write_segment_ctx: WriteSegmentCtx,
+    /// The locations of the blocks compaction rewrote and removed expired rows from.
+    ttl_filtered_blocks: HashSet<String>,
 
     processed_log_entries: usize,
 }
@@ -195,6 +199,16 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
         self.logical_updated_rows += mutation_logs.logical_updated_rows;
         self.logical_deleted_rows += mutation_logs.logical_deleted_rows;
         self.processed_log_entries += mutation_logs.entries.len();
+        if matches!(self.write_segment_ctx.kind, MutationKind::Compact)
+            && mutation_logs.logical_deleted_rows > 0
+        {
+            for entry in &mutation_logs.entries {
+                if let MutationLogEntry::ReplacedBlock { block_meta, .. } = entry {
+                    self.ttl_filtered_blocks
+                        .insert(block_meta.block_meta.location.0.clone());
+                }
+            }
+        }
         for entry in mutation_logs.entries {
             self.accumulate_log_entry(entry)?;
         }
@@ -271,12 +285,13 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
             }
             _ => self.apply_mutation(&mut new_segment_locs).await?,
         };
+        let logical_deleted_rows = self.deleted_rows(&conflict_resolve_context)?;
         let meta = CommitMeta::new(
             conflict_resolve_context,
             new_segment_locs,
             self.table_id,
             self.logical_updated_rows,
-            self.logical_deleted_rows,
+            logical_deleted_rows,
             std::mem::take(&mut self.hll),
             std::mem::take(&mut self.top_n),
         );
@@ -341,7 +356,9 @@ impl TableMutationAggregator {
             top_n: HashMap::new(),
             logical_updated_rows: 0,
             logical_deleted_rows: 0,
+            ttl_deletes: false,
             write_segment_ctx,
+            ttl_filtered_blocks: HashSet::new(),
             processed_log_entries: 0,
             table_id: table.get_id(),
         }
@@ -354,6 +371,16 @@ impl TableMutationAggregator {
     ) -> Self {
         self.retained_blocks = blocks;
         self.retained_virtual_schemas = virtual_schemas;
+        self
+    }
+
+    /// Whether the statement applies the table TTL.
+    pub fn with_ttl(mut self, ttl: bool) -> Self {
+        self.ttl_deletes = ttl
+            && matches!(
+                self.write_segment_ctx.kind,
+                MutationKind::Compact | MutationKind::Recluster
+            );
         self
     }
 
@@ -564,8 +591,14 @@ impl TableMutationAggregator {
                     // SegmentStatistics encoding and Zstd compression are CPU-heavy. Perform them
                     // in the bounded worker pool rather than serially before the first write.
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
-                    ctx.write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
-                        .await
+                    ctx.write_segment(
+                        new_blocks,
+                        stats,
+                        force_all_blocks_perfect,
+                        0,
+                        virtual_inputs,
+                    )
+                    .await
                 });
             }
         }
@@ -673,6 +706,52 @@ impl TableMutationAggregator {
         ))
     }
 
+    /// The rows the mutation deleted. With the TTL, a COMPACT or RECLUSTER counts the
+    /// rows it replaced and did not write, so rows lost by a bug count as expired;
+    /// writing more rows than it replaced fails.
+    fn deleted_rows(&self, context: &ConflictResolveContext) -> Result<u64> {
+        let ConflictResolveContext::ModifiedSegmentExistsInLatest(changes) = context else {
+            return Ok(self.logical_deleted_rows);
+        };
+        if !self.ttl_deletes {
+            return Ok(self.logical_deleted_rows);
+        }
+        let replaced = changes.removed_statistics.row_count;
+        let written = changes.merged_statistics.row_count;
+        replaced.checked_sub(written).ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "{} replaced {replaced} rows with {written} rows",
+                self.write_segment_ctx.kind
+            ))
+        })
+    }
+
+    /// The blocks of a compacted segment that removing expired rows left too small:
+    /// they stay imperfect, so compaction merges them.
+    fn ttl_small_blocks(&self, segment_mutation: &BlockMutations) -> u64 {
+        if self.ttl_filtered_blocks.is_empty() {
+            return 0;
+        }
+        let thresholds = &self.write_segment_ctx.thresholds;
+        segment_mutation
+            .replaced_blocks
+            .iter()
+            .filter(|(_, block)| {
+                let meta = &block.block_meta;
+                self.ttl_filtered_blocks.contains(&meta.location.0)
+                    && meta
+                        .cluster_stats
+                        .as_ref()
+                        .is_none_or(|stats| stats.level == 0)
+                    && thresholds.check_too_small(
+                        meta.row_count as usize,
+                        meta.block_size as usize,
+                        meta.file_size as usize,
+                    )
+            })
+            .count() as u64
+    }
+
     async fn partial_apply_mutation(
         &mut self,
         segment_indices: Vec<usize>,
@@ -682,6 +761,7 @@ impl TableMutationAggregator {
             let segment_mutation = self.mutations.remove(&index).unwrap();
             let location = self.base_segments.get(index).cloned();
             let write_segment_ctx = self.write_segment_ctx.clone();
+            let ttl_small_blocks = self.ttl_small_blocks(&segment_mutation);
 
             tasks.push(async move {
                 let mut force_all_blocks_perfect = false;
@@ -798,7 +878,13 @@ impl TableMutationAggregator {
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
+                        .write_segment(
+                            new_blocks,
+                            stats,
+                            force_all_blocks_perfect,
+                            0,
+                            virtual_inputs,
+                        )
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -817,6 +903,14 @@ impl TableMutationAggregator {
                         )));
                     }
                     assert!(segment_mutation.deleted_blocks.is_empty());
+                    // The TTL dropped every block of the group: nothing replaces it.
+                    if segment_mutation.replaced_blocks.is_empty() {
+                        return Ok(SegmentLite {
+                            index,
+                            new_segment_info: None,
+                            origin_summary: None,
+                        });
+                    }
                     // There are more than 1 blocks, means that the blocks can no longer be compacted.
                     // They can be marked as perfect blocks.
                     force_all_blocks_perfect = segment_mutation.replaced_blocks.len() > 1;
@@ -836,7 +930,13 @@ impl TableMutationAggregator {
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
+                        .write_segment(
+                            new_blocks,
+                            stats,
+                            force_all_blocks_perfect,
+                            ttl_small_blocks,
+                            virtual_inputs,
+                        )
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -1028,6 +1128,7 @@ impl WriteSegmentCtx {
         mut blocks: Vec<Arc<BlockMeta>>,
         stats: Option<Vec<u8>>,
         force_all_blocks_perfect: bool,
+        ttl_small_blocks: u64,
         mut virtual_inputs: Vec<VirtualBlockInput>,
     ) -> Result<(Location, Statistics)> {
         let location = self
@@ -1043,13 +1144,14 @@ impl WriteSegmentCtx {
         }
         new_summary.virtual_segment_schema = virtual_schema;
         if force_all_blocks_perfect {
-            // To fix issue #13217.
-            if new_summary.block_count > new_summary.perfect_block_count {
+            // To fix issue #13217. The blocks the TTL left too small stay imperfect.
+            let perfect_block_count = new_summary.block_count - ttl_small_blocks;
+            if perfect_block_count > new_summary.perfect_block_count {
                 warn!(
                     "{}: generate new segment: {}, perfect_block_count: {}, block_count: {}",
                     self.kind, location, new_summary.perfect_block_count, new_summary.block_count,
                 );
-                new_summary.perfect_block_count = new_summary.block_count;
+                new_summary.perfect_block_count = perfect_block_count;
             }
         }
         if new_summary.cluster_stats.is_none()

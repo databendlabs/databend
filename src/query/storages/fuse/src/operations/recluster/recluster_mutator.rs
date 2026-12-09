@@ -36,6 +36,7 @@ use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_sql::parse_cluster_keys;
 use databend_common_storage::ColumnNodes;
+use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Location;
@@ -61,6 +62,7 @@ use crate::io::FuseCaches;
 use crate::io::SegmentStatsReader;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
+use crate::operations::TtlDrop;
 use crate::operations::common::BlockMetaIndex as BlockIndex;
 use crate::operations::recluster::CandidateScore;
 use crate::operations::recluster::ReclusterBlock;
@@ -279,6 +281,9 @@ pub struct ReclusterFinalCarry {
     // data is mixed with older clustered blocks. Blocks written by this pass are not
     // in the set, which ends it.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
+    // Rounds only drop the segments that expired as a whole: a vector FINAL with
+    // nothing to rewrite (`VectorFinalPlan::Skip`).
+    pub(crate) ttl_only: bool,
 }
 
 impl ReclusterFinalCarry {
@@ -289,11 +294,19 @@ impl ReclusterFinalCarry {
         self.vector_full_pass = Some(Arc::new(blocks));
     }
 
-    /// Forgets the scan state, keeping a started vector full pass.
+    /// Rescan the table with rounds that only drop the segments that expired.
+    pub fn start_ttl_only(&mut self) {
+        self.reset();
+        self.ttl_only = true;
+    }
+
+    /// Forgets the scan state, keeping a started vector full pass or TTL-only rounds.
     pub fn reset(&mut self) {
         let vector_full_pass = self.vector_full_pass.take();
+        let ttl_only = self.ttl_only;
         *self = Self::default();
         self.vector_full_pass = vector_full_pass;
+        self.ttl_only = ttl_only;
     }
 
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.
@@ -324,6 +337,8 @@ pub struct ReclusterMutator {
     virtual_column_layout_policy: VirtualColumnLayoutPolicy,
     /// Completes the summaries of the removed segments from their blocks.
     column_defaults: Arc<ColumnDefaults>,
+    /// Drop what the table TTL proves expired.
+    pub(crate) ttl: Option<Arc<TtlDrop>>,
 }
 
 /// Caps the selected block bytes of one recluster task.
@@ -449,6 +464,7 @@ impl ReclusterMutator {
             strategy,
             virtual_column_layout_policy: table.virtual_column_layout_policy(),
             column_defaults,
+            ttl: None,
         })
     }
 
@@ -457,6 +473,24 @@ impl ReclusterMutator {
     pub fn with_vector_full_pass(mut self, blocks: Option<Arc<HashSet<String>>>) -> Self {
         self.properties.vector_full_pass = blocks;
         self
+    }
+
+    /// Apply the table TTL to the candidates and tasks of the round.
+    pub fn with_ttl(mut self, ttl: Option<Arc<TtlDrop>>) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    fn block_expired(&self, block: &BlockMeta) -> bool {
+        self.ttl
+            .as_ref()
+            .is_some_and(|ttl| ttl.block_expired(block))
+    }
+
+    fn block_has_expired_rows(&self, block: &BlockMeta) -> bool {
+        self.ttl
+            .as_ref()
+            .is_some_and(|ttl| ttl.block_has_expired_rows(block))
     }
 
     /// Build a recluster mutator directly for tests.
@@ -500,6 +534,7 @@ impl ReclusterMutator {
             strategy,
             virtual_column_layout_policy: Default::default(),
             column_defaults: Default::default(),
+            ttl: None,
         }
     }
 
@@ -534,8 +569,14 @@ impl ReclusterMutator {
             .await?;
         let mut blocks = Vec::with_capacity(total_block_count);
         for segment_blocks in &blocks_by_segment {
-            blocks.extend(segment_blocks.iter());
+            // Expired blocks form no candidate; they go when their segment is replaced.
+            blocks.extend(
+                segment_blocks
+                    .iter()
+                    .filter(|block| !self.block_expired(&block.meta)),
+            );
         }
+        let live_block_count = blocks.len();
 
         let mut candidate_window = ReclusterCandidateWindow {
             segments: window_segments,
@@ -586,8 +627,8 @@ impl ReclusterMutator {
             };
             let selected_segment_count = window_segment_infos.len();
             let target_segment_count =
-                total_block_count.div_ceil(self.properties.block_thresholds.block_per_segment);
-            let compactable_repack = total_block_count > 0
+                live_block_count.div_ceil(self.properties.block_thresholds.block_per_segment);
+            let compactable_repack = live_block_count > 0
                 && selected_segment_count > 1
                 && target_segment_count < selected_segment_count;
             let unordered_repack = self.properties.mode == ReclusterMode::Conservative
@@ -1216,6 +1257,10 @@ impl ReclusterMutator {
                     );
                 }
                 let virtual_column_layout = planner.build();
+                // Rewriting the blocks removes their expired rows at no extra cost.
+                let ttl_filter = block_metas
+                    .iter()
+                    .any(|(_, block)| self.block_has_expired_rows(block));
                 tasks.push(ReclusterTask {
                     parts,
                     stats,
@@ -1227,6 +1272,7 @@ impl ReclusterMutator {
                     kind: candidate.kind,
                     overlap_depth: candidate.score.max_depth,
                     virtual_column_layout,
+                    ttl_filter,
                     inverted_index_sources: match self
                         .ctx
                         .get_settings()
@@ -1268,9 +1314,16 @@ impl ReclusterMutator {
         let mut virtual_schemas = Vec::new();
         let mut retained = Vec::new();
         for (segment_idx, segment) in removed_segment_infos {
-            let indices = (0..segment.blocks.len())
-                .filter(|block_idx| !selected_block_keys.contains(&(segment_idx, *block_idx)))
-                .collect::<Vec<_>>();
+            let mut indices = Vec::with_capacity(segment.blocks.len());
+            for (block_idx, block) in segment.blocks.iter().enumerate() {
+                if selected_block_keys.contains(&(segment_idx, block_idx)) {
+                    continue;
+                }
+                // The segment is replaced: its expired blocks go away with it.
+                if !self.block_expired(block) {
+                    indices.push(block_idx);
+                }
+            }
             if indices.is_empty() {
                 continue;
             }
@@ -1303,6 +1356,41 @@ impl ReclusterMutator {
             removed_segment_indexes,
             removed_segment_summary,
         }))
+    }
+
+    /// Drop `expired`, the segments that expired as a whole, within the claim capacity
+    /// the selected tasks leave.
+    pub fn drop_expired_segments(
+        &self,
+        parts: &mut ReclusterParts,
+        expired: Vec<(SegmentLocation, Arc<CompactSegmentInfo>)>,
+    ) {
+        let capacity =
+            MAX_SEGMENT_LOCATIONS_PER_CLAIM.saturating_sub(parts.removed_segment_indexes.len());
+        if expired.is_empty() || capacity == 0 {
+            return;
+        }
+        let removed = parts
+            .removed_segment_indexes
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        let cluster_key_info = Some(&self.properties.cluster_key_info);
+        for (location, info) in expired
+            .into_iter()
+            .filter(|(location, _)| !removed.contains(&location.segment_idx))
+            .take(capacity)
+        {
+            parts.removed_segment_indexes.push(location.segment_idx);
+            merge_statistics_mut(
+                &mut parts.removed_segment_summary,
+                &info.summary,
+                cluster_key_info,
+            );
+        }
+        parts
+            .removed_segment_indexes
+            .sort_unstable_by(|a, b| b.cmp(a));
     }
 
     // Capture group selection time in tracing without duplicating strategy summaries.

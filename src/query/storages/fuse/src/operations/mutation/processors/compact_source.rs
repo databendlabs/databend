@@ -19,6 +19,7 @@ use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::gen_mutation_stream_meta;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_metrics::storage::*;
@@ -35,6 +36,7 @@ use crate::operations::CompactBlockPartInfo;
 use crate::operations::CompactSourceMeta;
 use crate::operations::SerializeBlock;
 use crate::operations::SerializeDataMeta;
+use crate::operations::TtlRowFilter;
 
 pub struct CompactSource {
     ctx: Arc<dyn TableContext>,
@@ -110,10 +112,17 @@ impl PrefetchAsyncSource for CompactSource {
                     metas: task.blocks.clone(),
                     index: task.index.clone(),
                     virtual_column_layout: task.virtual_column_layout.clone(),
+                    ttl_filter: task.ttl_filter,
                 })
             }
             CompactBlockPartInfo::CompactExtraInfo(extra) => {
                 Box::new(CompactSourceMeta::Extras(extra.clone()))
+            }
+            // Passed through `CompactTransform` to the serializer, as DELETE does.
+            CompactBlockPartInfo::DeletedSegment(segment) => {
+                return Ok(Some(DataBlock::empty_with_meta(Box::new(
+                    SerializeDataMeta::DeletedSegment(segment.clone()),
+                ))));
             }
         };
         Ok(Some(DataBlock::empty_with_meta(meta)))
@@ -125,6 +134,7 @@ pub struct CompactTransform {
     block_reader: Arc<BlockReader>,
     storage_format: FuseStorageFormat,
     stream_ctx: Option<StreamContext>,
+    ttl: Option<TtlRowFilter>,
 }
 
 impl CompactTransform {
@@ -133,12 +143,14 @@ impl CompactTransform {
         block_reader: Arc<BlockReader>,
         storage_format: FuseStorageFormat,
         stream_ctx: Option<StreamContext>,
+        ttl: Option<TtlRowFilter>,
     ) -> Self {
         Self {
             scan_progress: ctx.get_scan_progress(),
             block_reader,
             storage_format,
             stream_ctx,
+            ttl,
         }
     }
 }
@@ -155,6 +167,7 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                 metas,
                 index,
                 virtual_column_layout,
+                ttl_filter,
             } => {
                 let blocks = read_res
                     .into_iter()
@@ -180,14 +193,29 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                     .collect::<Result<Vec<_>>>()?;
 
                 // concat blocks.
-                let block = DataBlock::concat(&blocks)?;
+                let mut block = DataBlock::concat(&blocks)?;
+                let mut ttl_deleted_rows = 0;
+                if ttl_filter {
+                    let ttl = self.ttl.as_mut().ok_or_else(|| {
+                        ErrorCode::Internal("compact task filters expired rows without a TTL")
+                    })?;
+                    let rows = block.num_rows();
+                    block = ttl.filter(block)?;
+                    // Marks the block shrunk for the aggregator.
+                    ttl_deleted_rows = (rows - block.num_rows()) as u64;
+                    // Statistics do not prove every expiry (TIMESTAMP_TZ, an added column's
+                    // default), so every row may go: the task then writes nothing.
+                    if block.is_empty() {
+                        return Ok(vec![]);
+                    }
+                }
 
                 let meta = Box::new(SerializeDataMeta::SerializeBlock(
                     SerializeBlock::create_with_virtual_layout(
                         index,
                         ClusterStatsGenType::Generally,
                         0,
-                        0,
+                        ttl_deleted_rows,
                         virtual_column_layout,
                     ),
                 ));

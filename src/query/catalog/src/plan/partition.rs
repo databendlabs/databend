@@ -674,6 +674,9 @@ pub struct ReclusterTask {
     #[serde(default)]
     pub overlap_depth: usize,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
+    /// The rewrite removes the rows that expired by the TTL.
+    #[serde(default)]
+    pub ttl_filter: bool,
     /// Index metadata in original input-block order; absent when reuse is disabled.
     #[serde(default)]
     pub inverted_index_sources: Vec<Vec<BlockIndexMeta>>,
@@ -704,7 +707,10 @@ pub struct ReclusterParts {
 
 impl ReclusterParts {
     pub fn is_empty(&self) -> bool {
-        self.tasks.is_empty() && self.remained_blocks.is_empty()
+        // A round may only drop segments that expired as a whole.
+        self.tasks.is_empty()
+            && self.remained_blocks.is_empty()
+            && self.removed_segment_indexes.is_empty()
     }
 }
 

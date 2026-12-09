@@ -25,6 +25,7 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::ReclusterTask;
 use databend_common_catalog::plan::ReclusterTaskKind;
 use databend_common_catalog::table::Table;
@@ -67,7 +68,9 @@ use databend_common_storages_fuse::operations::ReclusterTaskBudget;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
+use databend_common_storages_fuse::operations::TtlRowFilter;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -96,6 +99,9 @@ pub struct Recluster {
     pub task_batches: Option<Vec<Vec<usize>>>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// The TTL predicate of the tasks marked `ttl_filter`.
+    #[serde(default)]
+    pub ttl: Option<Filters>,
 }
 
 #[typetag::serde]
@@ -119,6 +125,7 @@ impl IPhysicalPlan for Recluster {
             task_batches: self.task_batches.clone(),
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            ttl: self.ttl.clone(),
         })
     }
 
@@ -295,6 +302,26 @@ impl Recluster {
                 .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))));
         let block_thresholds = table.get_block_thresholds();
         let schema = table.schema_with_stream();
+        // Expired rows are removed before any layout, which sizes its output by the rows
+        // it receives.
+        let ttl_filter = match (task.ttl_filter, &self.ttl) {
+            (false, _) => None,
+            (true, Some(filters)) => Some(TtlRowFilter::try_create(
+                builder.ctx.get_function_context()?,
+                filters,
+                &schema,
+            )?),
+            (true, None) => {
+                return Err(ErrorCode::Internal(
+                    "recluster task filters expired rows without a TTL",
+                ));
+            }
+        };
+        let add_ttl_filter = |pipeline: &mut Pipeline| {
+            if let Some(filter) = &ttl_filter {
+                pipeline.add_transformer(|| TransformTtlFilter::new(filter.clone()));
+            }
+        };
         let mut cluster_stats_gen = table.get_cluster_stats_gen(
             builder.ctx.clone(),
             task.level + 1,
@@ -389,8 +416,11 @@ impl Recluster {
             );
         }
 
+        // Index merge maps output rows to input rows one to one: a task that removes
+        // expired rows rebuilds its indexes.
         let index_merge = match multiway_merge {
-            true if settings.get_enable_recluster_inverted_index_merge()?
+            true if !task.ttl_filter
+                && settings.get_enable_recluster_inverted_index_merge()?
                 && !table.schema().fields().iter().any(|field| {
                     matches!(field.data_type(), TableDataType::AggregateState { .. })
                 }) =>
@@ -414,6 +444,8 @@ impl Recluster {
                 index_merge.is_some(),
                 max_threads,
             )?;
+            // The merged rows stay ordered without the removed ones.
+            add_ttl_filter(&mut builder.main_pipeline);
         } else {
             builder.ctx.set_partitions(plan.parts.clone())?;
 
@@ -440,6 +472,7 @@ impl Recluster {
                     .main_pipeline
                     .add_transformer(|| TransformAddStreamColumns::new(stream_ctx.clone()));
             }
+            add_ttl_filter(&mut builder.main_pipeline);
 
             if blockwise_sort {
                 // Compact across read streams before sorting each output block.
@@ -607,6 +640,7 @@ impl Recluster {
         let exchange = HilbertRangeExchange::create(
             dimension_offsets,
             task.total_rows,
+            rows_per_block,
             worker_count,
             num_collectors,
         );
@@ -815,6 +849,8 @@ fn recluster_sorted_outputs(
 #[cfg(test)]
 mod tests {
     use databend_common_catalog::plan::ReclusterInfoSideCar;
+    use databend_common_expression::RemoteExpr;
+    use databend_common_expression::Scalar;
     use databend_common_expression::ScalarRef;
     use databend_common_sql::executor::physical_plans::FragmentKind;
     use databend_common_storage::ColumnNodes;
@@ -956,18 +992,33 @@ mod tests {
                         kind: ReclusterTaskKind::MergeBlocks,
                         overlap_depth: blocks.len(),
                         virtual_column_layout: None,
+                        ttl_filter: false,
                         inverted_index_sources: vec![],
                     }
                 })
                 .collect::<Vec<_>>();
             let task_count = tasks.len();
             let table_meta_timestamps = TestFixture::default_table_meta_timestamps();
+            // Workers need the TTL predicate for the tasks that remove expired rows.
+            let ttl = Filters {
+                filter: RemoteExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Boolean(false),
+                    data_type: DataType::Boolean,
+                },
+                inverted_filter: RemoteExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Boolean(true),
+                    data_type: DataType::Boolean,
+                },
+            };
             let source = Recluster {
                 meta: PhysicalPlanMeta::new("Recluster"),
                 tasks,
                 task_batches: Some(vec![(0..task_count).rev().collect()]),
                 table_info: table.get_table_info().clone(),
                 table_meta_timestamps,
+                ttl: Some(ttl),
             };
 
             // Placement already checked the coordinator's input bound. A smaller
@@ -1056,6 +1107,7 @@ mod tests {
             assert_eq!(executor, local_id);
             assert_eq!(worker.tasks.len(), task_count);
             assert_eq!(worker.task_batches, Some(vec![(0..task_count).collect()]));
+            assert_eq!(worker.ttl, source.ttl);
             for (task, original) in worker.tasks.iter().zip(source.tasks.iter().rev()) {
                 assert_eq!(
                     FuseBlockPartInfo::from_part(&task.parts.partitions[0])?.location,

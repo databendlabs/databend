@@ -1,0 +1,179 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::ops::Not;
+
+use databend_common_catalog::plan::Filters;
+use databend_common_exception::Result;
+use databend_common_expression::DataBlock;
+use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
+use databend_common_expression::TableSchema;
+use databend_common_expression::TableSchemaRef;
+use databend_common_expression::filter::FilterExecutor;
+use databend_common_expression::types::Bitmap;
+use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_pipeline_transforms::processors::Transform;
+use databend_storages_common_index::RangeIndex;
+use databend_storages_common_pruner::RangeIndexInput;
+use databend_storages_common_pruner::RangePruner;
+use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::CompactSegmentInfo;
+use databend_storages_common_table_meta::meta::Statistics;
+use databend_storages_common_table_meta::meta::StatisticsOfColumns;
+
+/// What COMPACT and RECLUSTER delete by the table TTL, decided from statistics: the
+/// blocks and segments proven expired, and the expired rows of the blocks they rewrite
+/// anyway. Unexpired, NULL and unknown TTL values are kept.
+#[derive(Clone)]
+pub struct TtlDrop {
+    /// Built on NOT(predicate): a range that cannot keep a row has expired.
+    expired: RangeIndex,
+    /// Built on the predicate: a range it may select may hold expired rows.
+    has_expired: RangeIndex,
+}
+
+impl TtlDrop {
+    pub fn try_create(
+        func_ctx: FunctionContext,
+        filters: &Filters,
+        schema: TableSchemaRef,
+    ) -> Result<Self> {
+        let index = |expr: &databend_common_expression::RemoteExpr<String>| {
+            RangeIndex::try_create(
+                func_ctx.clone(),
+                &expr.as_expr(&BUILTIN_FUNCTIONS),
+                schema.clone(),
+                StatisticsOfColumns::default(),
+            )
+        };
+        Ok(Self {
+            expired: index(&filters.inverted_filter)?,
+            has_expired: index(&filters.filter)?,
+        })
+    }
+
+    /// Whether every row of `segment` expired. Its blocks must prove it too: a summary
+    /// written before #21267 can leave out blocks (#21305).
+    pub fn segment_expired(&self, segment: &CompactSegmentInfo) -> Result<bool> {
+        if self
+            .expired
+            .should_keep(&Self::summary_input(&segment.summary), None)
+        {
+            return Ok(false);
+        }
+        Ok(segment
+            .block_metas()?
+            .iter()
+            .all(|block| self.block_expired(block)))
+    }
+
+    pub fn block_expired(&self, block: &BlockMeta) -> bool {
+        !self
+            .expired
+            .should_keep(&RangeIndexInput::from_block_meta(block, None, None), None)
+    }
+
+    /// Whether rewriting `block` may remove expired rows.
+    pub fn block_has_expired_rows(&self, block: &BlockMeta) -> bool {
+        self.has_expired
+            .should_keep(&RangeIndexInput::from_block_meta(block, None, None), None)
+    }
+
+    fn summary_input(summary: &Statistics) -> RangeIndexInput<'_> {
+        RangeIndexInput::new(
+            &summary.col_stats,
+            summary.row_count,
+            summary.spatial_stats.as_ref(),
+        )
+    }
+}
+
+/// Removes expired rows from the blocks maintenance rewrites.
+pub struct TtlRowFilter {
+    func_ctx: FunctionContext,
+    /// The TTL predicate over the columns of the rewritten blocks.
+    expired: Expr,
+    executor: FilterExecutor,
+}
+
+/// Each copy gets its own executor, whose selection buffers are per processor.
+impl Clone for TtlRowFilter {
+    fn clone(&self) -> Self {
+        Self::new(self.func_ctx.clone(), self.expired.clone())
+    }
+}
+
+impl TtlRowFilter {
+    /// `schema` describes the blocks to filter; columns after its fields are ignored.
+    pub fn try_create(
+        func_ctx: FunctionContext,
+        filters: &Filters,
+        schema: &TableSchema,
+    ) -> Result<Self> {
+        let expired = filters
+            .filter
+            .as_expr(&BUILTIN_FUNCTIONS)
+            .project_column_ref(|name| schema.index_of(name))?;
+        Ok(Self::new(func_ctx, expired))
+    }
+
+    fn new(func_ctx: FunctionContext, expired: Expr) -> Self {
+        // The selection buffers grow to the first block.
+        let executor = FilterExecutor::new(
+            expired.clone(),
+            func_ctx.clone(),
+            0,
+            None,
+            &BUILTIN_FUNCTIONS,
+            false,
+        );
+        Self {
+            func_ctx,
+            expired,
+            executor,
+        }
+    }
+
+    /// The block without the rows the predicate selects, so a NULL TTL value is kept.
+    pub fn filter(&mut self, block: DataBlock) -> Result<DataBlock> {
+        if block.is_empty() {
+            return Ok(block);
+        }
+        let expired: Bitmap = self.executor.select_to_bitmap(&block)?.into();
+        if expired.null_count() == expired.len() {
+            return Ok(block);
+        }
+        block.filter_with_bitmap(&expired.not())
+    }
+}
+
+/// Removes the expired rows of the blocks a RECLUSTER task rewrites.
+pub struct TransformTtlFilter {
+    filter: TtlRowFilter,
+}
+
+impl TransformTtlFilter {
+    pub fn new(filter: TtlRowFilter) -> Self {
+        Self { filter }
+    }
+}
+
+impl Transform for TransformTtlFilter {
+    const NAME: &'static str = "TransformTtlFilter";
+
+    fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
+        self.filter.filter(block)
+    }
+}

@@ -136,7 +136,9 @@ pub struct CommitSink<F: SnapshotGenerator> {
     // Recluster may rewrite disjoint segment sets concurrently. Serialize only the final
     // refresh, sequence validation, and metadata CAS.
     acquire_commit_lock: bool,
+    /// The TTL the deleted rows expired by, revalidated on refresh when rows are deleted.
     expected_ttl: Option<String>,
+    deleted_rows: u64,
 }
 
 #[derive(Debug)]
@@ -201,6 +203,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
             pending_noop_commit: false,
             acquire_commit_lock,
             expected_ttl,
+            deleted_rows: 0,
         })))
     }
 
@@ -335,6 +338,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
             .set_conflict_resolve_context(conflict_resolve_context);
         self.snapshot_gen
             .set_logical_change_delta(logical_updated_rows, logical_deleted_rows);
+        self.deleted_rows = logical_deleted_rows;
 
         self.state = State::FillDefault;
 
@@ -849,6 +853,26 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             "Mutation committed successfully, targets: {:?}",
                             target_descriptions
                         );
+                        if let Some(ttl) = &self.expected_ttl
+                            && self.deleted_rows > 0
+                        {
+                            let operation = self
+                                .snapshot_gen
+                                .as_any()
+                                .downcast_ref::<MutationGenerator>()
+                                .map(|generator| {
+                                    generator.mutation_kind.to_string().to_ascii_lowercase()
+                                })
+                                .unwrap_or_default();
+                            info!(
+                                event = "mutation.ttl_deleted",
+                                operation = operation.as_str(),
+                                table_id = self.table.get_id(),
+                                deleted_rows = self.deleted_rows,
+                                ttl = ttl.as_str();
+                                "Mutation deleted rows expired by TTL"
+                            );
+                        }
                         self.state = State::Finish;
                     }
                     Err(e) if self.is_error_recoverable(&e) => {
@@ -906,12 +930,14 @@ where F: SnapshotGenerator + Send + Sync + 'static
             }
             State::RefreshTable => {
                 self.table = self.table.refresh(self.ctx.as_ref()).await?;
-                if let Some(expected) = &self.expected_ttl {
-                    if self.table.get_table_info().meta.ttl.as_deref() != Some(expected.as_str()) {
-                        return Err(ErrorCode::SemanticError(
-                            "TTL definition changed; retry MATERIALIZE TTL",
-                        ));
-                    }
+                // Only the deleted rows depend on the TTL definition.
+                if let Some(expected) = &self.expected_ttl
+                    && self.deleted_rows > 0
+                    && self.table.get_table_info().meta.ttl.as_deref() != Some(expected.as_str())
+                {
+                    return Err(ErrorCode::SemanticError(
+                        "TTL definition changed; retry the statement",
+                    ));
                 }
                 let fuse_table = FuseTable::try_from_table(self.table.as_ref())?.to_owned();
                 let previous = fuse_table

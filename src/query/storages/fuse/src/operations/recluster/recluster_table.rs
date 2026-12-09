@@ -46,6 +46,7 @@ use crate::FuseTable;
 use crate::SegmentLocation;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
+use crate::operations::TtlDrop;
 use crate::operations::recluster::CandidateScore;
 use crate::operations::recluster::ReclusterCandidateWindow;
 use crate::operations::recluster::ReclusterFinalCarry;
@@ -221,7 +222,8 @@ pub enum VectorFinalPlan {
     FullPass,
     /// Rewrite nothing: the rows not mixed yet are fewer than
     /// `VECTOR_FULL_PASS_NEW_DATA_PERCENT` of all rows. They keep their level, so they
-    /// add up across statements until they reach the threshold.
+    /// add up across statements until they reach the threshold. With a TTL, the
+    /// segments that expired as a whole are still dropped.
     Skip,
 }
 
@@ -306,6 +308,7 @@ impl FuseTable {
         mode: ReclusterMode,
         carry: &mut ReclusterFinalCarry,
         claimed_segments: &HashSet<String>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Option<(ReclusterParts, Arc<TableSnapshot>)>> {
         let start = Instant::now();
 
@@ -330,7 +333,8 @@ impl FuseTable {
 
         let mutator = Arc::new(
             ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
-                .with_vector_full_pass(carry.vector_full_pass.clone()),
+                .with_vector_full_pass(carry.vector_full_pass.clone())
+                .with_ttl(ttl),
         );
 
         // Carry is tied to the current cluster key because cached block metas
@@ -460,6 +464,8 @@ impl FuseTable {
             let mut pending_windows = valid_carry;
             // Tracks whether LIMIT has consumed a non-pruned scan range.
             let mut scan_had_compact_segments = false;
+            // Scanned segments that expired as a whole: they form no task.
+            let mut expired_segments = Vec::new();
 
             if !scan_locations.is_empty() {
                 let scan_segments = scan_locations.len();
@@ -481,13 +487,31 @@ impl FuseTable {
                         *max_concurrency,
                     )
                 };
-                let probe_segments = Self::segment_pruning(
+                let mut probe_segments = Self::segment_pruning(
                     pruning_ctx,
                     segment_pruner,
                     max_concurrency,
                     scan_locations,
                 )
                 .await?;
+                if let Some(ttl) = &mutator.ttl {
+                    // Split before selecting candidates: a partly expired segment stays one.
+                    let mut unexpired = Vec::with_capacity(probe_segments.len());
+                    for segment in probe_segments {
+                        if ttl.segment_expired(&segment.1)? {
+                            expired_segments.push(segment);
+                        } else {
+                            unexpired.push(segment);
+                        }
+                    }
+                    probe_segments = unexpired;
+                }
+                if carry.ttl_only {
+                    // TTL-only rounds select no task; LIMIT still stops after this range.
+                    scan_had_compact_segments =
+                        !probe_segments.is_empty() || !expired_segments.is_empty();
+                    probe_segments.clear();
+                }
 
                 let status = format!(
                     "[FUSE-RECLUSTER] Scanned segment range: scan_start={} scan_end={} scanned_segments={} probe_segments={} segment_progress={}/{} elapsed={:?}",
@@ -593,7 +617,7 @@ impl FuseTable {
                 }
             }
 
-            let (_, parts) = if pending_windows.is_empty() {
+            let (_, mut parts) = if pending_windows.is_empty() {
                 (0, ReclusterParts::default())
             } else {
                 // Step 3: choose task candidates. Reaching the early-accept
@@ -658,6 +682,9 @@ impl FuseTable {
                     .materialize_task_candidates(&live_segments, selected)
                     .await?
             };
+
+            // Expired segments take the claim capacity the tasks leave.
+            mutator.drop_expired_segments(&mut parts, expired_segments);
 
             if parts.removed_segment_indexes.len() > MAX_SEGMENT_LOCATIONS_PER_CLAIM {
                 return Err(ErrorCode::Internal(format!(
