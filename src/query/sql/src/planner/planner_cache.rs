@@ -27,8 +27,10 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ContextDeps;
+use databend_common_expression::FunctionKind;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::is_cacheable_function;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_ENGINE;
 use databend_common_meta_app::schema::MVInfo;
@@ -460,6 +462,31 @@ impl TableRefVisitor {
     fn enter_table_reference(&mut self, table_ref: &TableReference) {
         if self.cache_miss {
             return;
+        }
+        match table_ref {
+            // Described by a `TableSnapshot` below.
+            TableReference::Table { .. } => {}
+            // The table references inside are visited on their own.
+            TableReference::Subquery { .. } | TableReference::Join { .. } => {}
+            // A stage or URI is resolved for the user who binds it: `@~` is that user's stage,
+            // and a named connection is checked against that user's privileges.
+            TableReference::Location { .. } => {
+                self.cache_miss = true;
+                return;
+            }
+            // Only a set-returning function is bound from the statement alone. A UDTF is bound
+            // from its definition in meta, and other table functions are resolved from their
+            // arguments and the session.
+            TableReference::TableFunction { name, .. } => {
+                let func_name = normalize_identifier(name, &self.name_resolution_ctx).name;
+                if !BUILTIN_FUNCTIONS
+                    .get_property(&func_name)
+                    .is_some_and(|p| p.kind == FunctionKind::SRF)
+                {
+                    self.cache_miss = true;
+                }
+                return;
+            }
         }
         if let TableReference::Table {
             table,

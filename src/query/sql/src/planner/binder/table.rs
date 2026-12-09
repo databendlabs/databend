@@ -758,7 +758,11 @@ impl Binder {
                     }) => Ok(NavigationPoint::SnapshotID(s)),
                     _ => {
                         if let Some(executor) = &self.subquery_executor {
-                            let result = execute_subquery_for_scalar(executor, expr)?;
+                            let result = execute_subquery_for_scalar(
+                                executor,
+                                expr,
+                                &self.definition_scope,
+                            )?;
                             match result {
                                 databend_common_expression::Scalar::String(s) => {
                                     Ok(NavigationPoint::SnapshotID(s))
