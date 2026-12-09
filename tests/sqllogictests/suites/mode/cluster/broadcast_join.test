@@ -582,18 +582,18 @@ SELECT x FROM (SELECT 0 AS x UNION ALL SELECT r.k AS x FROM t_serial_probe_l l R
 # Recursive CTE containing broadcast RIGHT OUTER JOIN (must strip exchange cleanly without sync deadlock)
 query II
 WITH RECURSIVE rec(step, val) AS (
-    SELECT CAST(0 AS INT NULL), 1
+    SELECT CAST(0 AS BIGINT), CAST(1 AS INT)
     UNION ALL
-    SELECT rec.step + 1, r.k
+    SELECT CASE WHEN rec.step IS NULL THEN CAST(99 AS BIGINT) ELSE rec.step + 1 END, r.k
     FROM rec
     RIGHT OUTER JOIN t_serial_probe_r r ON rec.val = r.k
-    WHERE COALESCE(rec.step, 0) < 1 AND r.k <= 3
+    WHERE (rec.step IS NULL OR rec.step < 1) AND r.k <= 3
 )
-SELECT step, val FROM rec ORDER BY step NULLS LAST, val
+SELECT step, val FROM rec ORDER BY step, val
 ----
 0 1
 1 1
-NULL 3
+99 3
 
 # Multi-block probe broadcast RIGHT OUTER / RIGHT ANTI with LIMIT (every build row is matched;
 # early-finishing worker must never cause peer worker to emit bogus NULL-extended or anti rows)
