@@ -15,14 +15,14 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use arrow_array::ArrayRef;
-use arrow_schema::FieldRef;
+use arrow_array::RecordBatch;
 use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Column;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
 use databend_common_expression::Expr;
@@ -33,10 +33,11 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TopKSorter;
-use databend_common_expression::Value;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::StringType;
+use databend_common_functions::local::LocalFunction;
 use databend_common_functions::local_fn;
 use databend_common_metrics::storage::metrics_inc_omit_filter_rowgroups;
 use databend_common_metrics::storage::metrics_inc_omit_filter_rows;
@@ -51,7 +52,6 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::arrow::arrow_reader::RowSelector;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::SchemaDescPtr;
 
@@ -86,7 +86,7 @@ static DELETES_FILE_TABLE_SCHEMA: LazyLock<Arc<TableSchema>> = LazyLock::new(|| 
 });
 
 static DELETES_FILE_PUSHDOWN_INFO: LazyLock<PushDownInfo> = LazyLock::new(|| PushDownInfo {
-    projection: Some(Projection::Columns(vec![1])),
+    projection: Some(Projection::Columns(vec![0, 1])),
     output_columns: None,
     filters: None,
     is_deterministic: false,
@@ -180,12 +180,14 @@ impl RowGroupReader {
         let (op, path) = self.operator(&part.location)?;
         let row_group = InMemoryRowGroup::new(path, op, &part.meta, page_locations, *read_settings);
         if let (Some((parquet_meta, delete_files)), true) = (delete_info, delete_filter.is_none()) {
+            let data_file_path = part.location.as_str();
             let futures = delete_files.iter().map(|delete| async {
                 let (op, path) = self.op_registry.get_operator_path(&delete.path)?;
                 match delete.ty {
                     DeleteType::Position => {
                         let positional_deletes =
-                            Self::load_position_deletes(self.ctx.clone(), op, path).await?;
+                            Self::load_position_deletes(self.ctx.clone(), op, path, data_file_path)
+                                .await?;
                         Result::Ok(DeleteResult::Positions(positional_deletes))
                     }
                     DeleteType::Equality => {
@@ -206,11 +208,7 @@ impl RowGroupReader {
             });
 
             let mut positional_deletes = Vec::new();
-            let mut equality_expr = Expr::Constant(Constant {
-                span: None,
-                scalar: Scalar::Boolean(true),
-                data_type: DataType::Boolean,
-            });
+            let mut equality_predicates = Vec::new();
 
             let mut prewhere_columns = Vec::new();
             for result in try_join_all(futures).await? {
@@ -222,13 +220,15 @@ impl RowGroupReader {
                         predicate,
                         related_columns,
                     } => {
-                        equality_expr = local_fn!("and").call(vec![equality_expr, predicate])?;
+                        equality_predicates.push(predicate);
                         prewhere_columns.extend_from_slice(&related_columns);
                     }
                 }
             }
+            let equality_expr = balanced_bool_tree(equality_predicates, local_fn!("and"))?
+                .unwrap_or_else(true_expr);
             prewhere_columns.sort();
-            positional_deletes.sort();
+            prewhere_columns.dedup();
 
             let prewhere_info = PrewhereInfo {
                 output_columns: Projection::Columns(prewhere_columns.clone()),
@@ -237,8 +237,12 @@ impl RowGroupReader {
                 filter: equality_expr.as_remote_expr(),
                 virtual_column_ids: None,
             };
-            let row_selection =
-                Self::build_deletes_row_selection(parquet_meta.row_groups(), positional_deletes)?;
+            let num_rows = parquet_meta
+                .row_groups()
+                .iter()
+                .map(|row_group| row_group.num_rows() as u64)
+                .sum();
+            let row_selection = Self::build_deletes_row_selection(num_rows, positional_deletes);
             let read_schema = self
                 .schema_resolver
                 .as_ref()
@@ -303,6 +307,7 @@ impl RowGroupReader {
         ctx: Arc<dyn TableContext>,
         op: Operator,
         path: &str,
+        data_file_path: &str,
     ) -> Result<Vec<i64>> {
         let meta = op.stat(path).await?;
         let info = &DELETES_FILE_PUSHDOWN_INFO;
@@ -321,8 +326,17 @@ impl RowGroupReader {
         let mut positional_deletes = Vec::new();
 
         while let Some(block) = reader.read_block_from_stream(&mut stream).await? {
-            let view = block.get_by_offset(0).downcast::<Int64Type>().unwrap();
-            positional_deletes.extend(view.iter())
+            // A position delete file may hold deletes of several data files,
+            // only the positions of the data file being read apply to it.
+            let file_paths = block.get_by_offset(0).downcast::<StringType>()?;
+            let positions = block.get_by_offset(1).downcast::<Int64Type>()?;
+            positional_deletes.extend(
+                file_paths
+                    .iter()
+                    .zip(positions.iter())
+                    .filter(|(file_path, _)| *file_path == data_file_path)
+                    .map(|(_, pos)| pos),
+            );
         }
         Ok(positional_deletes)
     }
@@ -344,167 +358,406 @@ impl RowGroupReader {
                 .with_batch_size(batch_size)
                 .build()?;
 
-        let mut predicates = Vec::new();
-        let fn_field_id = |field: &FieldRef| {
-            field
-                .metadata()
-                .get(PARQUET_FIELD_ID_META_KEY)
-                .and_then(|value| value.parse::<i32>().ok())
-        };
-
+        let mut row_matches = Vec::new();
         let mut related_columns = Vec::new();
         while let Some(record_batch) = stream.next().await {
             let record_batch = record_batch?;
 
             if record_batch.num_columns() == 0 {
-                return Ok((
-                    Expr::Constant(Constant {
-                        span: None,
-                        scalar: Scalar::Boolean(true),
-                        data_type: DataType::Boolean,
-                    }),
-                    Vec::new(),
-                ));
+                return Ok((true_expr(), Vec::new()));
             }
 
-            let fields_with_columns = record_batch
-                .schema_ref()
-                .fields()
-                .iter()
-                .zip(record_batch.columns().iter())
-                .filter(|(field, _)| {
-                    fn_field_id(field).map(|field_id| equality_ids.contains(&field_id))
-                        == Some(true)
-                })
-                .collect::<Vec<_>>();
-
-            for (field, array) in fields_with_columns.iter() {
-                let table_field = TableField::try_from(field.as_ref())?;
-                let (field_index, _) = table_schema
-                    .column_with_name(table_field.name())
-                    .ok_or_else(|| {
-                        ErrorCode::UnknownColumn(format!(
-                            "Unknown column name: {}",
-                            table_field.name()
-                        ))
-                    })?;
-                related_columns.push(field_index);
-
-                let data_type = DataType::from(table_field.data_type());
-                let column = Value::from_arrow_rs(ArrayRef::clone(array), &data_type)?;
-
-                for i in 0..column.len() {
-                    let Some(scala) = column.index(i) else { break };
-                    let column_name = table_field.name().to_string();
-                    let column_expr = Expr::ColumnRef(ColumnRef {
-                        span: None,
-                        id: column_name.clone(),
-                        data_type: data_type.clone(),
-                        display_name: column_name,
-                    });
-                    // The value is of the type of the column, so that `eq` takes it without a
-                    // cast.
-                    let scalar_expr = Expr::Constant(Constant {
-                        span: None,
-                        scalar: scala.to_owned(),
-                        data_type: data_type.clone(),
-                    });
-                    let eq_expr = local_fn!("eq").call(vec![column_expr, scalar_expr])?;
-                    predicates.push(local_fn!("not").call(vec![eq_expr])?);
-                }
-            }
+            collect_equality_delete_rows(
+                table_schema,
+                equality_ids,
+                path,
+                &record_batch,
+                &mut row_matches,
+                &mut related_columns,
+            )?;
         }
-        let combined_predicate = predicates.into_iter().try_fold(
-            Expr::Constant(Constant {
-                span: None,
-                scalar: Scalar::Boolean(true),
-                data_type: DataType::Boolean,
-            }),
-            |acc, expr| local_fn!("and").call(vec![acc, expr]),
-        )?;
+        related_columns.sort();
+        related_columns.dedup();
 
-        Ok((
-            local_fn!("is_true").call(vec![combined_predicate])?,
-            related_columns,
-        ))
+        Ok((build_equality_delete_filter(row_matches)?, related_columns))
     }
 
+    /// Build the row selection of a data file from the positions deleted in it.
+    ///
+    /// Positions may come unsorted and repeated, since several position delete
+    /// files can delete the same row. Positions out of the file are ignored.
     fn build_deletes_row_selection(
-        row_group_metadata_list: &[RowGroupMetaData],
-        positional_deletes: Vec<i64>,
-    ) -> Result<RowSelection> {
-        debug_assert!(positional_deletes.is_sorted());
+        num_rows: u64,
+        mut positional_deletes: Vec<i64>,
+    ) -> RowSelection {
+        positional_deletes.sort_unstable();
+        positional_deletes.dedup();
+
         let mut results: Vec<RowSelector> = Vec::new();
-        let mut current_row_group_base_idx: u64 = 0;
-        let mut delete_vector_iter = positional_deletes.into_iter().map(|i| i as u64);
-        let mut next_deleted_row_idx_opt = delete_vector_iter.next();
-
-        for row_group_metadata in row_group_metadata_list.iter() {
-            let row_group_num_rows = row_group_metadata.num_rows() as u64;
-            let next_row_group_base_idx = current_row_group_base_idx + row_group_num_rows;
-
-            let mut next_deleted_row_idx = match next_deleted_row_idx_opt {
-                Some(next_deleted_row_idx) => {
-                    // if the index of the next deleted row is beyond this row group, add a selection for
-                    // the remainder of this row group and skip to the next row group
-                    if next_deleted_row_idx >= next_row_group_base_idx {
-                        results.push(RowSelector::select(row_group_num_rows as usize));
-                        continue;
-                    }
-
-                    next_deleted_row_idx
-                }
-
-                // If there are no more pos deletes, add a selector for the entirety of this row group.
-                _ => {
-                    results.push(RowSelector::select(row_group_num_rows as usize));
-                    continue;
-                }
-            };
-
-            let mut current_idx = current_row_group_base_idx;
-            'chunks: while next_deleted_row_idx < next_row_group_base_idx {
-                // `select` all rows that precede the next delete index
-                if current_idx < next_deleted_row_idx {
-                    let run_length = next_deleted_row_idx - current_idx;
-                    results.push(RowSelector::select(run_length as usize));
-                    current_idx += run_length;
-                }
-
-                // `skip` all consecutive deleted rows in the current row group
-                let mut run_length = 0;
-                while next_deleted_row_idx == current_idx
-                    && next_deleted_row_idx < next_row_group_base_idx
-                {
-                    run_length += 1;
-                    current_idx += 1;
-
-                    next_deleted_row_idx_opt = delete_vector_iter.next();
-                    next_deleted_row_idx = match next_deleted_row_idx_opt {
-                        Some(next_deleted_row_idx) => next_deleted_row_idx,
-                        _ => {
-                            // We've processed the final positional delete.
-                            // Conclude the skip and then break so that we select the remaining
-                            // rows in the row group and move on to the next row group
-                            results.push(RowSelector::skip(run_length));
-                            break 'chunks;
-                        }
-                    };
-                }
-                if run_length > 0 {
-                    results.push(RowSelector::skip(run_length));
-                }
+        let mut current_idx: u64 = 0;
+        for deleted_idx in positional_deletes
+            .into_iter()
+            .filter_map(|pos| u64::try_from(pos).ok())
+            .take_while(|pos| *pos < num_rows)
+        {
+            if current_idx < deleted_idx {
+                results.push(RowSelector::select((deleted_idx - current_idx) as usize));
             }
-
-            if current_idx < next_row_group_base_idx {
-                results.push(RowSelector::select(
-                    (next_row_group_base_idx - current_idx) as usize,
-                ));
-            }
-
-            current_row_group_base_idx += row_group_num_rows;
+            results.push(RowSelector::skip(1));
+            current_idx = deleted_idx + 1;
+        }
+        if current_idx < num_rows {
+            results.push(RowSelector::select((num_rows - current_idx) as usize));
         }
 
-        Ok(RowSelection::from(results))
+        // `RowSelection::from` merges consecutive skips. The selection covers the
+        // whole file, and is split by row group when reading each of them.
+        RowSelection::from(results)
+    }
+}
+
+fn true_expr() -> Expr<String> {
+    Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Boolean(true),
+        data_type: DataType::Boolean,
+    })
+}
+
+/// Combine boolean expressions with the binary function `func` (`and` / `or`)
+/// as a balanced tree, so its depth is `log2(exprs.len())`.
+///
+/// Delete files can hold a huge number of rows, chaining one predicate per row
+/// would build a tree deep enough to overflow the stack when it is checked,
+/// evaluated or dropped recursively.
+fn balanced_bool_tree(
+    mut exprs: Vec<Expr<String>>,
+    func: &LocalFunction,
+) -> Result<Option<Expr<String>>> {
+    while exprs.len() > 1 {
+        let mut combined = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut iter = exprs.into_iter();
+        while let Some(lhs) = iter.next() {
+            match iter.next() {
+                Some(rhs) => combined.push(func.call(vec![lhs, rhs])?),
+                None => combined.push(lhs),
+            }
+        }
+        exprs = combined;
+    }
+    Ok(exprs.pop())
+}
+
+/// The filter keeping the rows that match none of the equality delete rows.
+fn build_equality_delete_filter(row_matches: Vec<Expr<String>>) -> Result<Expr<String>> {
+    match balanced_bool_tree(row_matches, local_fn!("or"))? {
+        Some(any_match) => local_fn!("not").call(vec![any_match]),
+        None => Ok(true_expr()),
+    }
+}
+
+/// Append to `row_matches` one predicate per row of an equality delete batch,
+/// true when a data row equals the delete row on all the equality columns.
+/// A NULL in the delete row matches a NULL in the data row.
+fn collect_equality_delete_rows(
+    table_schema: &TableSchema,
+    equality_ids: &[i32],
+    path: &str,
+    record_batch: &RecordBatch,
+    row_matches: &mut Vec<Expr<String>>,
+    related_columns: &mut Vec<FieldIndex>,
+) -> Result<()> {
+    if equality_ids.is_empty() {
+        return Err(ErrorCode::StorageOther(format!(
+            "Iceberg equality delete file {path} has no equality field ids"
+        )));
+    }
+
+    let schema = record_batch.schema_ref();
+    let mut columns = Vec::with_capacity(equality_ids.len());
+    for field_id in equality_ids {
+        let field_idx = schema
+            .fields()
+            .iter()
+            .position(|field| {
+                field
+                    .metadata()
+                    .get(PARQUET_FIELD_ID_META_KEY)
+                    .and_then(|value| value.parse::<i32>().ok())
+                    == Some(*field_id)
+            })
+            .ok_or_else(|| {
+                ErrorCode::StorageOther(format!(
+                    "Iceberg equality delete file {path} has no column with field id {field_id}"
+                ))
+            })?;
+        let delete_field = TableField::try_from(schema.field(field_idx))?;
+        let (field_index, table_field) = table_schema
+            .column_with_name(delete_field.name())
+            .ok_or_else(|| {
+                ErrorCode::UnknownColumn(format!("Unknown column name: {}", delete_field.name()))
+            })?;
+        related_columns.push(field_index);
+
+        let value_type = DataType::from(delete_field.data_type());
+        let values = Column::from_arrow_rs(record_batch.column(field_idx).clone(), &value_type)?;
+        let column_name = table_field.name().to_string();
+        let column_expr = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: column_name.clone(),
+            data_type: DataType::from(table_field.data_type()),
+            display_name: column_name,
+        });
+        columns.push((column_expr, values, value_type.remove_nullable()));
+    }
+
+    row_matches.reserve(record_batch.num_rows());
+    for row in 0..record_batch.num_rows() {
+        let mut column_matches = Vec::with_capacity(columns.len());
+        for (column_expr, values, value_type) in columns.iter() {
+            let value = values.index(row).ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "Row {row} out of the equality delete column of length {}",
+                    values.len()
+                ))
+            })?;
+            column_matches.push(equality_delete_column_match(
+                column_expr.clone(),
+                value.to_owned(),
+                value_type,
+            )?);
+        }
+        if let Some(row_match) = balanced_bool_tree(column_matches, local_fn!("and"))? {
+            row_matches.push(row_match);
+        }
+    }
+    Ok(())
+}
+
+/// A non-null predicate, true when the column value equals `value`.
+fn equality_delete_column_match(
+    column_expr: Expr<String>,
+    value: Scalar,
+    value_type: &DataType,
+) -> Result<Expr<String>> {
+    if matches!(value, Scalar::Null) {
+        let is_not_null = local_fn!("is_not_null").call(vec![column_expr])?;
+        return local_fn!("not").call(vec![is_not_null]);
+    }
+
+    let value_expr = Expr::Constant(Constant {
+        span: None,
+        scalar: value,
+        data_type: value_type.clone(),
+    });
+    let eq = local_fn!("eq").call(vec![column_expr, value_expr])?;
+    // `eq` is NULL when the column is NULL, which must not match a non-null value.
+    local_fn!("is_true").call(vec![eq])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arrow_array::Int32Array;
+    use arrow_array::StringArray;
+    use databend_common_expression::DataBlock;
+    use databend_common_expression::Evaluator;
+    use databend_common_expression::FromData;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::types::Int32Type;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
+
+    use super::*;
+
+    fn selectors(selection: RowSelection) -> Vec<(bool, usize)> {
+        Vec::<RowSelector>::from(selection)
+            .into_iter()
+            .map(|selector| (selector.skip, selector.row_count))
+            .collect()
+    }
+
+    #[test]
+    fn test_deletes_row_selection_repeated_positions() {
+        // Positions repeated by several delete files, unsorted, negative and
+        // out of the file.
+        let selection =
+            RowGroupReader::build_deletes_row_selection(10, vec![5, 2, 5, -1, 3, 2, 9, 9, 42]);
+        assert_eq!(selectors(selection), vec![
+            (false, 2),
+            (true, 2),
+            (false, 1),
+            (true, 1),
+            (false, 3),
+            (true, 1),
+        ]);
+    }
+
+    #[test]
+    fn test_deletes_row_selection_split_by_row_group() {
+        // A delete in the second row group only must keep the first one whole.
+        let mut selection = RowGroupReader::build_deletes_row_selection(20, vec![15]);
+        assert_eq!(selectors(selection.split_off(10)), vec![(false, 10)]);
+        assert_eq!(selectors(selection.split_off(10)), vec![
+            (false, 5),
+            (true, 1),
+            (false, 4)
+        ]);
+
+        assert_eq!(
+            selectors(RowGroupReader::build_deletes_row_selection(3, vec![])),
+            vec![(false, 3)]
+        );
+        assert_eq!(
+            selectors(RowGroupReader::build_deletes_row_selection(3, vec![
+                0, 1, 2
+            ])),
+            vec![(true, 3)]
+        );
+    }
+
+    fn expr_depth(expr: &Expr<String>) -> usize {
+        match expr {
+            Expr::FunctionCall(call) => 1 + call.args.iter().map(expr_depth).max().unwrap_or(0),
+            Expr::Cast(cast) => 1 + expr_depth(&cast.expr),
+            _ => 1,
+        }
+    }
+
+    fn table_schema() -> TableSchema {
+        TableSchema::new(vec![
+            TableField::new(
+                "a",
+                TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32))),
+            ),
+            TableField::new(
+                "b",
+                TableDataType::Nullable(Box::new(TableDataType::String)),
+            ),
+        ])
+    }
+
+    fn delete_batch(a: Vec<Option<i32>>, b: Vec<Option<&str>>) -> RecordBatch {
+        let field = |name: &str, data_type, field_id: i32| {
+            arrow_schema::Field::new(name, data_type, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                field_id.to_string(),
+            )]))
+        };
+        let schema = arrow_schema::Schema::new(vec![
+            field("a", arrow_schema::DataType::Int32, 1),
+            field("b", arrow_schema::DataType::Utf8, 2),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![
+            Arc::new(Int32Array::from(a)),
+            Arc::new(StringArray::from(b)),
+        ])
+        .unwrap()
+    }
+
+    fn eval_filter(
+        table_schema: &TableSchema,
+        filter: &Expr<String>,
+        block: &DataBlock,
+    ) -> Vec<bool> {
+        let filter = filter
+            .clone()
+            .project_column_ref(|name| table_schema.index_of(name))
+            .unwrap();
+        let func_ctx = FunctionContext::default();
+        let evaluator = Evaluator::new(block, &func_ctx, &BUILTIN_FUNCTIONS);
+        evaluator
+            .run(&filter)
+            .unwrap()
+            .convert_to_full_column(&DataType::Boolean, block.num_rows())
+            .as_boolean()
+            .unwrap()
+            .iter()
+            .collect()
+    }
+
+    #[test]
+    fn test_equality_deletes_match_all_columns() {
+        let table_schema = table_schema();
+        let batch = delete_batch(vec![Some(1), None], vec![Some("x"), Some("y")]);
+        let mut row_matches = Vec::new();
+        let mut related_columns = Vec::new();
+        collect_equality_delete_rows(
+            &table_schema,
+            &[1, 2],
+            "delete.parquet",
+            &batch,
+            &mut row_matches,
+            &mut related_columns,
+        )
+        .unwrap();
+        assert_eq!(related_columns, vec![0, 1]);
+        let filter = build_equality_delete_filter(row_matches).unwrap();
+
+        let block = DataBlock::new_from_columns(vec![
+            Int32Type::from_opt_data(vec![Some(1), Some(1), Some(2), None, None, Some(3)]),
+            StringType::from_opt_data(vec![
+                Some("x"),
+                Some("z"),
+                Some("x"),
+                Some("y"),
+                Some("x"),
+                None,
+            ]),
+        ]);
+        // Only (1, 'x') and (NULL, 'y') are deleted.
+        assert_eq!(eval_filter(&table_schema, &filter, &block), vec![
+            false, true, true, false, true, true
+        ]);
+    }
+
+    #[test]
+    fn test_equality_deletes_missing_field_id() {
+        let table_schema = table_schema();
+        let batch = delete_batch(vec![Some(1)], vec![Some("x")]);
+        for equality_ids in [&[][..], &[3][..]] {
+            let result = collect_equality_delete_rows(
+                &table_schema,
+                equality_ids,
+                "delete.parquet",
+                &batch,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn test_equality_deletes_many_rows() {
+        const NUM_DELETES: i32 = 20_000;
+
+        let table_schema = table_schema();
+        let batch = delete_batch(
+            (0..NUM_DELETES).map(Some).collect(),
+            (0..NUM_DELETES).map(|_| Some("x")).collect(),
+        );
+        let mut row_matches = Vec::new();
+        collect_equality_delete_rows(
+            &table_schema,
+            &[1, 2],
+            "delete.parquet",
+            &batch,
+            &mut row_matches,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let filter = build_equality_delete_filter(row_matches).unwrap();
+        assert!(expr_depth(&filter) < 64, "depth {}", expr_depth(&filter));
+
+        let remote = filter.as_remote_expr();
+        let filter = remote.as_expr(&BUILTIN_FUNCTIONS);
+        let block = DataBlock::new_from_columns(vec![
+            Int32Type::from_opt_data(vec![Some(7), Some(NUM_DELETES), Some(7)]),
+            StringType::from_opt_data(vec![Some("x"), Some("x"), Some("y")]),
+        ]);
+        assert_eq!(eval_filter(&table_schema, &filter, &block), vec![
+            false, true, true
+        ]);
     }
 }
