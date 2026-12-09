@@ -29,7 +29,6 @@ use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
-use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -45,7 +44,7 @@ use databend_common_pipeline_transforms::sorts::core::RowConverter;
 use databend_common_pipeline_transforms::sorts::core::VariableRowConverter;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::analyze_cluster_keys;
-use databend_common_sql::parse_cluster_keys_for_stats;
+use databend_common_sql::parse_cluster_keys;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::SegmentInfo;
@@ -67,11 +66,10 @@ use crate::io::SegmentsIO;
 use crate::sessions::TableContext;
 use crate::statistics::PreparedClusterKeyExpr;
 use crate::statistics::cluster_key_types_for_depth;
-use crate::statistics::get_min_max_stats_with_context;
+use crate::statistics::get_min_max_stats;
 use crate::statistics::hilbert_bounds_for_diagnostics;
 use crate::statistics::hilbert_diagnostics;
 use crate::statistics::prepare_cluster_key_exprs;
-use crate::statistics::prepare_cluster_key_exprs_with_context_independence;
 use crate::statistics::sort_endpoints;
 use crate::statistics::with_request_pool;
 use crate::table_functions::SimpleArgFunc;
@@ -202,7 +200,6 @@ impl SimpleArgFunc for ClusteringInformation {
 struct ResolvedClusterKey {
     display: String,
     stats_exprs: Vec<Expr<usize>>,
-    context_independent: Option<Vec<bool>>,
     default_key_id: Option<u32>,
     is_hilbert: bool,
 }
@@ -285,7 +282,6 @@ impl ClusteringInformationImpl<'_> {
                 Ok(ResolvedClusterKey {
                     display: normalized_key,
                     stats_exprs,
-                    context_independent: None,
                     default_key_id: None,
                     is_hilbert: false,
                 })
@@ -302,7 +298,7 @@ impl ClusteringInformationImpl<'_> {
         table: Arc<dyn Table>,
         display: String,
     ) -> Result<ResolvedClusterKey> {
-        let (parsed, context_independent) = parse_cluster_keys_for_stats(
+        let parsed = parse_cluster_keys(
             self.ctx.clone(),
             table,
             self.table.resolve_cluster_keys().unwrap(),
@@ -311,7 +307,6 @@ impl ClusteringInformationImpl<'_> {
         Ok(ResolvedClusterKey {
             display,
             stats_exprs: parsed.into_stats_keys(),
-            context_independent: Some(context_independent),
             default_key_id: self.table.cluster_key_id(),
             is_hilbert,
         })
@@ -351,18 +346,10 @@ impl ClusteringInformationImpl<'_> {
         }
         let is_hilbert = key.is_hilbert;
         let cluster_key_id = key.default_key_id;
-        let custom_func_ctx = cluster_key_id
-            .is_none()
-            .then(|| self.ctx.get_function_context())
-            .transpose()?;
-        let prepared_exprs = Arc::new(match key.context_independent.as_deref() {
-            Some(context_independent) => prepare_cluster_key_exprs_with_context_independence(
-                &key.stats_exprs,
-                context_independent,
-                self.table.schema().as_ref(),
-            ),
-            None => prepare_cluster_key_exprs(&key.stats_exprs, self.table.schema().as_ref()),
-        });
+        let prepared_exprs = Arc::new(prepare_cluster_key_exprs(
+            &key.stats_exprs,
+            self.table.schema().as_ref(),
+        ));
         let threads = self.ctx.get_settings().get_max_threads()?.max(1) as usize;
         // One request-scoped runtime; no per-batch startup or batch-wide completion barrier.
         let runtime = Runtime::with_worker_threads(threads, Some("clustering-metadata".into()))?;
@@ -384,7 +371,6 @@ impl ClusteringInformationImpl<'_> {
                 let schema = self.table.schema();
                 let types = key_types.clone();
                 let exprs = prepared_exprs.clone();
-                let custom_ctx = custom_func_ctx.clone();
                 tasks.pending.push(runtime.spawn(async move {
                     let segment = SegmentsIO::read_compact_segment(
                         operator,
@@ -393,14 +379,7 @@ impl ClusteringInformationImpl<'_> {
                         CachePolicy::DEFAULT,
                     )
                     .await?;
-                    collect_segment_endpoints(
-                        &segment,
-                        &types,
-                        &exprs,
-                        cluster_key_id,
-                        is_hilbert,
-                        custom_ctx.as_ref(),
-                    )
+                    collect_segment_endpoints(&segment, &types, &exprs, cluster_key_id, is_hilbert)
                 }));
             }
             let Some(result) = tasks.pending.next().await else {
@@ -581,7 +560,6 @@ fn collect_segment_endpoints(
     prepared_exprs: &[PreparedClusterKeyExpr],
     cluster_key_id: Option<u32>,
     is_hilbert: bool,
-    custom_func_ctx: Option<&FunctionContext>,
 ) -> Result<SegmentEndpoints> {
     debug_assert!(!key_types.is_empty());
     let mut builders = key_types
@@ -629,13 +607,12 @@ fn collect_segment_endpoints(
                 builders[1].push(bounds[2].as_ref());
                 builders[1].push(bounds[3].as_ref());
             } else {
-                let (min, max) = get_min_max_stats_with_context(
+                let (min, max) = get_min_max_stats(
                     prepared_exprs,
                     &block.col_stats,
                     block.row_count,
                     block.cluster_stats.as_ref(),
                     cluster_key_id,
-                    custom_func_ctx,
                 );
                 constant_block_count += u64::from(min == max);
                 push_endpoint(&mut builders, &min);

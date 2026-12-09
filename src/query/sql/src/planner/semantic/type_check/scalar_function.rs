@@ -472,35 +472,21 @@ where A: TypeCheckAdapter
 
         // rewrite substr('xx', 0, xx) -> substr('xx', 1, xx)
         if (func_name == "substr" || func_name == "substring")
-            && matches!(
-                args.get(1).map(|arg| &arg.scalar),
-                Some(ScalarExpr::ConstantExpr(ConstantExpr {
-                    value: Scalar::Number(NumberScalar::UInt8(0)),
-                    ..
-                }))
-            )
-        {
-            if self.require_context_independent {
-                return Err(ErrorCode::SemanticError(
-                    "The expression may depend on the session context",
-                ));
-            }
-            if self
+            && self
                 .adapter
                 .sql_dialect()
                 .unwrap()
                 .substr_index_zero_literal_as_one()
-            {
-                let mut scalars = args
-                    .iter()
-                    .map(|arg| arg.scalar.clone())
-                    .collect::<Vec<_>>();
-                Self::rewrite_substring(&mut scalars);
-                if scalars[1] != args[1].scalar {
-                    let scalar = scalars.swap_remove(1);
-                    let data_type = scalar.data_type().into_owned();
-                    args[1] = self.bind_derived(scalar, data_type);
-                }
+        {
+            let mut scalars = args
+                .iter()
+                .map(|arg| arg.scalar.clone())
+                .collect::<Vec<_>>();
+            Self::rewrite_substring(&mut scalars);
+            if scalars[1] != args[1].scalar {
+                let scalar = scalars.swap_remove(1);
+                let data_type = scalar.data_type().into_owned();
+                args[1] = self.bind_derived(scalar, data_type);
             }
         }
 

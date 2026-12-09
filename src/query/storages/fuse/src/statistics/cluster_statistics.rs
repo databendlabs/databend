@@ -685,30 +685,16 @@ pub(crate) struct PreparedClusterKeyExpr {
     expr: Expr<usize>,
     data_type: DataType,
     column_refs: Vec<(usize, DataType, Vec<ColumnId>)>,
-    context_independent: bool,
 }
 
 pub(crate) fn prepare_cluster_key_exprs(
     exprs: &[Expr<usize>],
     schema: &TableSchema,
 ) -> Vec<PreparedClusterKeyExpr> {
-    let context_independent = vec![true; exprs.len()];
-    prepare_cluster_key_exprs_with_context_independence(exprs, &context_independent, schema)
-}
-
-pub(crate) fn prepare_cluster_key_exprs_with_context_independence(
-    exprs: &[Expr<usize>],
-    context_independent: &[bool],
-    schema: &TableSchema,
-) -> Vec<PreparedClusterKeyExpr> {
-    debug_assert_eq!(exprs.len(), context_independent.len());
     exprs
         .iter()
-        .enumerate()
-        .map(|(idx, expr)| {
+        .map(|expr| {
             let data_type = expr.data_type().clone();
-            let is_context_independent = context_independent.get(idx).copied().unwrap_or(false)
-                && expr.is_context_independent(&BUILTIN_FUNCTIONS);
             PreparedClusterKeyExpr {
                 expr: expr.clone(),
                 data_type,
@@ -720,7 +706,6 @@ pub(crate) fn prepare_cluster_key_exprs_with_context_independence(
                         (index, ty, column_ids)
                     })
                     .collect(),
-                context_independent: is_context_independent,
             }
         })
         .collect()
@@ -735,62 +720,35 @@ pub(crate) fn get_min_max_stats(
     cluster_stats: Option<&ClusterStatistics>,
     default_key_id: Option<u32>,
 ) -> (Vec<Scalar>, Vec<Scalar>) {
-    get_min_max_stats_with_context(
-        prepared_exprs,
-        col_stats,
-        row_count,
-        cluster_stats,
-        default_key_id,
-        None,
-    )
-}
-
-/// Reconstruct cluster min/max stats using `eval_ctx` when the evaluation session is
-/// known (e.g., custom-key diagnostics), or conservatively fall back to full domains
-/// for context-dependent expressions when the writer context is unknown (`None`).
-pub(crate) fn get_min_max_stats_with_context(
-    prepared_exprs: &[PreparedClusterKeyExpr],
-    col_stats: &StatisticsOfColumns,
-    row_count: u64,
-    cluster_stats: Option<&ClusterStatistics>,
-    default_key_id: Option<u32>,
-    eval_ctx: Option<&FunctionContext>,
-) -> (Vec<Scalar>, Vec<Scalar>) {
     if let Some(v) = cluster_stats.filter(|stats| Some(stats.cluster_key_id) == default_key_id) {
         // Cluster stats min/max are guaranteed when generated; reuse them directly.
         return (v.min().clone(), v.max().clone());
     }
 
-    let default_ctx = FunctionContext::default();
+    let func_ctx = FunctionContext::default();
     let mut mins = Vec::with_capacity(prepared_exprs.len());
     let mut maxs = Vec::with_capacity(prepared_exprs.len());
     for prepared_expr in prepared_exprs {
-        let domain = if eval_ctx.is_some() || prepared_expr.context_independent {
-            let func_ctx = eval_ctx.unwrap_or(&default_ctx);
-            let input_domains = prepared_expr
-                .column_refs
-                .iter()
-                .map(|(index, ty, column_ids)| {
-                    let stats = column_ids
-                        .iter()
-                        .filter_map(|column_id| col_stats.get(column_id))
-                        .collect();
-                    let domain = statistics_to_domain(stats, ty, Some(row_count));
-                    (*index, domain)
-                })
-                .collect();
+        let input_domains = prepared_expr
+            .column_refs
+            .iter()
+            .map(|(index, ty, column_ids)| {
+                let stats = column_ids
+                    .iter()
+                    .filter_map(|column_id| col_stats.get(column_id))
+                    .collect();
+                let domain = statistics_to_domain(stats, ty, Some(row_count));
+                (*index, domain)
+            })
+            .collect();
 
-            ConstantFolder::fold_with_domain(
-                Cow::Borrowed(&prepared_expr.expr),
-                &input_domains,
-                func_ctx,
-                &BUILTIN_FUNCTIONS,
-            )
-            .1
-        } else {
-            None
-        }
-        .unwrap_or_else(|| Domain::full(&prepared_expr.data_type));
+        let (_, domain_opt) = ConstantFolder::fold_with_domain(
+            Cow::Borrowed(&prepared_expr.expr),
+            &input_domains,
+            &func_ctx,
+            &BUILTIN_FUNCTIONS,
+        );
+        let domain = domain_opt.unwrap_or_else(|| Domain::full(&prepared_expr.data_type));
         let (mut min, mut max) = domain.to_minmax();
         if min.as_ref().cmp(&max.as_ref()) == Ordering::Greater {
             warn!("invalid cluster key expression range, fallback to full domain");
@@ -1069,347 +1027,6 @@ mod tests {
 
         assert_eq!(min, vec![int32_scalar(i32::MIN)]);
         assert_eq!(max, vec![int32_scalar(i32::MAX)]);
-    }
-
-    #[test]
-    fn test_get_min_max_stats_bounds_context_dependent_convert_timezone() {
-        use databend_common_expression::Column;
-        use databend_common_expression::Constant;
-        use databend_common_expression::Evaluator;
-        use databend_common_expression::type_check::check_function;
-        use databend_common_expression::types::timestamp::MICROS_PER_SEC;
-
-        let mut field = TableField::new("ts", TableDataType::Timestamp);
-        field.column_id = 0;
-        let schema = TableSchema::new(vec![field]);
-        let tz_const = Expr::Constant(Constant {
-            span: None,
-            scalar: Scalar::String("UTC".into()),
-            data_type: DataType::String,
-        });
-        let ts_ref = Expr::ColumnRef(ColumnRef {
-            span: None,
-            id: 0,
-            data_type: DataType::Timestamp,
-            display_name: "ts".into(),
-        });
-        let expr = check_function(
-            None,
-            "convert_timezone",
-            &[],
-            vec![tz_const, ts_ref],
-            &BUILTIN_FUNCTIONS,
-        )
-        .unwrap();
-
-        let (t0, t1) = (
-            1_769_904_000 * MICROS_PER_SEC,
-            (1_769_904_000 + 60) * MICROS_PER_SEC,
-        );
-        let ny_ctx = FunctionContext {
-            tz: "America/New_York".parse().unwrap(),
-            ..Default::default()
-        };
-        let block = DataBlock::new_from_columns(vec![Column::Timestamp(vec![t0, t1].into())]);
-        let written = Evaluator::new(&block, &ny_ctx, &BUILTIN_FUNCTIONS)
-            .run(&expr)
-            .unwrap()
-            .into_column()
-            .unwrap()
-            .into_timestamp()
-            .unwrap();
-
-        let col_stats = HashMap::from([(0u32, ColumnStatistics {
-            min: Scalar::Timestamp(t0),
-            max: Scalar::Timestamp(t1),
-            null_count: 0,
-            in_memory_size: 16,
-            distinct_of_values: Some(2),
-        })]);
-        let prepared = prepare_cluster_key_exprs(&[expr], &schema);
-        let (min, max) = get_min_max_stats(&prepared, &col_stats, 2, None, Some(0));
-        let (Scalar::Timestamp(lo), Scalar::Timestamp(hi)) = (&min[0], &max[0]) else {
-            panic!("expected timestamp bounds");
-        };
-        for &k in written.iter() {
-            assert!(
-                (*lo..=*hi).contains(&k),
-                "reconstructed [{lo}, {hi}] missed writer key {k}"
-            );
-        }
-
-        // Session-independent date arithmetic (Date + 1) preserves exact disjoint bounds.
-        let mut d_field = TableField::new("d", TableDataType::Date);
-        d_field.column_id = 0;
-        let d_schema = TableSchema::new(vec![d_field]);
-        let d_plus_1 = check_function(
-            None,
-            "plus",
-            &[],
-            vec![
-                Expr::ColumnRef(ColumnRef {
-                    span: None,
-                    id: 0,
-                    data_type: DataType::Date,
-                    display_name: "d".into(),
-                }),
-                Expr::Constant(Constant {
-                    span: None,
-                    scalar: Scalar::Number(NumberScalar::Int64(1)),
-                    data_type: DataType::Number(NumberDataType::Int64),
-                }),
-            ],
-            &BUILTIN_FUNCTIONS,
-        )
-        .unwrap();
-        let d_prep = prepare_cluster_key_exprs(&[d_plus_1], &d_schema);
-        for (a, b, exp_a, exp_b) in [(10, 20, 11, 21), (30, 40, 31, 41)] {
-            let cs = HashMap::from([(0u32, ColumnStatistics {
-                min: Scalar::Date(a),
-                max: Scalar::Date(b),
-                null_count: 0,
-                in_memory_size: 8,
-                distinct_of_values: Some(2),
-            })]);
-            let (lo, hi) = get_min_max_stats(&d_prep, &cs, 2, None, Some(0));
-            assert_eq!(
-                (lo, hi),
-                (vec![Scalar::Date(exp_a)], vec![Scalar::Date(exp_b)])
-            );
-        }
-
-        // Stored `to_date(add_hours(ts, 1))` with distinct timestamps (00:10Z, 00:20Z) under a
-        // non-UTC writer (Jan 31 in America/New_York) must be bounded, while pure `add_hours(ts, 1)`
-        // retains exact tight bounds.
-        let (a0, a1) = (t0 + 600 * MICROS_PER_SEC, t0 + 1_200 * MICROS_PER_SEC);
-        let add_1h = check_function(
-            None,
-            "add_hours",
-            &[],
-            vec![
-                Expr::ColumnRef(ColumnRef {
-                    span: None,
-                    id: 0,
-                    data_type: DataType::Timestamp,
-                    display_name: "ts".into(),
-                }),
-                Expr::Constant(Constant {
-                    span: None,
-                    scalar: Scalar::Number(NumberScalar::Int64(1)),
-                    data_type: DataType::Number(NumberDataType::Int64),
-                }),
-            ],
-            &BUILTIN_FUNCTIONS,
-        )
-        .unwrap();
-        let to_date_add_1h = check_function(
-            None,
-            "to_date",
-            &[],
-            vec![add_1h.clone()],
-            &BUILTIN_FUNCTIONS,
-        )
-        .unwrap();
-        let a_stats = HashMap::from([(0u32, ColumnStatistics {
-            min: Scalar::Timestamp(a0),
-            max: Scalar::Timestamp(a1),
-            null_count: 0,
-            in_memory_size: 16,
-            distinct_of_values: Some(2),
-        })]);
-        let a_block = DataBlock::new_from_columns(vec![Column::Timestamp(vec![a0, a1].into())]);
-        let ny_days = Evaluator::new(&a_block, &ny_ctx, &BUILTIN_FUNCTIONS)
-            .run(&to_date_add_1h)
-            .unwrap()
-            .into_column()
-            .unwrap()
-            .into_date()
-            .unwrap();
-        let td_add_prep = prepare_cluster_key_exprs(&[to_date_add_1h], &schema);
-        let (d_lo, d_hi) = get_min_max_stats(&td_add_prep, &a_stats, 2, None, Some(0));
-        let (Scalar::Date(d_min), Scalar::Date(d_max)) = (&d_lo[0], &d_hi[0]) else {
-            panic!("expected date bounds");
-        };
-        for &d in ny_days.iter() {
-            assert!((*d_min..=*d_max).contains(&d));
-        }
-        let add_prep = prepare_cluster_key_exprs(&[add_1h], &schema);
-        let hour_us = 3_600 * MICROS_PER_SEC;
-        assert_eq!(
-            get_min_max_stats(&add_prep, &a_stats, 2, None, Some(0)),
-            (vec![Scalar::Timestamp(a0 + hour_us)], vec![
-                Scalar::Timestamp(a1 + hour_us)
-            ])
-        );
-
-        // Custom-key diagnostic with caller session context preserves disjoint to_date(ts) bounds.
-        let to_date_expr = check_function(
-            None,
-            "to_date",
-            &[],
-            vec![Expr::ColumnRef(ColumnRef {
-                span: None,
-                id: 0,
-                data_type: DataType::Timestamp,
-                display_name: "ts".into(),
-            })],
-            &BUILTIN_FUNCTIONS,
-        )
-        .unwrap();
-        let td_prep = prepare_cluster_key_exprs(&[to_date_expr], &schema);
-        let utc_ctx = FunctionContext::default();
-        let day_us = 86_400 * MICROS_PER_SEC;
-        for (start, expected_day) in [(t0, 20485), (t0 + day_us, 20486)] {
-            let cs = HashMap::from([(0u32, ColumnStatistics {
-                min: Scalar::Timestamp(start),
-                max: Scalar::Timestamp(start + 60 * MICROS_PER_SEC),
-                null_count: 0,
-                in_memory_size: 16,
-                distinct_of_values: Some(2),
-            })]);
-            let (lo, hi) =
-                get_min_max_stats_with_context(&td_prep, &cs, 2, None, None, Some(&utc_ctx));
-            assert_eq!(
-                (lo, hi),
-                (vec![Scalar::Date(expected_day)], vec![Scalar::Date(
-                    expected_day
-                )])
-            );
-        }
-
-        // Stored key whose session dependency was folded by the binder
-        // (e.g. `add_hours(ts, to_hour('2026-02-01 00:00:00Z'::TIMESTAMP))` ->
-        // `add_hours(ts, 9)` in Tokyo vs `add_hours(ts, 0)` in UTC):
-        // post-folding `is_context_independent()` is true, so pre-folding flag `false`
-        // must guard reconstruction so UTC rebinding still encloses Tokyo writer keys.
-        let mk_add_hours = |hours: i64| {
-            check_function(
-                None,
-                "add_hours",
-                &[],
-                vec![
-                    Expr::ColumnRef(ColumnRef {
-                        span: None,
-                        id: 0,
-                        data_type: DataType::Timestamp,
-                        display_name: "ts".into(),
-                    }),
-                    Expr::Constant(Constant {
-                        span: None,
-                        scalar: Scalar::Number(NumberScalar::Int64(hours)),
-                        data_type: DataType::Number(NumberDataType::Int64),
-                    }),
-                ],
-                &BUILTIN_FUNCTIONS,
-            )
-            .unwrap()
-        };
-        let tokyo_bound = mk_add_hours(9);
-        let utc_bound = mk_add_hours(0);
-        assert!(utc_bound.is_context_independent(&BUILTIN_FUNCTIONS));
-        let tokyo_ctx = FunctionContext {
-            tz: "Asia/Tokyo".parse().unwrap(),
-            ..Default::default()
-        };
-        let tokyo_written = Evaluator::new(&block, &tokyo_ctx, &BUILTIN_FUNCTIONS)
-            .run(&tokyo_bound)
-            .unwrap()
-            .into_column()
-            .unwrap()
-            .into_timestamp()
-            .unwrap();
-
-        // Without the pre-folding flag (`true`), UTC rebinding misses Tokyo keys.
-        let unguarded = prepare_cluster_key_exprs_with_context_independence(
-            std::slice::from_ref(&utc_bound),
-            &[true],
-            &schema,
-        );
-        let (u_lo, u_hi) = get_min_max_stats(&unguarded, &col_stats, 2, None, Some(0));
-        let (Scalar::Timestamp(u_min), Scalar::Timestamp(u_max)) = (&u_lo[0], &u_hi[0]) else {
-            panic!("expected timestamp bounds");
-        };
-        assert!(
-            tokyo_written.iter().any(|k| !(*u_min..=*u_max).contains(k)),
-            "expected unguarded UTC rebinding [{u_min}, {u_max}] to miss Tokyo writer keys"
-        );
-
-        // With the pre-folding flag (`false`), reconstructed bounds enclose every Tokyo key.
-        let guarded =
-            prepare_cluster_key_exprs_with_context_independence(&[utc_bound], &[false], &schema);
-        let (g_lo, g_hi) = get_min_max_stats(&guarded, &col_stats, 2, None, Some(0));
-        let (Scalar::Timestamp(g_min), Scalar::Timestamp(g_max)) = (&g_lo[0], &g_hi[0]) else {
-            panic!("expected timestamp bounds");
-        };
-        for &k in tokyo_written.iter() {
-            assert!(
-                (*g_min..=*g_max).contains(&k),
-                "reconstructed [{g_min}, {g_max}] missed Tokyo writer key {k}"
-            );
-        }
-
-        // Cross-dialect `add_days(d, length(substr('12345', 0, 1)))`: Hive folds to `add_days(d, 1)`
-        // (Jan 1..=2 -> Jan 2..=3), MySQL folds to `add_days(d, 0)` (Jan 1..=2). With the pre-folding
-        // flag `false`, MySQL reconstruction still covers Jan 3.
-        let mk_add_days = |days: i64| {
-            check_function(
-                None,
-                "add_days",
-                &[],
-                vec![
-                    Expr::ColumnRef(ColumnRef {
-                        span: None,
-                        id: 0,
-                        data_type: DataType::Date,
-                        display_name: "d".into(),
-                    }),
-                    Expr::Constant(Constant {
-                        span: None,
-                        scalar: Scalar::Number(NumberScalar::Int64(days)),
-                        data_type: DataType::Number(NumberDataType::Int64),
-                    }),
-                ],
-                &BUILTIN_FUNCTIONS,
-            )
-            .unwrap()
-        };
-        let (jan1, jan2, jan3) = (20454, 20455, 20456);
-        let d_block = DataBlock::new_from_columns(vec![Column::Date(vec![jan1, jan2].into())]);
-        let hive_written = Evaluator::new(&d_block, &utc_ctx, &BUILTIN_FUNCTIONS)
-            .run(&mk_add_days(1))
-            .unwrap()
-            .into_column()
-            .unwrap()
-            .into_date()
-            .unwrap();
-        assert_eq!(hive_written.iter().copied().collect::<Vec<_>>(), vec![
-            jan2, jan3
-        ]);
-        let d_stats = HashMap::from([(0u32, ColumnStatistics {
-            min: Scalar::Date(jan1),
-            max: Scalar::Date(jan2),
-            null_count: 0,
-            in_memory_size: 8,
-            distinct_of_values: Some(2),
-        })]);
-        let mysql_bound = mk_add_days(0);
-        let unguarded_d = prepare_cluster_key_exprs_with_context_independence(
-            std::slice::from_ref(&mysql_bound),
-            &[true],
-            &d_schema,
-        );
-        let (_, u_d_hi) = get_min_max_stats(&unguarded_d, &d_stats, 2, None, Some(0));
-        assert_eq!(u_d_hi, vec![Scalar::Date(jan2)]);
-        let guarded_d = prepare_cluster_key_exprs_with_context_independence(
-            &[mysql_bound],
-            &[false],
-            &d_schema,
-        );
-        let (g_d_lo, g_d_hi) = get_min_max_stats(&guarded_d, &d_stats, 2, None, Some(0));
-        let (Scalar::Date(d_lo), Scalar::Date(d_hi)) = (&g_d_lo[0], &g_d_hi[0]) else {
-            panic!("expected date bounds");
-        };
-        assert!((*d_lo..=*d_hi).contains(&jan3));
     }
 
     #[test]

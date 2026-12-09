@@ -619,30 +619,10 @@ impl EvalTimesImpl {
 }
 
 pub(super) fn register(registry: &mut FunctionRegistry) {
-    registry.register_context_dependent(|registry| {
-        register_year_arith_function(registry, "add_years", 1);
-        register_month_based_arith_function(registry, "add_quarters", 3, false);
-        register_month_based_arith_function(registry, "date_add_months", 1, false);
-        // For both ADD_MONTHS and DATEADD, if the result month has fewer days than the original day, the result day of the month is the last day of the result month.
-        // For ADD_MONTHS only, if the original day is the last day of the month, the result day of month will be the last day of the result month.
-        register_month_based_arith_function(registry, "add_months", 1, true);
-        register_year_arith_function(registry, "subtract_years", -1);
-        register_month_based_arith_function(registry, "subtract_quarters", -3, false);
-        register_month_based_arith_function(registry, "date_subtract_months", -1, false);
-        register_month_based_arith_function(registry, "subtract_months", -1, true);
-        register_diff_functions(registry);
-        register_between_functions(registry);
-    });
-    register_day_based_arith_function::<1>(registry, "add_days");
-    register_day_based_arith_function::<7>(registry, "add_weeks");
-    register_time_arith_function::<1, FACTOR_HOUR>(registry, "add_hours");
-    register_time_arith_function::<1, FACTOR_MINUTE>(registry, "add_minutes");
-    register_time_arith_function::<1, FACTOR_SECOND>(registry, "add_seconds");
-    register_day_based_arith_function::<-1>(registry, "subtract_days");
-    register_day_based_arith_function::<-7>(registry, "subtract_weeks");
-    register_time_arith_function::<-1, FACTOR_HOUR>(registry, "subtract_hours");
-    register_time_arith_function::<-1, FACTOR_MINUTE>(registry, "subtract_minutes");
-    register_time_arith_function::<-1, FACTOR_SECOND>(registry, "subtract_seconds");
+    register_add_functions(registry);
+    register_sub_functions(registry);
+    register_diff_functions(registry);
+    register_between_functions(registry);
 }
 
 fn scale_delta(delta: i64, multiplier: i64) -> Result<i64, String> {
@@ -808,6 +788,32 @@ fn register_time_arith_function<const DELTA_SIGN: i64, const FACTOR: i64>(
         },
         |ts, delta, _| EvalTimesImpl::eval_timestamp(ts, delta.saturating_mul(DELTA_SIGN), FACTOR),
     );
+}
+
+fn register_add_functions(registry: &mut FunctionRegistry) {
+    register_year_arith_function(registry, "add_years", 1);
+    register_month_based_arith_function(registry, "add_quarters", 3, false);
+    register_month_based_arith_function(registry, "date_add_months", 1, false);
+    // For both ADD_MONTHS and DATEADD, if the result month has fewer days than the original day, the result day of the month is the last day of the result month.
+    // For ADD_MONTHS only, if the original day is the last day of the month, the result day of month will be the last day of the result month.
+    register_month_based_arith_function(registry, "add_months", 1, true);
+    register_day_based_arith_function::<1>(registry, "add_days");
+    register_day_based_arith_function::<7>(registry, "add_weeks");
+    register_time_arith_function::<1, FACTOR_HOUR>(registry, "add_hours");
+    register_time_arith_function::<1, FACTOR_MINUTE>(registry, "add_minutes");
+    register_time_arith_function::<1, FACTOR_SECOND>(registry, "add_seconds");
+}
+
+fn register_sub_functions(registry: &mut FunctionRegistry) {
+    register_year_arith_function(registry, "subtract_years", -1);
+    register_month_based_arith_function(registry, "subtract_quarters", -3, false);
+    register_month_based_arith_function(registry, "date_subtract_months", -1, false);
+    register_month_based_arith_function(registry, "subtract_months", -1, true);
+    register_day_based_arith_function::<-1>(registry, "subtract_days");
+    register_day_based_arith_function::<-7>(registry, "subtract_weeks");
+    register_time_arith_function::<-1, FACTOR_HOUR>(registry, "subtract_hours");
+    register_time_arith_function::<-1, FACTOR_MINUTE>(registry, "subtract_minutes");
+    register_time_arith_function::<-1, FACTOR_SECOND>(registry, "subtract_seconds");
 }
 
 fn register_diff_functions(registry: &mut FunctionRegistry) {

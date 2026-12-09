@@ -47,7 +47,6 @@ use crate::statistics::PreparedClusterKeyExpr;
 use crate::statistics::VectorClusterInfo;
 use crate::statistics::cluster_stats_from_col_stats;
 use crate::statistics::prepare_cluster_key_exprs;
-use crate::statistics::prepare_cluster_key_exprs_with_context_independence;
 
 /// Recluster candidate selection mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,7 +83,6 @@ impl ReclusterProperties {
         table: &FuseTable,
         schema: &TableSchemaRef,
         cluster_keys: ClusterKeys,
-        context_independent: &[bool],
         mode: ReclusterMode,
         depth_threshold: f64,
         block_thresholds: BlockThresholds,
@@ -121,11 +119,8 @@ impl ReclusterProperties {
                 .map(|expr| expr.data_type().clone())
                 .collect()
         };
-        let prepared_cluster_key_exprs = prepare_cluster_key_exprs_with_context_independence(
-            &cluster_key_exprs,
-            context_independent,
-            schema.as_ref(),
-        );
+        let prepared_cluster_key_exprs =
+            prepare_cluster_key_exprs(&cluster_key_exprs, schema.as_ref());
         let properties = Self {
             mode,
             depth_threshold,

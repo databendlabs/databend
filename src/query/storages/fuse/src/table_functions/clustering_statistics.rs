@@ -30,7 +30,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::string::StringColumnBuilder;
-use databend_common_sql::parse_cluster_keys_for_stats;
+use databend_common_sql::parse_cluster_keys;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -43,7 +43,7 @@ use crate::sessions::TableContext;
 use crate::statistics::calculate_block_depths;
 use crate::statistics::cluster_key_types_for_depth;
 use crate::statistics::get_min_max_stats;
-use crate::statistics::prepare_cluster_key_exprs_with_context_independence;
+use crate::statistics::prepare_cluster_key_exprs;
 use crate::table_functions::TableMetaFunc;
 use crate::table_functions::TableMetaFuncTemplate;
 
@@ -98,8 +98,7 @@ impl TableMetaFunc for ClusteringStatistics {
         let output_len = std::cmp::min(capacity, limit);
 
         let cluster_keys = tbl.resolve_cluster_keys().unwrap();
-        let (cluster_keys, context_independent) =
-            parse_cluster_keys_for_stats(ctx.clone(), Arc::new(tbl.clone()), cluster_keys)?;
+        let cluster_keys = parse_cluster_keys(ctx.clone(), Arc::new(tbl.clone()), cluster_keys)?;
         let calculate_depth = !cluster_keys.is_hilbert();
         let is_hilbert = cluster_keys.is_hilbert();
         let stats_exprs = cluster_keys.into_stats_keys();
@@ -119,11 +118,7 @@ impl TableMetaFunc for ClusteringStatistics {
 
         let segments_io = SegmentsIO::create(ctx.clone(), tbl.operator.clone(), tbl.schema());
         let schema = tbl.schema();
-        let prepared_cluster_key_exprs = prepare_cluster_key_exprs_with_context_independence(
-            &stats_exprs,
-            &context_independent,
-            schema.as_ref(),
-        );
+        let prepared_cluster_key_exprs = prepare_cluster_key_exprs(&stats_exprs, schema.as_ref());
 
         let chunk_size = ctx.get_settings().get_max_threads()? as usize * 4;
         let format_vec = |v: &[Scalar]| -> String {
