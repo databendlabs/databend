@@ -29,6 +29,7 @@ use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -66,7 +67,7 @@ use crate::io::SegmentsIO;
 use crate::sessions::TableContext;
 use crate::statistics::PreparedClusterKeyExpr;
 use crate::statistics::cluster_key_types_for_depth;
-use crate::statistics::get_min_max_stats;
+use crate::statistics::get_min_max_stats_with_context;
 use crate::statistics::hilbert_bounds_for_diagnostics;
 use crate::statistics::hilbert_diagnostics;
 use crate::statistics::prepare_cluster_key_exprs;
@@ -346,6 +347,10 @@ impl ClusteringInformationImpl<'_> {
         }
         let is_hilbert = key.is_hilbert;
         let cluster_key_id = key.default_key_id;
+        let custom_func_ctx = cluster_key_id
+            .is_none()
+            .then(|| self.ctx.get_function_context())
+            .transpose()?;
         let prepared_exprs = Arc::new(prepare_cluster_key_exprs(
             &key.stats_exprs,
             self.table.schema().as_ref(),
@@ -371,6 +376,7 @@ impl ClusteringInformationImpl<'_> {
                 let schema = self.table.schema();
                 let types = key_types.clone();
                 let exprs = prepared_exprs.clone();
+                let custom_ctx = custom_func_ctx.clone();
                 tasks.pending.push(runtime.spawn(async move {
                     let segment = SegmentsIO::read_compact_segment(
                         operator,
@@ -379,7 +385,14 @@ impl ClusteringInformationImpl<'_> {
                         CachePolicy::DEFAULT,
                     )
                     .await?;
-                    collect_segment_endpoints(&segment, &types, &exprs, cluster_key_id, is_hilbert)
+                    collect_segment_endpoints(
+                        &segment,
+                        &types,
+                        &exprs,
+                        cluster_key_id,
+                        is_hilbert,
+                        custom_ctx.as_ref(),
+                    )
                 }));
             }
             let Some(result) = tasks.pending.next().await else {
@@ -560,6 +573,7 @@ fn collect_segment_endpoints(
     prepared_exprs: &[PreparedClusterKeyExpr],
     cluster_key_id: Option<u32>,
     is_hilbert: bool,
+    custom_func_ctx: Option<&FunctionContext>,
 ) -> Result<SegmentEndpoints> {
     debug_assert!(!key_types.is_empty());
     let mut builders = key_types
@@ -607,12 +621,13 @@ fn collect_segment_endpoints(
                 builders[1].push(bounds[2].as_ref());
                 builders[1].push(bounds[3].as_ref());
             } else {
-                let (min, max) = get_min_max_stats(
+                let (min, max) = get_min_max_stats_with_context(
                     prepared_exprs,
                     &block.col_stats,
                     block.row_count,
                     block.cluster_stats.as_ref(),
                     cluster_key_id,
+                    custom_func_ctx,
                 );
                 constant_block_count += u64::from(min == max);
                 push_endpoint(&mut builders, &min);

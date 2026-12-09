@@ -37,6 +37,7 @@ pub(crate) use cluster_statistics::calculate_block_depths;
 pub(crate) use cluster_statistics::cluster_key_types_for_depth;
 pub(crate) use cluster_statistics::cluster_stats_from_col_stats;
 pub(crate) use cluster_statistics::get_min_max_stats;
+pub(crate) use cluster_statistics::get_min_max_stats_with_context;
 pub(crate) use cluster_statistics::hilbert_bounds_for_diagnostics;
 pub(crate) use cluster_statistics::partition_values;
 pub(crate) use cluster_statistics::prepare_cluster_key_exprs;

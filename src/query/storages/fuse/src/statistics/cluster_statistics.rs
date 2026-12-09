@@ -711,22 +711,6 @@ pub(crate) fn prepare_cluster_key_exprs(
         .collect()
 }
 
-/// `convert_timezone` depends on the writer's session timezone, which is unknown when
-/// reconstructing missing cluster bounds with `FunctionContext::default()`.
-fn has_convert_timezone(expr: &Expr<usize>) -> bool {
-    match expr {
-        Expr::ColumnRef(_) | Expr::Constant(_) => false,
-        Expr::Cast(cast) => has_convert_timezone(&cast.expr),
-        Expr::FunctionCall(call) => {
-            call.function.signature.name == "convert_timezone"
-                || call.args.iter().any(has_convert_timezone)
-        }
-        Expr::LambdaFunctionCall(call) => {
-            call.args.iter().any(has_convert_timezone) || has_convert_timezone(&call.lambda_expr)
-        }
-    }
-}
-
 /// Reconstruct cluster min/max stats from the column stats of `row_count`
 /// rows and prepared key domains.
 pub(crate) fn get_min_max_stats(
@@ -736,16 +720,42 @@ pub(crate) fn get_min_max_stats(
     cluster_stats: Option<&ClusterStatistics>,
     default_key_id: Option<u32>,
 ) -> (Vec<Scalar>, Vec<Scalar>) {
+    get_min_max_stats_with_context(
+        prepared_exprs,
+        col_stats,
+        row_count,
+        cluster_stats,
+        default_key_id,
+        None,
+    )
+}
+
+/// Reconstruct cluster min/max stats using `eval_ctx` when the evaluation session is
+/// known (e.g., custom-key diagnostics), or conservatively fall back to full domains
+/// for context-dependent expressions when the writer context is unknown (`None`).
+pub(crate) fn get_min_max_stats_with_context(
+    prepared_exprs: &[PreparedClusterKeyExpr],
+    col_stats: &StatisticsOfColumns,
+    row_count: u64,
+    cluster_stats: Option<&ClusterStatistics>,
+    default_key_id: Option<u32>,
+    eval_ctx: Option<&FunctionContext>,
+) -> (Vec<Scalar>, Vec<Scalar>) {
     if let Some(v) = cluster_stats.filter(|stats| Some(stats.cluster_key_id) == default_key_id) {
         // Cluster stats min/max are guaranteed when generated; reuse them directly.
         return (v.min().clone(), v.max().clone());
     }
 
-    let func_ctx = FunctionContext::default();
+    let default_ctx = FunctionContext::default();
     let mut mins = Vec::with_capacity(prepared_exprs.len());
     let mut maxs = Vec::with_capacity(prepared_exprs.len());
     for prepared_expr in prepared_exprs {
-        let domain = if !has_convert_timezone(&prepared_expr.expr) {
+        let domain = if eval_ctx.is_some()
+            || prepared_expr
+                .expr
+                .is_context_independent(&BUILTIN_FUNCTIONS)
+        {
+            let func_ctx = eval_ctx.unwrap_or(&default_ctx);
             let input_domains = prepared_expr
                 .column_refs
                 .iter()
@@ -762,7 +772,7 @@ pub(crate) fn get_min_max_stats(
             ConstantFolder::fold_with_domain(
                 Cow::Borrowed(&prepared_expr.expr),
                 &input_domains,
-                &func_ctx,
+                func_ctx,
                 &BUILTIN_FUNCTIONS,
             )
             .1
@@ -1157,7 +1167,71 @@ mod tests {
             );
         }
 
-        // Custom to_date(ts) diagnostic and singleton add_years(d, 1) keep exact disjoint bounds.
+        // Stored `to_date(add_hours(ts, 1))` with distinct timestamps (00:10Z, 00:20Z) under a
+        // non-UTC writer (Jan 31 in America/New_York) must be bounded, while pure `add_hours(ts, 1)`
+        // retains exact tight bounds.
+        let (a0, a1) = (t0 + 600 * MICROS_PER_SEC, t0 + 1_200 * MICROS_PER_SEC);
+        let add_1h = check_function(
+            None,
+            "add_hours",
+            &[],
+            vec![
+                Expr::ColumnRef(ColumnRef {
+                    span: None,
+                    id: 0,
+                    data_type: DataType::Timestamp,
+                    display_name: "ts".into(),
+                }),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int64(1)),
+                    data_type: DataType::Number(NumberDataType::Int64),
+                }),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let to_date_add_1h = check_function(
+            None,
+            "to_date",
+            &[],
+            vec![add_1h.clone()],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let a_stats = HashMap::from([(0u32, ColumnStatistics {
+            min: Scalar::Timestamp(a0),
+            max: Scalar::Timestamp(a1),
+            null_count: 0,
+            in_memory_size: 16,
+            distinct_of_values: Some(2),
+        })]);
+        let a_block = DataBlock::new_from_columns(vec![Column::Timestamp(vec![a0, a1].into())]);
+        let ny_days = Evaluator::new(&a_block, &ny_ctx, &BUILTIN_FUNCTIONS)
+            .run(&to_date_add_1h)
+            .unwrap()
+            .into_column()
+            .unwrap()
+            .into_date()
+            .unwrap();
+        let td_add_prep = prepare_cluster_key_exprs(&[to_date_add_1h], &schema);
+        let (d_lo, d_hi) = get_min_max_stats(&td_add_prep, &a_stats, 2, None, Some(0));
+        let (Scalar::Date(d_min), Scalar::Date(d_max)) = (&d_lo[0], &d_hi[0]) else {
+            panic!("expected date bounds");
+        };
+        for &d in ny_days.iter() {
+            assert!((*d_min..=*d_max).contains(&d));
+        }
+        let add_prep = prepare_cluster_key_exprs(&[add_1h], &schema);
+        let hour_us = 3_600 * MICROS_PER_SEC;
+        assert_eq!(
+            get_min_max_stats(&add_prep, &a_stats, 2, None, Some(0)),
+            (vec![Scalar::Timestamp(a0 + hour_us)], vec![
+                Scalar::Timestamp(a1 + hour_us)
+            ])
+        );
+
+        // Custom-key diagnostic with caller session context preserves disjoint to_date(ts) bounds.
         let to_date_expr = check_function(
             None,
             "to_date",
@@ -1172,6 +1246,7 @@ mod tests {
         )
         .unwrap();
         let td_prep = prepare_cluster_key_exprs(&[to_date_expr], &schema);
+        let utc_ctx = FunctionContext::default();
         let day_us = 86_400 * MICROS_PER_SEC;
         for (start, expected_day) in [(t0, 20485), (t0 + day_us, 20486)] {
             let cs = HashMap::from([(0u32, ColumnStatistics {
@@ -1181,7 +1256,8 @@ mod tests {
                 in_memory_size: 16,
                 distinct_of_values: Some(2),
             })]);
-            let (lo, hi) = get_min_max_stats(&td_prep, &cs, 2, None, None);
+            let (lo, hi) =
+                get_min_max_stats_with_context(&td_prep, &cs, 2, None, None, Some(&utc_ctx));
             assert_eq!(
                 (lo, hi),
                 (vec![Scalar::Date(expected_day)], vec![Scalar::Date(
@@ -1189,40 +1265,6 @@ mod tests {
                 )])
             );
         }
-
-        let add_years = check_function(
-            None,
-            "add_years",
-            &[],
-            vec![
-                Expr::ColumnRef(ColumnRef {
-                    span: None,
-                    id: 0,
-                    data_type: DataType::Date,
-                    display_name: "d".into(),
-                }),
-                Expr::Constant(Constant {
-                    span: None,
-                    scalar: Scalar::Number(NumberScalar::Int64(1)),
-                    data_type: DataType::Number(NumberDataType::Int64),
-                }),
-            ],
-            &BUILTIN_FUNCTIONS,
-        )
-        .unwrap();
-        let ay_prep = prepare_cluster_key_exprs(&[add_years], &d_schema);
-        let cs = HashMap::from([(0u32, ColumnStatistics {
-            min: Scalar::Date(19754), // 2024-02-01
-            max: Scalar::Date(19754),
-            null_count: 0,
-            in_memory_size: 4,
-            distinct_of_values: Some(1),
-        })]);
-        let (lo, hi) = get_min_max_stats(&ay_prep, &cs, 1, None, Some(0));
-        assert_eq!(
-            (lo, hi),
-            (vec![Scalar::Date(20120)], vec![Scalar::Date(20120)])
-        );
     }
 
     #[test]
