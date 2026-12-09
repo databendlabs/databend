@@ -15,3 +15,4 @@
 mod adaptive_topk_count;
 mod cross_join;
 mod sort;
+mod window_partition;

@@ -52,6 +52,11 @@ pub struct PipelineBuilder {
     pub hash_join_states: HashMap<usize, HashJoinStateRef>,
 
     pub r_cte_scan_interpreters: Vec<CreateTableInterpreter>,
+
+    /// A window being built reads the order of its input, which a window below it sorts:
+    /// that window must keep the order. Taken by the next window or window partition
+    /// built in the input of the window.
+    pub(crate) window_order_required: bool,
 }
 
 impl PipelineBuilder {
@@ -69,6 +74,7 @@ impl PipelineBuilder {
             exchange_injector: DefaultExchangeInjector::create(),
             hash_join_states: HashMap::new(),
             r_cte_scan_interpreters: vec![],
+            window_order_required: false,
         }
     }
 

@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
+use arrow_array::Array;
 use arrow_array::ArrayRef;
+use arrow_array::Float32Array;
+use arrow_array::Float64Array;
 use arrow_ord::sort::LexicographicalComparator;
 use arrow_ord::sort::SortColumn;
 use arrow_schema::SortOptions;
@@ -118,7 +123,7 @@ pub fn create_arrow_comparator(
 ) -> LexicographicalComparator {
     let order_columns = entries
         .iter()
-        .map(|entry| entry.to_column().into_arrow_rs())
+        .map(|entry| canonical_floats(entry.to_column().into_arrow_rs()))
         .collect::<Vec<ArrayRef>>();
 
     let sort_columns = sort_options
@@ -135,6 +140,23 @@ pub fn create_arrow_comparator(
         .collect::<Vec<_>>();
 
     LexicographicalComparator::try_new(&sort_columns).unwrap()
+}
+
+/// Arrow orders floats by their bits. Databend orders them as values: `-0.0` equals `0.0`,
+/// and all NaNs are equal and larger than any other value. Making `-0.0` into `0.0` and
+/// every NaN into the positive quiet NaN lets the arrow comparator order them that way.
+fn canonical_floats(array: ArrayRef) -> ArrayRef {
+    if let Some(a) = array.as_any().downcast_ref::<Float64Array>() {
+        return Arc::new(
+            a.unary::<_, arrow_array::types::Float64Type>(|v| F64::from(v).canonicalize().0),
+        );
+    }
+    if let Some(a) = array.as_any().downcast_ref::<Float32Array>() {
+        return Arc::new(
+            a.unary::<_, arrow_array::types::Float32Type>(|v| F32::from(v).canonicalize().0),
+        );
+    }
+    array
 }
 
 pub fn create_sort_fields(entries: &[BlockEntry], sort_options: &[(bool, bool)]) -> Vec<SortField> {

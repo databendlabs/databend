@@ -129,10 +129,12 @@ impl MemorySettingsExt for MemorySettings {
         Ok(builder.build())
     }
 
+    /// The window sorts its partitions with the sort operator, so it spills in the sort's
+    /// units: a sort stream spills once it buffers two units under memory pressure.
     fn from_window_settings(ctx: &QueryContext) -> Result<Self> {
         let settings = ctx.get_settings();
-        let spill_unit_size = settings.get_window_spill_unit_size_mb()? * 1024 * 1024;
-        let mut builder = MemorySettings::builder().with_spill_unit_size(spill_unit_size);
+        let mut builder = MemorySettings::builder()
+            .with_spill_unit_size(settings.get_sort_spilling_batch_bytes()?);
 
         if settings.get_force_window_data_spill()? {
             return Ok(builder.with_max_memory_usage(0).build());
@@ -406,12 +408,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_window_spill_unit_size_conversion() -> Result<()> {
+    async fn test_window_spill_unit_size_is_sort_unit() -> Result<()> {
         let fixture = TestFixture::setup().await?;
         let ctx = fixture.new_query_ctx().await?;
         let settings = ctx.get_settings();
 
-        settings.set_setting("window_spill_unit_size_mb".into(), "3".into())?;
+        settings.set_setting("sort_spilling_batch_bytes".into(), "3145728".into())?;
+        // No longer used: the window spills in the units of its sort.
+        settings.set_setting("window_spill_unit_size_mb".into(), "7".into())?;
 
         let memory_settings = MemorySettings::from_window_settings(&ctx)?;
 
