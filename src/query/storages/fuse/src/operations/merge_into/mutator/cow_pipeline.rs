@@ -28,6 +28,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_metrics::storage::*;
 use databend_common_sql::StreamContext;
+use databend_common_storage::ConcurrentLimitLayer;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use opendal::Operator;
@@ -44,7 +45,12 @@ use crate::operations::common::MutationLogs;
 
 fn matched_io_width(max_threads: usize, max_io: usize, mul: usize, cap: usize) -> usize {
     let w = max_threads.max(1);
-    w.saturating_mul(mul).min(max_io.max(w)).min(cap).max(w)
+    let io_cap = max_io.max(1).min(cap);
+    w.saturating_mul(mul).min(io_cap).max(1)
+}
+
+pub(super) fn limit_matched_io_operator(op: Operator, max_io_requests: usize) -> Operator {
+    op.layer(ConcurrentLimitLayer::new(max_io_requests.max(1)))
 }
 
 pub fn compute_matched_prefetch_width(max_threads: usize, max_io_requests: usize) -> usize {
@@ -179,6 +185,7 @@ pub(crate) type UploadPayload = (
     usize,
     (u64, u64),
     Option<ByteBudgetPermit>,
+    bool,
 );
 
 pub(crate) enum MatchedBlockUploadTask {
@@ -317,9 +324,12 @@ impl MatchedBlockUploadTask {
         match self {
             Self::Log(logs, c) => Ok((logs, c)),
             Self::Upload(u, completion) => {
-                let (dal, index, serialized, origin_num_rows, (upd, del), permit) = *u;
-                let meta =
-                    BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await?;
+                let (dal, index, serialized, origin_num_rows, (upd, del), permit, concurrent) = *u;
+                let meta = if concurrent {
+                    BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await?
+                } else {
+                    BlockWriter::write_down(&dal, serialized).await?
+                };
                 drop(permit);
                 metrics_inc_merge_into_replace_blocks_counter(1);
                 metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
@@ -353,7 +363,7 @@ impl MatchedBlockUploadTask {
         };
         let ser = tests::make_test_serialized(bp, b"pq", fp, b"bf");
         Self::Upload(
-            Box::new((dal, idx, ser, 8, (3, 1), permit)),
+            Box::new((dal, idx, ser, 8, (3, 1), permit, true)),
             BatchCompletion(Some(batch)),
         )
     }
@@ -421,6 +431,12 @@ mod tests {
         assert_eq!(compute_matched_upload_width(16, 64), 64);
         assert_eq!(compute_matched_prefetch_width(4, 4), 4);
         assert_eq!(compute_matched_upload_width(0, 64), 4);
+        assert_eq!(compute_matched_prefetch_width(16, 1), 1);
+        assert_eq!(compute_matched_upload_width(16, 1), 1);
+        assert_eq!(compute_matched_prefetch_width(1, 1), 1);
+        assert_eq!(compute_matched_upload_width(1, 1), 1);
+        assert_eq!(compute_matched_prefetch_width(16, 4), 4);
+        assert_eq!(compute_matched_upload_width(16, 4), 4);
         let base = ReadSettings {
             max_gap_size: 48,
             max_range_size: 512 * 1024,
@@ -472,5 +488,220 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_matched_io_budget_enforced_across_prefetch_and_upload() {
+        use std::time::Duration;
+
+        use opendal::Buffer;
+        use opendal::Metadata;
+        use opendal::Result as OdalResult;
+        use opendal::raw::Access;
+        use opendal::raw::Layer;
+        use opendal::raw::LayeredAccess;
+        use opendal::raw::OpRead;
+        use opendal::raw::OpWrite;
+        use opendal::raw::RpRead;
+        use opendal::raw::RpWrite;
+        use opendal::raw::oio;
+
+        #[derive(Clone, Default)]
+        struct Counter {
+            in_flight: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+            delay: Duration,
+        }
+
+        impl Counter {
+            fn enter(&self) -> Guard {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                Guard(self.in_flight.clone())
+            }
+        }
+
+        struct Guard(Arc<AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Clone)]
+        struct DelayLayer(Counter);
+
+        impl<A: Access> Layer<A> for DelayLayer {
+            type LayeredAccess = DelayAccess<A>;
+            fn layer(&self, inner: A) -> Self::LayeredAccess {
+                DelayAccess {
+                    inner,
+                    ctr: self.0.clone(),
+                }
+            }
+        }
+
+        #[derive(Debug, Clone)]
+        struct DelayAccess<A: Access> {
+            inner: A,
+            ctr: Counter,
+        }
+
+        impl Debug for Counter {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("Counter").finish()
+            }
+        }
+
+        struct DelayWrapper<R> {
+            inner: R,
+            ctr: Counter,
+        }
+
+        impl<R: oio::Read> oio::Read for DelayWrapper<R> {
+            async fn read(&mut self) -> OdalResult<Buffer> {
+                let _g = self.ctr.enter();
+                tokio::time::sleep(self.ctr.delay).await;
+                self.inner.read().await
+            }
+        }
+
+        impl<R: oio::Write> oio::Write for DelayWrapper<R> {
+            async fn write(&mut self, bs: Buffer) -> OdalResult<()> {
+                let _g = self.ctr.enter();
+                tokio::time::sleep(self.ctr.delay).await;
+                self.inner.write(bs).await
+            }
+
+            async fn close(&mut self) -> OdalResult<Metadata> {
+                let _g = self.ctr.enter();
+                tokio::time::sleep(self.ctr.delay).await;
+                self.inner.close().await
+            }
+
+            async fn abort(&mut self) -> OdalResult<()> {
+                self.inner.abort().await
+            }
+        }
+
+        impl<A: Access> LayeredAccess for DelayAccess<A> {
+            type Inner = A;
+            type Reader = DelayWrapper<A::Reader>;
+            type Writer = DelayWrapper<A::Writer>;
+            type Lister = A::Lister;
+            type Deleter = A::Deleter;
+
+            fn inner(&self) -> &Self::Inner {
+                &self.inner
+            }
+
+            async fn read(&self, path: &str, args: OpRead) -> OdalResult<(RpRead, Self::Reader)> {
+                let _g = self.ctr.enter();
+                tokio::time::sleep(self.ctr.delay).await;
+                self.inner.read(path, args).await.map(|(rp, r)| {
+                    (rp, DelayWrapper {
+                        inner: r,
+                        ctr: self.ctr.clone(),
+                    })
+                })
+            }
+
+            async fn write(
+                &self,
+                path: &str,
+                args: OpWrite,
+            ) -> OdalResult<(RpWrite, Self::Writer)> {
+                let _g = self.ctr.enter();
+                tokio::time::sleep(self.ctr.delay).await;
+                self.inner.write(path, args).await.map(|(rp, w)| {
+                    (rp, DelayWrapper {
+                        inner: w,
+                        ctr: self.ctr.clone(),
+                    })
+                })
+            }
+
+            async fn list(
+                &self,
+                path: &str,
+                args: opendal::raw::OpList,
+            ) -> OdalResult<(opendal::raw::RpList, Self::Lister)> {
+                self.inner.list(path, args).await
+            }
+
+            async fn delete(&self) -> OdalResult<(opendal::raw::RpDelete, Self::Deleter)> {
+                self.inner.delete().await
+            }
+        }
+
+        for (max_threads, max_io, min_peak) in [(1usize, 1usize, 1usize), (16, 1, 1), (16, 4, 2)] {
+            assert_eq!(compute_matched_prefetch_width(max_threads, max_io), max_io);
+            assert_eq!(compute_matched_upload_width(max_threads, max_io), max_io);
+            let ctr = Counter {
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                peak: Arc::new(AtomicUsize::new(0)),
+                delay: Duration::from_millis(15),
+            };
+            let base = Operator::new(opendal::services::Memory::default())
+                .unwrap()
+                .layer(DelayLayer(ctr.clone()))
+                .finish();
+            for i in 0..4 {
+                base.write(&format!("src_{i}.pq"), b"orig".to_vec())
+                    .await
+                    .unwrap();
+            }
+            ctr.peak.store(0, Ordering::SeqCst);
+
+            let op = limit_matched_io_operator(base.clone(), max_io);
+            let batch = MatchedMutationBatch::new(4, Instant::now());
+            let mut handles = Vec::new();
+            for i in 0..4 {
+                let rop = op.clone();
+                handles.push(databend_common_base::runtime::spawn(async move {
+                    let bytes = rop.read(&format!("src_{i}.pq")).await.unwrap();
+                    assert_eq!(bytes.to_vec(), b"orig");
+                }));
+                let uop = op.clone();
+                let b = batch.clone();
+                handles.push(databend_common_base::runtime::spawn(async move {
+                    let idx = BlockMetaIndex {
+                        segment_idx: 0,
+                        block_idx: i,
+                    };
+                    let ser = make_test_serialized(
+                        &format!("dst_{i}.pq"),
+                        b"pq",
+                        &format!("dst_{i}.bf"),
+                        b"bf",
+                    );
+                    let task = MatchedBlockUploadTask::Upload(
+                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1)),
+                        BatchCompletion(Some(b)),
+                    );
+                    let (_, c) = task.write_down().await.unwrap();
+                    c.complete();
+                }));
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+            let peak = ctr.peak.load(Ordering::SeqCst);
+            assert!(
+                peak >= min_peak && peak <= max_io,
+                "max_threads={max_threads}, max_io={max_io}: expected peak in [{min_peak}, {max_io}], got {peak}"
+            );
+            assert_eq!(batch.remaining.load(Ordering::Acquire), 0);
+            for i in 0..4 {
+                assert_eq!(
+                    base.read(&format!("dst_{i}.pq")).await.unwrap().to_vec(),
+                    b"pq"
+                );
+                assert_eq!(
+                    base.read(&format!("dst_{i}.bf")).await.unwrap().to_vec(),
+                    b"bf"
+                );
+            }
+        }
     }
 }

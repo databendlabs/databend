@@ -54,6 +54,7 @@ use super::cow_pipeline::MatchedMutationBatch;
 use super::cow_pipeline::coalesce_cow_full_block_read_settings;
 use super::cow_pipeline::compute_matched_prefetch_width;
 use super::cow_pipeline::compute_matched_upload_width;
+use super::cow_pipeline::limit_matched_io_operator;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::BlockReadResult;
@@ -78,6 +79,7 @@ pub(super) struct AggregationContext {
     pub(super) stream_ctx: Option<StreamContext>,
     pub(super) prefetch_budget: ByteBudget,
     pub(super) upload_budget: ByteBudget,
+    pub(super) concurrent_upload: bool,
 }
 
 type UpdateOffset = HashSet<usize>;
@@ -122,7 +124,6 @@ impl MatchedAggregatorConfig {
         let ctx = block_builder.ctx.clone();
         let target_table_schema =
             Arc::new(table.schema_with_stream().remove_virtual_computed_fields());
-        let data_accessor = table.get_operator();
         let write_settings = table.get_write_settings();
         let read_settings = coalesce_cow_full_block_read_settings(ReadSettings::from_ctx(&ctx)?);
         let s = ctx.get_settings();
@@ -130,6 +131,7 @@ impl MatchedAggregatorConfig {
             s.get_max_threads()? as usize,
             s.get_max_storage_io_requests()? as usize,
         );
+        let data_accessor = limit_matched_io_operator(table.get_operator(), mio);
         let pw = compute_matched_prefetch_width(mt, mio) as u64;
         let uw = compute_matched_upload_width(mt, mio) as u64;
         let prefetch_budget = ByteBudget::new((pw * (16 << 20)).clamp(64 << 20, 512 << 20));
@@ -172,6 +174,7 @@ impl MatchedAggregatorConfig {
                 stream_ctx,
                 prefetch_budget,
                 upload_budget,
+                concurrent_upload: mio > 1,
             }),
         })
     }
@@ -492,6 +495,7 @@ impl AggregationContext {
             origin_num_rows,
             (logical_updated_rows, logical_deleted_rows),
             upload_permit,
+            self.concurrent_upload,
         );
         Ok(MatchedBlockUploadTask::Upload(
             Box::new(payload),
