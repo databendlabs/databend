@@ -20,40 +20,63 @@ use databend_common_expression::*;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 
-pub(super) struct DirectUpdatePlan(Vec<Expr>, Vec<isize>);
+#[derive(Clone, Copy)]
+enum DirectUpdateSource {
+    Direct(usize),
+    Eval(usize),
+}
+
+pub(super) struct DirectUpdatePlan {
+    exprs: Vec<Expr>,
+    sources: Vec<DirectUpdateSource>,
+}
+
 impl DirectUpdatePlan {
     pub(super) fn build(m: &MatchExpr, im: &HashMap<usize, usize>, out: &[usize]) -> Result<Self> {
         let [(None, Some(us))] = m.as_slice() else {
             return Err(ErrorCode::Internal("direct_update requires single update"));
         };
         let upds: HashMap<_, _> = us.iter().map(|(k, v)| (*k, v)).collect();
-        let (mut exprs, mut src) = (Vec::new(), Vec::with_capacity(out.len()));
+        let (mut exprs, mut sources) = (Vec::new(), Vec::with_capacity(out.len()));
         for &idx in out {
-            let s = match upds.get(&idx) {
-                Some(RemoteExpr::ColumnRef { id, .. }) => *id as isize,
+            let source = match upds.get(&idx) {
+                Some(RemoteExpr::ColumnRef { id, .. }) => DirectUpdateSource::Direct(*id),
                 Some(rem) => {
+                    let expr_idx = exprs.len();
                     exprs.push(rem.as_expr(&BUILTIN_FUNCTIONS));
-                    !(exprs.len() as isize - 1)
+                    DirectUpdateSource::Eval(expr_idx)
                 }
-                None => *im.get(&idx).ok_or_else(|| ErrorCode::Internal("missing"))? as isize,
+                None => DirectUpdateSource::Direct(
+                    *im.get(&idx).ok_or_else(|| ErrorCode::Internal("missing"))?,
+                ),
             };
-            src.push(s);
+            sources.push(source);
         }
-        Ok(Self(exprs, src))
+        Ok(Self { exprs, sources })
     }
     pub(super) fn try_into_input_projections(&self) -> Option<Vec<usize>> {
-        let f = |&s: &isize| s as usize;
-        self.0.is_empty().then(|| self.1.iter().map(f).collect())
+        self.exprs.is_empty().then(|| {
+            self.sources
+                .iter()
+                .map(|s| match *s {
+                    DirectUpdateSource::Direct(col_idx) => col_idx,
+                    DirectUpdateSource::Eval(_) => unreachable!("exprs is empty"),
+                })
+                .collect()
+        })
     }
     pub(super) fn execute(&self, f: &FunctionContext, b: &DataBlock) -> Result<DataBlock> {
         let ev = Evaluator::new(b, f, &BUILTIN_FUNCTIONS);
-        let mut out = DataBlock::new(Vec::with_capacity(self.1.len()), b.num_rows());
-        for &s in &self.1 {
-            if s >= 0 {
-                out.add_entry(b.get_by_offset(s as usize).clone());
-            } else {
-                let e = &self.0[!s as usize];
-                out.add_value(ev.run(e)?, e.data_type().clone());
+        let mut out = DataBlock::new(Vec::with_capacity(self.sources.len()), b.num_rows());
+        for &source in &self.sources {
+            match source {
+                DirectUpdateSource::Direct(col_idx) => {
+                    out.add_entry(b.get_by_offset(col_idx).clone());
+                }
+                DirectUpdateSource::Eval(expr_idx) => {
+                    let e = &self.exprs[expr_idx];
+                    out.add_value(ev.run(e)?, e.data_type().clone());
+                }
             }
         }
         Ok(out)

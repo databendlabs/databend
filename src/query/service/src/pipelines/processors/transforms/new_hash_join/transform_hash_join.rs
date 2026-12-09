@@ -117,8 +117,8 @@ impl Processor for TransformHashJoin {
 
                 if self.stage_sync_barrier.reduce_quorum(1) {
                     self.rf_desc.close_broadcast();
-                    if let Some((sync_desc, _)) = &self.broadcast_right_sync {
-                        sync_desc.close_broadcast();
+                    if let Some((sync_desc, basic_state)) = &self.broadcast_right_sync {
+                        sync_desc.flush_local_and_close_broadcast(basic_state);
                     }
                 }
             }

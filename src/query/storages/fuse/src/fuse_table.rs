@@ -675,15 +675,7 @@ impl FuseTable {
             .options()
             .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
             .and_then(|s| s.parse::<BloomIndexColumns>().ok())
-            .unwrap_or_else(|| {
-                if table_info.meta.options.contains_key("TRANSIENT")
-                    || is_temp_table_by_table_info(table_info)
-                {
-                    BloomIndexColumns::None
-                } else {
-                    BloomIndexColumns::All
-                }
-            })
+            .unwrap_or(BloomIndexColumns::All)
     }
 
     /// This table, as named in the error of a missing file of it.
@@ -2196,17 +2188,29 @@ mod tests {
             BloomIndexColumns::All
         ));
 
-        let mut transient = table_info_with_db("default");
-        transient
+        // Legacy TRANSIENT tables created without `bloom_index_columns` keep Bloom pruning.
+        let mut legacy_transient = table_info_with_db("default");
+        legacy_transient
             .meta
             .options
             .insert("TRANSIENT".to_owned(), "T".to_owned());
         assert!(matches!(
-            FuseTable::resolve_bloom_index_cols(&transient),
+            FuseTable::resolve_bloom_index_cols(&legacy_transient),
+            BloomIndexColumns::All
+        ));
+
+        // Newly created TRANSIENT/TEMP tables have `bloom_index_columns = ''` injected at CREATE time.
+        let mut new_transient = legacy_transient.clone();
+        new_transient
+            .meta
+            .options
+            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), String::new());
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&new_transient),
             BloomIndexColumns::None
         ));
 
-        let mut transient_explicit = transient.clone();
+        let mut transient_explicit = legacy_transient.clone();
         transient_explicit
             .meta
             .options
@@ -2216,13 +2220,17 @@ mod tests {
             _ => panic!("expected explicit BloomIndexColumns::Specify for TRANSIENT table"),
         }
 
-        let temp = temp_table_info();
+        let mut new_temp = temp_table_info();
+        new_temp
+            .meta
+            .options
+            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), String::new());
         assert!(matches!(
-            FuseTable::resolve_bloom_index_cols(&temp),
+            FuseTable::resolve_bloom_index_cols(&new_temp),
             BloomIndexColumns::None
         ));
 
-        let mut temp_explicit = temp.clone();
+        let mut temp_explicit = temp_table_info();
         temp_explicit
             .meta
             .options

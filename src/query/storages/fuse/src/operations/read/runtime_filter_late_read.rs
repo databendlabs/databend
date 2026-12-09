@@ -30,6 +30,10 @@ use super::read_state::*;
 use crate::io::*;
 use crate::*;
 
+/// Skip two-phase late-column reads when the remaining compressed payload is below this size
+/// so tiny blocks do not pay an extra object-storage GET round trip.
+pub const MIN_LATE_RF_REMAIN_BYTES: u64 = 64 * 1024;
+
 pub type RfFingerprint = Vec<(usize, bool, bool, bool)>;
 pub fn rf_fingerprint(rfs: &[RuntimeFilterEntry]) -> RfFingerprint {
     rfs.iter()
@@ -245,17 +249,24 @@ impl LateRfPlan {
         self.rf_filters.iter().any(|f| !f.stats.bloom_disabled()) || !self.inlists.is_empty()
     }
 
+    pub fn remain_compressed_bytes(&self, part: &FuseBlockPartInfo) -> u64 {
+        Self::compressed_bytes(&self.leaves.1, part)
+    }
+
+    fn compressed_bytes(ids: &HashSet<ColumnId>, part: &FuseBlockPartInfo) -> u64 {
+        ids.iter()
+            .filter_map(|id| part.columns_meta.get(id))
+            .map(|m| m.offset_length().1)
+            .sum()
+    }
+
     pub fn is_exact_heavy(&self, part: &FuseBlockPartInfo) -> bool {
         let has_ex = self.rf_filters.iter().any(|f| {
             !f.stats.bloom_disabled() && matches!(f.kind, RuntimeFilterPredicateRef::Exact { .. })
         });
-        let sz = |ids: &HashSet<ColumnId>| -> u64 {
-            ids.iter()
-                .filter_map(|id| part.columns_meta.get(id))
-                .map(|m| m.offset_length().1)
-                .sum()
-        };
-        has_ex && sz(&self.leaves.1) >= sz(&self.leaves.0)
+        has_ex
+            && Self::compressed_bytes(&self.leaves.1, part)
+                >= Self::compressed_bytes(&self.leaves.0, part)
     }
 
     pub fn evaluate_phase1(

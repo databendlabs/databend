@@ -23,10 +23,17 @@ use crate::optimizer::ir::*;
 use crate::plans::*;
 use crate::*;
 
-const G: u64 = 1 << 30;
-type M<V> = HashMap<Symbol, V>;
+const GIB: u64 = 1 << 30;
+
 #[derive(Default)]
-struct Summary(M<DataType>, M<(f64, f64)>, bool, bool, Option<f64>);
+struct SubtreeSummary {
+    column_types: HashMap<Symbol, DataType>,
+    /// `(avg_row_bytes, avg_col_bytes)` estimated from scanned table stats.
+    column_widths: HashMap<Symbol, (f64, f64)>,
+    has_filter: bool,
+    has_join: bool,
+    base_rows: Option<f64>,
+}
 
 fn ty_width(ty: &DataType) -> (f64, u8) {
     use DataType::*;
@@ -50,120 +57,280 @@ fn ty_width(ty: &DataType) -> (f64, u8) {
         _ => (32.0, 0),
     }
 }
-fn record_scan(scan: &Scan, sum: &mut Summary) -> Option<f64> {
-    let has = |p: &Option<Vec<ScalarExpr>>| p.as_ref().is_some_and(|v| !v.is_empty());
-    let f = scan.prewhere.is_some() || has(&scan.push_down_predicates);
-    sum.2 |= f || has(&scan.secure_predicates);
+
+fn record_scan(scan: &Scan, sum: &mut SubtreeSummary) -> Option<f64> {
+    let has_preds = |p: &Option<Vec<ScalarExpr>>| p.as_ref().is_some_and(|v| !v.is_empty());
+    let has_scan_filter = scan.prewhere.is_some() || has_preds(&scan.push_down_predicates);
+    sum.has_filter |= has_scan_filter || has_preds(&scan.secure_predicates);
     let st = &scan.statistics;
-    for (&c, ty) in &st.column_data_types {
-        sum.0.entry(c).or_insert_with(|| ty.clone());
+    for (&col, ty) in &st.column_data_types {
+        sum.column_types.entry(col).or_insert_with(|| ty.clone());
     }
     let ts = st.table_stats.as_ref();
     let rows = ts.and_then(|s| s.num_rows);
-    let rb = rows.zip(ts.and_then(|s| s.data_size));
-    if let Some((r, b)) = rb.filter(|&(r, b)| r > 0 && b > 0) {
-        let ar = b as f64 / r as f64;
-        let nc = st.total_table_columns.max(st.column_data_types.len());
-        let ac = (ar / nc.max(scan.columns.len()).max(1) as f64).max(1.0);
-        for &c in &scan.columns {
-            let e = sum.1.entry(c).or_insert((ar, ac));
-            *e = (e.0.max(ar), e.1.max(ac));
+    if let Some((num_rows, data_size)) = rows
+        .zip(ts.and_then(|s| s.data_size))
+        .filter(|&(r, b)| r > 0 && b > 0)
+    {
+        let avg_row_bytes = data_size as f64 / num_rows as f64;
+        let num_cols = st.total_table_columns.max(st.column_data_types.len());
+        let avg_col_bytes =
+            (avg_row_bytes / num_cols.max(scan.columns.len()).max(1) as f64).max(1.0);
+        for &col in &scan.columns {
+            let entry = sum
+                .column_widths
+                .entry(col)
+                .or_insert((avg_row_bytes, avg_col_bytes));
+            *entry = (entry.0.max(avg_row_bytes), entry.1.max(avg_col_bytes));
         }
     }
-    let (rf, l) = (rows.map(|r| r as f64), scan.limit.map(|x| x as f64));
-    rf.zip(l).map(|(r, l)| r.min(l)).or(rf).or(l)
+    let row_count = rows.map(|r| r as f64);
+    let limit = scan.limit.map(|x| x as f64);
+    row_count
+        .zip(limit)
+        .map(|(r, l)| r.min(l))
+        .or(row_count)
+        .or(limit)
 }
-macro_rules! walk_op {
-    (p $op:expr, $sum:expr, $ch:expr, |$c:ident| $go:expr) => { walk_op!(@b $op, PhysicalRelOperator, |a: &PhysicalAggregate| a.aggregate.group_items.is_empty(), $sum, $ch, |$c| $go, PhysicalRelOperator::Exchange(_)) };
-    (l $op:expr, $sum:expr, $ch:expr, |$c:ident| $go:expr) => { walk_op!(@b $op, RelOperator, |a: &Aggregate| a.group_items.is_empty(), $sum, $ch, |$c| $go) };
-    (@b $op:expr, $ns:ident, $eg:expr, $sum:expr, $ch:expr, |$c:ident| $go:expr $(, $ex:pat)?) => {{
-        use JoinType::*; let ch = $ch; macro_rules! c0 { () => { ch.first().and_then(|$c| $go) }; }
-        match $op {
-            $ns::Scan(s) => record_scan(s, $sum), $ns::ConstantTableScan(s) => Some(s.num_rows as f64), $ns::DummyTableScan(_) => Some(1.0),
-            $ns::Filter(_) => { $sum.2 = true; c0!() } $ns::EvalScalar(e) => { for it in &e.items { $sum.0.entry(it.index).or_insert_with(|| it.scalar.data_type().into_owned()); } c0!() }
-            $ns::Limit(l) => { let c = c0!(); l.limit.map_or(c, |n| Some(c.map_or(n as f64, |v| v.min(n as f64)))) } $ns::TopN(t) => Some(c0!().map_or(t.limit as f64, |v| v.min(t.limit as f64))),
-            $ns::Aggregate(a) => { let c = c0!(); if $eg(a) { Some(1.0) } else { c } } $ns::UnionAll(_) => ch.iter().try_fold(0.0, |acc, $c| Some(acc + $go?)),
-            $ns::Join(j) => { $sum.3 = true; let (l, r) = (c0!(), ch.get(1).and_then(|$c| $go)); match j.join_type {
-                Inner | LeftSemi | RightSemi | InnerAny => l.zip(r).map(|(a, b)| a.min(b)).or(l).or(r),
-                Right | RightAnti | RightMark | RightSingle | RightAny | RightAsof => r,
-                Full | FullAsof => l.zip(r).map(|(a, b)| a + b), Cross => l.zip(r).map(|(a, b)| a * b), _ => l,
-            }}
-            $ns::Sort(_) | $ns::Window(_) | $ns::WindowGroup(_) | $ns::Udf(_) | $ns::AsyncFunction(_) $(| $ex)? => c0!(), _ => None,
+
+fn combine_join_rows(join_type: JoinType, left: Option<f64>, right: Option<f64>) -> Option<f64> {
+    use JoinType::*;
+    match join_type {
+        Inner | LeftSemi | RightSemi | InnerAny => {
+            left.zip(right).map(|(a, b)| a.min(b)).or(left).or(right)
         }
-    }};
+        Right | RightAnti | RightMark | RightSingle | RightAny | RightAsof => right,
+        Full | FullAsof => left.zip(right).map(|(a, b)| a + b),
+        Cross => left.zip(right).map(|(a, b)| a * b),
+        _ => left,
+    }
 }
-#[recursive::recursive]
-fn walk_p(e: &PExpr, s: &mut Summary) -> Option<f64> {
-    walk_op!(p e.plan(), s, e.children().collect::<Vec<_>>(), |c| walk_p(c, s))
+
+fn apply_limit_rows(child_rows: Option<f64>, limit: Option<usize>) -> Option<f64> {
+    limit.map_or(child_rows, |n| {
+        Some(child_rows.map_or(n as f64, |v| v.min(n as f64)))
+    })
 }
-#[recursive::recursive]
-fn walk_s(e: &SExpr, s: &mut Summary) -> Option<f64> {
-    walk_op!(l e.plan(), s, e.children().collect::<Vec<_>>(), |c| walk_s(c, s))
+
+fn walk_logical_op<C>(
+    op: &RelOperator,
+    children: &[C],
+    sum: &mut SubtreeSummary,
+    walk_child: &mut impl FnMut(&C, &mut SubtreeSummary) -> Option<f64>,
+) -> Option<f64> {
+    match op {
+        RelOperator::Scan(s) => record_scan(s, sum),
+        RelOperator::ConstantTableScan(s) => Some(s.num_rows as f64),
+        RelOperator::DummyTableScan(_) => Some(1.0),
+        RelOperator::Filter(_) => {
+            sum.has_filter = true;
+            children.first().and_then(|c| walk_child(c, sum))
+        }
+        RelOperator::EvalScalar(e) => {
+            for item in &e.items {
+                sum.column_types
+                    .entry(item.index)
+                    .or_insert_with(|| item.scalar.data_type().into_owned());
+            }
+            children.first().and_then(|c| walk_child(c, sum))
+        }
+        RelOperator::Limit(l) => {
+            let rows = children.first().and_then(|c| walk_child(c, sum));
+            apply_limit_rows(rows, l.limit)
+        }
+        RelOperator::TopN(t) => {
+            let rows = children.first().and_then(|c| walk_child(c, sum));
+            apply_limit_rows(rows, Some(t.limit))
+        }
+        RelOperator::Aggregate(a) => {
+            let rows = children.first().and_then(|c| walk_child(c, sum));
+            if a.group_items.is_empty() {
+                Some(1.0)
+            } else {
+                rows
+            }
+        }
+        RelOperator::UnionAll(_) => children
+            .iter()
+            .try_fold(0.0, |acc, c| Some(acc + walk_child(c, sum)?)),
+        RelOperator::Join(j) => {
+            sum.has_join = true;
+            let left = children.first().and_then(|c| walk_child(c, sum));
+            let right = children.get(1).and_then(|c| walk_child(c, sum));
+            combine_join_rows(j.join_type, left, right)
+        }
+        RelOperator::Sort(_)
+        | RelOperator::Window(_)
+        | RelOperator::WindowGroup(_)
+        | RelOperator::Udf(_)
+        | RelOperator::AsyncFunction(_) => children.first().and_then(|c| walk_child(c, sum)),
+        _ => None,
+    }
 }
+
+fn walk_physical_op<C>(
+    op: &PhysicalRelOperator,
+    children: &[C],
+    sum: &mut SubtreeSummary,
+    walk_child: &mut impl FnMut(&C, &mut SubtreeSummary) -> Option<f64>,
+) -> Option<f64> {
+    match op {
+        PhysicalRelOperator::Scan(s) => record_scan(s, sum),
+        PhysicalRelOperator::ConstantTableScan(s) => Some(s.num_rows as f64),
+        PhysicalRelOperator::DummyTableScan(_) => Some(1.0),
+        PhysicalRelOperator::Filter(_) => {
+            sum.has_filter = true;
+            children.first().and_then(|c| walk_child(c, sum))
+        }
+        PhysicalRelOperator::EvalScalar(e) => {
+            for item in &e.items {
+                sum.column_types
+                    .entry(item.index)
+                    .or_insert_with(|| item.scalar.data_type().into_owned());
+            }
+            children.first().and_then(|c| walk_child(c, sum))
+        }
+        PhysicalRelOperator::Limit(l) => {
+            let rows = children.first().and_then(|c| walk_child(c, sum));
+            apply_limit_rows(rows, l.limit)
+        }
+        PhysicalRelOperator::TopN(t) => {
+            let rows = children.first().and_then(|c| walk_child(c, sum));
+            apply_limit_rows(rows, Some(t.limit))
+        }
+        PhysicalRelOperator::Aggregate(a) => {
+            let rows = children.first().and_then(|c| walk_child(c, sum));
+            if a.aggregate.group_items.is_empty() {
+                Some(1.0)
+            } else {
+                rows
+            }
+        }
+        PhysicalRelOperator::UnionAll(_) => children
+            .iter()
+            .try_fold(0.0, |acc, c| Some(acc + walk_child(c, sum)?)),
+        PhysicalRelOperator::Join(j) => {
+            sum.has_join = true;
+            let left = children.first().and_then(|c| walk_child(c, sum));
+            let right = children.get(1).and_then(|c| walk_child(c, sum));
+            combine_join_rows(j.join_type, left, right)
+        }
+        PhysicalRelOperator::Sort(_)
+        | PhysicalRelOperator::Window(_)
+        | PhysicalRelOperator::WindowGroup(_)
+        | PhysicalRelOperator::Udf(_)
+        | PhysicalRelOperator::AsyncFunction(_)
+        | PhysicalRelOperator::Exchange(_) => children.first().and_then(|c| walk_child(c, sum)),
+        _ => None,
+    }
+}
+
 #[recursive::recursive]
-fn walk_m(m: &Memo, g: IndexType, v: &mut HashSet<IndexType>, s: &mut Summary) -> Option<f64> {
+fn walk_p(expr: &PExpr, sum: &mut SubtreeSummary) -> Option<f64> {
+    let children: Vec<_> = expr.children().collect();
+    walk_physical_op(expr.plan(), &children, sum, &mut |c, s| walk_p(c, s))
+}
+
+#[recursive::recursive]
+fn walk_s(expr: &SExpr, sum: &mut SubtreeSummary) -> Option<f64> {
+    let children: Vec<_> = expr.children().collect();
+    walk_logical_op(expr.plan(), &children, sum, &mut |c, s| walk_s(c, s))
+}
+
+#[recursive::recursive]
+fn walk_m(
+    memo: &Memo,
+    group_id: IndexType,
+    visited: &mut HashSet<IndexType>,
+    sum: &mut SubtreeSummary,
+) -> Option<f64> {
     use MemoOperator::*;
     use PhysicalRelOperator::Exchange;
-    if !v.insert(g) {
+    if !visited.insert(group_id) {
         return None;
     }
-    let ms = &m.group(g).ok()?.m_exprs;
-    let ex = |e: &MExpr| matches!(&e.plan, Physical(p) if matches!(**p, Exchange(_)));
-    let log = ms.iter().find(|e| e.plan.is_logical());
-    let me = log.or_else(|| ms.iter().find(|e| !ex(e))).or(ms.first())?;
-    let res = match &me.plan {
-        Logical(o) => walk_op!(l o.as_ref(), s, &me.children, |c| walk_m(m, *c, v, s)),
-        Physical(o) => walk_op!(p o.as_ref(), s, &me.children, |c| walk_m(m, *c, v, s)),
+    let m_exprs = &memo.group(group_id).ok()?.m_exprs;
+    let is_exchange = |e: &MExpr| matches!(&e.plan, Physical(p) if matches!(**p, Exchange(_)));
+    let logical = m_exprs.iter().find(|e| e.plan.is_logical());
+    let chosen = logical
+        .or_else(|| m_exprs.iter().find(|e| !is_exchange(e)))
+        .or(m_exprs.first())?;
+    let res = match &chosen.plan {
+        Logical(op) => walk_logical_op(op.as_ref(), &chosen.children, sum, &mut |&c, s| {
+            walk_m(memo, c, visited, s)
+        }),
+        Physical(op) => walk_physical_op(op.as_ref(), &chosen.children, sum, &mut |&c, s| {
+            walk_m(memo, c, visited, s)
+        }),
     };
-    v.remove(&g);
+    visited.remove(&group_id);
     res
 }
-fn eval_budget(jt: JoinType, cs: &ColumnSet, st: &StatInfo, s: &Summary, mem: u64) -> (bool, f64) {
+
+fn eval_budget(
+    jt: JoinType,
+    cs: &ColumnSet,
+    st: &StatInfo,
+    sum: &SubtreeSummary,
+    mem: u64,
+) -> (bool, f64) {
     use JoinType::*;
     let (mut bytes, mut max_w, mut wide) = (16.0_f64, 0.0_f64, cs.len() >= 32);
     for col in cs {
-        let (r_b, c_b) = s.1.get(col).copied().unwrap_or((0.0, 0.0));
-        let sb = |d| if c_b > 0.0 { c_b.max(8.0) } else { d };
-        let (b, wr) = match (s.0.get(col), st.statistics.column_stats.get(col)) {
-            (Some(ty), _) => {
-                let (w, k) = ty_width(ty);
-                wide |= k == 2;
-                let b = if k == 1 { sb(w) } else { w };
-                (b, if k == 2 { r_b } else { 0.0 })
+        let (avg_row_bytes, avg_col_bytes) =
+            sum.column_widths.get(col).copied().unwrap_or((0.0, 0.0));
+        let str_bytes = |default_w| {
+            if avg_col_bytes > 0.0 {
+                avg_col_bytes.max(8.0)
+            } else {
+                default_w
             }
-            (None, Some(ColumnStat::Bytes { .. })) => (sb(64.0), 0.0),
-            (None, Some(_)) => (8.0, 0.0),
-            (None, None) => (16.0, r_b),
         };
-        bytes += b;
-        max_w = max_w.max(wr);
+        let (col_bytes, wide_row) = match (
+            sum.column_types.get(col),
+            st.statistics.column_stats.get(col),
+        ) {
+            (Some(ty), _) => {
+                let (w, kind) = ty_width(ty);
+                wide |= kind == 2;
+                let b = if kind == 1 { str_bytes(w) } else { w };
+                (b, if kind == 2 { avg_row_bytes } else { 0.0 })
+            }
+            (None, Some(ColumnStat::Bytes { .. })) => (str_bytes(64.0), 0.0),
+            (None, Some(_)) => (8.0, 0.0),
+            (None, None) => (16.0, avg_row_bytes),
+        };
+        bytes += col_bytes;
+        max_w = max_w.max(wide_row);
     }
-    let row = bytes.max(max_w);
-    let wide = wide || row >= 512.0;
-    let right = matches!(jt, Right | RightAnti | RightSemi);
+    let row_bytes = bytes.max(max_w);
+    let wide = wide || row_bytes >= 512.0;
+    let is_right = matches!(jt, Right | RightAnti | RightSemi);
     let est = st.cardinality.max(0.0);
-    let b =
-        s.4.filter(|&v| v > 0.0 && st.statistics.precise_cardinality.is_none());
-    let eff = match b {
-        Some(b) if est == 0.0 => (b * if right { 0.05 } else { 0.01 }).max(1.0),
-        Some(b) if right && (s.2 || s.3) => est.max(b * 0.05),
-        Some(b) if wide && s.2 => est.max(b * 0.01),
+    let base_rows = sum
+        .base_rows
+        .filter(|&v| v > 0.0 && st.statistics.precise_cardinality.is_none());
+    let eff = match base_rows {
+        Some(b) if est == 0.0 => (b * if is_right { 0.05 } else { 0.01 }).max(1.0),
+        Some(b) if is_right && (sum.has_filter || sum.has_join) => est.max(b * 0.05),
+        Some(b) if wide && sum.has_filter => est.max(b * 0.01),
         _ => est,
     };
-    let (d, lo, hi, def) = match right {
-        true => (16, 64 << 20, 2 * G, G),
-        false => (4, 8 * G, 16 * G, 8 * G),
+    let (div, lo, hi, default_cap) = match is_right {
+        true => (16, 64 << 20, 2 * GIB, GIB),
+        false => (4, 8 * GIB, 16 * GIB, 8 * GIB),
     };
-    let cap = if mem > 0 { mem / d } else { def };
-    (eff * row <= cap.clamp(lo, hi) as f64, eff)
+    let cap = if mem > 0 { mem / div } else { default_cap };
+    (eff * row_bytes <= cap.clamp(lo, hi) as f64, eff)
 }
+
 pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, j: JoinType) -> Result<(bool, f64)> {
     let s = c.get_settings();
     let sc = StatContext::new(c.get_function_context()?, &s);
     let bstat = r.derive_cardinality_child(1, &sc)?;
     let bprop = r.derive_relational_prop_child(1)?;
-    let mut sum = Summary::default();
-    sum.4 = match r {
+    let mut sum = SubtreeSummary::default();
+    sum.base_rows = match r {
         RelExpr::PExpr { expr } => expr.child(1).ok().and_then(|x| walk_p(x, &mut sum)),
         RelExpr::SExpr { expr } => expr.child(1).ok().and_then(|x| walk_s(x, &mut sum)),
         RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => expr
@@ -174,6 +341,7 @@ pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, j: JoinType) -> Resu
     let (cs, mem) = (&bprop.output_columns, s.get_max_memory_usage()?);
     Ok(eval_budget(j, cs, &bstat, &sum, mem))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,7 +351,7 @@ mod tests {
         use JoinType::*;
         let i64t = Number(NumberDataType::Int64);
         assert!(ty_width(&Variant) == (4096.0, 2) && ty_width(&i64t) == (8.0, 0));
-        let chk = |s: &Summary, cs: &ColumnSet, jt, cardinality, precise_cardinality| {
+        let chk = |s: &SubtreeSummary, cs: &ColumnSet, jt, cardinality, precise_cardinality| {
             let statistics = crate::optimizer::ir::Statistics {
                 precise_cardinality,
                 ..Default::default()
@@ -192,25 +360,32 @@ mod tests {
                 cardinality,
                 statistics,
             };
-            eval_budget(jt, cs, &st, s, 32 * G).0
+            eval_budget(jt, cs, &st, s, 32 * GIB).0
         };
         let (s1, s2) = (Symbol::new(1), Symbol::new(2));
         let (c12, c30) = (
             ColumnSet::from([s1, s2]),
             (50..80).map(Symbol::new).collect(),
         );
-        let mut s = Summary::default();
-        (s.2, s.4) = (true, Some(508e6));
-        s.0.extend([(s1, i64t), (s2, Variant)]);
-        s.1.insert(s2, (32_768.0, 16_384.0));
+        let mut s = SubtreeSummary {
+            has_filter: true,
+            base_rows: Some(508e6),
+            ..Default::default()
+        };
+        s.column_types.extend([(s1, i64t), (s2, Variant)]);
+        s.column_widths.insert(s2, (32_768.0, 16_384.0));
         assert!(!chk(&s, &c12, Inner, 0.0, None) && !chk(&s, &c12, Right, 17.12e6, None));
         assert!(!chk(&s, &c12, Right, 0.0, None));
-        (s.2, s.4) = (false, Some(100e3));
-        s.0.insert(s2, String);
-        s.1.insert(s2, (48.0, 24.0));
+        s.has_filter = false;
+        s.base_rows = Some(100e3);
+        s.column_types.insert(s2, String);
+        s.column_widths.insert(s2, (48.0, 24.0));
         assert!(chk(&s, &c12, Right, 100e3, Some(100_000)));
-        s = Summary::default();
-        (s.3, s.4) = (true, Some(164e3));
+        s = SubtreeSummary {
+            has_join: true,
+            base_rows: Some(164e3),
+            ..Default::default()
+        };
         assert!(chk(&s, &c30, Right, 164e3, None));
     }
 }

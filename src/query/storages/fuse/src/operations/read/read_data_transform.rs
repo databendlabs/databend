@@ -195,7 +195,8 @@ impl ReadDataTransform {
         let Some(plan) = self.late_rf.0.as_mut().filter(|p| p.has_active()) else {
             return Ok(None);
         };
-        if !self.late_rf.2.allow() {
+        if plan.remain_compressed_bytes(info) < MIN_LATE_RF_REMAIN_BYTES || !self.late_rf.2.allow()
+        {
             return Ok(None);
         }
         let (rf_ctx, rem_ctx) = (plan.rf_ctx.clone(), plan.rem_ctx.clone());

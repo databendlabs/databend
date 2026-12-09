@@ -76,6 +76,7 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_USER_DICTIONARY_LOCATION;
+use databend_storages_common_table_meta::table::OPT_KEY_BLOOM_INDEX_COLUMNS;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING_BEGIN_VER;
 use databend_storages_common_table_meta::table::OPT_KEY_COMMENT;
@@ -1060,6 +1061,8 @@ impl CreateTableInterpreter {
                     "1".to_string(),
                 );
             }
+
+            apply_default_transient_bloom_index_option(&mut options);
         }
         let comment = options.remove(OPT_KEY_COMMENT);
         let indexes = self.plan.table_indexes.clone().unwrap_or_default();
@@ -1229,6 +1232,20 @@ impl CreateTableInterpreter {
     }
 }
 
+/// Newly created `TRANSIENT` and `TEMP` tables default to `bloom_index_columns = ''` unless
+/// the user explicitly configured `bloom_index_columns`, avoiding Bloom write overhead on
+/// short-lived staging tables while keeping existing tables without the option on `All`.
+fn apply_default_transient_bloom_index_option(options: &mut BTreeMap<String, String>) {
+    let is_transient_or_temp = options.keys().any(|k| k.eq_ignore_ascii_case("TRANSIENT"))
+        || options.contains_key(OPT_KEY_TEMP_PREFIX);
+    let has_bloom_opt = options
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(OPT_KEY_BLOOM_INDEX_COLUMNS));
+    if is_transient_or_temp && !has_bloom_opt {
+        options.insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_string(), String::new());
+    }
+}
+
 pub fn is_valid_column(name: &str) -> Result<()> {
     if is_internal_column(name) {
         return Err(ErrorCode::TableWithInternalColumnName(format!(
@@ -1237,4 +1254,57 @@ pub fn is_valid_column(name: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_default_transient_bloom_index_option() {
+        let mut regular = BTreeMap::new();
+        apply_default_transient_bloom_index_option(&mut regular);
+        assert!(!regular.contains_key(OPT_KEY_BLOOM_INDEX_COLUMNS));
+
+        let mut transient = BTreeMap::from([("TRANSIENT".to_string(), "T".to_string())]);
+        apply_default_transient_bloom_index_option(&mut transient);
+        assert_eq!(
+            transient
+                .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
+                .map(String::as_str),
+            Some("")
+        );
+
+        let mut temp = BTreeMap::from([(OPT_KEY_TEMP_PREFIX.to_string(), "tmp".to_string())]);
+        apply_default_transient_bloom_index_option(&mut temp);
+        assert_eq!(
+            temp.get(OPT_KEY_BLOOM_INDEX_COLUMNS).map(String::as_str),
+            Some("")
+        );
+
+        let mut transient_explicit_upper = BTreeMap::from([
+            ("TRANSIENT".to_string(), "T".to_string()),
+            ("BLOOM_INDEX_COLUMNS".to_string(), "id".to_string()),
+        ]);
+        apply_default_transient_bloom_index_option(&mut transient_explicit_upper);
+        assert!(!transient_explicit_upper.contains_key(OPT_KEY_BLOOM_INDEX_COLUMNS));
+        assert_eq!(
+            transient_explicit_upper
+                .get("BLOOM_INDEX_COLUMNS")
+                .map(String::as_str),
+            Some("id")
+        );
+
+        let mut temp_explicit = BTreeMap::from([
+            (OPT_KEY_TEMP_PREFIX.to_string(), "tmp".to_string()),
+            (OPT_KEY_BLOOM_INDEX_COLUMNS.to_string(), "a,b".to_string()),
+        ]);
+        apply_default_transient_bloom_index_option(&mut temp_explicit);
+        assert_eq!(
+            temp_explicit
+                .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
+                .map(String::as_str),
+            Some("a,b")
+        );
+    }
 }
