@@ -116,22 +116,23 @@ statement ok
 INSERT INTO qt_top1_float
 SELECT 1, -CAST(0.0 AS DOUBLE), 2
 UNION ALL
-SELECT number + 10, CAST(number AS DOUBLE), number FROM numbers(80)
+SELECT number + 10, CAST(number AS DOUBLE), number FROM numbers(400)
 
 statement ok
 INSERT INTO qt_top1_float
 SELECT 1, CAST(0.0 AS DOUBLE), 1
 UNION ALL
-SELECT number + 200, CAST(number AS DOUBLE), number FROM numbers(80)
+SELECT number + 500, CAST(number AS DOUBLE), number FROM numbers(400)
 
-query II
+query B
 SELECT
     (SELECT SUM(CASE WHEN k = 1 THEN id ELSE 0 END)
-     FROM (SELECT k, id FROM qt_top1_float QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY f ASC, id ASC) = 1)),
+     FROM (SELECT k, id FROM qt_top1_float QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY f ASC, id ASC) = 1))
+    =
     (SELECT SUM(CASE WHEN k = 1 AND rn = 1 THEN id ELSE 0 END)
      FROM (SELECT k, id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY f ASC, id ASC) AS rn FROM qt_top1_float QUALIFY rn <= 2))
 ----
-2 2
+1
 
 statement ok
 DROP TABLE qt_top1_float
