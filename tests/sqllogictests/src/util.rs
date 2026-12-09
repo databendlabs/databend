@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use glob::glob;
 use serde::Deserialize;
@@ -242,14 +244,28 @@ pub enum ColumnType {
     Any,
 }
 
+/// Accept any char in `query <types>` as `Any`.
+///
+/// Set by `--skip_column_type_check`: compat tests run test files from old releases, which use
+/// chars outside `BTIR?` (such as `F`, `S`, `A`) and would otherwise fail to parse.
+static LENIENT_COLUMN_TYPES: AtomicBool = AtomicBool::new(false);
+
+pub fn set_lenient_column_types(lenient: bool) {
+    LENIENT_COLUMN_TYPES.store(lenient, Ordering::Relaxed);
+}
+
 impl sqllogictest::ColumnType for ColumnType {
+    /// `B`, `T`, `I`, `R` declare a type and `?` opts the column out of the check. Any other
+    /// char is a parse error, unless lenient column types are enabled.
     fn from_char(value: char) -> Option<Self> {
         match value {
             'B' => Some(Self::Bool),
             'T' => Some(Self::Text),
             'I' => Some(Self::Integer),
             'R' => Some(Self::FloatingPoint),
-            _ => Some(Self::Any),
+            '?' => Some(Self::Any),
+            _ if LENIENT_COLUMN_TYPES.load(Ordering::Relaxed) => Some(Self::Any),
+            _ => None,
         }
     }
 
@@ -262,6 +278,27 @@ impl sqllogictest::ColumnType for ColumnType {
             Self::Any => '?',
         }
     }
+}
+
+/// Checks the column types declared by `query <types>` against the types reported by the
+/// client.
+///
+/// `Any` on either side matches every type: `?` in a test file opts a column out, and the
+/// clients report `Any` for types without a sqllogictest type char (Date, Timestamp, ...).
+/// An empty `actual` means the client cannot tell the types (the MySQL client derives them
+/// from the first row, so an empty result has none), and is accepted.
+#[allow(clippy::ptr_arg)]
+pub fn column_type_validator(actual: &Vec<ColumnType>, expected: &Vec<ColumnType>) -> bool {
+    if actual.is_empty() {
+        return true;
+    }
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, expected)| {
+                actual == expected || *actual == ColumnType::Any || *expected == ColumnType::Any
+            })
 }
 
 #[cfg(test)]
@@ -289,6 +326,7 @@ mod tests {
             enable_sandbox: false,
             debug: false,
             bench: false,
+            skip_column_type_check: false,
             force_load: false,
             database: "default".to_string(),
             port: 8000,
@@ -448,5 +486,89 @@ mod tests {
         let files = collect_files(&args).unwrap();
 
         assert_eq!(files, vec![keep_file]);
+    }
+
+    #[test]
+    fn column_type_validator_matches_types() {
+        use ColumnType::*;
+
+        assert!(column_type_validator(&vec![Integer, Text], &vec![
+            Integer, Text
+        ]));
+        assert!(column_type_validator(&vec![Integer, Any], &vec![Any, Text]));
+        // The MySQL client reports no types for an empty result.
+        assert!(column_type_validator(&vec![], &vec![Integer]));
+
+        assert!(!column_type_validator(&vec![Integer], &vec![Text]));
+        assert!(!column_type_validator(&vec![FloatingPoint], &vec![Integer]));
+        assert!(!column_type_validator(&vec![Bool], &vec![Integer]));
+        assert!(!column_type_validator(&vec![Integer, Text], &vec![Integer]));
+        assert!(!column_type_validator(&vec![Integer], &vec![]));
+    }
+
+    #[test]
+    fn column_type_from_char() {
+        use sqllogictest::ColumnType as _;
+
+        assert_eq!(ColumnType::from_char('B'), Some(ColumnType::Bool));
+        assert_eq!(ColumnType::from_char('T'), Some(ColumnType::Text));
+        assert_eq!(ColumnType::from_char('I'), Some(ColumnType::Integer));
+        assert_eq!(ColumnType::from_char('R'), Some(ColumnType::FloatingPoint));
+        assert_eq!(ColumnType::from_char('?'), Some(ColumnType::Any));
+        for ch in ['F', 'S', 'A'] {
+            assert_eq!(ColumnType::from_char(ch), None, "{ch}");
+        }
+
+        set_lenient_column_types(true);
+        let lenient = ['F', 'S', 'A'].map(ColumnType::from_char);
+        set_lenient_column_types(false);
+        assert_eq!(lenient, [Some(ColumnType::Any); 3]);
+    }
+
+    struct FixedTypeDB(Vec<ColumnType>);
+
+    #[async_trait::async_trait]
+    impl sqllogictest::AsyncDB for FixedTypeDB {
+        type Error = std::io::Error;
+        type ColumnType = ColumnType;
+
+        async fn run(
+            &mut self,
+            _sql: &str,
+        ) -> std::result::Result<sqllogictest::DBOutput<ColumnType>, Self::Error> {
+            Ok(sqllogictest::DBOutput::Rows {
+                types: self.0.clone(),
+                rows: vec![vec!["1".to_string(); self.0.len()]],
+            })
+        }
+
+        async fn shutdown(&mut self) {}
+    }
+
+    fn run_with_column_types(
+        actual: Vec<ColumnType>,
+        script: &str,
+    ) -> std::result::Result<(), sqllogictest::TestError> {
+        let mut runner = sqllogictest::Runner::new(move || {
+            let actual = actual.clone();
+            async move { Ok(FixedTypeDB(actual)) }
+        });
+        runner.with_column_validator(column_type_validator);
+        runner.run_script(script)
+    }
+
+    #[test]
+    fn runner_fails_on_column_type_mismatch() {
+        let err = run_with_column_types(vec![ColumnType::Integer], "query T\nselect 1\n----\n1\n")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                sqllogictest::TestErrorKind::QueryResultColumnsMismatch { .. }
+            ),
+            "{err}"
+        );
+
+        run_with_column_types(vec![ColumnType::Integer], "query I\nselect 1\n----\n1\n").unwrap();
     }
 }

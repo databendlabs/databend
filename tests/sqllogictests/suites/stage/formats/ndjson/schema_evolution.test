@@ -127,7 +127,7 @@ schema_evolution=(
   sample_total_records=auto
 )
 
-query ???
+query TTTTT
 desc t_ndjson_schema_evolution_depth;
 ----
 a INT YES NULL (empty)
