@@ -138,6 +138,15 @@ impl<'a> CoreExprArena<'a> {
         }
     }
 
+    /// Whether the expression has a subquery, also in a lambda body.
+    pub(crate) fn contains_subquery(&self, root: CoreExprId) -> bool {
+        let mut found = false;
+        self.visit_outside_subqueries(root, &mut |expr, _| {
+            found |= matches!(expr, CoreExpr::Subquery { .. });
+        });
+        found
+    }
+
     /// The names of the calls of user-defined functions outside subqueries.
     pub(crate) fn udf_call_names(&self, root: CoreExprId) -> Vec<&'a Identifier> {
         let mut names = Vec::new();

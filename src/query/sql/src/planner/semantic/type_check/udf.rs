@@ -1040,6 +1040,15 @@ where A: super::TypeCheckAdapter
         type_checker.inherited_folding_policy = Some(self.scalar_folding_policy());
         let mut arena = type_checker.core_expr_arena();
         let root = arena.lower_ast_expr(&expr)?;
+        // The body is bound with a metadata of its own, which the query never
+        // sees, so the tables and columns of a subquery in it would be unknown
+        // to the plan. A UDF called in the body is checked when it is bound.
+        if arena.contains_subquery(root) {
+            return Err(ErrorCode::SemanticError(format!(
+                "subqueries are not supported in the body of SQL UDF `{func_name}`"
+            ))
+            .set_span(span));
+        }
         // The body of a UDF called in a lambda body is a part of that body,
         // which must compile into the expression evaluated per element. The
         // nodes it cannot hold are rejected as in the lambda body, and an

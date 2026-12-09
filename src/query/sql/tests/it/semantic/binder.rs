@@ -665,6 +665,37 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             ],
             sql: "SELECT sql_scalar_capture(a) FROM t",
         },
+        SqlTestCase {
+            name: "sql_udf_body_subquery_is_rejected",
+            description: "A subquery in the body of a SQL UDF is rejected, as the body is bound with a metadata the query does not see.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE TABLE s(c INT)",
+                "CREATE OR REPLACE FUNCTION sql_count_plus (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM s) + x $$",
+            ],
+            sql: "SELECT sql_count_plus(a) FROM t",
+        },
+        SqlTestCase {
+            name: "lambda_udf_body_exists_subquery_is_rejected",
+            description: "An EXISTS subquery in the body of a lambda UDF is rejected too.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE TABLE s(c INT)",
+                "CREATE OR REPLACE FUNCTION lambda_exists AS (x) -> EXISTS (SELECT 1 FROM s WHERE x > 0)",
+            ],
+            sql: "SELECT lambda_exists(a) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_calling_udf_with_body_subquery_is_rejected",
+            description: "A SQL UDF that calls one with a subquery in its body is rejected where the called UDF is bound.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE TABLE s(c INT)",
+                "CREATE OR REPLACE FUNCTION sql_inner_count AS (x) -> (SELECT count(*) FROM s) + x",
+                "CREATE OR REPLACE FUNCTION sql_outer_count AS (x) -> sql_inner_count(x)",
+            ],
+            sql: "SELECT sql_outer_count(a) FROM t",
+        },
     ];
 
     run_binder_cases("binder_nested_udf.txt", &cases).await

@@ -396,4 +396,30 @@ DROP FUNCTION IF EXISTS wrap_script_add_one
 statement ok
 DROP FUNCTION IF EXISTS script_add_one
 
+## a subquery in the body of a SQL UDF is rejected
+
+statement ok
+CREATE OR REPLACE TABLE udf_subquery_t(a INT, b INT)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_count_plus (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM udf_subquery_t) + x $$
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_count_plus_outer AS (x) -> udf_count_plus(x)
+
+statement error 1065
+SELECT udf_count_plus(a) FROM udf_subquery_t
+
+statement error 1065
+SELECT udf_count_plus_outer(a) FROM udf_subquery_t
+
+statement ok
+DROP FUNCTION udf_count_plus_outer
+
+statement ok
+DROP FUNCTION udf_count_plus
+
+statement ok
+DROP TABLE udf_subquery_t
+
 # TODO: UDF Timestamp Timezone

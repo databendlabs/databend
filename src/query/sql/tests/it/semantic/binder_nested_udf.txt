@@ -90,7 +90,7 @@ description: The body of a SQL UDF called in a lambda body is a part of it, so a
 sql: SELECT array_transform([a], x -> sql_add_subquery(x)) FROM t
 status: error
 code: 1065
-message: subqueries can not be used in lambda function
+message: subqueries are not supported in the body of SQL UDF `sql_add_subquery`
 
 === sql_udf_with_long_in_list_inside_sql_lambda_body_keeps_the_list ===
 description: A long IN list in the body of a SQL UDF called in a lambda body is kept, as in the lambda body, rather than turned into a subquery.
@@ -160,4 +160,25 @@ EvalScalar
     ├── order by: []
     └── limit: NONE
 
+
+=== sql_udf_body_subquery_is_rejected ===
+description: A subquery in the body of a SQL UDF is rejected, as the body is bound with a metadata the query does not see.
+sql: SELECT sql_count_plus(a) FROM t
+status: error
+code: 1065
+message: subqueries are not supported in the body of SQL UDF `sql_count_plus`
+
+=== lambda_udf_body_exists_subquery_is_rejected ===
+description: An EXISTS subquery in the body of a lambda UDF is rejected too.
+sql: SELECT lambda_exists(a) FROM t
+status: error
+code: 1065
+message: subqueries are not supported in the body of SQL UDF `lambda_exists`
+
+=== sql_udf_calling_udf_with_body_subquery_is_rejected ===
+description: A SQL UDF that calls one with a subquery in its body is rejected where the called UDF is bound.
+sql: SELECT sql_outer_count(a) FROM t
+status: error
+code: 1065
+message: subqueries are not supported in the body of SQL UDF `sql_inner_count`
 
