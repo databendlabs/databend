@@ -307,6 +307,11 @@ pub fn fallback_storage_params(
     let Some(StorageParams::S3(dropped_s3)) = &dropped.meta.storage_params else {
         return None;
     };
+    // A dropped database keeps its tables' name mappings, so the "current" table can be the
+    // dropped table itself.
+    if current_id == dropped.ident.table_id {
+        return None;
+    }
     let Some(StorageParams::S3(current_s3)) = &current.storage_params else {
         return None;
     };
@@ -314,6 +319,15 @@ pub fn fallback_storage_params(
         || current_s3.endpoint_url.trim_end_matches('/')
             != dropped_s3.endpoint_url.trim_end_matches('/')
     {
+        return None;
+    }
+    let mut params = dropped_s3.clone();
+    params.access_key_id = current_s3.access_key_id.clone();
+    params.secret_access_key = current_s3.secret_access_key.clone();
+    params.security_token = current_s3.security_token.clone();
+    params.role_arn = current_s3.role_arn.clone();
+    params.external_id = current_s3.external_id.clone();
+    if params == *dropped_s3 {
         return None;
     }
     // The retry removes the dropped table's directory recursively. Do not let it reach the
@@ -329,15 +343,6 @@ pub fn fallback_storage_params(
             "skip credential fallback for dropped table {}: its directory {} overlaps {} of current table {}",
             dropped.ident.table_id, dropped_dir, current_dir, current_id
         );
-        return None;
-    }
-    let mut params = dropped_s3.clone();
-    params.access_key_id = current_s3.access_key_id.clone();
-    params.secret_access_key = current_s3.secret_access_key.clone();
-    params.security_token = current_s3.security_token.clone();
-    params.role_arn = current_s3.role_arn.clone();
-    params.external_id = current_s3.external_id.clone();
-    if params == *dropped_s3 {
         return None;
     }
     Some(StorageParams::S3(params))

@@ -863,6 +863,9 @@ fn test_fuse_vacuum_fallback_storage_params() {
     other_endpoint.endpoint_url = "https://minio:9000".to_string();
     assert!(fallback_storage_params(&dropped, 20, &meta(other_endpoint, None)).is_none());
 
+    // The dropped table itself, e.g. in a dropped database.
+    assert!(fallback_storage_params(&dropped, 10, &meta(s3("/t/", "new", ""), None)).is_none());
+
     // Same credentials.
     assert!(fallback_storage_params(&dropped, 20, &meta(dropped_s3, None)).is_none());
 
