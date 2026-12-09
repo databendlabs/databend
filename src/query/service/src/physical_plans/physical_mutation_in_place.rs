@@ -151,15 +151,10 @@ impl IPhysicalPlan for MutationInPlace {
             .build_table_by_table_info(&self.table_info, None)?;
         let table = FuseTable::try_from_table(tbl.as_ref())?;
         let block_thresholds = table.get_block_thresholds();
-        let cluster_stats_gen = table.get_cluster_stats_gen(
-            builder.ctx.clone(),
-            0,
-            block_thresholds,
-            DataSchema::from(table.schema_with_stream()).into(),
-        )?;
-        // The patched blocks are stored blocks, without the virtual computed columns.
+        // The patched and the not matched blocks are stored blocks, without the virtual computed
+        // columns.
         let stored_schema = table.schema_with_stream().remove_virtual_computed_fields();
-        let patch_cluster_stats_gen = table.get_cluster_stats_gen(
+        let cluster_stats_gen = table.get_cluster_stats_gen(
             builder.ctx.clone(),
             0,
             block_thresholds,
@@ -231,7 +226,7 @@ impl IPhysicalPlan for MutationInPlace {
                 let patchers = table.in_place_update_patchers(
                     builder.ctx.clone(),
                     &self.spec,
-                    patch_cluster_stats_gen.clone(),
+                    cluster_stats_gen.clone(),
                     self.segments.clone(),
                     self.table_meta_timestamps,
                     max_threads,
