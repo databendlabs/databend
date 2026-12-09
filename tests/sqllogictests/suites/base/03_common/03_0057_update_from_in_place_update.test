@@ -7,6 +7,9 @@ CREATE OR REPLACE DATABASE test_update_in_place_update
 statement ok
 USE test_update_in_place_update
 
+## Keep the block layout each statement writes. An INSERT from numbers(n) whose blocks are
+## counted ends with ORDER BY: on a cluster, every node can read a part of numbers(n) and writes
+## its own blocks, and the sort gathers the rows to one node, which writes one block.
 statement ok
 set enable_compact_after_write = 0
 
@@ -248,7 +251,7 @@ statement ok
 CREATE OR REPLACE TABLE pu_ref(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100
 
 statement ok
-INSERT INTO pu_ref SELECT number, number, 's' || number::STRING FROM numbers(300)
+INSERT INTO pu_ref SELECT number, number, 's' || number::STRING FROM numbers(300) ORDER BY number
 
 query I
 UPDATE pu_ref SET a = s.v + 1000 FROM pu_src AS s WHERE pu_ref.id = s.id
@@ -262,7 +265,7 @@ statement ok
 CREATE OR REPLACE TABLE pu(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
 
 statement ok
-INSERT INTO pu SELECT number, number, 's' || number::STRING FROM numbers(300)
+INSERT INTO pu SELECT number, number, 's' || number::STRING FROM numbers(300) ORDER BY number
 
 query I
 UPDATE pu SET a = s.v + 1000 FROM pu_src AS s WHERE pu.id = s.id
@@ -296,7 +299,7 @@ statement ok
 CREATE OR REPLACE TABLE pd(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
 
 statement ok
-INSERT INTO pd SELECT number, number, 's' || number::STRING FROM numbers(300)
+INSERT INTO pd SELECT number, number, 's' || number::STRING FROM numbers(300) ORDER BY number
 
 query I
 UPDATE pd SET a = s.v + 1000 FROM pu_src AS s WHERE pd.id = s.id

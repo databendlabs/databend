@@ -8,7 +8,9 @@ CREATE OR REPLACE DATABASE test_in_place_update
 statement ok
 USE test_in_place_update
 
-## Keep the block layout each statement writes.
+## Keep the block layout each statement writes. An INSERT from numbers(n) whose blocks are
+## counted ends with ORDER BY: on a cluster, every node can read a part of numbers(n) and writes
+## its own blocks, and the sort gathers the rows to one node, which writes one block.
 statement ok
 set enable_compact_after_write = 0
 
@@ -834,10 +836,10 @@ statement ok
 CREATE OR REPLACE TABLE nop(id INT, v INT, s STRING) ROW_PER_BLOCK = 100
 
 statement ok
-INSERT INTO nop SELECT number, number, 's' || number::STRING FROM numbers(100)
+INSERT INTO nop SELECT number, number, 's' || number::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO nop SELECT number + 100, number, 's' || (number + 100)::STRING FROM numbers(100)
+INSERT INTO nop SELECT number + 100, number, 's' || (number + 100)::STRING FROM numbers(100) ORDER BY number
 
 statement ok
 CREATE OR REPLACE TABLE nop_blocks AS SELECT DISTINCT _block_name AS name FROM nop
@@ -881,7 +883,7 @@ statement ok
 CREATE OR REPLACE TABLE pu_ref(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100
 
 statement ok
-INSERT INTO pu SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300)
+INSERT INTO pu SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300) ORDER BY number
 
 statement ok
 INSERT INTO pu_ref SELECT * FROM pu
@@ -992,16 +994,16 @@ statement ok
 CREATE OR REPLACE TABLE pdl_ref(id INT NOT NULL, a INT, s STRING, c STRING)
 
 statement ok
-INSERT INTO pdl SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(100)
+INSERT INTO pdl SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO pdl SELECT number + 100, number + 100, 's' || (number + 100)::STRING, 'c' || (number + 100)::STRING FROM numbers(100)
+INSERT INTO pdl SELECT number + 100, number + 100, 's' || (number + 100)::STRING, 'c' || (number + 100)::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO pdl SELECT number + 200, number + 200, 's' || (number + 200)::STRING, 'c' || (number + 200)::STRING FROM numbers(100)
+INSERT INTO pdl SELECT number + 200, number + 200, 's' || (number + 200)::STRING, 'c' || (number + 200)::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO pdl SELECT number + 300, number + 300, 's' || (number + 300)::STRING, 'c' || (number + 300)::STRING FROM numbers(100)
+INSERT INTO pdl SELECT number + 300, number + 300, 's' || (number + 300)::STRING, 'c' || (number + 300)::STRING FROM numbers(100) ORDER BY number
 
 statement ok
 INSERT INTO pdl_ref SELECT * FROM pdl
@@ -1186,7 +1188,7 @@ statement ok
 CREATE OR REPLACE TABLE pd(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
 
 statement ok
-INSERT INTO pd SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300)
+INSERT INTO pd SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300) ORDER BY number
 
 query I
 MERGE INTO pd USING pus ON pd.id = pus.id WHEN MATCHED THEN UPDATE SET a = pd.a + 1000, s = 'u' || pd.id::STRING
@@ -1232,16 +1234,16 @@ statement ok
 CREATE OR REPLACE TABLE us_ref(id INT NOT NULL, a INT, b STRING, c INT) ROW_PER_BLOCK = 100
 
 statement ok
-INSERT INTO us SELECT number, number, 'b' || number::STRING, number * 2 FROM numbers(100)
+INSERT INTO us SELECT number, number, 'b' || number::STRING, number * 2 FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO us SELECT number + 100, number + 100, 'b' || (number + 100)::STRING, (number + 100) * 2 FROM numbers(100)
+INSERT INTO us SELECT number + 100, number + 100, 'b' || (number + 100)::STRING, (number + 100) * 2 FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO us SELECT number + 200, number + 200, 'b' || (number + 200)::STRING, (number + 200) * 2 FROM numbers(100)
+INSERT INTO us SELECT number + 200, number + 200, 'b' || (number + 200)::STRING, (number + 200) * 2 FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO us SELECT number + 300, number + 300, 'b' || (number + 300)::STRING, (number + 300) * 2 FROM numbers(100)
+INSERT INTO us SELECT number + 300, number + 300, 'b' || (number + 300)::STRING, (number + 300) * 2 FROM numbers(100) ORDER BY number
 
 statement ok
 INSERT INTO us_ref SELECT * FROM us
@@ -1347,16 +1349,16 @@ statement ok
 CREATE OR REPLACE TABLE ud(id INT NOT NULL, a INT, b STRING, c INT) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
 
 statement ok
-INSERT INTO ud SELECT number, number, 'b' || number::STRING, number * 2 FROM numbers(100)
+INSERT INTO ud SELECT number, number, 'b' || number::STRING, number * 2 FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO ud SELECT number + 100, number + 100, 'b' || (number + 100)::STRING, (number + 100) * 2 FROM numbers(100)
+INSERT INTO ud SELECT number + 100, number + 100, 'b' || (number + 100)::STRING, (number + 100) * 2 FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO ud SELECT number + 200, number + 200, 'b' || (number + 200)::STRING, (number + 200) * 2 FROM numbers(100)
+INSERT INTO ud SELECT number + 200, number + 200, 'b' || (number + 200)::STRING, (number + 200) * 2 FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO ud SELECT number + 300, number + 300, 'b' || (number + 300)::STRING, (number + 300) * 2 FROM numbers(100)
+INSERT INTO ud SELECT number + 300, number + 300, 'b' || (number + 300)::STRING, (number + 300) * 2 FROM numbers(100) ORDER BY number
 
 statement ok
 CREATE OR REPLACE TABLE ud_blocks AS SELECT DISTINCT _block_name AS name FROM ud
@@ -1426,13 +1428,13 @@ statement ok
 CREATE OR REPLACE TABLE ck_r(k INT, id INT NOT NULL, v INT, w STRING) CLUSTER BY (k) ROW_PER_BLOCK = 100
 
 statement ok
-INSERT INTO ck_p SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100)
+INSERT INTO ck_p SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO ck_p SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100)
+INSERT INTO ck_p SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO ck_p SELECT number % 10 + 20, number + 200, number, 'w' || (number + 200)::STRING FROM numbers(100)
+INSERT INTO ck_p SELECT number % 10 + 20, number + 200, number, 'w' || (number + 200)::STRING FROM numbers(100) ORDER BY number
 
 statement ok
 INSERT INTO ck_r SELECT * FROM ck_p WHERE id < 100
@@ -1490,13 +1492,13 @@ statement ok
 CREATE OR REPLACE TABLE ck_n(k INT, id INT NOT NULL, v INT, w STRING) CLUSTER BY (k) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
 
 statement ok
-INSERT INTO ck_n SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100)
+INSERT INTO ck_n SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO ck_n SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100)
+INSERT INTO ck_n SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO ck_n SELECT number % 10 + 20, number + 200, number, 'w' || (number + 200)::STRING FROM numbers(100)
+INSERT INTO ck_n SELECT number % 10 + 20, number + 200, number, 'w' || (number + 200)::STRING FROM numbers(100) ORDER BY number
 
 query I
 MERGE INTO ck_n USING ck_s s ON ck_n.id = s.id WHEN MATCHED THEN UPDATE SET k = s.k, v = s.v
@@ -1574,10 +1576,10 @@ statement ok
 CREATE OR REPLACE TABLE ck_hr(k INT, id INT NOT NULL, v INT, w STRING) CLUSTER BY HILBERT(k, v) ROW_PER_BLOCK = 100
 
 statement ok
-INSERT INTO ck_h SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100)
+INSERT INTO ck_h SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100) ORDER BY number
 
 statement ok
-INSERT INTO ck_h SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100)
+INSERT INTO ck_h SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100) ORDER BY number
 
 statement ok
 INSERT INTO ck_hr SELECT * FROM ck_h WHERE id < 100
