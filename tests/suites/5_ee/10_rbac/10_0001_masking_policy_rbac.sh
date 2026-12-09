@@ -55,6 +55,13 @@ echo "ALTER TABLE mp_rbac MODIFY COLUMN email SET MASKING POLICY mask_email;" | 
 stmt "SHOW GRANTS ON MASKING POLICY mask_email" | grep mask_email|wc -l
 echo "DESC MASKING POLICY mask_email;" | $USER_MASK_APPLY | grep mask_email|wc -l
 
+comment "policy_references only reports tables visible to the current user"
+echo "SELECT * FROM policy_references(policy_name => 'mask_phone');" | $USER_MASK_APPLY | grep mp_rbac | wc -l
+echo "SELECT * FROM policy_references(ref_entity_name => 'default.mp_rbac', ref_entity_domain => 'TABLE');" | $USER_MASK_APPLY | grep mp_rbac | wc -l
+# mask_desc has no privilege on mp_rbac: no row by policy, expect failure by table
+echo "SELECT * FROM policy_references(policy_name => 'mask_phone');" | $USER_MASK_DESC | grep mp_rbac | wc -l
+echo "SELECT * FROM policy_references(ref_entity_name => 'default.mp_rbac', ref_entity_domain => 'TABLE');" | $USER_MASK_DESC 2>&1 | grep 1063 | wc -l
+
 comment "cleanup masking policy rbac environment"
 stmt "DROP TABLE IF EXISTS mp_rbac"
 stmt "DROP MASKING POLICY IF EXISTS mask_phone"
