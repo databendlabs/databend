@@ -95,6 +95,7 @@ use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
 use crate::task::meta::TaskMetaHandle;
 use crate::task::session::create_session;
+use crate::task::session::get_task_run_reader_user;
 use crate::task::session::get_task_user;
 use crate::task::subscription::Subscription;
 
@@ -917,6 +918,21 @@ impl TaskService {
         };
 
         let session = create_session(user, role).await?;
+        session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO, None)
+    }
+
+    /// A context that can only SELECT from `system_task.task_run`.
+    ///
+    /// Use it instead of `create_context(None)` (account_admin) for queries built from
+    /// user-supplied arguments.
+    pub async fn create_task_run_reader_context(&self) -> Result<Arc<QueryContext>> {
+        let cluster_discovery = ClusterDiscovery::instance();
+        let dummy_cluster = cluster_discovery
+            .single_node_cluster(&GlobalConfig::instance())
+            .await?;
+        let user =
+            get_task_run_reader_user(self.tenant.tenant_name(), &dummy_cluster.get_cluster_id()?);
+        let session = create_session(user, None).await?;
         session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO, None)
     }
 
