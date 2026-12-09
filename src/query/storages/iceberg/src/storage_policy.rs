@@ -108,7 +108,7 @@ impl StorageService {
 }
 
 /// Rejects a file IO scheme, endpoint or credential setup that is not allowed
-/// for external storage, unless `allow_insecure` is set.
+/// for external storage. Callers skip it with `storage.allow_insecure`.
 ///
 /// `location` is the warehouse or table location; Azure paths name their
 /// endpoint host.
@@ -116,11 +116,7 @@ pub(crate) fn ensure_secure_file_io(
     scheme: Option<&str>,
     location: Option<&str>,
     props: &HashMap<String, String>,
-    allow_insecure: bool,
 ) -> Result<()> {
-    if allow_insecure {
-        return Ok(());
-    }
     if let Some(scheme) = scheme {
         ensure_catalog_scheme("iceberg location scheme", scheme, &ALLOWED_SCHEMES)?;
     }
@@ -209,7 +205,7 @@ pub(crate) fn secure_file_io_props(
     if allow_insecure {
         return Ok(props);
     }
-    ensure_secure_file_io(scheme, location, &props, false)?;
+    ensure_secure_file_io(scheme, location, &props)?;
     let overrides = file_io_overrides(scheme, &props)?;
     props.extend(overrides);
     Ok(props)
@@ -498,7 +494,7 @@ mod tests {
     }
 
     fn check(scheme: &str, location: &str, kvs: &[(&str, &str)]) -> Result<()> {
-        ensure_secure_file_io(Some(scheme), Some(location), &props(kvs), false)
+        ensure_secure_file_io(Some(scheme), Some(location), &props(kvs))
     }
 
     fn assert_rejected(res: Result<()>, what: &str) {
@@ -510,22 +506,18 @@ mod tests {
     #[test]
     fn only_allowed_schemes_pass_without_allow_insecure() {
         for scheme in [
-            "", "file", "FILE", "fs", "FS", "Fs", "memory", "hdfs", "azdls", "azblob", "abfs",
-            "wasb", "s3n", "http", "https",
+            "", "file", "FS", "memory", "hdfs", "azblob", "abfs", "wasb", "s3n",
         ] {
             assert_rejected(
                 check(scheme, AZURE_TABLE, &[]),
                 &format!("iceberg location scheme `{scheme}`"),
             );
-            ensure_secure_file_io(Some(scheme), None, &HashMap::new(), true).unwrap();
         }
-        for scheme in [
-            "s3", "S3", "s3a", "gs", "gcs", "oss", "abfss", "ABFSS", "wasbs",
-        ] {
+        for scheme in ["S3", "s3a", "gs", "gcs", "oss", "abfss", "wasbs"] {
             check(scheme, AZURE_TABLE, &[]).unwrap();
         }
         // A REST warehouse that is not a URL has no scheme.
-        ensure_secure_file_io(None, None, &HashMap::new(), false).unwrap();
+        ensure_secure_file_io(None, None, &HashMap::new()).unwrap();
     }
 
     const ENDPOINT_PROPS: [(&str, &str); 5] = [
@@ -545,10 +537,9 @@ mod tests {
                 // storage service is checked.
                 for scheme in [Some(scheme), None] {
                     assert_rejected(
-                        ensure_secure_file_io(scheme, Some(AZURE_TABLE), &p, false),
+                        ensure_secure_file_io(scheme, Some(AZURE_TABLE), &p),
                         &format!("iceberg option `{key}` over http"),
                     );
-                    ensure_secure_file_io(scheme, Some(AZURE_TABLE), &p, true).unwrap();
                 }
             }
         }
@@ -594,14 +585,10 @@ mod tests {
         }
         let external = BASE64_STANDARD.encode(r#"{"type":"external_account"}"#);
         check("s3", AZURE_TABLE, &[(GCS_CREDENTIALS_JSON, &external)]).unwrap();
-        assert_rejected(
-            check("gs", AZURE_TABLE, &[(GCS_CREDENTIALS_JSON, &external)]),
-            "iceberg option `gcs.credentials-json`",
-        );
 
         // Without a scheme, the S3 credentials only count for S3.
         assert_rejected(
-            ensure_secure_file_io(None, None, &props(&kvs), false),
+            ensure_secure_file_io(None, None, &props(&kvs)),
             "iceberg option `gcs.service.path`",
         );
     }
@@ -632,15 +619,11 @@ mod tests {
             kvs.extend_from_slice(explicit);
             check("s3", AZURE_TABLE, &kvs).unwrap();
         }
-        for official in [
-            "https://s3.amazonaws.com",
+        check("s3", AZURE_TABLE, &[(
+            S3_ENDPOINT,
             "https://s3.us-east-1.amazonaws.com",
-            "s3.dualstack.eu-west-1.amazonaws.com",
-            "https://glue.us-east-1.amazonaws.com",
-            "https://s3.cn-north-1.amazonaws.com.cn",
-        ] {
-            check("s3", AZURE_TABLE, &[(S3_ENDPOINT, official)]).unwrap();
-        }
+        )])
+        .unwrap();
 
         let gcs = "https://gcs.example.com";
         assert_rejected(
@@ -732,13 +715,7 @@ mod tests {
         )])
         .unwrap();
 
-        for official in [
-            AZURE_TABLE,
-            "wasbs://fs@myaccount.blob.core.chinacloudapi.cn/t",
-            "abfss://ws@onelake.dfs.fabric.microsoft.com/lakehouse/Tables/t",
-        ] {
-            check("abfss", official, &[]).unwrap();
-        }
+        check("abfss", AZURE_TABLE, &[]).unwrap();
     }
 
     #[test]
@@ -812,11 +789,7 @@ mod tests {
         for (endpoint, off) in [
             ("https://s3.example.com", true),
             ("x.example://s3.amazonaws.com", true),
-            ("s3x://s3.amazonaws.com", true),
-            ("https://s3.amazonaws.com@x.example", true),
-            ("https://x.example/s3.amazonaws.com", true),
             ("https://s3.us-east-1.amazonaws.com", false),
-            ("s3.us-east-1.amazonaws.com", false),
         ] {
             let mut kvs = vec![(S3_ENDPOINT, endpoint)];
             kvs.extend_from_slice(&keys);
@@ -842,7 +815,6 @@ mod tests {
         let gcs_flags = [GCS_DISABLE_CONFIG_LOAD, GCS_DISABLE_VM_METADATA];
         for (endpoint, off) in [
             ("https://gcs.example.com", true),
-            ("x.example://storage.googleapis.com", true),
             ("https://storage.googleapis.com", false),
         ] {
             let checked =

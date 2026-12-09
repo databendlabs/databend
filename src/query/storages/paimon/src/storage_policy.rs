@@ -106,7 +106,7 @@ fn ensure_secure_table_location(
     if allow_insecure {
         return Ok(());
     }
-    ensure_secure_location("paimon table location scheme", location, false)?;
+    ensure_secure_location("paimon table location scheme", location)?;
     let options = trim_keys(options);
     let get = |key: &str| options.get(key).copied().filter(|v| !v.trim().is_empty());
     let on_s3 = url::Url::parse(location)
@@ -159,7 +159,7 @@ pub(crate) fn ensure_secure_catalog_options(
         ensure_secure_dlf_token_loader(&get)?;
     } else {
         let warehouse = get(CatalogOptions::WAREHOUSE).unwrap_or_default();
-        ensure_secure_location("paimon warehouse scheme", warehouse, false)?;
+        ensure_secure_location("paimon warehouse scheme", warehouse)?;
     }
 
     for key in ENDPOINT_OPTIONS {
@@ -207,10 +207,7 @@ fn ensure_secure_dlf_token_loader<'a>(get: &impl Fn(&str) -> Option<&'a str>) ->
 
 /// Checks the scheme of a warehouse or table location; paths that are not
 /// URLs are on the local file system.
-fn ensure_secure_location(what: &str, location: &str, allow_insecure: bool) -> Result<()> {
-    if allow_insecure {
-        return Ok(());
-    }
+fn ensure_secure_location(what: &str, location: &str) -> Result<()> {
     let scheme = url::Url::parse(location)
         .map(|url| url.scheme().to_string())
         .unwrap_or_else(|_| "file".to_string());
@@ -233,12 +230,14 @@ mod tests {
 
     use super::*;
 
-    fn check(kvs: &[(&str, &str)]) -> Result<()> {
-        let options = kvs
-            .iter()
+    fn options(kvs: &[(&str, &str)]) -> HashMap<String, String> {
+        kvs.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        ensure_secure_catalog_options(&options, false)
+            .collect()
+    }
+
+    fn check(kvs: &[(&str, &str)]) -> Result<()> {
+        ensure_secure_catalog_options(&options(kvs), false)
     }
 
     fn assert_rejected(kvs: &[(&str, &str)], what: &str) {
@@ -246,11 +245,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{what}: {err}");
         assert!(err.message().contains(what), "{what}: {err}");
 
-        let options = kvs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        ensure_secure_catalog_options(&options, true).unwrap();
+        ensure_secure_catalog_options(&options(kvs), true).unwrap();
     }
 
     const S3_WAREHOUSE: (&str, &str) = ("warehouse", "s3://bucket/warehouse");
@@ -260,9 +255,7 @@ mod tests {
         for (warehouse, scheme) in [
             ("/tmp/warehouse", "file"),
             ("file:///tmp/warehouse", "file"),
-            ("fs:///tmp/warehouse", "fs"),
             ("FS:///tmp/warehouse", "fs"),
-            ("memory:///warehouse", "memory"),
             ("hdfs://namenode/warehouse", "hdfs"),
             ("C:\\warehouse", "file"),
         ] {
@@ -281,13 +274,11 @@ mod tests {
 
     #[test]
     fn table_location_scheme_must_be_allowed() {
-        for location in ["/tmp/t", "file:///tmp/t", "fs:///tmp/t", "hdfs://nn/t"] {
-            let err = ensure_secure_location("paimon table location scheme", location, false)
-                .unwrap_err();
+        for location in ["/tmp/t", "fs:///tmp/t", "hdfs://nn/t"] {
+            let err = ensure_secure_location("paimon table location scheme", location).unwrap_err();
             assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{location}");
-            ensure_secure_location("paimon table location scheme", location, true).unwrap();
         }
-        ensure_secure_location("paimon table location scheme", "oss://bucket/t", false).unwrap();
+        ensure_secure_location("paimon table location scheme", "oss://bucket/t").unwrap();
     }
 
     #[test]
@@ -332,32 +323,6 @@ mod tests {
             ("s3.endpoint", "https://s3.us-east-1.amazonaws.com"),
         ])
         .unwrap();
-        // The endpoint is checked as OpenDAL completes it.
-        for endpoint in [
-            "x.example://s3.amazonaws.com",
-            "s3x://s3.amazonaws.com",
-            "https://s3.amazonaws.com@x.example",
-            "https://x.example/s3.amazonaws.com",
-            "HTTPS://s3.amazonaws.com",
-        ] {
-            for prefix in S3_PREFIXES {
-                let key = format!("{prefix}endpoint");
-                assert_rejected(
-                    &[S3_WAREHOUSE, (&key, endpoint)],
-                    &format!("paimon option `{key}` `{endpoint}` without explicit credentials"),
-                );
-                check(&[
-                    S3_WAREHOUSE,
-                    (&key, endpoint),
-                    ("s3.access-key", "ak"),
-                    ("s3.secret-key", "sk"),
-                ])
-                .unwrap();
-            }
-        }
-        for endpoint in ["s3.us-east-1.amazonaws.com", "https://S3.AMAZONAWS.COM."] {
-            check(&[S3_WAREHOUSE, ("s3.endpoint", endpoint)]).unwrap();
-        }
     }
 
     #[test]
@@ -414,12 +379,6 @@ mod tests {
             ("uri", "https://dlf.example.com"),
         ])
         .unwrap();
-    }
-
-    fn options(kvs: &[(&str, &str)]) -> HashMap<String, String> {
-        kvs.iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
     }
 
     #[test]

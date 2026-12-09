@@ -65,18 +65,16 @@ impl TestWarehouse {
 }
 
 pub fn catalog_info(warehouse: &str) -> Arc<CatalogInfo> {
-    catalog_info_with_options(HashMap::from([
-        ("metastore".to_string(), "filesystem".to_string()),
-        ("warehouse".to_string(), warehouse.to_string()),
-    ]))
-}
-
-pub fn catalog_info_with_options(options: HashMap<String, String>) -> Arc<CatalogInfo> {
     Arc::new(CatalogInfo::new(
         CatalogNameIdent::new(Tenant::new_literal("test"), "paimon_test"),
         CatalogId::new(1),
         CatalogMeta {
-            catalog_option: CatalogOption::Paimon(PaimonCatalogOption { options }),
+            catalog_option: CatalogOption::Paimon(PaimonCatalogOption {
+                options: HashMap::from([
+                    ("metastore".to_string(), "filesystem".to_string()),
+                    ("warehouse".to_string(), warehouse.to_string()),
+                ]),
+            }),
             created_on: Utc::now(),
         },
     ))

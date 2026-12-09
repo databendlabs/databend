@@ -55,175 +55,63 @@ fn test_catalog_https_and_region() {
 
 #[test]
 fn test_official_endpoints() {
-    let cases = [
-        (CloudService::Aws, "https://s3.amazonaws.com", true),
+    use CloudService::*;
+    check_official_endpoints(&[
+        (Aws, "https://s3.amazonaws.com", true),
+        (Aws, "https://s3.us-east-1.amazonaws.com", true),
+        (Aws, "https://s3-us-west-2.amazonaws.com", true),
+        (Aws, "https://s3-fips.us-east-1.amazonaws.com", true),
+        (Aws, "https://s3.dualstack.us-east-1.amazonaws.com", true),
+        (Aws, "https://s3.cn-north-1.amazonaws.com.cn", true),
+        (Aws, "https://glue.us-east-1.amazonaws.com", true),
+        (Aws, "https://s3tables.us-east-1.amazonaws.com", true),
+        (Aws, "s3.us-east-1.amazonaws.com:443", true),
         (
-            CloudService::Aws,
-            "https://s3.us-east-1.amazonaws.com",
-            true,
-        ),
-        (
-            CloudService::Aws,
-            "https://s3-us-west-2.amazonaws.com",
-            true,
-        ),
-        (
-            CloudService::Aws,
-            "https://s3-fips.us-east-1.amazonaws.com",
-            true,
-        ),
-        (
-            CloudService::Aws,
-            "https://s3.dualstack.us-east-1.amazonaws.com",
-            true,
-        ),
-        (
-            CloudService::Aws,
-            "https://s3.cn-north-1.amazonaws.com.cn",
-            true,
-        ),
-        (
-            CloudService::Aws,
-            "https://glue.us-east-1.amazonaws.com",
-            true,
-        ),
-        (
-            CloudService::Aws,
-            "https://s3tables.us-east-1.amazonaws.com",
-            true,
-        ),
-        (CloudService::Aws, "s3.us-east-1.amazonaws.com:443", true),
-        (
-            CloudService::Aws,
+            Aws,
             "https://abc123.execute-api.us-east-1.amazonaws.com",
             false,
         ),
+        (Aws, "https://bucket.s3.us-east-1.amazonaws.com", false),
+        (Aws, "https://s3.amazonaws.com.example.com", false),
+        (Aws, "https://s3.amazonaws.com@example.com", false),
+        (Aws, "https://minio.example.com", false),
+        (Aws, "", false),
+        (Gcs, "https://storage.googleapis.com", true),
+        (Gcs, "https://storage.googleapis.com.example.com", false),
+        (Gcs, "https://example.com", false),
+        (Oss, "https://oss-cn-hangzhou.aliyuncs.com", true),
+        (Oss, "https://oss-cn-hangzhou-internal.aliyuncs.com", true),
+        (Oss, "https://123.cn-hangzhou.fc.aliyuncs.com", false),
+        (Oss, "https://oss.example.com", false),
+        (Azure, "abfss://fs@acct.dfs.core.windows.net/t", true),
+        (Azure, "https://acct.blob.core.chinacloudapi.cn", true),
+        (Azure, "https://onelake.dfs.fabric.microsoft.com", true),
+        (Azure, "abfss://fs@acct.dfs.example.com/t", false),
+        (Azure, "abfss://fs@dfs.core.windows.net/t", false),
+        (Dlf, "https://cn-hangzhou-vpc.dlf.aliyuncs.com", true),
+        (Dlf, "https://cn-hangzhou.dlf.aliyuncs.com", true),
+        (Dlf, "https://dlfnext.ap-southeast-1.aliyuncs.com", true),
+        (Dlf, "https://dlfnext-vpc.cn-shanghai.aliyuncs.com", true),
+        (Dlf, "https://dlf-vpc.cn-beijing.aliyuncs.com", true),
+        (Dlf, "https://dlf.example.com", false),
+        (Dlf, "https://dlf.aliyuncs.com", false),
+        (Dlf, "https://dlfx.cn-hangzhou.aliyuncs.com", false),
+        (Dlf, "https://dlf.dlf.aliyuncs.com", false),
+        (Dlf, "https://x.dlf-vpc.aliyuncs.com", false),
         (
-            CloudService::Aws,
-            "https://bucket.s3.us-east-1.amazonaws.com",
-            false,
-        ),
-        (
-            CloudService::Aws,
-            "https://s3.amazonaws.com.example.com",
-            false,
-        ),
-        (
-            CloudService::Aws,
-            "https://s3.amazonaws.com@example.com",
-            false,
-        ),
-        (CloudService::Aws, "https://minio.example.com", false),
-        (CloudService::Aws, "", false),
-        (CloudService::Gcs, "https://storage.googleapis.com", true),
-        (
-            CloudService::Gcs,
-            "https://storage.googleapis.com.example.com",
-            false,
-        ),
-        (CloudService::Gcs, "https://example.com", false),
-        (
-            CloudService::Oss,
-            "https://oss-cn-hangzhou.aliyuncs.com",
-            true,
-        ),
-        (
-            CloudService::Oss,
-            "https://oss-cn-hangzhou-internal.aliyuncs.com",
-            true,
-        ),
-        (
-            CloudService::Oss,
-            "https://123.cn-hangzhou.fc.aliyuncs.com",
-            false,
-        ),
-        (CloudService::Oss, "https://oss.example.com", false),
-        (
-            CloudService::Azure,
-            "abfss://fs@acct.dfs.core.windows.net/t",
-            true,
-        ),
-        (
-            CloudService::Azure,
-            "https://acct.blob.core.chinacloudapi.cn",
-            true,
-        ),
-        (
-            CloudService::Azure,
-            "https://onelake.dfs.fabric.microsoft.com",
-            true,
-        ),
-        (
-            CloudService::Azure,
-            "abfss://fs@acct.dfs.example.com/t",
-            false,
-        ),
-        (
-            CloudService::Azure,
-            "abfss://fs@dfs.core.windows.net/t",
-            false,
-        ),
-        (
-            CloudService::Dlf,
-            "https://cn-hangzhou-vpc.dlf.aliyuncs.com",
-            true,
-        ),
-        (
-            CloudService::Dlf,
-            "https://cn-hangzhou.dlf.aliyuncs.com",
-            true,
-        ),
-        (
-            CloudService::Dlf,
-            "https://dlfnext.ap-southeast-1.aliyuncs.com",
-            true,
-        ),
-        (
-            CloudService::Dlf,
-            "https://dlfnext-vpc.cn-shanghai.aliyuncs.com",
-            true,
-        ),
-        (
-            CloudService::Dlf,
-            "https://dlf-vpc.cn-beijing.aliyuncs.com",
-            true,
-        ),
-        (CloudService::Dlf, "https://dlf.example.com", false),
-        (CloudService::Dlf, "https://dlf.aliyuncs.com", false),
-        (
-            CloudService::Dlf,
-            "https://dlfx.cn-hangzhou.aliyuncs.com",
-            false,
-        ),
-        (CloudService::Dlf, "https://dlf.dlf.aliyuncs.com", false),
-        (CloudService::Dlf, "https://x.dlf-vpc.aliyuncs.com", false),
-        (
-            CloudService::Dlf,
+            Dlf,
             "https://bucket.cn-hangzhou-vpc.dlf.aliyuncs.com",
             false,
         ),
         (
-            CloudService::Dlf,
+            Dlf,
             "https://dlf-bucket.oss-cn-hangzhou.aliyuncs.com",
             false,
         ),
-        (
-            CloudService::AzureAuthority,
-            "https://login.microsoftonline.com/",
-            true,
-        ),
-        (
-            CloudService::AzureAuthority,
-            "https://login.example.com",
-            false,
-        ),
-        (
-            CloudService::Dlf,
-            "https://123.cn-hangzhou.fc.aliyuncs.com",
-            false,
-        ),
-    ];
-    check_official_endpoints(&cases);
+        (AzureAuthority, "https://login.microsoftonline.com/", true),
+        (AzureAuthority, "https://login.example.com", false),
+        (Dlf, "https://123.cn-hangzhou.fc.aliyuncs.com", false),
+    ]);
 }
 
 fn check_official_endpoints(cases: &[(CloudService, &str, bool)]) {

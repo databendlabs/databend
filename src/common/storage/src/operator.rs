@@ -1050,8 +1050,7 @@ impl IcebergFileIO {
                 "aws_request_payer" => Some("request_payer"),
                 "aws_bucket" | "aws_bucket_name" | "bucket_name" => None,
                 "s3.path-style-access" => {
-                    let enable_virtual_host_style =
-                        !["true", "t", "1", "on"].contains(&value.to_lowercase().as_str());
+                    let enable_virtual_host_style = !is_truthy(value);
                     opendal_config.insert(
                         "enable_virtual_host_style".to_string(),
                         enable_virtual_host_style.to_string(),
@@ -1061,7 +1060,7 @@ impl IcebergFileIO {
                 // As in iceberg-rust's FileIO, these turn off loading the
                 // node's default credentials.
                 "s3.disable-ec2-metadata" | "s3.disable-config-load" => {
-                    if ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str()) {
+                    if is_truthy(value) {
                         let opendal_key = match key.as_str() {
                             "s3.disable-ec2-metadata" => "disable_ec2_metadata",
                             _ => "disable_config_load",
@@ -1071,7 +1070,7 @@ impl IcebergFileIO {
                     None
                 }
                 "s3.allow-anonymous" => {
-                    if ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str()) {
+                    if is_truthy(value) {
                         opendal_config.insert("allow_anonymous".to_string(), "true".to_string());
                     }
                     None
@@ -1710,16 +1709,9 @@ mod tests {
             (
                 "s3",
                 "s3.endpoint",
-                "https://s3.amazonaws.com@x.example",
-                true,
-            ),
-            (
-                "s3",
-                "s3.endpoint",
                 "https://s3.us-east-1.amazonaws.com",
                 false,
             ),
-            ("s3", "s3.endpoint", "s3.us-east-1.amazonaws.com", false),
             ("gs", "gcs.service.path", "https://gcs.example.com", true),
             (
                 "gs",

@@ -254,7 +254,6 @@ fn ensure_secure_catalog_option(opt: &IcebergCatalogOption, allow_insecure: bool
             Some(&warehouse_scheme(&hms.warehouse)),
             Some(&hms.warehouse),
             &trim_props(&hms.props),
-            false,
         ),
         IcebergCatalogOption::Glue(glue) => {
             let props = trim_props(&glue.props);
@@ -263,19 +262,18 @@ fn ensure_secure_catalog_option(opt: &IcebergCatalogOption, allow_insecure: bool
                 Some(&warehouse_scheme(&glue.warehouse)),
                 Some(&glue.warehouse),
                 &glue_file_io_props(&glue.address, &props),
-                false,
             )
         }
         IcebergCatalogOption::Rest(rest) => {
             let scheme = rest_warehouse_scheme(&rest.warehouse);
             let location = scheme.as_ref().map(|_| rest.warehouse.as_str());
-            ensure_secure_file_io(scheme.as_deref(), location, &trim_props(&rest.props), false)
+            ensure_secure_file_io(scheme.as_deref(), location, &trim_props(&rest.props))
         }
         IcebergCatalogOption::Storage(s) => {
             // An invalid credential setup is reported when building the catalog.
             let props = with_s3_file_io_aliases(&s.props).unwrap_or_else(|_| trim_props(&s.props));
             ensure_secure_aws_client(&s.address, &props)?;
-            ensure_secure_file_io(Some("s3"), None, &props, false)
+            ensure_secure_file_io(Some("s3"), None, &props)
         }
     }
 }
@@ -1063,12 +1061,9 @@ mod tests {
     fn catalog_options_follow_allow_insecure() {
         let minio = "https://minio.example.com";
         let insecure = [
-            hms("file:///tmp/warehouse", &[]),
+            // Scheme checks are covered in `storage_policy`; a local path has
+            // the `file` scheme.
             hms("/tmp/warehouse", &[]),
-            hms("memory://warehouse", &[]),
-            hms("fs://x/warehouse", &[]),
-            hms("FS://x/warehouse", &[]),
-            hms("Fs:///warehouse", &[]),
             hms("hdfs://namenode/warehouse", &[]),
             hms("s3://bucket/warehouse", &[(
                 "s3.endpoint",
