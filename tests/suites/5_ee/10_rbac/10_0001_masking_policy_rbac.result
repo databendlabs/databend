@@ -33,6 +33,11 @@ Error: APIError: QueryFailed: [1063]Permission denied: APPLY MASKING POLICY or O
 >>>> GRANT APPLY MASKING POLICY ON *.* TO ROLE role_mask_apply
 2
 1
+#### policy_references only reports tables visible to the current user
+1
+2
+0
+1
 #### cleanup masking policy rbac environment
 >>>> DROP TABLE IF EXISTS mp_rbac
 >>>> DROP MASKING POLICY IF EXISTS mask_phone
