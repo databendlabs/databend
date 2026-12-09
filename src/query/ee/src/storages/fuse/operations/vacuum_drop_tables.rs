@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -20,18 +21,25 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::parse_clone_group_id;
+use databend_common_meta_app::storage::StorageParams;
 use databend_common_storages_fuse::FuseTable;
 use databend_enterprise_vacuum_handler::vacuum_handler::VacuumDropTablesResult;
 use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use log::error;
 use log::info;
+use log::warn;
+use opendal::ErrorKind;
 use opendal::Operator;
 
+/// A dropped table, the operator built from its own storage params, and an optional operator to
+/// retry with when the first one is denied access.
+pub type DroppedTableOperators = (TableInfo, Operator, Option<Operator>);
+
 #[async_backtrace::framed]
-pub async fn do_vacuum_drop_table(tables: Vec<(TableInfo, Operator)>) -> VacuumDropTablesResult {
+pub async fn do_vacuum_drop_table(tables: Vec<DroppedTableOperators>) -> VacuumDropTablesResult {
     let mut failed_tables = HashSet::new();
-    for (table_info, operator) in tables {
-        let result = vacuum_drop_single_table(&table_info, operator).await;
+    for (table_info, operator, fallback_operator) in tables {
+        let result = vacuum_drop_single_table(&table_info, operator, fallback_operator).await;
         if result.is_err() {
             let table_id = table_info.ident.table_id;
             failed_tables.insert(table_id);
@@ -40,7 +48,11 @@ pub async fn do_vacuum_drop_table(tables: Vec<(TableInfo, Operator)>) -> VacuumD
     Ok(failed_tables)
 }
 
-async fn vacuum_drop_single_table(table_info: &TableInfo, operator: Operator) -> Result<()> {
+async fn vacuum_drop_single_table(
+    table_info: &TableInfo,
+    operator: Operator,
+    fallback_operator: Option<Operator>,
+) -> Result<()> {
     let dir = format!(
         "{}/",
         FuseTable::parse_storage_prefix_from_table_info(table_info)?
@@ -55,9 +67,29 @@ async fn vacuum_drop_single_table(table_info: &TableInfo, operator: Operator) ->
 
     let start = Instant::now();
 
-    operator.remove_all(&dir).await.inspect_err(|err| {
-        error!("failed to remove all in directory {}: {}", dir, err);
-    })?;
+    if let Err(err) = operator.remove_all(&dir).await {
+        match fallback_operator {
+            Some(fallback_operator) if err.kind() == ErrorKind::PermissionDenied => {
+                warn!(
+                    "failed to remove all in directory {} of dropped table {} (id:{}): {}; retrying with the credentials of the table that now has its name",
+                    dir, table_info.desc, table_info.ident.table_id, err
+                );
+                fallback_operator
+                    .remove_all(&dir)
+                    .await
+                    .inspect_err(|err| {
+                        error!(
+                            "failed to remove all in directory {} with fallback credentials: {}",
+                            dir, err
+                        );
+                    })?;
+            }
+            _ => {
+                error!("failed to remove all in directory {}: {}", dir, err);
+                return Err(err.into());
+            }
+        }
+    }
 
     info!(
         "vacuum drop table {:?} dir {:?}, cost:{:?}",
@@ -71,7 +103,7 @@ async fn vacuum_drop_single_table(table_info: &TableInfo, operator: Operator) ->
 #[async_backtrace::framed]
 pub async fn vacuum_drop_tables_by_table_info(
     num_threads: usize,
-    table_infos: Vec<(TableInfo, Operator)>,
+    table_infos: Vec<DroppedTableOperators>,
 ) -> VacuumDropTablesResult {
     let start = Instant::now();
     let num_tables = table_infos.len();
@@ -136,11 +168,15 @@ pub async fn vacuum_drop_tables_by_table_info(
 /// Callers must compute `safe_clone_table_ids` from the current clone lineage. Passing an empty
 /// set is safe but defers every clone-group member indefinitely, so it must be a deliberate
 /// choice rather than a default.
+///
+/// `fallback_storage_params` maps a table id to storage params to retry with when removing its
+/// directory is denied access with the table's own storage params.
 #[async_backtrace::framed]
 pub async fn vacuum_drop_tables(
     threads_nums: usize,
     tables: Vec<TableInfo>,
     safe_clone_table_ids: HashSet<u64>,
+    mut fallback_storage_params: HashMap<u64, StorageParams>,
 ) -> VacuumDropTablesResult {
     let num_tables = tables.len();
     info!("vacuum_drop_tables {} tables", num_tables);
@@ -184,7 +220,12 @@ pub async fn vacuum_drop_tables(
             )))
         };
         match operator {
-            Ok(operator) => table_infos.push((table_info, operator)),
+            Ok(operator) => {
+                let fallback_operator = fallback_storage_params
+                    .remove(&table_info.ident.table_id)
+                    .and_then(|params| fallback_operator(&table_info, params));
+                table_infos.push((table_info, operator, fallback_operator))
+            }
             Err(err) => {
                 error!(
                     "failed to initialize storage for dropped table {} (id:{}): {}",
@@ -198,4 +239,17 @@ pub async fn vacuum_drop_tables(
     let failed = vacuum_drop_tables_by_table_info(threads_nums, table_infos).await?;
     failed_tables.extend(failed);
     Ok(failed_tables)
+}
+
+fn fallback_operator(table_info: &TableInfo, params: StorageParams) -> Option<Operator> {
+    let mut fallback_info = table_info.clone();
+    fallback_info.meta.storage_params = Some(params);
+    FuseTable::create_storage_operator(&fallback_info, None)
+        .inspect_err(|err| {
+            warn!(
+                "failed to initialize fallback storage for dropped table {} (id:{}): {}",
+                table_info.desc, table_info.ident.table_id, err
+            );
+        })
+        .ok()
 }

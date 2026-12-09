@@ -132,6 +132,7 @@ async fn vacuum_database(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::collections::HashSet;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -139,6 +140,7 @@ mod tests {
     use databend_common_base::base::GlobalInstance;
     use databend_common_catalog::table_context::AbortChecker;
     use databend_common_meta_app::schema::TableInfo;
+    use databend_common_meta_app::storage::StorageParams;
     use databend_enterprise_vacuum_handler::VacuumHandler;
     use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
     use databend_enterprise_vacuum_handler::vacuum_handler::VacuumDropTablesResult;
@@ -182,6 +184,7 @@ mod tests {
             _threads_nums: usize,
             _tables: Vec<TableInfo>,
             _safe_clone_table_ids: HashSet<u64>,
+            _fallback_storage_params: HashMap<u64, StorageParams>,
         ) -> VacuumDropTablesResult {
             unreachable!("batch vacuum must not vacuum dropped tables")
         }

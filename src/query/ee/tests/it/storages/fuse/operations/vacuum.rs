@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -117,6 +118,7 @@ async fn test_fuse_do_vacuum_drop_tables() -> anyhow::Result<()> {
             threads_nums,
             vec![table.get_table_info().clone()],
             HashSet::new(),
+            HashMap::new(),
         )
         .await?;
 
@@ -182,14 +184,24 @@ async fn test_vacuum_drop_clone_group_reclaims_only_authorized_leaf() -> anyhow:
         OPT_KEY_CLONE_GROUP_ID.to_string(),
         "not-a-table-id".to_string(),
     );
-    let failed =
-        vacuum_drop_tables(1, vec![malformed_info], HashSet::from([source.get_id()])).await?;
+    let failed = vacuum_drop_tables(
+        1,
+        vec![malformed_info],
+        HashSet::from([source.get_id()]),
+        HashMap::new(),
+    )
+    .await?;
     assert_eq!(failed, HashSet::from([source.get_id()]));
     source_fuse.get_operator_ref().stat(&source_marker).await?;
 
     // An ancestor is deferred unless the coordinator proves it has no existing clone child.
-    let failed =
-        vacuum_drop_tables(1, vec![source.get_table_info().clone()], HashSet::new()).await?;
+    let failed = vacuum_drop_tables(
+        1,
+        vec![source.get_table_info().clone()],
+        HashSet::new(),
+        HashMap::new(),
+    )
+    .await?;
     assert_eq!(failed, HashSet::from([source.get_id()]));
     source_fuse.get_operator_ref().stat(&source_marker).await?;
     clone_fuse.get_operator_ref().stat(&clone_marker).await?;
@@ -199,6 +211,7 @@ async fn test_vacuum_drop_clone_group_reclaims_only_authorized_leaf() -> anyhow:
         1,
         vec![clone.get_table_info().clone()],
         HashSet::from([clone.get_id()]),
+        HashMap::new(),
     )
     .await?;
     assert!(failed.is_empty());
@@ -492,12 +505,18 @@ mod test_accessor {
     #[derive(Debug)]
     pub(crate) struct AccessorFaultyDeletion {
         hit_delete: AtomicBool,
+        kind: opendal::ErrorKind,
     }
 
     impl AccessorFaultyDeletion {
         pub(crate) fn with_delete_fault() -> Self {
+            Self::with_delete_fault_kind(opendal::ErrorKind::Unexpected)
+        }
+
+        pub(crate) fn with_delete_fault_kind(kind: opendal::ErrorKind) -> Self {
             AccessorFaultyDeletion {
                 hit_delete: AtomicBool::new(false),
+                kind,
             }
         }
 
@@ -555,10 +574,7 @@ mod test_accessor {
 
         async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
             self.hit_delete.store(true, Ordering::Release);
-            Err(opendal::Error::new(
-                opendal::ErrorKind::Unexpected,
-                "does not matter (delete)",
-            ))
+            Err(opendal::Error::new(self.kind, "does not matter (delete)"))
         }
 
         async fn list(
@@ -675,7 +691,7 @@ async fn test_fuse_do_vacuum_drop_table_deletion_error() -> anyhow::Result<()> {
     let faulty_accessor = std::sync::Arc::new(AccessorFaultyDeletion::with_delete_fault());
     let operator = OperatorBuilder::new(faulty_accessor.clone()).finish();
 
-    let tables = vec![(table_info, operator)];
+    let tables = vec![(table_info, operator, None)];
     let failed_tables = do_vacuum_drop_table(tables).await?;
     assert!(!failed_tables.is_empty());
     // verify that accessor.delete() was called
@@ -699,7 +715,7 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
         let faulty_accessor = std::sync::Arc::new(AccessorFaultyDeletion::with_delete_fault());
         let operator = OperatorBuilder::new(faulty_accessor.clone()).finish();
 
-        let table = (table_info.clone(), operator);
+        let table = (table_info.clone(), operator, None);
 
         // with one table and one thread, `vacuum_drop_tables_by_table_info` will NOT run in parallel
         let tables = vec![table];
@@ -717,7 +733,7 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
         let faulty_accessor = std::sync::Arc::new(AccessorFaultyDeletion::with_delete_fault());
         let operator = OperatorBuilder::new(faulty_accessor.clone()).finish();
 
-        let table = (table_info, operator);
+        let table = (table_info, operator, None);
         // with 2 tables and 2 threads, `vacuum_drop_tables_by_table_info` will run in parallel (one table per thread)
         let tables = vec![table.clone(), table];
         let num_threads = 2;
@@ -726,6 +742,72 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
         assert!(faulty_accessor.hit_delete_operation());
         // verify that errors of deletions are not swallowed
         assert!(!failed_tables.is_empty());
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fuse_do_vacuum_drop_table_retry_with_fallback_operator() -> anyhow::Result<()> {
+    let mut table_info = TableInfo::default();
+    table_info
+        .meta
+        .options
+        .insert(OPT_KEY_DATABASE_ID.to_owned(), "1".to_owned());
+    table_info.desc = "`default`.`t`".to_string();
+    use test_accessor::AccessorFaultyDeletion;
+
+    let memory = || -> anyhow::Result<opendal::Operator> {
+        Ok(opendal::Operator::new(opendal::services::Memory::default())?.finish())
+    };
+
+    // PermissionDenied: retried with the fallback operator, which succeeds.
+    {
+        let denied = Arc::new(AccessorFaultyDeletion::with_delete_fault_kind(
+            ErrorKind::PermissionDenied,
+        ));
+        let operator = OperatorBuilder::new(denied.clone()).finish();
+        let fallback = memory()?;
+        fallback.write("1/0/_b/a.parquet", vec![1u8]).await?;
+        let failed =
+            do_vacuum_drop_table(vec![(table_info.clone(), operator, Some(fallback.clone()))])
+                .await?;
+        assert!(denied.hit_delete_operation());
+        assert!(failed.is_empty());
+        assert!(!fallback.exists("1/0/_b/a.parquet").await?);
+    }
+
+    // PermissionDenied: the fallback operator fails too, so the table stays failed.
+    {
+        let denied = Arc::new(AccessorFaultyDeletion::with_delete_fault_kind(
+            ErrorKind::PermissionDenied,
+        ));
+        let fallback = Arc::new(AccessorFaultyDeletion::with_delete_fault_kind(
+            ErrorKind::PermissionDenied,
+        ));
+        let failed = do_vacuum_drop_table(vec![(
+            table_info.clone(),
+            OperatorBuilder::new(denied.clone()).finish(),
+            Some(OperatorBuilder::new(fallback.clone()).finish()),
+        )])
+        .await?;
+        assert!(fallback.hit_delete_operation());
+        assert_eq!(failed, HashSet::from([table_info.ident.table_id]));
+    }
+
+    // Other errors are not retried with the fallback operator.
+    {
+        let faulty = Arc::new(AccessorFaultyDeletion::with_delete_fault());
+        let fallback = Arc::new(AccessorFaultyDeletion::with_delete_fault());
+        let failed = do_vacuum_drop_table(vec![(
+            table_info.clone(),
+            OperatorBuilder::new(faulty.clone()).finish(),
+            Some(OperatorBuilder::new(fallback.clone()).finish()),
+        )])
+        .await?;
+        assert!(faulty.hit_delete_operation());
+        assert!(!fallback.hit_delete_operation());
+        assert_eq!(failed, HashSet::from([table_info.ident.table_id]));
     }
 
     Ok(())
@@ -751,7 +833,7 @@ async fn test_fuse_do_vacuum_drop_table_external_storage() -> anyhow::Result<()>
     let accessor = std::sync::Arc::new(AccessorFaultyDeletion::with_delete_fault());
     let operator = OperatorBuilder::new(accessor.clone()).finish();
 
-    let tables = vec![(table_info, operator)];
+    let tables = vec![(table_info, operator, None)];
     let failed_tables = do_vacuum_drop_table(tables).await?;
     assert!(!failed_tables.is_empty());
 
