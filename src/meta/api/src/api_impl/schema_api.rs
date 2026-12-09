@@ -670,8 +670,8 @@ async fn restore_policy_references_on_undrop(
                 None => {
                     // Policy missing - keep the binding so reads fail closed.
                     // Note: table-policy reference was already deleted during drop_table
-                    debug!(
-                        "Undrop table {}: masking policy {} no longer exists, binding kept",
+                    warn!(
+                        "Undrop table {}: masking policy {} no longer exists, binding kept; reads of the bound columns fail until the policy is unset",
                         table_id, policy_id
                     );
                 }
@@ -704,8 +704,8 @@ async fn restore_policy_references_on_undrop(
             None => {
                 // Policy missing - keep the binding so reads fail closed.
                 // Note: table-policy reference was already deleted during drop_table
-                debug!(
-                    "Undrop table {}: row access policy {} no longer exists, binding kept",
+                warn!(
+                    "Undrop table {}: row access policy {} no longer exists, binding kept; reads fail until all row access policies are dropped from the table",
                     table_id, policy_id
                 );
             }

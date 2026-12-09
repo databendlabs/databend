@@ -194,7 +194,7 @@ DROP ROW ACCESS POLICY parked_rows
 statement ok
 UNDROP TABLE parked_clone
 
-statement error 1131
+statement error (?s)1131.*DROP ALL ROW ACCESS POLICIES
 SELECT id FROM parked_clone
 
 statement ok

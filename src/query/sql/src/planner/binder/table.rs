@@ -518,6 +518,8 @@ impl Binder {
             .filter(|_| apply_row_access_policy)
         {
             self.bind_row_access_policy(
+                database_name,
+                table_name,
                 table_index,
                 &mut bind_context,
                 scan_s_expr,
@@ -533,6 +535,8 @@ impl Binder {
 
     fn bind_row_access_policy(
         &mut self,
+        database_name: &str,
+        table_name: &str,
         table_index: IndexType,
         bind_context: &mut BindContext,
         scan_s_expr: SExpr,
@@ -577,7 +581,16 @@ impl Binder {
                     args: meta.args,
                 })
             },
-        )?;
+        )
+        .map_err(|err| {
+            if err.code() == ErrorCode::UNKNOWN_ROW_ACCESS_POLICY {
+                err.add_message_back(format!(
+                    "Table '{database_name}.{table_name}' is bound to row access policy {policy}, which no longer exists. Query denied to prevent potential data leakage. Run `ALTER TABLE {database_name}.{table_name} DROP ALL ROW ACCESS POLICIES` to remove the binding"
+                ))
+            } else {
+                err
+            }
+        })?;
 
         let args_map: HashMap<&str, &Expr> = res
             .args

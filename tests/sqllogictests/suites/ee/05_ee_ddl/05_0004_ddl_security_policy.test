@@ -72,10 +72,10 @@ undrop table rap_multi_test;
 
 ## The row access policy was dropped while the table was dropped. The binding is kept,
 ## so reads and DML fail closed instead of returning every row.
-statement error 1131
+statement error (?s)1131.*DROP ALL ROW ACCESS POLICIES
 select * from rap_multi_test order by id;
 
-statement error 1131
+statement error (?s)1131.*DROP ALL ROW ACCESS POLICIES
 update rap_multi_test set id = 20 where id = 2;
 
 ## The name of a dropped policy no longer resolves; DROP ALL removes the binding by id.
