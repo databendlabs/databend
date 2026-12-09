@@ -8276,7 +8276,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.8.0"
-source = "git+https://github.com/sundy-li/iceberg-rust?rev=9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5#9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -8331,7 +8331,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-glue"
 version = "0.8.0"
-source = "git+https://github.com/sundy-li/iceberg-rust?rev=9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5#9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8347,7 +8347,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-hms"
 version = "0.8.0"
-source = "git+https://github.com/sundy-li/iceberg-rust?rev=9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5#9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8369,7 +8369,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.8.0"
-source = "git+https://github.com/sundy-li/iceberg-rust?rev=9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5#9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "async-trait",
  "chrono",
@@ -8389,7 +8389,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-s3tables"
 version = "0.8.0"
-source = "git+https://github.com/sundy-li/iceberg-rust?rev=9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5#9d768f13d5b80df9a8ac731c21c6f1da1afbc7c5"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "anyhow",
  "async-trait",
