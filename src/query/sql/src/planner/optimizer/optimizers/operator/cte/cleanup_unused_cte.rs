@@ -151,6 +151,7 @@ mod tests {
                 def: crate::optimizer::ir::SExpr::create_leaf(DummyTableScan::new()),
                 column_mapping: HashMap::new(),
                 stat_info: None,
+                runtime_filters: vec![],
             },
         ))
     }

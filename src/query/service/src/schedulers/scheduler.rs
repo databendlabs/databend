@@ -105,6 +105,7 @@ pub async fn build_distributed_pipeline(
     plan: &PhysicalPlan,
 ) -> Result<PipelineBuildResult> {
     let mut fragments_actions = QueryFragmentsActions::create(ctx.clone());
+    fragments_actions.collect_cte_runtime_filters(plan);
     for plan in build_broadcast_plans(ctx.as_ref())?
         .iter()
         .chain(std::iter::once(plan))

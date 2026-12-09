@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 use std::fmt::Formatter;
@@ -26,8 +27,11 @@ use databend_meta_client::types::NodeInfo;
 
 use crate::clusters::ClusterHelper;
 use crate::physical_plans::ExchangeSink;
+use crate::physical_plans::HashJoin;
+use crate::physical_plans::PhysicalCteRuntimeFilter;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanCast;
+use crate::physical_plans::Sequence;
 use crate::servers::flight::v1::exchange::DataExchange;
 use crate::servers::flight::v1::packets::DataflowDiagramBuilder;
 use crate::servers::flight::v1::packets::QueryEnv;
@@ -113,6 +117,7 @@ impl QueryFragmentActions {
 pub struct QueryFragmentsActions {
     ctx: Arc<QueryContext>,
     pub fragments_actions: Vec<QueryFragmentActions>,
+    cte_runtime_filters: Vec<PhysicalCteRuntimeFilter>,
 }
 
 impl QueryFragmentsActions {
@@ -120,6 +125,19 @@ impl QueryFragmentsActions {
         QueryFragmentsActions {
             ctx,
             fragments_actions: Vec::new(),
+            cte_runtime_filters: Vec::new(),
+        }
+    }
+
+    /// Fragmentation removes Sequence, which registers the collectors in a local pipeline.
+    #[recursive::recursive]
+    pub fn collect_cte_runtime_filters(&mut self, plan: &PhysicalPlan) {
+        if let Some(sequence) = Sequence::from_physical_plan(plan) {
+            self.cte_runtime_filters
+                .extend_from_slice(&sequence.cte_runtime_filters);
+        }
+        for child in plan.children() {
+            self.collect_cte_runtime_filters(child);
         }
     }
 
@@ -163,6 +181,7 @@ impl QueryFragmentsActions {
     }
 
     pub fn add_fragments_actions(&mut self, actions: QueryFragmentsActions) -> Result<()> {
+        self.cte_runtime_filters.extend(actions.cte_runtime_filters);
         for fragment_actions in actions.fragments_actions.into_iter() {
             self.fragments_actions.push(fragment_actions);
         }
@@ -184,13 +203,44 @@ impl QueryFragmentsActions {
     pub fn get_query_fragments(&self) -> Result<HashMap<String, QueryFragments>> {
         let mut query_fragments = HashMap::new();
         for (executor, fragments) in self.get_executors_fragments() {
+            let cte_runtime_filters = self.cte_filters_for_fragments(&fragments);
             query_fragments.insert(executor, QueryFragments {
                 query_id: self.ctx.get_id(),
                 fragments,
+                cte_runtime_filters,
             });
         }
 
         Ok(query_fragments)
+    }
+
+    fn cte_filters_for_fragments(
+        &self,
+        fragments: &[QueryFragment],
+    ) -> Vec<PhysicalCteRuntimeFilter> {
+        #[recursive::recursive]
+        fn collect_sources(plan: &PhysicalPlan, sources: &mut HashSet<usize>) {
+            if let Some(join) = HashJoin::from_physical_plan(plan) {
+                sources.extend(join.runtime_filter.filters.iter().map(|filter| filter.id));
+            }
+            for child in plan.children() {
+                collect_sources(child, sources);
+            }
+        }
+        if self.cte_runtime_filters.is_empty() {
+            return vec![];
+        }
+        let mut sources = HashSet::new();
+        for fragment in fragments {
+            collect_sources(&fragment.physical_plan, &mut sources);
+        }
+        // A gather can place a source on the coordinator alone. Other nodes
+        // must neither apply a partial union nor wait for an absent join.
+        self.cte_runtime_filters
+            .iter()
+            .filter(|filter| filter.source_filters.iter().all(|id| sources.contains(id)))
+            .cloned()
+            .collect()
     }
 
     pub fn get_query_env(&self) -> Result<QueryEnv> {

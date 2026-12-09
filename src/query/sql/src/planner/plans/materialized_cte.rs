@@ -24,6 +24,7 @@ use crate::optimizer::ir::RelationalProperty;
 use crate::optimizer::ir::RequiredProperty;
 use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
+use crate::plans::CteRuntimeFilter;
 use crate::plans::Operator;
 use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
@@ -33,6 +34,9 @@ pub struct MaterializedCTE {
     pub cte_name: String,
     pub ref_count: usize,
     pub channel_size: Option<usize>,
+    /// Runtime filters on the scans of the producer, built by joins above
+    /// the consumers. Planned by `RuntimeFilterOptimizer`.
+    pub runtime_filters: Vec<CteRuntimeFilter>,
 }
 
 impl MaterializedCTE {
@@ -42,6 +46,7 @@ impl MaterializedCTE {
             // ref_count is set to 0 by default, will be updated by CleanupUnusedCTEOptimizer
             ref_count: 0,
             channel_size,
+            runtime_filters: vec![],
         }
     }
 }

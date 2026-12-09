@@ -41,6 +41,19 @@ pub struct ScanRuntimeFilter {
     pub probe_key: ScalarExpr,
 }
 
+/// A runtime filter on the producer of a materialized CTE.
+///
+/// Its keys are the union of the keys of the join runtime filters `sources`.
+/// Every consumer of the CTE receives at least one source, so a producer row
+/// whose `probe_key` is in none of them is dropped by every consumer.
+/// `probe_key` is over the producer's columns.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CteRuntimeFilter {
+    pub id: usize,
+    pub probe_key: ScalarExpr,
+    pub sources: Vec<usize>,
+}
+
 /// Build the predicate `__runtime_filter(id)(probe_key)`.
 pub fn runtime_filter_predicate(
     id: usize,

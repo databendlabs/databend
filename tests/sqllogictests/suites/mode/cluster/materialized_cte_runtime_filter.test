@@ -1,0 +1,99 @@
+# run-with-settings: enable_experimental_new_join=0
+
+statement ok
+set enforce_shuffle_join = 1
+
+statement ok
+create table cte_rf_cluster_fact(k UInt64) row_per_block = 256
+
+statement ok
+insert into cte_rf_cluster_fact select number % 4096 from numbers(65536)
+
+statement ok
+create table cte_rf_cluster_low as select number as k from numbers(16)
+
+statement ok
+create table cte_rf_cluster_high as select number + 2048 as k from numbers(8)
+
+# The two consumers need disjoint keys. Each shuffled build has the complete
+# set only after its worker packets have been combined.
+statement ok
+set variable cte_query = $$
+with c as (select k, count(*) as n from cte_rf_cluster_fact group by k)
+select sum(n) from c join cte_rf_cluster_low d on c.k = d.k
+union all
+select sum(n) from c join cte_rf_cluster_high d on c.k = d.k
+$$
+
+query I rowsort
+execute immediate $cte_query
+----
+128
+256
+
+# The fact scan is the only scan eligible for pruning. Check that the
+# distributed producer actually received the filter from both sources.
+statement ok
+set variable cte_profile = concat('explain analyze ', $cte_query)
+
+query B
+execute immediate $$
+begin
+    let plan resultset := execute immediate $cte_profile;
+    let has_union := false;
+    for r in plan do
+        if r.explain like '%cte:c, union of:[#%, #%]%' then
+            has_union := true;
+        elseif has_union and r.explain like '%parts pruned by runtime filter:%' then
+            return true;
+        end if;
+    end for;
+    return false;
+end;
+$$
+----
+1
+
+# A broadcast build holds every key on every worker, so each worker applies
+# the union without a global merge.
+statement ok
+set enforce_shuffle_join = 0
+
+statement ok
+set enforce_broadcast_join = 1
+
+query I rowsort
+execute immediate $cte_query
+----
+128
+256
+
+query B
+execute immediate $$
+begin
+    let plan resultset := execute immediate $cte_profile;
+    let has_union := false;
+    for r in plan do
+        if r.explain like '%cte:c, union of:[#%, #%]%' then
+            has_union := true;
+        elseif has_union and r.explain like '%parts pruned by runtime filter:%' then
+            return true;
+        end if;
+    end for;
+    return false;
+end;
+$$
+----
+1
+
+statement ok
+unset enforce_broadcast_join
+
+statement ok
+drop table cte_rf_cluster_high
+
+statement ok
+drop table cte_rf_cluster_low
+
+statement ok
+drop table cte_rf_cluster_fact

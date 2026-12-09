@@ -439,6 +439,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                     cte_name: cte_name.to_string(),
                     ref_count: 1,
                     channel_size: Some(self.cte_channel_size),
+                    runtime_filters: vec![],
                 }
                 .into(),
             ),
@@ -479,6 +480,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                 def: agg_input.clone(),
                 column_mapping: agg_input_columns.iter().map(|col| (*col, *col)).collect(), // Identity mapping
                 stat_info: None,
+                runtime_filters: vec![],
             }
             .into(),
         ));
@@ -490,6 +492,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                     cte_name: cte_name.to_string(),
                     ref_count: 1,
                     channel_size: Some(self.cte_channel_size),
+                    runtime_filters: vec![],
                 }
                 .into(),
             ),
@@ -529,6 +532,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                     cte_name: cte_name.to_string(),
                     ref_count: 1,
                     channel_size: Some(self.cte_channel_size),
+                    runtime_filters: vec![],
                 }
                 .into(),
             ),
@@ -686,6 +690,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                 def: parent_cte.cte.child(0)?.clone(),
                 column_mapping,
                 stat_info: None,
+                runtime_filters: vec![],
             }
             .into(),
         ));
@@ -699,6 +704,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                     cte_name: cte_name.to_string(),
                     ref_count: 1,
                     channel_size: Some(self.cte_channel_size),
+                    runtime_filters: vec![],
                 }
                 .into(),
             ),
@@ -767,6 +773,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
             def: source_cte.cte.child(0)?.clone(),
             column_mapping,
             stat_info: None,
+            runtime_filters: vec![],
         });
 
         // Apply grouping sets NULL semantics in EvalScalar
