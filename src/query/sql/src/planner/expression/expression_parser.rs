@@ -465,8 +465,36 @@ pub fn parse_cluster_keys(
         )));
     }
 
-    let mut vector_index = None;
     let keys = bind_normalized_key_exprs(ctx, table_meta, ast_exprs)?;
+    build_cluster_keys(cluster_type, keys)
+}
+
+/// Bind persisted cluster keys for statistics reconstruction, returning both the
+/// parsed keys and, for each stats key (matching `ClusterKeys::into_stats_keys`),
+/// whether it is context-independent before constant folding and after binding.
+pub fn parse_cluster_keys_for_stats(
+    ctx: Arc<dyn TableContext>,
+    table_meta: Arc<dyn Table>,
+    ast_exprs: Vec<AExpr>,
+) -> Result<(ClusterKeys, Vec<bool>)> {
+    let cluster_type = cluster_type_from_options(table_meta.options());
+    if cluster_type == ClusterType::Hilbert && ast_exprs.len() != HILBERT_CLUSTER_DIMENSIONS {
+        return Err(ErrorCode::InvalidClusterKeys(format!(
+            "Hilbert clustering requires exactly {HILBERT_CLUSTER_DIMENSIONS} dimensions"
+        )));
+    }
+
+    let bound = bind_key_exprs_with_context_independence(ctx, table_meta, &ast_exprs)?;
+    let (keys, mut context_independent): (Vec<_>, Vec<_>) = bound.into_iter().unzip();
+    let cluster_keys = build_cluster_keys(cluster_type, keys)?;
+    if let ClusterKeys::Vector { vector_index, .. } = &cluster_keys {
+        context_independent.remove(*vector_index);
+    }
+    Ok((cluster_keys, context_independent))
+}
+
+fn build_cluster_keys(cluster_type: ClusterType, keys: Vec<Expr<usize>>) -> Result<ClusterKeys> {
+    let mut vector_index = None;
     for (index, key) in keys.iter().enumerate() {
         if !matches!(key.data_type().remove_nullable(), DataType::Vector(_)) {
             continue;
@@ -545,6 +573,48 @@ fn bind_key_exprs<T>(
             .and_then(normalize_key_expr)
     };
     ast_exprs.iter().map(|ast| on_key(bind(ast))).collect()
+}
+
+/// Bind persisted keys while recording whether each key passed the pre-folding
+/// context-independence check and remained context-independent after binding.
+fn bind_key_exprs_with_context_independence(
+    ctx: Arc<dyn TableContext>,
+    table_meta: Arc<dyn Table>,
+    ast_exprs: &[AExpr],
+) -> Result<Vec<(Expr<usize>, bool)>> {
+    let schema = table_meta.schema();
+    let names = NameResolutionContext::preserve_identifier_case();
+    let (mut bind_context, metadata) = bind_table(table_meta)?;
+    let adapter = FullTypeCheckAdapter::new(ctx)?;
+    let bind = |bind_context: &mut BindContext,
+                ast: &AExpr,
+                require_context_independent: bool|
+     -> Result<Expr<usize>> {
+        let mut checker = TypeChecker::try_create_with_adapter(
+            bind_context,
+            adapter.clone(),
+            &names,
+            metadata.clone(),
+            &[],
+        )?;
+        checker.set_apply_masking_policy(false);
+        checker.set_require_context_independent(require_context_independent);
+        checker.set_binding_table_key(true);
+        let (scalar, _) = *checker.resolve(ast)?;
+        scalar
+            .try_as_expr_with(&|col| schema.index_of(&col.column_name))
+            .and_then(normalize_key_expr)
+    };
+    ast_exprs
+        .iter()
+        .map(|ast| match bind(&mut bind_context, ast, true) {
+            Ok(expr) => {
+                let independent = expr.is_context_independent(&BUILTIN_FUNCTIONS);
+                Ok((expr, independent))
+            }
+            Err(_) => Ok((bind(&mut bind_context, ast, false)?, false)),
+        })
+        .collect()
 }
 
 /// Bind and normalize cluster-key SQL using the caller-provided name rules.

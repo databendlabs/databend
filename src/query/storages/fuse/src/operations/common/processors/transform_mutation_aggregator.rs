@@ -32,11 +32,10 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Expr;
 use databend_common_expression::TableSchemaRef;
 use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
 use databend_common_sql::executor::physical_plans::MutationKind;
-use databend_common_sql::parse_cluster_keys;
+use databend_common_sql::parse_cluster_keys_for_stats;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::SegmentStatistics;
 use databend_storages_common_table_meta::meta::AdditionalStatsMeta;
@@ -81,8 +80,9 @@ use crate::operations::common::SnapshotMerged;
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
 use crate::statistics::ColumnDefaults;
+use crate::statistics::PreparedClusterKeyExpr;
 use crate::statistics::cluster_stats_from_col_stats;
-use crate::statistics::prepare_cluster_key_exprs;
+use crate::statistics::prepare_cluster_key_exprs_with_context_independence;
 use crate::statistics::reducers::merge_statistics_mut;
 use crate::statistics::reducers::reduce_block_metas;
 use crate::statistics::same_partition;
@@ -299,11 +299,18 @@ impl TableMutationAggregator {
         kind: MutationKind,
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Self {
-        let cluster_key_exprs = table
+        let prepared_cluster_key_exprs = table
             .resolve_cluster_keys()
             .map(|cluster_keys| {
-                parse_cluster_keys(ctx.clone(), Arc::new(table.clone()), cluster_keys)
-                    .map(|keys| keys.into_stats_keys())
+                parse_cluster_keys_for_stats(ctx.clone(), Arc::new(table.clone()), cluster_keys)
+                    .map(|(keys, context_independent)| {
+                        let stats_keys = keys.into_stats_keys();
+                        prepare_cluster_key_exprs_with_context_independence(
+                            &stats_keys,
+                            &context_independent,
+                            table.schema().as_ref(),
+                        )
+                    })
             })
             .transpose()
             .expect("table cluster keys should be valid")
@@ -315,7 +322,7 @@ impl TableMutationAggregator {
             cluster_key_info: table.cluster_key_info(),
             partition_key_count: table.partition_key_count(),
             partition_key_id: table.partition_key_id(),
-            cluster_key_exprs: Arc::from(cluster_key_exprs),
+            prepared_cluster_key_exprs: Arc::from(prepared_cluster_key_exprs),
             schema: table.schema(),
             file_owner: table.file_owner(),
             kind,
@@ -1011,7 +1018,7 @@ struct WriteSegmentCtx {
     cluster_key_info: Option<ClusterKeyInfo>,
     partition_key_count: usize,
     partition_key_id: Option<u32>,
-    cluster_key_exprs: Arc<[Expr<usize>]>,
+    prepared_cluster_key_exprs: Arc<[PreparedClusterKeyExpr]>,
     schema: TableSchemaRef,
     file_owner: Arc<TableFileOwner>,
     kind: MutationKind,
@@ -1054,12 +1061,10 @@ impl WriteSegmentCtx {
         }
         if new_summary.cluster_stats.is_none()
             && let Some(cluster_key_info) = self.cluster_key_info.as_ref()
-            && !self.cluster_key_exprs.is_empty()
+            && !self.prepared_cluster_key_exprs.is_empty()
         {
-            let prepared_exprs =
-                prepare_cluster_key_exprs(&self.cluster_key_exprs, self.schema.as_ref());
             new_summary.cluster_stats = Some(cluster_stats_from_col_stats(
-                &prepared_exprs,
+                &self.prepared_cluster_key_exprs,
                 &new_summary.col_stats,
                 new_summary.row_count,
                 cluster_key_info.cluster_key_id(),

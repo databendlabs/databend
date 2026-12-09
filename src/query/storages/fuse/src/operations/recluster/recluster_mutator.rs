@@ -34,7 +34,7 @@ use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
-use databend_common_sql::parse_cluster_keys;
+use databend_common_sql::parse_cluster_keys_for_stats;
 use databend_common_storage::ColumnNodes;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
@@ -411,12 +411,13 @@ impl ReclusterMutator {
                 "recluster requires cluster key expressions",
             ));
         };
-        let parsed_cluster_keys =
-            parse_cluster_keys(ctx.clone(), Arc::new(table.clone()), cluster_keys)?;
+        let (parsed_cluster_keys, context_independent) =
+            parse_cluster_keys_for_stats(ctx.clone(), Arc::new(table.clone()), cluster_keys)?;
         let (properties, strategy) = ReclusterProperties::try_create(
             table,
             &schema,
             parsed_cluster_keys,
+            &context_independent,
             mode,
             depth_threshold,
             block_thresholds,

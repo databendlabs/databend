@@ -14,12 +14,15 @@
 
 use std::sync::Arc;
 
+use databend_common_ast::parser::parse_cluster_key_exprs;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
+use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_catalog::table_context::TableContextTableAccess;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::principal::UserDefinedFunction;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::Settings;
@@ -29,6 +32,7 @@ use databend_common_sql::NameResolutionContext;
 use databend_common_sql::PersistedTypeCheckAdapter;
 use databend_common_sql::TypeCheckAdapter;
 use databend_common_sql::TypeChecker;
+use databend_common_sql::parse_cluster_keys_for_stats;
 use databend_common_sql::parse_exprs;
 use databend_common_sql::parse_to_filters;
 use parking_lot::RwLock;
@@ -123,5 +127,63 @@ async fn test_persisted_adapter_snapshot_and_cached_udf() -> Result<()> {
     assert_eq!(err.code(), ErrorCode::SemanticError("").code());
     assert!(err.message().contains("UDFs are not allowed"));
     assert!(err.span().is_some());
+    Ok(())
+}
+
+/// Stored cluster keys whose session-dependent subexpressions are constant-folded by the
+/// SQL binder (e.g. `timezone()`, string-to-timestamp casts) must be flagged as context-dependent
+/// before folding, regardless of which session timezone rebinds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_parse_cluster_keys_for_stats_pre_folding_context_independence() -> Result<()> {
+    let tokyo_ctx = LiteTableContext::create().await?;
+    tokyo_ctx
+        .get_settings()
+        .set_setting("timezone".into(), "Asia/Tokyo".into())?;
+    tokyo_ctx
+        .register_table_sql("CREATE TABLE tz_cluster_test(ts TIMESTAMP, d DATE)")
+        .await?;
+    let tokyo_table = tokyo_ctx
+        .get_table("default", "default", "tz_cluster_test")
+        .await?;
+
+    let utc_ctx = LiteTableContext::create().await?;
+    utc_ctx
+        .get_settings()
+        .set_setting("timezone".into(), "UTC".into())?;
+    utc_ctx
+        .register_table_sql("CREATE TABLE tz_cluster_test(ts TIMESTAMP, d DATE)")
+        .await?;
+    let utc_table = utc_ctx
+        .get_table("default", "default", "tz_cluster_test")
+        .await?;
+
+    // `timezone()` is constant-folded to different string literals in Tokyo vs UTC,
+    // leaving a post-folding `Expr` that looks context-independent (`add_hours(ts, 10)` vs `add_hours(ts, 3)`).
+    let tz_asts = parse_cluster_key_exprs("(add_hours(ts, length(timezone())))")?;
+    let (tokyo_keys, tokyo_indep) =
+        parse_cluster_keys_for_stats(tokyo_ctx.clone(), tokyo_table.clone(), tz_asts.clone())?;
+    let (utc_keys, utc_indep) =
+        parse_cluster_keys_for_stats(utc_ctx.clone(), utc_table.clone(), tz_asts)?;
+    let tokyo_expr = &tokyo_keys.into_stats_keys()[0];
+    let utc_expr = &utc_keys.into_stats_keys()[0];
+    assert!(tokyo_expr.is_context_independent(&BUILTIN_FUNCTIONS));
+    assert!(utc_expr.is_context_independent(&BUILTIN_FUNCTIONS));
+    assert_ne!(tokyo_expr.to_string(), utc_expr.to_string());
+    assert_eq!(tokyo_indep, vec![false]);
+    assert_eq!(utc_indep, vec![false]);
+
+    // Session-dependent cast/extraction inside a pure outer function also folds into a
+    // constant literal during binding, and must be flagged before folding.
+    let cast_asts =
+        parse_cluster_key_exprs("(add_hours(ts, to_hour('2026-02-01 00:00:00Z'::TIMESTAMP)))")?;
+    let (cast_keys, cast_indep) =
+        parse_cluster_keys_for_stats(utc_ctx.clone(), utc_table.clone(), cast_asts)?;
+    assert!(cast_keys.into_stats_keys()[0].is_context_independent(&BUILTIN_FUNCTIONS));
+    assert_eq!(cast_indep, vec![false]);
+
+    let pure_asts = parse_cluster_key_exprs("(add_hours(ts, 1), d + 1)")?;
+    let (_, pure_indep) =
+        parse_cluster_keys_for_stats(utc_ctx.clone(), utc_table.clone(), pure_asts)?;
+    assert_eq!(pure_indep, vec![true, true]);
     Ok(())
 }

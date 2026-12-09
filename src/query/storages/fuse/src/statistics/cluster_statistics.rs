@@ -685,16 +685,30 @@ pub(crate) struct PreparedClusterKeyExpr {
     expr: Expr<usize>,
     data_type: DataType,
     column_refs: Vec<(usize, DataType, Vec<ColumnId>)>,
+    context_independent: bool,
 }
 
 pub(crate) fn prepare_cluster_key_exprs(
     exprs: &[Expr<usize>],
     schema: &TableSchema,
 ) -> Vec<PreparedClusterKeyExpr> {
+    let context_independent = vec![true; exprs.len()];
+    prepare_cluster_key_exprs_with_context_independence(exprs, &context_independent, schema)
+}
+
+pub(crate) fn prepare_cluster_key_exprs_with_context_independence(
+    exprs: &[Expr<usize>],
+    context_independent: &[bool],
+    schema: &TableSchema,
+) -> Vec<PreparedClusterKeyExpr> {
+    debug_assert_eq!(exprs.len(), context_independent.len());
     exprs
         .iter()
-        .map(|expr| {
+        .enumerate()
+        .map(|(idx, expr)| {
             let data_type = expr.data_type().clone();
+            let is_context_independent = context_independent.get(idx).copied().unwrap_or(false)
+                && expr.is_context_independent(&BUILTIN_FUNCTIONS);
             PreparedClusterKeyExpr {
                 expr: expr.clone(),
                 data_type,
@@ -706,6 +720,7 @@ pub(crate) fn prepare_cluster_key_exprs(
                         (index, ty, column_ids)
                     })
                     .collect(),
+                context_independent: is_context_independent,
             }
         })
         .collect()
@@ -750,11 +765,7 @@ pub(crate) fn get_min_max_stats_with_context(
     let mut mins = Vec::with_capacity(prepared_exprs.len());
     let mut maxs = Vec::with_capacity(prepared_exprs.len());
     for prepared_expr in prepared_exprs {
-        let domain = if eval_ctx.is_some()
-            || prepared_expr
-                .expr
-                .is_context_independent(&BUILTIN_FUNCTIONS)
-        {
+        let domain = if eval_ctx.is_some() || prepared_expr.context_independent {
             let func_ctx = eval_ctx.unwrap_or(&default_ctx);
             let input_domains = prepared_expr
                 .column_refs
@@ -1263,6 +1274,77 @@ mod tests {
                 (vec![Scalar::Date(expected_day)], vec![Scalar::Date(
                     expected_day
                 )])
+            );
+        }
+
+        // Stored key whose session dependency was folded by the binder
+        // (e.g. `add_hours(ts, to_hour('2026-02-01 00:00:00Z'::TIMESTAMP))` ->
+        // `add_hours(ts, 9)` in Tokyo vs `add_hours(ts, 0)` in UTC):
+        // post-folding `is_context_independent()` is true, so pre-folding flag `false`
+        // must guard reconstruction so UTC rebinding still encloses Tokyo writer keys.
+        let mk_add_hours = |hours: i64| {
+            check_function(
+                None,
+                "add_hours",
+                &[],
+                vec![
+                    Expr::ColumnRef(ColumnRef {
+                        span: None,
+                        id: 0,
+                        data_type: DataType::Timestamp,
+                        display_name: "ts".into(),
+                    }),
+                    Expr::Constant(Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int64(hours)),
+                        data_type: DataType::Number(NumberDataType::Int64),
+                    }),
+                ],
+                &BUILTIN_FUNCTIONS,
+            )
+            .unwrap()
+        };
+        let tokyo_bound = mk_add_hours(9);
+        let utc_bound = mk_add_hours(0);
+        assert!(utc_bound.is_context_independent(&BUILTIN_FUNCTIONS));
+        let tokyo_ctx = FunctionContext {
+            tz: "Asia/Tokyo".parse().unwrap(),
+            ..Default::default()
+        };
+        let tokyo_written = Evaluator::new(&block, &tokyo_ctx, &BUILTIN_FUNCTIONS)
+            .run(&tokyo_bound)
+            .unwrap()
+            .into_column()
+            .unwrap()
+            .into_timestamp()
+            .unwrap();
+
+        // Without the pre-folding flag (`true`), UTC rebinding misses Tokyo keys.
+        let unguarded = prepare_cluster_key_exprs_with_context_independence(
+            std::slice::from_ref(&utc_bound),
+            &[true],
+            &schema,
+        );
+        let (u_lo, u_hi) = get_min_max_stats(&unguarded, &col_stats, 2, None, Some(0));
+        let (Scalar::Timestamp(u_min), Scalar::Timestamp(u_max)) = (&u_lo[0], &u_hi[0]) else {
+            panic!("expected timestamp bounds");
+        };
+        assert!(
+            tokyo_written.iter().any(|k| !(*u_min..=*u_max).contains(k)),
+            "expected unguarded UTC rebinding [{u_min}, {u_max}] to miss Tokyo writer keys"
+        );
+
+        // With the pre-folding flag (`false`), reconstructed bounds enclose every Tokyo key.
+        let guarded =
+            prepare_cluster_key_exprs_with_context_independence(&[utc_bound], &[false], &schema);
+        let (g_lo, g_hi) = get_min_max_stats(&guarded, &col_stats, 2, None, Some(0));
+        let (Scalar::Timestamp(g_min), Scalar::Timestamp(g_max)) = (&g_lo[0], &g_hi[0]) else {
+            panic!("expected timestamp bounds");
+        };
+        for &k in tokyo_written.iter() {
+            assert!(
+                (*g_min..=*g_max).contains(&k),
+                "reconstructed [{g_min}, {g_max}] missed Tokyo writer key {k}"
             );
         }
     }
