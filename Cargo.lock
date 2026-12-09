@@ -4199,7 +4199,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "simdutf8",
  "siphasher 0.3.11",
  "tantivy",
  "tantivy-jieba",
