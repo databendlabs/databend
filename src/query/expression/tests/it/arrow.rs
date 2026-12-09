@@ -22,8 +22,11 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataField;
+use databend_common_expression::DataSchema;
 use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
+use databend_common_expression::Value;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::Int32Type;
 use databend_common_expression::types::Int64Type;
@@ -53,6 +56,77 @@ fn test_from_arrow_rs() {
         let c = column.into_arrow_rs();
         assert_eq!(c.len(), arr.len());
     }
+}
+
+#[test]
+fn test_from_arrow_rs_rejects_other_type() {
+    use arrow_array::BooleanArray;
+    use arrow_array::Decimal128Array;
+    use arrow_array::Int8Array;
+    use arrow_array::NullArray;
+    use arrow_array::StructArray;
+    use arrow_schema::DataType as ArrowDataType;
+    use arrow_schema::Field;
+    use databend_common_expression::types::DecimalSize;
+
+    let int8 = Arc::new(Int8Array::from(vec![1, 2, 3])) as ArrayRef;
+    let int64 = DataType::Number(NumberDataType::Int64);
+    let decimal =
+        |precision, scale| DataType::Decimal(DecimalSize::new_unchecked(precision, scale));
+    let decimal_38_2 = Arc::new(
+        Decimal128Array::from(vec![1_i128, 2, 3])
+            .with_precision_and_scale(38, 2)
+            .unwrap(),
+    ) as ArrayRef;
+    let tuple_one = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("a", ArrowDataType::Int8, false)),
+        int8.clone(),
+    )])) as ArrayRef;
+    let tuple_two = DataType::Tuple(vec![DataType::Number(NumberDataType::Int8), int64.clone()]);
+    let nulls = Arc::new(NullArray::new(3)) as ArrayRef;
+    let booleans = Arc::new(BooleanArray::from(vec![true, false, true])) as ArrayRef;
+
+    let cases = [
+        (int8.clone(), int64.clone()),
+        (int8.clone(), int64.wrap_nullable()),
+        (int8.clone(), DataType::Boolean),
+        (booleans, int64.clone()),
+        (decimal_38_2.clone(), decimal(18, 2)),
+        (decimal_38_2, decimal(38, 3)),
+        (int8, decimal(18, 2)),
+        (tuple_one, tuple_two),
+        (nulls.clone(), int64.clone()),
+        (nulls.clone(), decimal(18, 2)),
+        (nulls, DataType::Boolean),
+    ];
+    for (array, data_type) in cases {
+        let arrow_type = array.data_type().clone();
+        assert!(
+            Column::from_arrow_rs(array, &data_type).is_err(),
+            "{arrow_type:?} should not convert into {data_type}"
+        );
+    }
+
+    // All NULL reads back as a constant NULL only for a nullable type.
+    let all_null = Arc::new(Int8Array::from(vec![None, None])) as ArrayRef;
+    assert!(Value::from_arrow_rs(all_null.clone(), &int64).is_err());
+    let int8_type = DataType::Number(NumberDataType::Int8);
+    let value = Value::from_arrow_rs(all_null.clone(), &int8_type).unwrap();
+    assert!(value.as_column().is_some());
+    let value = Value::from_arrow_rs(all_null, &int8_type.wrap_nullable()).unwrap();
+    assert_eq!(value.as_scalar(), Some(&Scalar::Null));
+
+    let block = DataBlock::new(vec![Int32Type::from_data(vec![1, 2, 3]).into()], 3);
+    let schema = block.infer_schema();
+    let batch = block.to_record_batch_with_dataschema(&schema).unwrap();
+    let other_schema = DataSchema::new(vec![DataField::new("a", int64)]);
+    assert!(DataBlock::from_record_batch(&other_schema, &batch).is_err());
+    assert!(DataBlock::from_record_batch_keep_null_const(&other_schema, &batch).is_err());
+    let wider_schema = DataSchema::new(vec![
+        DataField::new("a", DataType::Number(NumberDataType::Int32)),
+        DataField::new("b", DataType::Number(NumberDataType::Int32)),
+    ]);
+    assert!(DataBlock::from_record_batch(&wider_schema, &batch).is_err());
 }
 
 fn null_const_round_trip_block(num_rows: usize) -> DataBlock {

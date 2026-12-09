@@ -844,7 +844,12 @@ impl NumberColumn {
     }
 
     pub fn try_from_arrow_data(array: ArrayData) -> Result<Self> {
-        let buffer = array.buffers()[0].clone();
+        let Some(buffer) = array.buffers().first().cloned() else {
+            return Err(ErrorCode::Unimplemented(format!(
+                "Unsupported data type: {:?} into number column",
+                array.data_type()
+            )));
+        };
         match array.data_type() {
             arrow_schema::DataType::UInt8 => Ok(NumberColumn::UInt8(buffer.into())),
             arrow_schema::DataType::UInt16 => Ok(NumberColumn::UInt16(buffer.into())),
