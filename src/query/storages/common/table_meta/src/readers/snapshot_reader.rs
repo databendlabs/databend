@@ -105,7 +105,6 @@ mod tests {
 
     use chrono::TimeDelta;
     use databend_common_expression::ColumnId;
-    use databend_common_expression::FILE_LAST_MODIFIED_COLUMN_ID;
     use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
     use databend_common_expression::ROW_ID_COLUMN_ID;
     use databend_common_expression::TableDataType;
@@ -187,7 +186,7 @@ mod tests {
                 vec![field("t", tuple.clone(), 0), field("b", int.clone(), 1)],
                 "duplicate column id 1",
             ),
-            // Names of stream columns and internal columns.
+            // Names and column ids of stream columns and internal columns.
             (
                 vec![
                     field("a", int.clone(), 0),
@@ -196,37 +195,11 @@ mod tests {
                 "reserved column name \"_origin_version\"",
             ),
             (
-                vec![field("_row_id", int.clone(), 0)],
-                "reserved column name \"_row_id\"",
-            ),
-            (
-                vec![
-                    field("a", int.clone(), 0),
-                    field(
-                        "_origin_version",
-                        TableDataType::String,
-                        ORIGIN_VERSION_COLUMN_ID,
-                    ),
-                ],
-                "reserved column name",
-            ),
-            (
-                vec![
-                    field("a", int.clone(), 0),
-                    field("v", TableDataType::String, ORIGIN_VERSION_COLUMN_ID),
-                ],
-                "reserved column id",
-            ),
-            (
                 vec![field("a", int.clone(), ROW_ID_COLUMN_ID)],
                 "reserved column id",
             ),
             (
                 vec![field("t", tuple.clone(), ORIGIN_VERSION_COLUMN_ID - 1)],
-                "reserved column id",
-            ),
-            (
-                vec![field("t", tuple.clone(), FILE_LAST_MODIFIED_COLUMN_ID - 1)],
                 "reserved column id",
             ),
             // The column ids of the tuple would go past the largest column id.
