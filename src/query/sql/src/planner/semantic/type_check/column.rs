@@ -374,6 +374,15 @@ where A: TypeCheckAdapter
 
                 let args = &cached.args;
 
+                // `database` and `table` are already normalized. Quote them when quoted names
+                // keep their case, so that resolving the arguments does not fold `"L"` to `l`.
+                let quote = self
+                    .name_resolution_ctx
+                    .quoted_ident_case_sensitive
+                    .then_some('"');
+                let qualifier =
+                    |name: &str| Identifier::from_name_with_quoted(None, name.to_string(), quote);
+
                 // Create arguments based on USING clause
                 let arguments: Result<Vec<Expr>> = args
                     .iter()
@@ -399,8 +408,8 @@ where A: TypeCheckAdapter
                         Ok(Expr::ColumnRef {
                             span: None,
                             column: ast::ColumnRef {
-                                database: database.map(|d| Identifier::from_name(None, d.to_string())),
-                                table: table.map(|t| Identifier::from_name(None, t.to_string())),
+                                database: database.map(qualifier),
+                                table: table.map(qualifier),
                                 column: ast::ColumnID::Name(Identifier::from_name(
                                     None, field_name,
                                 )),

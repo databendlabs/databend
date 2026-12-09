@@ -216,5 +216,27 @@ fn where_uses_original_only_for_authorized_base_columns() -> Result<()> {
         let (key, _) = binder.bind_column_binding(None, &binding)?;
         assert!(format_scalar(&key).contains("object_delete"));
     }
+
+    // Policy arguments are qualified by the binding's table name, which keeps the
+    // case of a quoted alias such as `"Masked"`.
+    let mut quoted_alias = context.clone();
+    for binding in quoted_alias.columns.iter_mut() {
+        binding.table_name = Some("Masked".into());
+    }
+    let binding = quoted_alias
+        .columns
+        .iter()
+        .find(|binding| binding.column_name == "w")
+        .unwrap()
+        .clone();
+    let mut binder = ScalarBinder::with_adapter(
+        &mut quoted_alias,
+        adapter.clone(),
+        &names,
+        metadata.clone(),
+        &[],
+    );
+    let (key, _) = binder.bind_column_binding(None, &binding)?;
+    assert!(format_scalar(&key).contains("object_delete"));
     Ok(())
 }

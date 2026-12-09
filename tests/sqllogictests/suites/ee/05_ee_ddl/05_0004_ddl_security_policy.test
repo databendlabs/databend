@@ -857,6 +857,24 @@ SELECT masking_using_expr.id FROM masking_using_expr ASOF JOIN masking_using_pla
 1
 2
 
+## A key masked to a constant cannot be an ASOF key: it would not partition or order the window.
+statement error 1065
+SELECT masking_using_const.id FROM masking_using_const ASOF JOIN masking_using_plain p USING (id, secret)
+
+statement error 1065
+SELECT masking_using_const.id FROM masking_using_const ASOF JOIN masking_using_plain p USING (secret, id)
+
+## Policy arguments keep the case of a quoted alias.
+query I
+SELECT count(*) FROM masking_using_expr AS "L" JOIN (SELECT 70 AS secret) s USING (secret)
+----
+1
+
+query I
+SELECT count(*) FROM masking_using_expr AS "L" JOIN (SELECT 70 AS secret) s ON "L".secret = s.secret
+----
+1
+
 ## A derived column carries the masked value already and is not masked again.
 query I
 SELECT count(*) FROM (SELECT secret FROM masking_using_expr) e JOIN (SELECT 50 AS secret) s USING (secret)

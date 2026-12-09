@@ -1055,6 +1055,26 @@ impl<'a> JoinConditionResolver<'a> {
             let (right_scalar, _) = scalar_binder.bind_column_binding(*span, &right_binding)?;
             self.merge_bound_virtual_columns(&join_context);
 
+            // The ASOF rewrite takes the side of each key from the columns it references: the
+            // equality keys partition the right-side window and the range key orders it. A key
+            // masked to a value without columns of its side, e.g. a constant mask, fits neither.
+            if asof_range_column.is_some() {
+                let (left_columns, right_columns) = self.left_right_columns()?;
+                let bound_to = |scalar: &ScalarExpr, columns: &ColumnSet| {
+                    let used = scalar.used_columns();
+                    !used.is_empty() && used.is_subset(columns)
+                };
+                if !bound_to(&left_scalar, &left_columns)
+                    || !bound_to(&right_scalar, &right_columns)
+                {
+                    return Err(ErrorCode::SemanticError(format!(
+                        "column {} specified in USING clause cannot be an ASOF JOIN key, because its masked value does not reference its own table",
+                        join_key_name
+                    ))
+                    .set_span(*span));
+                }
+            }
+
             let idx =
                 !matches!(join_op, JoinOperator::RightOuter | JoinOperator::RightAsof) as usize;
             if let Some(col_binding) = self
