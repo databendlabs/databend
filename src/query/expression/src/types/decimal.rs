@@ -2050,12 +2050,14 @@ impl DecimalColumn {
     }
 
     pub fn try_from_arrow_data(array: ArrayData) -> Result<Self> {
-        let Some(buffer) = array.buffers().first().cloned() else {
-            return Err(ErrorCode::Unimplemented(format!(
+        let unsupported = || {
+            ErrorCode::Unimplemented(format!(
                 "Unsupported data type: {:?} into decimal column",
                 array.data_type()
-            )));
+            ))
         };
+        // A null array has no value buffer.
+        let buffer = array.buffers().first().cloned().ok_or_else(unsupported)?;
         match array.data_type() {
             arrow_schema::DataType::Decimal64(p, s) => {
                 let decimal_size = DecimalSize {
@@ -2081,10 +2083,7 @@ impl DecimalColumn {
                 let buffer = unsafe { std::mem::transmute::<_, Buffer<i256>>(buffer) };
                 Ok(Self::Decimal256(buffer, decimal_size))
             }
-            data_type => Err(ErrorCode::Unimplemented(format!(
-                "Unsupported data type: {:?} into decimal column",
-                data_type
-            ))),
+            _ => Err(unsupported()),
         }
     }
 

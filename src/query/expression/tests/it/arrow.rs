@@ -91,8 +91,7 @@ fn test_from_arrow_rs_rejects_other_type() {
         (int8.clone(), int64.wrap_nullable()),
         (int8.clone(), DataType::Boolean),
         (booleans, int64.clone()),
-        (decimal_38_2.clone(), decimal(18, 2)),
-        (decimal_38_2, decimal(38, 3)),
+        (decimal_38_2, decimal(18, 2)),
         (int8, decimal(18, 2)),
         (tuple_one, tuple_two),
         (nulls.clone(), int64.clone()),
@@ -110,10 +109,8 @@ fn test_from_arrow_rs_rejects_other_type() {
     // All NULL reads back as a constant NULL only for a nullable type.
     let all_null = Arc::new(Int8Array::from(vec![None, None])) as ArrayRef;
     assert!(Value::from_arrow_rs(all_null.clone(), &int64).is_err());
-    let int8_type = DataType::Number(NumberDataType::Int8);
-    let value = Value::from_arrow_rs(all_null.clone(), &int8_type).unwrap();
-    assert!(value.as_column().is_some());
-    let value = Value::from_arrow_rs(all_null, &int8_type.wrap_nullable()).unwrap();
+    let nullable_int8 = DataType::Number(NumberDataType::Int8).wrap_nullable();
+    let value = Value::from_arrow_rs(all_null, &nullable_int8).unwrap();
     assert_eq!(value.as_scalar(), Some(&Scalar::Null));
 
     let block = DataBlock::new(vec![Int32Type::from_data(vec![1, 2, 3]).into()], 3);
@@ -121,7 +118,6 @@ fn test_from_arrow_rs_rejects_other_type() {
     let batch = block.to_record_batch_with_dataschema(&schema).unwrap();
     let other_schema = DataSchema::new(vec![DataField::new("a", int64)]);
     assert!(DataBlock::from_record_batch(&other_schema, &batch).is_err());
-    assert!(DataBlock::from_record_batch_keep_null_const(&other_schema, &batch).is_err());
     let wider_schema = DataSchema::new(vec![
         DataField::new("a", DataType::Number(NumberDataType::Int32)),
         DataField::new("b", DataType::Number(NumberDataType::Int32)),

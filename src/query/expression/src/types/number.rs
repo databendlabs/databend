@@ -844,12 +844,14 @@ impl NumberColumn {
     }
 
     pub fn try_from_arrow_data(array: ArrayData) -> Result<Self> {
-        let Some(buffer) = array.buffers().first().cloned() else {
-            return Err(ErrorCode::Unimplemented(format!(
+        let unsupported = || {
+            ErrorCode::Unimplemented(format!(
                 "Unsupported data type: {:?} into number column",
                 array.data_type()
-            )));
+            ))
         };
+        // A null array has no value buffer.
+        let buffer = array.buffers().first().cloned().ok_or_else(unsupported)?;
         match array.data_type() {
             arrow_schema::DataType::UInt8 => Ok(NumberColumn::UInt8(buffer.into())),
             arrow_schema::DataType::UInt16 => Ok(NumberColumn::UInt16(buffer.into())),
@@ -872,10 +874,7 @@ impl NumberColumn {
                 let buffer = unsafe { std::mem::transmute::<Buffer<f64>, Buffer<F64>>(buffer) };
                 Ok(NumberColumn::Float64(buffer))
             }
-            data_type => Err(ErrorCode::Unimplemented(format!(
-                "Unsupported data type: {:?} into number column",
-                data_type
-            ))),
+            _ => Err(unsupported()),
         }
     }
 

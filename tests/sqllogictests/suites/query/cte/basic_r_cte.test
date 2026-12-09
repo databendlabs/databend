@@ -961,3 +961,27 @@ FROM (
 ) t
 ----
 5 10 5
+
+# Every reference to a recursive CTE after the first replays the cached output,
+# which must match the schema of that reference's plan.
+query IT
+WITH RECURSIVE t(n, s) AS (SELECT 1, 'a' UNION ALL SELECT n + 1, s || 'b' FROM t WHERE n < 3)
+SELECT (SELECT sum(n) FROM t), (SELECT max(s) FROM t)
+----
+6 abb
+
+query IT
+WITH RECURSIVE t(n, s) AS (SELECT 1, 'a' UNION ALL SELECT n + 1, s || 'b' FROM t WHERE n < 3)
+SELECT a.n, b.s FROM t a JOIN t b ON a.n = b.n ORDER BY a.n
+----
+1 a
+2 ab
+3 abb
+
+query II
+WITH RECURSIVE t(n, s) AS (SELECT 1::int8, 'a' UNION ALL SELECT n + 1, s FROM t WHERE n < 3)
+SELECT n, (SELECT count(*) FROM t t2 WHERE t2.n <= t.n) FROM t ORDER BY n
+----
+1 1
+2 2
+3 3
