@@ -1,0 +1,75 @@
+# MODIFY COLUMN and ADD COLUMN ... STORED rewrite the table by reading it as the current
+# user: under masking or row access policies they would store masked values and delete
+# the rows the user cannot see, so they are rejected.
+statement ok
+SET enable_experimental_row_access_policy = 1
+
+statement ok
+CREATE OR REPLACE DATABASE db_05_0026
+
+statement ok
+USE db_05_0026
+
+statement ok
+DROP MASKING POLICY IF EXISTS p_05_0026_mask
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS p_05_0026_rap
+
+statement ok
+CREATE MASKING POLICY p_05_0026_mask AS (v STRING) RETURNS STRING -> '***'
+
+statement ok
+CREATE ROW ACCESS POLICY p_05_0026_rap AS (v STRING) RETURNS BOOLEAN -> v = 'visible'
+
+# MODIFY COLUMN of a column without a policy, while another column is masked.
+statement ok
+CREATE TABLE t_mask (id INT, secret STRING)
+
+statement ok
+INSERT INTO t_mask VALUES (1, 'raw')
+
+statement ok
+ALTER TABLE t_mask MODIFY COLUMN secret SET MASKING POLICY p_05_0026_mask
+
+statement error 1132
+ALTER TABLE t_mask MODIFY COLUMN id BIGINT
+
+statement ok
+ALTER TABLE t_mask MODIFY COLUMN secret UNSET MASKING POLICY
+
+query IT
+SELECT id, secret FROM t_mask
+----
+1 raw
+
+# ADD COLUMN of a stored computed column, while a row access policy hides a row.
+statement ok
+CREATE TABLE t_rap (id INT, v STRING)
+
+statement ok
+INSERT INTO t_rap VALUES (1, 'visible'), (2, 'hidden')
+
+statement ok
+ALTER TABLE t_rap ADD ROW ACCESS POLICY p_05_0026_rap ON (v)
+
+statement error 1132
+ALTER TABLE t_rap ADD COLUMN id2 INT NULL AS (id * 2) STORED
+
+statement ok
+ALTER TABLE t_rap DROP ROW ACCESS POLICY p_05_0026_rap
+
+query IT
+SELECT id, v FROM t_rap ORDER BY id
+----
+1 visible
+2 hidden
+
+statement ok
+DROP DATABASE db_05_0026
+
+statement ok
+DROP MASKING POLICY p_05_0026_mask
+
+statement ok
+DROP ROW ACCESS POLICY p_05_0026_rap

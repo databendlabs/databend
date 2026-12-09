@@ -342,3 +342,20 @@ DROP TABLE IF EXISTS t1;
 
 statement ok
 DROP TABLE IF EXISTS t1_random;
+
+# An emptied table with change tracking keeps its earlier data in the old column type,
+# which CHANGES reads: a type change that rewrites data stays rejected.
+statement ok
+CREATE OR REPLACE TABLE t_ct_emptied (a INT) change_tracking = true
+
+statement ok
+INSERT INTO t_ct_emptied VALUES (1)
+
+statement ok
+DELETE FROM t_ct_emptied
+
+statement error 1132
+ALTER TABLE t_ct_emptied MODIFY COLUMN a STRING
+
+statement ok
+DROP TABLE t_ct_emptied

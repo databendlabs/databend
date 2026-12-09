@@ -510,6 +510,8 @@ impl ModifyTableColumnInterpreter {
 
         let mut modified_default_scalars = HashMap::new();
         let mut decimal_stats_rewrites = Vec::new();
+        // Whether a column changes to a type its stored data must be rewritten for.
+        let mut rewrites_type = false;
         let mut default_expr_binder = DefaultExprBinder::try_new(self.ctx.clone())?;
         let new_schema_without_computed_fields = new_schema.remove_computed_fields();
         let new_data_schema = Arc::new(DataSchema::from(new_schema.as_ref()));
@@ -553,6 +555,7 @@ impl ModifyTableColumnInterpreter {
                 {
                     continue;
                 }
+                rewrites_type |= old_field.data_type != field.data_type;
                 let field_index = new_schema_without_computed_fields.index_of(&field.name)?;
                 let default_scalar = default_expr_binder
                     .get_scalar(&new_schema_without_computed_fields.fields[field_index])?;
@@ -578,6 +581,20 @@ impl ModifyTableColumnInterpreter {
             } else {
                 Some(Vec::new())
             };
+
+        // An emptied table skips the rewrite, but its earlier snapshots still hold the
+        // column in its old type under the same column id, and CHANGES reads them with
+        // the new schema.
+        if rewrites_type
+            && table_is_empty
+            && base_snapshot.is_some()
+            && fuse_table.change_tracking_enabled()
+        {
+            return Err(ErrorCode::AlterTableError(format!(
+                "table {} has change tracking enabled, modifying columns should be avoided",
+                table_info.desc
+            )));
+        }
 
         // if don't need to rebuild table, only update table meta.
         if (modified_default_scalars.is_empty() && decimal_cluster_rewrites.is_some())
@@ -1338,6 +1355,19 @@ pub(crate) async fn build_select_insert_plan(
     prev_snapshot_id: Option<SnapshotId>,
     table_meta_timestamps: TableMetaTimestamps,
 ) -> Result<PipelineBuildResult> {
+    // `sql` reads the table as the current user: masking policies would store masked
+    // values, and row access policies would leave out the rows the user cannot see,
+    // which the overwrite then deletes.
+    let meta = &table_info.meta;
+    if !meta.column_mask_policy_columns_ids.is_empty()
+        || meta.row_access_policy.is_some()
+        || meta.row_access_policy_columns_ids.is_some()
+    {
+        return Err(ErrorCode::AlterTableError(format!(
+            "Cannot rewrite table {} that has masking or row access policies; unset them first",
+            table_info.desc
+        )));
+    }
     let (mut insert_plan, new_table) = build_modify_column_physical_plan(
         ctx.clone(),
         &sql,
