@@ -54,3 +54,45 @@ pub fn find_all_related_roles(
     }
     result
 }
+
+/// Splits `names` into the roles `find_all_related_roles(cache, role_identities)` returns and the
+/// others, keeping their order, without cloning any `RoleInfo`.
+pub fn split_related_roles(
+    cache: &HashMap<String, RoleInfo>,
+    role_identities: &[String],
+    names: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    if role_identities
+        .iter()
+        .any(|role| role == BUILTIN_ROLE_ACCOUNT_ADMIN)
+    {
+        return names.into_iter().partition(|name| cache.contains_key(name));
+    }
+    // Same traversal as `find_all_related_roles`, stopping once every name is found.
+    let mut pending: HashSet<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| cache.contains_key(*name))
+        .collect();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut q: VecDeque<&str> = role_identities
+        .iter()
+        .map(String::as_str)
+        .chain([BUILTIN_ROLE_PUBLIC])
+        .collect();
+    while !pending.is_empty()
+        && let Some(role_identity) = q.pop_front()
+    {
+        if !visited.insert(role_identity) {
+            continue;
+        }
+        let Some(role) = cache.get(role_identity) else {
+            continue;
+        };
+        pending.remove(role_identity);
+        q.extend(role.grants.roles().iter().map(String::as_str));
+    }
+    names
+        .into_iter()
+        .partition(|name| cache.contains_key(name) && visited.contains(name.as_str()))
+}

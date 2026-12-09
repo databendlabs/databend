@@ -883,3 +883,128 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
     .await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_explicit_secondary_roles_follow_available_roles() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup_table(&fixture).await?;
+    for sql in [
+        "CREATE ROLE inner_reader",
+        "CREATE ROLE outer_reader",
+        "CREATE ROLE limited",
+        "CREATE ROLE unrelated",
+        "GRANT SELECT ON select_access.t TO ROLE inner_reader",
+        "GRANT ROLE inner_reader TO ROLE outer_reader",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let mut user = UserInfo::new_no_auth("role_user", "%");
+    user.grants.grant_role("limited".into());
+    let mut user_with_outer = user.clone();
+    user_with_outer.grants.grant_role("outer_reader".into());
+
+    let session = fixture.new_session_with_type(SessionType::Dummy).await?;
+    session
+        .set_authed_user(user_with_outer.clone(), None)
+        .await?;
+    let select = || async {
+        check_access(
+            session.create_query_context(&BUILD_INFO).await?,
+            "SELECT * FROM select_access.t",
+        )
+        .await
+    };
+    let assert_denied = |result: Result<()>| {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PERMISSION_DENIED, "{error}");
+    };
+    let effective_roles = || async {
+        let mut names: Vec<String> = session
+            .get_all_effective_roles()
+            .await?
+            .into_iter()
+            .map(|role| role.name)
+            .collect();
+        names.sort();
+        Result::Ok(names)
+    };
+
+    // An inherited role is available: it can be the current role, unlike an ungranted one.
+    session.set_current_role_checked("inner_reader").await?;
+    let error = session
+        .set_current_role_checked("unrelated")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::INVALID_ROLE);
+    assert!(
+        error
+            .message()
+            .ends_with("available: inner_reader,limited,outer_reader,public"),
+        "{error}"
+    );
+
+    // The enabled secondary role brings in the roles it inherits.
+    session.set_current_role_checked("limited").await?;
+    let secondary_roles = Some(vec!["outer_reader".to_string()]);
+    session
+        .set_secondary_roles_checked(secondary_roles.clone())
+        .await?;
+    select().await?;
+    assert_eq!(effective_roles().await?, [
+        "inner_reader",
+        "limited",
+        "outer_reader",
+        "public"
+    ]);
+
+    // Revoking the secondary role from the user disables it, and granting it again re-enables
+    // it, while the stored list stays the same.
+    session.set_authed_user(user.clone(), None).await?;
+    assert_denied(select().await);
+    assert_eq!(effective_roles().await?, ["limited", "public"]);
+    assert_eq!(session.get_secondary_roles(), secondary_roles);
+    session
+        .set_authed_user(user_with_outer.clone(), None)
+        .await?;
+    select().await?;
+    assert_eq!(session.get_secondary_roles(), secondary_roles);
+
+    // Revoking the inheritance takes the inherited role out as well.
+    fixture
+        .execute_command("REVOKE ROLE inner_reader FROM ROLE outer_reader")
+        .await?;
+    assert_denied(select().await);
+    assert_eq!(effective_roles().await?, [
+        "limited",
+        "outer_reader",
+        "public"
+    ]);
+    fixture
+        .execute_command("GRANT ROLE inner_reader TO ROLE outer_reader")
+        .await?;
+    select().await?;
+
+    // A stored list cannot enable a role outside the AUTH ROLE.
+    let restricted = fixture.new_session_with_type(SessionType::Dummy).await?;
+    restricted
+        .set_authed_user(user_with_outer, Some("limited".into()))
+        .await?;
+    restricted.set_current_role_checked("limited").await?;
+    restricted.set_secondary_roles_unchecked(secondary_roles);
+    assert_denied(
+        check_access(
+            restricted.create_query_context(&BUILD_INFO).await?,
+            "SELECT * FROM select_access.t",
+        )
+        .await,
+    );
+    let mut names: Vec<String> = restricted
+        .get_all_effective_roles()
+        .await?
+        .into_iter()
+        .map(|role| role.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["limited", "public"]);
+    Ok(())
+}

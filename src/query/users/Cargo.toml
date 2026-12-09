@@ -53,5 +53,9 @@ wiremock = { workspace = true }
 name = "visibility_checker"
 harness = false
 
+[[bench]]
+name = "role_graph"
+harness = false
+
 [lints]
 workspace = true

@@ -114,18 +114,25 @@ impl<'a> SessionPrivilegeManagerImpl<'a> {
         Self { session_ctx }
     }
 
+    /// The roles the available roles are related to, see `get_all_available_roles`.
+    fn available_role_roots(&self) -> Result<Vec<String>> {
+        match self.session_ctx.get_auth_role() {
+            Some(auth_role) => Ok(vec![auth_role]),
+            // Not the current role: it was available when set, but may have been revoked
+            // since, and must then fall back, see `ensure_current_role`.
+            None => Ok(self.get_current_user()?.grants.roles_vec()),
+        }
+    }
+
     /// Splits `names` into the roles available to the session and the others.
     async fn split_available_roles(
         &self,
         names: Vec<String>,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        // Sorted by name, see `get_all_available_roles`.
-        let roles = self.get_all_available_roles().await?;
-        Ok(names.into_iter().partition(|name| {
-            roles
-                .binary_search_by(|r| r.name.as_str().cmp(name))
-                .is_ok()
-        }))
+        let tenant = self.session_ctx.get_current_tenant();
+        RoleCacheManager::instance()
+            .split_related_roles(&tenant, &self.available_role_roots()?, names)
+            .await
     }
 
     #[async_backtrace::framed]
@@ -261,7 +268,7 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
 
         // the current role is always included in the effective roles.
         self.ensure_current_role().await?;
-        let mut role_names = self
+        let current_role = self
             .get_current_role()
             .map(|r| vec![r.name])
             .unwrap_or_default();
@@ -269,29 +276,28 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
         // if secondary_roles is set to be Some([]), only return the current role and its related roles.
         // if the secondary_roles is set to be non-empty, return both current_role and the secondary_roles
         // and their related roles.
-        let secondary_roles = secondary_roles.unwrap_or_default();
-        if !secondary_roles.is_empty() {
-            // The list may come from the client (HTTP session state) or predate a revoke, so
-            // only the roles still available to the session take effect. HTTP requests and,
-            // before each query, MySQL sessions reload the user whose grants the available
-            // roles start from: see `Session::reload_authed_user`.
-            let (available, unavailable) = self.split_available_roles(secondary_roles).await?;
-            if !unavailable.is_empty() {
-                debug!(
-                    "Ignored secondary roles not available to the session: user: {}, roles: {}",
-                    self.get_current_user()
-                        .map(|u| u.identity().display().to_string())
-                        .unwrap_or_else(|_| "unknown".to_string()),
-                    unavailable.join(","),
-                );
-            }
-            role_names.extend(available);
-        }
-
-        // find their related roles as the final effective roles
-        let role_cache = RoleCacheManager::instance();
+        // The list may come from the client (HTTP session state) or predate a revoke, so only the
+        // roles still available to the session take effect. HTTP requests and, before each query,
+        // MySQL sessions reload the user whose grants the available roles start from: see
+        // `Session::reload_authed_user`.
         let tenant = self.session_ctx.get_current_tenant();
-        let effective_roles = role_cache.find_related_roles(&tenant, &role_names).await?;
+        let (effective_roles, unavailable) = RoleCacheManager::instance()
+            .find_enabled_related_roles(
+                &tenant,
+                &self.available_role_roots()?,
+                current_role,
+                secondary_roles.unwrap_or_default(),
+            )
+            .await?;
+        if !unavailable.is_empty() {
+            debug!(
+                "Ignored secondary roles not available to the session: user: {}, roles: {}",
+                self.get_current_user()
+                    .map(|u| u.identity().display().to_string())
+                    .unwrap_or_else(|_| "unknown".to_string()),
+                unavailable.join(","),
+            );
+        }
         Ok(effective_roles)
     }
 
@@ -336,16 +342,7 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
     // On executing SET ROLE, the role have to be one of the available roles.
     #[async_backtrace::framed]
     async fn get_all_available_roles(&self) -> Result<Vec<RoleInfo>> {
-        let roles = match self.session_ctx.get_auth_role() {
-            Some(auth_role) => vec![auth_role],
-            None => {
-                let current_user = self.get_current_user()?;
-                // Not the current role: it was available when set, but may have been revoked
-                // since, and must then fall back, see `ensure_current_role`.
-                current_user.grants.roles_vec()
-            }
-        };
-
+        let roles = self.available_role_roots()?;
         let tenant = self.session_ctx.get_current_tenant();
         let mut related_roles = RoleCacheManager::instance()
             .find_related_roles(&tenant, &roles)
@@ -418,16 +415,14 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
 
     #[async_backtrace::framed]
     async fn validate_available_role(&self, role_name: &str) -> Result<RoleInfo> {
-        let available_roles = self.get_all_available_roles().await?;
-        let role = available_roles.iter().find(|r| r.name == role_name);
+        let tenant = self.session_ctx.get_current_tenant();
+        let role = RoleCacheManager::instance()
+            .find_related_role(&tenant, &self.available_role_roots()?, role_name)
+            .await?;
         match role {
-            Some(role) => Ok(role.clone()),
-            None => {
-                let available_role_names = available_roles
-                    .iter()
-                    .map(|r| r.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(",");
+            Ok(role) => Ok(role),
+            Err(available) => {
+                let available_role_names = available.join(",");
                 let user_name = self
                     .get_current_user()
                     .map(|u| u.identity().display().to_string())
