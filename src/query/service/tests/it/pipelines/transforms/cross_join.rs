@@ -559,6 +559,7 @@ async fn test_transform_hash_join_releases_basic_state_on_stage_finished() -> an
 
     use databend_common_base::base::Barrier;
     use databend_common_pipeline::core::Event;
+    use databend_common_pipeline::core::EventCause;
     use databend_common_pipeline::core::InputPort;
     use databend_common_pipeline::core::OutputPort;
     use databend_query::pipelines::processors::HashJoinDesc;
@@ -594,7 +595,7 @@ async fn test_transform_hash_join_releases_basic_state_on_stage_finished() -> an
     let build_port = InputPort::create();
     let probe_port = InputPort::create();
     let joined_port = OutputPort::create();
-    let mut proc = TransformHashJoin::create(
+    let proc = TransformHashJoin::create(
         build_port,
         probe_port,
         joined_port.clone(),
@@ -607,7 +608,10 @@ async fn test_transform_hash_join_releases_basic_state_on_stage_finished() -> an
 
     // Downstream closes early -> TransformHashJoin enters Stage::Finished immediately.
     joined_port.finish();
-    assert!(matches!(proc.event()?, Event::Finished));
+    assert!(matches!(
+        unsafe { proc.event(EventCause::Output(0)) }?,
+        Event::Finished
+    ));
     // Before `proc`, `rf_desc`, or `ctx` runtime filters are dropped/cleared, BasicHashJoinState
     // must already have 0 strong references.
     assert_eq!(Weak::strong_count(&weak_basic_state), 0);

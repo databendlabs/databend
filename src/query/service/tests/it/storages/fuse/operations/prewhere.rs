@@ -803,14 +803,15 @@ async fn test_late_rf_exact_composite_zero_phase2_and_null_parity() -> Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_late_rf_plan_bloom_disabled_disables_has_active_even_with_inlist() -> Result<()> {
     use databend_common_catalog::table_context::TableContext;
-    use databend_storages_fuse::operations::read::runtime_filter_late_read::LateRfPlan;
+    use databend_common_storages_fuse::FuseStorageFormat;
+    use databend_common_storages_fuse::operations::read::runtime_filter_late_read::LateRfPlan;
 
     let fixture = TestFixture::setup().await?;
     let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
     let op = opendal::Operator::new(opendal::services::Memory::default())?.finish();
     let i32_ty = TableDataType::Number(NumberDataType::Int32);
     let schema: TableSchemaRef = Arc::new(TableSchema::new(vec![
-        TableField::new("k1", i32_ty.clone()),
+        TableField::new("k1", i32_ty),
         TableField::new("p1", TableDataType::String),
     ]));
     let rdr = BlockReader::create(
@@ -877,15 +878,14 @@ async fn test_late_rf_plan_bloom_disabled_disables_has_active_even_with_inlist()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_late_rf_defers_prewhere_scan_to_read_state() -> Result<()> {
+    use databend_common_catalog::plan::DataSourceInfo;
+    use databend_common_catalog::plan::DataSourcePlan;
     use databend_common_catalog::plan::PushDownInfo;
     use databend_common_expression::types::StringType;
-    use databend_common_expression::types::nullable::NullableColumn;
-    use databend_common_meta_types::TableDataType;
+    use databend_common_storages_fuse::FuseStorageFormat;
+    use databend_common_storages_fuse::operations::read::build_fuse_source_pipeline;
     use databend_query::pipelines::executor::ExecutorSettings;
     use databend_query::pipelines::executor::PipelinePullingExecutor;
-    use databend_storages_fuse::io::WriteSettings;
-    use databend_storages_fuse::io::write_block;
-    use databend_storages_fuse::operations::read::build_fuse_source_pipeline;
 
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
@@ -911,23 +911,18 @@ async fn test_late_rf_defers_prewhere_scan_to_read_state() -> Result<()> {
         })
         .collect();
     let blk = DataBlock::new_from_columns(vec![
-        Column::Nullable(Box::new(NullableColumn::new(
-            Int32Type::from_data(vec![10, 20, 30, 40]),
-            Bitmap::from([true, true, true, true]),
-        ))),
-        Column::Nullable(Box::new(NullableColumn::new(
-            StringType::from_data(vec!["a", "b", "c", "d"]),
-            Bitmap::from([true, true, true, true]),
-        ))),
-        Column::Nullable(Box::new(NullableColumn::new(
-            StringType::from_data(wide_rows.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
-            Bitmap::from([true, true, true, true]),
-        ))),
+        Int32Type::from_opt_data(vec![Some(10), Some(20), Some(30), Some(40)]),
+        StringType::from_opt_data(vec![Some("a"), Some("b"), Some("c"), Some("d")]),
+        StringType::from_opt_data(
+            wide_rows
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .collect::<Vec<_>>(),
+        ),
     ]);
     let ws = WriteSettings::default();
-    let mut buf = Vec::new();
-    let (_, _, _, ms) = write_block(&ws, s.clone(), blk, &mut buf)?;
-    op.write("pw_rf.parquet", buf).await?;
+    let (ms, buf) = serialize_block(&ws, &s, blk)?;
+    op.write("pw_rf.parquet", buf.to_bytes()).await?;
     let part = FuseBlockPartInfo::create(
         "pw_rf.parquet".into(),
         None,
