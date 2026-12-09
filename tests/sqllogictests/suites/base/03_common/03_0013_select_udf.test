@@ -396,4 +396,81 @@ DROP FUNCTION IF EXISTS wrap_script_add_one
 statement ok
 DROP FUNCTION IF EXISTS script_add_one
 
+## a subquery in the body of a SQL UDF is bound with the metadata of the query,
+## and a column argument is the column of the caller in it
+
+statement ok
+CREATE OR REPLACE TABLE udf_subquery_t(a INT, b INT)
+
+statement ok
+INSERT INTO udf_subquery_t VALUES (1, 10), (2, 20), (3, 30), (NULL, 40)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_count_plus (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM udf_subquery_t) + x $$
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_count_plus_outer AS (x) -> udf_count_plus(x)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_count_below (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM udf_subquery_t WHERE a < x) $$
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_count_b (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM udf_subquery_t u WHERE u.a = b) $$
+
+query II
+SELECT a, udf_count_plus(a) FROM udf_subquery_t ORDER BY b
+----
+1	5
+2	6
+3	7
+NULL	NULL
+
+query II
+SELECT a, udf_count_plus_outer(a) FROM udf_subquery_t ORDER BY b
+----
+1	5
+2	6
+3	7
+NULL	NULL
+
+# `x` is `a` of the caller, not `a` of the FROM of the subquery
+query II
+SELECT a, udf_count_below(a) FROM udf_subquery_t ORDER BY b
+----
+1	0
+2	1
+3	2
+NULL	0
+
+# `b` is `u.b`, no row has a = b
+query I
+SELECT udf_count_b(a) FROM udf_subquery_t ORDER BY b
+----
+0
+0
+0
+0
+
+# an argument that is not a column is rejected where its parameter is used in a subquery
+statement error 1065
+SELECT udf_count_below(a + 1) FROM udf_subquery_t
+
+statement error 1065
+SELECT udf_count_below(2) FROM udf_subquery_t
+
+statement ok
+DROP FUNCTION udf_count_b
+
+statement ok
+DROP FUNCTION udf_count_below
+
+statement ok
+DROP FUNCTION udf_count_plus_outer
+
+statement ok
+DROP FUNCTION udf_count_plus
+
+statement ok
+DROP TABLE udf_subquery_t
+
 # TODO: UDF Timestamp Timezone

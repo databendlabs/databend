@@ -161,3 +161,169 @@ EvalScalar
     └── limit: NONE
 
 
+=== sql_udf_body_subquery_is_bound_with_query_metadata ===
+description: The subquery of a SQL UDF body registers its table in the metadata of the query.
+sql: SELECT sql_count_plus(a) FROM t
+status: ok
+EvalScalar
+├── scalars: [sql_count_plus(CAST(plus(SUBQUERY AS (#3), t.a (#0)) AS Int64 NULL)) AS (#4)]
+├── subquerys
+│   └── Subquery (Scalar)
+│       ├── output_column: COUNT(*) (#3)
+│       └── EvalScalar
+│           ├── scalars: [COUNT(*) (#3) AS (#3)]
+│           └── Aggregate(Initial)
+│               ├── group items: []
+│               ├── aggregate functions: [count() AS (#3)]
+│               └── Scan
+│                   ├── table: default.s (#1)
+│                   ├── filters: []
+│                   ├── order by: []
+│                   └── limit: NONE
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: []
+    ├── order by: []
+    └── limit: NONE
+
+
+=== sql_udf_column_argument_in_body_subquery_correlates_on_the_column ===
+description: A parameter with a column argument is that column in a subquery of the body, so `x` is t.a (#0) of the caller even where the FROM of the subquery has its own `a`.
+sql: SELECT sql_count_below(a) FROM t
+status: ok
+EvalScalar
+├── scalars: [sql_count_below(CAST(SUBQUERY AS (#4) AS Int64 NULL)) AS (#5)]
+├── subquerys
+│   └── Subquery (Scalar)
+│       ├── output_column: COUNT(*) (#4)
+│       └── EvalScalar
+│           ├── scalars: [COUNT(*) (#4) AS (#4)]
+│           └── Aggregate(Initial)
+│               ├── group items: []
+│               ├── aggregate functions: [count() AS (#4)]
+│               └── Filter
+│                   ├── filters: [lt(t.a (#2), t.a (#0))]
+│                   └── Scan
+│                       ├── table: default.t (#1)
+│                       ├── filters: []
+│                       ├── order by: []
+│                       └── limit: NONE
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: []
+    ├── order by: []
+    └── limit: NONE
+
+
+=== sql_udf_aggregate_argument_in_body_subquery_is_rejected ===
+description: An aggregate argument is cast to the declared type, which is not a column a subquery of the body could be correlated on, so it is rejected rather than aggregated in the subquery.
+sql: SELECT sql_select_x(count(*)) FROM t
+status: error
+code: 1065
+message: the SQL UDF parameter x is used in a subquery of the body of the UDF, so its argument must be a column, of the declared type of the parameter if it has one
+
+=== sql_udf_window_argument_in_body_subquery_is_rejected ===
+description: A window argument is not a column a subquery of the body could be correlated on, so it is rejected rather than evaluated in the subquery.
+sql: SELECT sql_select_x(row_number() OVER ()) FROM t
+status: error
+code: 1065
+message: the SQL UDF parameter x is used in a subquery of the body of the UDF, so its argument must be a column, of the declared type of the parameter if it has one
+
+=== sql_udf_json_arrow_in_body_subquery_correlates_on_the_column ===
+description: The ordinary reading of an arrow in a subquery of the body refers to the column of the caller, not to `a` of its FROM.
+sql: SELECT sql_arrow(a) FROM t
+status: ok
+EvalScalar
+├── scalars: [sql_arrow(SUBQUERY AS (#2)) AS (#3)]
+├── subquerys
+│   └── Subquery (Scalar)
+│       ├── output_column: ifnull(NULL, x -> 'k') (#2)
+│       └── Limit
+│           ├── limit: [1]
+│           ├── offset: [0]
+│           └── EvalScalar
+│               ├── scalars: [get(t.a (#0), 'k') AS (#2)]
+│               └── Scan
+│                   ├── table: default.s (#1)
+│                   ├── filters: []
+│                   ├── order by: []
+│                   └── limit: NONE
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: []
+    ├── order by: []
+    └── limit: NONE
+
+
+=== sql_udf_calling_udf_with_subquery ===
+description: A SQL UDF that calls one with a subquery binds it with the metadata of the query too.
+sql: SELECT sql_outer_count(a) FROM t
+status: ok
+EvalScalar
+├── scalars: [sql_outer_count(sql_inner_count(plus(SUBQUERY AS (#3), t.a (#0)))) AS (#4)]
+├── subquerys
+│   └── Subquery (Scalar)
+│       ├── output_column: COUNT(*) (#3)
+│       └── EvalScalar
+│           ├── scalars: [COUNT(*) (#3) AS (#3)]
+│           └── Aggregate(Initial)
+│               ├── group items: []
+│               ├── aggregate functions: [count() AS (#3)]
+│               └── Scan
+│                   ├── table: default.s (#1)
+│                   ├── filters: []
+│                   ├── order by: []
+│                   └── limit: NONE
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: []
+    ├── order by: []
+    └── limit: NONE
+
+
+=== sql_udf_expression_argument_in_body_subquery_is_rejected ===
+description: An argument that is not a column has no column a subquery of the body could be correlated on, so it is rejected.
+sql: SELECT sql_count_below(a + 1) FROM t
+status: error
+code: 1065
+message: the SQL UDF parameter x is used in a subquery of the body of the UDF, so its argument must be a column, of the declared type of the parameter if it has one
+
+=== sql_udf_expression_argument_in_nested_body_subquery_is_rejected ===
+description: A parameter used only in a subquery nested in a subquery of the body is an outer column of the outer subquery too, so its expression argument is rejected.
+sql: SELECT sql_nested_x(a + 1) FROM t
+status: error
+code: 1065
+message: the SQL UDF parameter x is used in a subquery of the body of the UDF, so its argument must be a column, of the declared type of the parameter if it has one
+
+=== sql_udf_column_argument_in_nested_body_subquery_correlates_on_the_column ===
+description: A column argument used in a nested subquery of the body is correlated on the column of the caller.
+sql: SELECT sql_nested_x(a) FROM t
+status: ok
+EvalScalar
+├── scalars: [sql_nested_x(SUBQUERY AS (#2)) AS (#3)]
+├── subquerys
+│   └── Subquery (Scalar)
+│       ├── output_column: (SELECT x) (#2)
+│       └── EvalScalar
+│           ├── scalars: [SUBQUERY AS (#0) AS (#2)]
+│           ├── subquerys
+│           │   └── Subquery (Scalar)
+│           │       ├── output_column: t.a (#0)
+│           │       └── EvalScalar
+│           │           ├── scalars: [t.a (#0) AS (#0)]
+│           │           └── DummyTableScan(DummyTableScan { source_table_indexes: [] })
+│           └── DummyTableScan(DummyTableScan { source_table_indexes: [] })
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: []
+    ├── order by: []
+    └── limit: NONE
+
+
+=== sql_udf_body_subquery_cannot_refer_to_caller_column ===
+description: A body sees only its parameters, also in its subqueries, so `b` of the caller is unknown.
+sql: SELECT sql_count_b(a) FROM t
+status: error
+code: 1065
+message: column b doesn't exist
+

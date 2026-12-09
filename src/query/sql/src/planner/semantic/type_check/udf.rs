@@ -68,7 +68,6 @@ use databend_common_meta_app::storage::StorageParams;
 use databend_common_storage::init_stage_operator;
 use databend_common_users::UserApiProvider;
 use itertools::Itertools;
-use parking_lot::RwLock;
 use serde_json::json;
 use serde_json::to_string;
 use unicase::Ascii;
@@ -85,7 +84,7 @@ use super::UdfAdapter;
 use super::rewrite_function::rewrite_function_name;
 use crate::BindContext;
 use crate::ColumnBindingBuilder;
-use crate::Metadata;
+use crate::ColumnSet;
 use crate::NameResolutionContext;
 use crate::Symbol;
 use crate::Visibility;
@@ -98,6 +97,7 @@ use crate::planner::semantic::normalize_identifier;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::ScalarExpr;
+use crate::plans::SubqueryExpr;
 use crate::plans::UDAFCall;
 use crate::plans::UDFCall;
 use crate::plans::UDFField;
@@ -105,6 +105,7 @@ use crate::plans::UDFLambdaCall;
 use crate::plans::UDFLanguage;
 use crate::plans::UDFScriptCode;
 use crate::plans::UDFType;
+use crate::plans::Visitor;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
 
@@ -1005,10 +1006,20 @@ where A: super::TypeCheckAdapter
         let expr = parse_expr(&sql_tokens, self.adapter.sql_dialect()?)?;
 
         let mut bind_context = BindContext::new();
-        let mut metadata = Metadata::default();
         let mut replacements = HashMap::new();
+        let mut derived = ColumnSet::new();
         for (name, data_type, scalar) in parameters {
-            let column_index = metadata.add_derived_column(name.clone(), data_type.clone());
+            let column_index = match &scalar {
+                ScalarExpr::BoundColumnRef(column) => column.column.index,
+                _ => {
+                    let index = self
+                        .metadata
+                        .write()
+                        .add_derived_column(name.clone(), data_type.clone());
+                    derived.insert(index);
+                    index
+                }
+            };
             bind_context.add_column_binding(
                 ColumnBindingBuilder::new(
                     name,
@@ -1029,7 +1040,7 @@ where A: super::TypeCheckAdapter
             &mut bind_context,
             self.adapter.clone(),
             &name_resolution_ctx,
-            RwLock::new(metadata).into(),
+            self.metadata.clone(),
             &[],
         )?;
         // The body is a part of the expression around the call, and folds as
@@ -1052,6 +1063,28 @@ where A: super::TypeCheckAdapter
             type_checker.lambda_params.push(Vec::new());
         }
         let deref!((scalar, data_type)) = type_checker.resolve_checked_core(&arena, root)?;
+
+        struct OuterColumns(ColumnSet);
+        impl<'a> Visitor<'a> for OuterColumns {
+            fn visit_subquery(&mut self, subquery: &'a SubqueryExpr) -> Result<()> {
+                self.0.extend(subquery.outer_columns.iter().copied());
+                if let Some(child_expr) = subquery.child_expr.as_ref() {
+                    self.visit(child_expr)?;
+                }
+                Ok(())
+            }
+        }
+        if !derived.is_empty() {
+            let mut outer_columns = OuterColumns(ColumnSet::new());
+            outer_columns.visit(&scalar)?;
+            if let Some(index) = outer_columns.0.intersection(&derived).next() {
+                let name = self.metadata.read().column(*index).name();
+                return Err(ErrorCode::SemanticError(format!(
+                    "the SQL UDF parameter {name} is used in a subquery of the body of the UDF, so its argument must be a column, of the declared type of the parameter if it has one"
+                ))
+                .set_span(span));
+            }
+        }
 
         // The definition body is resolved with its own `BindContext`, so any runtime
         // rewrite requirement discovered there (script/server UDF calls, async

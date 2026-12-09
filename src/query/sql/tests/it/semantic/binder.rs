@@ -665,6 +665,101 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             ],
             sql: "SELECT sql_scalar_capture(a) FROM t",
         },
+        SqlTestCase {
+            name: "sql_udf_body_subquery_is_bound_with_query_metadata",
+            description: "The subquery of a SQL UDF body registers its table in the metadata of the query.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE TABLE s(c INT)",
+                "CREATE OR REPLACE FUNCTION sql_count_plus (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM s) + x $$",
+            ],
+            sql: "SELECT sql_count_plus(a) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_column_argument_in_body_subquery_correlates_on_the_column",
+            description: "A parameter with a column argument is that column in a subquery of the body, so `x` is t.a (#0) of the caller even where the FROM of the subquery has its own `a`.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_count_below (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM t WHERE a < x) $$",
+            ],
+            sql: "SELECT sql_count_below(a) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_aggregate_argument_in_body_subquery_is_rejected",
+            description: "An aggregate argument is cast to the declared type, which is not a column a subquery of the body could be correlated on, so it is rejected rather than aggregated in the subquery.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_select_x (x BIGINT) RETURNS BIGINT AS $$ (SELECT x) $$",
+            ],
+            sql: "SELECT sql_select_x(count(*)) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_window_argument_in_body_subquery_is_rejected",
+            description: "A window argument is not a column a subquery of the body could be correlated on, so it is rejected rather than evaluated in the subquery.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_select_x (x BIGINT) RETURNS BIGINT AS $$ (SELECT x) $$",
+            ],
+            sql: "SELECT sql_select_x(row_number() OVER ()) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_json_arrow_in_body_subquery_correlates_on_the_column",
+            description: "The ordinary reading of an arrow in a subquery of the body refers to the column of the caller, not to `a` of its FROM.",
+            setup_sqls: &[
+                "CREATE TABLE t(a VARIANT)",
+                "CREATE TABLE s(a VARIANT)",
+                "CREATE OR REPLACE FUNCTION sql_arrow AS (x) -> (SELECT ifnull(NULL, x -> 'k') FROM s LIMIT 1)",
+            ],
+            sql: "SELECT sql_arrow(a) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_calling_udf_with_subquery",
+            description: "A SQL UDF that calls one with a subquery binds it with the metadata of the query too.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE TABLE s(c INT)",
+                "CREATE OR REPLACE FUNCTION sql_inner_count AS (x) -> (SELECT count(*) FROM s) + x",
+                "CREATE OR REPLACE FUNCTION sql_outer_count AS (x) -> sql_inner_count(x)",
+            ],
+            sql: "SELECT sql_outer_count(a) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_expression_argument_in_body_subquery_is_rejected",
+            description: "An argument that is not a column has no column a subquery of the body could be correlated on, so it is rejected.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_count_below (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM t WHERE a < x) $$",
+            ],
+            sql: "SELECT sql_count_below(a + 1) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_expression_argument_in_nested_body_subquery_is_rejected",
+            description: "A parameter used only in a subquery nested in a subquery of the body is an outer column of the outer subquery too, so its expression argument is rejected.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_nested_x AS (x) -> (SELECT (SELECT x))",
+            ],
+            sql: "SELECT sql_nested_x(a + 1) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_column_argument_in_nested_body_subquery_correlates_on_the_column",
+            description: "A column argument used in a nested subquery of the body is correlated on the column of the caller.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_nested_x AS (x) -> (SELECT (SELECT x))",
+            ],
+            sql: "SELECT sql_nested_x(a) FROM t",
+        },
+        SqlTestCase {
+            name: "sql_udf_body_subquery_cannot_refer_to_caller_column",
+            description: "A body sees only its parameters, also in its subqueries, so `b` of the caller is unknown.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE TABLE s(c INT)",
+                "CREATE OR REPLACE FUNCTION sql_count_b (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM s WHERE s.c = b) + x $$",
+            ],
+            sql: "SELECT sql_count_b(a) FROM t",
+        },
     ];
 
     run_binder_cases("binder_nested_udf.txt", &cases).await
