@@ -1,0 +1,62 @@
+# ORDER BY ... LIMIT over CHANGES reads the selected columns in place:
+# the `_row_id` of a CHANGES scan does not address the blocks of the table snapshot.
+statement ok
+create or replace table t_changes_lazy(a int, b string) change_tracking = true;
+
+statement ok
+insert into t_changes_lazy values (0, 'x');
+
+statement ok
+set variable t_changes_lazy_start = (select snapshot_id from fuse_snapshot('default', 't_changes_lazy') order by timestamp desc limit 1);
+
+statement ok
+insert into t_changes_lazy values (1, 'b1'), (2, 'b2'), (3, 'b3');
+
+statement ok
+insert into t_changes_lazy values (4, 'b4');
+
+statement ok
+insert into t_changes_lazy values (5, 'b5'), (6, 'b6');
+
+statement ok
+set max_threads = 1;
+
+query IT
+select a, b from t_changes_lazy changes(information => append_only) at(snapshot => $t_changes_lazy_start) order by a limit 4;
+----
+1 b1
+2 b2
+3 b3
+4 b4
+
+query IT rowsort
+select a, b from t_changes_lazy changes(information => append_only) at(snapshot => $t_changes_lazy_start) where a > 1 limit 10;
+----
+2 b2
+3 b3
+4 b4
+5 b5
+6 b6
+
+query ITT
+select a, b, change$action from t_changes_lazy changes(information => default) at(snapshot => $t_changes_lazy_start) order by a desc limit 2;
+----
+6 b6 INSERT
+5 b5 INSERT
+
+statement ok
+unset max_threads;
+
+# Stream columns are not part of the table schema the rows are fetched from by row id,
+# so ORDER BY ... LIMIT reads them in place.
+query IT
+select _origin_version, b from t_changes_lazy order by a limit 2;
+----
+NULL x
+NULL b1
+
+statement ok
+unset variable t_changes_lazy_start;
+
+statement ok
+drop table t_changes_lazy;
