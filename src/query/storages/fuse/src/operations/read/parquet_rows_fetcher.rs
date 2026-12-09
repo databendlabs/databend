@@ -151,6 +151,12 @@ impl RowsFetcher for ParquetRowsFetcher {
     async fn fetch_metadata(&self, block_id: u64) -> Result<Self::Metadata> {
         let (segment, block) = split_prefix(block_id);
         let blocks = self.load_segment_blocks(segment).await?;
+        if block as usize >= blocks.len() {
+            return Err(ErrorCode::Internal(format!(
+                "RowID is invalid, block id {block}, blocks len {} in segment {segment}",
+                blocks.len()
+            )));
+        }
         let block_idx = block_idx_in_segment(blocks.len(), block as usize);
         Ok(Arc::new(self.build_metadata(&blocks[block_idx])?))
     }
@@ -174,6 +180,12 @@ impl RowsFetcher for ParquetRowsFetcher {
             .map(|&id| {
                 let (seg, blk) = split_prefix(id);
                 let blocks = &loaded[&seg];
+                if blk as usize >= blocks.len() {
+                    return Err(ErrorCode::Internal(format!(
+                        "RowID is invalid, block id {blk}, blocks len {} in segment {seg}",
+                        blocks.len()
+                    )));
+                }
                 let idx = block_idx_in_segment(blocks.len(), blk as usize);
                 Ok((id, Arc::new(self.build_metadata(&blocks[idx])?)))
             })
@@ -294,10 +306,20 @@ impl ParquetRowsFetcher {
     }
 
     async fn load_segment_blocks(&self, segment: u64) -> Result<BlockMetas> {
+        let snapshot = self.snapshot.clone().ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "RowID is invalid, table {} has no snapshot",
+                self.table.name()
+            ))
+        })?;
+        let location = snapshot.segments.get(segment as usize).ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "RowID is invalid, segment idx {segment}, segments len {}",
+                snapshot.segments.len()
+            ))
+        })?;
         self.fetched_segments
             .get_or_load(segment, || async {
-                let snapshot = self.snapshot.as_ref().unwrap();
-                let location = &snapshot.segments[segment as usize];
                 // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
                 if let Some(blocks) = self.segment_cache.lookup_block_metas(&location.0) {
                     return Ok(blocks);
@@ -332,16 +354,16 @@ impl ParquetRowsFetcher {
                     .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
                     .await?;
                 drop(permit);
+                let block = Self::build_block(&reader, &metadata, chunk)?;
+                check_take_indices(&block, &take_indices, &metadata.location)?;
 
-                Ok((
-                    final_index,
-                    Self::build_block(&reader, &metadata, chunk)?.take(take_indices.as_slice())?,
-                ))
+                Ok((final_index, block.take(take_indices.as_slice())?))
             }
         }
     }
 
     fn build_metadata(&self, block_meta: &BlockMeta) -> Result<RowsFetchMetadataImpl> {
+        check_block_row_count(block_meta)?;
         let part_info = FuseTable::projection_part(
             block_meta,
             &None,
@@ -391,6 +413,29 @@ impl ParquetRowsFetcher {
             None,
             None,
         )
+    }
+}
+
+/// A block that a row id points to holds at least that row. The row size estimate of
+/// [`ParquetRowsFetcher::build_metadata`] divides by the row count of the block.
+fn check_block_row_count(block_meta: &BlockMeta) -> Result<()> {
+    if block_meta.row_count == 0 {
+        return Err(ErrorCode::Internal(format!(
+            "RowID is invalid, block {} has no rows",
+            block_meta.location.0
+        )));
+    }
+    Ok(())
+}
+
+/// Validates the row offsets against the block before taking rows.
+fn check_take_indices(block: &DataBlock, take_indices: &[u32], location: &str) -> Result<()> {
+    let num_rows = block.num_rows();
+    match take_indices.iter().find(|idx| **idx as usize >= num_rows) {
+        Some(idx) => Err(ErrorCode::Internal(format!(
+            "RowID is invalid, row idx {idx}, block {location} has {num_rows} rows"
+        ))),
+        None => Ok(()),
     }
 }
 

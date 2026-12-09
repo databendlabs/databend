@@ -493,7 +493,7 @@ pub fn test_divide_indices_by_scatter_size() -> databend_common_exception::Resul
             .map(|_| rng.gen_range(0..scatter_size) as u32)
             .collect_vec();
         let scatter_indices =
-            DataBlock::divide_indices_by_scatter_size(&random_indices, scatter_size);
+            DataBlock::divide_indices_by_scatter_size(&random_indices, scatter_size)?;
         let mut blocks_idx = 0;
         let mut row_idx = 0;
 
@@ -513,6 +513,22 @@ pub fn test_divide_indices_by_scatter_size() -> databend_common_exception::Resul
     }
 
     Ok(())
+}
+
+/// Indices not below the scatter size are reported as an error.
+#[test]
+pub fn test_scatter_rejects_index_not_below_scatter_size() {
+    use databend_common_expression::DataBlock;
+
+    let indices: Vec<u32> = vec![0, 1, 4];
+    let err = DataBlock::divide_indices_by_scatter_size(&indices, 4).unwrap_err();
+    assert!(err.message().contains("Scatter index 4"), "{err}");
+
+    let block = take_test_block(3);
+    assert!(block.scatter(&indices, 4).is_err());
+
+    let indices: Vec<u64> = vec![0, 1 << 32, 1];
+    assert!(DataBlock::divide_indices_by_scatter_size(&indices, 1).is_err());
 }
 
 /// This test covers scatter.rs.

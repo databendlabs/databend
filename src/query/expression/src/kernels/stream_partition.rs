@@ -18,6 +18,7 @@ use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
 use databend_common_column::buffer::Buffer;
 use databend_common_column::types::Index;
+use databend_common_exception::Result;
 
 use crate::BlockEntry;
 use crate::Column;
@@ -318,10 +319,13 @@ impl BlockPartitionStream {
         indices: Vec<u64>,
         block: DataBlock,
         out_ready: bool,
-    ) -> Vec<(usize, DataBlock)> {
+    ) -> Result<Vec<(usize, DataBlock)>> {
         if block.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
+
+        let scatter_indices =
+            DataBlock::divide_indices_by_scatter_size(&indices, self.scatter_size)?;
 
         if !self.initialize {
             self.initialize = true;
@@ -343,9 +347,6 @@ impl BlockPartitionStream {
             }
             self.const_sizes = vec![None; block.num_columns()];
         }
-
-        let scatter_indices =
-            DataBlock::divide_indices_by_scatter_size(&indices, self.scatter_size);
 
         for (partition_id, indices) in scatter_indices.iter().enumerate() {
             self.partitions[partition_id].num_rows += indices.len();
@@ -386,7 +387,7 @@ impl BlockPartitionStream {
         }
 
         if !out_ready {
-            return vec![];
+            return Ok(vec![]);
         }
 
         let mut ready_blocks = Vec::with_capacity(self.partitions.len());
@@ -398,7 +399,7 @@ impl BlockPartitionStream {
             }
         }
 
-        ready_blocks
+        Ok(ready_blocks)
     }
 
     /// Bytes buffered in all partitions, with pending constants counted as if

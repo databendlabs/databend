@@ -2050,7 +2050,12 @@ impl DecimalColumn {
     }
 
     pub fn try_from_arrow_data(array: ArrayData) -> Result<Self> {
-        let buffer = array.buffers()[0].clone();
+        let Some(buffer) = array.buffers().first().cloned() else {
+            return Err(ErrorCode::Unimplemented(format!(
+                "Unsupported data type: {:?} into decimal column",
+                array.data_type()
+            )));
+        };
         match array.data_type() {
             arrow_schema::DataType::Decimal64(p, s) => {
                 let decimal_size = DecimalSize {

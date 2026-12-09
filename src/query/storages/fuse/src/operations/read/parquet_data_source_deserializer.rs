@@ -42,6 +42,7 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use roaring::RoaringTreemap;
 
+use super::condition_cache;
 use super::parquet_data_source::BlockSource;
 use super::parquet_data_source::ParquetDataSource;
 use super::read_state::BlockBatches;
@@ -78,6 +79,9 @@ pub struct DeserializeDataTransform {
     block_meta_options: BlockMetaOptions,
 
     prewhere_info: Option<PrewhereInfo>,
+    /// Whether the read state records and uses the rows of the prewhere filter, see
+    /// [`condition_cache::enabled`].
+    condition_cache: bool,
     read_state: Option<ReadState>,
     /// The reader of the output columns, for the blocks where the statistics show the prewhere
     /// filter true for every row (`BlockMetaIndex::prewhere_all_true`), and their read state
@@ -140,6 +144,7 @@ impl DeserializeDataTransform {
             }
             _ => None,
         };
+        let condition_cache = condition_cache::enabled(ctx.as_ref(), plan)?;
 
         Ok(ProcessorPtr::create(Box::new(DeserializeDataTransform {
             ctx: ctx.clone(),
@@ -157,6 +162,7 @@ impl DeserializeDataTransform {
             base_block_ids: plan.base_block_ids.clone(),
             block_meta_options: plan.block_meta_options.clone(),
             prewhere_info,
+            condition_cache,
             read_state: None,
             all_true_reader,
             all_true_state: None,
@@ -419,6 +425,7 @@ impl DeserializeDataTransform {
                 self.ctx.clone(),
                 self.scan_id,
                 self.prewhere_info.as_ref(),
+                self.condition_cache,
                 self.block_reader.clone(),
             )?;
             // The read state leaves out the columns only its early stage reads.

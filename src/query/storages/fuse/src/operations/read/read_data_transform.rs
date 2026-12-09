@@ -85,19 +85,18 @@ impl ReadDataTransform {
         all_true_read_block_context: Option<Arc<ReadBlockContext>>,
         record_partitions: bool,
         prewhere_info: Option<&PrewhereInfo>,
+        condition_cache: bool,
         outputs_columns: bool,
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
     ) -> Result<ProcessorPtr> {
         let func_ctx = ctx.get_function_context()?;
         let condition_keys = match prewhere_info {
-            Some(prewhere_info) if ctx.get_settings().get_enable_condition_cache()? => {
-                condition_cache::condition_keys(
-                    prewhere_info,
-                    &block_reader.original_schema,
-                    &func_ctx,
-                )
-            }
+            Some(prewhere_info) if condition_cache => condition_cache::condition_keys(
+                prewhere_info,
+                &block_reader.original_schema,
+                &func_ctx,
+            ),
             _ => None,
         };
         let runtime_scan_filters = ctx.get_runtime_scan_filters(scan_id);

@@ -22,7 +22,11 @@ use chrono::TimeDelta;
 use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::TableSchema;
+use databend_common_expression::is_internal_column;
+use databend_common_expression::is_internal_column_id;
+use databend_common_expression::is_stream_column_id;
 use databend_common_frozen_api::FrozenAPI;
 use databend_common_frozen_api::frozen_api;
 use databend_common_io::prelude::BinaryRead;
@@ -340,6 +344,62 @@ impl TableSnapshot {
     #[inline]
     pub fn ensure_segments_unique(&self) -> Result<()> {
         ensure_segments_unique(&self.segments)
+    }
+
+    /// Columns of a table are bound and projected by name, and read from blocks by column id,
+    /// so a schema loaded from storage must not repeat a column name or a column id. Stream
+    /// columns and internal columns are appended to the table schema and looked up by name,
+    /// and told apart from table columns by their column ids, so a table column must not take
+    /// their names or column ids. DDL applies the same rules to the columns it creates.
+    pub fn ensure_schema_columns_valid(&self) -> Result<()> {
+        let fields = self.schema.fields();
+        let mut names = HashSet::with_capacity(fields.len());
+        let mut column_ids = HashSet::with_capacity(fields.len());
+        for field in fields {
+            if !names.insert(field.name().as_str()) {
+                return Err(
+                    self.invalid_schema(format!("duplicate column name {:?}", field.name()))
+                );
+            }
+            if is_internal_column(field.name()) {
+                return Err(self.invalid_schema(format!("reserved column name {:?}", field.name())));
+            }
+            // A field takes the column ids from its own up to one per leaf column.
+            let num_leaf_columns = field.data_type().num_leaf_columns();
+            let first = field.column_id();
+            let last = ColumnId::try_from(num_leaf_columns.saturating_sub(1))
+                .ok()
+                .and_then(|offset| first.checked_add(offset))
+                .ok_or_else(|| {
+                    self.invalid_schema(format!(
+                        "column ids of column {:?} out of range",
+                        field.name()
+                    ))
+                })?;
+            for column_id in first..=last {
+                if is_internal_column_id(column_id) || is_stream_column_id(column_id) {
+                    return Err(self.invalid_schema(format!(
+                        "reserved column id {column_id} in column {:?}",
+                        field.name()
+                    )));
+                }
+                // A tuple without fields has no leaf column, and does not take its column id.
+                if num_leaf_columns > 0 && !column_ids.insert(column_id) {
+                    return Err(self.invalid_schema(format!(
+                        "duplicate column id {column_id} in column {:?}",
+                        field.name()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn invalid_schema(&self, reason: String) -> ErrorCode {
+        ErrorCode::StorageOther(format!(
+            "{reason} in the schema of table snapshot {}",
+            self.snapshot_id
+        ))
     }
 
     /// Cumulative logical change counters, or `None` when absent or invalidated.

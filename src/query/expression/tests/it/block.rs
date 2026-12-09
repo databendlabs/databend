@@ -96,3 +96,35 @@ fn test_block_entry_memory_size() {
         array2.memory_size(false) + array3.memory_size(false) - 8
     );
 }
+
+#[test]
+fn test_check_schema() {
+    let block = DataBlock::new_from_columns(vec![
+        Int32Type::from_data(vec![1, 2, 3]),
+        StringType::from_data(vec!["a", "b", "c"]),
+    ]);
+    let int32 = DataType::Number(NumberDataType::Int32);
+
+    let schema = DataSchemaRefExt::create(vec![
+        DataField::new("a", int32.clone()),
+        DataField::new("b", DataType::String),
+    ]);
+    assert!(block.check_schema(&schema).is_ok());
+
+    let other_type = DataSchemaRefExt::create(vec![
+        DataField::new("a", DataType::Number(NumberDataType::Int64)),
+        DataField::new("b", DataType::String),
+    ]);
+    let err = block.check_schema(&other_type).unwrap_err();
+    assert_eq!(
+        err.code(),
+        databend_common_exception::ErrorCode::BAD_DATA_VALUE_TYPE
+    );
+
+    let other_len = DataSchemaRefExt::create(vec![DataField::new("a", int32)]);
+    let err = block.check_schema(&other_len).unwrap_err();
+    assert_eq!(
+        err.code(),
+        databend_common_exception::ErrorCode::BAD_DATA_VALUE_TYPE
+    );
+}

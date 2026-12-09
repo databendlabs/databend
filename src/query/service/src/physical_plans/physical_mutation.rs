@@ -733,7 +733,7 @@ impl PhysicalPlanBuilder {
                 lazy_columns,
                 *target_table_index,
                 row_id_offset,
-            );
+            )?;
         }
 
         let output_schema = plan.output_schema()?;
@@ -1011,7 +1011,7 @@ fn build_mutation_row_fetch(
     lazy_columns: ColumnSet,
     target_table_index: usize,
     row_id_offset: usize,
-) -> PhysicalPlan {
+) -> Result<PhysicalPlan> {
     let metadata = metadata.read();
 
     let lazy_columns = lazy_columns
@@ -1051,8 +1051,14 @@ fn build_mutation_row_fetch(
         true,
         true,
     );
+    RowFetch::check_fetched_fields(
+        &table_schema,
+        &cols_to_fetch,
+        &fetched_fields,
+        need_wrap_nullable,
+    )?;
 
-    PhysicalPlan::new(RowFetch {
+    Ok(PhysicalPlan::new(RowFetch {
         input: plan,
         source: Box::new(source),
         row_id_col_offset: row_id_offset,
@@ -1064,7 +1070,7 @@ fn build_mutation_row_fetch(
         enable_block_id_repartition: true,
         stat_info: None,
         meta: PhysicalPlanMeta::new("RowFetch"),
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]

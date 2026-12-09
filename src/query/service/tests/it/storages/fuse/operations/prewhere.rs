@@ -89,7 +89,7 @@ async fn test_low_yield_bloom_skips_second_probe_block() -> Result<()> {
         ..
     } = prepare_prewhere_data().await?;
     let _ = _fixture;
-    let mut state = ReadState::create(ctx, scan_id, None, block_reader)?;
+    let mut state = ReadState::create(ctx, scan_id, None, false, block_reader)?;
     state.runtime_filters.truncate(1);
     let filter = &mut state.runtime_filters[0];
     filter.kind = RuntimeFilterPredicateRef::Bloom {
@@ -130,7 +130,7 @@ async fn test_adaptive_bloom_keeps_current_bitmap_and_other_filter() -> Result<(
         ..
     } = prepare_prewhere_data().await?;
     let _ = _fixture;
-    let mut state = ReadState::create(ctx, scan_id, None, block_reader)?;
+    let mut state = ReadState::create(ctx, scan_id, None, false, block_reader)?;
     for (filter, value) in state.runtime_filters.iter_mut().zip([1, 2]) {
         filter.kind = RuntimeFilterPredicateRef::Bloom {
             probe_expr: Expr::ColumnRef(ColumnRef {
@@ -190,6 +190,7 @@ async fn run_prewhere_test_with_threshold(
         ctx.clone(),
         scan_id,
         Some(&prewhere_info),
+        false,
         block_reader.clone(),
     )?;
     assert_eq!(read_state.use_single_prewhere_reader, expect_single_reader);
