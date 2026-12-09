@@ -815,7 +815,11 @@ fn test_fuse_vacuum_fallback_storage_params() {
         bucket: "b".to_string(),
         root: root.to_string(),
         access_key_id: ak.to_string(),
-        secret_access_key: format!("{ak}-sk"),
+        secret_access_key: if ak.is_empty() {
+            String::new()
+        } else {
+            format!("{ak}-sk")
+        },
         role_arn: role_arn.to_string(),
         ..Default::default()
     };
@@ -830,9 +834,11 @@ fn test_fuse_vacuum_fallback_storage_params() {
             ..Default::default()
         }
     };
+    let mut dropped_s3 = s3("/t/", "old", "");
+    dropped_s3.security_token = "old-token".to_string();
     let dropped = TableInfo {
         ident: TableIdent::new(10, 0),
-        meta: meta(s3("/t/", "old", ""), None),
+        meta: meta(dropped_s3.clone(), None),
         ..Default::default()
     };
 
@@ -858,7 +864,7 @@ fn test_fuse_vacuum_fallback_storage_params() {
     assert!(fallback_storage_params(&dropped, 20, &meta(other_endpoint, None)).is_none());
 
     // Same credentials.
-    assert!(fallback_storage_params(&dropped, 20, &meta(s3("/t/", "old", ""), None)).is_none());
+    assert!(fallback_storage_params(&dropped, 20, &meta(dropped_s3, None)).is_none());
 
     // The current table's data is inside the dropped table's directory `t/1/10/`, or contains it.
     let nested = meta(s3("//t/1/10/x", "new", ""), None);

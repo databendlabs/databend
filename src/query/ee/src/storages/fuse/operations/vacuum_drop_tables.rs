@@ -261,6 +261,9 @@ where
 /// An operator for the dropped table built from [`fallback_storage_params`] with the table that
 /// now has the dropped table's name in the same database.
 async fn current_table_operator(table_info: &TableInfo) -> Result<Option<Operator>> {
+    if !matches!(table_info.meta.storage_params, Some(StorageParams::S3(_))) {
+        return Ok(None);
+    }
     let meta = UserApiProvider::instance().get_meta_store_client();
     let table_id = table_info.ident.table_id;
     let Some(name) = meta
