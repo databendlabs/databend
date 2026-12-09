@@ -66,12 +66,12 @@ use databend_common_settings::Settings;
 use databend_common_sql::QueryLineage;
 use databend_common_storage::DataOperator;
 use databend_common_storage::StorageMetrics;
+use databend_common_storages_fuse::operations::RowFetchSemaphores;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::clusters::Cluster;
@@ -238,9 +238,9 @@ pub struct QueryContextShared {
     pub(super) sequence_visibility_checker_cache:
         tokio::sync::OnceCell<Arc<GrantObjectVisibilityChecker>>,
 
-    /// Limits concurrent RowFetch reads and decodes across all pipelines and
+    /// Limits concurrent RowFetch reads, in-flight chunks, and decodes across all pipelines and
     /// QueryContext instances belonging to this query on the local node.
-    row_fetch_io_semaphore: OnceLock<Arc<Semaphore>>,
+    row_fetch_semaphores: OnceLock<RowFetchSemaphores>,
 
     #[cfg(feature = "python-udf")]
     pub(super) python_udf_workers:
@@ -339,15 +339,19 @@ impl QueryContextShared {
             logical_recursive_cte_runtime_ids: Arc::new(RwLock::new(HashMap::new())),
             visibility_checker_cache: Default::default(),
             sequence_visibility_checker_cache: Default::default(),
-            row_fetch_io_semaphore: Default::default(),
+            row_fetch_semaphores: Default::default(),
             #[cfg(feature = "python-udf")]
             python_udf_workers: Default::default(),
         }))
     }
 
-    pub(super) fn get_row_fetch_io_semaphore(&self, max_threads: usize) -> Arc<Semaphore> {
-        self.row_fetch_io_semaphore
-            .get_or_init(|| Arc::new(Semaphore::new(max_threads.max(1))))
+    pub(super) fn get_row_fetch_semaphores(
+        &self,
+        max_io_requests: usize,
+        max_threads: usize,
+    ) -> RowFetchSemaphores {
+        self.row_fetch_semaphores
+            .get_or_init(|| RowFetchSemaphores::new(max_io_requests, max_threads))
             .clone()
     }
 

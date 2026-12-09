@@ -23,15 +23,22 @@ use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::plans::MatchedEvaluator;
 use databend_common_sql::*;
 
+fn update_depends_on_other_rows(ev: &MatchedEvaluator) -> bool {
+    ev.update
+        .as_ref()
+        .is_some_and(|u| u.values().any(|rhs| rhs.depends_on_other_rows()))
+}
+
 pub(super) fn all_matched_clauses_guarded(s: &MutationStrategy, evs: &[MatchedEvaluator]) -> bool {
     use MutationStrategy::*;
     let ok = matches!(s, MatchedOnly | MixedMatched);
     let multi = evs.len() > 1;
     ok && !evs.is_empty()
         && evs.iter().all(|e| {
-            e.condition
-                .as_ref()
-                .is_some_and(|c| !c.depends_on_other_rows() && (!multi || c.is_deterministic()))
+            !update_depends_on_other_rows(e)
+                && e.condition
+                    .as_ref()
+                    .is_some_and(|c| !c.depends_on_other_rows() && (!multi || c.is_deterministic()))
         })
 }
 pub(super) fn extend_required_eager_guard_columns(
@@ -76,7 +83,11 @@ pub(super) fn build_matched_pre_filter(
         let mut used = BTreeSet::new();
         cond.collect_used_columns(&mut used);
         let miss = used.iter().any(|c| !schema.has_field(&c.to_string()));
-        if cond.depends_on_other_rows() || (evs.len() > 1 && !cond.is_deterministic()) || miss {
+        if cond.depends_on_other_rows()
+            || update_depends_on_other_rows(ev)
+            || (evs.len() > 1 && !cond.is_deterministic())
+            || miss
+        {
             return Ok(None);
         }
         let expr = cond.type_check_in(schema)?;
@@ -194,6 +205,14 @@ mod tests {
         assert!(!ok(&MatchedOnly, &rd_ev) && pf(&rd_ev, &sc).is_none());
         let local_ev = [ev(Some(c1.clone()), &[])];
         assert!(ok(&MatchedOnly, &local_ev) && pf(&local_ev, &sc).is_some());
+        // Row-local condition with a row-dependent UPDATE RHS (`SET d = running_difference(col)`)
+        // must also decline pre-filtering so physically dropping unmatched rows cannot shift predecessors.
+        let rd_rhs = fc("running_difference", vec![col(10, i64t.clone())]);
+        let rd_upd_ev = [MatchedEvaluator {
+            condition: Some(c1.clone()),
+            update: Some(HashMap::from([(0, rd_rhs)])),
+        }];
+        assert!(!ok(&MatchedOnly, &rd_upd_ev) && pf(&rd_upd_ev, &sc).is_none());
 
         let pre = pf(&[ev(Some(c1), &[]), ev(Some(c2), &[])], &sc).unwrap();
         let blk = DataBlock::new_from_columns(vec![Int64Type::from_data(vec![0, 2, 10])]);

@@ -162,7 +162,6 @@ use log::info;
 use log::warn;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::catalogs::Catalog;
@@ -1136,8 +1135,13 @@ impl QueryContext {
             .clone())
     }
 
-    pub(crate) fn get_row_fetch_io_semaphore(&self, max_threads: usize) -> Arc<Semaphore> {
-        self.shared.get_row_fetch_io_semaphore(max_threads)
+    pub(crate) fn get_row_fetch_semaphores(
+        &self,
+        max_io_requests: usize,
+        max_threads: usize,
+    ) -> databend_common_storages_fuse::operations::RowFetchSemaphores {
+        self.shared
+            .get_row_fetch_semaphores(max_io_requests, max_threads)
     }
 
     /// Tries to spawn a new asynchronous task, returning a JoinHandle for it.
@@ -1181,11 +1185,22 @@ mod tests {
         let ctx = fixture.new_query_ctx().await?;
         let child_ctx = QueryContext::create_from(&ctx);
 
-        let semaphore = ctx.get_row_fetch_io_semaphore(2);
-        let child_semaphore = child_ctx.get_row_fetch_io_semaphore(8);
+        let sem_a = ctx.get_row_fetch_semaphores(2, 3);
+        let sem_b = child_ctx.get_row_fetch_semaphores(8, 16);
 
-        assert!(Arc::ptr_eq(&semaphore, &child_semaphore));
-        assert_eq!(semaphore.available_permits(), 2);
+        assert!(Arc::ptr_eq(&sem_a.io, &sem_b.io));
+        assert!(Arc::ptr_eq(&sem_a.decode, &sem_b.decode));
+        assert!(Arc::ptr_eq(&sem_a.in_flight, &sem_b.in_flight));
+        assert_eq!(sem_a.io.available_permits(), 2);
+        assert_eq!(sem_a.decode.available_permits(), 3);
+        assert_eq!(sem_a.in_flight.available_permits(), 5);
+
+        // Two independent RowFetch operators in one query must obey one aggregate decode/in-flight cap.
+        let p1 = sem_a.decode.clone().try_acquire_owned().unwrap();
+        let p2 = sem_a.decode.clone().try_acquire_owned().unwrap();
+        let p3 = sem_b.decode.clone().try_acquire_owned().unwrap();
+        assert!(sem_b.decode.try_acquire().is_err());
+        drop((p1, p2, p3));
 
         Ok(())
     }

@@ -37,18 +37,24 @@ pub(super) fn filter_bitmap(col: Column) -> Bitmap {
 }
 
 #[recursive::recursive]
-fn depends_on_other_rows(reg: &FunctionRegistry, expr: &Expr) -> bool {
+fn needs_per_array_eval(reg: &FunctionRegistry, seeded_rand: bool, expr: &Expr) -> bool {
     match expr {
         Expr::Constant(_) | Expr::ColumnRef(_) => false,
-        Expr::Cast(c) => depends_on_other_rows(reg, &c.expr),
+        Expr::Cast(c) => needs_per_array_eval(reg, seeded_rand, &c.expr),
         Expr::FunctionCall(c) => {
-            reg.get_property(&c.function.signature.name)
-                .is_some_and(|p| p.depends_on_other_rows)
-                || c.args.iter().any(|a| depends_on_other_rows(reg, a))
+            (seeded_rand && c.args.is_empty() && c.function.signature.name == "rand")
+                || reg
+                    .get_property(&c.function.signature.name)
+                    .is_some_and(|p| p.depends_on_other_rows)
+                || c.args
+                    .iter()
+                    .any(|a| needs_per_array_eval(reg, seeded_rand, a))
         }
         Expr::LambdaFunctionCall(c) => {
-            c.args.iter().any(|a| depends_on_other_rows(reg, a))
-                || depends_on_other_rows(reg, &c.lambda_expr)
+            c.args
+                .iter()
+                .any(|a| needs_per_array_eval(reg, seeded_rand, a))
+                || needs_per_array_eval(reg, seeded_rand, &c.lambda_expr)
         }
     }
 }
@@ -82,12 +88,13 @@ fn est_bytes(col: &Column, rep: &[RepeatIndex], n: usize, olen: usize, max_c: us
 
 pub(super) fn prepare(
     reg: &FunctionRegistry,
+    seeded_rand: bool,
     args: &[Value<AnyType>],
     types: &[DataType],
     li: usize,
     expr: &Expr,
 ) -> Result<Option<VectorizedLambda>> {
-    if depends_on_other_rows(reg, expr) {
+    if needs_per_array_eval(reg, seeded_rand, expr) {
         return Ok(None);
     }
     let (col, raw_val) = match &args[li] {
@@ -183,6 +190,7 @@ mod tests {
             |v, _| match v {
                 Value::Scalar(_) => Value::Scalar(0i64),
                 Value::Column(c) => {
+                    assert!(!c.is_empty(), "rd kernel must not be invoked on 0 rows");
                     let (mut p, mut out) = (0, Vec::with_capacity(c.len()));
                     for (i, &x) in c.iter().enumerate() {
                         out.push(if i == 0 { 0 } else { x - p });
@@ -191,6 +199,11 @@ mod tests {
                     Value::Column(out.into())
                 }
             },
+        );
+        r.register_0_arg_core::<Int64Type, _>(
+            "rand",
+            |_| FunctionDomain::Full,
+            |ctx| Value::Column((0..ctx.num_rows as i64).collect::<Vec<_>>().into()),
         );
         let it = DataType::Number(NumberDataType::Int64);
         let at = DataType::Array(Box::new(it.clone()));
@@ -258,11 +271,14 @@ mod tests {
             dest_type: nit.clone(),
         };
         let crd = check(crd_e, &r).unwrap();
-        assert!(!depends_on_other_rows(&r, &agt));
-        assert!(depends_on_other_rows(&r, &rd) && depends_on_other_rows(&r, &crd));
+        let rand0 = check(fc("rand", vec![]), &r).unwrap();
+        assert!(!needs_per_array_eval(&r, false, &agt));
+        assert!(needs_per_array_eval(&r, false, &rd) && needs_per_array_eval(&r, false, &crd));
+        assert!(!needs_per_array_eval(&r, false, &rand0) && needs_per_array_eval(&r, true, &rand0));
 
         let id1 = check(cr(1, it.clone()), &r).unwrap();
-        let prep = |a: &[Value<AnyType>], t: &[DataType], i, e| prepare(&r, a, t, i, e).unwrap();
+        let prep =
+            |a: &[Value<AnyType>], t: &[DataType], i, e| prepare(&r, false, a, t, i, e).unwrap();
         let sc5 = Value::Scalar(Scalar::Number(NumberScalar::Int64(5)));
         let a3 = Value::Column(arr(&[&[10, 20], &[], &[30]]));
         let t_ia = [it.clone(), at.clone()];
@@ -301,8 +317,33 @@ mod tests {
             Value::Column(arr(&[&big])),
         ];
         assert!(prep(&wa, &[DataType::Binary, at.clone()], 1, &id1).is_none());
-        let ra = arr(&[&[10, 15], &[100, 102]]);
+        let ra = arr(&[&[10, 15], &[], &[100, 102]]);
         assert!(prep(&[Value::Column(ra.clone())], &[at.clone()], 0, &rd).is_none());
+        let cap_rand_args = [o2.clone(), Value::Column(arr(&[&[1], &[2]]))];
+        assert!(
+            prepare(
+                &r,
+                true,
+                &cap_rand_args,
+                &[it.clone(), at.clone()],
+                1,
+                &rand0
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            prepare(
+                &r,
+                false,
+                &cap_rand_args,
+                &[it.clone(), at.clone()],
+                1,
+                &rand0
+            )
+            .unwrap()
+            .is_some()
+        );
 
         let (fctx, blk) = (FunctionContext::default(), DataBlock::empty());
         let ev = Evaluator::new(&blk, &fctx, &r);
@@ -336,6 +377,22 @@ mod tests {
             &rd,
             &at,
         );
-        assert_eq!(r3, Value::Column(arr(&[&[0, 5], &[0, 2]])));
+        assert_eq!(r3, Value::Column(arr(&[&[0, 5], &[], &[0, 2]])));
+        let seeded_fctx = FunctionContext {
+            random_function_seed: true,
+            ..FunctionContext::default()
+        };
+        let seeded_ev = Evaluator::new(&blk, &seeded_fctx, &r);
+        let r_rand = seeded_ev
+            .run_lambda(
+                "array_transform",
+                cap_rand_args.to_vec(),
+                vec![it, at.clone()],
+                &rand0,
+                &at,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_rand, Value::Column(arr(&[&[0], &[0]])));
     }
 }

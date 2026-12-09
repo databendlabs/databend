@@ -2003,6 +2003,9 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_lambda_block(&self, block: &DataBlock, expr: &Expr) -> Result<Column> {
+        if block.num_rows() == 0 {
+            return Ok(ColumnBuilder::with_capacity(expr.data_type(), 0).build());
+        }
         let evaluator = Evaluator::new(block, self.func_ctx, self.fn_registry);
         let result = evaluator.run(expr)?;
         Ok(result.convert_to_full_column(expr.data_type(), block.num_rows()))
@@ -2107,9 +2110,14 @@ impl<'a> Evaluator<'a> {
         }
 
         let lambda_idx = args.len() - 1;
-        if let Some((inner_col, offsets, validity, mut entries)) =
-            lambda::prepare(self.fn_registry, &args, &data_types, lambda_idx, expr)?
-        {
+        if let Some((inner_col, offsets, validity, mut entries)) = lambda::prepare(
+            self.fn_registry,
+            self.func_ctx.random_function_seed,
+            &args,
+            &data_types,
+            lambda_idx,
+            expr,
+        )? {
             if matches!(
                 func_name,
                 "map_filter" | "map_transform_keys" | "map_transform_values"

@@ -890,6 +890,27 @@ FROM lambda_jsonb_capture_t
 2 [2,17,7]
 3 [3,18,8]
 
+# Empty array in a mixed block with running_difference must stay empty without invoking the kernel on 0 rows
+query IT rowsort
+SELECT id, ARRAY_MAP(arr, x -> running_difference(x))
+FROM (VALUES (1, [10, 15]), (2, [])) AS t(id, arr)
+----
+1 [0,5]
+2 []
+
+# Seeded zero-arg rand() in a captured lambda must preserve per-array RNG boundaries
+statement ok
+SET random_function_seed = 1
+
+query I
+SELECT COUNT(DISTINCT ROUND((ARRAY_MAP(arr, x -> x + id + rand()))[1] - id, 12))
+FROM (VALUES (1, [0.0]), (10, [0.0])) AS t(id, arr)
+----
+1
+
+statement ok
+SET random_function_seed = 0
+
 statement ok
 DROP TABLE lambda_jsonb_capture_t
 

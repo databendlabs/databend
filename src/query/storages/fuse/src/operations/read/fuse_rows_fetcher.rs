@@ -53,6 +53,27 @@ use crate::FuseTable;
 
 type RowFetcher = Box<dyn Fn(Arc<InputPort>, Arc<OutputPort>) -> Result<ProcessorPtr>>;
 
+/// Query-wide concurrency budgets shared across all physical RowFetch operators and lanes
+/// executing within one query on a node.
+#[derive(Clone)]
+pub struct RowFetchSemaphores {
+    pub in_flight: Arc<Semaphore>,
+    pub io: Arc<Semaphore>,
+    pub decode: Arc<Semaphore>,
+}
+
+impl RowFetchSemaphores {
+    pub fn new(max_io_requests: usize, max_threads: usize) -> Self {
+        let io = max_io_requests.max(1);
+        let decode = max_threads.max(1);
+        Self {
+            in_flight: Arc::new(Semaphore::new(io + decode)),
+            io: Arc::new(Semaphore::new(io)),
+            decode: Arc::new(Semaphore::new(decode)),
+        }
+    }
+}
+
 pub fn row_fetch_processor(
     ctx: Arc<dyn TableContext>,
     row_id_col_offset: usize,
@@ -60,7 +81,7 @@ pub fn row_fetch_processor(
     projection: Projection,
     need_wrap_nullable: bool,
     cache_policy: CachePolicy,
-    io_semaphore: Arc<Semaphore>,
+    semaphores: RowFetchSemaphores,
 ) -> Result<RowFetcher> {
     let table = ctx.build_table_from_source_plan(source)?;
     let fuse_table = table
@@ -82,14 +103,8 @@ pub fn row_fetch_processor(
     match &fuse_table.storage_format {
         FuseStorageFormat::Parquet => {
             let read_settings = ReadSettings::from_ctx(&ctx)?;
-            let max_threads = ctx.get_settings().get_max_threads()? as usize;
             let max_io_requests =
                 (ctx.get_settings().get_max_storage_io_requests()? as usize).max(1);
-            // Bound total in-flight raw + decoded blocks across all RowFetch lanes while keeping
-            // S3 I/O concurrency (`max_storage_io_requests`) decoupled from CPU decode (`max_threads`).
-            let decode_semaphore = Arc::new(Semaphore::new(max_threads.max(1)));
-            let in_flight_semaphore =
-                Arc::new(Semaphore::new((max_io_requests + max_threads).max(1)));
             let block_threshold = BlockThreshold {
                 max_rows: ctx.get_settings().get_max_block_size()? as usize,
                 max_bytes: ctx.get_settings().get_max_block_bytes()? as usize,
@@ -108,9 +123,9 @@ pub fn row_fetch_processor(
                         block_reader.clone(),
                         read_settings,
                         max_io_requests,
-                        in_flight_semaphore.clone(),
-                        io_semaphore.clone(),
-                        decode_semaphore.clone(),
+                        semaphores.in_flight.clone(),
+                        semaphores.io.clone(),
+                        semaphores.decode.clone(),
                     ),
                     need_wrap_nullable,
                     fetched_data_types.clone(),

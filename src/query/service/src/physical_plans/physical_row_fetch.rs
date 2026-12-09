@@ -176,7 +176,9 @@ impl IPhysicalPlan for RowFetch {
 
         let max_threads = builder.settings.get_max_threads()? as usize;
         let max_io_requests = row_fetch_io_concurrency(&builder.settings)?;
-        let io_semaphore = builder.ctx.get_row_fetch_io_semaphore(max_io_requests);
+        let semaphores = builder
+            .ctx
+            .get_row_fetch_semaphores(max_io_requests, max_threads);
         let processor = row_fetch_processor(
             builder.ctx.clone(),
             self.row_id_col_offset,
@@ -184,7 +186,7 @@ impl IPhysicalPlan for RowFetch {
             self.cols_to_fetch.clone(),
             self.need_wrap_nullable,
             self.cache_policy,
-            io_semaphore,
+            semaphores,
         )?;
 
         if !MutationSplit::check_physical_plan(&self.input) {
