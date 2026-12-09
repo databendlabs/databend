@@ -40,9 +40,7 @@ use super::condition_cache::ConditionKeys;
 use super::parquet_data_source::BlockSource;
 use super::parquet_data_source::ParquetDataSource;
 use super::read_block_context::ReadBlockContext;
-use super::runtime_filter_late_read::*;
 use crate::FuseBlockPartInfo;
-use crate::io::BlockReadResult;
 use crate::io::BlockReader;
 use crate::operations::read::block_partition_meta::BlockPartitionMeta;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
@@ -69,8 +67,6 @@ pub struct ReadDataTransform {
     all_true_read_block_context: Option<Arc<ReadBlockContext>>,
     /// Whether the scan outputs columns (or virtual columns), besides the internal ones.
     outputs_columns: bool,
-    has_prewhere: bool,
-    late_rf: (Option<LateRfPlan>, Option<RfFingerprint>, LateRfAdaptive),
 }
 
 impl ReadDataTransform {
@@ -118,8 +114,6 @@ impl ReadDataTransform {
                 condition_keys,
                 all_true_read_block_context,
                 outputs_columns,
-                has_prewhere: prewhere_info.is_some(),
-                late_rf: (None, None, LateRfAdaptive::default()),
             },
         )))
     }
@@ -147,85 +141,6 @@ impl ReadDataTransform {
 
         Ok(runtime_filter)
     }
-
-    async fn read_part(
-        rfs: &RuntimeScanFilters,
-        st: RuntimeScanStatistics<'_>,
-        ctx: &ReadBlockContext,
-        part: PartInfoPtr,
-    ) -> Result<Option<ParquetDataSource>> {
-        if rfs.is_empty() {
-            return Ok(Some(ctx.read_data(part).await?));
-        }
-        let read = ctx.read_data(part);
-        tokio::pin!(read);
-        loop {
-            let re = rfs.recheck_notified();
-            if rfs.should_prune(st) {
-                return Ok(None);
-            }
-            tokio::select! { r = &mut read => return Ok(Some(r?)), _ = futures::future::select_all(re) => {} }
-        }
-    }
-
-    async fn try_late_rf(
-        &mut self,
-        part: &PartInfoPtr,
-        info: &FuseBlockPartInfo,
-        st: RuntimeScanStatistics<'_>,
-        cond: Option<&condition_cache::CachedCondition>,
-    ) -> Result<Option<Option<ParquetDataSource>>> {
-        // Defer prewhere scans to ReadState so static prewhere runs before RF and remain decode.
-        if self.has_prewhere || self.read_block_context.has_virtual_reader() || info.nums_rows == 0
-        {
-            return Ok(None);
-        }
-        let rfs = self.context.get_runtime_filters(self.scan_id);
-        let fp = rf_fingerprint(&rfs);
-        if self.late_rf.1.as_ref() != Some(&fp) {
-            let fmt = self.read_block_context.storage_format();
-            let plan = LateRfPlan::try_create(
-                &self.context,
-                fmt,
-                &self.block_reader,
-                &rfs,
-                &self.func_ctx,
-            )?;
-            self.late_rf = (plan, Some(fp), LateRfAdaptive::default());
-        }
-        let Some(plan) = self.late_rf.0.as_mut().filter(|p| p.has_active()) else {
-            return Ok(None);
-        };
-        if plan.remain_compressed_bytes(info) < MIN_LATE_RF_REMAIN_BYTES || !self.late_rf.2.allow()
-        {
-            return Ok(None);
-        }
-        let (rf_ctx, rem_ctx) = (plan.rf_ctx.clone(), plan.rem_ctx.clone());
-        let Some(p1) =
-            Self::read_part(&self.runtime_scan_filters, st, &rf_ctx, part.clone()).await?
-        else {
-            return Ok(Some(None));
-        };
-        let cached = cond.and_then(|c| condition_cache::rows_of(c.condition(), info.nums_rows));
-        let ex_h = plan.is_exact_heavy(info);
-        let (out, surv) = plan.evaluate_phase1(info, &p1.data, cached.as_ref())?;
-        if let Some(n) = surv {
-            self.late_rf.2.record(n, ex_h);
-        }
-        let Some(pref) = out else {
-            return Ok(Some(None));
-        };
-        let Some(mut rem) =
-            Self::read_part(&self.runtime_scan_filters, st, &rem_ctx, part.clone()).await?
-        else {
-            return Ok(Some(None));
-        };
-        if pref.is_none() {
-            rem.data = BlockReadResult::merge(vec![p1.data, rem.data]);
-        }
-        rem.prefiltered_rf = pref;
-        Ok(Some(Some(rem)))
-    }
 }
 
 #[async_trait::async_trait]
@@ -252,7 +167,11 @@ impl AsyncBlockingTransform for ReadDataTransform {
     }
 
     async fn transform(&mut self) -> Result<Option<DataBlock>> {
-        'parts: while let Some(part) = self.parts.next() {
+        let expr_runtime_pruner = self.expr_runtime_pruner.as_ref().unwrap();
+
+        // Batch only the metadata. Return each block before reading the next one so downstream
+        // backpressure bounds both the read concurrency and the buffered block data.
+        'parts: for part in self.parts.by_ref() {
             let part_info = FuseBlockPartInfo::from_part(&part)?;
             let virtual_stats = part_info
                 .block_meta_index
@@ -262,12 +181,7 @@ impl AsyncBlockingTransform for ReadDataTransform {
             let stats = RuntimeScanStatistics::new(part_info.columns_stat.as_ref(), virtual_stats)
                 .with_row_count(Some(part_info.nums_rows as u64));
             if self.runtime_scan_filters.should_prune(stats)
-                || self
-                    .expr_runtime_pruner
-                    .as_ref()
-                    .unwrap()
-                    .prune(&part)
-                    .await?
+                || expr_runtime_pruner.prune(&part).await?
             {
                 continue;
             }
@@ -287,9 +201,11 @@ impl AsyncBlockingTransform for ReadDataTransform {
             // A block where the statistics show the prewhere filter true for every row is read
             // without the columns only the filter reads, and not at all when the scan outputs no
             // column.
-            let use_all_true =
-                self.all_true_read_block_context.is_some() && part_info.prewhere_all_true();
-            if use_all_true && !self.outputs_columns {
+            let all_true_read_block_context = self
+                .all_true_read_block_context
+                .as_ref()
+                .filter(|_| part_info.prewhere_all_true());
+            if all_true_read_block_context.is_some() && !self.outputs_columns {
                 return Ok(Some(DataBlock::empty_with_meta(
                     DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(
                         ParquetDataSource::skipped(None),
@@ -301,7 +217,7 @@ impl AsyncBlockingTransform for ReadDataTransform {
             let condition = self
                 .condition_keys
                 .as_ref()
-                .filter(|_| !use_all_true)
+                .filter(|_| all_true_read_block_context.is_none())
                 .and_then(|keys| condition_cache::lookup_condition(keys, part_info));
             if let Some(condition) = &condition {
                 if condition.selects_nothing() {
@@ -316,24 +232,8 @@ impl AsyncBlockingTransform for ReadDataTransform {
                 }
             }
 
-            if !use_all_true
-                && let Some(res) = self
-                    .try_late_rf(&part, part_info, stats, condition.as_ref())
-                    .await?
-            {
-                let Some(mut src) = res else {
-                    continue 'parts;
-                };
-                src.condition = condition;
-                return Ok(Some(DataBlock::empty_with_meta(
-                    DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(src)]),
-                )));
-            }
-            let read_block_context = if use_all_true {
-                self.all_true_read_block_context.as_ref().unwrap()
-            } else {
-                &self.read_block_context
-            };
+            let read_block_context =
+                all_true_read_block_context.unwrap_or(&self.read_block_context);
             let mut source = if self.runtime_scan_filters.is_empty() {
                 read_block_context.read_data(part.clone()).await?
             } else {

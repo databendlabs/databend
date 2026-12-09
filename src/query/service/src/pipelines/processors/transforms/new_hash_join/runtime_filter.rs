@@ -183,13 +183,19 @@ impl RuntimeFiltersDesc {
 
     pub fn should_defer_globalization_for_exact(&self) -> bool {
         let jd = &self.join_desc;
+        let build_rows = self.build_rows.load(Ordering::Acquire);
         self.broadcast_id.is_none()
             && self
                 .hybrid_state
                 .upgrade()
                 .is_some_and(|h| !h.check_spilled())
-            && self.build_rows.load(Ordering::Acquire) > 0
-            && can_have_exact_filter_targets(&self.filters_desc, &jd.build_keys, &jd.is_null_equal)
+            && can_have_exact_filter_targets(
+                &self.filters_desc,
+                &jd.build_keys,
+                &jd.is_null_equal,
+                build_rows,
+                self.selectivity_threshold,
+            )
     }
 
     pub async fn globalization(&self, hash_table_ready: bool) -> Result<()> {

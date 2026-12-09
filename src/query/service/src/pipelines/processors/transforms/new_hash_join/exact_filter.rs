@@ -144,8 +144,18 @@ fn match_scans<'a>(
     out
 }
 
-pub fn can_have_exact_filter_targets(d: &[RuntimeFilterDesc], b: &[Expr], n: &[bool]) -> bool {
-    !match_scans(d, b, n).is_empty()
+pub fn can_have_exact_filter_targets(
+    descs: &[RuntimeFilterDesc],
+    bks: &[Expr],
+    neq: &[bool],
+    build_rows: usize,
+    sel: u64,
+) -> bool {
+    build_rows > 0
+        && match_scans(descs, bks, neq).into_iter().any(|(_, _, ds)| {
+            ds.iter()
+                .any(|d| should_enable_runtime_filter(d, build_rows, sel))
+        })
 }
 
 pub fn collect_exact_filter_targets(
@@ -171,13 +181,17 @@ pub fn collect_exact_filter_targets(
         {
             continue;
         }
+        let anchor_filter_id = ds
+            .iter()
+            .find(|d| should_enable_runtime_filter(d, build_rows, sel))
+            .map(|d| d.id);
         let mut ids = vec![];
         for d in ds {
             if !ids.contains(&d.id) {
                 ids.push(d.id);
             }
         }
-        if let Some(&anchor_filter_id) = ids.first() {
+        if let Some(anchor_filter_id) = anchor_filter_id {
             let exact = RuntimeFilterExact {
                 probe_exprs,
                 filter: f.clone(),
@@ -318,7 +332,20 @@ mod tests {
             rf(10, 0, vec![(cn("k1", ti.clone()), 7), (cn("k1", ti), 8)]),
             rf(11, 1, vec![(cn("k2", ts_t), 7)]),
         ];
-        assert!(can_have_exact_filter_targets(&ds, &bks, &[false, false]));
+        assert!(can_have_exact_filter_targets(
+            &ds,
+            &bks,
+            &[false, false],
+            400_000,
+            10
+        ));
+        assert!(!can_have_exact_filter_targets(
+            &ds,
+            &bks,
+            &[false, false],
+            5_000_000,
+            10
+        ));
         let ts = collect_exact_filter_targets(&ds, &bks, &[false, false], 400_000, 10, &s3);
         assert_eq!(
             (

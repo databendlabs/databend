@@ -84,15 +84,10 @@ pub struct BloomRuntimeFilterRef {
     pub sample_rows: u64,
 }
 
-pub(super) fn exact_covered_ids(
-    rfs: &[RuntimeFilterEntry],
-    ok: &impl Fn(&str) -> bool,
-    active: bool,
-) -> HashSet<usize> {
+fn exact_covered_ids(rfs: &[RuntimeFilterEntry], ok: &impl Fn(&str) -> bool) -> HashSet<usize> {
     let mut out = HashSet::new();
     for e in rfs {
-        if (!active || !e.stats.bloom_disabled())
-            && let Some(x) = &e.exact
+        if let Some(x) = &e.exact
             && !x.probe_exprs.is_empty()
             && x.probe_exprs
                 .iter()
@@ -104,11 +99,7 @@ pub(super) fn exact_covered_ids(
     out
 }
 
-pub(super) fn project_rf(
-    e: &RuntimeFilterEntry,
-    sc: &DataSchema,
-    exact_only: bool,
-) -> Option<BloomRuntimeFilterRef> {
+fn project_rf(e: &RuntimeFilterEntry, sc: &DataSchema) -> Option<BloomRuntimeFilterRef> {
     let pj = |p: &Expr<String>| p.clone().project_column_ref(|n| sc.index_of(n)).ok();
     let kind = if let Some(x) = &e.exact {
         let probe_exprs = x.probe_exprs.iter().map(pj).collect::<Option<_>>()?;
@@ -116,13 +107,11 @@ pub(super) fn project_rf(
             probe_exprs,
             filter: x.filter.clone(),
         }
-    } else if !exact_only {
+    } else {
         RuntimeFilterPredicateRef::Bloom {
             probe_expr: pj(&e.probe_expr)?,
             filter: e.bloom.as_ref()?.filter.clone(),
         }
-    } else {
-        return None;
     };
     let sample_rows = RuntimeFilterStats::bloom_sample_rows(e.build_rows);
     Some(BloomRuntimeFilterRef {
@@ -436,7 +425,7 @@ impl ReadState {
                     || runtime_filter_column_is_read(&block_reader, n))
         };
         let all_rf = ctx.get_runtime_filters(scan_id);
-        let cov = exact_covered_ids(&all_rf, &ok, false);
+        let cov = exact_covered_ids(&all_rf, &ok);
         let (mut runtime_filter_entries, mut runtime_filter_column_names) = (vec![], vec![]);
         for e in all_rf {
             let ps = e
@@ -570,7 +559,7 @@ impl ReadState {
 
         let runtime_filters: Vec<_> = runtime_filter_entries
             .iter()
-            .filter_map(|e| project_rf(e, &prewhere_schema, false))
+            .filter_map(|e| project_rf(e, &prewhere_schema))
             .collect();
 
         let prewhere_filter = match late_filter {
@@ -1421,7 +1410,7 @@ fn selected_rows(part: &FuseBlockPartInfo) -> Option<Bitmap> {
 /// Decodes `chunks` for the rows `selection` sets and adds the bytes of the whole block to
 /// `bytes`. A selective enough selection is pushed down to the decoder; otherwise the block is
 /// decoded and then filtered.
-pub(super) fn deserialize_selected(
+fn deserialize_selected(
     reader: &BlockReader,
     part: &FuseBlockPartInfo,
     chunks: HashMap<ColumnId, DataItem>,
@@ -2109,7 +2098,7 @@ impl FilterEvaluator<'_> {
     }
 }
 
-pub(super) fn eval_runtime_filters(
+fn eval_runtime_filters(
     runtime_filters: &[BloomRuntimeFilterRef],
     func_ctx: &FunctionContext,
     block: &DataBlock,
