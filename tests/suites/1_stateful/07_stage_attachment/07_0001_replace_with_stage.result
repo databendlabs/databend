@@ -35,6 +35,7 @@ null
 10	'Hong Kong‘	88	China
 {
   "code": 4000,
+  "sql_state": "58000",
   "message": "duplicated data detected in the values being replaced into (only the first one will be described): at row 7, [\"id\":10]"
 }
 1	'Chengdu'	80	China

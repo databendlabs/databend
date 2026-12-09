@@ -134,6 +134,17 @@ where T: ToStringType
         Ok(())
     }
 
+    fn serialize_batch(
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let mut builder = StringType::downcast_builder(builder);
+        states.for_each_state::<Self>(None, |state| {
+            builder.put_and_commit(&state.values);
+        })
+    }
+
     fn merge_serialized(
         &mut self,
         value: ScalarRef<'_>,
@@ -144,6 +155,15 @@ where T: ToStringType
         };
         self.values.push_str(value);
         Ok(())
+    }
+
+    fn merge_serialized_batch(
+        input: MergeSerializedInput<'_>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        merge_serialized_field::<Self, StringType>(input, |state, value| {
+            state.values.push_str(value);
+        })
     }
 }
 

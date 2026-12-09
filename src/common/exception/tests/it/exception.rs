@@ -96,6 +96,7 @@ fn test_from_and_to_serialized_error() {
 
     let ec2 = ErrorCode::from(&se);
     assert_eq!(ec.code(), ec2.code());
+    assert_eq!(ec2.sql_state(), "3D000");
     assert_eq!(ec.message(), ec2.message());
     assert_eq!(ec.to_string(), ec2.to_string());
     assert_eq!(ec.backtrace_str(), ec2.backtrace_str());
@@ -135,4 +136,34 @@ fn test_from_and_to_status() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[test]
+fn test_grpc_status_sqlstate() {
+    for (status, code, sql_state) in [
+        (
+            Status::deadline_exceeded("RPC timed out"),
+            ErrorCode::INTERNAL,
+            "XX000",
+        ),
+        (
+            Status::cancelled("RPC canceled"),
+            ErrorCode::INTERNAL,
+            "XX000",
+        ),
+        (
+            Status::unavailable("peer unavailable"),
+            ErrorCode::CANNOT_CONNECT_NODE,
+            "58000",
+        ),
+        (
+            Status::unimplemented("RPC not supported"),
+            ErrorCode::UNIMPLEMENTED,
+            "42000",
+        ),
+    ] {
+        let error = ErrorCode::from(status);
+        assert_eq!(error.code(), code, "{error}");
+        assert_eq!(error.sql_state(), sql_state, "{error}");
+    }
 }
