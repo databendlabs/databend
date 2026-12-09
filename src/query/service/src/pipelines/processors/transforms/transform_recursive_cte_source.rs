@@ -438,6 +438,11 @@ impl TransformRecursiveCteSource {
         }
         match prepare_cached_replay_action_for_tables(&self.cte_scan_tables).await {
             CachedReplayAction::Replay(replay_blocks) => {
+                // Cached output is shared by every source of the same recursive CTE,
+                // so a replayed block must match the schema this source's plan outputs.
+                for block in replay_blocks.iter() {
+                    block.check_schema(&self.union_plan.schema)?;
+                }
                 self.replay_blocks = Some(replay_blocks);
                 Ok(true)
             }

@@ -60,3 +60,95 @@ TableScan
 
 statement ok
 DROP TABLE default.default.t_nullable_prune
+
+# `h3_to_geo` fails for an invalid H3 index. The block holds no NULL, so `IS NULL` must not
+# prune it: the query reports the error instead of returning no row.
+statement ok
+create or replace table t_nullable_prune_may_fail (x uint64 null)
+
+statement ok
+insert into t_nullable_prune_may_fail values (0)
+
+query T
+explain select * from t_nullable_prune_may_fail where h3_to_geo(x) is null
+----
+TableScan
+├── table: default.default.t_nullable_prune_may_fail
+├── scan id: 0
+├── output columns: [x (#0)]
+├── read rows: 1
+├── read size: < 1 KiB
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+├── push downs: [filters: [NOT is_not_null(h3_to_geo(t_nullable_prune_may_fail.x (#0)))], limit: NONE]
+└── estimated rows: 0.20
+
+statement error 1006
+select * from t_nullable_prune_may_fail where h3_to_geo(x) is null
+
+# Nor may `IS NOT NULL` fold to TRUE: range pruning would mark every row of the block as
+# matching and skip the filter, so the row is returned without evaluating `h3_to_geo`. The
+# plan is the same either way, as a kept block shows `range pruning: 1 to 1` in both cases.
+statement error 1006
+select * from t_nullable_prune_may_fail where h3_to_geo(x) is not null
+
+statement ok
+DROP TABLE t_nullable_prune_may_fail
+
+# `length` does not fail. Its result is NULL only where the argument is, so `IS NULL` prunes a
+# block without NULL.
+statement ok
+create or replace table t_nullable_prune_full (s varchar null)
+
+statement ok
+insert into t_nullable_prune_full values ('abc')
+
+query T
+explain select * from t_nullable_prune_full where length(s) is null
+----
+TableScan
+├── table: default.default.t_nullable_prune_full
+├── scan id: 0
+├── output columns: [s (#0)]
+├── read rows: 0
+├── read size: 0
+├── partitions total: 1
+├── partitions scanned: 0
+├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 0 cost: <slt:ignore>>]
+├── push downs: [filters: [NOT is_not_null(length(t_nullable_prune_full.s (#0)))], limit: NONE]
+└── estimated rows: 0.00
+
+statement ok
+DROP TABLE t_nullable_prune_full
+
+# A monotonic function of a nullable column prunes by the range of the column.
+statement ok
+create or replace table t_nullable_prune_monotonic (d date null)
+
+statement ok
+insert into t_nullable_prune_monotonic values ('2024-03-15'), ('2024-03-20')
+
+query T
+explain select * from t_nullable_prune_monotonic where to_start_of_month(d) = '2024-01-01'
+----
+TableScan
+├── table: default.default.t_nullable_prune_monotonic
+├── scan id: 0
+├── output columns: [d (#0)]
+├── read rows: 0
+├── read size: 0
+├── partitions total: 1
+├── partitions scanned: 0
+├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 0 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(to_start_of_month(t_nullable_prune_monotonic.d (#0)) = '2024-01-01')], limit: NONE]
+└── estimated rows: 0.00
+
+query T
+select * from t_nullable_prune_monotonic where to_start_of_month(d) = '2024-03-01' order by d
+----
+2024-03-15
+2024-03-20
+
+statement ok
+DROP TABLE t_nullable_prune_monotonic
