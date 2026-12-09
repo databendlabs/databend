@@ -2234,6 +2234,70 @@ async fn test_retried_final_reply_carries_session() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The polls of a running query that has no rows yet carry the session only after it changed,
+/// here by a `USE` in a script, so that they cannot overwrite the session of a query the client
+/// runs meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_polls_resend_a_changed_session_once() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("CREATE DATABASE db_polled_use")
+        .await?;
+
+    let ep = create_endpoint()?;
+    let script = "EXECUTE IMMEDIATE $$ BEGIN \
+        SELECT sleep(1); USE db_polled_use; SELECT sleep(1); SELECT sleep(1); \
+        SELECT sleep(1); SELECT sleep(1); RETURN 1; END; $$";
+    let json = serde_json::json!({"sql": script, "pagination": {"wait_time_secs": 1}});
+    let (status, mut reply) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
+    assert_eq!(status, StatusCode::OK, "{reply:?}");
+    let database = |reply: &TestQueryResponse| {
+        reply
+            .session
+            .as_ref()
+            .and_then(|session| session.database.clone())
+    };
+    assert_eq!(database(&reply).as_deref(), Some("default"), "{reply:?}");
+
+    // The database carried by each poll.
+    let mut polls = vec![];
+    while matches!(
+        reply.state,
+        ExecuteStateKind::Starting | ExecuteStateKind::Running
+    ) {
+        let next_uri = reply
+            .next_uri
+            .clone()
+            .expect("a running query has a next uri");
+        let (status, next) = get_uri_checked(&ep, &next_uri).await?;
+        assert_eq!(status, StatusCode::OK, "{next:?}");
+        polls.push(database(&next));
+        reply = next;
+    }
+    assert_eq!(reply.state, ExecuteStateKind::Succeeded, "{reply:?}");
+
+    // The first poll may be the retry of a lost POST reply, so it may repeat `default`, once.
+    let first = polls
+        .iter()
+        .position(|database| database.as_deref() == Some("db_polled_use"))
+        .expect("a poll after the USE carries the new database");
+    assert!(
+        polls[..first].iter().flatten().count() <= 1
+            && polls[..first].iter().flatten().all(|db| db == "default"),
+        "{polls:?}"
+    );
+    // The first reply after the change carries it, and the next one once more, as the client
+    // may have lost the first. Later polls carry none.
+    assert!(polls.len() > first + 2, "too few polls to check: {polls:?}");
+    assert_eq!(
+        polls[first + 1].as_deref(),
+        Some("db_polled_use"),
+        "{polls:?}"
+    );
+    assert!(polls[first + 2..].iter().all(Option::is_none), "{polls:?}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_txn_finalize_without_draining_results() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;

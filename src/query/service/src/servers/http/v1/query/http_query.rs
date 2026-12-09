@@ -70,6 +70,7 @@ use super::execute_state::ExecuteStopped;
 use super::execute_state::ExecutionError;
 use super::execute_state::ExecutorSessionState;
 use super::execute_state::Progresses;
+use super::execute_state::SessionReply;
 use super::result_cache_owner::load_result_cache_key;
 use super::result_cache_owner::save_result_cache_key;
 use crate::servers::http::error::QueryError;
@@ -806,12 +807,38 @@ impl HttpQuery {
     #[async_backtrace::framed]
     #[fastrace::trace(name = "HttpQuery::get_response_page",properties = {"page_no": "{page_no}"})]
     pub async fn get_response_page(&self, page_no: usize) -> Result<HttpQueryResponseInternal> {
-        let data = Some(self.get_page(page_no).await?);
+        self.response_page(page_no, false).await
+    }
+
+    /// The reply to a POST retried with the same query ID, which replays the reply to the first
+    /// POST: the client may have lost it.
+    #[async_backtrace::framed]
+    pub async fn get_retried_start_response(&self) -> Result<HttpQueryResponseInternal> {
+        self.response_page(0, true).await
+    }
+
+    async fn response_page(
+        &self,
+        page_no: usize,
+        retried: bool,
+    ) -> Result<HttpQueryResponseInternal> {
+        let data = self.get_page(page_no).await?;
         let state = self.get_state();
-        let session = self.get_response_session(page_no).await?;
+        // A reply that points to the same page again is a long-poll reply: the next request for
+        // this page is the next poll, not a retry. Only a failed reply always points to `/final`;
+        // an empty page of a succeeded query whose results are not drained yet still points to
+        // the page (`QueryResponse::from_internal`).
+        let polled_again =
+            state.state != ExecuteStateKind::Failed && data.next_page_no == Some(page_no);
+        let reply = SessionReply {
+            page_no,
+            retried,
+            replayable: !polled_again,
+        };
+        let session = self.get_response_session(reply).await?;
 
         Ok(HttpQueryResponseInternal {
-            data,
+            data: Some(data),
             state,
             session,
             node_id: HttpQueryManager::instance().server_info.id.clone(),
@@ -841,7 +868,7 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_response_session(&self, page_no: usize) -> Result<Option<HttpSessionConf>> {
+    async fn get_response_session(&self, reply: SessionReply) -> Result<Option<HttpSessionConf>> {
         // reply the updated session state, includes:
         // - current_database: updated by USE XXX;
         // - role: updated by SET ROLE;
@@ -893,7 +920,7 @@ impl HttpQuery {
 
             internal: Some(internal),
         };
-        let session = executor.sent_session.reply(page_no, session);
+        let session = executor.sent_session.reply(reply, session);
         executor.save_active_txn();
         Ok(session)
     }

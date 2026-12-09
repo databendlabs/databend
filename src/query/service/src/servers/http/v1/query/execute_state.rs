@@ -177,40 +177,58 @@ pub struct Executor {
 #[derive(Default)]
 pub(super) struct SentSession {
     pub(super) conf: Option<HttpSessionConf>,
-    /// The highest page number whose reply carried `conf`.
+    /// The highest page number whose reply carried `conf`, among replies that a later request
+    /// for the same page can only retry.
     page: Option<usize>,
     /// The highest page number with a reply.
     replied: Option<usize>,
-    /// A page got a second reply that carried a new session, and the client may have kept the
-    /// first one.
+    /// A reply carried a new session that a retry of it may not get: the page had another reply,
+    /// or the reply points to its own page again. The client may hold another one.
     superseded: bool,
 }
 
+/// What a reply is for, as far as [`SentSession::reply`] needs to know.
+#[derive(Clone, Copy)]
+pub(super) struct SessionReply {
+    pub(super) page_no: usize,
+    /// The request is a POST retried with the same query ID.
+    pub(super) retried: bool,
+    /// A later request for `page_no` can only retry this reply: it does not point to `page_no`
+    /// again, unlike an empty long-poll reply of a running query.
+    pub(super) replayable: bool,
+}
+
 impl SentSession {
-    /// The session for the reply to a request for `page_no`.
+    /// The session for a reply.
     ///
     /// A session is sent only when it changed, so that the later pages of an earlier query do
-    /// not overwrite the session of a query the client ran meanwhile (#18162). Two cases resend
-    /// it unchanged:
-    /// - A request for a page up to the last one whose reply carried the session may replay a
-    ///   reply the client lost, such as a retried POST (page 0) or a retried last page.
-    /// - After a page got a second reply with a new session (the replies of a retried request
-    ///   and of its original), the client may hold the other one, so the next page resends it.
+    /// not overwrite the session of a query the client ran meanwhile (#18162). Three cases
+    /// resend it unchanged, as the client may have lost the reply that carried it:
+    /// - A retried POST.
+    /// - A request for a page up to the last one whose replayable reply carried the session,
+    ///   such as a retried last page. Polls of a page whose reply pointed to it again are not
+    ///   retries.
+    /// - The next request after a reply carried a new session that a retry of it may not get:
+    ///   the page had another reply (a retried request and its original, or two polls), or the
+    ///   reply points to its own page again. Only once, so that polls do not repeat it.
     pub(super) fn reply(
         &mut self,
-        page_no: usize,
+        reply: SessionReply,
         session: HttpSessionConf,
     ) -> Option<HttpSessionConf> {
-        let replay = self.page.is_some_and(|sent| page_no <= sent);
+        let page_no = reply.page_no;
+        let replay = reply.retried || self.page.is_some_and(|sent| page_no <= sent);
         let answered = self.replied.is_some_and(|replied| page_no <= replied);
         let changed = self.conf.as_ref() != Some(&session);
         self.replied = self.replied.max(Some(page_no));
         if !replay && !changed && !self.superseded {
             return None;
         }
-        self.superseded = answered && (changed || self.superseded);
+        self.superseded = changed && (answered || !reply.replayable);
         self.conf = Some(session.clone());
-        self.page = self.page.max(Some(page_no));
+        if reply.replayable {
+            self.page = self.page.max(Some(page_no));
+        }
         Some(session)
     }
 }
@@ -774,12 +792,30 @@ mod tests {
     use super::HttpSessionConf;
     use super::LEGACY_ARROW_RESULT_VERSION;
     use super::SentSession;
+    use super::SessionReply;
     use super::legacy_bendsql_python_arrow_result_version;
 
     fn session(txn_state: TxnState) -> HttpSessionConf {
         HttpSessionConf {
             txn_state: Some(txn_state),
             ..Default::default()
+        }
+    }
+
+    /// A reply for `page_no` whose next request is a new page or `/final`.
+    fn page(page_no: usize) -> SessionReply {
+        SessionReply {
+            page_no,
+            retried: false,
+            replayable: true,
+        }
+    }
+
+    /// An empty reply of a running query, which points to `page_no` again.
+    fn poll(page_no: usize) -> SessionReply {
+        SessionReply {
+            replayable: false,
+            ..page(page_no)
         }
     }
 
@@ -790,20 +826,74 @@ mod tests {
         let mut sent = SentSession::default();
 
         // The first reply carries the session; new pages do not repeat it.
-        assert_eq!(sent.reply(0, auto.clone()), Some(auto.clone()));
-        assert_eq!(sent.reply(1, auto.clone()), None);
-        // A retried POST replays page 0, whose reply carried the session.
-        assert_eq!(sent.reply(0, auto.clone()), Some(auto.clone()));
+        assert_eq!(sent.reply(page(0), auto.clone()), Some(auto.clone()));
+        assert_eq!(sent.reply(page(1), auto.clone()), None);
+        // A retried page 0 replays the reply that carried the session.
+        assert_eq!(sent.reply(page(0), auto.clone()), Some(auto.clone()));
         // A retried page whose reply had no session does not get one.
-        assert_eq!(sent.reply(1, auto.clone()), None);
+        assert_eq!(sent.reply(page(1), auto.clone()), None);
 
         // The session changes at page 2. If that reply is lost, its retry carries it again.
-        assert_eq!(sent.reply(2, active.clone()), Some(active.clone()));
-        assert_eq!(sent.reply(2, active.clone()), Some(active.clone()));
+        assert_eq!(sent.reply(page(2), active.clone()), Some(active.clone()));
+        assert_eq!(sent.reply(page(2), active.clone()), Some(active.clone()));
         // A later page of this query does not resend it, so it cannot overwrite the session of
         // a query the client ran meanwhile.
-        assert_eq!(sent.reply(3, active.clone()), None);
-        assert_eq!(sent.reply(3, active.clone()), None);
+        assert_eq!(sent.reply(page(3), active.clone()), None);
+        assert_eq!(sent.reply(page(3), active.clone()), None);
+    }
+
+    #[test]
+    fn test_sent_session_is_not_resent_to_polls() {
+        let auto = session(TxnState::AutoCommit);
+        let mut sent = SentSession::default();
+
+        // A query with no rows yet: the POST and the polls of page 0 return empty pages. The
+        // first poll may be the retry of a lost POST reply, so it resends once.
+        assert_eq!(sent.reply(poll(0), auto.clone()), Some(auto.clone()));
+        assert_eq!(sent.reply(poll(0), auto.clone()), Some(auto.clone()));
+        assert_eq!(sent.reply(poll(0), auto.clone()), None);
+        assert_eq!(sent.reply(poll(0), auto.clone()), None);
+        // A retried POST replays the first reply.
+        let retried = SessionReply {
+            retried: true,
+            ..poll(0)
+        };
+        assert_eq!(sent.reply(retried, auto.clone()), Some(auto.clone()));
+        assert_eq!(sent.reply(poll(0), auto.clone()), None);
+    }
+
+    #[test]
+    fn test_sent_session_changed_between_polls_is_resent_once() {
+        let old_db = session(TxnState::AutoCommit);
+        let new_db = HttpSessionConf {
+            database: Some("db2".to_string()),
+            ..old_db.clone()
+        };
+        let mut sent = SentSession::default();
+
+        // A script runs `USE db2` while the polls of page 0 return empty pages.
+        assert_eq!(sent.reply(poll(0), old_db.clone()), Some(old_db.clone()));
+        assert_eq!(sent.reply(poll(0), old_db.clone()), Some(old_db.clone()));
+        assert_eq!(sent.reply(poll(0), old_db.clone()), None);
+        assert_eq!(sent.reply(poll(0), new_db.clone()), Some(new_db.clone()));
+        // The next request may come after a lost reply, so it resends once, then no more.
+        assert_eq!(sent.reply(poll(0), new_db.clone()), Some(new_db.clone()));
+        assert_eq!(sent.reply(poll(0), new_db.clone()), None);
+        assert_eq!(sent.reply(poll(0), new_db.clone()), None);
+    }
+
+    #[test]
+    fn test_sent_session_changed_on_a_lost_poll_is_resent_to_its_retry() {
+        let auto = session(TxnState::AutoCommit);
+        let fail = session(TxnState::Fail);
+        let mut sent = SentSession::default();
+
+        // Page 1 is the first reply for the page, empty, and carries the failed transaction. Its
+        // reply is lost; the retry of page 1 cannot be told from the next poll, so it resends.
+        assert_eq!(sent.reply(page(0), auto.clone()), Some(auto.clone()));
+        assert_eq!(sent.reply(poll(1), fail.clone()), Some(fail.clone()));
+        assert_eq!(sent.reply(page(1), fail.clone()), Some(fail.clone()));
+        assert_eq!(sent.reply(page(2), fail.clone()), None);
     }
 
     #[test]
@@ -814,12 +904,12 @@ mod tests {
 
         // A request for page 1 and its retry. The retry is answered first, then the session
         // changes and the original request is answered; the client reads the retry's reply.
-        assert_eq!(sent.reply(0, auto.clone()), Some(auto.clone()));
-        assert_eq!(sent.reply(1, auto.clone()), None);
-        assert_eq!(sent.reply(1, fail.clone()), Some(fail.clone()));
+        assert_eq!(sent.reply(page(0), auto.clone()), Some(auto.clone()));
+        assert_eq!(sent.reply(page(1), auto.clone()), None);
+        assert_eq!(sent.reply(page(1), fail.clone()), Some(fail.clone()));
         // So the next page carries the session again, once.
-        assert_eq!(sent.reply(2, fail.clone()), Some(fail.clone()));
-        assert_eq!(sent.reply(3, fail.clone()), None);
+        assert_eq!(sent.reply(page(2), fail.clone()), Some(fail.clone()));
+        assert_eq!(sent.reply(page(3), fail.clone()), None);
     }
 
     #[test]

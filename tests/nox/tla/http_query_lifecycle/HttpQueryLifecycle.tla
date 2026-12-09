@@ -15,7 +15,7 @@ Stopped(s) == s \in {"Succeeded", "Failed"}
 Reqs == 1..MaxReq
 UnusedH == [pc |-> "unused", kind |-> "page", page |-> 0, err |-> FALSE,
             next |-> NoPage, st |-> "Starting", sess |-> "none",
-            stale |-> FALSE]
+            retry |-> FALSE, stale |-> FALSE]
 NewH(kind, page) == [UnusedH EXCEPT !.pc = "start", !.kind = kind, !.page = page]
 
 Init ==
@@ -23,7 +23,7 @@ Init ==
              aborting |-> FALSE, abortNotified |-> FALSE,
              killedInStarting |-> FALSE]
     /\ txn = [srv |-> InitTxn, lastConf |-> "none", sentPage |-> NoPage,
-              replied |-> NoPage, superseded |-> FALSE,
+              replied |-> NoPage, superseded |-> FALSE, unneeded |-> 0,
               saved |-> FALSE, savedBy |-> "none"]
     /\ ch = [produced |-> 0, taken |-> 0, sendStopped |-> FALSE,
              recvClosed |-> FALSE]
@@ -204,34 +204,57 @@ HandlerState(i) ==
 
 \* get_response_session, second executor lock: txn state is read live from
 \* the shared TxnManager, then SentSession::reply, then save_active_txn.
-\* SessionPolicy: "replay" (the fix) sends a changed session; resends it to a
-\* request for a page up to the last one whose reply carried it (a retry may
-\* replay a lost reply); and resends it to the next page after a page got a
-\* second reply with a new session. "dedupe" (main) only sends a changed
-\* session; "stopped" (the first version of the fix) also sends it on every
-\* stopped reply; "replayOnly" drops the resend after a second reply.
+\* SessionPolicy:
+\* - "replay" (the fix): send a changed session. Resend it unchanged to a
+\*   retried POST; to a request for a page up to the last one whose replayable
+\*   reply carried it (a reply that does not point to its own page again); and
+\*   once to the next request after a reply carried a new one that a request
+\*   for the same page cannot replay: another reply for the page, or a reply
+\*   that points to its own page again.
+\* - "dedupe" (main): send only a changed session.
+\* - "stopped" (first version of the fix): also send it on every stopped reply.
+\* - "v2" (second version): every reply is replayable, no retried-POST flag,
+\*   and the resend after another reply sticks until a new page.
+\* - Mutations of "replay": "pollsReplay" (every reply replayable), "sticky"
+\*   (resend sticks), "noRetriedPost", "noSupersede".
 Max(a, b) == IF a > b THEN a ELSE b
+Min(a, b) == IF a < b THEN a ELSE b
 HandlerSession(i) ==
     LET h == hs[i]
+        P == SessionPolicy
         conf == txn.srv
         changed == txn.lastConf # conf
-        replay == txn.sentPage # NoPage /\ h.page <= txn.sentPage
+        replayable == IF P \in {"v2", "pollsReplay"} THEN TRUE
+                      ELSE h.st = "Failed" \/ h.next # h.page
+        retried == h.kind = "postRetry" /\ P \notin {"v2", "noRetriedPost"}
+        replay == retried \/ (txn.sentPage # NoPage /\ h.page <= txn.sentPage)
         answered == txn.replied # NoPage /\ h.page <= txn.replied
-        resend == replay \/ txn.superseded
-        send == CASE SessionPolicy = "dedupe" -> changed
-                  [] SessionPolicy = "stopped" -> changed \/ Stopped(h.st)
-                  [] SessionPolicy = "replayOnly" -> changed \/ replay
-                  [] OTHER -> changed \/ resend
+        superseded == txn.superseded /\ P # "noSupersede"
+        send == CASE P = "dedupe" -> changed
+                  [] P = "stopped" -> changed \/ Stopped(h.st)
+                  [] OTHER -> changed \/ replay \/ superseded
+        sticky == P \in {"v2", "sticky"}
+        \* An unchanged session that the client already holds, sent to a
+        \* request that is not a retry and whose reply the client reads.
+        unneeded == /\ send /\ ~changed /\ conf = cli.view /\ i = cli.cur
+                    /\ ~h.retry
         t1 == [txn EXCEPT !.lastConf = conf,
                           !.replied = Max(@, h.page),
-                          !.sentPage = IF send THEN Max(@, h.page) ELSE @,
-                          !.superseded = IF send /\ SessionPolicy = "replay"
-                                         THEN answered /\ (changed \/ @) ELSE @]
+                          !.sentPage = IF send /\ replayable THEN Max(@, h.page) ELSE @,
+                          !.superseded = IF send
+                                         THEN \/ answered /\ (changed \/ (sticky /\ @))
+                                              \/ changed /\ ~replayable
+                                                 /\ P \notin {"v2", "pollsReplay"}
+                                         ELSE @,
+                          !.unneeded = CASE send /\ changed -> 0
+                                         [] unneeded -> Min(@ + 1, 3)
+                                         [] OTHER -> @]
+        stale == unneeded /\ txn.unneeded >= 2
     IN
     /\ h.pc = "sess"
     /\ txn' = IF PageSavesTxn THEN SaveTxn(t1, ex.st, "page") ELSE t1
     /\ hs' = [hs EXCEPT ![i].pc = "resp", ![i].sess = IF send THEN conf ELSE "none",
-                        ![i].stale = send /\ ~changed /\ ~resend]
+                        ![i].stale = stale]
     /\ UNCHANGED <<ex, ch, pm, kill, nh, cli>>
 
 ----------------------------------------------------------------------------
@@ -265,7 +288,8 @@ Retry ==
     LET h == hs[cli.cur] IN
     /\ cli.pc = "wait" /\ cli.losses < MaxLoss /\ nh < MaxReq
     /\ hs' = [hs EXCEPT ![nh + 1] =
-                NewH(IF h.kind = "page" THEN "page" ELSE "postRetry", h.page)]
+                [NewH(IF h.kind = "page" THEN "page" ELSE "postRetry", h.page)
+                 EXCEPT !.retry = TRUE]]
     /\ nh' = nh + 1
     /\ cli' = [cli EXCEPT !.cur = nh + 1, !.losses = @ + 1]
     /\ UNCHANGED <<ex, txn, ch, pm, kill>>
@@ -294,7 +318,7 @@ Next ==
 HState == [pc : {"unused", "start", "getpage", "state", "sess", "resp"},
            kind : {"post", "postRetry", "page"}, page : 0..Rows + 1,
            err : BOOLEAN, next : {NoPage} \cup 0..Rows + 1, st : Kinds,
-           sess : TxnStates \cup {"none"}, stale : BOOLEAN]
+           sess : TxnStates \cup {"none"}, retry : BOOLEAN, stale : BOOLEAN]
 TypeOK ==
     /\ ex \in [pc : {"plan", "planned", "running", "sending", "finishing",
                      "abortSend", "exit"},
@@ -303,6 +327,7 @@ TypeOK ==
     /\ txn \in [srv : TxnStates, lastConf : TxnStates \cup {"none"},
                 sentPage : {NoPage} \cup 0..Rows + 1,
                 replied : {NoPage} \cup 0..Rows + 1, superseded : BOOLEAN,
+                unneeded : 0..3,
                 saved : BOOLEAN, savedBy : {"none", "stop", "page"}]
     /\ ch \in [produced : 0..Rows, taken : 0..Rows, sendStopped : BOOLEAN,
                recvClosed : BOOLEAN]
@@ -324,11 +349,15 @@ TxnHandoff == Finished => (txn.saved <=> cli.view = "Active")
 NoExecAfterStartingKill == ~(ex.applied /\ ex.killedInStarting)
 \* Code fact: a page response never points to the /state URI.
 NoStateUri == cli.pc # "stateUri"
-\* A reply carries an unchanged session only for a page up to the last one
-\* whose reply carried it, or for the next page after a page got a second
-\* reply with a new session. Otherwise a page of this query that the client fetches
-\* after it ran another query on the session would overwrite that query's
-\* session (#18162; tests/nox http_handler/test_concurrent_query.py).
+\* Between two changes of the session, at most two replies that the client
+\* reads carry an unchanged session that it already holds, unless the request
+\* is a retry. The server cannot tell a lost reply from a delivered one: one
+\* resend follows a change, and a retried request whose stale original
+\* finishes the page while the client still polls it can add one more.
+\* Resending on every poll or page, as a reply-independent rule would, fails. Otherwise a page of this query
+\* fetched after the client ran another query on the session, or a poll after
+\* a USE in a script, would overwrite that query's session (#18162; tests/nox
+\* http_handler/test_concurrent_query.py).
 NoUnchangedResend == \A i \in Reqs : ~hs[i].stale
 
 NeverDoneAfterRetry == ~(Finished /\ cli.losses > 0)
