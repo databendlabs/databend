@@ -37,9 +37,11 @@ impl Settings {
         user_api.setting_api(tenant).get_settings().await
     }
 
+    /// Drops the tenant's global value of `key`. A session or config value of `key` is kept.
     #[async_backtrace::framed]
     pub async fn try_drop_global_setting(&self, key: &str) -> Result<()> {
-        self.changes.remove(key);
+        self.changes
+            .remove_if(key, |_, v| v.level == ScopeLevel::Global);
 
         UserApiProvider::instance()
             .setting_api(&self.tenant)
@@ -51,7 +53,8 @@ impl Settings {
     pub async fn set_global_setting(&self, k: String, v: String) -> Result<()> {
         DefaultSettings::check_setting_scope(&k, SettingScope::Global)?;
         let (key, value) = DefaultSettings::convert_value(k.clone(), v)?;
-        self.changes.insert(key.clone(), ChangeValue {
+        // A session or config value of `key` still takes precedence in this session.
+        self.apply_change(key.clone(), ChangeValue {
             value: value.clone(),
             level: ScopeLevel::Global,
         });
@@ -84,7 +87,7 @@ impl Settings {
 
     fn apply_local_config(&self, k: &str, v: String) -> Result<()> {
         let (key, value) = DefaultSettings::convert_value(k.to_string(), v)?;
-        self.changes.insert(key, ChangeValue {
+        self.apply_change(key, ChangeValue {
             value,
             level: ScopeLevel::Local,
         });
@@ -114,39 +117,39 @@ impl Settings {
             let name = global_setting.name;
             let val = global_setting.value.as_string();
 
-            self.changes
-                .insert(name.clone(), match default_settings.settings.get(&name) {
-                    None => {
-                        // the settings may be deprecated
+            let change = match default_settings.settings.get(&name) {
+                None => {
+                    // the settings may be deprecated
+                    warn!(
+                        "[SETTINGS] Ignoring deprecated global setting: {} = {}",
+                        name, val
+                    );
+                    continue;
+                }
+                Some(default_setting_value) => {
+                    if DefaultSettings::check_setting_scope(&name, SettingScope::Global).is_err() {
+                        // the setting is session only, ignore the global setting
                         warn!(
-                            "[SETTINGS] Ignoring deprecated global setting: {} = {}",
+                            "[SETTINGS] Ignoring session-only setting at global scope: {} = {}",
                             name, val
                         );
                         continue;
                     }
-                    Some(default_setting_value) => {
-                        if DefaultSettings::check_setting_scope(&name, SettingScope::Global)
-                            .is_err()
-                        {
-                            // the setting is session only, ignore the global setting
-                            warn!(
-                                "[SETTINGS] Ignoring session-only setting at global scope: {} = {}",
-                                name, val
-                            );
-                            continue;
-                        }
-                        match &default_setting_value.value {
-                            UserSettingValue::UInt64(_) => ChangeValue {
-                                level: ScopeLevel::Global,
-                                value: UserSettingValue::UInt64(val.parse::<u64>()?),
-                            },
-                            UserSettingValue::String(_) => ChangeValue {
-                                level: ScopeLevel::Global,
-                                value: UserSettingValue::String(val),
-                            },
-                        }
+                    match &default_setting_value.value {
+                        UserSettingValue::UInt64(_) => ChangeValue {
+                            level: ScopeLevel::Global,
+                            value: UserSettingValue::UInt64(val.parse::<u64>()?),
+                        },
+                        UserSettingValue::String(_) => ChangeValue {
+                            level: ScopeLevel::Global,
+                            value: UserSettingValue::String(val),
+                        },
                     }
-                });
+                }
+            };
+
+            // Session and config values take precedence over the global value.
+            self.apply_change(name, change);
         }
 
         Ok(())

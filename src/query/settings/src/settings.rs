@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 
 use chrono_tz::Tz;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -43,6 +44,30 @@ pub enum ScopeLevel {
     Local,
     Global,
     Session,
+}
+
+impl ScopeLevel {
+    /// A change of `key` only replaces an existing one of the same or a lower priority:
+    /// session > config (`Local`) > global > default, except for the keys where
+    /// `config_overrides_global` is false.
+    ///
+    /// Query level settings are session level changes on the query's own `Settings`,
+    /// which `QueryContext::get_settings` puts in front of the session's changes.
+    fn priority(&self, key: &str) -> u8 {
+        match self {
+            ScopeLevel::Default => 0,
+            ScopeLevel::Local if !config_overrides_global(key) => 1,
+            ScopeLevel::Global => 2,
+            ScopeLevel::Local => 3,
+            ScopeLevel::Session => 4,
+        }
+    }
+}
+
+/// Whether a config value of `key` takes precedence over the tenant's global value.
+/// The tenant's `enterprise_license` replaces the license in the config file.
+fn config_overrides_global(key: &str) -> bool {
+    key != "enterprise_license"
 }
 
 impl Debug for ScopeLevel {
@@ -201,8 +226,34 @@ impl Settings {
         Ok(val)
     }
 
+    /// Removes the session level value of `k`. Config and global values are kept;
+    /// call `load_changes` to restore the ones the session value had replaced.
     pub fn unset_setting(&self, k: &str) {
-        self.changes.remove(k);
+        self.changes
+            .remove_if(k, |_, v| v.level == ScopeLevel::Session);
+    }
+
+    /// Records `change` unless `key` already has a value of a higher priority, see
+    /// `ScopeLevel::priority`. A global value does not shadow a `[query.settings]` config value.
+    pub(crate) fn apply_change(&self, key: String, change: ChangeValue) {
+        if change.level == ScopeLevel::Global
+            && config_overrides_global(&key)
+            && self.configs.contains_key(&key)
+        {
+            return;
+        }
+
+        match self.changes.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let key = entry.key();
+                if entry.get().level.priority(key) <= change.level.priority(key) {
+                    entry.insert(change);
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(change);
+            }
+        }
     }
 
     pub fn set_batch_settings(
@@ -414,6 +465,126 @@ mod tests {
             DefaultSettings::try_get_u64("spill_writer_memory_pool_size_mb")?,
             20
         );
+        Ok(())
+    }
+
+    fn settings_with_configs(configs: HashMap<String, UserSettingValue>) -> Settings {
+        Settings {
+            tenant: Tenant::new_literal("test_tenant"),
+            changes: Arc::new(DashMap::new()),
+            configs,
+            query_level_change: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn change(level: ScopeLevel, value: u64) -> ChangeValue {
+        ChangeValue {
+            level,
+            value: UserSettingValue::UInt64(value),
+        }
+    }
+
+    #[test]
+    fn test_setting_priority_session_config_global() -> Result<()> {
+        let key = "max_threads";
+        let settings = settings_with_configs(HashMap::new());
+
+        settings.apply_change(key.to_string(), change(ScopeLevel::Global, 2));
+        assert_eq!(settings.get_max_threads()?, 2);
+
+        // config > global, regardless of the order they are applied.
+        settings.apply_change(key.to_string(), change(ScopeLevel::Local, 3));
+        assert_eq!(settings.get_max_threads()?, 3);
+        settings.apply_change(key.to_string(), change(ScopeLevel::Global, 4));
+        assert_eq!(settings.get_max_threads()?, 3);
+
+        // session > config.
+        settings.set_setting(key.to_string(), "5".to_string())?;
+        assert_eq!(settings.get_max_threads()?, 5);
+        settings.apply_change(key.to_string(), change(ScopeLevel::Local, 6));
+        settings.apply_change(key.to_string(), change(ScopeLevel::Global, 7));
+        assert_eq!(settings.get_max_threads()?, 5);
+
+        // A newer session value replaces the old one.
+        settings.set_setting(key.to_string(), "8".to_string())?;
+        assert_eq!(settings.get_max_threads()?, 8);
+
+        // Unset only removes the session value; reloading restores the config value.
+        settings.unset_setting(key);
+        assert_eq!(
+            settings.get_max_threads()?,
+            DefaultSettings::try_get_u64(key)?
+        );
+        settings.apply_change(key.to_string(), change(ScopeLevel::Local, 3));
+        settings.apply_change(key.to_string(), change(ScopeLevel::Global, 2));
+        assert_eq!(settings.get_max_threads()?, 3);
+
+        // Unset does not remove a config value.
+        settings.unset_setting(key);
+        assert_eq!(settings.get_max_threads()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_setting_priority_query_settings_config() -> Result<()> {
+        let key = "max_threads";
+        let configs = HashMap::from([(key.to_string(), UserSettingValue::UInt64(3))]);
+        let settings = settings_with_configs(configs);
+        assert_eq!(settings.get_max_threads()?, 3);
+
+        // A `[query.settings]` config value shadows the global value.
+        settings.apply_change(key.to_string(), change(ScopeLevel::Global, 2));
+        assert_eq!(settings.get_max_threads()?, 3);
+        assert!(!settings.changes.contains_key(key));
+        let item = settings.into_iter().find(|item| item.name == key).unwrap();
+        assert_eq!(item.level, ScopeLevel::Local);
+        assert_eq!(item.user_value, UserSettingValue::UInt64(3));
+
+        // The session value shadows the config value, unset restores it.
+        settings.set_setting(key.to_string(), "5".to_string())?;
+        assert_eq!(settings.get_max_threads()?, 5);
+        settings.unset_setting(key);
+        assert_eq!(settings.get_max_threads()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_unset_setting_keeps_global_value() -> Result<()> {
+        let key = "max_threads";
+        let settings = settings_with_configs(HashMap::new());
+        settings.apply_change(key.to_string(), change(ScopeLevel::Global, 2));
+
+        // No session value to remove.
+        settings.unset_setting(key);
+        assert_eq!(settings.get_max_threads()?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_global_license_overrides_config_license() -> Result<()> {
+        let key = "enterprise_license";
+        let license = |level, value: &str| ChangeValue {
+            level,
+            value: UserSettingValue::String(value.to_string()),
+        };
+        let effective = |settings: &Settings| -> Result<String> {
+            Ok(settings.changes.get(key).unwrap().value.as_string())
+        };
+
+        let settings = settings_with_configs(HashMap::new());
+        settings.apply_change(key.to_string(), license(ScopeLevel::Local, "config"));
+        settings.apply_change(key.to_string(), license(ScopeLevel::Global, "global"));
+        assert_eq!(effective(&settings)?, "global");
+        settings.apply_change(key.to_string(), license(ScopeLevel::Local, "config"));
+        assert_eq!(effective(&settings)?, "global");
+
+        let configs = HashMap::from([(
+            key.to_string(),
+            UserSettingValue::String("config".to_string()),
+        )]);
+        let settings = settings_with_configs(configs);
+        settings.apply_change(key.to_string(), license(ScopeLevel::Global, "global"));
+        assert_eq!(effective(&settings)?, "global");
         Ok(())
     }
 }

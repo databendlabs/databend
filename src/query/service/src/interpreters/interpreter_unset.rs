@@ -12,16 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_ast::ast::SetType;
-use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_settings::DefaultSettings;
 use databend_common_settings::SettingScope;
 use databend_common_sql::plans::UnsetPlan;
-use databend_common_users::UserApiProvider;
 
 use crate::interpreters::Interpreter;
 use crate::pipelines::PipelineBuildResult;
@@ -29,7 +28,6 @@ use crate::sessions::QueryAffect;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
-use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextVariables;
 
 pub struct UnSetInterpreter {
@@ -50,7 +48,7 @@ impl UnSetInterpreter {
         let settings = self.ctx.get_session_settings();
         let session_level = self.unset.unset_type == SetType::SettingsSession;
         if session_level {
-            // A session must not remove the tenant's override and expose a different config default.
+            // Like SET, a session cannot change a global-only setting.
             for var in plan.vars.iter() {
                 let key = var.to_ascii_lowercase();
                 // Unknown settings only get a warning below.
@@ -59,87 +57,48 @@ impl UnSetInterpreter {
                 }
             }
         }
+        let mut unset_keys = Vec::with_capacity(plan.vars.len());
+        for var in plan.vars {
+            let key = var.to_lowercase();
+            // To be compatible with some drivers
+            if matches!(key.as_str(), "sql_mode" | "autocommit") {
+                continue;
+            }
+
+            // Drop the global value before checking the name, so that the global
+            // values of deprecated settings can still be removed.
+            if !session_level {
+                settings.try_drop_global_setting(&key).await?;
+            }
+
+            if !settings.has_setting(&key)? {
+                self.ctx.push_warning(format!("Unknown setting: '{}'", key));
+                continue;
+            }
+
+            if session_level {
+                settings.unset_setting(&key);
+            }
+            unset_keys.push((var, key));
+        }
+
+        // The removed value may have replaced a config or global value, reload them.
+        // Values of a higher priority (session > config > global) are kept.
         settings.load_changes().await?;
 
-        // Fetch global settings asynchronously if necessary
-        let global_settings = if !session_level {
-            UserApiProvider::instance()
-                .setting_api(&self.ctx.get_tenant())
-                .get_settings()
-                .await?
-        } else {
-            Vec::new()
-        };
-
-        for var in plan.vars {
-            let (ok, value) = match var.to_lowercase().as_str() {
-                // To be compatible with some drivers
-                "sql_mode" | "autocommit" => (false, String::from("")),
-                setting_key => {
-                    // TODO(liyz): why drop the global setting without checking the variable is global or not?
-                    if !session_level {
-                        settings.try_drop_global_setting(setting_key).await?;
-                    }
-
-                    let default_val = match setting_key {
-                        "max_memory_usage" => {
-                            let conf = GlobalConfig::instance();
-                            if conf.query.common.max_server_memory_usage == 0 {
-                                settings
-                                    .get_default_value(setting_key)?
-                                    .map(|v| v.to_string())
-                            } else {
-                                Some(conf.query.common.max_server_memory_usage.to_string())
-                            }
-                        }
-                        "max_threads" => {
-                            let conf = GlobalConfig::instance();
-                            if conf.query.common.num_cpus == 0 {
-                                settings
-                                    .get_default_value(setting_key)?
-                                    .map(|v| v.to_string())
-                            } else {
-                                Some(conf.query.common.num_cpus.to_string())
-                            }
-                        }
-                        _ => settings
-                            .get_default_value(setting_key)?
-                            .map(|v| v.to_string()),
-                    };
-                    match default_val {
-                        Some(val) => {
-                            let final_val = if global_settings.is_empty() {
-                                self.ctx.get_session_settings().unset_setting(&var);
-                                val
-                            } else {
-                                global_settings
-                                    .iter()
-                                    .find(|setting| setting.name.to_lowercase() == setting_key)
-                                    .map_or(
-                                        {
-                                            self.ctx.get_session_settings().unset_setting(&var);
-                                            val
-                                        },
-                                        |setting| setting.value.to_string(),
-                                    )
-                            };
-                            (true, final_val)
-                        }
-                        None => {
-                            self.ctx
-                                .push_warning(format!("Unknown setting: '{}'", setting_key));
-                            (false, String::from(""))
-                        }
-                    }
-                }
-            };
-            if ok {
-                // set effect, this can be considered to be removed in the future.
-                keys.push(var);
-                values.push(value);
-                is_globals.push(false);
-            }
+        // Report the values now in effect. Write-only settings are not listed and report "".
+        let mut effective_values = settings
+            .as_ref()
+            .into_iter()
+            .filter(|item| unset_keys.iter().any(|(_, key)| key == &item.name))
+            .map(|item| (item.name, item.user_value.to_string()))
+            .collect::<HashMap<_, _>>();
+        for (var, key) in unset_keys {
+            values.push(effective_values.remove(&key).unwrap_or_default());
+            keys.push(var);
+            is_globals.push(false);
         }
+
         self.ctx.set_affect(QueryAffect::ChangeSettings {
             keys,
             values,
