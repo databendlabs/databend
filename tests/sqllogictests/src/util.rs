@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use glob::glob;
 use serde::Deserialize;
@@ -242,14 +244,28 @@ pub enum ColumnType {
     Any,
 }
 
+/// Accept any char in `query <types>` as `Any`.
+///
+/// Set by `--skip_column_type_check`: compat tests run test files from old releases, which use
+/// chars outside `BTIR?` (such as `F`, `S`, `A`) and would otherwise fail to parse.
+static LENIENT_COLUMN_TYPES: AtomicBool = AtomicBool::new(false);
+
+pub fn set_lenient_column_types(lenient: bool) {
+    LENIENT_COLUMN_TYPES.store(lenient, Ordering::Relaxed);
+}
+
 impl sqllogictest::ColumnType for ColumnType {
+    /// `B`, `T`, `I`, `R` declare a type and `?` opts the column out of the check. Any other
+    /// char is a parse error, unless lenient column types are enabled.
     fn from_char(value: char) -> Option<Self> {
         match value {
             'B' => Some(Self::Bool),
             'T' => Some(Self::Text),
             'I' => Some(Self::Integer),
             'R' => Some(Self::FloatingPoint),
-            _ => Some(Self::Any),
+            '?' => Some(Self::Any),
+            _ if LENIENT_COLUMN_TYPES.load(Ordering::Relaxed) => Some(Self::Any),
+            _ => None,
         }
     }
 
@@ -488,6 +504,25 @@ mod tests {
         assert!(!column_type_validator(&vec![Bool], &vec![Integer]));
         assert!(!column_type_validator(&vec![Integer, Text], &vec![Integer]));
         assert!(!column_type_validator(&vec![Integer], &vec![]));
+    }
+
+    #[test]
+    fn column_type_from_char() {
+        use sqllogictest::ColumnType as _;
+
+        assert_eq!(ColumnType::from_char('B'), Some(ColumnType::Bool));
+        assert_eq!(ColumnType::from_char('T'), Some(ColumnType::Text));
+        assert_eq!(ColumnType::from_char('I'), Some(ColumnType::Integer));
+        assert_eq!(ColumnType::from_char('R'), Some(ColumnType::FloatingPoint));
+        assert_eq!(ColumnType::from_char('?'), Some(ColumnType::Any));
+        for ch in ['F', 'S', 'A'] {
+            assert_eq!(ColumnType::from_char(ch), None, "{ch}");
+        }
+
+        set_lenient_column_types(true);
+        let lenient = ['F', 'S', 'A'].map(ColumnType::from_char);
+        set_lenient_column_types(false);
+        assert_eq!(lenient, [Some(ColumnType::Any); 3]);
     }
 
     struct FixedTypeDB(Vec<ColumnType>);

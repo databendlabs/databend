@@ -44,6 +44,7 @@ use crate::settings_matrix::collect_settings_passes;
 use crate::util::ColumnType;
 use crate::util::collect_test_files;
 use crate::util::column_type_validator;
+use crate::util::set_lenient_column_types;
 
 mod arg;
 mod client;
@@ -95,6 +96,7 @@ pub async fn main() -> Result<()> {
         std::env::args().skip(1).collect::<Vec<String>>().join(" ")
     );
     let args = SqlLogicTestArgs::parse();
+    set_lenient_column_types(args.skip_column_type_check);
     let handlers = match &args.handlers {
         Some(handlers) => handlers
             .iter()
