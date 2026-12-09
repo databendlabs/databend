@@ -276,7 +276,13 @@ enum ObjectId {
 }
 
 // table functions that need `Super` privilege
-const SYSTEM_TABLE_FUNCTIONS: [&str; 3] = ["fuse_amend", "set_cache_capacity", "send_notification"];
+const SYSTEM_TABLE_FUNCTIONS: [&str; 5] = [
+    "fuse_amend",
+    "set_cache_capacity",
+    "send_notification",
+    "fuse_vacuum_drop_aggregating_index",
+    "fuse_vacuum_drop_inverted_index",
+];
 
 pub(crate) async fn validate_stage_write_access(
     ctx: Arc<QueryContext>,
@@ -672,6 +678,25 @@ impl PrivilegeAccess {
         Ok(())
     }
 
+    /// Whether the table this query resolved under the name is a temporary table.
+    ///
+    /// The queries of a session share its temporary tables, so the session may hold one under
+    /// the name of the permanent table this query resolved. Only the resolved table decides the
+    /// exemption, and resolving it here keeps the name on that table for the rest of the query.
+    async fn is_resolved_temp_table(
+        &self,
+        catalog_name: &str,
+        db_name: &str,
+        table_name: &str,
+    ) -> bool {
+        self.ctx.is_temp_table(catalog_name, db_name, table_name)
+            && self
+                .ctx
+                .get_table(catalog_name, db_name, table_name)
+                .await
+                .is_ok_and(|table| table.is_temp())
+    }
+
     async fn validate_table_access(
         &self,
         catalog_name: &str,
@@ -691,7 +716,10 @@ impl PrivilegeAccess {
 
         self.access_system_history(Some(catalog_name), Some(db_name), None, privilege)?;
 
-        if self.ctx.is_temp_table(catalog_name, db_name, table_name) {
+        if self
+            .is_resolved_temp_table(catalog_name, db_name, table_name)
+            .await
+        {
             return Ok(());
         }
 
@@ -819,7 +847,9 @@ impl PrivilegeAccess {
         // Table functions are bound in `system`; a regular table with the same name is not one.
         if catalog_name != CATALOG_DEFAULT
             || matches!(db_name, "system" | "information_schema")
-            || self.ctx.is_temp_table(catalog_name, db_name, table_name)
+            || self
+                .is_resolved_temp_table(catalog_name, db_name, table_name)
+                .await
         {
             self.validate_table_access(
                 catalog_name,
@@ -1137,7 +1167,10 @@ impl PrivilegeAccess {
         db_name: &str,
         table_name: &str,
     ) -> Result<()> {
-        if self.ctx.is_temp_table(catalog_name, db_name, table_name) {
+        if self
+            .is_resolved_temp_table(catalog_name, db_name, table_name)
+            .await
+        {
             return Ok(());
         }
 
@@ -2071,7 +2104,7 @@ impl AccessChecker for PrivilegeAccess {
                     }
                     Some(RewriteKind::ShowColumns(catalog_name, database, table)) => {
                         let session = self.ctx.get_current_session();
-                        if !self.ctx.is_temp_table(catalog_name, database, table)
+                        if !self.is_resolved_temp_table(catalog_name, database, table).await
                             && !self.has_ownership(&session, &GrantObject::Table(catalog_name.clone(), database.clone(), table.clone()), false, false).await?
                             && !self.has_ownership(&session, &GrantObject::Database(catalog_name.clone(), database.clone()), false, false).await?
                         {
@@ -2438,7 +2471,7 @@ impl AccessChecker for PrivilegeAccess {
                 self.validate_db_access(&plan.catalog, &plan.database, UserPrivilegeType::Drop, false).await?;
             }
             Plan::RenameTable(plan) => {
-                if self.ctx.is_temp_table(&plan.catalog, &plan.database, &plan.table) {
+                if self.is_resolved_temp_table(&plan.catalog, &plan.database, &plan.table).await {
                     return Ok(());
                 }
                 // You must have ALTER and DROP privileges for the original table,

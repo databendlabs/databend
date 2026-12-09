@@ -14,6 +14,7 @@
 
 use databend_common_ast::Range;
 use databend_common_ast::Span;
+use databend_common_exception::Result;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
 use databend_common_expression::Expr;
@@ -92,6 +93,15 @@ fn number_constant(scalar: Scalar, ty: NumberDataType) -> Expr {
     })
 }
 
+/// What a check returns: the expression, or the code, message and span of the error. The
+/// backtrace of an error is left out, as it differs with the call path under `RUST_BACKTRACE`.
+fn check_outcome(result: Result<Expr>) -> std::result::Result<String, (u16, String, Span)> {
+    match result {
+        Ok(expr) => Ok(format!("{expr:?}")),
+        Err(error) => Err((error.code(), error.message(), error.span())),
+    }
+}
+
 /// `function` checks the call as `check_function` does: the overload, the casts and the
 /// errors alike.
 fn assert_as_check_function(function: &LocalFunction, args: Vec<Expr>) {
@@ -109,8 +119,8 @@ fn assert_checks_as_check_function(function: &LocalFunction, params: &[Scalar], 
         };
         let checked = check_function(span, name, params, args.clone(), &BUILTIN_FUNCTIONS);
         assert_eq!(
-            format!("{local:?}"),
-            format!("{checked:?}"),
+            check_outcome(local),
+            check_outcome(checked),
             "{name}({params:?}){types:?} at {span:?}"
         );
     }

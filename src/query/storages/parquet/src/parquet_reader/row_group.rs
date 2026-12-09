@@ -502,12 +502,10 @@ pub async fn cached_range_read(
     } else {
         CacheFill::Bypass
     };
-    // Paths of external files are relative to the operator root, so keys carry it. The units
-    // are the merged ranges, not column chunks: the same column read under another projection
-    // is another entry. Known limitation; caching per column chunk needs the reader to keep the
-    // chunk ranges through the merge.
-    let storage =
-        DiskCachedStorage::new(op.clone()).with_key_prefix(format!("{}_", op.info().root()));
+    // The units are the merged ranges, not column chunks: the same column read under another
+    // projection is another entry. Known limitation; caching per column chunk needs the reader
+    // to keep the chunk ranges through the merge.
+    let storage = DiskCachedStorage::new(op.clone());
     storage
         .read_ranges(
             CacheKind::of::<column::Data>(),
