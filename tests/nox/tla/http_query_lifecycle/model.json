@@ -48,6 +48,12 @@
       },
       "violation": "NoUnchangedResend"
     },
+    "regression_v3_first_poll_repeats_post_session": {
+      "constants": {
+        "SessionPolicy": "v3"
+      },
+      "violation": "NoUnchangedResend"
+    },
     "mutation_polls_replayable": {
       "constants": {
         "SessionPolicy": "pollsReplay"
@@ -56,7 +62,9 @@
     },
     "mutation_sticky_resend": {
       "constants": {
-        "SessionPolicy": "sticky"
+        "SessionPolicy": "sticky",
+        "MaxReq": 5,
+        "Rows": 0
       },
       "violation": "NoUnchangedResend"
     },
@@ -142,6 +150,7 @@
     "run-03 (first version of the fix, SessionPolicy=stopped): SessionHandoff holds, but every stopped reply resends an unchanged session (NoUnchangedResend). With a second query on the session, a later page of the earlier query overwrites the newer session; review of #21317 and tests/nox http_handler/test_concurrent_query.py, test_query_lifecycle.py[7,8] in CI.",
     "run-04 (SessionPolicy=replayOnly, resend only to pages up to the last session-carrying page): SessionHandoff violated. A retried request and its stale original both answer page 0; the retry's reply (Active) is read, then the query fails and the stale reply carries Fail, which the client never reads; the next page sees Fail as already sent. Fixed by SentSession::superseded; covered natively by execute_state.rs::tests::test_sent_session_after_a_second_reply_with_a_new_session.",
     "run-05 (second version a77e06afb0, SessionPolicy=v2, review of #21317 on 2026-12-07): NoUnchangedResend violated. An empty long-poll reply pointed to its own page, but was recorded as replayable, so every later poll of that page resent the session; and the resend after another reply stuck across polls. Covered natively by tests/it http_query_handlers.rs::test_polls_resend_a_changed_session_once (a script runs USE while page 0 is polled) and the execute_state.rs SentSession tests.",
-    "run-06 (fix): a reply is replayable only if it does not point to its own page again (Failed, or next_page_no != page); the resend after another reply, or after a change carried by a non-replayable reply, happens once; a retried POST always resends. mutation_polls_replayable, mutation_sticky_resend, mutation_no_resend_after_another_reply and mutation_no_retried_post_flag (MaxLoss=2) each fail. All invariants hold in the four normal cases and with MaxReq=5 (8,308,537 distinct states)."
+    "run-06 (fix): a reply is replayable only if it does not point to its own page again (Failed, or next_page_no != page); the resend after another reply, or after a change carried by a non-replayable reply, happens once; a retried POST always resends. mutation_polls_replayable, mutation_sticky_resend, mutation_no_resend_after_another_reply and mutation_no_retried_post_flag (MaxLoss=2) each fail. All invariants hold in the four normal cases and with MaxReq=5 (8,308,537 distinct states).",
+    "run-07 (third version 552478eeaa, SessionPolicy=v3, review of #21317 on 2026-12-09): NoUnchangedResend (tightened for the first reply) violated. The empty POST reply of a slow query armed the one-time resend, so the first poll repeated the POST's session and undid a USE or BEGIN the client ran meanwhile with it. A lost POST reply is retried as a POST, which get_retried_start_response already covers, so the first reply no longer arms it. Covered natively by tests/it http_query_handlers.rs::test_poll_does_not_undo_a_later_session_change, which fails on 552478eeaa. With the fix all invariants hold in the four normal cases and with MaxReq=5 (8,089,462 distinct states)."
   ]
 }

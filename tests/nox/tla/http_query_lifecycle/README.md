@@ -8,9 +8,9 @@ One HTTP query from `POST /v1/query` to `/final`: the worker that plans and runs
 | | |
 |---|---|
 | Bound source | databend `017e552fc2ff3879349ac953cb12c517f85d4bce` (`main`) plus the fix in `execute_state.rs` and `http_query.rs` on branch `fix/http-query-lifecycle-queue-timeout`; client: bendsql `b81f5c4d9ef7532b4ed9830e871a35a76f147606` `core/src/client.rs` |
-| Consistency review | 2026-12-09: session deduplication remodeled after the second review; `SessionPolicy=dedupe` and `BailIfStopped=false` reproduce the code before the fix, `stopped` and `v2` the first two versions of the fix |
+| Consistency review | 2026-12-09: session deduplication remodeled after the third review; `SessionPolicy=dedupe` and `BailIfStopped=false` reproduce the code before the fix, `stopped`, `v2` and `v3` the earlier versions of the fix |
 | Generated with | evot `tla-model` skill; TLC SHA-256 `e20447644bfabd29d6bd0fc2c0eb1473fb301c1a0e4dfe1961938ce5a191edbf` (build `master__309e489`); also passes with the repository's pinned TLC 1.7.4 |
-| Last TLC run | 2026-12-09: 18/18 checks (repository runner, TLC 1.7.4) |
+| Last TLC run | 2026-12-09: 19/19 checks (repository runner, TLC 1.7.4) |
 
 ## Modeled logic
 - Worker: `execute_state.rs::ExecuteState::try_start_query`, `pull_and_send`, `Executor::stop`, `Executor::start_to_running`
@@ -23,7 +23,7 @@ One HTTP query from `POST /v1/query` to `/final`: the worker that plans and runs
 - `TxnHandoff`: after that reply, a transaction is saved for the next statement iff the client holds `Active`.
 - `NoExecAfterStartingKill`: a query closed while `Starting` never takes effect.
 - `NoStateUri`: a page reply never points to the `/state` URI (code fact).
-- `NoUnchangedResend`: between two changes of the session, at most two replies the client reads carry an unchanged session it already holds, unless the request is a retry. Resending on every poll or every page would overwrite the session of a query the client ran meanwhile (#18162).
+- `NoUnchangedResend`: between two changes of the session, at most two replies the client reads carry an unchanged session it already holds, unless the request is a retry; after the first reply, none until another session is sent or a retry is answered. Resending on every poll or page, or repeating the POST's session on its first poll, would overwrite the session of a query the client ran meanwhile (#18162).
 
 Bounds and abstractions are in `model.json` `scope`, the action-to-code map in `source_map`, and the counterexamples found on the code before the fix in `audit`.
 

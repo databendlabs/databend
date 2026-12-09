@@ -23,7 +23,7 @@ Init ==
              aborting |-> FALSE, abortNotified |-> FALSE,
              killedInStarting |-> FALSE]
     /\ txn = [srv |-> InitTxn, lastConf |-> "none", sentPage |-> NoPage,
-              replied |-> NoPage, superseded |-> FALSE, unneeded |-> 0,
+              replied |-> NoPage, superseded |-> FALSE, unneeded |-> 0, firstOnly |-> FALSE,
               saved |-> FALSE, savedBy |-> "none"]
     /\ ch = [produced |-> 0, taken |-> 0, sendStopped |-> FALSE,
              recvClosed |-> FALSE]
@@ -215,6 +215,8 @@ HandlerState(i) ==
 \* - "stopped" (first version of the fix): also send it on every stopped reply.
 \* - "v2" (second version): every reply is replayable, no retried-POST flag,
 \*   and the resend after another reply sticks until a new page.
+\* - "v3" (third version): like "replay", but the first reply (to the POST)
+\*   also arms the one-time resend when it points to page 0 again.
 \* - Mutations of "replay": "pollsReplay" (every reply replayable), "sticky"
 \*   (resend sticks), "noRetriedPost", "noSupersede".
 Max(a, b) == IF a > b THEN a ELSE b
@@ -228,6 +230,7 @@ HandlerSession(i) ==
                       ELSE h.st = "Failed" \/ h.next # h.page
         retried == h.kind = "postRetry" /\ P \notin {"v2", "noRetriedPost"}
         replay == retried \/ (txn.sentPage # NoPage /\ h.page <= txn.sentPage)
+        first == txn.replied = NoPage
         answered == txn.replied # NoPage /\ h.page <= txn.replied
         superseded == txn.superseded /\ P # "noSupersede"
         send == CASE P = "dedupe" -> changed
@@ -245,11 +248,14 @@ HandlerSession(i) ==
                                          THEN \/ answered /\ (changed \/ (sticky /\ @))
                                               \/ changed /\ ~replayable
                                                  /\ P \notin {"v2", "pollsReplay"}
+                                                 /\ (~first \/ P = "v3")
                                          ELSE @,
                           !.unneeded = CASE send /\ changed -> 0
                                          [] unneeded -> Min(@ + 1, 3)
-                                         [] OTHER -> @]
-        stale == unneeded /\ txn.unneeded >= 2
+                                         [] OTHER -> @,
+                          !.firstOnly = IF first THEN send /\ changed
+                                        ELSE @ /\ ~send /\ ~h.retry]
+        stale == unneeded /\ (txn.unneeded >= 2 \/ txn.firstOnly)
     IN
     /\ h.pc = "sess"
     /\ txn' = IF PageSavesTxn THEN SaveTxn(t1, ex.st, "page") ELSE t1
@@ -327,7 +333,7 @@ TypeOK ==
     /\ txn \in [srv : TxnStates, lastConf : TxnStates \cup {"none"},
                 sentPage : {NoPage} \cup 0..Rows + 1,
                 replied : {NoPage} \cup 0..Rows + 1, superseded : BOOLEAN,
-                unneeded : 0..3,
+                unneeded : 0..3, firstOnly : BOOLEAN,
                 saved : BOOLEAN, savedBy : {"none", "stop", "page"}]
     /\ ch \in [produced : 0..Rows, taken : 0..Rows, sendStopped : BOOLEAN,
                recvClosed : BOOLEAN]
@@ -354,7 +360,11 @@ NoStateUri == cli.pc # "stateUri"
 \* is a retry. The server cannot tell a lost reply from a delivered one: one
 \* resend follows a change, and a retried request whose stale original
 \* finishes the page while the client still polls it can add one more.
-\* Resending on every poll or page, as a reply-independent rule would, fails. Otherwise a page of this query
+\* Resending on every poll or page, as a reply-independent rule would, fails.
+\* Stricter after the first reply: until another session is sent or a retry
+\* is answered, no reply may resend the POST's session. A lost POST reply is
+\* retried as a POST, so a poll that repeated it would only undo what the
+\* client changed with that session meanwhile. Otherwise a page of this query
 \* fetched after the client ran another query on the session, or a poll after
 \* a USE in a script, would overwrite that query's session (#18162; tests/nox
 \* http_handler/test_concurrent_query.py).

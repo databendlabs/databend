@@ -2276,16 +2276,12 @@ async fn test_polls_resend_a_changed_session_once() -> anyhow::Result<()> {
     }
     assert_eq!(reply.state, ExecuteStateKind::Succeeded, "{reply:?}");
 
-    // The first poll may be the retry of a lost POST reply, so it may repeat `default`, once.
+    // Polls before the change carry no session: a lost POST reply is retried as a POST.
     let first = polls
         .iter()
-        .position(|database| database.as_deref() == Some("db_polled_use"))
+        .position(Option::is_some)
         .expect("a poll after the USE carries the new database");
-    assert!(
-        polls[..first].iter().flatten().count() <= 1
-            && polls[..first].iter().flatten().all(|db| db == "default"),
-        "{polls:?}"
-    );
+    assert_eq!(polls[first].as_deref(), Some("db_polled_use"), "{polls:?}");
     // The first reply after the change carries it, and the next one once more, as the client
     // may have lost the first. Later polls carry none.
     assert!(polls.len() > first + 2, "too few polls to check: {polls:?}");
@@ -2295,6 +2291,41 @@ async fn test_polls_resend_a_changed_session_once() -> anyhow::Result<()> {
         "{polls:?}"
     );
     assert!(polls[first + 2..].iter().all(Option::is_none), "{polls:?}");
+    Ok(())
+}
+
+/// A poll of a slow query does not repeat the session of its POST reply, which would undo a
+/// `USE` that the client ran meanwhile with that session (#18162).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_poll_does_not_undo_a_later_session_change() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("CREATE DATABASE db_after_slow_post")
+        .await?;
+
+    let ep = create_endpoint()?;
+    let slow = "EXECUTE IMMEDIATE $$ BEGIN SELECT sleep(1); SELECT sleep(1); \
+        SELECT sleep(1); RETURN 1; END; $$";
+    let json = serde_json::json!({"sql": slow, "pagination": {"wait_time_secs": 1}});
+    let (status, q1) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
+    assert_eq!(status, StatusCode::OK, "{q1:?}");
+    assert_eq!(q1.state, ExecuteStateKind::Running, "{q1:?}");
+    assert!(q1.data.is_empty(), "{q1:?}");
+    let session = q1
+        .session
+        .clone()
+        .expect("the POST reply carries the session");
+
+    // Another query on the same client session.
+    let json = serde_json::json!({"sql": "USE db_after_slow_post", "session": session});
+    let (status, q2) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
+    assert_eq!(status, StatusCode::OK, "{q2:?}");
+    assert_eq!(q2.state, ExecuteStateKind::Succeeded, "{q2:?}");
+
+    let next_uri = q1.next_uri.clone().expect("a running query has a next uri");
+    let (status, poll) = get_uri_checked(&ep, &next_uri).await?;
+    assert_eq!(status, StatusCode::OK, "{poll:?}");
+    assert!(poll.session.is_none(), "{poll:?}");
     Ok(())
 }
 

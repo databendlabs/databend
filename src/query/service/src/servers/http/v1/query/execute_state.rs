@@ -183,7 +183,8 @@ pub(super) struct SentSession {
     /// The highest page number with a reply.
     replied: Option<usize>,
     /// A reply carried a new session that a retry of it may not get: the page had another reply,
-    /// or the reply points to its own page again. The client may hold another one.
+    /// or a reply after the first one points to its own page again. The client may hold another
+    /// one.
     superseded: bool,
 }
 
@@ -209,8 +210,9 @@ impl SentSession {
     ///   such as a retried last page. Polls of a page whose reply pointed to it again are not
     ///   retries.
     /// - The next request after a reply carried a new session that a retry of it may not get:
-    ///   the page had another reply (a retried request and its original, or two polls), or the
-    ///   reply points to its own page again. Only once, so that polls do not repeat it.
+    ///   the page had another reply (a retried request and its original, or two polls), or a
+    ///   reply after the first one points to its own page again. Only once, so that polls do not
+    ///   repeat it. The first reply is the one to the POST, which the client retries as a POST.
     pub(super) fn reply(
         &mut self,
         reply: SessionReply,
@@ -218,13 +220,14 @@ impl SentSession {
     ) -> Option<HttpSessionConf> {
         let page_no = reply.page_no;
         let replay = reply.retried || self.page.is_some_and(|sent| page_no <= sent);
+        let first = self.replied.is_none();
         let answered = self.replied.is_some_and(|replied| page_no <= replied);
         let changed = self.conf.as_ref() != Some(&session);
         self.replied = self.replied.max(Some(page_no));
         if !replay && !changed && !self.superseded {
             return None;
         }
-        self.superseded = changed && (answered || !reply.replayable);
+        self.superseded = changed && (answered || (!reply.replayable && !first));
         self.conf = Some(session.clone());
         if reply.replayable {
             self.page = self.page.max(Some(page_no));
@@ -847,10 +850,10 @@ mod tests {
         let auto = session(TxnState::AutoCommit);
         let mut sent = SentSession::default();
 
-        // A query with no rows yet: the POST and the polls of page 0 return empty pages. The
-        // first poll may be the retry of a lost POST reply, so it resends once.
+        // A query with no rows yet: the POST and the polls of page 0 return empty pages. A lost
+        // POST reply is retried as a POST, so the polls do not repeat it.
         assert_eq!(sent.reply(poll(0), auto.clone()), Some(auto.clone()));
-        assert_eq!(sent.reply(poll(0), auto.clone()), Some(auto.clone()));
+        assert_eq!(sent.reply(poll(0), auto.clone()), None);
         assert_eq!(sent.reply(poll(0), auto.clone()), None);
         assert_eq!(sent.reply(poll(0), auto.clone()), None);
         // A retried POST replays the first reply.
@@ -872,7 +875,6 @@ mod tests {
         let mut sent = SentSession::default();
 
         // A script runs `USE db2` while the polls of page 0 return empty pages.
-        assert_eq!(sent.reply(poll(0), old_db.clone()), Some(old_db.clone()));
         assert_eq!(sent.reply(poll(0), old_db.clone()), Some(old_db.clone()));
         assert_eq!(sent.reply(poll(0), old_db.clone()), None);
         assert_eq!(sent.reply(poll(0), new_db.clone()), Some(new_db.clone()));
