@@ -80,7 +80,18 @@ pub(super) fn build_matched_pre_filter(
     let expr = if conds.len() == 1 {
         conds.pop().unwrap()
     } else {
-        check_function(None, "or_filters", &[], conds, bf)?
+        // Build variadic `if(c_0, true, c_1, true, ..., c_{n-1})` instead of `or_filters` so
+        // `SelectExprBuilder` keeps it as a `SelectExpr::Leaf` and `Selector`/`Evaluator::eval_if`
+        // short-circuits strictly left-to-right without `FilterPermutation` reordering across blocks.
+        let t = Expr::constant(Scalar::Boolean(true), Some(DataType::Boolean));
+        let last = conds.pop().unwrap();
+        let mut args = Vec::with_capacity(conds.len() * 2 + 1);
+        for c in conds {
+            args.push(c);
+            args.push(t.clone());
+        }
+        args.push(last);
+        check_function(None, "if", &[], args, bf)?
     };
     let c = std::borrow::Cow::Owned(expr);
     Ok(Some(ConstantFolder::fold(c, fctx, bf).0.as_remote_expr()))
@@ -162,13 +173,49 @@ mod tests {
             ScalarExpr::FunctionCall(f)
         };
         let c1 = fc("eq", vec![col(10, i64t.clone()), lit(0)]);
-        let c2 = fc("gt", vec![fc("div", vec![lit(10), col(10, i64t)]), lit(1)]);
+        let c2 = fc("gt", vec![
+            fc("div", vec![lit(10), col(10, i64t.clone())]),
+            lit(1),
+        ]);
         let pre = pf(&[ev(Some(c1), &[]), ev(Some(c2), &[])], &sc).unwrap();
         let blk = DataBlock::new_from_columns(vec![Int64Type::from_data(vec![0, 2, 10])]);
         let bf = &BUILTIN_FUNCTIONS;
         let eval = Evaluator::new(&blk, &fctx, bf);
         let exp = Value::Column(Column::Boolean(Bmp::from([true, true, false])));
         assert_eq!(eval.run(&pre.as_expr(bf)).unwrap(), exp);
+
+        // Multi-block short-circuit test via SelectExprBuilder: clause 2 parses invalid JSON on
+        // rows matched by clause 1; even across multiple blocks (where `or_filters` would swap
+        // branch order via `FilterPermutation`), variadic `if` must short-circuit strictly left-to-right.
+        let sc_json = DataSchema::new(vec![
+            DataField::new("10", i64t.clone()),
+            DataField::new("20", String),
+        ]);
+        let str_lit = |v: &str| {
+            let value = Scalar::String(v.to_string());
+            ScalarExpr::ConstantExpr(ConstantExpr { span: None, value })
+        };
+        let jc1 = fc("eq", vec![col(10, i64t.clone()), lit(1)]);
+        let parsed = fc("parse_json", vec![col(20, String)]);
+        let field_x = fc("get", vec![parsed, str_lit("x")]);
+        let cast_x = ScalarExpr::CastExpr(CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(field_x),
+            target_type: Box::new(Nullable(Box::new(i64t))),
+        });
+        let jc2 = fc("gt", vec![cast_x, lit(0)]);
+        let jpre = pf(&[ev(Some(jc1), &[]), ev(Some(jc2), &[])], &sc_json).unwrap();
+        let jexpr = jpre.as_expr(bf);
+        let mut filter_exec = filter::FilterExecutor::new(jexpr, fctx, 3, None, bf, true);
+        for _ in 0..8 {
+            let jblk = DataBlock::new_from_columns(vec![
+                Int64Type::from_data(vec![1, 2, 2]),
+                StringType::from_data(vec!["not-valid-json{", r#"{"x":5}"#, r#"{"x":-1}"#]),
+            ]);
+            let filtered = filter_exec.filter(jblk).unwrap();
+            assert_eq!(filtered.num_rows(), 2);
+        }
         let ce = Some(ComputedExpr::Stored("p".into()));
         let tf = |i| TableField::new(&format!("c{i}"), TableDataType::String);
         let fs = vec![tf(0), tf(1), tf(2), tf(3).with_computed_expr(ce)];

@@ -189,5 +189,18 @@ async fn test_non_equi_serial_subquery_and_right_outer_byte_budget() -> Result<(
     assert!(!h.contains("Exchange(Broadcast)") && h.contains("Exchange(Hash)"));
     let m = plan("SELECT p.k, b.v FROM pb p RIGHT OUTER JOIN bm b ON p.k = b.k").await?;
     assert!(m.contains("Exchange(Broadcast)"));
+
+    // Broadcast RIGHT OUTER / RIGHT ANTI with LIMIT must not push a local `Limit` below `Exchange(Merge)`.
+    let lim_right =
+        plan("SELECT p.k, b.v FROM pb p RIGHT OUTER JOIN bm b ON p.k = b.k LIMIT 2 OFFSET 1")
+            .await?;
+    assert!(lim_right.contains("Exchange(Broadcast)"));
+    assert!(
+        !lim_right.contains("Exchange(Merge)\n└── Limit"),
+        "unexpected local Limit below Exchange(Merge):\n{lim_right}"
+    );
+    let lim_anti = plan("SELECT b.k FROM pb p RIGHT ANTI JOIN bm b ON p.k = b.k LIMIT 2").await?;
+    assert!(lim_anti.contains("Exchange(Broadcast)"));
+    assert_eq!(lim_anti.matches("Limit").count(), 1);
     Ok(())
 }

@@ -175,12 +175,6 @@ impl PartitionTopN {
     /// Keeps the rows of `block` returned by `top_n_rows`, and returns
     /// `block` itself when it keeps all of them.
     fn truncate(&self, block: DataBlock) -> Result<DataBlock> {
-        if let Some(order_by) = self.row_number_top1_order_by() {
-            return match hash_top1_kept_indices(&block, &self.partition_indices, order_by) {
-                Some(kept) => block.take(kept.as_slice()),
-                None => Ok(block),
-            };
-        }
         let rows = self.top_n_rows(&block);
         if rows.len() == block.num_rows() {
             return Ok(block);

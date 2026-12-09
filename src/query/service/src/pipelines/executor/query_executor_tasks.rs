@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
@@ -31,6 +32,7 @@ use crate::pipelines::executor::executor_worker_context::CompletedAsyncTask;
 pub struct QueryExecutorTasksQueue {
     finished: Arc<AtomicBool>,
     finished_notify: Arc<WatchNotify>,
+    completed_async_tasks_size: AtomicUsize,
     workers_tasks: Mutex<ExecutorTasks>,
 }
 
@@ -39,8 +41,14 @@ impl QueryExecutorTasksQueue {
         Arc::new(QueryExecutorTasksQueue {
             finished: Arc::new(AtomicBool::new(false)),
             finished_notify: Arc::new(WatchNotify::new()),
+            completed_async_tasks_size: AtomicUsize::new(0),
             workers_tasks: Mutex::new(ExecutorTasks::create(workers_size)),
         })
+    }
+
+    #[inline]
+    pub fn has_completed_async_tasks(&self) -> bool {
+        self.completed_async_tasks_size.load(Ordering::Acquire) != 0
     }
 
     pub fn finish(&self, workers_condvar: Arc<WorkersCondvar>) {
@@ -72,8 +80,12 @@ impl QueryExecutorTasksQueue {
         let mut workers_tasks = self.workers_tasks.lock();
 
         if !workers_tasks.is_empty() {
-            let task = workers_tasks.pop_task(context.get_worker_id());
+            let task =
+                workers_tasks.pop_task(context.get_worker_id(), context.should_prefer_async());
+            self.completed_async_tasks_size
+                .store(workers_tasks.completed_async_tasks_size, Ordering::Release);
 
+            context.reset_sync_chain();
             context.set_task(task);
 
             let workers_condvar = context.get_workers_condvar();
@@ -140,6 +152,8 @@ impl QueryExecutorTasksQueue {
         while let Some(task) = tasks.pop_front() {
             workers_tasks.push_task(worker_id, task);
         }
+        self.completed_async_tasks_size
+            .store(workers_tasks.completed_async_tasks_size, Ordering::Release);
 
         if workers_tasks.workers_waiting_status.waiting_size() != 0 {
             let mut wake_worker_id = workers_tasks.best_worker_id(worker_id + 1);
@@ -165,7 +179,10 @@ impl QueryExecutorTasksQueue {
 
         let mut worker_id = task.worker_id % workers_tasks.workers_completed_async_tasks.len();
         workers_tasks.tasks_size += 1;
+        workers_tasks.completed_async_tasks_size += 1;
         workers_tasks.workers_completed_async_tasks[worker_id].push_back(task);
+        self.completed_async_tasks_size
+            .store(workers_tasks.completed_async_tasks_size, Ordering::Release);
 
         if workers_tasks.workers_waiting_status.waiting_size() != 0 {
             if workers_tasks.workers_waiting_status.is_waiting(worker_id) {
@@ -194,6 +211,7 @@ impl QueryExecutorTasksQueue {
 
 struct ExecutorTasks {
     tasks_size: usize,
+    completed_async_tasks_size: usize,
     workers_waiting_status: WorkersWaitingStatus,
     workers_sync_tasks: Vec<VecDeque<ProcessorWrapper>>,
     workers_completed_async_tasks: Vec<VecDeque<CompletedAsyncTask>>,
@@ -213,6 +231,7 @@ impl ExecutorTasks {
 
         ExecutorTasks {
             tasks_size: 0,
+            completed_async_tasks_size: 0,
             workers_sync_tasks,
             workers_completed_async_tasks,
             workers_waiting_status: WorkersWaitingStatus::create(workers_size),
@@ -224,15 +243,35 @@ impl ExecutorTasks {
     }
 
     #[inline]
-    fn pop_worker_task(&mut self, worker_id: usize) -> ExecutorTask {
-        if let Some(task) = self.workers_completed_async_tasks[worker_id].pop_front() {
-            return ExecutorTask::AsyncCompleted(task);
+    fn pop_any_async(&mut self, mut worker_id: usize) -> ExecutorTask {
+        let n = self.workers_completed_async_tasks.len();
+        for _ in 0..n {
+            if let Some(task) = self.workers_completed_async_tasks[worker_id].pop_front() {
+                self.tasks_size -= 1;
+                self.completed_async_tasks_size -= 1;
+                return ExecutorTask::AsyncCompleted(task);
+            }
+            worker_id += 1;
+            if worker_id >= n {
+                worker_id = 0;
+            }
         }
+        ExecutorTask::None
+    }
 
-        if let Some(processor) = self.workers_sync_tasks[worker_id].pop_front() {
-            return ExecutorTask::Sync(processor);
+    #[inline]
+    fn pop_any_sync(&mut self, mut worker_id: usize) -> ExecutorTask {
+        let n = self.workers_sync_tasks.len();
+        for _ in 0..n {
+            if let Some(processor) = self.workers_sync_tasks[worker_id].pop_front() {
+                self.tasks_size -= 1;
+                return ExecutorTask::Sync(processor);
+            }
+            worker_id += 1;
+            if worker_id >= n {
+                worker_id = 0;
+            }
         }
-
         ExecutorTask::None
     }
 
@@ -256,23 +295,34 @@ impl ExecutorTasks {
         worker_id
     }
 
-    pub fn pop_task(&mut self, mut worker_id: usize) -> ExecutorTask {
-        for _index in 0..self.workers_sync_tasks.len() {
-            match self.pop_worker_task(worker_id) {
-                ExecutorTask::None => {
-                    worker_id += 1;
-                    if worker_id >= self.workers_sync_tasks.len() {
-                        worker_id = 0;
-                    }
+    pub fn pop_task(&mut self, worker_id: usize, prefer_async: bool) -> ExecutorTask {
+        let task = if prefer_async && self.completed_async_tasks_size > 0 {
+            self.pop_any_async(worker_id)
+        } else {
+            match self.pop_any_sync(worker_id) {
+                ExecutorTask::None if self.completed_async_tasks_size > 0 => {
+                    self.pop_any_async(worker_id)
                 }
-                other => {
-                    self.tasks_size -= 1;
-                    return other;
-                }
+                other => other,
             }
-        }
-
-        ExecutorTask::None
+        };
+        debug_assert_eq!(
+            self.completed_async_tasks_size,
+            self.workers_completed_async_tasks
+                .iter()
+                .map(VecDeque::len)
+                .sum::<usize>()
+        );
+        debug_assert_eq!(
+            self.tasks_size,
+            self.completed_async_tasks_size
+                + self
+                    .workers_sync_tasks
+                    .iter()
+                    .map(VecDeque::len)
+                    .sum::<usize>()
+        );
+        task
     }
 
     pub fn push_task(&mut self, worker_id: usize, task: ExecutorTask) {
@@ -289,7 +339,94 @@ impl ExecutorTasks {
         match task {
             ExecutorTask::None => unreachable!(),
             ExecutorTask::Sync(processor) => sync_queue.push_back(processor),
-            ExecutorTask::AsyncCompleted(task) => completed_queue.push_back(task),
+            ExecutorTask::AsyncCompleted(task) => {
+                self.completed_async_tasks_size += 1;
+                completed_queue.push_back(task);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use databend_common_pipeline::core::Pipeline;
+    use databend_common_pipeline::sources::EmptySource;
+    use petgraph::prelude::NodeIndex;
+
+    use super::*;
+
+    fn dummy_graph_and_sync_task() -> (Arc<RunningGraph>, ProcessorWrapper) {
+        let mut pipeline = Pipeline::create();
+        pipeline.add_source(EmptySource::create, 1).unwrap();
+        let processor = pipeline.graph.node_weights().next().unwrap().proc.clone();
+        let graph = RunningGraph::create(pipeline, Arc::new("q".to_string()), vec![]).unwrap();
+        let wrapper = ProcessorWrapper {
+            processor,
+            graph: graph.clone(),
+            process_rows: 0,
+        };
+        (graph, wrapper)
+    }
+
+    #[test]
+    fn test_pop_task_steals_remote_completed_async_before_local_sync() {
+        let (graph, sync_proc) = dummy_graph_and_sync_task();
+        let mut tasks = ExecutorTasks::create(4);
+        tasks.push_task(0, ExecutorTask::Sync(sync_proc));
+        tasks.push_task(
+            3,
+            ExecutorTask::AsyncCompleted(CompletedAsyncTask::create(
+                NodeIndex::new(0),
+                3,
+                Ok(()),
+                graph,
+            )),
+        );
+
+        assert_eq!(tasks.tasks_size, 2);
+        assert_eq!(tasks.completed_async_tasks_size, 1);
+
+        // Worker 0 has a local sync task, but must steal worker 3's completed async task first.
+        assert!(matches!(
+            tasks.pop_task(0, true),
+            ExecutorTask::AsyncCompleted(t) if t.worker_id == 3
+        ));
+        assert_eq!(tasks.completed_async_tasks_size, 0);
+        assert_eq!(tasks.tasks_size, 1);
+
+        // Next pop falls back to worker 0's sync task.
+        assert!(matches!(tasks.pop_task(0, true), ExecutorTask::Sync(_)));
+        assert!(tasks.is_empty());
+    }
+
+    #[test]
+    fn test_pop_task_bounded_async_fairness_and_fallback() {
+        let (graph, sync_proc) = dummy_graph_and_sync_task();
+        let mut tasks = ExecutorTasks::create(4);
+        tasks.push_task(2, ExecutorTask::Sync(sync_proc));
+        tasks.push_task(
+            0,
+            ExecutorTask::AsyncCompleted(CompletedAsyncTask::create(
+                NodeIndex::new(0),
+                0,
+                Ok(()),
+                graph,
+            )),
+        );
+
+        // When async streak cap is hit (`prefer_async = false`), steal the sync task first.
+        assert!(matches!(tasks.pop_task(0, false), ExecutorTask::Sync(_)));
+        assert_eq!(tasks.tasks_size, 1);
+        assert_eq!(tasks.completed_async_tasks_size, 1);
+
+        // When no sync tasks remain, even `prefer_async = false` still drains async (no hang).
+        assert!(matches!(
+            tasks.pop_task(0, false),
+            ExecutorTask::AsyncCompleted(_)
+        ));
+        assert!(tasks.is_empty());
+        assert!(matches!(tasks.pop_task(0, true), ExecutorTask::None));
     }
 }

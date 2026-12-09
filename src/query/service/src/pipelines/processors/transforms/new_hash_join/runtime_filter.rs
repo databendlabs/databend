@@ -184,7 +184,8 @@ impl RuntimeFiltersDesc {
     pub fn should_defer_globalization_for_exact(&self) -> bool {
         let jd = &self.join_desc;
         let build_rows = self.build_rows.load(Ordering::Acquire);
-        self.broadcast_id.is_none()
+        self.bloom_threshold > 0
+            && self.broadcast_id.is_none()
             && self
                 .hybrid_state
                 .upgrade()
@@ -216,6 +217,7 @@ impl RuntimeFiltersDesc {
 
         let jd = &self.join_desc;
         let exacts = if hash_table_ready
+            && self.bloom_threshold > 0
             && self.broadcast_id.is_none()
             && self
                 .hybrid_state

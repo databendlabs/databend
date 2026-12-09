@@ -497,6 +497,20 @@ impl Join {
         }
     }
 
+    fn broadcast_probe_required_distribution(&self) -> Distribution {
+        // For distributed broadcast RIGHT / RIGHT ANTI / RIGHT SEMI joins, require a
+        // non-broadcast probe so replicated probes cannot duplicate matched rows N×.
+        // Keep `Any` for other join types to preserve existing optimizer scope & memo costs.
+        if matches!(
+            self.join_type,
+            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
+        ) {
+            Distribution::NonBroadcast
+        } else {
+            Distribution::Any
+        }
+    }
+
     fn broadcast_build_is_preferred(
         &self,
         ctx: &dyn TableContext,
@@ -719,7 +733,7 @@ impl PhysicalOperator for Join {
             } else if let Some((probe_distribution, _)) = self.nullable_mark_join_distributions() {
                 probe_distribution
             } else {
-                Distribution::Any
+                self.broadcast_probe_required_distribution()
             };
             return Ok(required);
         }
@@ -751,7 +765,7 @@ impl PhysicalOperator for Join {
             required.distribution = if child_index == 1 {
                 Distribution::Broadcast
             } else {
-                Distribution::Any
+                self.broadcast_probe_required_distribution()
             };
             return Ok(required);
         }
@@ -844,17 +858,7 @@ impl PhysicalOperator for Join {
             && (settings.get_enforce_broadcast_join()?
                 || eval_bcast(ctx.as_ref(), rel_expr, self.join_type)?.0)
         {
-            // For distributed broadcast RIGHT / RIGHT ANTI / RIGHT SEMI joins, require a
-            // non-broadcast probe so replicated probes cannot duplicate matched rows N×.
-            // Keep `Any` for other join types to preserve existing optimizer scope & memo costs.
-            let left_distribution = if matches!(
-                self.join_type,
-                JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
-            ) {
-                Distribution::NonBroadcast
-            } else {
-                Distribution::Any
-            };
+            let left_distribution = self.broadcast_probe_required_distribution();
             let right_distribution = Distribution::Broadcast;
             children_required.push(vec![
                 RequiredProperty {

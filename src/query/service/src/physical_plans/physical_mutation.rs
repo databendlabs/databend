@@ -389,6 +389,17 @@ fn add_matched_mutation_workers(
         ));
         prev = w;
     }
+
+    if prev > 1 {
+        let mut items = Vec::with_capacity(passthrough_width + 1);
+        items.push(create_resize_item(prev, 1));
+        items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+        pipeline.add_pipe(Pipe::create(
+            passthrough_width + prev,
+            passthrough_width + 1,
+            items,
+        ));
+    }
 }
 
 impl PhysicalPlanBuilder {
@@ -1342,10 +1353,15 @@ mod mutation_worker_tests {
 
     #[test]
     fn test_matched_mutation_worker_width() -> Result<()> {
-        for (pw, ww, uw) in [(2, 1, 4), (8, 4, 16), (4, 4, 4)] {
+        for (passthrough_width, pw, ww, uw) in
+            [(0, 2, 1, 1), (0, 2, 1, 4), (0, 8, 4, 16), (4, 4, 4, 4)]
+        {
             let mut pipeline = Pipeline::create();
-            pipeline.add_source(databend_common_pipeline::sources::EmptySource::create, 1)?;
-            add_matched_mutation_workers(&mut pipeline, 0, pw, ww, uw);
+            pipeline.add_source(
+                databend_common_pipeline::sources::EmptySource::create,
+                1 + passthrough_width,
+            )?;
+            add_matched_mutation_workers(&mut pipeline, passthrough_width, pw, ww, uw);
             let cnt = |n| {
                 pipeline
                     .graph
@@ -1356,7 +1372,7 @@ mod mutation_worker_tests {
             assert_eq!(cnt("MatchedBlockPrefetchWorker"), pw);
             assert_eq!(cnt("MatchedBlockMutationWorker"), ww);
             assert_eq!(cnt("MatchedBlockUploadWorker"), uw);
-            assert_eq!(pipeline.output_len(), uw);
+            assert_eq!(pipeline.output_len(), 1 + passthrough_width);
         }
         Ok(())
     }

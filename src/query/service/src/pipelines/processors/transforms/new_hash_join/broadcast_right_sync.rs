@@ -116,9 +116,9 @@ impl BroadcastRightSyncDesc {
     pub async fn sync_scan_map(&self, st: &BasicHashJoinState) -> Result<()> {
         let (rank, n) = self.0.get_cluster().ordered_rank_and_count();
         let local = collect_local_matched_ids(st);
-        let tx = self.0.broadcast_source_sender(self.1);
         let rx = self.0.broadcast_sink_receiver(self.1);
         if !self.3.swap(true, Ordering::AcqRel) {
+            let tx = self.0.broadcast_source_sender(self.1);
             for blk in build_matched_id_blocks(&local)? {
                 tx.send(blk)
                     .await

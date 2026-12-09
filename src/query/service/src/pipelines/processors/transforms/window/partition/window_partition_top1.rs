@@ -37,6 +37,16 @@ fn canonical_hash(ty: &DataType) -> bool {
     }
 }
 
+fn consistent_order_type(ty: &DataType) -> bool {
+    use DataType::*;
+    match ty {
+        Nullable(t) => consistent_order_type(t),
+        Null | Boolean | Number(_) | Decimal(_) | Date | Timestamp | TimestampTz | TimestampNtz
+        | Interval | String | Binary | Variant => true,
+        _ => false,
+    }
+}
+
 #[inline]
 fn scmp(a: Option<ScalarRef<'_>>, b: Option<ScalarRef<'_>>, asc: bool, nf: bool) -> Ordering {
     let ok = |s: &ScalarRef<'_>| !matches!(s, ScalarRef::Null);
@@ -129,6 +139,13 @@ fn probe_slot(
 }
 
 impl Top1HashTable {
+    #[inline]
+    fn memory_size(&self) -> usize {
+        self.bytes
+            + self.entries.capacity() * std::mem::size_of::<Winner>()
+            + self.slots.capacity() * std::mem::size_of::<u32>()
+    }
+
     fn insert(
         &mut self,
         block: &DataBlock,
@@ -288,6 +305,15 @@ pub(super) fn hash_top1_kept_indices(
     if blk.num_rows() <= 1 {
         return None;
     }
+    if !keys
+        .iter()
+        .all(|&o| consistent_order_type(&blk.get_by_offset(o).data_type()))
+        || !ord
+            .iter()
+            .all(|d| consistent_order_type(&blk.get_by_offset(d.offset).data_type()))
+    {
+        return None;
+    }
     let ord: Vec<_> = ord
         .iter()
         .filter(|d| !keys.contains(&d.offset))
@@ -326,6 +352,9 @@ impl WindowPartitionTop1 {
                 && keys
                     .iter()
                     .all(|&o| canonical_hash(schema.field(o).data_type()))
+                && ord
+                    .iter()
+                    .all(|d| consistent_order_type(schema.field(d.offset).data_type()))
         });
         ok.then(|| Self {
             order_by: ord
@@ -365,33 +394,36 @@ impl WindowPartitionTop1 {
         buf: &mut WindowPartitionBuffer,
         st: &impl DataProcessorStrategy,
     ) -> Result<()> {
-        if buf.need_spill() {
-            return buf.spill(st);
+        while buf.need_spill() {
+            buf.spill(st)?;
         }
-        if !buf.check_spill() {
-            return Ok(());
-        }
-        let mut best = None;
-        for (i, s) in self.slots.iter().enumerate() {
-            if let Some(t) = s
-                && t.bytes >= self.min_spill
-                && best.is_none_or(|(_, b)| t.bytes > b)
-            {
-                best = Some((i, t.bytes));
+        while buf.check_spill() {
+            let mut best = None;
+            for (i, s) in self.slots.iter().enumerate() {
+                if let Some(t) = s {
+                    let sz = t.memory_size();
+                    if sz >= self.min_spill && best.is_none_or(|(_, b)| sz > b) {
+                        best = Some((i, sz));
+                    }
+                }
+            }
+            let Some((i, _)) = best else {
+                break;
+            };
+            self.slots[i].as_mut().unwrap().compact_dead()?;
+            if !buf.check_spill() {
+                break;
+            }
+            if self.slots[i].as_ref().unwrap().memory_size() >= self.min_spill {
+                let ws: Vec<_> = self.slots[i]
+                    .take()
+                    .unwrap()
+                    .into_blocks()
+                    .collect::<Result<_>>()?;
+                buf.spill_partition_blocks(i, ws, st)?;
             }
         }
-        let Some((i, _)) = best else {
-            return Ok(());
-        };
-        if self.slots[i].as_mut().unwrap().compact_dead()? {
-            return Ok(());
-        }
-        let ws: Vec<_> = self.slots[i]
-            .take()
-            .unwrap()
-            .into_blocks()
-            .collect::<Result<_>>()?;
-        buf.spill_partition_blocks(i, ws, st)
+        Ok(())
     }
 
     pub(super) fn next_partition(
@@ -562,6 +594,102 @@ mod tests {
             }
             assert_eq!(first(&out, !spill), exp);
         }
+
+        // Verify Geometry and Array(Encoded(String)) are rejected by consistent_order_type so
+        // both WindowPartitionTop1::try_new and hash_top1_kept_indices fall back to SortCompare /
+        // WindowPartitionBuffer instead of using ScalarRef::cmp mismatched ordering.
+        assert!(!consistent_order_type(&DataType::Geometry));
+        assert!(!consistent_order_type(&DataType::Array(Box::new(
+            DataType::String
+        ))));
+        assert!(consistent_order_type(&DataType::Variant));
+        assert!(consistent_order_type(&DataType::TimestampTz));
+        assert!(consistent_order_type(&DataType::Interval));
+
+        let geom_schema = DataSchema::new(vec![
+            DataField::new("k", DataType::String),
+            DataField::new("g", DataType::Geometry),
+        ]);
+        let tn = Some((1, WindowPartitionTopNFunc::RowNumber));
+        assert!(
+            WindowPartitionTop1::try_new(
+                1,
+                &geom_schema,
+                &[0],
+                &[sd(0, true, false), sd(1, true, false)],
+                tn,
+            )
+            .is_none()
+        );
+        // Geometry EWKB raw bytes vs EWKT string order: POINT(2 0) vs POINT(10 0).
+        let pt2 = vec![
+            1u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let pt10 = vec![
+            1u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 64, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let geom_blk = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec!["p", "p"]),
+            GeometryType::from_data(vec![pt10, pt2]),
+        ]);
+        assert!(hash_top1_kept_indices(&geom_blk, &[0], &[sd(1, true, false)]).is_none());
+
+        // Encoded inner Array column must also bypass hash_top1_kept_indices.
+        let dict_inner = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn {
+            keys: NarrowBuffer::U8(vec![0, 1, 2].into()),
+            values: StringType::from_data(vec!["z", "m", "a"]),
+        })));
+        let arr_col = Column::Array(Box::new(ArrayColumn::new(
+            dict_inner,
+            vec![0u64, 1, 3].into(),
+        )));
+        let arr_blk =
+            DataBlock::new_from_columns(vec![StringType::from_data(vec!["p", "p"]), arr_col]);
+        assert!(hash_top1_kept_indices(&arr_blk, &[0], &[sd(1, true, false)]).is_none());
+
+        // Multi-slot spill & metadata memory accounting under max_memory_usage = 0:
+        // single maybe_reclaim_or_spill call must drain all >= min_spill slots (even after dead-row
+        // compaction) and restore_partition must advance next_to_restore.
+        let mb = MemorySettings::builder()
+            .with_workload_group(false)
+            .with_max_memory_usage(0)
+            .with_spill_unit_size(8 << 10)
+            .build();
+        let mut buf = WindowPartitionBuffer::new(
+            ctx.clone(),
+            ctx.query_id_spill_prefix(),
+            4 << 20,
+            4,
+            256,
+            mb,
+        )?;
+        let mut top1 = WindowPartitionTop1::try_new(4, &schema, &[0], &sort, tn).unwrap();
+        // Set min_spill so hash table metadata + block size exceeds min_spill in all 4 slots.
+        top1.min_spill = 64;
+        for slot in 0..4 {
+            for b in &blocks[..3] {
+                top1.add_block(slot, b.clone(), &mut buf)?;
+            }
+            assert!(
+                top1.slots[slot].as_ref().unwrap().memory_size()
+                    > top1.slots[slot].as_ref().unwrap().bytes
+            );
+        }
+        top1.maybe_reclaim_or_spill(&mut buf, &st)?;
+        assert!(top1.slots.iter().all(Option::is_none));
+        let mut restored_slots = 0usize;
+        while let Some(it) = top1.next_partition(&mut buf, &st)? {
+            let rows: usize = it
+                .collect::<Result<Vec<_>>>()?
+                .iter()
+                .map(DataBlock::num_rows)
+                .sum();
+            assert!(rows > 0);
+            restored_slots += 1;
+        }
+        assert_eq!(restored_slots, 4);
+        assert!(buf.is_empty());
+
         Ok(())
     }
 }

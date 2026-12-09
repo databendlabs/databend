@@ -416,6 +416,7 @@ impl WindowPartitionBuffer {
         strategy: &impl DataProcessorStrategy,
     ) -> Result<Option<SortedBlockIterator>> {
         check_interrupt()?;
+        self.next_to_restore = self.next_to_restore.max(index + 1);
         let p = &mut self.partitions[index];
         let mut runs = Vec::new();
         for reader in p.take_readers(&self.ctx)? {
