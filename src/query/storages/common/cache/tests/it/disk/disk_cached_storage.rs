@@ -23,6 +23,7 @@ use databend_storages_common_cache::DiskKey;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_io::ReadSettings;
 use opendal::Operator;
+use opendal::services::Fs;
 use opendal::services::Memory;
 use tempfile::TempDir;
 
@@ -138,6 +139,53 @@ async fn test_storages_do_not_share_entries() {
             .unwrap();
         assert_eq!(cached, content.as_bytes());
     }
+}
+
+/// The root is part of the key. Fs operators have no name, so only the root tells apart two
+/// of them, and two built separately on the same root name an object alike, as evictions
+/// through another `DiskCachedStorage` of the same table rely on.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_key_carries_the_root() {
+    let dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let disk = Arc::new(
+        DiskCache::new(cache_dir.path(), 100_000, [10_000, 20_000, 70_000], false).unwrap(),
+    );
+    let storage_of = |sub: &str| {
+        let root = dir.path().join(sub);
+        let op = Operator::new(Fs::default().root(root.to_str().unwrap()))
+            .unwrap()
+            .finish();
+        DiskCachedStorage::with_disk(op, Some(disk.clone()))
+    };
+    let (a, same_a, b) = (storage_of("a"), storage_of("a"), storage_of("b"));
+    assert_eq!(a.key(PATH, None), same_a.key(PATH, None));
+    assert_eq!(a.key(PATH, Some(0..10)), same_a.key(PATH, Some(0..10)));
+    assert_ne!(a.key(PATH, None), b.key(PATH, None));
+
+    for (storage, content) in [(&a, "of a"), (&b, "of b")] {
+        let op = storage.operator();
+        op.write(PATH, Bytes::from_static(content.as_bytes()))
+            .await
+            .unwrap();
+        storage
+            .read(data(), PATH, None, CacheFill::ReadWrite)
+            .await
+            .unwrap();
+        wait_for(|| disk.contains(data(), &storage.key(PATH, None)));
+    }
+    for (storage, content) in [(&a, "of a"), (&same_a, "of a"), (&b, "of b")] {
+        let cached = storage
+            .read(data(), PATH, None, CacheFill::ReadOnly)
+            .await
+            .unwrap();
+        assert_eq!(cached, content.as_bytes());
+    }
+
+    // Evicted through one storage, gone for the other on the same root, kept for the rest.
+    same_a.evict_objects(&[PATH.to_string()]).await.unwrap();
+    assert!(!disk.contains(data(), &a.key(PATH, None)));
+    assert!(disk.contains(data(), &b.key(PATH, None)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -68,6 +68,9 @@ impl DiskCachedStorage {
     /// disk cache holds of another under the same path.
     pub fn with_disk(op: Operator, disk: Option<Arc<DiskCache>>) -> Self {
         let key_prefix = disk.as_ref().map(|_| {
+            // The endpoint is not exposed by the operator and is not in the key, and the name
+            // is empty for fs, hdfs, webhdfs and http: two storages on different endpoints
+            // with the same scheme, name and root still share the entries of equal paths.
             let info = op.info();
             let root = info.root();
             let root = root.trim_matches('/');
