@@ -266,7 +266,7 @@ impl AggregateSpiller {
 
     pub fn spill(&mut self, partition_id: usize, block: DataBlock) -> Result<()> {
         let indices = vec![partition_id as u64; block.num_rows()];
-        let ready_blocks = self.partition_stream.partition(indices, block, true);
+        let ready_blocks = self.partition_stream.partition(indices, block, true)?;
         self.payload_writers.write_ready_blocks(ready_blocks)?;
         Ok(())
     }
