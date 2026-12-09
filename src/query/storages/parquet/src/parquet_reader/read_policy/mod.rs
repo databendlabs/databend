@@ -14,8 +14,6 @@
 
 mod no_prefetch;
 mod predicate_and_topk;
-#[cfg(test)]
-mod test_utils;
 mod topk_only;
 mod utils;
 

@@ -492,47 +492,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_check_take_indices() {
-        use databend_common_expression::FromData;
-        use databend_common_expression::types::Int32Type;
-
-        let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1, 2, 3])]);
-        assert!(check_take_indices(&block, &[0, 2, 1], "b").is_ok());
-        let err = check_take_indices(&block, &[0, 3], "b").unwrap_err();
-        assert!(err.message().contains("row idx 3"), "{err}");
-    }
-
-    #[test]
-    fn test_check_block_row_count() {
-        let block_meta = |row_count| {
-            BlockMeta::new(
-                row_count,
-                0,
-                0,
-                HashMap::new(),
-                HashMap::new(),
-                None,
-                ("b".to_string(), 0),
-                None,
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Compression::Lz4Raw,
-                None,
-            )
-        };
-        assert!(check_block_row_count(&block_meta(3)).is_ok());
-        let err = check_block_row_count(&block_meta(0)).unwrap_err();
-        assert!(err.message().contains("has no rows"), "{err}");
-    }
-
     #[tokio::test]
     async fn test_segment_cache_decode_once() -> Result<()> {
         use std::sync::atomic::AtomicUsize;

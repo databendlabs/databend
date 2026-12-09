@@ -176,3 +176,57 @@ query T
 select t:B from @data/parquet/tuple.parquet where t:A > 2 order by id desc limit 1;
 ----
 c
+
+# A row group of 256 rows read in batches of 64, so the prefetched columns are checked
+# against each batch of the remaining columns.
+# k is 1000 and 1001 in rows 0 and 1, 5000 in rows 2..100, and 1000 - row in rows 100..256,
+# so TopK (k, limit 3) drops rows 2..100 when it reads k.
+statement ok
+create or replace stage s_read_policy_batches file_format = (type = parquet);
+
+statement ok
+copy into @s_read_policy_batches from (
+  select
+    if(number < 2, 1000 + number, if(number < 100, 5000, 1000 - number))::int64 as k,
+    number::int64 as p,
+    number::int64 as v
+  from numbers(256)
+) single = true;
+
+statement ok
+set parquet_fast_read_bytes = 0;
+
+statement ok
+set max_block_size = 64;
+
+# POLICY TOPK ONLY
+query II
+select k, v from @s_read_policy_batches order by k limit 3;
+----
+745 255
+746 254
+747 253
+
+query I
+select v from @s_read_policy_batches order by k limit 3;
+----
+255
+254
+253
+
+# POLICY PREDICATE ONLY
+query II
+select k, v from @s_read_policy_batches where p >= 100 order by k limit 3;
+----
+745 255
+746 254
+747 253
+
+statement ok
+unset parquet_fast_read_bytes;
+
+statement ok
+unset max_block_size;
+
+statement ok
+drop stage s_read_policy_batches;
