@@ -130,7 +130,7 @@ pub(super) struct ParquetRowsFetcher {
     settings: ReadSettings,
 
     reader: Arc<BlockReader>,
-    // Per-lane cap on concurrent S3 block/metadata requests (`max(max_threads, max_storage_io_requests)`).
+    // Per-lane cap on concurrent S3 block/metadata requests (`max_storage_io_requests`).
     max_io_requests: usize,
     // Query-wide cap on total in-flight raw + decoding blocks across all lanes.
     in_flight_semaphore: Arc<Semaphore>,

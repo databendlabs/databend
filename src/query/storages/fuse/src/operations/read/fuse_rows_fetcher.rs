@@ -83,11 +83,10 @@ pub fn row_fetch_processor(
         FuseStorageFormat::Parquet => {
             let read_settings = ReadSettings::from_ctx(&ctx)?;
             let max_threads = ctx.get_settings().get_max_threads()? as usize;
-            let max_io_requests = max_threads
-                .max(ctx.get_settings().get_max_storage_io_requests()? as usize)
-                .max(1);
+            let max_io_requests =
+                (ctx.get_settings().get_max_storage_io_requests()? as usize).max(1);
             // Bound total in-flight raw + decoded blocks across all RowFetch lanes while keeping
-            // S3 I/O concurrency overlapped with CPU Parquet decode.
+            // S3 I/O concurrency (`max_storage_io_requests`) decoupled from CPU decode (`max_threads`).
             let decode_semaphore = Arc::new(Semaphore::new(max_threads.max(1)));
             let in_flight_semaphore =
                 Arc::new(Semaphore::new((max_io_requests + max_threads).max(1)));

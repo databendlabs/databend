@@ -230,9 +230,7 @@ impl IPhysicalPlan for RowFetch {
 }
 
 pub(crate) fn row_fetch_io_concurrency(settings: &Settings) -> Result<usize> {
-    Ok((settings.get_max_threads()? as usize)
-        .max(settings.get_max_storage_io_requests()? as usize)
-        .max(1))
+    Ok((settings.get_max_storage_io_requests()? as usize).max(1))
 }
 
 #[cfg(test)]
@@ -247,7 +245,7 @@ mod tests {
         assert_eq!(row_fetch_io_concurrency(&s)?, 64);
         s.set_max_threads(32)?;
         s.set_max_storage_io_requests(8)?;
-        assert_eq!(row_fetch_io_concurrency(&s)?, 32);
+        assert_eq!(row_fetch_io_concurrency(&s)?, 8);
         Ok(())
     }
 }
