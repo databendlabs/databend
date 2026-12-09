@@ -28,7 +28,6 @@ use databend_common_base::set_alloc_error_hook;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCache;
 use databend_storages_common_cache::DiskCachedStorage;
-use databend_storages_common_cache::DiskKey;
 use databend_storages_common_cache::kinds::column;
 use opendal::Operator;
 use opendal::services::Memory;
@@ -48,7 +47,7 @@ async fn test_evict_objects_at_the_memory_limit_of_the_query() {
     let op = Operator::new(Memory::default()).unwrap().finish();
     let storage = DiskCachedStorage::with_disk(op, Some(disk.clone()));
     let kind = CacheKind::of::<column::Data>();
-    let key = DiskKey::whole(PATH);
+    let key = storage.key(PATH, None);
     assert!(disk.put(kind, &key, Bytes::from_static(b"deleted")).await);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !disk.contains(kind, &key) {

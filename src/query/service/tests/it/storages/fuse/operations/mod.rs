@@ -19,6 +19,7 @@ mod clone;
 mod clustering;
 mod column_groups;
 mod commit;
+mod condition_cache;
 mod fault_injection;
 mod logical_change_retry;
 

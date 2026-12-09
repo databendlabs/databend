@@ -304,12 +304,11 @@ impl HashJoinState {
         build_state.generation_state.build_num_rows = 0;
         build_state.generation_state.build_columns.clear();
         build_state.generation_state.build_columns_data_type.clear();
-        if self.need_outer_scan() {
-            build_state.outer_scan_map.clear();
-        }
-        if self.need_mark_scan() {
-            build_state.mark_scan_map.clear();
-        }
+        // Clear both maps unconditionally: `outer_scan_map` is also filled for
+        // an inner join converted from a right single join, and rows of the
+        // next round must not be matched against the previous round's maps.
+        build_state.outer_scan_map.clear();
+        build_state.mark_scan_map.clear();
         build_state.generation_state.is_build_projected = true;
     }
 

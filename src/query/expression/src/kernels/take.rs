@@ -12,28 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
-use binary::BinaryColumnBuilder;
 use databend_common_column::bitmap::Bitmap;
-use databend_common_column::buffer::Buffer;
+use databend_common_column::bitmap::MutableBitmap;
 use databend_common_exception::Result;
-use string::StringColumnBuilder;
 
 use super::TakeIndex;
+use super::row_selection::RowSelection;
+use super::row_selection::SelectionVisitor;
 use crate::BlockEntry;
 use crate::Column;
-use crate::ColumnBuilder;
 use crate::DataBlock;
 use crate::SELECTIVITY_THRESHOLD;
-use crate::Value;
-use crate::types::binary::BinaryColumn;
-use crate::types::nullable::NullableColumn;
-use crate::types::simple_type::SimpleType;
 use crate::types::string::StringColumn;
-use crate::types::*;
-use crate::visitor::ValueVisitor;
-use crate::with_opaque_mapped_type;
 
 pub const BIT_MASK: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
@@ -43,9 +33,7 @@ impl DataBlock {
         if indices.is_empty() {
             return Ok(self.slice(0..0));
         }
-
-        let taker = TakeVisitor::new(indices);
-        self.take_inner(taker)
+        IndexSelection::visitor(indices, false).select_block(self)
     }
 
     pub fn take_with_optimize_size<I>(&self, indices: &I) -> Result<Self>
@@ -53,245 +41,58 @@ impl DataBlock {
         if indices.is_empty() {
             return Ok(self.slice(0..0));
         }
-
-        let taker = TakeVisitor::new(indices).with_optimize_size_enable(true);
-        self.take_inner(taker)
-    }
-
-    fn take_inner<I>(&self, mut taker: TakeVisitor<I>) -> Result<Self>
-    where I: TakeIndex + ?Sized {
-        let entries = self
-            .columns()
-            .iter()
-            .map(|entry| taker.take_entry(entry))
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(DataBlock::new_with_meta(
-            entries,
-            taker.indices.len(),
-            self.get_meta().cloned(),
-        ))
+        IndexSelection::visitor(indices, true).select_block(self)
     }
 }
 
-pub(super) struct TakeVisitor<'a, I: ?Sized> {
+/// The rows at `indices`, in their order.
+pub(super) struct IndexSelection<'a, I: ?Sized> {
     indices: &'a I,
-    result: Option<Value<AnyType>>,
-    optimize_size_enable: bool,
+    /// Copies `String` values instead of sharing the data buffers.
+    optimize_size: bool,
 }
 
-impl<'a, I> TakeVisitor<'a, I>
+impl<'a, I> IndexSelection<'a, I>
 where I: TakeIndex + ?Sized
 {
-    pub fn new(indices: &'a I) -> Self {
-        Self {
+    pub(super) fn visitor(indices: &'a I, optimize_size: bool) -> SelectionVisitor<Self> {
+        SelectionVisitor::from_selection(Self {
             indices,
-            result: None,
-            optimize_size_enable: false,
-        }
-    }
-
-    pub(super) fn with_optimize_size_enable(mut self, optimize_size_enable: bool) -> Self {
-        self.optimize_size_enable = optimize_size_enable;
-        self
-    }
-
-    fn should_optimize_size(&self, num_rows: usize) -> bool {
-        self.optimize_size_enable
-            || num_rows as f64 * SELECTIVITY_THRESHOLD > self.indices.len() as f64
-    }
-
-    pub fn take_any_value(&mut self, value: Value<AnyType>) -> Result<Value<AnyType>> {
-        self.visit_value(value)?;
-        Ok(self.result.take().unwrap())
-    }
-
-    pub fn take_entry(&mut self, entry: &BlockEntry) -> Result<BlockEntry> {
-        let value = self.take_any_value(entry.value())?;
-        Ok(BlockEntry::new(value, || {
-            (entry.data_type(), self.indices.len())
-        }))
+            optimize_size,
+        })
     }
 }
 
-impl<'a, I> ValueVisitor for TakeVisitor<'a, I>
+impl<I> RowSelection for IndexSelection<'_, I>
 where I: TakeIndex + ?Sized
 {
-    fn visit_scalar(&mut self, scalar: crate::Scalar) -> Result<()> {
-        self.result = Some(Value::Scalar(scalar));
-        Ok(())
+    fn num_rows(&self) -> usize {
+        self.indices.len()
     }
 
-    fn visit_column(&mut self, column: Column) -> Result<()> {
-        Self::visit_column_use_simple_type(column, self)
+    fn rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indices.iter()
     }
 
-    fn visit_nullable(&mut self, column: Box<NullableColumn<AnyType>>) -> Result<()> {
-        let (column, validity) = column.destructure();
-        self.visit_boolean(validity)?;
-        let validity =
-            BooleanType::try_downcast_column(self.result.take().unwrap().as_column().unwrap())
-                .unwrap();
-
-        self.visit_column(column)?;
-        let result = self.result.take().unwrap();
-        let result = result.as_column().unwrap();
-        self.result = Some(Value::Column(result.clone().wrap_nullable(Some(validity))));
-        Ok(())
+    fn copies_strings(&self, column: &StringColumn) -> bool {
+        self.optimize_size
+            || column.len() as f64 * SELECTIVITY_THRESHOLD > self.indices.len() as f64
     }
 
-    fn visit_typed_column<T: ValueType>(
-        &mut self,
-        column: T::Column,
-        data_type: &DataType,
-    ) -> Result<()> {
-        let c = T::upcast_column_with_type(column.clone(), data_type);
-        let mut builder = ColumnBuilder::with_capacity(&c.data_type(), c.len());
-        let mut inner_builder = T::downcast_builder(&mut builder);
-
-        for index in self.indices.iter() {
-            inner_builder.push_item(unsafe { T::index_column_unchecked(&column, index) });
-        }
-        drop(inner_builder);
-        self.result = Some(Value::Column(builder.build()));
-        Ok(())
+    fn select_values<T: Copy>(&self, values: &[T]) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.indices.len());
+        self.indices.take_primitive_types(values, &mut out);
+        out
     }
 
-    fn visit_simple_type<T: SimpleType>(
-        &mut self,
-        buffer: Buffer<T::Scalar>,
-        data_type: &DataType,
-    ) -> Result<()> {
-        self.result = Some(Value::Column(T::upcast_column(
-            self.take_primitive_types(buffer),
-            data_type,
-        )));
-        Ok(())
-    }
-
-    fn visit_boolean(&mut self, col: Bitmap) -> Result<()> {
-        let num_rows = self.indices.len();
-        // Fast path: avoid iterating column to generate a new bitmap.
-        // If this [`Bitmap`] is all true or all false and `num_rows <= bitmap.len()``,
-        // we can just slice it.
-        if num_rows <= col.len() && (col.null_count() == 0 || col.null_count() == col.len()) {
-            self.result = Some(Value::Column(BooleanType::upcast_column(
-                col.sliced(0, num_rows),
-            )));
-            return Ok(());
-        }
-
-        let capacity = num_rows.saturating_add(7) / 8;
-        let mut builder: Vec<u8> = Vec::with_capacity(capacity);
-        let mut set_bits = 0;
-        let mut value = 0;
-        let mut i = 0;
-
-        // No branch on the bit value: on random bits a branch mispredicts
-        // about half of the time.
-        for index in self.indices.iter() {
-            let bit = col.get_bit(index) as u8;
-            value |= bit << (i % 8);
-            set_bits += bit as usize;
-            i += 1;
-            if i % 8 == 0 {
-                builder.push(value);
-                value = 0;
-            }
-        }
-        if i % 8 != 0 {
-            builder.push(value);
-        }
-
-        let result = unsafe {
-            Bitmap::from_inner(Arc::new(builder.into()), 0, num_rows, num_rows - set_bits)
-                .ok()
-                .unwrap()
-        };
-        self.result = Some(Value::Column(BooleanType::upcast_column(result)));
-        Ok(())
-    }
-
-    fn visit_binary(&mut self, col: BinaryColumn) -> Result<()> {
-        self.result = Some(Value::Column(BinaryType::upcast_column(
-            self.take_binary_types(&col),
-        )));
-        Ok(())
-    }
-
-    fn visit_string(&mut self, column: StringColumn) -> Result<()> {
-        self.result = Some(Value::Column(StringType::upcast_column(
-            self.take_string_types(&column),
-        )));
-        Ok(())
-    }
-
-    fn visit_variant(&mut self, column: BinaryColumn) -> Result<()> {
-        self.result = Some(Value::Column(VariantType::upcast_column(
-            self.take_binary_types(&column),
-        )));
-        Ok(())
-    }
-
-    /// Takes the encoded values (keys / deltas) and keeps the encoding.
-    fn visit_encoded(&mut self, mut column: Box<EncodedColumn>) -> Result<()> {
-        // Reuses the box of the input column.
-        *column = column.map_codes(|codes| self.take_narrow(codes));
-        self.result = Some(Value::Column(Column::Encoded(column)));
-        Ok(())
-    }
-
-    fn visit_opaque(&mut self, column: OpaqueColumn) -> Result<()> {
-        self.result = Some(Value::Column(with_opaque_mapped_type!(|T| match column {
-            OpaqueColumn::T(column) => {
-                OpaqueType::<T>::upcast_column(self.take_primitive_types(column))
-            }
-        })));
-        Ok(())
-    }
-}
-
-impl<'a, I> TakeVisitor<'a, I>
-where I: TakeIndex + ?Sized
-{
-    fn take_narrow(&mut self, buffer: NarrowBuffer) -> NarrowBuffer {
-        crate::map_narrow_buffer!(buffer, |b| self.take_primitive_types(b))
-    }
-
-    fn take_primitive_types<T: Copy>(&mut self, buffer: Buffer<T>) -> Buffer<T> {
-        let mut builder = Vec::with_capacity(self.indices.len());
-        self.indices
-            .take_primitive_types(buffer.as_slice(), &mut builder);
-        builder.into()
-    }
-
-    fn take_binary_types(&mut self, col: &BinaryColumn) -> BinaryColumn {
-        let num_rows = self.indices.len();
-        let mut builder = BinaryColumnBuilder::with_capacity(num_rows, 0);
-        for index in self.indices.iter() {
-            unsafe {
-                builder.put_slice(col.index_unchecked(index));
-                builder.commit_row();
-            }
-        }
-        builder.build()
-    }
-
-    fn take_string_types(&mut self, col: &StringColumn) -> StringColumn {
-        if self.should_optimize_size(col.len()) {
-            let mut builder = StringColumnBuilder::with_capacity(self.indices.len());
-            for index in self.indices.iter() {
-                unsafe {
-                    builder.put_and_commit(col.index_unchecked(index));
-                }
-            }
-            builder.build()
-        } else {
-            let new_views = self.take_primitive_types(col.views().clone());
-            unsafe {
-                StringColumn::new_unchecked_unknown_md(new_views, col.data_buffers().clone(), None)
-            }
-        }
+    /// Packs the selected bits 64 at a time, with no branch on their values.
+    fn select_bits(&self, bitmap: &Bitmap) -> Bitmap {
+        // SAFETY: the indices are rows of the visited column.
+        let bits = self
+            .indices
+            .iter()
+            .map(|row| unsafe { bitmap.get_bit_unchecked(row) });
+        MutableBitmap::from_trusted_len_iter(bits).into()
     }
 }
 
@@ -314,9 +115,7 @@ impl BlockEntry {
         if indices.is_empty() {
             return Ok(self.slice(0..0));
         }
-
-        let mut taker = TakeVisitor::new(indices);
-        taker.take_entry(self)
+        IndexSelection::visitor(indices, false).select_entry(self)
     }
 
     pub fn take_with_optimize_size<I>(&self, indices: &I) -> Result<Self>
@@ -324,8 +123,6 @@ impl BlockEntry {
         if indices.is_empty() {
             return Ok(self.slice(0..0));
         }
-
-        let mut taker = TakeVisitor::new(indices).with_optimize_size_enable(true);
-        taker.take_entry(self)
+        IndexSelection::visitor(indices, true).select_entry(self)
     }
 }

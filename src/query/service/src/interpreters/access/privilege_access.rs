@@ -276,7 +276,13 @@ enum ObjectId {
 }
 
 // table functions that need `Super` privilege
-const SYSTEM_TABLE_FUNCTIONS: [&str; 3] = ["fuse_amend", "set_cache_capacity", "send_notification"];
+const SYSTEM_TABLE_FUNCTIONS: [&str; 5] = [
+    "fuse_amend",
+    "set_cache_capacity",
+    "send_notification",
+    "fuse_vacuum_drop_aggregating_index",
+    "fuse_vacuum_drop_inverted_index",
+];
 
 pub(crate) async fn validate_stage_write_access(
     ctx: Arc<QueryContext>,
@@ -2708,7 +2714,8 @@ impl AccessChecker for PrivilegeAccess {
                 } else {
                     vec![UserPrivilegeType::Insert]
                 };
-                for target in plan.whens.iter().flat_map(|when| when.intos.iter()).chain(plan.opt_else.as_ref().into_iter().flat_map(|e| e.intos.iter())) {
+                // The unconditional form (INSERT ALL INTO ... SELECT ...) keeps its targets in `plan.intos`.
+                for target in plan.whens.iter().flat_map(|when| when.intos.iter()).chain(plan.opt_else.as_ref().into_iter().flat_map(|e| e.intos.iter())).chain(plan.intos.iter()) {
                     for privilege in target_table_privileges.clone() {
                         self.validate_table_access(&target.catalog, &target.database, &target.table, privilege, false, false).await?;
                     }
@@ -2948,7 +2955,15 @@ impl AccessChecker for PrivilegeAccess {
             }
             Plan::CopyIntoTable(plan) => {
                 self.validate_stage_access(&plan.stage_table_info.stage_info, UserPrivilegeType::Read).await?;
-                self.validate_table_access(plan.catalog_info.catalog_name(), &plan.database_name, &plan.table_name, UserPrivilegeType::Insert, false, false).await?;
+                // INSERT OVERWRITE from a stage or a stage attachment is bound to CopyIntoTable instead of Insert.
+                let target_table_privileges = if plan.write_mode.is_overwrite() {
+                    vec![UserPrivilegeType::Insert, UserPrivilegeType::Delete]
+                } else {
+                    vec![UserPrivilegeType::Insert]
+                };
+                for privilege in target_table_privileges {
+                    self.validate_table_access(plan.catalog_info.catalog_name(), &plan.database_name, &plan.table_name, privilege, false, false).await?;
+                }
                 if plan.enable_schema_evolution && plan.query.is_none() && !plan.no_file_to_copy {
                     self.validate_table_access(
                         plan.catalog_info.catalog_name(),
