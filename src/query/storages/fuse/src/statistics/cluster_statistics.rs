@@ -711,6 +711,22 @@ pub(crate) fn prepare_cluster_key_exprs(
         .collect()
 }
 
+/// `convert_timezone` depends on the writer's session timezone, which is unknown when
+/// reconstructing missing cluster bounds with `FunctionContext::default()`.
+fn has_convert_timezone(expr: &Expr<usize>) -> bool {
+    match expr {
+        Expr::ColumnRef(_) | Expr::Constant(_) => false,
+        Expr::Cast(cast) => has_convert_timezone(&cast.expr),
+        Expr::FunctionCall(call) => {
+            call.function.signature.name == "convert_timezone"
+                || call.args.iter().any(has_convert_timezone)
+        }
+        Expr::LambdaFunctionCall(call) => {
+            call.args.iter().any(has_convert_timezone) || has_convert_timezone(&call.lambda_expr)
+        }
+    }
+}
+
 /// Reconstruct cluster min/max stats from the column stats of `row_count`
 /// rows and prepared key domains.
 pub(crate) fn get_min_max_stats(
@@ -729,10 +745,7 @@ pub(crate) fn get_min_max_stats(
     let mut mins = Vec::with_capacity(prepared_exprs.len());
     let mut maxs = Vec::with_capacity(prepared_exprs.len());
     for prepared_expr in prepared_exprs {
-        let domain = if prepared_expr
-            .expr
-            .is_context_independent(&BUILTIN_FUNCTIONS)
-        {
+        let domain = if !has_convert_timezone(&prepared_expr.expr) {
             let input_domains = prepared_expr
                 .column_refs
                 .iter()
@@ -1143,6 +1156,73 @@ mod tests {
                 (vec![Scalar::Date(exp_a)], vec![Scalar::Date(exp_b)])
             );
         }
+
+        // Custom to_date(ts) diagnostic and singleton add_years(d, 1) keep exact disjoint bounds.
+        let to_date_expr = check_function(
+            None,
+            "to_date",
+            &[],
+            vec![Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                data_type: DataType::Timestamp,
+                display_name: "ts".into(),
+            })],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let td_prep = prepare_cluster_key_exprs(&[to_date_expr], &schema);
+        let day_us = 86_400 * MICROS_PER_SEC;
+        for (start, expected_day) in [(t0, 20485), (t0 + day_us, 20486)] {
+            let cs = HashMap::from([(0u32, ColumnStatistics {
+                min: Scalar::Timestamp(start),
+                max: Scalar::Timestamp(start + 60 * MICROS_PER_SEC),
+                null_count: 0,
+                in_memory_size: 16,
+                distinct_of_values: Some(2),
+            })]);
+            let (lo, hi) = get_min_max_stats(&td_prep, &cs, 2, None, None);
+            assert_eq!(
+                (lo, hi),
+                (vec![Scalar::Date(expected_day)], vec![Scalar::Date(
+                    expected_day
+                )])
+            );
+        }
+
+        let add_years = check_function(
+            None,
+            "add_years",
+            &[],
+            vec![
+                Expr::ColumnRef(ColumnRef {
+                    span: None,
+                    id: 0,
+                    data_type: DataType::Date,
+                    display_name: "d".into(),
+                }),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int64(1)),
+                    data_type: DataType::Number(NumberDataType::Int64),
+                }),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let ay_prep = prepare_cluster_key_exprs(&[add_years], &d_schema);
+        let cs = HashMap::from([(0u32, ColumnStatistics {
+            min: Scalar::Date(19754), // 2024-02-01
+            max: Scalar::Date(19754),
+            null_count: 0,
+            in_memory_size: 4,
+            distinct_of_values: Some(1),
+        })]);
+        let (lo, hi) = get_min_max_stats(&ay_prep, &cs, 1, None, Some(0));
+        assert_eq!(
+            (lo, hi),
+            (vec![Scalar::Date(20120)], vec![Scalar::Date(20120)])
+        );
     }
 
     #[test]
