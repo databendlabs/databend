@@ -22,6 +22,10 @@ pub struct ReadSettings {
     pub max_gap_size: u64,
     pub max_range_size: u64,
     pub parquet_fast_read_bytes: u64,
+    /// Whether [`crate::MergeIOReader`] reads a remote object with its remote merge policy,
+    /// which may widen `max_gap_size` and `max_range_size`. The settings of a session do;
+    /// settings a reader builds for its own merge bounds do not.
+    pub remote_merge: bool,
 }
 
 impl ReadSettings {
@@ -32,6 +36,7 @@ impl ReadSettings {
                 .get_settings()
                 .get_storage_io_max_page_bytes_for_read()?,
             parquet_fast_read_bytes: ctx.get_settings().get_parquet_fast_read_bytes()?,
+            remote_merge: true,
         })
     }
 }

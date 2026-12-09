@@ -14,4 +14,5 @@
 
 mod range_merger;
 
+pub use range_merger::RangeMergePolicy;
 pub use range_merger::RangeMerger;

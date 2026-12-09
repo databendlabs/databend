@@ -886,6 +886,7 @@ mod tests {
             max_gap_size: 48,
             max_range_size: 512 * 1024,
             parquet_fast_read_bytes: 0,
+            remote_merge: false,
         };
         Ok(SegmentZoneMapReader::new(
             op.clone(),

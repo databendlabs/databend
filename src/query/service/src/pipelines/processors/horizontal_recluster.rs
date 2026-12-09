@@ -709,6 +709,7 @@ impl ReclusterMergeFactory {
             max_gap_size: settings.get_storage_io_min_bytes_for_seek()?,
             max_range_size: settings.get_storage_io_max_page_bytes_for_read()?,
             parquet_fast_read_bytes: settings.get_parquet_fast_read_bytes()?,
+            remote_merge: false,
         };
         let requested_rows = (settings.get_max_block_size()? as usize).clamp(1, 8192);
         let mut input_blocks = Vec::with_capacity(task.parts.len());
@@ -1013,6 +1014,7 @@ mod tests {
                 max_gap_size: 48,
                 max_range_size: 512 * 1024,
                 parquet_fast_read_bytes: 0,
+                remote_merge: false,
             },
             batch_rows: 2,
             output_batch_rows: 2,

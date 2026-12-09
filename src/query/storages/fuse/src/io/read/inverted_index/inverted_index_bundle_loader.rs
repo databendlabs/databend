@@ -451,6 +451,7 @@ impl RemoteBundleFileHandle {
             max_gap_size: 0,
             max_range_size: MAX_MERGED_READ_SIZE as u64,
             parquet_fast_read_bytes: 0,
+            remote_merge: false,
         };
         let start = Instant::now();
         let read = storage

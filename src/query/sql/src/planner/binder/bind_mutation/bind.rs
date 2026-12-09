@@ -31,12 +31,14 @@ use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
+use crate::ColumnSet;
 use crate::IndexType;
 use crate::Metadata;
 use crate::ScalarBinder;
 use crate::ScalarExpr;
 use crate::Symbol;
 use crate::binder::Binder;
+use crate::binder::bind_mutation::in_place_update::reset_target_scan;
 use crate::binder::bind_mutation::mutation_expression::MutationExpression;
 use crate::binder::bind_mutation::mutation_expression::MutationExpressionBindResult;
 use crate::binder::util::TableIdentifier;
@@ -141,6 +143,10 @@ impl Binder {
             expected_ttl,
         } = mutation;
 
+        let update_from = matches!(&expression, MutationExpression::Update {
+            from: Some(_),
+            ..
+        });
         let (catalog_name, database_name, table_name, table_name_alias) = (
             target_table_identifier.catalog_name(),
             target_table_identifier.database_name(),
@@ -281,6 +287,43 @@ impl Binder {
         input = self.add_bound_columns_into_expr(&mut bind_context, input)?;
         required_columns.extend(bind_context.bound_internal_columns.values().copied());
 
+        let in_place = self.decide_in_place_update(
+            &table,
+            &bind_context,
+            &input,
+            &mutation_type,
+            &mutation_strategy,
+            update_from,
+            target_table_index,
+            target_table_row_id_index,
+            &mut matched_evaluators,
+        )?;
+        if in_place.is_some() {
+            // The matched clauses read target columns from the target blocks, not the input.
+            input = reset_target_scan(&input, target_table_index);
+            // The input carries `_row_id` and the source columns the clauses read; the joins
+            // and filters below the mutation add the columns of their own conditions.
+            let mut used_columns = ColumnSet::new();
+            for evaluator in &matched_evaluators {
+                let update_list = evaluator.update.iter().flat_map(|update| update.values());
+                for expr in evaluator.condition.iter().chain(update_list) {
+                    expr.collect_used_columns(&mut used_columns);
+                }
+            }
+            for evaluator in &unmatched_evaluators {
+                for expr in evaluator.condition.iter().chain(&evaluator.values) {
+                    expr.collect_used_columns(&mut used_columns);
+                }
+            }
+            used_columns.extend(bind_context.bound_internal_columns.values().copied());
+            let metadata = self.metadata.read();
+            required_columns.retain(|column| {
+                *column == target_table_row_id_index
+                    || (metadata.column(*column).table_index() != Some(target_table_index)
+                        && used_columns.contains(column))
+            });
+        }
+
         let mutation = crate::plans::Mutation {
             catalog_name,
             database_name,
@@ -305,6 +348,7 @@ impl Binder {
             direct_filter: vec![],
             truncate_table: false,
             expected_ttl,
+            in_place,
         };
 
         if mutation_strategy == MutationStrategy::NotMatchedOnly && !insert_only(&mutation) {

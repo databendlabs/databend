@@ -197,6 +197,7 @@ async fn test_read_units_mixes_disk_and_storage() {
         max_gap_size: 1_000,
         max_range_size: 10_000,
         parquet_fast_read_bytes: 0,
+        remote_merge: false,
     };
 
     // Unit 1 is on disk first.
@@ -239,6 +240,7 @@ async fn test_read_units_without_disk() {
         max_gap_size: 0,
         max_range_size: 10_000,
         parquet_fast_read_bytes: 0,
+        remote_merge: false,
     };
     for storage in [
         DiskCachedStorage::with_disk(op.clone(), None),
@@ -313,6 +315,7 @@ async fn test_concurrent_unit_misses_read_storage_once() {
         max_gap_size: 1_000,
         max_range_size: 10_000,
         parquet_fast_read_bytes: 0,
+        remote_merge: false,
     };
 
     let results = futures::future::join_all((0..16).map(|_| {
@@ -591,6 +594,7 @@ async fn test_bypass_reads_neither_look_up_nor_fill_the_disk_cache() {
                     max_gap_size: 0,
                     max_range_size: 1_000,
                     parquet_fast_read_bytes: 0,
+                    remote_merge: false,
                 },
             )
             .await
@@ -653,6 +657,7 @@ fn merged() -> ReadSettings {
         max_gap_size: 1_000,
         max_range_size: 10_000,
         parquet_fast_read_bytes: 0,
+        remote_merge: false,
     }
 }
 

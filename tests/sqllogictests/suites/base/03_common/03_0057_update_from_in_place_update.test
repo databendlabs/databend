@@ -1,0 +1,411 @@
+## UPDATE ... FROM with enable_mutation_in_place_update = 1: the updated rows stay in their
+## block, and error_on_nondeterministic_update keeps its meaning.
+
+statement ok
+CREATE OR REPLACE DATABASE test_update_in_place_update
+
+statement ok
+USE test_update_in_place_update
+
+## Keep the block layout each statement writes. An INSERT from numbers(n) whose blocks are
+## counted ends with ORDER BY: on a cluster, every node can read a part of numbers(n) and writes
+## its own blocks, and the sort gathers the rows to one node, which writes one block.
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE n (id INT, p INT NULL, s INT NULL)
+
+statement ok
+INSERT INTO n VALUES (1, NULL, 1), (1, 5, 2), (2, NULL, 7), (2, NULL, 8)
+
+statement ok
+CREATE OR REPLACE FUNCTION js_in_place_id (INT) RETURNS INT LANGUAGE javascript HANDLER = 'f' AS $$
+export function f(x) { return x; }
+$$
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE o1 (id INT, price INT, stock INT)
+
+statement ok
+INSERT INTO o1 VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3)
+
+statement ok
+set error_on_nondeterministic_update = 1
+
+statement error 1135
+UPDATE o1 SET price = n.p, stock = n.s FROM n WHERE o1.id = n.id
+
+## Each column a SET reads takes, per target row, the first non-NULL value among the matched
+## rows, independently of the other columns: price is 5, stock is 1 or 2. When all are NULL
+## the result is NULL.
+statement ok
+set error_on_nondeterministic_update = 0
+
+query I
+UPDATE o1 SET price = n.p, stock = n.s FROM n WHERE o1.id = n.id
+----
+2
+
+query IBB
+SELECT id, price = 5, stock IN (1, 2) FROM o1 WHERE id = 1
+----
+1 1 1
+
+query IIB
+SELECT id, price, stock IN (7, 8) FROM o1 WHERE id = 2
+----
+2 NULL 1
+
+query III
+SELECT id, price, stock FROM o1 WHERE id = 3
+----
+3 30 3
+
+## The any() rewrite does not cover a SET that calls a UDF: duplicate matches still fail.
+statement error 1135
+UPDATE o1 SET price = js_in_place_id(n.s) FROM n WHERE o1.id = n.id
+
+## MERGE INTO does not read error_on_nondeterministic_update.
+statement error 1135
+MERGE INTO o1 USING n ON o1.id = n.id WHEN MATCHED THEN UPDATE SET o1.price = n.p
+
+statement ok
+set error_on_nondeterministic_update = 1
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+statement ok
+CREATE TABLE o0 (id INT, price INT, stock INT)
+
+statement ok
+INSERT INTO o0 VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3)
+
+statement ok
+set error_on_nondeterministic_update = 1
+
+statement error 1135
+UPDATE o0 SET price = n.p, stock = n.s FROM n WHERE o0.id = n.id
+
+## Each column a SET reads takes, per target row, the first non-NULL value among the matched
+## rows, independently of the other columns: price is 5, stock is 1 or 2. When all are NULL
+## the result is NULL.
+statement ok
+set error_on_nondeterministic_update = 0
+
+query I
+UPDATE o0 SET price = n.p, stock = n.s FROM n WHERE o0.id = n.id
+----
+2
+
+query IBB
+SELECT id, price = 5, stock IN (1, 2) FROM o0 WHERE id = 1
+----
+1 1 1
+
+query IIB
+SELECT id, price, stock IN (7, 8) FROM o0 WHERE id = 2
+----
+2 NULL 1
+
+query III
+SELECT id, price, stock FROM o0 WHERE id = 3
+----
+3 30 3
+
+## The any() rewrite does not cover a SET that calls a UDF: duplicate matches still fail.
+statement error 1135
+UPDATE o0 SET price = js_in_place_id(n.s) FROM n WHERE o0.id = n.id
+
+## MERGE INTO does not read error_on_nondeterministic_update.
+statement error 1135
+MERGE INTO o0 USING n ON o0.id = n.id WHEN MATCHED THEN UPDATE SET o0.price = n.p
+
+statement ok
+set error_on_nondeterministic_update = 1
+
+## The in-place path keeps the updated rows in their block.
+query I
+SELECT count(DISTINCT _block_name) FROM o1
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM o0
+----
+2
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+## A source internal column is read in place, a target internal column keeps the
+## RowFetch-based path.
+statement ok
+CREATE TABLE src(id INT)
+
+statement ok
+INSERT INTO src VALUES (3)
+
+query I
+UPDATE o1 SET stock = length(s._block_name) FROM src AS s WHERE o1.id = s.id
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM o1
+----
+1
+
+query I
+UPDATE o1 SET stock = length(o1._block_name) FROM src AS s WHERE o1.id = s.id
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM o1
+----
+2
+
+query IB
+SELECT id, stock > 0 FROM o1 ORDER BY id
+----
+1 1
+2 1
+3 1
+
+## A SET of a cluster key column to the value WHERE equates it with stays in place, also when
+## duplicate matches take the first non-NULL value of each column.
+statement ok
+CREATE TABLE ck (id INT, part INT, v INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO ck VALUES (1, 7, 1), (2, 7, 2), (3, 8, 3)
+
+statement ok
+CREATE TABLE ck_src (id INT, part INT, v INT NULL)
+
+statement ok
+INSERT INTO ck_src VALUES (1, 7, NULL), (1, 7, 10), (2, 7, 20)
+
+statement error 1135
+UPDATE ck SET part = s.part, v = s.v FROM ck_src AS s WHERE ck.id = s.id AND ck.part = s.part
+
+statement ok
+set error_on_nondeterministic_update = 0
+
+query I
+UPDATE ck SET part = s.part, v = s.v FROM ck_src AS s WHERE ck.id = s.id AND ck.part = s.part
+----
+2
+
+statement ok
+set error_on_nondeterministic_update = 1
+
+query III
+SELECT id, part, v FROM ck ORDER BY id
+----
+1 7 10
+2 7 20
+3 8 3
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck
+----
+1
+
+## A SET of a cluster key column to another value stays in place, too: the block gets new
+## cluster statistics.
+query I
+UPDATE ck SET part = s.part + 1 FROM ck_src AS s WHERE ck.id = s.id AND s.v = 20
+----
+1
+
+query III
+SELECT id, part, v FROM ck ORDER BY id
+----
+1 7 10
+2 8 20
+3 8 3
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck
+----
+1
+
+query TT
+SELECT min, max FROM clustering_statistics('test_update_in_place_update', 'ck')
+----
+[7] [8]
+
+## An UPDATE ... FROM of a table with enable_partial_update writes the changed columns of each
+## block into a column group file of the block, or with enable_partial_update_dual_write also
+## the whole block. The table keeps its blocks.
+statement ok
+CREATE OR REPLACE TABLE pu_src AS SELECT number * 3 AS id, number AS v FROM numbers(100)
+
+statement ok
+CREATE OR REPLACE TABLE pu_ref(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO pu_ref SELECT number, number, 's' || number::STRING FROM numbers(300) ORDER BY number
+
+query I
+UPDATE pu_ref SET a = s.v + 1000 FROM pu_src AS s WHERE pu_ref.id = s.id
+----
+100
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
+statement ok
+CREATE OR REPLACE TABLE pu(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO pu SELECT number, number, 's' || number::STRING FROM numbers(300) ORDER BY number
+
+query I
+UPDATE pu SET a = s.v + 1000 FROM pu_src AS s WHERE pu.id = s.id
+----
+100
+
+query I
+SELECT block_count FROM fuse_snapshot('test_update_in_place_update', 'pu') LIMIT 1
+----
+3
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('test_update_in_place_update', 'pu') WHERE position('/_cg/' IN block_location) > 0
+----
+a
+
+query I
+SELECT count(*) FROM (SELECT * FROM pu EXCEPT SELECT * FROM pu_ref)
+----
+0
+
+query II
+SELECT id, a FROM pu WHERE a = 1099
+----
+297 1099
+
+statement ok
+SET enable_partial_update_dual_write = 1
+
+statement ok
+CREATE OR REPLACE TABLE pd(id INT NOT NULL, a INT, s STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO pd SELECT number, number, 's' || number::STRING FROM numbers(300) ORDER BY number
+
+query I
+UPDATE pd SET a = s.v + 1000 FROM pu_src AS s WHERE pd.id = s.id
+----
+100
+
+query B
+SELECT bool_and(position('/_b/' IN block_location) > 0) FROM fuse_block('test_update_in_place_update', 'pd')
+----
+1
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('test_update_in_place_update', 'pd') WHERE position('/_cg/' IN block_location) > 0
+----
+a
+
+query I
+SELECT count(*) FROM (SELECT * FROM pd EXCEPT SELECT * FROM pu_ref)
+----
+0
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
+## A wide source of which the SET and WHERE read a few columns: the input carries only those.
+## The result is that of the RowFetch-based path, `wr`, also with a WHERE on an unread column.
+statement ok
+CREATE OR REPLACE TABLE wt(id INT NOT NULL, a INT, b STRING, c INT)
+
+statement ok
+CREATE OR REPLACE TABLE wr(id INT NOT NULL, a INT, b STRING, c INT)
+
+statement ok
+CREATE OR REPLACE TABLE ws(id INT NOT NULL, x1 INT, x2 STRING, x3 INT, x4 INT, x5 STRING, x6 INT)
+
+statement ok
+INSERT INTO wt SELECT number, number, 'b' || number::STRING, 0 FROM numbers(50)
+
+statement ok
+INSERT INTO wr SELECT * FROM wt
+
+statement ok
+INSERT INTO ws SELECT number * 2, number, 'x' || number::STRING, number % 3, number + 7, 'y', number FROM numbers(20)
+
+query I
+UPDATE wt SET a = ws.x1 + ws.x4, b = ws.x2 FROM ws WHERE wt.id = ws.id AND ws.x3 > 0
+----
+13
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+query I
+UPDATE wr SET a = ws.x1 + ws.x4, b = ws.x2 FROM ws WHERE wr.id = ws.id AND ws.x3 > 0
+----
+13
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+query I
+SELECT count(*) FROM (SELECT * FROM wt EXCEPT SELECT * FROM wr)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM wr EXCEPT SELECT * FROM wt)
+----
+0
+
+query ITI
+SELECT id, b, a FROM wt WHERE id IN (2, 4, 6) ORDER BY id
+----
+2 x1 9
+4 x2 11
+6 b6 6
+
+## Virtual columns: the updated block is written whole, with the values of the update.
+statement ok
+CREATE OR REPLACE TABLE vj(id INT, v VARIANT) ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO vj VALUES (1, '{"a": 1}'), (2, '{"a": 2}'), (3, '{"a": 3}')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR vj
+
+query I
+UPDATE vj SET v = s.v FROM (SELECT 2 AS id, '{"a": 20}'::VARIANT AS v) s WHERE vj.id = s.id
+----
+1
+
+query IT
+SELECT id, v['a'] FROM vj ORDER BY id
+----
+1 1
+2 20
+3 3
+
+query I
+SELECT count(DISTINCT _block_name) FROM vj
+----
+1
+
+statement ok
+DROP FUNCTION js_in_place_id
+
+statement ok
+DROP DATABASE test_update_in_place_update

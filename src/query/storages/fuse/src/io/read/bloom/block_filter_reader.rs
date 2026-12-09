@@ -489,6 +489,7 @@ mod tests {
             max_gap_size: 0,
             max_range_size: 0,
             parquet_fast_read_bytes: 1024,
+            remote_merge: false,
         };
 
         let operator = opendal::Operator::via_iter(opendal::Scheme::Memory, [])?;
@@ -622,6 +623,7 @@ mod tests {
             max_gap_size: 0,
             max_range_size: 0,
             parquet_fast_read_bytes: data.len() as u64,
+            remote_merge: false,
         };
 
         let block_filter = load_bloom_filter_by_columns(
@@ -667,6 +669,7 @@ mod tests {
             max_gap_size: 0,
             max_range_size: 0,
             parquet_fast_read_bytes: data.len() as u64,
+            remote_merge: false,
         };
 
         // Warm the filter cache.

@@ -398,9 +398,13 @@ impl BlockWriter {
             column_top_n,
         };
 
-        Self::write_down_data_block(dal, serialized.block_raw_data, &block_location).await?;
-        Self::write_down_block_indexes(dal, serialized.block_indexes).await?;
-        Self::write_down_virtual_column_state(dal, serialized.virtual_column_state).await?;
+        // The files of a block are independent objects: they are written at the same time, and
+        // the first failed write cancels the others.
+        futures::try_join!(
+            Self::write_down_data_block(dal, serialized.block_raw_data, &block_location),
+            Self::write_down_block_indexes(dal, serialized.block_indexes),
+            Self::write_down_virtual_column_state(dal, serialized.virtual_column_state),
+        )?;
 
         Ok(extended_block_meta)
     }
@@ -554,6 +558,156 @@ impl BlockWriter {
             metrics_inc_block_virtual_column_write_bytes(index_size);
             metrics_inc_block_virtual_column_write_milliseconds(start.elapsed().as_millis() as u64);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use databend_common_exception::Result;
+    use databend_storages_common_table_meta::meta::BlockMeta;
+    use databend_storages_common_table_meta::meta::Compression;
+    use opendal::Buffer;
+    use opendal::Capability;
+    use opendal::Metadata;
+    use opendal::OperatorBuilder;
+    use opendal::Scheme;
+    use opendal::raw::Access;
+    use opendal::raw::AccessorInfo;
+    use opendal::raw::OpWrite;
+    use opendal::raw::RpWrite;
+    use opendal::raw::oio;
+    use parking_lot::Mutex;
+    use tokio::sync::Barrier;
+
+    use super::*;
+    use crate::io::write::block_index::PendingBloomIndex;
+    use crate::io::write::block_index::PendingIndexFile;
+
+    /// Stores the objects it is given, and completes no write before `barrier` sees as many
+    /// writes as it waits for: written one after the other, the files of a block never finish.
+    #[derive(Debug)]
+    struct BarrierStore {
+        barrier: Arc<Barrier>,
+        objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    }
+
+    struct BarrierWriter {
+        path: String,
+        data: Vec<u8>,
+        barrier: Arc<Barrier>,
+        objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    }
+
+    impl oio::Write for BarrierWriter {
+        async fn write(&mut self, bs: Buffer) -> opendal::Result<()> {
+            self.data.extend_from_slice(&bs.to_vec());
+            Ok(())
+        }
+
+        async fn close(&mut self) -> opendal::Result<Metadata> {
+            self.barrier.wait().await;
+            let data = std::mem::take(&mut self.data);
+            self.objects.lock().insert(self.path.clone(), data);
+            Ok(Metadata::default())
+        }
+
+        async fn abort(&mut self) -> opendal::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Access for BarrierStore {
+        type Reader = ();
+        type Writer = BarrierWriter;
+        type Lister = ();
+        type Deleter = ();
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_scheme(Scheme::S3.into_static())
+                .set_native_capability(Capability {
+                    write: true,
+                    ..Default::default()
+                });
+            info.into()
+        }
+
+        async fn write(&self, path: &str, _: OpWrite) -> opendal::Result<(RpWrite, BarrierWriter)> {
+            Ok((RpWrite::new(), BarrierWriter {
+                path: path.to_string(),
+                data: Vec::new(),
+                barrier: self.barrier.clone(),
+                objects: self.objects.clone(),
+            }))
+        }
+    }
+
+    fn serialization() -> BlockSerialization {
+        let block_meta = BlockMeta::new(
+            1,
+            1,
+            5,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            ("block".to_string(), 2),
+            Some(("bloom".to_string(), 2)),
+            5,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Zstd,
+            None,
+        );
+        BlockSerialization {
+            block_raw_data: Buffer::from(b"block".to_vec()),
+            block_meta,
+            block_indexes: PendingBlockIndexOutput {
+                bloom: Some(PendingBloomIndex {
+                    file: PendingIndexFile {
+                        location: ("bloom".to_string(), 2),
+                        data: Buffer::from(b"bloom".to_vec()),
+                    },
+                    ngram_size: None,
+                    column_distinct_count: HashMap::new(),
+                }),
+                ..Default::default()
+            },
+            virtual_column_state: None,
+            path_statistics: None,
+            column_hlls: None,
+            column_top_n: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_write_down_writes_the_block_and_its_index_at_the_same_time() -> Result<()> {
+        let objects = Arc::new(Mutex::new(HashMap::new()));
+        let op = OperatorBuilder::new(BarrierStore {
+            barrier: Arc::new(Barrier::new(2)),
+            objects: objects.clone(),
+        })
+        .finish();
+        let written = tokio::time::timeout(
+            Duration::from_secs(10),
+            BlockWriter::write_down(&op, serialization()),
+        )
+        .await
+        .expect("the block and bloom index writes wait for each other")?;
+        assert_eq!(written.block_meta.location.0, "block");
+        let objects = objects.lock();
+        assert_eq!(objects["block"], b"block");
+        assert_eq!(objects["bloom"], b"bloom");
         Ok(())
     }
 }

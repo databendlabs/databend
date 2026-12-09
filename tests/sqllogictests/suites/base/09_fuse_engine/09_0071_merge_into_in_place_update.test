@@ -1,0 +1,1730 @@
+## MERGE INTO with enable_mutation_in_place_update = 1: the matched rows are updated in
+## their block, and each matched block is read and written once. The results, the errors and
+## the affected row counts are those of the RowFetch-based path.
+
+statement ok
+CREATE OR REPLACE DATABASE test_in_place_update
+
+statement ok
+USE test_in_place_update
+
+## Keep the block layout each statement writes. An INSERT from numbers(n) whose blocks are
+## counted ends with ORDER BY: on a cluster, every node can read a part of numbers(n) and writes
+## its own blocks, and the sort gathers the rows to one node, which writes one block.
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE t(id INT, v INT NOT NULL, s STRING)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
+
+statement ok
+INSERT INTO t VALUES (4, 40, 'd'), (5, 50, 'e')
+
+statement ok
+CREATE TABLE blocks_before AS SELECT DISTINCT _block_name AS name FROM t
+
+statement ok
+CREATE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (2, 200, 'update'), (4, 0, 'skip')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'update' THEN UPDATE SET t.v = src.v
+----
+1
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 10 a
+2 200 b
+3 30 c
+4 40 d
+5 50 e
+
+## The updated row stays in its block: no block is added.
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 't') LIMIT 1
+----
+2
+
+query I
+SELECT count(DISTINCT _block_name) FROM t WHERE id IN (1, 2, 3)
+----
+1
+
+## The block of 4 is matched, but no row of it changes: it is not rewritten.
+query I
+SELECT count(*) FROM t WHERE _block_name IN (SELECT name FROM blocks_before)
+----
+2
+
+## A target row that several source rows match, of which one satisfies a WHEN clause.
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (1, 100, 'update'), (1, 0, 'skip'), (1, 0, 'skip')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'update' THEN UPDATE SET t.v = src.v
+----
+1
+
+## Several source rows delete one target row: it is deleted once.
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (3, 0, 'delete'), (3, 0, 'delete'), (5, 0, 'delete')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'delete' THEN DELETE
+----
+2
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 100 a
+2 200 b
+4 40 d
+
+## Every row of the block of 4 is deleted: the block is removed.
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 't') LIMIT 1
+----
+2
+
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (4, 0, 'delete')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN DELETE
+----
+1
+
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 't') LIMIT 1
+----
+1
+
+## A target row updated twice, or updated and deleted through two WHEN clauses, fails with
+## 1135 and changes nothing.
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (1, 1, 'update'), (1, 2, 'update')
+
+statement error 1135
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v
+
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (2, 1, 'update'), (2, 0, 'delete')
+
+statement error 1135
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'delete' THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = src.v
+
+statement error 1135
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'update' THEN UPDATE SET t.v = src.v WHEN MATCHED THEN DELETE
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 100 a
+2 200 b
+
+## MixedMatched: a NOT NULL target column becomes nullable in the join; the update casts it
+## back. A NULL assigned to it fails as in the RowFetch-based path.
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (1, 11, 'update'), (2, 0, 'delete'), (6, 60, 'insert')
+
+query III
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'delete' THEN DELETE WHEN MATCHED THEN UPDATE SET t.s = 'u' WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v, src.op)
+----
+1 1 1
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 100 u
+6 60 insert
+
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, op STRING)
+
+statement ok
+INSERT INTO src VALUES (1, NULL, 'update')
+
+statement error 1006
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, 0, src.op)
+
+statement error 1006
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+statement error 1006
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, 0, src.op)
+
+statement error 1006
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET t.v = src.v
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+## UPDATE * and a SET over target columns; enable_merge_into_row_fetch does not matter.
+statement ok
+set enable_merge_into_row_fetch = 0
+
+statement ok
+CREATE OR REPLACE TABLE src(id INT, v INT, s STRING)
+
+statement ok
+INSERT INTO src VALUES (1, 1000, 'star'), (6, 6000, 'star')
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE *
+----
+2
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 1000 star
+6 6000 star
+
+query I
+MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND t.v > 1000 THEN UPDATE SET t.v = t.v + 1, t.s = concat(t.s, src.s)
+----
+1
+
+query IIT
+SELECT id, v, s FROM t ORDER BY id
+----
+1 1000 star
+6 6001 starstar
+
+statement ok
+set enable_merge_into_row_fetch = 1
+
+## A SET of a cluster key column stays in place: a block in which a cluster key value changes
+## is sorted again and gets new cluster statistics, as an UPDATE writes it.
+statement ok
+CREATE OR REPLACE TABLE c(id INT, v INT) CLUSTER BY (id)
+
+statement ok
+INSERT INTO c VALUES (1, 1), (2, 2), (4, 4)
+
+query I
+MERGE INTO c USING (SELECT 1 AS id) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET c.id = 3
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM c
+----
+1
+
+query II
+SELECT id, v FROM c ORDER BY _row_id
+----
+2 2
+3 1
+4 4
+
+query TTI
+SELECT min, max, level FROM clustering_statistics('test_in_place_update', 'c')
+----
+[2] [4] 0
+
+query II
+SELECT id, v FROM c WHERE id = 3
+----
+3 1
+
+query I
+SELECT count(*) FROM c WHERE id = 1
+----
+0
+
+## A SET of a column the cluster key does not use stays in place.
+query I
+MERGE INTO c USING (SELECT 2 AS id) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET c.v = 20
+----
+1
+
+query II
+SELECT id, v FROM c ORDER BY id
+----
+2 20
+3 1
+4 4
+
+query I
+SELECT count(DISTINCT _block_name) FROM c
+----
+1
+
+## Expression and multi-column cluster keys.
+statement ok
+CREATE OR REPLACE TABLE ce(k INT, v INT) CLUSTER BY (k + 1)
+
+statement ok
+INSERT INTO ce VALUES (1, 1), (2, 2), (3, 3)
+
+query I
+MERGE INTO ce USING (SELECT 1 AS k, 9 AS new_k UNION ALL SELECT 3, 0) s ON ce.k = s.k WHEN MATCHED THEN UPDATE SET ce.k = s.new_k
+----
+2
+
+query II
+SELECT k, v FROM ce ORDER BY _row_id
+----
+0 3
+2 2
+9 1
+
+query TT
+SELECT min, max FROM clustering_statistics('test_in_place_update', 'ce')
+----
+[1] [10]
+
+query II
+SELECT k, v FROM ce WHERE k = 9
+----
+9 1
+
+statement ok
+CREATE OR REPLACE TABLE cm(a INT, b INT, v INT) CLUSTER BY (a, b)
+
+statement ok
+INSERT INTO cm VALUES (1, 1, 1), (1, 2, 2), (2, 1, 3)
+
+query I
+MERGE INTO cm USING (SELECT 2 AS v, 0 AS b UNION ALL SELECT 3, 5) s ON cm.v = s.v WHEN MATCHED THEN UPDATE SET cm.b = s.b
+----
+2
+
+query III
+SELECT a, b, v FROM cm ORDER BY _row_id
+----
+1 0 2
+1 1 1
+2 5 3
+
+query TT
+SELECT min, max FROM clustering_statistics('test_in_place_update', 'cm')
+----
+[1, 0] [2, 5]
+
+query III
+SELECT a, b, v FROM cm WHERE a = 2 AND b = 5
+----
+2 5 3
+
+## A Hilbert cluster key: the block gets the new bounds of each dimension.
+statement ok
+CREATE OR REPLACE TABLE ch(a INT, b INT, v INT) CLUSTER BY HILBERT(a, b)
+
+statement ok
+INSERT INTO ch VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)
+
+query I
+MERGE INTO ch USING (SELECT 1 AS v, 10 AS a UNION ALL SELECT 3, 0) s ON ch.v = s.v WHEN MATCHED THEN UPDATE SET ch.a = s.a
+----
+2
+
+query TT
+SELECT min, max FROM clustering_statistics('test_in_place_update', 'ch')
+----
+[0, 1] [10, 3]
+
+query III
+SELECT a, b, v FROM ch WHERE a = 10
+----
+10 1 1
+
+query I
+SELECT count(DISTINCT _block_name) FROM ch
+----
+1
+
+## A cluster key column assigned through UPDATE * to the value it holds keeps the block and its
+## cluster statistics, although ON does not equate the column with its new value.
+statement ok
+CREATE OR REPLACE TABLE cs(id INT, part INT, v INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO cs VALUES (1, 7, 1), (2, 7, 2), (3, 7, 3)
+
+statement ok
+CREATE OR REPLACE TABLE cs_src(id INT, part INT, v INT)
+
+statement ok
+INSERT INTO cs_src VALUES (1, 7, 10), (3, 7, 30), (4, 7, 40)
+
+query II
+MERGE INTO cs USING cs_src AS s ON cs.part = 7 AND cs.id = s.id WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *
+----
+1 2
+
+query III
+SELECT id, part, v FROM cs ORDER BY id
+----
+1 7 10
+2 7 2
+3 7 30
+4 7 40
+
+query I
+SELECT count(DISTINCT _block_name) FROM cs WHERE id IN (1, 2, 3)
+----
+1
+
+## Change tracking: the stream columns of a sorted block keep the position of each row in the
+## stored block, as with the setting off.
+statement ok
+CREATE OR REPLACE TABLE cc1(k INT, v INT) CLUSTER BY (k) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO cc1 VALUES (1, 10), (2, 20), (3, 30)
+
+query I
+MERGE INTO cc1 USING (SELECT 1 AS k) s ON cc1.k = s.k WHEN MATCHED THEN UPDATE SET cc1.k = 5
+----
+1
+
+query III
+SELECT k, v, _origin_block_row_num FROM cc1 ORDER BY k
+----
+2 20 1
+3 30 2
+5 10 0
+
+query I
+SELECT count(DISTINCT _block_name) FROM cc1
+----
+1
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+statement ok
+CREATE OR REPLACE TABLE cc0(k INT, v INT) CLUSTER BY (k) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO cc0 VALUES (1, 10), (2, 20), (3, 30)
+
+query I
+MERGE INTO cc0 USING (SELECT 1 AS k) s ON cc0.k = s.k WHEN MATCHED THEN UPDATE SET cc0.k = 5
+----
+1
+
+query III
+SELECT k, v, _origin_block_row_num FROM cc0 ORDER BY k
+----
+2 20 1
+3 30 2
+5 10 0
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+## A SET of a PARTITION BY column keeps the RowFetch-based path, where the updated row moves to
+## a new block:
+statement ok
+CREATE OR REPLACE TABLE p(id INT, v INT) PARTITION BY (v)
+
+statement ok
+INSERT INTO p VALUES (1, 1), (2, 1)
+
+query I
+MERGE INTO p USING (SELECT 1 AS id) s ON p.id = s.id WHEN MATCHED THEN UPDATE SET p.v = 2
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM p
+----
+2
+
+## A SET of a cluster key column to the value that ON equates it with keeps the column, so the
+## update stays in place, also through UPDATE *.
+statement ok
+CREATE OR REPLACE TABLE ck(k INT, part INT, v INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO ck VALUES (1, 7, 1), (2, 7, 2), (3, 8, 3)
+
+statement ok
+CREATE OR REPLACE TABLE ck_src(k INT, part INT, v INT)
+
+statement ok
+INSERT INTO ck_src VALUES (1, 7, 10), (2, 7, 20), (4, 7, 40)
+
+query II
+MERGE INTO ck USING ck_src AS s ON ck.part = s.part AND ck.k = s.k WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *
+----
+1 2
+
+query III
+SELECT k, part, v FROM ck ORDER BY k
+----
+1 7 10
+2 7 20
+3 8 3
+4 7 40
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck WHERE k IN (1, 2, 3)
+----
+1
+
+## The same through a constant, and through the condition of the WHEN clause.
+query I
+MERGE INTO ck USING (SELECT 100 AS v) s ON ck.part = 7 AND ck.k < 3 WHEN MATCHED THEN UPDATE SET ck.part = 7, ck.v = s.v
+----
+2
+
+query I
+MERGE INTO ck USING ck_src AS s ON ck.k = s.k WHEN MATCHED AND ck.part = s.part THEN UPDATE SET ck.part = s.part, ck.v = ck.v + 1
+----
+3
+
+query III
+SELECT k, part, v FROM ck ORDER BY k
+----
+1 7 101
+2 7 101
+3 8 3
+4 7 41
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck WHERE k IN (1, 2, 3)
+----
+1
+
+## When every assignment keeps its column, the matched rows still count as updated, and a
+## target row that two source rows match still fails with 1135.
+query I
+MERGE INTO ck USING ck_src AS s ON ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.k = s.k
+----
+3
+
+statement error 1135
+MERGE INTO ck USING (SELECT 1::INT AS k UNION ALL SELECT 1::INT) s ON ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.k = s.k
+
+query III
+SELECT k, part, v FROM ck ORDER BY k
+----
+1 7 101
+2 7 101
+3 8 3
+4 7 41
+
+## A TRY_CAST of a source column is evaluated: a value it cannot cast becomes NULL.
+query I
+MERGE INTO ck USING (SELECT 4::INT AS k, 'x' AS v) s ON ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.v = TRY_CAST(s.v AS INT)
+----
+1
+
+query I
+SELECT count(*) FROM ck WHERE k = 4 AND v IS NULL
+----
+1
+
+## A cluster key that may change stays in place, too: a value other than the one ON equates
+## the column with,
+query I
+MERGE INTO ck USING ck_src AS s ON ck.part = s.part AND ck.k = s.k WHEN MATCHED THEN UPDATE SET ck.part = s.part + 1
+----
+3
+
+query I
+SELECT count(DISTINCT _block_name) FROM ck WHERE k IN (1, 2, 3)
+----
+1
+
+query II
+SELECT k, part FROM ck ORDER BY k
+----
+1 8
+2 8
+3 8
+4 8
+
+## IS NOT DISTINCT FROM, which also holds for two NULLs,
+statement ok
+CREATE OR REPLACE TABLE nd(k INT, part INT) CLUSTER BY (part)
+
+statement ok
+INSERT INTO nd VALUES (1, NULL), (2, 2)
+
+query I
+MERGE INTO nd USING (SELECT 1::INT AS k, NULL::INT AS part) s ON nd.k = s.k AND nd.part IS NOT DISTINCT FROM s.part WHEN MATCHED THEN UPDATE *
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM nd
+----
+1
+
+## and a float, where -0.0 = 0.0.
+statement ok
+CREATE OR REPLACE TABLE fk(k FLOAT, v INT) CLUSTER BY (k)
+
+statement ok
+INSERT INTO fk VALUES (0.0, 1), (1.0, 2)
+
+query I
+MERGE INTO fk USING (SELECT -0.0::FLOAT AS k, 10::INT AS v) s ON fk.k = s.k WHEN MATCHED THEN UPDATE *
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM fk
+----
+1
+
+query I
+SELECT v FROM fk WHERE k = 0
+----
+10
+
+## A SET of -0.0 over 0.0 changes the value: the block keeps -0.0.
+query I
+MERGE INTO fk USING (SELECT -0.0::FLOAT AS k) s ON fk.v = 10 WHEN MATCHED THEN UPDATE SET fk.k = s.k
+----
+1
+
+query IB
+SELECT v, atan2(k, -1.0) < 0 FROM fk ORDER BY v
+----
+2 0
+10 1
+
+query I
+SELECT count(DISTINCT _block_name) FROM fk
+----
+1
+
+## A clause that reads a target internal column other than _row_id:
+statement ok
+CREATE OR REPLACE TABLE i(id INT, s STRING)
+
+statement ok
+INSERT INTO i VALUES (1, 'a'), (2, 'b')
+
+query I
+MERGE INTO i USING (SELECT 1 AS id) s ON i.id = s.id WHEN MATCHED THEN UPDATE SET i.s = i._block_name
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM i
+----
+2
+
+## A table with virtual columns stays in place: the block is written whole, with the block
+## meta of a new block, which has no virtual columns until they are refreshed, as after an
+## UPDATE. A read of the updated block never sees the virtual columns of the stored one.
+statement ok
+CREATE OR REPLACE TABLE j(id INT, v VARIANT) ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO j VALUES (1, '{"a": 1}'), (2, '{"a": 2}')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR j
+
+query B
+SELECT virtual_column_size > 0 FROM fuse_block('test_in_place_update', 'j')
+----
+1
+
+query I
+MERGE INTO j USING (SELECT 1 AS id) s ON j.id = s.id WHEN MATCHED THEN UPDATE SET j.v = '{"a": 10}'
+----
+1
+
+query IT
+SELECT id, v['a'] FROM j ORDER BY id
+----
+1 10
+2 2
+
+query I
+SELECT count(DISTINCT _block_name) FROM j
+----
+1
+
+query B
+SELECT virtual_column_size IS NULL FROM fuse_block('test_in_place_update', 'j')
+----
+1
+
+query IT
+SELECT id, v['a'] FROM j WHERE v['a'] = 10
+----
+1 10
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR j
+
+query IT
+SELECT id, v['a'] FROM j WHERE v['a'] > 1 ORDER BY id
+----
+1 10
+2 2
+
+## With enable_partial_update too, the block is written whole: column group files would leave
+## the virtual columns of the stored block.
+statement ok
+CREATE OR REPLACE TABLE jp(id INT, v VARIANT, n INT) ENABLE_VIRTUAL_COLUMN = true ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO jp VALUES (1, '{"a": 1}', 1), (2, '{"a": 2}', 2)
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR jp
+
+query II
+MERGE INTO jp USING (SELECT 2 AS id) s ON jp.id = s.id WHEN MATCHED AND jp.n < 0 THEN DELETE WHEN MATCHED THEN UPDATE SET jp.v = '{"a": 20}'
+----
+1 0
+
+query ITI
+SELECT id, v['a'], n FROM jp ORDER BY id
+----
+1 1 1
+2 20 2
+
+query I
+SELECT count(*) FROM fuse_column('test_in_place_update', 'jp') WHERE position('/_cg/' IN block_location) > 0
+----
+0
+
+## Change tracking: the stream columns of each row are those of the RowFetch-based path.
+statement ok
+set enable_mutation_in_place_update = 1
+
+statement ok
+CREATE OR REPLACE TABLE ct1(id INT, v INT) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct1 VALUES (1, 1), (2, 2), (3, 3)
+
+statement ok
+INSERT INTO ct1 VALUES (4, 4), (5, 5)
+
+query I
+MERGE INTO ct1 USING (SELECT number + 1 AS id FROM numbers(5) WHERE number IN (0, 3)) s ON ct1.id = s.id WHEN MATCHED THEN UPDATE SET ct1.v = ct1.v * 10
+----
+2
+
+query III
+MERGE INTO ct1 USING (SELECT 2 AS id UNION ALL SELECT 5 UNION ALL SELECT 6) s ON ct1.id = s.id WHEN MATCHED AND s.id = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET ct1.v = 50 WHEN NOT MATCHED THEN INSERT VALUES (s.id, 6)
+----
+1 1 1
+
+query IIIB
+SELECT min(id), max(id), count(*), any(_origin_version IS NULL) FROM ct1 GROUP BY _origin_block_id ORDER BY min(id)
+----
+1 3 2 0
+4 5 2 0
+6 6 1 1
+
+query III
+SELECT id, v, _origin_block_row_num FROM ct1 ORDER BY id
+----
+1 10 0
+3 3 2
+4 40 0
+5 50 1
+6 6 NULL
+
+query I
+SELECT count(DISTINCT _origin_version) FROM ct1
+----
+1
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+statement ok
+CREATE OR REPLACE TABLE ct0(id INT, v INT) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct0 VALUES (1, 1), (2, 2), (3, 3)
+
+statement ok
+INSERT INTO ct0 VALUES (4, 4), (5, 5)
+
+query I
+MERGE INTO ct0 USING (SELECT number + 1 AS id FROM numbers(5) WHERE number IN (0, 3)) s ON ct0.id = s.id WHEN MATCHED THEN UPDATE SET ct0.v = ct0.v * 10
+----
+2
+
+query III
+MERGE INTO ct0 USING (SELECT 2 AS id UNION ALL SELECT 5 UNION ALL SELECT 6) s ON ct0.id = s.id WHEN MATCHED AND s.id = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET ct0.v = 50 WHEN NOT MATCHED THEN INSERT VALUES (s.id, 6)
+----
+1 1 1
+
+query IIIB
+SELECT min(id), max(id), count(*), any(_origin_version IS NULL) FROM ct0 GROUP BY _origin_block_id ORDER BY min(id)
+----
+1 3 2 0
+4 5 2 0
+6 6 1 1
+
+query III
+SELECT id, v, _origin_block_row_num FROM ct0 ORDER BY id
+----
+1 10 0
+3 3 2
+4 40 0
+5 50 1
+6 6 NULL
+
+query I
+SELECT count(DISTINCT _origin_version) FROM ct0
+----
+1
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+## A clause that reads a stream column keeps the RowFetch-based path.
+query I
+MERGE INTO ct1 USING (SELECT 3 AS id) s ON ct1.id = s.id WHEN MATCHED THEN UPDATE SET ct1.v = ct1._origin_block_row_num
+----
+1
+
+query II
+SELECT id, v FROM ct1 WHERE id = 3
+----
+3 2
+
+query I
+SELECT count(DISTINCT _block_name) FROM ct1 WHERE id IN (1, 3)
+----
+2
+
+## A block whose updated rows keep their stored values is not written again. A block in which
+## one updated row changes a value is.
+statement ok
+CREATE OR REPLACE TABLE nop(id INT, v INT, s STRING) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO nop SELECT number, number, 's' || number::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO nop SELECT number + 100, number, 's' || (number + 100)::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+CREATE OR REPLACE TABLE nop_blocks AS SELECT DISTINCT _block_name AS name FROM nop
+
+query I
+MERGE INTO nop USING (SELECT id, v, s FROM nop WHERE id % 10 = 0) src ON nop.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v, s = src.s
+----
+20
+
+query I
+SELECT count(*) FROM nop WHERE _block_name IN (SELECT name FROM nop_blocks)
+----
+200
+
+query I
+MERGE INTO nop USING (SELECT id, if(id = 150, v + 1, v) AS v FROM nop WHERE id % 10 = 0) src ON nop.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v
+----
+20
+
+query I
+SELECT count(*) FROM nop WHERE _block_name IN (SELECT name FROM nop_blocks)
+----
+100
+
+query II
+SELECT id, v FROM nop WHERE id IN (140, 150) ORDER BY id
+----
+140 40
+150 51
+
+## A MERGE INTO of a table with enable_partial_update writes the changed columns of each
+## matched block into a column group file of the block: the table keeps its blocks. `pu_ref`
+## takes the same statements and rewrites whole blocks.
+statement ok
+SET enable_partial_update_dual_write = 0
+
+statement ok
+CREATE OR REPLACE TABLE pu(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE OR REPLACE TABLE pu_ref(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO pu SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300) ORDER BY number
+
+statement ok
+INSERT INTO pu_ref SELECT * FROM pu
+
+statement ok
+CREATE OR REPLACE TABLE pus AS SELECT number * 7 AS id FROM numbers(43)
+
+query I
+MERGE INTO pu USING pus ON pu.id = pus.id WHEN MATCHED THEN UPDATE SET a = pu.a + 1000, s = 'u' || pu.id::STRING
+----
+43
+
+query I
+MERGE INTO pu_ref USING pus ON pu_ref.id = pus.id WHEN MATCHED THEN UPDATE SET a = pu_ref.a + 1000, s = 'u' || pu_ref.id::STRING
+----
+43
+
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 'pu') LIMIT 1
+----
+3
+
+query B
+SELECT count(DISTINCT block_location) > (SELECT count(*) FROM fuse_block('test_in_place_update', 'pu')) FROM fuse_column('test_in_place_update', 'pu')
+----
+1
+
+## A second MERGE reads the split blocks and stacks a column group of a; it also inserts.
+query II
+MERGE INTO pu USING (SELECT number AS id FROM numbers(50) UNION ALL SELECT number + 300 FROM numbers(5)) s ON pu.id = s.id WHEN MATCHED THEN UPDATE SET a = pu.a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.id, 0, 'i', 'i')
+----
+5 50
+
+query II
+MERGE INTO pu_ref USING (SELECT number AS id FROM numbers(50) UNION ALL SELECT number + 300 FROM numbers(5)) s ON pu_ref.id = s.id WHEN MATCHED THEN UPDATE SET a = pu_ref.a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.id, 0, 'i', 'i')
+----
+5 50
+
+query I
+SELECT count(*) FROM (SELECT * FROM pu EXCEPT SELECT * FROM pu_ref)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM pu_ref EXCEPT SELECT * FROM pu)
+----
+0
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('test_in_place_update', 'pu') WHERE position('/_cg/' IN block_location) > 0 ORDER BY column_name
+----
+a
+s
+
+## Pruning sees the new values.
+query ITI
+SELECT id, s, a FROM pu WHERE a = 1001
+----
+0 u0 1001
+
+query IT
+SELECT id, s FROM pu WHERE s = 'u287'
+----
+287 u287
+
+query I
+SELECT count(*) FROM pu WHERE s = 's287'
+----
+0
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM pu
+----
+305 87900 301
+
+## A MERGE with a DELETE clause that deletes no row of a block writes its changed columns as
+## a column group file, too.
+query II
+MERGE INTO pu USING (SELECT 1 AS id) s ON pu.id = s.id WHEN MATCHED AND s.id < 0 THEN DELETE WHEN MATCHED THEN UPDATE SET c = 'x'
+----
+1 0
+
+query II
+MERGE INTO pu_ref USING (SELECT 1 AS id) s ON pu_ref.id = s.id WHEN MATCHED AND s.id < 0 THEN DELETE WHEN MATCHED THEN UPDATE SET c = 'x'
+----
+1 0
+
+query I
+SELECT count(*) FROM (SELECT * FROM pu EXCEPT SELECT * FROM pu_ref)
+----
+0
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('test_in_place_update', 'pu') WHERE position('/_cg/' IN block_location) > 0 ORDER BY column_name
+----
+a
+c
+s
+
+## A block from which rows are deleted is written whole: the columns the patch did not read
+## are read after it, for every stored row, and lose the deleted rows. A block whose rows are
+## all deleted is removed. In one MERGE: the first block deletes 10 rows and updates 10, the
+## second updates 10, the third is not matched, every row of the fourth is deleted.
+statement ok
+CREATE OR REPLACE TABLE pdl(id INT NOT NULL, a INT, s STRING, c STRING) ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE OR REPLACE TABLE pdl_ref(id INT NOT NULL, a INT, s STRING, c STRING)
+
+statement ok
+INSERT INTO pdl SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO pdl SELECT number + 100, number + 100, 's' || (number + 100)::STRING, 'c' || (number + 100)::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO pdl SELECT number + 200, number + 200, 's' || (number + 200)::STRING, 'c' || (number + 200)::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO pdl SELECT number + 300, number + 300, 's' || (number + 300)::STRING, 'c' || (number + 300)::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO pdl_ref SELECT * FROM pdl
+
+statement ok
+CREATE OR REPLACE TABLE pds AS SELECT number AS id, 'd' AS op FROM numbers(10) UNION ALL SELECT number + 10, 'u' FROM numbers(10) UNION ALL SELECT number + 100, 'u' FROM numbers(10) UNION ALL SELECT number + 300, 'd' FROM numbers(100)
+
+query II
+MERGE INTO pdl USING pds ON pdl.id = pds.id WHEN MATCHED AND pds.op = 'd' THEN DELETE WHEN MATCHED THEN UPDATE SET a = pdl.a + 1000
+----
+20 110
+
+query II
+MERGE INTO pdl_ref USING pds ON pdl_ref.id = pds.id WHEN MATCHED AND pds.op = 'd' THEN DELETE WHEN MATCHED THEN UPDATE SET a = pdl_ref.a + 1000
+----
+20 110
+
+query I
+SELECT count(*) FROM (SELECT * FROM pdl EXCEPT SELECT * FROM pdl_ref)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM pdl_ref EXCEPT SELECT * FROM pdl)
+----
+0
+
+query IIII
+SELECT count(*), sum(a), count(DISTINCT s), count(DISTINCT c) FROM pdl
+----
+290 64805 290 290
+
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 'pdl') LIMIT 1
+----
+3
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_in_place_update', 'pdl') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+a 1
+
+query IITT
+SELECT id, a, s, c FROM pdl WHERE id IN (9, 10, 19, 20, 100, 110) ORDER BY id
+----
+10 1010 s10 c10
+19 1019 s19 c19
+20 20 s20 c20
+100 1100 s100 c100
+110 110 s110 c110
+
+## A split block from which rows are deleted is read whole, from its base and its column
+## group files, and written whole: no column group file remains. The SET reads `a` from the
+## column group file.
+query II
+MERGE INTO pdl USING (SELECT number + 100 AS id, if(number < 5, 'd', 'u') AS op FROM numbers(10)) s ON pdl.id = s.id WHEN MATCHED AND s.op = 'd' THEN DELETE WHEN MATCHED THEN UPDATE SET s = 'v' || pdl.a::STRING
+----
+5 5
+
+query II
+MERGE INTO pdl_ref USING (SELECT number + 100 AS id, if(number < 5, 'd', 'u') AS op FROM numbers(10)) s ON pdl_ref.id = s.id WHEN MATCHED AND s.op = 'd' THEN DELETE WHEN MATCHED THEN UPDATE SET s = 'v' || pdl_ref.a::STRING
+----
+5 5
+
+query I
+SELECT count(*) FROM (SELECT * FROM pdl EXCEPT SELECT * FROM pdl_ref)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM pdl_ref EXCEPT SELECT * FROM pdl)
+----
+0
+
+query IITT
+SELECT id, a, s, c FROM pdl WHERE id BETWEEN 104 AND 110 ORDER BY id
+----
+105 1105 v1105 c105
+106 1106 v1106 c106
+107 1107 v1107 c107
+108 1108 v1108 c108
+109 1109 v1109 c109
+110 110 s110 c110
+
+query I
+SELECT count(*) FROM fuse_column('test_in_place_update', 'pdl') WHERE position('/_cg/' IN block_location) > 0
+----
+0
+
+## The next MERGE without deleted rows splits a block again.
+query II
+MERGE INTO pdl USING (SELECT 205 AS id) s ON pdl.id = s.id WHEN MATCHED AND s.id < 0 THEN DELETE WHEN MATCHED THEN UPDATE SET c = 'z'
+----
+1 0
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('test_in_place_update', 'pdl') WHERE position('/_cg/' IN block_location) > 0
+----
+c
+
+query T
+SELECT c FROM pdl WHERE id = 205
+----
+z
+
+## With change tracking, the column group file holds the stream columns, too: the rows the
+## MERGE does not change get their origin, as with a whole rewrite. `fuse_column` does not
+## list the stream columns.
+statement ok
+CREATE OR REPLACE TABLE ctp(id INT, v INT, s STRING) CHANGE_TRACKING = true ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE OR REPLACE TABLE ctr(id INT, v INT, s STRING) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ctp VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')
+
+statement ok
+INSERT INTO ctr VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')
+
+query I
+MERGE INTO ctp USING (SELECT 2 AS id) s ON ctp.id = s.id WHEN MATCHED THEN UPDATE SET ctp.v = 20
+----
+1
+
+query I
+MERGE INTO ctr USING (SELECT 2 AS id) s ON ctr.id = s.id WHEN MATCHED THEN UPDATE SET ctr.v = 20
+----
+1
+
+query IITBI
+SELECT id, v, s, _origin_version IS NULL, _origin_block_row_num FROM ctp ORDER BY id
+----
+1 1 a 0 0
+2 20 b 0 1
+3 3 c 0 2
+
+query I
+SELECT count(*) FROM (SELECT id, v, s, _origin_version IS NULL, _origin_block_row_num FROM ctp EXCEPT SELECT id, v, s, _origin_version IS NULL, _origin_block_row_num FROM ctr)
+----
+0
+
+query T
+SELECT DISTINCT column_name FROM fuse_column('test_in_place_update', 'ctp') WHERE position('/_cg/' IN block_location) > 0 ORDER BY column_name
+----
+v
+
+## A deleted row of a block with change tracking: the block is written whole, and the rows it
+## keeps keep their origin, as with a whole rewrite.
+query II
+MERGE INTO ctp USING (SELECT 1 AS id UNION ALL SELECT 3) s ON ctp.id = s.id WHEN MATCHED AND s.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET ctp.v = 30
+----
+1 1
+
+query II
+MERGE INTO ctr USING (SELECT 1 AS id UNION ALL SELECT 3) s ON ctr.id = s.id WHEN MATCHED AND s.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET ctr.v = 30
+----
+1 1
+
+query ITI
+SELECT id, s, v FROM ctp ORDER BY id
+----
+2 b 20
+3 c 30
+
+query I
+SELECT count(*) FROM (SELECT id, v, s, _origin_version IS NULL, _origin_block_row_num FROM ctp EXCEPT SELECT id, v, s, _origin_version IS NULL, _origin_block_row_num FROM ctr)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id, v, s, _origin_version IS NULL, _origin_block_row_num FROM ctr EXCEPT SELECT id, v, s, _origin_version IS NULL, _origin_block_row_num FROM ctp)
+----
+0
+
+## With enable_partial_update_dual_write, each matched block is also rewritten whole, under
+## _b/, and a later MERGE reads such blocks.
+statement ok
+SET enable_partial_update_dual_write = 1
+
+statement ok
+CREATE OR REPLACE TABLE pd(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO pd SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300) ORDER BY number
+
+query I
+MERGE INTO pd USING pus ON pd.id = pus.id WHEN MATCHED THEN UPDATE SET a = pd.a + 1000, s = 'u' || pd.id::STRING
+----
+43
+
+query II
+MERGE INTO pd USING (SELECT number AS id FROM numbers(50) UNION ALL SELECT number + 300 FROM numbers(5)) s ON pd.id = s.id WHEN MATCHED THEN UPDATE SET a = pd.a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.id, 0, 'i', 'i')
+----
+5 50
+
+query B
+SELECT bool_and(position('/_b/' IN block_location) > 0) FROM fuse_block('test_in_place_update', 'pd') WHERE row_count = 100
+----
+1
+
+query B
+SELECT count(*) = 3 FROM fuse_column('test_in_place_update', 'pd') WHERE position('/_cg/' IN block_location) > 0 AND column_name = 'a'
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT * FROM pd EXCEPT SELECT * FROM pu_ref WHERE id <> 1)
+----
+1
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM pd
+----
+305 87900 301
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
+## On a table with enable_partial_update, an UPDATE * writes per block the columns the source
+## changes: a block whose updated rows change some of the columns gets a column group file of
+## them, a block whose updated rows change every column is written whole, and a block whose
+## updated rows keep their values is not written. `us_ref` takes the same MERGE.
+statement ok
+CREATE OR REPLACE TABLE us(id INT NOT NULL, a INT, b STRING, c INT) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE OR REPLACE TABLE us_ref(id INT NOT NULL, a INT, b STRING, c INT) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO us SELECT number, number, 'b' || number::STRING, number * 2 FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO us SELECT number + 100, number + 100, 'b' || (number + 100)::STRING, (number + 100) * 2 FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO us SELECT number + 200, number + 200, 'b' || (number + 200)::STRING, (number + 200) * 2 FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO us SELECT number + 300, number + 300, 'b' || (number + 300)::STRING, (number + 300) * 2 FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO us_ref SELECT * FROM us
+
+statement ok
+CREATE OR REPLACE TABLE us_blocks AS SELECT DISTINCT _block_name AS name FROM us
+
+## The source: in the first block a changes; in the second b and c; in the third every column,
+## as ON matches id 1200 with the stored id 200; in the fourth no column. Id 999 is inserted.
+statement ok
+CREATE OR REPLACE TABLE us_src(id INT NOT NULL, a INT, b STRING, c INT)
+
+statement ok
+INSERT INTO us_src SELECT id, a + 1000, b, c FROM us WHERE id < 10
+
+statement ok
+INSERT INTO us_src SELECT id, a, 'u' || id::STRING, c + 1 FROM us WHERE id >= 100 AND id < 110
+
+statement ok
+INSERT INTO us_src SELECT id + 1000, a + 1000, 'u' || id::STRING, c + 1 FROM us WHERE id >= 200 AND id < 210
+
+statement ok
+INSERT INTO us_src SELECT * FROM us WHERE id >= 300 AND id < 310
+
+statement ok
+INSERT INTO us_src VALUES (999, 0, 'i', 0)
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
+query II
+MERGE INTO us USING us_src s ON us.id = s.id % 1000 WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *
+----
+1 40
+
+query II
+MERGE INTO us_ref USING us_src s ON us_ref.id = s.id % 1000 WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *
+----
+1 40
+
+query I
+SELECT count(*) FROM (SELECT * FROM us EXCEPT SELECT * FROM us_ref)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM us_ref EXCEPT SELECT * FROM us)
+----
+0
+
+## Only the fourth block keeps its location; the first two hold column groups of the changed
+## columns, the third is a new whole block.
+query I
+SELECT count(*) FROM us WHERE _block_name IN (SELECT name FROM us_blocks)
+----
+100
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_in_place_update', 'us') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+a 1
+b 1
+c 1
+
+query I
+SELECT block_count FROM fuse_snapshot('test_in_place_update', 'us') LIMIT 1
+----
+5
+
+query IIT
+SELECT id, a, b FROM us WHERE id IN (0, 100, 1200, 300, 999) ORDER BY id
+----
+0 1000 b0
+100 100 u100
+300 300 b300
+999 0 i
+1200 1200 u200
+
+## A MERGE whose source holds the stored values writes no block.
+statement ok
+CREATE OR REPLACE TABLE us_blocks AS SELECT DISTINCT _block_name AS name FROM us
+
+statement ok
+CREATE OR REPLACE TABLE us_same AS SELECT * FROM us WHERE id % 7 = 0
+
+query I
+MERGE INTO us USING us_same s ON us.id = s.id WHEN MATCHED THEN UPDATE *
+----
+58
+
+query I
+SELECT count(*) FROM us WHERE _block_name IN (SELECT name FROM us_blocks)
+----
+401
+
+## With enable_partial_update_dual_write, the blocks that change some columns are written
+## whole and with a column group file of those columns; the block that changes every column is
+## written whole only. `ud` starts as `us` did.
+statement ok
+SET enable_partial_update_dual_write = 1
+
+statement ok
+CREATE OR REPLACE TABLE ud(id INT NOT NULL, a INT, b STRING, c INT) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO ud SELECT number, number, 'b' || number::STRING, number * 2 FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ud SELECT number + 100, number + 100, 'b' || (number + 100)::STRING, (number + 100) * 2 FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ud SELECT number + 200, number + 200, 'b' || (number + 200)::STRING, (number + 200) * 2 FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ud SELECT number + 300, number + 300, 'b' || (number + 300)::STRING, (number + 300) * 2 FROM numbers(100) ORDER BY number
+
+statement ok
+CREATE OR REPLACE TABLE ud_blocks AS SELECT DISTINCT _block_name AS name FROM ud
+
+query II
+MERGE INTO ud USING us_src s ON ud.id = s.id % 1000 WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *
+----
+1 40
+
+query I
+SELECT count(*) FROM (SELECT * FROM ud EXCEPT SELECT * FROM us_ref)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM us_ref EXCEPT SELECT * FROM ud)
+----
+0
+
+query I
+SELECT count(*) FROM ud WHERE _block_name IN (SELECT name FROM ud_blocks)
+----
+100
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_in_place_update', 'ud') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+a 1
+b 1
+c 1
+
+## A later MERGE reads the dual-write blocks; the stored values write no block.
+statement ok
+CREATE OR REPLACE TABLE ud_blocks AS SELECT DISTINCT _block_name AS name FROM ud
+
+query I
+MERGE INTO ud USING us_same s ON ud.id = s.id WHEN MATCHED THEN UPDATE *
+----
+58
+
+query I
+SELECT count(*) FROM ud WHERE _block_name IN (SELECT name FROM ud_blocks)
+----
+401
+
+query I
+MERGE INTO ud USING (SELECT id, a + 1 AS a, b, c FROM us_same) s ON ud.id = s.id WHEN MATCHED THEN UPDATE *
+----
+58
+
+query III
+SELECT count(*), sum(a) - (SELECT sum(a) FROM us_ref), count(DISTINCT b) FROM ud
+----
+401 58 401
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
+## On a clustered table with enable_partial_update, a block whose updated rows keep their
+## cluster key values gets a column group file of the changed columns, and a block whose
+## cluster key values change is sorted and written whole with new cluster statistics, in the
+## same MERGE. `ck_r` takes the same MERGE and rewrites whole blocks.
+statement ok
+CREATE OR REPLACE TABLE ck_p(k INT, id INT NOT NULL, v INT, w STRING) CLUSTER BY (k) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE OR REPLACE TABLE ck_r(k INT, id INT NOT NULL, v INT, w STRING) CLUSTER BY (k) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO ck_p SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ck_p SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ck_p SELECT number % 10 + 20, number + 200, number, 'w' || (number + 200)::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ck_r SELECT * FROM ck_p WHERE id < 100
+
+statement ok
+INSERT INTO ck_r SELECT * FROM ck_p WHERE id >= 100 AND id < 200
+
+statement ok
+INSERT INTO ck_r SELECT * FROM ck_p WHERE id >= 200
+
+## In the first block v changes; in the second k changes.
+statement ok
+CREATE OR REPLACE TABLE ck_s AS SELECT k, id, v + 100 AS v, w FROM ck_p WHERE id < 10 UNION ALL SELECT k + 50, id, v, w FROM ck_p WHERE id >= 100 AND id < 105
+
+query I
+MERGE INTO ck_p USING ck_s s ON ck_p.id = s.id WHEN MATCHED THEN UPDATE *
+----
+15
+
+query I
+MERGE INTO ck_r USING ck_s s ON ck_r.id = s.id WHEN MATCHED THEN UPDATE *
+----
+15
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_p EXCEPT SELECT * FROM ck_r)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_r EXCEPT SELECT * FROM ck_p)
+----
+0
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_in_place_update', 'ck_p') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+v 1
+
+query TT
+SELECT min, max FROM clustering_statistics('test_in_place_update', 'ck_p') ORDER BY min
+----
+[0] [9]
+[10] [64]
+[20] [29]
+
+query I
+SELECT count(*) FROM (SELECT min, max, level FROM clustering_statistics('test_in_place_update', 'ck_p') EXCEPT SELECT min, max, level FROM clustering_statistics('test_in_place_update', 'ck_r'))
+----
+0
+
+## A SET of the cluster key and another column, reading neither the others: a block whose key
+## changes reads the other columns after its patch, before it is sorted.
+statement ok
+CREATE OR REPLACE TABLE ck_n(k INT, id INT NOT NULL, v INT, w STRING) CLUSTER BY (k) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO ck_n SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ck_n SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ck_n SELECT number % 10 + 20, number + 200, number, 'w' || (number + 200)::STRING FROM numbers(100) ORDER BY number
+
+query I
+MERGE INTO ck_n USING ck_s s ON ck_n.id = s.id WHEN MATCHED THEN UPDATE SET k = s.k, v = s.v
+----
+15
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_n EXCEPT SELECT * FROM ck_r)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_r EXCEPT SELECT * FROM ck_n)
+----
+0
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_in_place_update', 'ck_n') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+v 1
+
+query I
+SELECT count(*) FROM (SELECT min, max, level FROM clustering_statistics('test_in_place_update', 'ck_n') EXCEPT SELECT min, max, level FROM clustering_statistics('test_in_place_update', 'ck_r'))
+----
+0
+
+## A later MERGE reads the split block and the sorted one.
+query I
+MERGE INTO ck_n USING (SELECT id, k + 1 AS k FROM ck_n WHERE id % 10 = 0) s ON ck_n.id = s.id WHEN MATCHED THEN UPDATE SET k = s.k
+----
+30
+
+query I
+MERGE INTO ck_r USING (SELECT id, k + 1 AS k FROM ck_r WHERE id % 10 = 0) s ON ck_r.id = s.id WHEN MATCHED THEN UPDATE SET k = s.k
+----
+30
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_n EXCEPT SELECT * FROM ck_r)
+----
+0
+
+## A block from which rows are deleted while its cluster key values change: the columns not
+## read are read for every stored row, lose the deleted rows, and the block is sorted.
+query II
+MERGE INTO ck_n USING (SELECT id, k + 1 AS k, id % 20 = 5 AS d FROM ck_n WHERE id % 5 = 0) s ON ck_n.id = s.id WHEN MATCHED AND s.d THEN DELETE WHEN MATCHED THEN UPDATE SET k = s.k
+----
+45 15
+
+query II
+MERGE INTO ck_r USING (SELECT id, k + 1 AS k, id % 20 = 5 AS d FROM ck_r WHERE id % 5 = 0) s ON ck_r.id = s.id WHEN MATCHED AND s.d THEN DELETE WHEN MATCHED THEN UPDATE SET k = s.k
+----
+45 15
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_n EXCEPT SELECT * FROM ck_r)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_r EXCEPT SELECT * FROM ck_n)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT min, max, level FROM clustering_statistics('test_in_place_update', 'ck_n') EXCEPT SELECT min, max, level FROM clustering_statistics('test_in_place_update', 'ck_r'))
+----
+0
+
+## The same with a Hilbert cluster key, and with enable_partial_update_dual_write.
+statement ok
+CREATE OR REPLACE TABLE ck_h(k INT, id INT NOT NULL, v INT, w STRING) CLUSTER BY HILBERT(k, v) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE OR REPLACE TABLE ck_hr(k INT, id INT NOT NULL, v INT, w STRING) CLUSTER BY HILBERT(k, v) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO ck_h SELECT number % 10, number, number, 'w' || number::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ck_h SELECT number % 10 + 10, number + 100, number, 'w' || (number + 100)::STRING FROM numbers(100) ORDER BY number
+
+statement ok
+INSERT INTO ck_hr SELECT * FROM ck_h WHERE id < 100
+
+statement ok
+INSERT INTO ck_hr SELECT * FROM ck_h WHERE id >= 100
+
+## In the first block w changes; in the second k.
+statement ok
+CREATE OR REPLACE TABLE ck_hs AS SELECT k, id, v, 'x' || w AS w FROM ck_h WHERE id < 10 UNION ALL SELECT k + 50, id, v, w FROM ck_h WHERE id >= 100 AND id < 105
+
+query I
+MERGE INTO ck_h USING ck_hs s ON ck_h.id = s.id WHEN MATCHED THEN UPDATE *
+----
+15
+
+query I
+MERGE INTO ck_hr USING ck_hs s ON ck_hr.id = s.id WHEN MATCHED THEN UPDATE *
+----
+15
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_h EXCEPT SELECT * FROM ck_hr)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_hr EXCEPT SELECT * FROM ck_h)
+----
+0
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_in_place_update', 'ck_h') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+w 1
+
+statement ok
+SET enable_partial_update_dual_write = 1
+
+query I
+MERGE INTO ck_h USING (SELECT k + 1 AS k, id, v + 1 AS v, w FROM ck_h WHERE id IN (1, 2, 101)) s ON ck_h.id = s.id WHEN MATCHED THEN UPDATE SET k = s.k, v = s.v
+----
+3
+
+query I
+MERGE INTO ck_hr USING (SELECT k + 1 AS k, id, v + 1 AS v, w FROM ck_hr WHERE id IN (1, 2, 101)) s ON ck_hr.id = s.id WHEN MATCHED THEN UPDATE SET k = s.k, v = s.v
+----
+3
+
+query I
+SELECT count(*) FROM (SELECT * FROM ck_h EXCEPT SELECT * FROM ck_hr)
+----
+0
+
+statement ok
+SET enable_partial_update_dual_write = 0
+
+## On a partitioned table with enable_partial_update, the column group files keep the
+## partition statistics of the blocks: the partitions prune as before, and a compaction keeps
+## the partitions apart. An UPDATE * whose ON clause holds the partition key keeps it.
+statement ok
+CREATE OR REPLACE TABLE pp(p INT, id INT NOT NULL, v INT) PARTITION BY (p % 3) ROW_PER_BLOCK = 1000 BLOCK_PER_SEGMENT = 1000 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE OR REPLACE TABLE pp_r(p INT, id INT NOT NULL, v INT)
+
+statement ok
+INSERT INTO pp SELECT number, number, number FROM numbers(30) ORDER BY number % 3, number
+
+statement ok
+INSERT INTO pp SELECT number + 30, number + 30, number FROM numbers(30) ORDER BY number % 3, number
+
+statement ok
+INSERT INTO pp_r SELECT * FROM pp
+
+query II
+SELECT segment_count, block_count FROM fuse_snapshot('test_in_place_update', 'pp') LIMIT 1
+----
+6 6
+
+query I
+MERGE INTO pp USING (SELECT id, v + 100 AS v FROM pp WHERE p % 3 = 1) s ON pp.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v
+----
+20
+
+query I
+MERGE INTO pp_r USING (SELECT id, v + 100 AS v FROM pp_r WHERE p % 3 = 1) s ON pp_r.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v
+----
+20
+
+query I
+SELECT count(*) FROM (SELECT * FROM pp EXCEPT SELECT * FROM pp_r)
+----
+0
+
+query TI
+SELECT column_name, count(DISTINCT block_location) FROM fuse_column('test_in_place_update', 'pp') WHERE position('/_cg/' IN block_location) > 0 GROUP BY column_name ORDER BY column_name
+----
+v 2
+
+query T
+EXPLAIN SELECT p, v FROM pp WHERE p % 3 = 1
+----
+<slt:ignore>partitions total: 6<slt:ignore>partitions scanned: 2<slt:ignore>range pruning: 6 to 2<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO pp USING pp_r s ON pp.p = s.p AND pp.id = s.id WHEN MATCHED THEN UPDATE *
+----
+<slt:ignore>MutationInPlace<slt:ignore>partial update: column group<slt:ignore>
+
+query I
+MERGE INTO pp USING (SELECT p, id, v + 1 AS v FROM pp_r WHERE p % 3 = 2) s ON pp.p = s.p AND pp.id = s.id WHEN MATCHED THEN UPDATE *
+----
+20
+
+query I
+MERGE INTO pp_r USING (SELECT p, id, v + 1 AS v FROM pp_r WHERE p % 3 = 2) s ON pp_r.p = s.p AND pp_r.id = s.id WHEN MATCHED THEN UPDATE *
+----
+20
+
+query I
+SELECT count(*) FROM (SELECT * FROM pp EXCEPT SELECT * FROM pp_r)
+----
+0
+
+statement ok
+OPTIMIZE TABLE pp COMPACT SEGMENT
+
+statement ok
+OPTIMIZE TABLE pp COMPACT
+
+query I
+SELECT count(*) FROM (SELECT * FROM pp EXCEPT SELECT * FROM pp_r)
+----
+0
+
+query I
+SELECT max(partitions) FROM (SELECT count(DISTINCT p % 3) AS partitions FROM pp GROUP BY _block_name)
+----
+1
+
+query I
+SELECT count(*) FROM pp WHERE p = 4
+----
+1
+
+statement ok
+DROP DATABASE test_in_place_update

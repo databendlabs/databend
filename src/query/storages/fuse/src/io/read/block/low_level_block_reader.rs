@@ -1833,6 +1833,7 @@ mod tests {
                 max_gap_size: 48,
                 max_range_size: 64,
                 parquet_fast_read_bytes: 0,
+                remote_merge: false,
             });
         let block = FuseLowLevelBlockReader::create(options).unwrap();
         let mut column = block.read_column(0).unwrap();

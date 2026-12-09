@@ -1,0 +1,49 @@
+## The existing MERGE INTO and UPDATE ... FROM tests, run with enable_mutation_in_place_update = 1.
+## They must give the results they give with the setting off. Not included:
+## 09_0054_mutation_workers checks clustering_statistics, which reflects the block layout the
+## in-place path changes, and explain/merge_into checks EXPLAIN output.
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+include ./09_0026_merge_into.test
+
+include ./09_0030_issue_13610.test
+
+include ./09_0036_merge_into_without_distributed_enable.test
+
+include ./09_0037_target_build_merge_into_without_distributed_enable.test
+
+include ./09_0040_merge_into_issue_15643.test
+
+include ./09_0042_merge_into_issue_16588.test
+
+## 09_0042 drops the database it uses, and 09_0045 runs in the current database.
+statement ok
+USE default
+
+include ./09_0045_merge_into_issue_16581.test
+
+include ./09_0051_merge_into_block_id_repartition.test
+
+## 09_0051 drops the database it uses, and 09_0061 runs in the current database.
+statement ok
+USE default
+
+include ./09_0061_mutation_key_matrix.test
+
+include ./09_0070_mutation_ndv.test
+
+## 09_0070 drops the database it uses, and the next files run in the current database.
+statement ok
+USE default
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+include ../03_common/03_0048_nondeterministic_update.test
+
+include ../issues/issue_20259.test
+
+statement ok
+unset enable_mutation_in_place_update

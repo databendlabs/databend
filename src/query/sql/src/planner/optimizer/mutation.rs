@@ -146,7 +146,21 @@ pub(super) async fn optimize_mutation(
                 planned_input
             }
         }
-        MutationType::Update | MutationType::Delete => planned_input,
+        MutationType::Update => {
+            // An in-place UPDATE ... FROM is an inner join: with the source broadcast and each
+            // target row kept on the node that scanned it, all the matched rows of a target
+            // block are on that node.
+            if mutation.distributed
+                && mutation.in_place.is_some()
+                && inner_rel_op == RelOp::Join
+                && BroadcastToShuffleOptimizer::create().is_broadcast(&planned_input)?
+                && target_probe(&planned_input, mutation.target_table_index)?
+            {
+                mutation.row_id_shuffle = false;
+            }
+            planned_input
+        }
+        MutationType::Delete => planned_input,
     };
 
     Ok(Plan::DataMutation {
@@ -215,20 +229,105 @@ fn prepare_direct_source(s_expr: &SExpr, mutation: &mut Mutation) -> Result<Opti
     }
 }
 
+/// Whether each target row reaches the join `s_expr` on the node that scanned it: the target
+/// is scanned on its probe side, below no exchange and on the probe side of every join in
+/// between. A row id shuffle after such a join with a broadcast build side is not needed: the
+/// matched rows of a target block are on one node. Through an exchange, or from the build side
+/// of a join, the rows of a block may reach several nodes, which would patch it each.
 fn target_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
     if !matches!(s_expr.plan(), PhysicalRelOperator::Join(_)) {
         return Ok(false);
     }
 
-    fn contains_target_table(s_expr: &PExpr, target_table_index: usize) -> bool {
-        if let PhysicalRelOperator::Scan(scan) = s_expr.plan() {
-            scan.table_index == target_table_index
-        } else {
-            s_expr
-                .children()
-                .any(|child| contains_target_table(child, target_table_index))
+    fn scanned_on_this_node(s_expr: &PExpr, target_table_index: usize) -> bool {
+        match s_expr.plan() {
+            PhysicalRelOperator::Scan(scan) => scan.table_index == target_table_index,
+            PhysicalRelOperator::Join(_) => {
+                scanned_on_this_node(s_expr.probe_side_child(), target_table_index)
+            }
+            PhysicalRelOperator::Filter(_) | PhysicalRelOperator::EvalScalar(_) => {
+                scanned_on_this_node(s_expr.unary_child(), target_table_index)
+            }
+            _ => false,
         }
     }
 
-    Ok(contains_target_table(s_expr.child(0)?, target_table_index))
+    Ok(scanned_on_this_node(
+        s_expr.probe_side_child(),
+        target_table_index,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plans::Exchange;
+    use crate::plans::Filter;
+    use crate::plans::Scan;
+
+    const TARGET: usize = 1;
+
+    fn scan(table_index: usize) -> PExpr {
+        PExpr::create_leaf(PhysicalRelOperator::Scan(Scan {
+            table_index,
+            ..Default::default()
+        }))
+    }
+
+    fn exchange(kind: Exchange, child: PExpr) -> PExpr {
+        PExpr::create_unary(PhysicalRelOperator::Exchange(kind), child)
+    }
+
+    fn broadcast(child: PExpr) -> PExpr {
+        exchange(Exchange::Broadcast, child)
+    }
+
+    /// A join of `probe` with `build`.
+    fn join(probe: PExpr, build: PExpr) -> PExpr {
+        PExpr::create_binary(PhysicalRelOperator::Join(Join::default()), probe, build)
+    }
+
+    #[test]
+    fn test_target_probe_keeps_target_rows_on_their_node() -> Result<()> {
+        // The target scanned on the probe side of a broadcast join.
+        assert!(target_probe(
+            &join(scan(TARGET), broadcast(scan(0))),
+            TARGET
+        )?);
+        // Through a filter, and on the probe side of a join below.
+        let filtered = PExpr::create_unary(
+            PhysicalRelOperator::Filter(Filter { predicates: vec![] }),
+            scan(TARGET),
+        );
+        let below = join(filtered, broadcast(scan(2)));
+        assert!(target_probe(&join(below, broadcast(scan(0))), TARGET)?);
+        // Not a join.
+        assert!(!target_probe(&scan(TARGET), TARGET)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_target_probe_refuses_target_rows_that_move() -> Result<()> {
+        // The target on the build side.
+        assert!(!target_probe(
+            &join(scan(0), broadcast(scan(TARGET))),
+            TARGET
+        )?);
+        // An exchange on the probe side moves the target rows by the join key, so the rows of
+        // a block may reach several nodes.
+        let hashed = exchange(Exchange::NodeToNodeHash(vec![]), scan(TARGET));
+        assert!(!target_probe(&join(hashed, broadcast(scan(0))), TARGET)?);
+        let merged = exchange(Exchange::Merge, scan(TARGET));
+        assert!(!target_probe(&join(merged, broadcast(scan(0))), TARGET)?);
+        // A join below whose build side holds the target sends every target row to every node.
+        let below = join(scan(2), broadcast(scan(TARGET)));
+        assert!(!target_probe(&join(below, broadcast(scan(0))), TARGET)?);
+        // A hash join below moves the target rows, too.
+        let below = join(
+            exchange(Exchange::NodeToNodeHash(vec![]), scan(TARGET)),
+            exchange(Exchange::NodeToNodeHash(vec![]), scan(2)),
+        );
+        assert!(!target_probe(&join(below, broadcast(scan(0))), TARGET)?);
+        Ok(())
+    }
 }

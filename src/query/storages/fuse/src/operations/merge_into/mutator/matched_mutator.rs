@@ -54,6 +54,7 @@ use log::info;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::BlockReader;
+use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
 use crate::io::FuseCaches;
 use crate::io::SegmentCache;
@@ -69,11 +70,11 @@ use crate::operations::mutation::SegmentIndex;
 use crate::operations::read_block;
 
 pub(crate) struct AggregationContext {
-    write_settings: WriteSettings,
-    read_settings: ReadSettings,
-    block_builder: BlockBuilder,
-    block_reader: Arc<BlockReader>,
-    stream_ctx: Option<StreamContext>,
+    pub(crate) write_settings: WriteSettings,
+    pub(crate) read_settings: ReadSettings,
+    pub(crate) block_builder: BlockBuilder,
+    pub(crate) block_reader: Arc<BlockReader>,
+    pub(crate) stream_ctx: Option<StreamContext>,
 }
 
 type UpdateOffset = HashSet<usize>;
@@ -251,26 +252,10 @@ impl PreparedMatchedMutation {
                 logical_updated_rows,
                 logical_deleted_rows,
             } => {
-                let serialized = context.block_builder.build(block, |block, generator| {
-                    let state = generator.gen_with_origin_stats(block, origin_stats.clone())?;
-                    info!(
-                        "[MERGE-INTO] Serializing block with cluster stats: {:?}",
-                        state.cluster_stats
-                    );
-                    Ok(state)
-                })?;
-                let extended_block_meta =
-                    BlockWriter::write_down(&context.block_reader.operator(), serialized).await?;
-                metrics_inc_merge_into_replace_blocks_counter(1);
-                metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
-                Ok((
-                    MutationLogEntry::ReplacedBlock {
-                        index,
-                        block_meta: Arc::new(extended_block_meta),
-                    },
-                    logical_updated_rows,
-                    logical_deleted_rows,
-                ))
+                let serialized = serialize_rewritten_block(&context, block, origin_stats)?;
+                let entry =
+                    write_rewritten_block(&context, index, serialized, origin_num_rows).await?;
+                Ok((entry, logical_updated_rows, logical_deleted_rows))
             }
         }
     }
@@ -280,12 +265,68 @@ impl PreparedMatchedMutation {
     }
 }
 
+/// Encodes a rewritten target block, keeping the cluster level of the block it replaces.
+/// CPU-bound.
+pub(crate) fn serialize_rewritten_block(
+    context: &AggregationContext,
+    block: DataBlock,
+    origin_stats: Option<databend_storages_common_table_meta::meta::ClusterStatistics>,
+) -> Result<BlockSerialization> {
+    context.block_builder.build(block, |block, generator| {
+        let state = generator.gen_with_origin_stats(block, origin_stats.clone())?;
+        info!(
+            "[MERGE-INTO] Serializing block with cluster stats: {:?}",
+            state.cluster_stats
+        );
+        Ok(state)
+    })
+}
+
+/// Encodes a rewritten target block whose cluster key values changed, as an UPDATE writes a
+/// block: sorted by the cluster key, with new cluster statistics of level 0. CPU-bound.
+pub(crate) fn serialize_resorted_block(
+    context: &AggregationContext,
+    block: DataBlock,
+) -> Result<BlockSerialization> {
+    context.block_builder.build(block, |block, generator| {
+        let block = generator
+            .eval_operators
+            .iter()
+            .try_fold(block, |block, op| op.execute(&generator.func_ctx, block))?;
+        let sort_descs = generator.sort_descs();
+        let block = if sort_descs.is_empty() {
+            block
+        } else {
+            DataBlock::sort(&block, &sort_descs, None)?
+        };
+        generator.gen_stats_for_append(block)
+    })
+}
+
+/// Writes a block from [`serialize_rewritten_block`] and returns the log entry that replaces
+/// the block at `index` with it.
+pub(crate) async fn write_rewritten_block(
+    context: &AggregationContext,
+    index: BlockMetaIndex,
+    serialized: BlockSerialization,
+    origin_num_rows: usize,
+) -> Result<MutationLogEntry> {
+    let extended_block_meta =
+        BlockWriter::write_down(&context.block_reader.operator(), serialized).await?;
+    metrics_inc_merge_into_replace_blocks_counter(1);
+    metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
+    Ok(MutationLogEntry::ReplacedBlock {
+        index,
+        block_meta: Arc::new(extended_block_meta),
+    })
+}
+
 pub struct MatchedAggregatorConfig {
-    ctx: Arc<dyn TableContext>,
+    pub(crate) ctx: Arc<dyn TableContext>,
     file_owner: Arc<TableFileOwner>,
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
-    aggregation_ctx: Arc<AggregationContext>,
+    pub(crate) aggregation_ctx: Arc<AggregationContext>,
 }
 
 impl MatchedAggregatorConfig {
@@ -334,6 +375,16 @@ impl MatchedAggregatorConfig {
                 stream_ctx,
             }),
         })
+    }
+}
+
+impl MatchedAggregatorConfig {
+    pub(crate) async fn read_segment(&self, location: &Location) -> Result<SegmentInfo> {
+        let compact_segment_info = self
+            .segment_cache
+            .get_for_table(&self.file_owner, &self.segment_reader, location)
+            .await?;
+        compact_segment_info.try_into()
     }
 }
 
@@ -472,16 +523,7 @@ impl MatchedAggregator {
                         segment_idx
                     ))
                 })?;
-                let compact_segment_info = self
-                    .config
-                    .segment_cache
-                    .get_for_table(
-                        &self.config.file_owner,
-                        &self.config.segment_reader,
-                        location,
-                    )
-                    .await?;
-                entry.insert(compact_segment_info.try_into()?);
+                entry.insert(self.config.read_segment(location).await?);
             }
         }
 
