@@ -321,6 +321,59 @@ SELECT count(*) FROM (SELECT * FROM pd EXCEPT SELECT * FROM pu_ref)
 statement ok
 SET enable_partial_update_dual_write = 0
 
+## A wide source of which the SET and WHERE read a few columns: the input carries only those.
+## The result is that of the RowFetch-based path, `wr`, also with a WHERE on an unread column.
+statement ok
+CREATE OR REPLACE TABLE wt(id INT NOT NULL, a INT, b STRING, c INT)
+
+statement ok
+CREATE OR REPLACE TABLE wr(id INT NOT NULL, a INT, b STRING, c INT)
+
+statement ok
+CREATE OR REPLACE TABLE ws(id INT NOT NULL, x1 INT, x2 STRING, x3 INT, x4 INT, x5 STRING, x6 INT)
+
+statement ok
+INSERT INTO wt SELECT number, number, 'b' || number::STRING, 0 FROM numbers(50)
+
+statement ok
+INSERT INTO wr SELECT * FROM wt
+
+statement ok
+INSERT INTO ws SELECT number * 2, number, 'x' || number::STRING, number % 3, number + 7, 'y', number FROM numbers(20)
+
+query I
+UPDATE wt SET a = ws.x1 + ws.x4, b = ws.x2 FROM ws WHERE wt.id = ws.id AND ws.x3 > 0
+----
+13
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+query I
+UPDATE wr SET a = ws.x1 + ws.x4, b = ws.x2 FROM ws WHERE wr.id = ws.id AND ws.x3 > 0
+----
+13
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+query I
+SELECT count(*) FROM (SELECT * FROM wt EXCEPT SELECT * FROM wr)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM wr EXCEPT SELECT * FROM wt)
+----
+0
+
+query ITI
+SELECT id, b, a FROM wt WHERE id IN (2, 4, 6) ORDER BY id
+----
+2 x1 9
+4 x2 11
+6 b6 6
+
 statement ok
 DROP FUNCTION js_in_place_id
 

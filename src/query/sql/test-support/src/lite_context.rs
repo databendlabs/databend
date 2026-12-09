@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use databend_common_ast::ast::CreateTableSource;
+use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Statement;
 use databend_common_base::base::BuildInfo;
 use databend_common_base::base::BuildInfoRef;
@@ -255,6 +256,18 @@ impl DummyCatalog {
             .write()
             .unwrap()
             .insert((database.to_string(), table.name().to_string()), table);
+    }
+
+    fn set_table_engine(&self, database: &str, table_name: &str, engine: &str) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.engine = engine.to_string();
+            tables.insert(key, Arc::new(fake));
+        }
     }
 
     fn clear_tables(&self) {
@@ -1465,7 +1478,14 @@ impl LiteTableContext {
                     column_stats,
                     histograms,
                     stmt.table_options,
-                )
+                )?;
+                // `ENGINE = FUSE` marks the fake table as a fuse table, for the planning that
+                // depends on the engine.
+                if matches!(stmt.engine, Some(Engine::Fuse)) {
+                    self.default_catalog
+                        .set_table_engine(&database, &table_name, "FUSE");
+                }
+                Ok(())
             }
             _ => unsupported("lite sql harness table registration from non-DDL SQL"),
         }

@@ -74,7 +74,7 @@ CommitSink
 └── MutationInPlace
     ├── target table: default.test_explain_in_place_update.c
     └── HashJoin
-        ├── output columns: [c._row_id (#3), id (#0)]
+        ├── output columns: [c._row_id (#3)]
         ├── join type: INNER
         ├── build keys: [CAST(s.id (#0) AS Int32 NULL)]
         ├── probe keys: [c.id (#1)]
@@ -197,7 +197,7 @@ CommitSink
 └── MutationInPlace
     ├── target table: default.test_explain_in_place_update.c
     └── HashJoin
-        ├── output columns: [c._row_id (#4), v (#1), id (#0)]
+        ├── output columns: [c._row_id (#4), v (#1)]
         ├── join type: INNER
         ├── build keys: [CAST(s.id (#0) AS Int32 NULL)]
         ├── probe keys: [c.id (#2)]
@@ -243,7 +243,7 @@ CommitSink
     ├── target table: default.test_explain_in_place_update.pu
     ├── partial update: column group
     └── HashJoin
-        ├── output columns: [pu._row_id (#4), id (#0)]
+        ├── output columns: [pu._row_id (#4)]
         ├── join type: INNER
         ├── build keys: [CAST(s.id (#0) AS Int32)]
         ├── probe keys: [pu.id (#1)]
@@ -281,7 +281,7 @@ CommitSink
     ├── target table: default.test_explain_in_place_update.pu
     ├── partial update: dual write
     └── HashJoin
-        ├── output columns: [pu._row_id (#4), id (#0)]
+        ├── output columns: [pu._row_id (#4)]
         ├── join type: INNER
         ├── build keys: [CAST(s.id (#0) AS Int32)]
         ├── probe keys: [pu.id (#1)]
@@ -396,7 +396,7 @@ CommitSink
     ├── target table: default.test_explain_in_place_update.puc
     ├── partial update: column group
     └── HashJoin
-        ├── output columns: [puc._row_id (#5), id (#0), k (#1)]
+        ├── output columns: [puc._row_id (#5), k (#1)]
         ├── join type: INNER
         ├── build keys: [CAST(s.id (#0) AS Int32)]
         ├── probe keys: [puc.id (#3)]
@@ -414,6 +414,131 @@ CommitSink
             ├── table: default.test_explain_in_place_update.puc
             ├── scan id: 0
             ├── output columns: [id (#3), _row_id (#5)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
+## A wide source of which the clauses read few columns: the source scan and the join output
+## only those, `_row_id` and the ON columns.
+statement ok
+CREATE TABLE ws(id INT, x1 INT, x2 STRING, x3 INT, x4 INT, x5 STRING, x6 INT)
+
+statement ok
+INSERT INTO ws VALUES (1, 1, 'a', 1, 1, 'a', 1), (3, 3, 'c', 3, 3, 'c', 3)
+
+query T
+EXPLAIN MERGE INTO t USING ws ON t.id = ws.id WHEN MATCHED AND ws.x3 > 0 THEN UPDATE SET t.v = ws.x1
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.t
+    └── HashJoin
+        ├── output columns: [t._row_id (#10), ws.x1 (#1), ws.x3 (#3)]
+        ├── join type: INNER
+        ├── build keys: [ws.id (#0)]
+        ├── probe keys: [t.id (#7)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:ws.id (#0), probe targets:[t.id (#7)@scan1], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.67
+        ├── TableScan(Build)
+        │   ├── table: default.test_explain_in_place_update.ws
+        │   ├── scan id: 0
+        │   ├── output columns: [id (#0), x1 (#1), x3 (#3)]
+        │   ├── read rows: 2
+        │   ├── read size: < 1 KiB
+        │   ├── partitions total: 1
+        │   ├── partitions scanned: 1
+        │   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+        │   ├── push downs: [filters: [], limit: NONE]
+        │   └── estimated rows: 2.00
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.t
+            ├── scan id: 1
+            ├── output columns: [id (#7), _row_id (#10)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 2.00
+
+query T
+EXPLAIN MERGE INTO t USING ws ON t.id = ws.id WHEN MATCHED THEN UPDATE SET t.v = ws.x1 WHEN NOT MATCHED THEN INSERT (id, v, s) VALUES (ws.id, ws.x4, ws.x2)
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.t
+    └── HashJoin
+        ├── output columns: [ws.id (#0), ws.x1 (#1), ws.x2 (#2), ws.x4 (#4), t._row_id (#10)]
+        ├── join type: LEFT OUTER
+        ├── build keys: [t.id (#7)]
+        ├── probe keys: [ws.id (#0)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── estimated rows: 2.00
+        ├── TableScan(Build)
+        │   ├── table: default.test_explain_in_place_update.t
+        │   ├── scan id: 1
+        │   ├── output columns: [id (#7), _row_id (#10)]
+        │   ├── read rows: 2
+        │   ├── read size: < 1 KiB
+        │   ├── partitions total: 1
+        │   ├── partitions scanned: 1
+        │   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+        │   ├── push downs: [filters: [], limit: NONE]
+        │   └── estimated rows: 2.00
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.ws
+            ├── scan id: 0
+            ├── output columns: [id (#0), x1 (#1), x2 (#2), x4 (#4)]
+            ├── read rows: 2
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            └── estimated rows: 2.00
+
+query T
+EXPLAIN UPDATE t SET v = ws.x1 + ws.x4 FROM ws WHERE t.id = ws.id AND ws.x6 > 0
+----
+CommitSink
+└── MutationInPlace
+    ├── target table: default.test_explain_in_place_update.t
+    └── HashJoin
+        ├── output columns: [t._row_id (#10), ws.x1 (#4), ws.x4 (#7)]
+        ├── join type: INNER
+        ├── build keys: [ws.id (#3)]
+        ├── probe keys: [t.id (#0)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:ws.id (#3), probe targets:[t.id (#0)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.67
+        ├── TableScan(Build)
+        │   ├── table: default.test_explain_in_place_update.ws
+        │   ├── scan id: 1
+        │   ├── output columns: [id (#3), x1 (#4), x4 (#7)]
+        │   ├── read rows: 2
+        │   ├── read size: < 1 KiB
+        │   ├── partitions total: 1
+        │   ├── partitions scanned: 1
+        │   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+        │   ├── push downs: [filters: [is_true(ws.x6 (#9) > 0)], limit: NONE]
+        │   └── estimated rows: 2.00
+        └── TableScan(Probe)
+            ├── table: default.test_explain_in_place_update.t
+            ├── scan id: 0
+            ├── output columns: [id (#0), _row_id (#10)]
             ├── read rows: 2
             ├── read size: < 1 KiB
             ├── partitions total: 1

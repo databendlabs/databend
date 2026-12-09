@@ -31,6 +31,7 @@ use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
+use crate::ColumnSet;
 use crate::IndexType;
 use crate::Metadata;
 use crate::ScalarBinder;
@@ -300,10 +301,26 @@ impl Binder {
         if in_place.is_some() {
             // The matched clauses read target columns from the target blocks, not the input.
             input = reset_target_scan(&input, target_table_index);
+            // The input carries `_row_id` and the source columns the clauses read; the joins
+            // and filters below the mutation add the columns of their own conditions.
+            let mut used_columns = ColumnSet::new();
+            for evaluator in &matched_evaluators {
+                let update_list = evaluator.update.iter().flat_map(|update| update.values());
+                for expr in evaluator.condition.iter().chain(update_list) {
+                    expr.collect_used_columns(&mut used_columns);
+                }
+            }
+            for evaluator in &unmatched_evaluators {
+                for expr in evaluator.condition.iter().chain(&evaluator.values) {
+                    expr.collect_used_columns(&mut used_columns);
+                }
+            }
+            used_columns.extend(bind_context.bound_internal_columns.values().copied());
             let metadata = self.metadata.read();
             required_columns.retain(|column| {
                 *column == target_table_row_id_index
-                    || metadata.column(*column).table_index() != Some(target_table_index)
+                    || (metadata.column(*column).table_index() != Some(target_table_index)
+                        && used_columns.contains(column))
             });
         }
 
