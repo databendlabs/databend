@@ -423,7 +423,7 @@ CREATE TABLE z1(c0BOOLEAN BOOL NULL DEFAULT(true))
 statement ok
 INSERT INTO z0(c1float, c0boolean) VALUES (0.27563244104385376, false), (0.7913353443145752, false)
 
-query 
+query BBR
 select * from z1 right join z0 on false limit 0
 ----
 
@@ -488,3 +488,215 @@ drop table t1
 
 statement ok
 drop table t2
+
+# Broadcast RIGHT / RIGHT ANTI / RIGHT SEMI with Serial probe (Limit / DummyTableScan)
+statement ok
+CREATE TABLE t_serial_probe_l (k INT NOT NULL)
+
+statement ok
+INSERT INTO t_serial_probe_l VALUES (1), (2)
+
+statement ok
+INSERT INTO t_serial_probe_l VALUES (3), (4), (5)
+
+statement ok
+CREATE TABLE t_serial_probe_r (k INT NOT NULL)
+
+statement ok
+INSERT INTO t_serial_probe_r VALUES (1), (3), (5)
+
+statement ok
+INSERT INTO t_serial_probe_r VALUES (6), (7), (8)
+
+statement ok
+SET enable_experimental_new_join = 1
+
+statement ok
+SET enforce_broadcast_join = 1
+
+statement ok
+SET disable_join_reorder = 1
+
+query II
+SELECT l.k, r.k FROM (SELECT k FROM t_serial_probe_l LIMIT 5) l RIGHT JOIN t_serial_probe_r r ON l.k = r.k ORDER BY r.k
+----
+1 1
+3 3
+5 5
+NULL 6
+NULL 7
+NULL 8
+
+query I
+SELECT r.k FROM (SELECT k FROM t_serial_probe_l LIMIT 5) l RIGHT ANTI JOIN t_serial_probe_r r ON l.k = r.k ORDER BY r.k
+----
+6
+7
+8
+
+query I
+SELECT r.k FROM (SELECT k FROM t_serial_probe_l LIMIT 5) l RIGHT SEMI JOIN t_serial_probe_r r ON l.k = r.k ORDER BY r.k
+----
+1
+3
+5
+
+query II
+SELECT l.k, r.k FROM (SELECT 1 AS k) l RIGHT JOIN t_serial_probe_r r ON l.k = r.k ORDER BY r.k
+----
+1 1
+NULL 3
+NULL 5
+NULL 6
+NULL 7
+NULL 8
+
+# Root-fragment UNION ALL with constant branch + broadcast RIGHT / RIGHT ANTI / RIGHT SEMI
+query I
+SELECT x FROM (SELECT 0 AS x UNION ALL SELECT COALESCE(l.k, r.k * 10) AS x FROM t_serial_probe_l l RIGHT OUTER JOIN t_serial_probe_r r ON l.k = r.k) ORDER BY x
+----
+0
+1
+3
+5
+60
+70
+80
+
+query I
+SELECT x FROM (SELECT 0 AS x UNION ALL SELECT r.k AS x FROM t_serial_probe_l l RIGHT ANTI JOIN t_serial_probe_r r ON l.k = r.k) ORDER BY x
+----
+0
+6
+7
+8
+
+query I
+SELECT x FROM (SELECT 0 AS x UNION ALL SELECT r.k AS x FROM t_serial_probe_l l RIGHT SEMI JOIN t_serial_probe_r r ON l.k = r.k) ORDER BY x
+----
+0
+1
+3
+5
+
+# Recursive CTE containing broadcast RIGHT OUTER JOIN (must strip exchange cleanly without sync deadlock)
+query II
+WITH RECURSIVE rec(step, val) AS (
+    SELECT CAST(0 AS BIGINT), CAST(1 AS INT)
+    UNION ALL
+    SELECT CASE WHEN rec.step IS NULL THEN CAST(99 AS BIGINT) ELSE rec.step + 1 END, r.k
+    FROM rec
+    RIGHT OUTER JOIN t_serial_probe_r r ON rec.val = r.k
+    WHERE (rec.step IS NULL OR rec.step < 1) AND r.k <= 3
+)
+SELECT step, val FROM rec ORDER BY step, val
+----
+0 1
+1 1
+99 3
+
+# Multi-block probe broadcast RIGHT OUTER / RIGHT ANTI with LIMIT (every build row is matched;
+# early-finishing worker must never cause peer worker to emit bogus NULL-extended or anti rows)
+statement ok
+CREATE TABLE t_bcast_lim_l (k INT NOT NULL)
+
+statement ok
+INSERT INTO t_bcast_lim_l SELECT number % 8 + 1 FROM numbers(32)
+
+statement ok
+INSERT INTO t_bcast_lim_l SELECT number % 8 + 1 FROM numbers(32)
+
+statement ok
+INSERT INTO t_bcast_lim_l SELECT number % 8 + 1 FROM numbers(32)
+
+statement ok
+INSERT INTO t_bcast_lim_l SELECT number % 8 + 1 FROM numbers(32)
+
+statement ok
+CREATE TABLE t_bcast_lim_r (k INT NOT NULL)
+
+statement ok
+INSERT INTO t_bcast_lim_r VALUES (1), (2), (3), (4), (5), (6), (7), (8)
+
+query I
+SELECT count(*) FROM (SELECT l.k AS lk, r.k AS rk FROM t_bcast_lim_l l RIGHT OUTER JOIN t_bcast_lim_r r ON l.k = r.k LIMIT 2) WHERE lk IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT r.k FROM t_bcast_lim_l l RIGHT ANTI JOIN t_bcast_lim_r r ON l.k = r.k LIMIT 2)
+----
+0
+
+statement ok
+DROP TABLE t_bcast_lim_l
+
+statement ok
+DROP TABLE t_bcast_lim_r
+
+statement ok
+SET disable_join_reorder = 0
+
+statement ok
+SET enforce_broadcast_join = 0
+
+# Geometry ordering parity for ROW_NUMBER() = 1 vs general window sort
+query TT
+WITH pts(k, g) AS (
+    SELECT 'p', to_geometry('POINT(10 0)')
+    UNION ALL
+    SELECT 'p', to_geometry('POINT(2 0)')
+)
+SELECT
+    (SELECT st_astext(g) FROM pts QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY g) = 1),
+    (SELECT st_astext(g) FROM (SELECT g, ROW_NUMBER() OVER (PARTITION BY k ORDER BY g) AS rn FROM pts QUALIFY rn <= 2) WHERE rn = 1)
+----
+POINT(2 0) POINT(2 0)
+
+# Multi-block MatchedOnly MERGE INTO with 2 guarded WHEN MATCHED clauses must short-circuit left-to-right
+statement ok
+CREATE TABLE t_merge_sc_target (id INT, v INT)
+
+statement ok
+INSERT INTO t_merge_sc_target VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO t_merge_sc_target VALUES (3, 30), (4, 40)
+
+statement ok
+CREATE TABLE t_merge_sc_src (id INT, op VARCHAR, payload VARCHAR)
+
+statement ok
+INSERT INTO t_merge_sc_src VALUES (1, 'del', 'invalid-json{'), (2, 'upd', '{"x":200}')
+
+statement ok
+INSERT INTO t_merge_sc_src VALUES (3, 'del', 'broken-json['), (4, 'upd', '{"x":-5}')
+
+statement ok
+SET max_block_size = 2
+
+statement ok
+MERGE INTO t_merge_sc_target t USING t_merge_sc_src s ON t.id = s.id
+WHEN MATCHED AND s.op = 'del' THEN DELETE
+WHEN MATCHED AND parse_json(s.payload)['x']::INT > 0 THEN UPDATE SET t.v = parse_json(s.payload)['x']::INT
+
+statement ok
+SET max_block_size = 65536
+
+query II
+SELECT id, v FROM t_merge_sc_target ORDER BY id
+----
+2 200
+4 40
+
+statement ok
+DROP TABLE t_merge_sc_target
+
+statement ok
+DROP TABLE t_merge_sc_src
+
+statement ok
+DROP TABLE t_serial_probe_l
+
+statement ok
+DROP TABLE t_serial_probe_r

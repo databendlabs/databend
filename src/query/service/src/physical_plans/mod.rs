@@ -13,12 +13,14 @@
 // limitations under the License.
 
 mod index_top_n;
+mod mutation_guard;
 mod physical_adaptive_topk_count;
 mod physical_add_stream_column;
 mod physical_aggregate_expand;
 mod physical_aggregate_final;
 mod physical_aggregate_partial;
 mod physical_async_func;
+mod physical_attach_broadcast_row_id;
 #[allow(dead_code)]
 mod physical_broadcast;
 mod physical_cache_scan;
@@ -75,6 +77,7 @@ pub use physical_aggregate_expand::AggregateExpand;
 pub use physical_aggregate_final::AggregateFinal;
 pub use physical_aggregate_partial::AggregatePartial;
 pub use physical_async_func::AsyncFunction;
+pub use physical_attach_broadcast_row_id::*;
 pub use physical_broadcast::BroadcastSink;
 pub use physical_broadcast::*;
 pub use physical_cache_scan::CacheScan;

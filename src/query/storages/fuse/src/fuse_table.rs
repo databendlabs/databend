@@ -263,11 +263,7 @@ impl FuseTable {
             .cloned()
             .unwrap_or_default();
 
-        let bloom_index_cols = table_info
-            .options()
-            .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
-            .and_then(|s| s.parse::<BloomIndexColumns>().ok())
-            .unwrap_or(BloomIndexColumns::All);
+        let bloom_index_cols = Self::resolve_bloom_index_cols(&table_info);
         let bloom_index_type = table_info
             .options()
             .get(OPT_KEY_BLOOM_INDEX_TYPE)
@@ -672,6 +668,20 @@ impl FuseTable {
 
     pub fn is_transient(&self) -> bool {
         self.table_info.meta.options.contains_key("TRANSIENT")
+    }
+
+    pub(crate) fn resolve_bloom_index_cols(table_info: &TableInfo) -> BloomIndexColumns {
+        table_info
+            .options()
+            .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
+            .and_then(|s| s.parse::<BloomIndexColumns>().ok())
+            .unwrap_or_else(|| {
+                if is_temp_table_by_table_info(table_info) {
+                    BloomIndexColumns::None
+                } else {
+                    BloomIndexColumns::All
+                }
+            })
     }
 
     /// This table, as named in the error of a missing file of it.
@@ -1213,7 +1223,9 @@ impl Table for FuseTable {
     }
 
     fn supported_lazy_materialize(&self) -> bool {
-        !self.table_info.is_shared()
+        // The `_row_id` of a CHANGES scan does not address blocks of the table snapshot, see
+        // `FusePruner::stream_pruning`, so its rows can not be fetched back by row id.
+        !self.table_info.is_shared() && self.changes_desc.is_none()
     }
 
     fn support_column_projection(&self) -> bool {
@@ -1903,11 +1915,13 @@ mod tests {
     use databend_common_meta_app::storage::S3StorageClass;
     use databend_common_meta_app::storage::StorageParams;
     use databend_common_meta_app::storage::StorageS3Config;
+    use databend_storages_common_table_meta::table::OPT_KEY_BLOOM_INDEX_COLUMNS;
     use databend_storages_common_table_meta::table::OPT_KEY_S3_STORAGE_CLASS;
     use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
     use databend_storages_common_table_meta::table_id_ranges::TEMP_TBL_ID_BEGIN;
 
     use super::ApproxDistinctColumns;
+    use super::BloomIndexColumns;
     use super::FuseTable;
     use super::TableStorageKind;
     use super::allow_credential_chain_for_s3;
@@ -2170,5 +2184,52 @@ mod tests {
 
         assert_eq!(fields.len(), 1);
         assert_eq!(fields.values().next().unwrap().name(), "a");
+    }
+
+    #[test]
+    fn test_resolve_bloom_index_cols_defaults() {
+        let regular = table_info_with_db("default");
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&regular),
+            BloomIndexColumns::All
+        ));
+
+        // TRANSIENT tables without explicit `bloom_index_columns` keep BloomIndexColumns::All.
+        let mut transient = table_info_with_db("default");
+        transient
+            .meta
+            .options
+            .insert("TRANSIENT".to_owned(), "T".to_owned());
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&transient),
+            BloomIndexColumns::All
+        ));
+
+        let mut transient_explicit = transient.clone();
+        transient_explicit
+            .meta
+            .options
+            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), "a,b".to_owned());
+        match FuseTable::resolve_bloom_index_cols(&transient_explicit) {
+            BloomIndexColumns::Specify(cols) => assert_eq!(cols, vec!["a", "b"]),
+            _ => panic!("expected explicit BloomIndexColumns::Specify for TRANSIENT table"),
+        }
+
+        // TEMP tables (including materialized CTEs) default to BloomIndexColumns::None.
+        let temp = temp_table_info();
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&temp),
+            BloomIndexColumns::None
+        ));
+
+        let mut temp_explicit = temp_table_info();
+        temp_explicit
+            .meta
+            .options
+            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), "id".to_owned());
+        match FuseTable::resolve_bloom_index_cols(&temp_explicit) {
+            BloomIndexColumns::Specify(cols) => assert_eq!(cols, vec!["id"]),
+            _ => panic!("expected explicit BloomIndexColumns::Specify for TEMP table"),
+        }
     }
 }

@@ -31,6 +31,7 @@ use super::TypeCheckAdapter;
 use super::TypeChecker;
 use crate::ColumnEntry;
 use crate::binder::NameResolutionResult;
+use crate::binder::missing_masking_policy_hint;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
@@ -335,6 +336,13 @@ where A: TypeCheckAdapter
                                 policy_info.policy_id,
                                 policy_info.columns_ids.clone(),
                                 table_schema,
+                                missing_masking_policy_hint(
+                                    self.dialect,
+                                    table_entry.database(),
+                                    table_entry.name(),
+                                    &column_binding.column_name,
+                                    policy_info.policy_id,
+                                ),
                             )
                         })
                 } else {
@@ -342,13 +350,20 @@ where A: TypeCheckAdapter
                 }
             }; // metadata lock is released here
 
-            if let Some((policy_id, using_columns, table_schema)) = policy_data {
+            if let Some((policy_id, using_columns, table_schema, missing_policy_hint)) = policy_data
+            {
                 let Some(cached) = self.adapter.resolve_data_mask_policy(policy_id).map_err(
                     |err| {
-                        ErrorCode::UnknownMaskPolicy(format!(
+                        let policy_missing = err.code() == ErrorCode::UNKNOWN_MASK_POLICY;
+                        let err = ErrorCode::UnknownMaskPolicy(format!(
                             "Failed to load masking policy (id: {policy_id}) for column '{}': {err}. Query denied to prevent potential data leakage. Please verify the policy still exists and meta service is available",
                              column_binding.column_name
-                        ))
+                        ));
+                        if policy_missing {
+                            err.add_message_back(&missing_policy_hint)
+                        } else {
+                            err
+                        }
                     },
                 )?
                 else {

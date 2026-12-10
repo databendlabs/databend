@@ -94,7 +94,7 @@ impl HashJoinSpiller {
         let operator = DataOperator::instance().spill_operator();
         let spiller = Spiller::create(ctx.clone(), operator, spill_config)?;
 
-        let num_partitions = (1 << spill_partition_bits) as usize;
+        let num_partitions = 1usize << spill_partition_bits;
         // The memory threshold of each partition, we will spill the partition data
         // if the partition memory size exceeds the threshold.
         let partition_threshold = partition_buffer_threshold * 1024 * 1024 / num_partitions;
@@ -143,7 +143,7 @@ impl HashJoinSpiller {
 
             let ready_partitions = self
                 .block_partition_stream
-                .partition(hashes, data_block, false);
+                .partition(hashes, data_block, false)?;
             assert_eq!(ready_partitions.len(), 0);
         }
 
@@ -204,7 +204,7 @@ impl HashJoinSpiller {
 
             let ready_partitions = self
                 .block_partition_stream
-                .partition(hashes, data_block, true);
+                .partition(hashes, data_block, true)?;
 
             for (partition_id, data_block) in ready_partitions {
                 if !need_spill(partition_id) {
@@ -370,7 +370,8 @@ impl HashJoinSpiller {
             for hash in hashes.iter_mut() {
                 *hash = Self::get_partition_id(*hash, partition_bits as u64);
             }
-            let partition_blocks = DataBlock::scatter(data_block, &hashes, 1 << partition_bits)?;
+            let partition_blocks =
+                DataBlock::scatter(data_block, &hashes, 1usize << partition_bits)?;
             Ok(partition_blocks)
         }
     }
@@ -386,7 +387,8 @@ impl HashJoinSpiller {
     #[inline(always)]
     #[cfg(not(target_feature = "sse4.2"))]
     fn get_partition_id(hash: u64, bits: u64) -> u64 {
-        (hash >> (64 - bits)) & ((1 << bits) - 1)
+        // `bits` may be 0, and a u64 cannot be shifted by 64.
+        hash.checked_shr((64 - bits) as u32).unwrap_or(0) & ((1 << bits) - 1)
     }
 
     // Get all hashes for build input data.

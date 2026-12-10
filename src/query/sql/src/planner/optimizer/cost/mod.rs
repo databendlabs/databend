@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod broadcast_budget;
 #[allow(clippy::module_inception)]
 mod cost;
 
+pub(crate) use broadcast_budget::eval_bcast;
 pub use cost::Cost;
 pub use cost::CostContext;
 pub use cost::CostModel;

@@ -851,6 +851,86 @@ SELECT array_transform([1, 2], x -> x IN (1, 3, 5))
 statement ok
 UNSET inlist_to_join_threshold
 
+# Vectorized captured-column & JSONB lambdas (including nullable predicates and stateful fallback)
+statement ok
+CREATE TABLE lambda_jsonb_capture_t (
+    id INT,
+    min_qty INT NULL,
+    items VARIANT
+)
+
+statement ok
+INSERT INTO lambda_jsonb_capture_t VALUES
+    (1, 2, PARSE_JSON('[{"sku":"A","qty":1},{"sku":"B","qty":3},{"sku":"C","qty":null}]')),
+    (2, NULL, PARSE_JSON('[{"sku":"D","qty":5}]')),
+    (3, 1, PARSE_JSON('[]'))
+
+query ITT rowsort
+SELECT
+    id,
+    ARRAY_MAP(
+        ARRAY_FILTER(CAST(items AS ARRAY(VARIANT)), x -> TRY_CAST(GET(x, 'qty') AS INT) >= min_qty),
+        x -> OBJECT_CONSTRUCT('id', id, 'sku', GET(x, 'sku'))
+    ),
+    ARRAY_MAP(
+        ARRAY_FILTER(items, x -> TRY_CAST(GET(x, 'qty') AS INT) >= min_qty),
+        x -> OBJECT_CONSTRUCT('id', id, 'sku', GET(x, 'sku'))
+    )
+FROM lambda_jsonb_capture_t
+----
+1 [{"id":1,"sku":"B"}] [{"id":1,"sku":"B"}]
+2 [] []
+3 [] []
+
+query IT rowsort
+SELECT id, ARRAY_MAP([10, 25, 30], x -> running_difference(x) + id)
+FROM lambda_jsonb_capture_t
+----
+1 [1,16,6]
+2 [2,17,7]
+3 [3,18,8]
+
+# Empty array in a mixed block with running_difference must stay empty without invoking the kernel on 0 rows
+query IT rowsort
+SELECT id, ARRAY_MAP(arr, x -> running_difference(x))
+FROM (VALUES (1, [10, 15]), (2, [])) AS t(id, arr)
+----
+1 [0,5]
+2 []
+
+# Seeded zero-arg rand() in a captured lambda must preserve per-array RNG boundaries
+statement ok
+SET random_function_seed = 1
+
+query I
+SELECT COUNT(DISTINCT ROUND((ARRAY_MAP(arr, x -> x + id + rand()))[1] - id, 12))
+FROM (VALUES (1, [0.0]), (10, [0.0])) AS t(id, arr)
+----
+1
+
+statement ok
+SET random_function_seed = 0
+
+# Captured column passed to scalar-only format argument must stay on per-array path
+query IT
+SELECT id, ARRAY_MAP(a, x -> TO_STRING(TO_BINARY(x, fmt), 'hex'))
+FROM (VALUES (1, ['41'], 'hex'), (2, ['Qg=='], 'base64')) AS t(id, a, fmt)
+ORDER BY id
+----
+1 ["41"]
+2 ["42"]
+
+query IT
+SELECT id, ARRAY_MAP(a, x -> TO_STRING(TO_BINARY(x, LOWER(fmt)), 'hex'))
+FROM (VALUES (1, ['41'], 'HEX'), (2, ['Qg=='], 'BASE64')) AS t(id, a, fmt)
+ORDER BY id
+----
+1 ["41"]
+2 ["42"]
+
+statement ok
+DROP TABLE lambda_jsonb_capture_t
+
 statement ok
 DROP TABLE lambda_scope_t
 

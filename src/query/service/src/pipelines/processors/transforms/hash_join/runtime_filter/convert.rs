@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_catalog::runtime_filter_info::ExactRuntimeFilterTarget;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterBloom;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
@@ -51,22 +52,48 @@ const RUNTIME_BLOOM_FILTER_FPP: f64 = 0.01;
 /// Each runtime filter (identified by packet.id) is built once and then applied to multiple scans.
 /// The probe_targets in RuntimeFilterDesc specify all (probe_key, scan_id) pairs where this filter should be applied.
 pub async fn build_runtime_filter_infos(
+    p: JoinRuntimeFilterPacket,
+    d: HashMap<usize, &RuntimeFilterDesc>,
+    s: u64,
+    t: usize,
+) -> Result<HashMap<usize, RuntimeFilterInfo>> {
+    build_runtime_filter_infos_with_exact(p, d, s, t, HashMap::new()).await
+}
+
+pub async fn build_runtime_filter_infos_with_exact(
     packet: JoinRuntimeFilterPacket,
-    runtime_filter_descs: HashMap<usize, &RuntimeFilterDesc>,
-    selectivity_threshold: u64,
+    descs: HashMap<usize, &RuntimeFilterDesc>,
+    sel: u64,
     max_threads: usize,
+    mut exacts: HashMap<usize, ExactRuntimeFilterTarget>,
 ) -> Result<HashMap<usize, RuntimeFilterInfo>> {
     let total_build_rows = packet.build_rows;
-    let Some(packets) = packet.packets else {
-        return Ok(HashMap::new());
-    };
     let mut filters: HashMap<usize, RuntimeFilterInfo> = HashMap::new();
-
-    // Iterate over all runtime filter packets
-    for packet in packets.into_values() {
-        let desc = runtime_filter_descs.get(&packet.id).unwrap();
+    let mut done = std::collections::HashSet::new();
+    exacts.retain(|_, t| {
+        descs
+            .get(&t.anchor_filter_id)
+            .is_some_and(|d| should_enable_runtime_filter(d, total_build_rows, sel))
+    });
+    let single_cov = |ex: &HashMap<usize, ExactRuntimeFilterTarget>,
+                      sid: usize,
+                      id: usize,
+                      pk: &Expr<String>| {
+        ex.get(&sid).is_some_and(|t| {
+            t.exact.covered_filter_ids.as_slice() == [id]
+                && t.exact.probe_exprs.len() == 1
+                && &t.exact.probe_exprs[0] == pk
+        })
+    };
+    for packet in packet.packets.into_iter().flat_map(|p| p.into_values()) {
+        let desc = descs[&packet.id];
+        let all_single_cov = !desc.probe_targets.is_empty()
+            && desc
+                .probe_targets
+                .iter()
+                .all(|(pk, s)| single_cov(&exacts, *s, desc.id, pk));
         let bloom_enabled =
-            should_enable_runtime_filter(desc, total_build_rows, selectivity_threshold);
+            !all_single_cov && should_enable_runtime_filter(desc, total_build_rows, sel);
         // The bloom filter depends only on the build side, so all probe targets
         // of this packet share one immutable filter.
         let bloom = match packet.bloom {
@@ -96,12 +123,21 @@ pub async fn build_runtime_filter_infos(
             } else {
                 None
             };
-            let enabled = bloom.is_some() || inlist.is_some() || min_max.is_some();
+            let bloom = (!single_cov(&exacts, *scan_id, desc.id, probe_key))
+                .then(|| bloom.clone())
+                .flatten();
+            let exact = exacts
+                .get(scan_id)
+                .filter(|t| t.anchor_filter_id == desc.id && done.insert(*scan_id))
+                .map(|t| t.exact.clone());
+            let enabled =
+                bloom.is_some() || exact.is_some() || inlist.is_some() || min_max.is_some();
 
             let runtime_entry = RuntimeFilterEntry {
                 id: desc.id,
                 probe_expr: probe_key.clone(),
-                bloom: bloom.clone(),
+                bloom,
+                exact,
                 inlist,
                 inlist_value_count,
                 min_max,
@@ -112,6 +148,29 @@ pub async fn build_runtime_filter_infos(
             };
 
             entry.filters.push(runtime_entry);
+        }
+    }
+    for (sid, t) in exacts {
+        if !done.contains(&sid)
+            && let Some(probe_expr) = t.exact.probe_exprs.first().cloned()
+        {
+            let btr = descs
+                .get(&t.anchor_filter_id)
+                .and_then(|d| d.build_table_rows);
+            let e = RuntimeFilterEntry {
+                id: t.anchor_filter_id,
+                probe_expr,
+                bloom: None,
+                exact: Some(t.exact),
+                inlist: None,
+                inlist_value_count: 0,
+                min_max: None,
+                stats: Default::default(),
+                build_rows: total_build_rows,
+                build_table_rows: btr,
+                enabled: true,
+            };
+            filters.entry(sid).or_default().filters.push(e);
         }
     }
     Ok(filters)
@@ -329,6 +388,7 @@ mod tests {
             display_name: "probe_key".to_string(),
         });
         let mut desc = RuntimeFilterDesc {
+            build_key_index: None,
             id: 0,
             build_key,
             probe_targets: vec![(probe_key, 7)],
@@ -434,6 +494,7 @@ mod tests {
             display_name: "key".into(),
         });
         let mut desc = RuntimeFilterDesc {
+            build_key_index: None,
             id: 0,
             build_key: key,
             probe_targets: vec![],
@@ -487,6 +548,7 @@ mod tests {
         // Filter 0 has targets in two scans and a second target in scan 7,
         // as a UNION ALL probe or join equivalence produces.
         let desc = RuntimeFilterDesc {
+            build_key_index: None,
             id: 0,
             build_key,
             probe_targets: vec![(column("a"), 7), (column("b"), 8), (column("c"), 7)],

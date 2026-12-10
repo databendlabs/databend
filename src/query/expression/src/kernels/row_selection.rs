@@ -56,7 +56,12 @@ pub trait RowSelection {
     fn select_bits(&self, bitmap: &Bitmap) -> Bitmap;
 
     fn select_binary(&self, column: &BinaryColumn) -> BinaryColumn {
-        let mut builder = BinaryColumnBuilder::with_capacity(self.num_rows(), 0);
+        let offsets = column.offsets().as_slice();
+        let mut total_bytes = 0usize;
+        for row in self.rows() {
+            total_bytes += (offsets[row + 1] - offsets[row]) as usize;
+        }
+        let mut builder = BinaryColumnBuilder::with_capacity(self.num_rows(), total_bytes);
         for row in self.rows() {
             builder.put_slice(unsafe { column.index_unchecked(row) });
             builder.commit_row();

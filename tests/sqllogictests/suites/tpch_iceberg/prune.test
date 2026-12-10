@@ -147,7 +147,7 @@ EvalScalar
         ├── push downs: [filters: [NOT is_not_null(lineitem.l_orderkey (#0))], limit: NONE]
         └── estimated rows: 600572.00
 
-query T
+query I
 select count(*) from  ctl.tpch.lineitem where l_orderkey is null or l_commitdate is not null;
 ----
 600572

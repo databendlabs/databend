@@ -154,3 +154,53 @@ ON b.k = s.k",
 
 const BIG_TABLE: &str = "CREATE TABLE big_table (k BIGINT)";
 const SMALL_TABLE: &str = "CREATE TABLE small_table (k BIGINT)";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_non_equi_serial_subquery_and_right_outer_byte_budget() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(4);
+    ctx.set_table_warehouse_distribution(true);
+    let s = ctx.get_settings();
+    s.set_setting("disable_join_reorder".into(), "1".into())?;
+    s.set_setting("enable_cbo".into(), "0".into())?;
+    for (ddl, r, w) in [
+        (BIG_TABLE, 500_000_000, 0),
+        (SMALL_TABLE, 100, 0),
+        ("CREATE TABLE pb (k BIGINT, v VARCHAR)", 2_000_000_000, 64),
+        ("CREATE TABLE bw (k BIGINT, p VARIANT)", 17_000_000, 16_384),
+        ("CREATE TABLE bm (k BIGINT, v VARCHAR)", 164_000, 256),
+    ] {
+        let mut ts = table_statistics(r);
+        ts.data_size = (w > 0).then_some(r * w);
+        ctx.register_table_sql_with_stats(ddl, Some(ts), HashMap::new(), HashMap::new())
+            .await?;
+    }
+    let c = &ctx;
+    let plan = |sql| async move {
+        let p = c.optimize_plan(c.bind_sql(sql).await?).await?;
+        p.format_indent(Default::default(), &c.stat_context()?)
+    };
+    let f =
+        plan("SELECT b.k FROM big_table b WHERE b.k >= (SELECT min(k) FROM small_table)").await?;
+    assert!(f.contains("Exchange(Broadcast)") && f.matches("Exchange(Merge)").count() <= 2);
+    s.set_setting("enable_cbo".into(), "1".into())?;
+    s.set_setting("enable_experimental_new_join".into(), "1".into())?;
+    let h = plan("SELECT p.k, b.p FROM pb p RIGHT OUTER JOIN bw b ON p.k = b.k").await?;
+    assert!(!h.contains("Exchange(Broadcast)") && h.contains("Exchange(Hash)"));
+    let m = plan("SELECT p.k, b.v FROM pb p RIGHT OUTER JOIN bm b ON p.k = b.k").await?;
+    assert!(m.contains("Exchange(Broadcast)"));
+
+    // Broadcast RIGHT OUTER / RIGHT ANTI with LIMIT must not push a local `Limit` below `Exchange(Merge)`.
+    let lim_right =
+        plan("SELECT p.k, b.v FROM pb p RIGHT OUTER JOIN bm b ON p.k = b.k LIMIT 2 OFFSET 1")
+            .await?;
+    assert!(lim_right.contains("Exchange(Broadcast)"));
+    assert!(
+        lim_right.contains("└── Exchange(Merge)\n    └── Join(Right)"),
+        "unexpected local Limit between Exchange(Merge) and Join(Right):\n{lim_right}"
+    );
+    let lim_anti = plan("SELECT b.k FROM pb p RIGHT ANTI JOIN bm b ON p.k = b.k LIMIT 2").await?;
+    assert!(lim_anti.contains("Exchange(Broadcast)"));
+    assert_eq!(lim_anti.matches("Limit").count(), 1);
+    Ok(())
+}

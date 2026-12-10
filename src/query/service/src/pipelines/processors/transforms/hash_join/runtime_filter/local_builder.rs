@@ -280,6 +280,7 @@ mod tests {
     fn test_inlist_runtime_filter_removes_nullable_build_key() -> Result<()> {
         let desc = RuntimeFilterDesc {
             id: 0,
+            build_key_index: None,
             build_key: Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: 0,

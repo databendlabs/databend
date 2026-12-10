@@ -162,12 +162,12 @@ use log::info;
 use log::warn;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::catalogs::Catalog;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterHelper;
+use crate::history_tables::session::get_history_log_user;
 use crate::interpreters::common::LineageOrigin;
 use crate::locks::CoordinationManager;
 use crate::pipelines::executor::QueryPipelineExecutor;
@@ -769,6 +769,34 @@ impl QueryContext {
         )
     }
 
+    /// Rejects user access to a `system_history` table that the history config hides.
+    /// Internal history jobs run as the history log user and are exempt, matching
+    /// `PrivilegeAccess::access_system_history`.
+    fn check_history_table_visible(
+        &self,
+        catalog: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<()> {
+        if catalog != CATALOG_DEFAULT
+            || !database.eq_ignore_ascii_case("system_history")
+            || !GlobalConfig::instance().log.history.is_invisible(table)
+        {
+            return Ok(());
+        }
+        let config = GlobalConfig::instance();
+        let cluster_id = self.get_cluster().get_cluster_id().unwrap_or_default();
+        let history_log_user =
+            get_history_log_user(config.query.tenant_id.tenant_name(), &cluster_id);
+        if self.get_current_user()?.identity() == history_log_user.identity() {
+            return Ok(());
+        }
+        Err(ErrorCode::InvalidArgument(format!(
+            "history table `{}` is invisible",
+            table
+        )))
+    }
+
     #[async_backtrace::framed]
     async fn get_table_from_shared(
         &self,
@@ -820,6 +848,7 @@ impl QueryContext {
             filter_id: usize,
             probe_expr: String,
             has_bloom: bool,
+            has_exact: bool,
             has_inlist: bool,
             has_min_max: bool,
             stats: RuntimeFilterStatsSnapshot,
@@ -844,6 +873,7 @@ impl QueryContext {
                     filter_id: entry.id,
                     probe_expr: entry.probe_expr.sql_display(),
                     has_bloom: entry.bloom.is_some(),
+                    has_exact: entry.exact.is_some(),
                     has_inlist: entry.inlist.is_some(),
                     has_min_max: entry.min_max.is_some(),
                     stats: entry.stats.snapshot(),
@@ -875,6 +905,7 @@ impl QueryContext {
                     filter_id,
                     probe_expr,
                     has_bloom,
+                    has_exact,
                     has_inlist,
                     has_min_max,
                     stats,
@@ -884,6 +915,9 @@ impl QueryContext {
                 } = filter;
 
                 let mut types = Vec::new();
+                if has_exact {
+                    types.push("exact");
+                }
                 if has_bloom {
                     types.push("bloom");
                 }
@@ -912,13 +946,14 @@ impl QueryContext {
                     )),
                 ];
 
-                if has_bloom {
+                if has_exact || has_bloom {
+                    let label = if has_exact { "exact" } else { "bloom" };
                     detail_children.push(FormatTreeNode::new(format!(
-                        "bloom rows filtered: {}",
+                        "{label} rows filtered: {}",
                         stats.bloom_rows_filtered
                     )));
                     detail_children.push(FormatTreeNode::new(format!(
-                        "bloom time: {:?}",
+                        "{label} time: {:?}",
                         Duration::from_nanos(stats.bloom_time_ns)
                     )));
                 }
@@ -1140,8 +1175,13 @@ impl QueryContext {
             .clone())
     }
 
-    pub(crate) fn get_row_fetch_io_semaphore(&self, max_threads: usize) -> Arc<Semaphore> {
-        self.shared.get_row_fetch_io_semaphore(max_threads)
+    pub(crate) fn get_row_fetch_semaphores(
+        &self,
+        max_io_requests: usize,
+        max_threads: usize,
+    ) -> databend_common_storages_fuse::operations::RowFetchSemaphores {
+        self.shared
+            .get_row_fetch_semaphores(max_io_requests, max_threads)
     }
 
     /// Tries to spawn a new asynchronous task, returning a JoinHandle for it.
@@ -1185,11 +1225,22 @@ mod tests {
         let ctx = fixture.new_query_ctx().await?;
         let child_ctx = QueryContext::create_from(&ctx);
 
-        let semaphore = ctx.get_row_fetch_io_semaphore(2);
-        let child_semaphore = child_ctx.get_row_fetch_io_semaphore(8);
+        let sem_a = ctx.get_row_fetch_semaphores(2, 3);
+        let sem_b = child_ctx.get_row_fetch_semaphores(8, 16);
 
-        assert!(Arc::ptr_eq(&semaphore, &child_semaphore));
-        assert_eq!(semaphore.available_permits(), 2);
+        assert!(Arc::ptr_eq(&sem_a.io, &sem_b.io));
+        assert!(Arc::ptr_eq(&sem_a.decode, &sem_b.decode));
+        assert!(Arc::ptr_eq(&sem_a.in_flight, &sem_b.in_flight));
+        assert_eq!(sem_a.io.available_permits(), 2);
+        assert_eq!(sem_a.decode.available_permits(), 3);
+        assert_eq!(sem_a.in_flight.available_permits(), 5);
+
+        // Two independent RowFetch operators in one query must obey one aggregate decode/in-flight cap.
+        let p1 = sem_a.decode.clone().try_acquire_owned().unwrap();
+        let p2 = sem_a.decode.clone().try_acquire_owned().unwrap();
+        let p3 = sem_b.decode.clone().try_acquire_owned().unwrap();
+        assert!(sem_b.decode.try_acquire().is_err());
+        drop((p1, p2, p3));
 
         Ok(())
     }

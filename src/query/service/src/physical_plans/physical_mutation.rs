@@ -69,7 +69,11 @@ use databend_common_sql::plans::FunctionCall;
 use databend_common_sql::plans::TruncateMode;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformMatchedBlockMutation;
+use databend_common_storages_fuse::operations::TransformMatchedBlockPrefetch;
+use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::compute_matched_prefetch_width;
+use databend_common_storages_fuse::operations::compute_matched_upload_width;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::NUM_BLOCK_ID_BITS;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -78,8 +82,10 @@ use itertools::Itertools;
 
 use super::ColumnMutation;
 use super::CommitType;
+use super::mutation_guard;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::Exchange;
+use crate::physical_plans::Filter;
 use crate::physical_plans::MutationManipulate;
 use crate::physical_plans::MutationOrganize;
 use crate::physical_plans::MutationSplit;
@@ -332,7 +338,14 @@ impl IPhysicalPlan for Mutation {
         ));
 
         if self.need_match {
-            add_matched_mutation_workers(&mut builder.main_pipeline, serialize_len, max_threads);
+            let max_io = builder.settings.get_max_storage_io_requests()? as usize;
+            add_matched_mutation_workers(
+                &mut builder.main_pipeline,
+                serialize_len,
+                compute_matched_prefetch_width(max_threads, max_io),
+                max_threads,
+                compute_matched_upload_width(max_threads, max_io),
+            );
         }
 
         Ok(())
@@ -342,25 +355,51 @@ impl IPhysicalPlan for Mutation {
 fn add_matched_mutation_workers(
     pipeline: &mut Pipeline,
     passthrough_width: usize,
+    prefetch_width: usize,
     worker_width: usize,
+    upload_width: usize,
 ) {
-    let mut items = Vec::with_capacity(passthrough_width + 1);
-    items.push(create_resize_item(1, worker_width));
-    items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-    pipeline.add_pipe(Pipe::create(
-        passthrough_width + 1,
-        passthrough_width + worker_width,
-        items,
-    ));
+    let stages: [(usize, fn() -> _); 3] = [
+        (
+            prefetch_width,
+            TransformMatchedBlockPrefetch::into_pipe_item,
+        ),
+        (worker_width, TransformMatchedBlockMutation::into_pipe_item),
+        (upload_width, TransformMatchedBlockUpload::into_pipe_item),
+    ];
+    let mut prev = 1;
+    for (i, (w, make)) in stages.into_iter().enumerate() {
+        if i == 0 || prev != w {
+            let mut items = Vec::with_capacity(passthrough_width + 1);
+            items.push(create_resize_item(prev, w));
+            items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+            pipeline.add_pipe(Pipe::create(
+                passthrough_width + prev,
+                passthrough_width + w,
+                items,
+            ));
+        }
+        let mut items = Vec::with_capacity(passthrough_width + w);
+        items.extend((0..w).map(|_| make()));
+        items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+        pipeline.add_pipe(Pipe::create(
+            passthrough_width + w,
+            passthrough_width + w,
+            items,
+        ));
+        prev = w;
+    }
 
-    let mut items = Vec::with_capacity(passthrough_width + worker_width);
-    items.extend((0..worker_width).map(|_| TransformMatchedBlockMutation::into_pipe_item()));
-    items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-    pipeline.add_pipe(Pipe::create(
-        passthrough_width + worker_width,
-        passthrough_width + worker_width,
-        items,
-    ));
+    if prev > 1 {
+        let mut items = Vec::with_capacity(passthrough_width + 1);
+        items.push(create_resize_item(prev, 1));
+        items.extend((0..passthrough_width).map(|_| create_dummy_item()));
+        pipeline.add_pipe(Pipe::create(
+            passthrough_width + prev,
+            passthrough_width + 1,
+            items,
+        ));
+    }
 }
 
 impl PhysicalPlanBuilder {
@@ -387,7 +426,6 @@ impl PhysicalPlanBuilder {
             predicate_column_index,
             row_id_index,
             row_id_shuffle,
-            can_try_update_column_only,
             no_effect,
             truncate_table,
             direct_filter,
@@ -467,6 +505,17 @@ impl PhysicalPlanBuilder {
         let required_udf_ids: BTreeSet<_> = maybe_udfs.intersection(&udf_ids).collect();
         let udf_col_num = required_udf_ids.len();
         required.extend(required_udf_ids);
+
+        let all_matched_guarded =
+            mutation_guard::all_matched_clauses_guarded(strategy, matched_evaluators);
+        if all_matched_guarded {
+            mutation_guard::extend_required_eager_guard_columns(
+                &self.metadata,
+                *target_table_index,
+                matched_evaluators,
+                &mut required,
+            );
+        }
 
         let mut plan = self.build(s_expr.child(0)?, required).await?;
         if *no_effect {
@@ -609,6 +658,33 @@ impl PhysicalPlanBuilder {
             Symbol::DUMMY_COLUMN.as_usize()
         };
 
+        // Try building a combined matched guard predicate on `mutation_input_schema` (before
+        // both distributed block_id shuffle for MatchedOnly and RowFetch).
+        let pre_row_fetch_guard: Option<RemoteExpr> = if all_matched_guarded {
+            mutation_guard::build_matched_pre_filter(
+                &self.ctx.get_function_context()?,
+                matched_evaluators,
+                mutation_input_schema.as_ref(),
+            )?
+        } else {
+            None
+        };
+
+        // For MatchedOnly (INNER JOIN, every row is matched), drop stale rows BEFORE the
+        // distributed block_id shuffle so they never cross the network or enter RowFetch.
+        if matches!(strategy, MutationStrategy::MatchedOnly)
+            && let Some(guard) = pre_row_fetch_guard.clone()
+        {
+            plan = PhysicalPlan::new(Filter {
+                meta: PhysicalPlanMeta::new("Filter"),
+                projections: (0..mutation_input_schema.num_fields()).collect(),
+                input: plan,
+                predicates: vec![guard],
+                stat_info: None,
+                is_secure: false,
+            });
+        }
+
         // For distributed merge, we shuffle data blocks by block_id (derived from row_id) to avoid
         // different nodes update the same physical block simultaneously, data blocks that are needed
         // to insert just keep in local node.
@@ -622,24 +698,41 @@ impl PhysicalPlanBuilder {
             )?;
         }
 
-        // If the mutation type is FullOperation, we use row_id column to split a block
-        // into matched and not matched parts.
-        let lazy_columns = self
+        let single_matched_pre_filtered = matched_evaluators.len() == 1
+            && (matched_evaluators[0].condition.is_none() || pre_row_fetch_guard.is_some());
+        let direct_update_without_predicate =
+            single_matched_pre_filtered && matched_evaluators[0].update.is_some();
+
+        let raw_lazy_columns = self
             .metadata
             .read()
             .get_table_lazy_columns(target_table_index)
             .filter(|cols| !cols.is_empty());
+        let computed_fields = mutation_guard::computed_field_indices(&table.schema_with_stream());
+        let lazy_columns = mutation_guard::prune_lazy_columns(
+            raw_lazy_columns,
+            matched_evaluators,
+            field_index_map,
+            &computed_fields,
+            mutation_input_schema.as_ref(),
+            pre_row_fetch_guard.is_some(),
+            direct_update_without_predicate,
+        );
 
+        // For MixedMatched, MutationSplit splits matched vs unmatched first and evaluates any
+        // pre-RowFetch matched guard ONLY on matched rows (preserving SQL semantics on NULLs
+        // and avoiding evaluating matched predicates on unmatched insert rows).
         if matches!(strategy, MutationStrategy::MixedMatched) {
             plan = PhysicalPlan::new(MutationSplit {
                 input: plan,
                 split_index: row_id_offset,
                 has_row_fetch: lazy_columns.is_some(),
+                matched_guard: pre_row_fetch_guard.clone(),
                 meta: PhysicalPlanMeta::new("MutationSplit"),
             });
         }
 
-        // Construct row fetch plan for lazy columns.
+        // Construct row fetch plan for remaining needed lazy columns.
         if let Some(lazy_columns) = lazy_columns {
             plan = build_mutation_row_fetch(
                 plan,
@@ -649,7 +742,7 @@ impl PhysicalPlanBuilder {
                 lazy_columns,
                 *target_table_index,
                 row_id_offset,
-            );
+            )?;
         }
 
         let output_schema = plan.output_schema()?;
@@ -688,7 +781,9 @@ impl PhysicalPlanBuilder {
 
         // transform matched for delete/update
         for item in matched_evaluators {
-            let condition = if let Some(condition) = &item.condition {
+            let condition = if single_matched_pre_filtered {
+                None
+            } else if let Some(condition) = &item.condition {
                 let expr = self
                     .scalar_expr_to_remote_expr(condition, output_schema.clone())?
                     .as_expr(&BUILTIN_FUNCTIONS);
@@ -702,15 +797,16 @@ impl PhysicalPlanBuilder {
                 None
             };
 
-            if *can_try_update_column_only {
-                assert!(condition.is_none());
-            }
-
             // update
             let update_list = if let Some(update_list) = &item.update {
-                // we don't need real col_indices here, just give a
-                // dummy index, that's ok.
-                let col_indices = vec![Symbol::DUMMY_COLUMN.as_usize()];
+                // When `direct_update_without_predicate` is active, pass empty `col_indices` so
+                // `generate_update_list` emits direct `CAST(expr, target_type)` without referencing
+                // the overwritten target column in `if(_predicate, expr, target_col)`.
+                let col_indices = if direct_update_without_predicate {
+                    vec![]
+                } else {
+                    vec![Symbol::DUMMY_COLUMN.as_usize()]
+                };
                 let (database, table_name) = match table_name_alias {
                     None => (Some(database_name.as_str()), table_name.clone()),
                     Some(table_name_alias) => (None, table_name_alias.to_lowercase()),
@@ -772,10 +868,10 @@ impl PhysicalPlanBuilder {
             field_index_of_input_schema: field_index_of_input_schema.clone(),
             strategy: strategy.clone(),
             row_id_idx: row_id_offset,
-            can_try_update_column_only: *can_try_update_column_only,
             unmatched_schema: mutation_input_schema,
             meta: PhysicalPlanMeta::new("MutationManipulate"),
             target_table_index: *target_table_index,
+            direct_update_without_predicate,
         });
 
         plan = PhysicalPlan::new(MutationOrganize {
@@ -918,7 +1014,7 @@ fn build_mutation_row_fetch(
     lazy_columns: ColumnSet,
     target_table_index: usize,
     row_id_offset: usize,
-) -> PhysicalPlan {
+) -> Result<PhysicalPlan> {
     let metadata = metadata.read();
 
     let lazy_columns = lazy_columns
@@ -958,20 +1054,26 @@ fn build_mutation_row_fetch(
         true,
         true,
     );
+    RowFetch::check_fetched_fields(
+        &table_schema,
+        &cols_to_fetch,
+        &fetched_fields,
+        need_wrap_nullable,
+    )?;
 
-    PhysicalPlan::new(RowFetch {
+    Ok(PhysicalPlan::new(RowFetch {
         input: plan,
         source: Box::new(source),
         row_id_col_offset: row_id_offset,
         cols_to_fetch,
         fetched_fields,
         need_wrap_nullable,
-        // Rows fetched to mutate them are not read again soon.
-        cache_policy: CachePolicy::READ_ONLY,
+        // Populate caches so repeated flushes and CoW block rewrites avoid cold S3 re-reads.
+        cache_policy: CachePolicy::DEFAULT,
         enable_block_id_repartition: true,
         stat_info: None,
         meta: PhysicalPlanMeta::new("RowFetch"),
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1251,18 +1353,26 @@ mod mutation_worker_tests {
 
     #[test]
     fn test_matched_mutation_worker_width() -> Result<()> {
-        for worker_width in [1, 4] {
+        for (passthrough_width, pw, ww, uw) in
+            [(0, 2, 1, 1), (0, 2, 1, 4), (0, 8, 4, 16), (4, 4, 4, 4)]
+        {
             let mut pipeline = Pipeline::create();
-            pipeline.add_source(databend_common_pipeline::sources::EmptySource::create, 1)?;
-            add_matched_mutation_workers(&mut pipeline, 0, worker_width);
-
-            let worker_count = pipeline
-                .graph
-                .node_weights()
-                .filter(|node| unsafe { node.proc.name() == "MatchedBlockMutationWorker" })
-                .count();
-            assert_eq!(worker_count, worker_width);
-            assert_eq!(pipeline.output_len(), worker_width);
+            pipeline.add_source(
+                databend_common_pipeline::sources::EmptySource::create,
+                1 + passthrough_width,
+            )?;
+            add_matched_mutation_workers(&mut pipeline, passthrough_width, pw, ww, uw);
+            let cnt = |n| {
+                pipeline
+                    .graph
+                    .node_weights()
+                    .filter(|w| unsafe { w.proc.name() == n })
+                    .count()
+            };
+            assert_eq!(cnt("MatchedBlockPrefetchWorker"), pw);
+            assert_eq!(cnt("MatchedBlockMutationWorker"), ww);
+            assert_eq!(cnt("MatchedBlockUploadWorker"), uw);
+            assert_eq!(pipeline.output_len(), 1 + passthrough_width);
         }
         Ok(())
     }

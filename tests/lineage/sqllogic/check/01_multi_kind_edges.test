@@ -64,7 +64,7 @@ FROM neighbor CROSS JOIN history
 
 # Column lineage accumulates every mapping across kinds: dst.x is fed by both src.a (CTAS and the
 # last DML) and src.b (the first DML), deduplicated into one row per distinct source column.
-query ISS rowsort
+query ITT rowsort
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_multi_kind.dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----
@@ -72,7 +72,7 @@ FROM get_lineage('lineage_history_multi_kind.dst.x', 'COLUMN', 'UPSTREAM', 1)
 1 b x
 
 # dst.y is the mirror image: fed by src.b (CTAS and the last DML) and src.a (the first DML).
-query ISS rowsort
+query ITT rowsort
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_multi_kind.dst.y', 'COLUMN', 'UPSTREAM', 1)
 ----

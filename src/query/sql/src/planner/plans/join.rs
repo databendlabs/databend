@@ -27,6 +27,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::ColumnSet;
 use crate::Symbol;
+use crate::optimizer::cost::eval_bcast;
 use crate::optimizer::ir::Distribution;
 use crate::optimizer::ir::JoinStatsEstimator;
 use crate::optimizer::ir::PhysicalProperty;
@@ -484,15 +485,52 @@ impl Join {
             && self.spatial_join_candidate(rel_expr)?.is_some())
     }
 
-    fn broadcast_build_is_preferred(ctx: &dyn TableContext, rel_expr: &RelExpr) -> Result<bool> {
+    fn supports_broadcast_build(&self, s: &databend_common_settings::Settings) -> Result<bool> {
+        use JoinType::*;
+        match self.join_type {
+            Full | LeftMark | RightSingle | InnerAny | LeftAny | RightAny | Asof | LeftAsof
+            | RightAsof | FullAsof => Ok(false),
+            Right | RightAnti | RightSemi => Ok(s.get_enable_experimental_new_join()?
+                && !s.get_force_join_data_spill()?
+                && !self.equi_conditions.is_empty()
+                && self.single_to_inner.is_none()),
+            _ => Ok(true),
+        }
+    }
+
+    fn broadcast_probe_required_distribution(&self) -> Distribution {
+        // For distributed broadcast RIGHT / RIGHT ANTI / RIGHT SEMI joins, require a
+        // non-broadcast probe so replicated probes cannot duplicate matched rows N×.
+        // Keep `Any` for other join types to preserve existing optimizer scope & memo costs.
+        if matches!(
+            self.join_type,
+            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
+        ) {
+            Distribution::NonBroadcast
+        } else {
+            Distribution::Any
+        }
+    }
+
+    fn broadcast_build_is_preferred(
+        &self,
+        ctx: &dyn TableContext,
+        rel_expr: &RelExpr,
+    ) -> Result<bool> {
         let settings = ctx.get_settings();
         if settings.get_enforce_shuffle_join()? {
+            return Ok(false);
+        }
+        if settings.get_enforce_broadcast_join()? {
+            return Ok(true);
+        }
+        let (allowed, eff_rows) = eval_bcast(ctx, rel_expr, self.join_type)?;
+        if !allowed {
             return Ok(false);
         }
 
         let stat_ctx = StatContext::new(ctx.get_function_context()?, &settings);
         let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
-        let right_cardinality = rel_expr.derive_cardinality_child(1, &stat_ctx)?.cardinality;
         let broadcast_join_threshold = if settings.get_prefer_broadcast_join()? {
             ctx.get_cluster().nodes.len().saturating_sub(1) as f64
         } else {
@@ -500,10 +538,7 @@ impl Join {
             1000.0
         };
 
-        Ok(
-            right_cardinality * broadcast_join_threshold < left_cardinality
-                || settings.get_enforce_broadcast_join()?,
-        )
+        Ok(eff_rows * broadcast_join_threshold < left_cardinality)
     }
 }
 
@@ -685,34 +720,23 @@ impl PhysicalOperator for Join {
         // keeps the probe distributed instead of propagating Serial to both sides.
         let has_only_non_equi_conditions =
             self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty();
+        use JoinType::*;
+        let non_equi_ok = matches!(self.join_type, Inner | Left | Cross | LeftSemi | LeftAnti);
         if ctx.get_cluster().nodes.len() > 1
             && build_physical_prop.distribution == Distribution::Serial
             && probe_physical_prop.distribution != Distribution::Serial
-            && !has_only_non_equi_conditions
-            && !matches!(
-                self.join_type,
-                JoinType::Right
-                    | JoinType::Full
-                    | JoinType::RightAnti
-                    | JoinType::RightSemi
-                    | JoinType::LeftMark
-                    | JoinType::RightSingle
-                    | JoinType::InnerAny
-                    | JoinType::LeftAny
-                    | JoinType::RightAny
-                    | JoinType::Asof
-                    | JoinType::LeftAsof
-                    | JoinType::RightAsof
-                    | JoinType::FullAsof
-            )
-            && Self::broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
+            && (self.nullable_mark_join_distributions().is_some()
+                || probe_physical_prop.distribution != Distribution::Broadcast)
+            && (!has_only_non_equi_conditions || non_equi_ok)
+            && self.supports_broadcast_build(&ctx.get_settings())?
+            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
         {
             required.distribution = if child_index == 1 {
                 Distribution::Broadcast
             } else if let Some((probe_distribution, _)) = self.nullable_mark_join_distributions() {
                 probe_distribution
             } else {
-                Distribution::Any
+                self.broadcast_probe_required_distribution()
             };
             return Ok(required);
         }
@@ -735,27 +759,16 @@ impl PhysicalOperator for Join {
             return Ok(required);
         }
 
-        // Try to use broadcast join
-        if !matches!(
-            self.join_type,
-            JoinType::Right
-                | JoinType::Full
-                | JoinType::RightAnti
-                | JoinType::RightSemi
-                | JoinType::LeftMark
-                | JoinType::InnerAny
-                | JoinType::LeftAny
-                | JoinType::RightAny
-                | JoinType::Asof
-                | JoinType::LeftAsof
-                | JoinType::RightAsof
-                | JoinType::FullAsof
-        ) && Self::broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
+        // Try to use broadcast join (never pair a Broadcast probe with a Broadcast build).
+        if probe_physical_prop.distribution != Distribution::Broadcast
+            && (self.supports_broadcast_build(&ctx.get_settings())?
+                || self.join_type == JoinType::RightSingle)
+            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
         {
             required.distribution = if child_index == 1 {
                 Distribution::Broadcast
             } else {
-                Distribution::Any
+                self.broadcast_probe_required_distribution()
             };
             return Ok(required);
         }
@@ -770,7 +783,7 @@ impl PhysicalOperator for Join {
     fn compute_required_prop_children(
         &self,
         ctx: Arc<dyn TableContext>,
-        _rel_expr: &RelExpr,
+        rel_expr: &RelExpr,
         _required: &RequiredProperty,
     ) -> Result<Vec<Vec<RequiredProperty>>> {
         let mut children_required = vec![];
@@ -843,25 +856,12 @@ impl PhysicalOperator for Join {
             }
         }
 
-        if !matches!(
-            self.join_type,
-            JoinType::Right
-                | JoinType::Full
-                | JoinType::RightAnti
-                | JoinType::RightSemi
-                | JoinType::LeftMark
-                | JoinType::RightSingle
-                | JoinType::InnerAny
-                | JoinType::LeftAny
-                | JoinType::RightAny
-                | JoinType::Asof
-                | JoinType::LeftAsof
-                | JoinType::RightAsof
-                | JoinType::FullAsof
-        ) && !settings.get_enforce_shuffle_join()?
+        if self.supports_broadcast_build(&settings)?
+            && !settings.get_enforce_shuffle_join()?
+            && (settings.get_enforce_broadcast_join()?
+                || eval_bcast(ctx.as_ref(), rel_expr, self.join_type)?.0)
         {
-            // (Any, Broadcast)
-            let left_distribution = Distribution::Any;
+            let left_distribution = self.broadcast_probe_required_distribution();
             let right_distribution = Distribution::Broadcast;
             children_required.push(vec![
                 RequiredProperty {

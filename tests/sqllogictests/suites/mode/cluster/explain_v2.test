@@ -348,40 +348,38 @@ AggregateFinal
             ├── probe keys: [x.a (#2)]
             ├── keys is null equal: [false]
             ├── filters: []
-            ├── build join filters(distributed):
+            ├── build join filters:
             │   └── filter id:0, build key:CAST(y.a (#1) AS UInt64 NULL), probe targets:[CAST(numbers.number (#0) AS UInt64 NULL)@scan0], filter type:bloom,inlist,min_max
             ├── estimated rows: 50.00
             ├── Exchange(Build)
-            │   ├── output columns: [numbers.number (#1)]
-            │   ├── exchange type: Hash(CAST(y.a (#1) AS UInt64 NULL))
-            │   └── TableScan
-            │       ├── table: default.system.numbers
-            │       ├── scan id: 1
-            │       ├── output columns: [number (#1)]
-            │       ├── read rows: 5
-            │       ├── read size: < 1 KiB
-            │       ├── partitions total: 1
-            │       ├── partitions scanned: 1
-            │       ├── push downs: [filters: [], limit: NONE]
-            │       └── estimated rows: 5.00
-            └── Exchange(Probe)
+            │   ├── output columns: [numbers.number (#1), #__broadcast_row_id]
+            │   ├── exchange type: Broadcast
+            │   └── AttachBroadcastRowId
+            │       └── TableScan
+            │           ├── table: default.system.numbers
+            │           ├── scan id: 1
+            │           ├── output columns: [number (#1)]
+            │           ├── read rows: 5
+            │           ├── read size: < 1 KiB
+            │           ├── partitions total: 1
+            │           ├── partitions scanned: 1
+            │           ├── push downs: [filters: [], limit: NONE]
+            │           └── estimated rows: 5.00
+            └── EvalScalar(Probe)
                 ├── output columns: [a (#2)]
-                ├── exchange type: Hash(x.a (#2))
-                └── EvalScalar
-                    ├── output columns: [a (#2)]
-                    ├── expressions: [CAST(numbers.number (#0) AS UInt64 NULL)]
-                    ├── estimated rows: 10.00
-                    └── TableScan
-                        ├── table: default.system.numbers
-                        ├── scan id: 0
-                        ├── output columns: [number (#0)]
-                        ├── read rows: 10
-                        ├── read size: < 1 KiB
-                        ├── partitions total: 1
-                        ├── partitions scanned: 1
-                        ├── push downs: [filters: [], limit: NONE]
-                        ├── apply join filters: [#0]
-                        └── estimated rows: 10.00
+                ├── expressions: [CAST(numbers.number (#0) AS UInt64 NULL)]
+                ├── estimated rows: 10.00
+                └── TableScan
+                    ├── table: default.system.numbers
+                    ├── scan id: 0
+                    ├── output columns: [number (#0)]
+                    ├── read rows: 10
+                    ├── read size: < 1 KiB
+                    ├── partitions total: 1
+                    ├── partitions scanned: 1
+                    ├── push downs: [filters: [], limit: NONE]
+                    ├── apply join filters: [#0]
+                    └── estimated rows: 10.00
 
 statement ok
 drop table t1;

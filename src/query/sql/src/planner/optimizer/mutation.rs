@@ -22,8 +22,10 @@ use crate::binder::MutationStrategy;
 use crate::binder::MutationType;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::PhysicalPlanner;
+use crate::optimizer::ir::Distribution;
 use crate::optimizer::ir::MutationPlan;
 use crate::optimizer::ir::PExpr;
+use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::distributed::BroadcastToShuffleOptimizer;
 use crate::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
@@ -125,19 +127,41 @@ pub(super) async fn optimize_mutation(
                 let is_broadcast = broadcast_to_shuffle.matcher.matches(&planned_input)
                     && broadcast_to_shuffle.is_broadcast(&planned_input)?;
 
-                // If the mutation strategy is matched only, the join type is inner join, if it is a broadcast
-                // join and the target table on the probe side, we can avoid row id shuffle after the join.
-                let target_probe = target_probe(&planned_input, mutation.target_table_index)?;
-                if is_broadcast
-                    && target_probe
-                    && mutation.strategy == MutationStrategy::MatchedOnly
+                // Compute `force_shuffle` before deciding whether `row_id_shuffle` can be skipped:
+                // - `Left` join may match target row_ids on multiple nodes and must be shuffled.
+                // - `LeftAnti` must be shuffled unless it is `NotMatchedOnly` with a non-broadcast
+                //   source probe (`LeftAnti(source, broadcast(target))`).
+                let probe_child = planned_input.child(0)?;
+                let probe_is_broadcast = RelExpr::with_p_expr(probe_child)
+                    .derive_physical_prop()?
+                    .distribution
+                    == Distribution::Broadcast;
+                let target_in_probe =
+                    contains_target_table(probe_child, mutation.target_table_index);
+                let force_shuffle = is_broadcast
+                    && (join.join_type == JoinType::Left
+                        || (join.join_type == JoinType::LeftAnti
+                            && (mutation.strategy != MutationStrategy::NotMatchedOnly
+                                || target_in_probe
+                                || probe_is_broadcast)));
+
+                // Skip the post-join block_id shuffle ONLY when we keep the broadcast join AND
+                // target rows flow strictly locally from the target Scan to the probe side with no
+                // intervening Exchange or Broadcast distribution, so each node owns disjoint blocks.
+                let local_target_probe =
+                    target_is_local_probe(&planned_input, mutation.target_table_index)?;
+                if !force_shuffle
+                    && is_broadcast
+                    && local_target_probe
+                    && matches!(
+                        mutation.strategy,
+                        MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched
+                    )
                 {
                     mutation.row_id_shuffle = false;
                 }
 
-                // Change broadcast join to shuffle join if the join type is left or left-anti join, because
-                // broadcast join can not deduplicate row ids.
-                if is_broadcast && matches!(join.join_type, JoinType::Left | JoinType::LeftAnti) {
+                if force_shuffle {
                     broadcast_to_shuffle.optimize(&planned_input)?
                 } else {
                     planned_input
@@ -215,20 +239,46 @@ fn prepare_direct_source(s_expr: &SExpr, mutation: &mut Mutation) -> Result<Opti
     }
 }
 
-fn target_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
+fn contains_target_table(s_expr: &PExpr, target_table_index: usize) -> bool {
+    if let PhysicalRelOperator::Scan(scan) = s_expr.plan() {
+        scan.table_index == target_table_index
+    } else {
+        s_expr
+            .children()
+            .any(|child| contains_target_table(child, target_table_index))
+    }
+}
+
+/// Returns true only if the join's probe side (`child(0)`) reaches the target `Scan`
+/// exclusively through block-locality-preserving unary operators and left-probe `child(0)`
+/// edges, with no `Exchange` and no `Broadcast` distribution along the path.
+fn target_is_local_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
     if !matches!(s_expr.plan(), PhysicalRelOperator::Join(_)) {
         return Ok(false);
     }
 
-    fn contains_target_table(s_expr: &PExpr, target_table_index: usize) -> bool {
-        if let PhysicalRelOperator::Scan(scan) = s_expr.plan() {
-            scan.table_index == target_table_index
-        } else {
-            s_expr
-                .children()
-                .any(|child| contains_target_table(child, target_table_index))
+    fn walk_local_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
+        if matches!(
+            RelExpr::with_p_expr(s_expr)
+                .derive_physical_prop()?
+                .distribution,
+            Distribution::Broadcast | Distribution::Serial
+        ) {
+            return Ok(false);
+        }
+        match s_expr.plan() {
+            PhysicalRelOperator::Scan(scan) => Ok(scan.table_index == target_table_index),
+            PhysicalRelOperator::Exchange(_) => Ok(false),
+            PhysicalRelOperator::Filter(_)
+            | PhysicalRelOperator::EvalScalar(_)
+            | PhysicalRelOperator::Udf(_)
+            | PhysicalRelOperator::AsyncFunction(_)
+            | PhysicalRelOperator::Join(_) => {
+                walk_local_probe(s_expr.child(0)?, target_table_index)
+            }
+            _ => Ok(false),
         }
     }
 
-    Ok(contains_target_table(s_expr.child(0)?, target_table_index))
+    walk_local_probe(s_expr.child(0)?, target_table_index)
 }
