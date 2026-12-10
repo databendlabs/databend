@@ -61,6 +61,11 @@ pub fn merge_join_runtime_filter_packets(
 
     let mut result = HashMap::new();
     for id in packets[0].keys() {
+        let (min_max, min_max_all_null) = if should_merge_min_max {
+            merge_min_max(&packets, *id)
+        } else {
+            (None, false)
+        };
         result.insert(*id, RuntimeFilterPacket {
             id: *id,
             inlist: if should_merge_inlist {
@@ -68,11 +73,8 @@ pub fn merge_join_runtime_filter_packets(
             } else {
                 None
             },
-            min_max: if should_merge_min_max {
-                merge_min_max(&packets, *id)
-            } else {
-                None
-            },
+            min_max,
+            min_max_all_null,
             bloom: if should_merge_bloom {
                 merge_bloom(&packets, *id)
             } else {
@@ -116,42 +118,30 @@ fn merge_inlist(
 fn merge_min_max(
     packets: &[HashMap<usize, RuntimeFilterPacket>],
     rf_id: usize,
-) -> Option<SerializableDomain> {
-    if packets
-        .iter()
-        .any(|packet| packet.get(&rf_id).unwrap().min_max.is_none())
-    {
-        return None;
+) -> (Option<SerializableDomain>, bool) {
+    let mut min: Option<databend_common_expression::Scalar> = None;
+    let mut max: Option<databend_common_expression::Scalar> = None;
+    for packet in packets {
+        let entry = packet.get(&rf_id).unwrap();
+        let Some(domain) = entry.min_max.as_ref() else {
+            if !entry.min_max_all_null {
+                return (None, false);
+            }
+            continue;
+        };
+        min = Some(match min {
+            Some(cur) => cur.min(domain.min.clone()),
+            None => domain.min.clone(),
+        });
+        max = Some(match max {
+            Some(cur) => cur.max(domain.max.clone()),
+            None => domain.max.clone(),
+        });
     }
-    let min = packets
-        .iter()
-        .map(|packet| {
-            packet
-                .get(&rf_id)
-                .unwrap()
-                .min_max
-                .as_ref()
-                .unwrap()
-                .min
-                .clone()
-        })
-        .min()
-        .unwrap();
-    let max = packets
-        .iter()
-        .map(|packet| {
-            packet
-                .get(&rf_id)
-                .unwrap()
-                .min_max
-                .as_ref()
-                .unwrap()
-                .max
-                .clone()
-        })
-        .max()
-        .unwrap();
-    Some(SerializableDomain { min, max })
+    match (min, max) {
+        (Some(min), Some(max)) => (Some(SerializableDomain { min, max }), false),
+        _ => (None, true),
+    }
 }
 
 fn merge_bloom(packets: &[HashMap<usize, RuntimeFilterPacket>], rf_id: usize) -> Option<Vec<u64>> {
@@ -206,6 +196,7 @@ mod tests {
                 min: Scalar::Number(NumberScalar::Int32(1)),
                 max: Scalar::Number(NumberScalar::Int32(3)),
             }),
+            min_max_all_null: false,
             bloom: Some(vec![11, 22, 33]),
         });
 
@@ -231,6 +222,7 @@ mod tests {
                 min: Scalar::Number(NumberScalar::Int32(1)),
                 max: Scalar::Number(NumberScalar::Int32(5)),
             }),
+            min_max_all_null: false,
             bloom: Some(vec![1, 2]),
         });
         let mut runtime_filters_2 = HashMap::new();
@@ -241,6 +233,7 @@ mod tests {
                 min: Scalar::Number(NumberScalar::Int32(-1)),
                 max: Scalar::Number(NumberScalar::Int32(8)),
             }),
+            min_max_all_null: false,
             bloom: Some(vec![3, 4]),
         });
 
@@ -281,6 +274,56 @@ mod tests {
         )?;
         assert!(merged.disable_all_due_to_spill);
         assert_eq!(merged.build_rows, 15);
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_min_max_all_null_semantics() -> Result<()> {
+        let make = |min_max, min_max_all_null| {
+            JoinRuntimeFilterPacket::complete(
+                HashMap::from([(1, RuntimeFilterPacket {
+                    id: 1,
+                    inlist: None,
+                    min_max,
+                    min_max_all_null,
+                    bloom: None,
+                })]),
+                2,
+            )
+        };
+        let bounds = SerializableDomain {
+            min: Scalar::Number(NumberScalar::Int32(10)),
+            max: Scalar::Number(NumberScalar::Int32(20)),
+        };
+
+        // All-NULL packet acts as the identity element when merged with valid bounds.
+        let mixed = merge_join_runtime_filter_packets(
+            vec![make(None, true), make(Some(bounds.clone()), false)],
+            100,
+            100,
+            100,
+        )?;
+        let entry = mixed.packets.unwrap().remove(&1).unwrap();
+        assert_eq!(entry.min_max, Some(bounds.clone()));
+        assert!(!entry.min_max_all_null);
+
+        // Two all-NULL packets stay marked all-NULL.
+        let both_null =
+            merge_join_runtime_filter_packets(vec![make(None, true), make(None, true)], 100, 100, 100)?;
+        let entry = both_null.packets.unwrap().remove(&1).unwrap();
+        assert!(entry.min_max.is_none());
+        assert!(entry.min_max_all_null);
+
+        // Overflowed/disabled packet (None, false) clears min/max and must not claim all-NULL.
+        let overflowed = merge_join_runtime_filter_packets(
+            vec![make(None, false), make(Some(bounds), false)],
+            100,
+            100,
+            100,
+        )?;
+        let entry = overflowed.packets.unwrap().remove(&1).unwrap();
+        assert!(entry.min_max.is_none());
+        assert!(!entry.min_max_all_null);
         Ok(())
     }
 }

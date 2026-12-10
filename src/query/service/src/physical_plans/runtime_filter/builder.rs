@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::ConstantFolder;
+use databend_common_expression::DataSchemaRef;
 use databend_common_expression::Domain;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
@@ -25,6 +27,7 @@ use databend_common_expression::FunctionEval;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::conversion::classify_conversion;
 use databend_common_expression::type_check::check_cast;
+use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::ColumnEntry;
@@ -37,6 +40,7 @@ use databend_common_sql::plans::Exchange;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinType;
 use databend_common_sql::plans::PhysicalRelOperator;
+use databend_common_sql::plans::RuntimeFilterOp;
 use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::Scan;
 
@@ -52,11 +56,15 @@ pub fn is_type_supported_for_bloom_filter(data_type: &DataType) -> bool {
     data_type.is_number() || data_type.is_string()
 }
 
-/// Check if a data type is supported for min-max filter
-///
-/// Currently supports: numbers, dates, and strings
+/// Check if a data type is supported for min-max filter.
 pub fn is_type_supported_for_min_max_filter(data_type: &DataType) -> bool {
-    data_type.is_number() || data_type.is_date() || data_type.is_string()
+    data_type.is_number()
+        || data_type.is_date()
+        || data_type.is_string()
+        || matches!(
+            data_type,
+            DataType::Timestamp | DataType::TimestampNtz | DataType::Decimal(_)
+        )
 }
 
 /// Check if the join type is supported for runtime filter
@@ -91,11 +99,14 @@ pub fn supported_join_type_for_runtime_filter(join_type: &JoinType) -> bool {
 ///
 /// # Returns
 /// Collection of runtime filters to be applied
+#[allow(clippy::too_many_arguments)]
 pub async fn build_runtime_filter(
     ctx: Arc<dyn TableContext>,
     metadata: &MetadataRef,
     join: &Join,
     s_expr: &PExpr,
+    probe_schema: &DataSchemaRef,
+    build_schema: &DataSchemaRef,
     build_keys: &[RemoteExpr],
 ) -> Result<PhysicalRuntimeFilters> {
     if join.runtime_filters.is_empty() || !ctx.get_settings().get_enable_join_runtime_filter()? {
@@ -126,20 +137,56 @@ pub async fn build_runtime_filter(
     collect_scan_runtime_filters(s_expr.probe_side_child(), &mut scan_targets);
 
     let mut filters = Vec::new();
+    let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
     for runtime_filter in join.runtime_filters.iter() {
-        let Some(index) = join.equi_conditions.iter().position(|condition| {
-            !condition.is_null_equal
-                && condition.canonical_keys()
-                    == (&runtime_filter.probe_key, &runtime_filter.build_key)
-        }) else {
-            continue;
-        };
         let Some(targets) = scan_targets.get(&runtime_filter.id) else {
             continue;
         };
+        let (build_key_index, build_key, target_type, is_range) =
+            if runtime_filter.op == RuntimeFilterOp::Eq {
+                let Some(index) = join.equi_conditions.iter().position(|condition| {
+                    !condition.is_null_equal
+                        && condition.canonical_keys()
+                            == (&runtime_filter.probe_key, &runtime_filter.build_key)
+                }) else {
+                    continue;
+                };
+                let build_key = build_keys[index].clone();
+                let target_type = build_key.as_expr(&BUILTIN_FUNCTIONS).data_type().clone();
+                (Some(index), build_key, target_type, false)
+            } else {
+                let Ok(left_expr) = runtime_filter.probe_key.type_check_in(probe_schema.as_ref())
+                else {
+                    continue;
+                };
+                let Ok(right_expr) = runtime_filter.build_key.type_check_in(build_schema.as_ref())
+                else {
+                    continue;
+                };
+                let Some(common_ty) = common_super_type(
+                    left_expr.data_type().clone(),
+                    right_expr.data_type().clone(),
+                    cast_rules,
+                ) else {
+                    continue;
+                };
+                if !is_type_supported_for_min_max_filter(&common_ty.remove_nullable()) {
+                    continue;
+                }
+                let Ok(right_expr) = check_cast(
+                    right_expr.span(),
+                    false,
+                    right_expr,
+                    &common_ty,
+                    &BUILTIN_FUNCTIONS,
+                ) else {
+                    continue;
+                };
+                let (right_expr, _) =
+                    ConstantFolder::fold(Cow::Owned(right_expr), &func_ctx, &BUILTIN_FUNCTIONS);
+                (None, right_expr.as_remote_expr(), common_ty, true)
+            };
 
-        let build_key = &build_keys[index];
-        let target_type = build_key.as_expr(&BUILTIN_FUNCTIONS).data_type().clone();
         let mut probe_targets = Vec::new();
         // The scan-side key of each kept target, in the order of `probe_targets`.
         let mut probe_target_keys = Vec::new();
@@ -180,13 +227,15 @@ pub async fn build_runtime_filter(
         let id = metadata.write().next_runtime_filter_id();
         filters.push(PhysicalRuntimeFilter {
             id,
-            build_key_index: Some(index),
-            build_key: build_key.clone(),
+            op: runtime_filter.op,
+            build_key_index,
+            single_row_build: join.single_to_inner.is_some(),
+            build_key,
             probe_targets,
             build_table_rows,
             probe_table_rows,
-            enable_bloom_runtime_filter: is_type_supported_for_bloom_filter(&data_type),
-            enable_inlist_runtime_filter: true,
+            enable_bloom_runtime_filter: !is_range && is_type_supported_for_bloom_filter(&data_type),
+            enable_inlist_runtime_filter: !is_range,
             enable_min_max_runtime_filter: is_type_supported_for_min_max_filter(&data_type),
         });
     }

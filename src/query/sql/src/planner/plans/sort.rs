@@ -232,7 +232,7 @@ impl PhysicalOperator for Sort {
     fn compute_required_prop_children(
         &self,
         _ctx: Arc<dyn TableContext>,
-        rel_expr: &RelExpr,
+        _rel_expr: &RelExpr,
         required: &RequiredProperty,
     ) -> Result<Vec<Vec<RequiredProperty>>> {
         let mut required = required.clone();
@@ -242,15 +242,9 @@ impl PhysicalOperator for Sort {
             return Ok(vec![vec![required]]);
         };
 
-        // Can't merge to shuffle
-        let child_physical_prop = rel_expr.derive_physical_prop_child(0)?;
-        if child_physical_prop.distribution == Distribution::Serial {
-            return Ok(vec![vec![required]]);
-        }
-
         let partition_by = window.distribution_keys()?;
-
-        required.distribution = Distribution::GlobalHash(partition_by);
-        Ok(vec![vec![required]])
+        let mut partitioned = required.clone();
+        partitioned.distribution = Distribution::GlobalHash(partition_by);
+        Ok(vec![vec![partitioned], vec![required]])
     }
 }

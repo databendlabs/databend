@@ -22,13 +22,60 @@ use crate::plans::ScalarExpr;
 /// through filter push-down rules: `__runtime_filter(id)(probe_key)`.
 pub const RUNTIME_FILTER_FUNC_NAME: &str = "__runtime_filter";
 
+/// Comparison operator enforced by a join runtime filter (`probe_key <op> build_key`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum RuntimeFilterOp {
+    #[default]
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl RuntimeFilterOp {
+    /// Parse a binary comparison function name into a range runtime-filter operator.
+    pub fn from_range_func_name(name: &str) -> Option<Self> {
+        match name {
+            "gt" => Some(Self::Gt),
+            "gte" => Some(Self::Gte),
+            "lt" => Some(Self::Lt),
+            "lte" => Some(Self::Lte),
+            _ => None,
+        }
+    }
+
+    /// Flip operand direction when rewriting `build_key <op> probe_key` into `probe_key <op> build_key`.
+    pub fn reverse(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Gt => Self::Lt,
+            Self::Gte => Self::Lte,
+            Self::Lt => Self::Gt,
+            Self::Lte => Self::Gte,
+        }
+    }
+
+    pub fn sql_symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Gt => ">",
+            Self::Gte => ">=",
+            Self::Lt => "<",
+            Self::Lte => "<=",
+        }
+    }
+}
+
 /// A runtime filter built from the build side of a join.
 ///
-/// `probe_key` and `build_key` are the canonical keys of one equi condition
-/// of the join (see `JoinEquiCondition::canonical_keys`).
+/// For `Eq`, `probe_key` and `build_key` are the canonical keys of one equi
+/// condition (see `JoinEquiCondition::canonical_keys`). For range operators,
+/// they come from one non-equi comparison normalized to `probe_key <op> build_key`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JoinRuntimeFilter {
     pub id: usize,
+    pub op: RuntimeFilterOp,
     pub probe_key: ScalarExpr,
     pub build_key: ScalarExpr,
 }

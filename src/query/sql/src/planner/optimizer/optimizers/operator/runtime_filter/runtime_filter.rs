@@ -16,8 +16,15 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 
+use databend_common_expression::type_check::common_super_type;
+use databend_common_expression::types::DataType;
+use databend_common_functions::BUILTIN_FUNCTIONS;
+
+use crate::binder::JoinPredicate;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::RelExpr;
+use crate::optimizer::ir::RelationalProperty;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::RuleFactory;
 use crate::optimizer::optimizers::rule::RuleID;
@@ -27,6 +34,7 @@ use crate::plans::Filter;
 use crate::plans::JoinRuntimeFilter;
 use crate::plans::JoinType;
 use crate::plans::RelOperator;
+use crate::plans::RuntimeFilterOp;
 use crate::plans::ScalarExpr;
 use crate::plans::ScanRuntimeFilter;
 use crate::plans::as_runtime_filter_predicate;
@@ -130,10 +138,55 @@ impl RuntimeFilterPlanner<'_> {
                 .next_join_runtime_filter_key();
             join.runtime_filters.push(JoinRuntimeFilter {
                 id,
+                op: RuntimeFilterOp::Eq,
                 probe_key: probe_key.clone(),
                 build_key: build_key.clone(),
             });
             predicates.push(runtime_filter_predicate(id, probe_key.clone())?);
+        }
+
+        if supported_range_join_type(&join.join_type) && !join.non_equi_conditions.is_empty() {
+            let rel_expr = RelExpr::with_s_expr(&s_expr);
+            let probe_prop = rel_expr.derive_relational_prop_child(0)?;
+            let build_prop = rel_expr.derive_relational_prop_child(1)?;
+            let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
+            for condition in join.non_equi_conditions.iter() {
+                let Some((op, probe_key, build_key)) =
+                    extract_range_condition(condition, &probe_prop, &build_prop)
+                else {
+                    continue;
+                };
+                if probe_key.used_columns().len() != 1
+                    || probe_key.depends_on_other_rows()
+                    || build_key.used_columns().is_empty()
+                    || build_key.depends_on_other_rows()
+                    || build_key.has_subquery()
+                {
+                    continue;
+                }
+                let Some(common_ty) = common_super_type(
+                    probe_key.data_type().into_owned(),
+                    build_key.data_type().into_owned(),
+                    cast_rules,
+                ) else {
+                    continue;
+                };
+                if !is_range_runtime_filter_type(&common_ty.remove_nullable()) {
+                    continue;
+                }
+                let id = self
+                    .opt_ctx
+                    .get_metadata()
+                    .write()
+                    .next_join_runtime_filter_key();
+                join.runtime_filters.push(JoinRuntimeFilter {
+                    id,
+                    op,
+                    probe_key: probe_key.clone(),
+                    build_key: build_key.clone(),
+                });
+                predicates.push(runtime_filter_predicate(id, probe_key.clone())?);
+            }
         }
         if predicates.is_empty() {
             return Ok(s_expr);
@@ -241,6 +294,49 @@ fn supported_join_type(join_type: &JoinType) -> bool {
             | JoinType::RightAnti
             | JoinType::LeftMark
     )
+}
+
+fn supported_range_join_type(join_type: &JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Inner
+            | JoinType::LeftSemi
+            | JoinType::Right
+            | JoinType::RightSemi
+            | JoinType::RightAnti
+    )
+}
+
+fn is_range_runtime_filter_type(data_type: &DataType) -> bool {
+    data_type.is_number()
+        || data_type.is_date()
+        || data_type.is_string()
+        || matches!(
+            data_type,
+            DataType::Timestamp | DataType::TimestampNtz | DataType::Decimal(_)
+        )
+}
+
+fn extract_range_condition<'a>(
+    expr: &'a ScalarExpr,
+    probe_prop: &RelationalProperty,
+    build_prop: &RelationalProperty,
+) -> Option<(RuntimeFilterOp, &'a ScalarExpr, &'a ScalarExpr)> {
+    let ScalarExpr::FunctionCall(func) = expr else {
+        return None;
+    };
+    let op = RuntimeFilterOp::from_range_func_name(&func.func_name)?;
+    let [lhs, rhs] = func.arguments.as_slice() else {
+        return None;
+    };
+    match (
+        JoinPredicate::new(lhs, probe_prop, build_prop),
+        JoinPredicate::new(rhs, probe_prop, build_prop),
+    ) {
+        (JoinPredicate::Left(_), JoinPredicate::Right(_)) => Some((op, lhs, rhs)),
+        (JoinPredicate::Right(_), JoinPredicate::Left(_)) => Some((op.reverse(), rhs, lhs)),
+        _ => None,
+    }
 }
 
 fn split_runtime_filters(predicates: &[ScalarExpr]) -> (Vec<ScalarExpr>, Vec<ScalarExpr>) {

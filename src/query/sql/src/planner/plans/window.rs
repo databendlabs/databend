@@ -111,13 +111,13 @@ impl WindowGroup {
             .any(|item| item.scalar.depends_on_other_rows())
     }
 
-    fn required_distribution(&self, rel_expr: &RelExpr) -> Result<Distribution> {
+    fn partition_distribution(&self) -> Distribution {
         let Some(first) = self.windows.first() else {
-            return Ok(Distribution::Any);
+            return Distribution::Any;
         };
 
         if first.partition_by.is_empty() {
-            return Ok(Distribution::Serial);
+            return Distribution::Serial;
         }
 
         let partition_by = first
@@ -132,15 +132,20 @@ impl WindowGroup {
                 .map(|item| &item.scalar)
                 .eq(partition_by.iter())
         }) {
-            return Ok(Distribution::Serial);
+            return Distribution::Serial;
         }
 
-        let child_physical_prop = rel_expr.derive_physical_prop_child(0)?;
-        if child_physical_prop.distribution == Distribution::Serial {
+        Distribution::GlobalHash(partition_by)
+    }
+
+    fn required_distribution(&self, rel_expr: &RelExpr) -> Result<Distribution> {
+        let dist = self.partition_distribution();
+        if matches!(dist, Distribution::GlobalHash(_))
+            && rel_expr.derive_physical_prop_child(0)?.distribution == Distribution::Serial
+        {
             return Ok(Distribution::Serial);
         }
-
-        Ok(Distribution::GlobalHash(partition_by))
+        Ok(dist)
     }
 }
 
@@ -619,15 +624,24 @@ impl PhysicalOperator for WindowGroup {
     fn compute_required_prop_children(
         &self,
         _ctx: Arc<dyn TableContext>,
-        rel_expr: &RelExpr,
+        _rel_expr: &RelExpr,
         required: &RequiredProperty,
     ) -> Result<Vec<Vec<RequiredProperty>>> {
-        let mut required = required.clone();
-        match self.required_distribution(rel_expr)? {
-            Distribution::Any => {}
-            distribution => required.distribution = distribution,
+        match self.partition_distribution() {
+            Distribution::Any => Ok(vec![vec![required.clone()]]),
+            Distribution::Serial => {
+                let mut serial = required.clone();
+                serial.distribution = Distribution::Serial;
+                Ok(vec![vec![serial]])
+            }
+            dist => {
+                let mut partitioned = required.clone();
+                partitioned.distribution = dist;
+                let mut serial = required.clone();
+                serial.distribution = Distribution::Serial;
+                Ok(vec![vec![partitioned], vec![serial]])
+            }
         }
-        Ok(vec![vec![required]])
     }
 }
 

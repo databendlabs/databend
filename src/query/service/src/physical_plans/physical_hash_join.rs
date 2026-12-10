@@ -1217,6 +1217,8 @@ impl PhysicalPlanBuilder {
             &self.metadata,
             join,
             s_expr,
+            &probe_schema,
+            &build_schema,
             &right_join_conditions,
         )
         .await?;

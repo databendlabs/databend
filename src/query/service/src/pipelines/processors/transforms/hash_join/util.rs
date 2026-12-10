@@ -45,24 +45,50 @@ pub(crate) fn probe_schema_wrap_nullable(probe_schema: &DataSchemaRef) -> DataSc
     DataSchemaRefExt::create(nullable_field)
 }
 
-pub(crate) fn min_max_filter(
+pub(crate) fn range_bound_filter(
+    op: databend_common_sql::plans::RuntimeFilterOp,
     min: Scalar,
-    max: Scalar,
+    max: Option<Scalar>,
     probe_key: &Expr<String>,
-) -> Result<Expr<String>> {
+) -> Result<Option<Expr<String>>> {
+    use databend_common_sql::plans::RuntimeFilterOp;
+
     let bound_type = probe_key.data_type().remove_nullable();
-    let min = Expr::Constant(Constant {
-        span: None,
-        scalar: min,
-        data_type: bound_type.clone(),
-    });
-    let max = Expr::Constant(Constant {
-        span: None,
-        scalar: max,
-        data_type: bound_type,
-    });
     let span = probe_key.span();
-    let gte = local_fn!("gte").call_with_span(span, vec![probe_key.clone(), min])?;
-    let lte = local_fn!("lte").call_with_span(span, vec![probe_key.clone(), max])?;
-    local_fn!("and_filters").call(vec![gte, lte])
+    let make_const = |scalar| {
+        Expr::Constant(Constant {
+            span: None,
+            scalar,
+            data_type: bound_type.clone(),
+        })
+    };
+    let expr = match op {
+        RuntimeFilterOp::Eq => {
+            let Some(max) = max else {
+                return Ok(None);
+            };
+            let gte = local_fn!("gte").call_with_span(span, vec![probe_key.clone(), make_const(min)])?;
+            let lte = local_fn!("lte").call_with_span(span, vec![probe_key.clone(), make_const(max)])?;
+            local_fn!("and_filters").call(vec![gte, lte])?
+        }
+        RuntimeFilterOp::Gt => {
+            local_fn!("gt").call_with_span(span, vec![probe_key.clone(), make_const(min)])?
+        }
+        RuntimeFilterOp::Gte => {
+            local_fn!("gte").call_with_span(span, vec![probe_key.clone(), make_const(min)])?
+        }
+        RuntimeFilterOp::Lt => {
+            let Some(max) = max else {
+                return Ok(None);
+            };
+            local_fn!("lt").call_with_span(span, vec![probe_key.clone(), make_const(max)])?
+        }
+        RuntimeFilterOp::Lte => {
+            let Some(max) = max else {
+                return Ok(None);
+            };
+            local_fn!("lte").call_with_span(span, vec![probe_key.clone(), make_const(max)])?
+        }
+    };
+    Ok(Some(expr))
 }

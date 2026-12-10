@@ -152,6 +152,18 @@ impl RuntimeStatsPruner {
         self.should_prune(part.columns_stat.as_ref(), part.nums_rows)
     }
 
+    pub fn is_always_false(&self) -> bool {
+        self.exprs.iter().any(|entry| {
+            matches!(
+                entry.expr,
+                Expr::Constant(Constant {
+                    scalar: Scalar::Boolean(false),
+                    ..
+                })
+            )
+        })
+    }
+
     pub fn should_prune(&self, column_stats: Option<&StatisticsOfColumns>, rows: usize) -> bool {
         let _profile_guard =
             ProfileGuard::new(ProfileStatisticsName::RuntimeFilterInlistMinMaxTime);
