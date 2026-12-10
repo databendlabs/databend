@@ -34,7 +34,7 @@ use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::P
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbedRows;
 use crate::pipelines::processors::transforms::new_hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
-use crate::pipelines::processors::transforms::new_hash_join::join::OneBlockJoinStream;
+use crate::pipelines::processors::transforms::new_hash_join::join::SlicedBlockJoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::performance::BatchRowLimit;
 use crate::pipelines::processors::transforms::wrap_true_validity;
 
@@ -82,15 +82,17 @@ impl Join for OuterLeftHashJoin {
 
             let build_block =
                 null_block(&types, num_rows).map(|b| b.project(&desc.build_projection));
-            let probe_block = Some(data.project(&desc.probe_projection));
-            let result_block = final_result_block(desc, probe_block, build_block, num_rows);
-            return Ok(Box::new(OneBlockJoinStream(Some(result_block))));
+            let probe_block = data.project(&desc.probe_projection);
+            let batch_limit = self.basic_hash_join.probe_batch_limit(&probe_block);
+            let result_block = final_result_block(desc, Some(probe_block), build_block, num_rows);
+            return Ok(SlicedBlockJoinStream::create(result_block, batch_limit));
         }
 
         let prepared = self.basic_hash_join.prepare_probe::<false, false>(data)?;
         match prepared.filter_executor {
             None => Ok(OuterLeftHashJoinStream::<false>::create(
                 prepared.probe_block,
+                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -101,6 +103,7 @@ impl Join for OuterLeftHashJoin {
             )),
             Some(filter_executor) => Ok(OuterLeftHashJoinStream::<true>::create(
                 prepared.probe_block,
+                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -116,6 +119,7 @@ impl Join for OuterLeftHashJoin {
 struct OuterLeftHashJoinStream<'a, const CONJUNCT: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
+    probe_row_bytes: usize,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
@@ -181,7 +185,9 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterLeftHashJoinStream<'a, CONJUN
 
             let mut result_block =
                 final_result_block(&self.desc, probe_block, build_block, row_ptrs.len());
-            self.both_batch_limit.observe(&result_block);
+            let obs = self.both_batch_limit.observe(&result_block);
+            self.join_state
+                .record_observed_build_row_bytes(obs.saturating_sub(self.probe_row_bytes));
 
             if CONJUNCT && let Some(filter_executor) = self.filter_executor.as_mut() {
                 let result_count = filter_executor.select(&result_block)?;
@@ -229,6 +235,7 @@ impl<'a, const CONJUNCT: bool> OuterLeftHashJoinStream<'a, CONJUNCT> {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         probe_data_block: DataBlock,
+        probe_row_bytes: usize,
         join_state: Arc<BasicHashJoinState>,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         desc: Arc<HashJoinDesc>,
@@ -254,6 +261,7 @@ impl<'a, const CONJUNCT: bool> OuterLeftHashJoinStream<'a, CONJUNCT> {
             join_state,
             probed_rows,
             probe_data_block,
+            probe_row_bytes,
             probe_keys_stream,
             filter_executor,
             unmatched_rows,

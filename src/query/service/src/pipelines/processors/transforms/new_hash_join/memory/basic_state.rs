@@ -15,6 +15,9 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use databend_common_base::hints::assume;
 use databend_common_column::buffer::Buffer;
@@ -32,6 +35,8 @@ pub struct BasicHashJoinState {
     pub mutex: Mutex<()>,
     pub build_rows: CStyleCell<usize>,
     pub projected_row_bytes: CStyleCell<usize>,
+    pub observed_build_row_bytes: AtomicUsize,
+    pub columns_finalized: AtomicBool,
     pub chunks: CStyleCell<Vec<DataBlock>>,
     pub columns: CStyleCell<Vec<ColumnVec>>,
     pub column_types: CStyleCell<Vec<DataType>>,
@@ -51,6 +56,8 @@ impl BasicHashJoinState {
             mutex: Mutex::new(()),
             build_rows: CStyleCell::new(0),
             projected_row_bytes: CStyleCell::new(0),
+            observed_build_row_bytes: AtomicUsize::new(0),
+            columns_finalized: AtomicBool::new(false),
             chunks: CStyleCell::new(Vec::new()),
             columns: CStyleCell::new(Vec::new()),
             column_types: CStyleCell::new(Vec::new()),
@@ -67,6 +74,8 @@ impl BasicHashJoinState {
         let locked = self.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
+        self.columns_finalized.store(false, Ordering::Release);
+        self.observed_build_row_bytes.store(0, Ordering::Relaxed);
         *self.build_rows.as_mut() = 0;
         *self.projected_row_bytes.as_mut() = 0;
         self.columns.as_mut().clear();
@@ -82,7 +91,19 @@ impl BasicHashJoinState {
 
     #[inline]
     pub fn projected_row_bytes(&self) -> usize {
-        *self.projected_row_bytes
+        if self.columns_finalized.load(Ordering::Acquire) {
+            (*self.projected_row_bytes).max(self.observed_build_row_bytes.load(Ordering::Relaxed))
+        } else {
+            self.observed_build_row_bytes.load(Ordering::Relaxed)
+        }
+    }
+
+    #[inline]
+    pub fn record_observed_build_row_bytes(&self, row_bytes: usize) {
+        if row_bytes > 0 {
+            self.observed_build_row_bytes
+                .fetch_max(row_bytes, Ordering::Relaxed);
+        }
     }
 
     #[inline]

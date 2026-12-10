@@ -71,6 +71,7 @@ impl<const MATCH_FLAG: u8> Join for RightSemiAntiHashJoin<MATCH_FLAG> {
         match prepared.filter_executor {
             None => Ok(SemiRightHashJoinStream::<false>::create(
                 prepared.probe_block,
+                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -80,6 +81,7 @@ impl<const MATCH_FLAG: u8> Join for RightSemiAntiHashJoin<MATCH_FLAG> {
             )),
             Some(filter_executor) => Ok(SemiRightHashJoinStream::<true>::create(
                 prepared.probe_block,
+                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -110,6 +112,7 @@ impl<const MATCH_FLAG: u8> Join for RightSemiAntiHashJoin<MATCH_FLAG> {
 struct SemiRightHashJoinStream<'a, const CONJUNCT: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
+    probe_row_bytes: usize,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
@@ -164,7 +167,9 @@ impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUN
                 build_block,
                 self.probed_rows.matched_build.len(),
             );
-            self.batch_limit.observe(&result_block);
+            let obs = self.batch_limit.observe(&result_block);
+            self.join_state
+                .record_observed_build_row_bytes(obs.saturating_sub(self.probe_row_bytes));
 
             if !result_block.is_empty() {
                 let result_count = filter_executor.select(&result_block)?;
@@ -179,8 +184,10 @@ impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUN
 }
 
 impl<'a, const CONJUNCT: bool> SemiRightHashJoinStream<'a, CONJUNCT> {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         probe_data_block: DataBlock,
+        probe_row_bytes: usize,
         join_state: Arc<BasicHashJoinState>,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         desc: Arc<HashJoinDesc>,
@@ -193,6 +200,7 @@ impl<'a, const CONJUNCT: bool> SemiRightHashJoinStream<'a, CONJUNCT> {
             join_state,
             probed_rows,
             probe_data_block,
+            probe_row_bytes,
             probe_keys_stream,
             filter_executor,
             batch_limit,

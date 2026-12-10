@@ -43,6 +43,8 @@ use databend_query::physical_plans::PhysicalPlanMeta;
 use databend_query::pipelines::PipelineBuilder;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelinePullingExecutor;
+use databend_query::pipelines::processors::HashJoinDesc;
+use databend_query::pipelines::processors::transforms::HashJoinFactory;
 use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextSpillProgress;
 use databend_query::test_kits::TestFixture;
@@ -296,24 +298,22 @@ async fn test_all_join_modes_bound_blocks_across_memory_and_grace_restore() -> a
                 let join = build_hash_join(join_type, probe.clone(), build.clone(), with_pred);
                 let blocks = execute_hash_join(&fixture, join, spill, 2).await?;
 
-                if join_type != JoinType::LeftAnti {
-                    if !spill {
-                        let total_bytes: usize = blocks.iter().map(DataBlock::memory_size).sum();
-                        if total_bytes > max_allowed_block_bytes {
-                            assert!(
-                                blocks.len() >= 2,
-                                "spill={spill} {join_type:?} (pred={with_pred}) did not split {total_bytes} bytes"
-                            );
-                        }
-                    }
-                    for (i, blk) in blocks.iter().enumerate() {
+                if !spill {
+                    let total_bytes: usize = blocks.iter().map(DataBlock::memory_size).sum();
+                    if total_bytes > max_allowed_block_bytes {
                         assert!(
-                            blk.memory_size() <= max_allowed_block_bytes,
-                            "spill={spill} {join_type:?} (pred={with_pred}) block #{i} ({} rows) has {} bytes > {max_allowed_block_bytes}",
-                            blk.num_rows(),
-                            blk.memory_size()
+                            blocks.len() >= 2,
+                            "spill={spill} {join_type:?} (pred={with_pred}) did not split {total_bytes} bytes"
                         );
                     }
+                }
+                for (i, blk) in blocks.iter().enumerate() {
+                    assert!(
+                        blk.memory_size() <= max_allowed_block_bytes,
+                        "spill={spill} {join_type:?} (pred={with_pred}) block #{i} ({} rows) has {} bytes > {max_allowed_block_bytes}",
+                        blk.num_rows(),
+                        blk.memory_size()
+                    );
                 }
 
                 let key_col = if join_type == JoinType::Right { 3 } else { 0 };
@@ -381,8 +381,29 @@ async fn test_left_unmatched_tail_skewed_rows_and_single_grace_partition() -> an
         assert!(extract_i64_col(&blocks, 3).into_iter().all(|v| v.is_none()));
     }
 
-    // 2. Skewed build rows: 400 tiny 4-byte rows + 120 huge 32 KiB rows. Probe matches only the
-    //    32 KiB outliers twice (240 matches); batch 0 observes 32 KiB/row and tightens batch 1+.
+    // 1b. Empty-build wide LEFT and LEFT ANTI must slice oversized probe blocks instead of
+    //     forwarding one whole block.
+    let empty_build = wide_block(0..0, 'E', 16);
+    for jt in [JoinType::Left, JoinType::LeftAnti] {
+        let blocks = execute_hash_join(
+            &fixture,
+            build_hash_join(jt, probe_unmatched.clone(), empty_build.clone(), false),
+            false,
+            1,
+        )
+        .await?;
+        assert!(
+            blocks.len() >= 3,
+            "{jt:?} empty-build got {} blocks",
+            blocks.len()
+        );
+        assert!(blocks.iter().all(|b| b.memory_size() <= max_allowed));
+        assert_eq!(blocks.iter().map(DataBlock::num_rows).sum::<usize>(), 160);
+    }
+
+    // 2. Skewed build rows across TWO consecutive probe_block calls: 400 tiny 4-byte rows +
+    //    120 huge 32 KiB rows. Probe input #1 observes 32 KiB/row and records it on shared join
+    //    state so probe input #2 starts already tightened (even block 0 of input #2 stays <= 1 MiB).
     let big = "S".repeat(32 * 1024);
     let skew_payloads: Vec<&str> = (0..400)
         .map(|_| "tiny")
@@ -398,23 +419,72 @@ async fn test_left_unmatched_tail_skewed_rows_and_single_grace_partition() -> an
         BooleanType::from_data(vec![true; 240]),
         StringType::from_data(vec!["p"; 240]),
     ]);
-    let skew_blocks = execute_hash_join(
-        &fixture,
-        build_hash_join(JoinType::Inner, probe_skew, build_skew, false),
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings()
+        .set_setting("max_block_size".into(), "65536".into())?;
+    ctx.get_settings()
+        .set_setting("max_block_bytes".into(), MAX_BLOCK_BYTES.to_string())?;
+    let hj_plan = build_hash_join(
+        JoinType::Inner,
+        probe_skew.clone(),
+        build_skew.clone(),
         false,
-        1,
-    )
-    .await?;
+    );
+    let desc = Arc::new(HashJoinDesc::create(&hj_plan)?);
+    let method =
+        DataBlock::choose_hash_method_with_types(&[DataType::Number(NumberDataType::Int64)])?;
+    let factory = HashJoinFactory::create(ctx.clone(), ctx.get_function_context()?, method, desc);
+    let mut skew_join =
+        factory.create_hash_join(JoinType::Inner, factory.create_level_states(0)?)?;
+    skew_join.add_block(Some(build_skew))?;
+    skew_join.add_block(None)?;
+    while skew_join.final_build()?.is_some() {}
+
+    let mut first_input_blocks = Vec::new();
+    {
+        let mut s1 = skew_join.probe_block(probe_skew.clone())?;
+        while let Some(b) = s1.next()? {
+            first_input_blocks.push(b);
+        }
+    }
     assert_eq!(
-        skew_blocks.iter().map(DataBlock::num_rows).sum::<usize>(),
+        first_input_blocks
+            .iter()
+            .map(DataBlock::num_rows)
+            .sum::<usize>(),
         240
     );
-    assert!(skew_blocks.len() >= 4, "got {} blocks", skew_blocks.len());
-    assert!(skew_blocks[1].num_rows() < skew_blocks[0].num_rows());
+    assert!(first_input_blocks.len() >= 4);
+    assert!(first_input_blocks[1].num_rows() < first_input_blocks[0].num_rows());
     assert!(
-        skew_blocks[1..]
+        first_input_blocks[1..]
             .iter()
             .all(|b| b.memory_size() <= max_allowed)
+    );
+
+    let mut second_input_blocks = Vec::new();
+    {
+        let mut s2 = skew_join.probe_block(probe_skew)?;
+        while let Some(b) = s2.next()? {
+            second_input_blocks.push(b);
+        }
+    }
+    assert_eq!(
+        second_input_blocks
+            .iter()
+            .map(DataBlock::num_rows)
+            .sum::<usize>(),
+        240
+    );
+    assert!(
+        second_input_blocks
+            .iter()
+            .all(|b| b.memory_size() <= max_allowed),
+        "second probe input re-spiked on block 0: {:?}",
+        second_input_blocks
+            .iter()
+            .map(DataBlock::memory_size)
+            .collect::<Vec<_>>()
     );
 
     // 3. Single Grace partition stress: 120 matched rows (key=42) + 120 unmatched rows (key=99)
@@ -494,6 +564,66 @@ async fn test_shared_dictionary_exceeding_max_block_bytes_does_not_collapse_batc
         2,
         "shared dictionary caused batch collapse into {} blocks",
         blocks.len()
+    );
+
+    // Wide constant BINARY probe payload in RIGHT JOIN must remain `BlockEntry::Const` when wrapped
+    // nullable (`wrap_nullable_block`), rather than expanding to `payload_len * matched_rows`.
+    let probe_const_bin = DataBlock::new(
+        vec![
+            BlockEntry::Column(Int64Type::from_data((0..200i64).collect::<Vec<_>>())),
+            BlockEntry::Column(BooleanType::from_data(vec![true; 200])),
+            BlockEntry::new_const_column(
+                DataType::Binary,
+                Scalar::Binary(vec![b'X'; 64 * 1024]),
+                200,
+            ),
+        ],
+        200,
+    );
+    let build_small = wide_block(0..200, 'B', 16);
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings()
+        .set_setting("max_block_size".into(), "65536".into())?;
+    ctx.get_settings()
+        .set_setting("max_block_bytes".into(), MAX_BLOCK_BYTES.to_string())?;
+    let right_plan = build_hash_join(
+        JoinType::Right,
+        probe_const_bin.clone(),
+        build_small.clone(),
+        false,
+    );
+    let right_desc = Arc::new(HashJoinDesc::create(&right_plan)?);
+    let right_method =
+        DataBlock::choose_hash_method_with_types(&[DataType::Number(NumberDataType::Int64)])?;
+    let right_factory = HashJoinFactory::create(
+        ctx.clone(),
+        ctx.get_function_context()?,
+        right_method,
+        right_desc,
+    );
+    let mut right_join =
+        right_factory.create_hash_join(JoinType::Right, right_factory.create_level_states(0)?)?;
+    right_join.add_block(Some(build_small))?;
+    right_join.add_block(None)?;
+    while right_join.final_build()?.is_some() {}
+
+    let mut const_out = Vec::new();
+    {
+        let mut s = right_join.probe_block(probe_const_bin)?;
+        while let Some(b) = s.next()? {
+            const_out.push(b);
+        }
+    }
+    assert_eq!(const_out.len(), 1);
+    assert_eq!(const_out[0].num_rows(), 200);
+    assert!(
+        const_out[0].get_by_offset(2).is_const(),
+        "RIGHT JOIN expanded Const BINARY probe payload into full column"
+    );
+    assert!(
+        const_out[0].memory_size() < 128 * 1024,
+        "expanded Const BINARY allocated {} bytes",
+        const_out[0].memory_size()
     );
     Ok(())
 }

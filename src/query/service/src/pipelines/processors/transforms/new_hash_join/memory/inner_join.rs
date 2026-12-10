@@ -69,6 +69,7 @@ impl Join for InnerHashJoin {
         let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
         let joined_stream = InnerHashJoinStream::create(
             prepared.probe_block,
+            prepared.probe_row_bytes,
             prepared.state,
             prepared.probe_stream,
             prepared.desc,
@@ -89,6 +90,7 @@ impl Join for InnerHashJoin {
 struct InnerHashJoinStream<'a> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
+    probe_row_bytes: usize,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
@@ -101,6 +103,7 @@ unsafe impl<'a> Sync for InnerHashJoinStream<'a> {}
 impl<'a> InnerHashJoinStream<'a> {
     pub fn create(
         probe_data_block: DataBlock,
+        probe_row_bytes: usize,
         join_state: Arc<BasicHashJoinState>,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         desc: Arc<HashJoinDesc>,
@@ -112,6 +115,7 @@ impl<'a> InnerHashJoinStream<'a> {
             join_state,
             probed_rows,
             probe_data_block,
+            probe_row_bytes,
             probe_keys_stream,
             batch_limit,
         })
@@ -153,7 +157,9 @@ impl<'a> JoinStream for InnerHashJoinStream<'a> {
                 build_block,
                 self.probed_rows.matched_build.len(),
             );
-            self.batch_limit.observe(&result_block);
+            let obs = self.batch_limit.observe(&result_block);
+            self.join_state
+                .record_observed_build_row_bytes(obs.saturating_sub(self.probe_row_bytes));
 
             return Ok(Some(result_block));
         }

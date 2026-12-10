@@ -71,6 +71,7 @@ impl Join for OuterRightHashJoin {
         match prepared.filter_executor {
             None => Ok(OuterRightHashJoinStream::<false>::create(
                 prepared.probe_block,
+                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -80,6 +81,7 @@ impl Join for OuterRightHashJoin {
             )),
             Some(filter_executor) => Ok(OuterRightHashJoinStream::<true>::create(
                 prepared.probe_block,
+                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -111,6 +113,7 @@ impl Join for OuterRightHashJoin {
 struct OuterRightHashJoinStream<'a, const CONJUNCT: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
+    probe_row_bytes: usize,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
@@ -156,7 +159,9 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJU
                 build_block,
                 self.probed_rows.matched_build.len(),
             );
-            self.batch_limit.observe(&data_block);
+            let obs = self.batch_limit.observe(&data_block);
+            self.join_state
+                .record_observed_build_row_bytes(obs.saturating_sub(self.probe_row_bytes));
 
             let Some(filter_executor) = CONJUNCT.then_some(self.filter_executor.as_mut()).flatten()
             else {
@@ -187,8 +192,10 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJU
 }
 
 impl<'a, const CONJUNCT: bool> OuterRightHashJoinStream<'a, CONJUNCT> {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         probe_data_block: DataBlock,
+        probe_row_bytes: usize,
         join_state: Arc<BasicHashJoinState>,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         desc: Arc<HashJoinDesc>,
@@ -201,6 +208,7 @@ impl<'a, const CONJUNCT: bool> OuterRightHashJoinStream<'a, CONJUNCT> {
             join_state,
             probed_rows,
             probe_data_block,
+            probe_row_bytes,
             probe_keys_stream,
             filter_executor,
             batch_limit,

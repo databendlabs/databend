@@ -15,6 +15,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_exception::ErrorCode;
@@ -59,6 +60,7 @@ pub(crate) struct PreparedProbe<'a> {
     pub desc: Arc<HashJoinDesc>,
     pub state: Arc<BasicHashJoinState>,
     pub probe_block: DataBlock,
+    pub probe_row_bytes: usize,
     pub probe_stream: Box<dyn ProbeStream + 'a>,
     pub probed_rows: &'a mut ProbedRows,
     pub filter_executor: Option<&'a mut FilterExecutor>,
@@ -108,6 +110,12 @@ impl BasicHashJoin {
     pub(crate) fn reset(&mut self) {
         self.performance_context.clear();
         self.state.reset();
+    }
+
+    #[inline]
+    pub(crate) fn probe_batch_limit(&self, probe_block: &DataBlock) -> BatchRowLimit {
+        self.performance_context
+            .batch_limit(avg_block_row_bytes(probe_block))
     }
 
     #[inline]
@@ -182,6 +190,7 @@ impl BasicHashJoin {
             desc,
             state,
             probe_block,
+            probe_row_bytes,
             probe_stream,
             probed_rows: probe_result,
             filter_executor: filter_executor.as_mut(),
@@ -295,14 +304,16 @@ impl BasicHashJoin {
     }
 
     pub(crate) fn finalize_chunks(&mut self) {
-        if self.desc.build_projection.is_empty() || !self.state.columns.is_empty() {
+        if self.desc.build_projection.is_empty()
+            || self.state.columns_finalized.load(Ordering::Acquire)
+        {
             return;
         }
 
         let locked = self.state.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
-        if !self.state.columns.is_empty() {
+        if self.state.columns_finalized.load(Ordering::Relaxed) {
             return;
         }
         if let Some(block) = self.state.chunks.first() {
@@ -310,6 +321,7 @@ impl BasicHashJoin {
                 .map(|offset| block.get_by_offset(offset).data_type())
                 .collect();
         } else {
+            self.state.columns_finalized.store(true, Ordering::Release);
             return;
         };
 
@@ -325,7 +337,7 @@ impl BasicHashJoin {
                 .collect::<Vec<_>>();
 
             let col_vec = Column::take_downcast_column_vec(&full_columns);
-            total_bytes += column_vec_unshared_bytes(&col_vec, &full_columns);
+            total_bytes += column_vec_unshared_bytes(&col_vec);
             columns.push(col_vec);
         }
 
@@ -335,6 +347,7 @@ impl BasicHashJoin {
             total_bytes.div_ceil(total_rows)
         };
         *self.state.columns.as_mut() = columns;
+        self.state.columns_finalized.store(true, Ordering::Release);
     }
 
     fn init_memory_hash_table(&mut self) {
@@ -505,11 +518,12 @@ pub(super) fn final_result_block(
             (true, false) => result_block.get_by_offset(index).clone().remove_nullable(),
             (false, true) => {
                 let entry = result_block.get_by_offset(index);
-                let col = entry.to_column();
-                if col.is_null() || col.is_nullable() {
+                if entry.data_type().is_nullable_or_null() {
                     entry.clone()
+                } else if let BlockEntry::Const(scalar, data_type, len) = entry {
+                    BlockEntry::new_const_column(data_type.wrap_nullable(), scalar.clone(), *len)
                 } else {
-                    BlockEntry::from(col.wrap_nullable(None))
+                    BlockEntry::from(entry.to_column().wrap_nullable(None))
                 }
             }
         };

@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_base::hints::assume;
-use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FilterExecutor;
@@ -34,6 +33,7 @@ use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::P
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbedRows;
 use crate::pipelines::processors::transforms::new_hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
+use crate::pipelines::processors::transforms::new_hash_join::join::SelectedProbeEmitter;
 use crate::pipelines::processors::transforms::new_hash_join::performance::BatchRowLimit;
 
 pub struct SemiLeftHashJoin {
@@ -78,12 +78,14 @@ impl Join for SemiLeftHashJoin {
             )),
             Some(filter_executor) => Ok(LeftSemiAntiFilterStream::<true>::create(
                 prepared.probe_block,
+                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
                 prepared.probed_rows,
                 filter_executor,
                 prepared.both_batch_limit,
+                prepared.probe_batch_limit,
             )),
         }
     }
@@ -145,25 +147,30 @@ impl<'a> JoinStream for LeftSemiHashJoinStream<'a> {
 pub(super) struct LeftSemiAntiFilterStream<'a, const IS_SEMI: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: Option<DataBlock>,
+    probe_row_bytes: usize,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
     filter_executor: &'a mut FilterExecutor,
-    batch_limit: BatchRowLimit,
+    eval_batch_limit: BatchRowLimit,
+    emitter: SelectedProbeEmitter,
 }
 
 unsafe impl<'a, const IS_SEMI: bool> Send for LeftSemiAntiFilterStream<'a, IS_SEMI> {}
 unsafe impl<'a, const IS_SEMI: bool> Sync for LeftSemiAntiFilterStream<'a, IS_SEMI> {}
 
 impl<'a, const IS_SEMI: bool> LeftSemiAntiFilterStream<'a, IS_SEMI> {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         probe_data_block: DataBlock,
+        probe_row_bytes: usize,
         join_state: Arc<BasicHashJoinState>,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         desc: Arc<HashJoinDesc>,
         probed_rows: &'a mut ProbedRows,
         filter_executor: &'a mut FilterExecutor,
-        batch_limit: BatchRowLimit,
+        eval_batch_limit: BatchRowLimit,
+        output_batch_limit: BatchRowLimit,
     ) -> Box<dyn JoinStream + 'a> {
         Box::new(Self {
             desc,
@@ -172,77 +179,77 @@ impl<'a, const IS_SEMI: bool> LeftSemiAntiFilterStream<'a, IS_SEMI> {
             filter_executor,
             probe_keys_stream,
             probe_data_block: Some(probe_data_block),
-            batch_limit,
+            probe_row_bytes,
+            eval_batch_limit,
+            emitter: SelectedProbeEmitter::new(output_batch_limit),
         })
     }
 }
 
 impl<'a, const IS_SEMI: bool> JoinStream for LeftSemiAntiFilterStream<'a, IS_SEMI> {
     fn next(&mut self) -> Result<Option<DataBlock>> {
-        let Some(probe_data_block) = self.probe_data_block.take() else {
-            return Ok(None);
-        };
+        if let Some(probe_data_block) = self.probe_data_block.take() {
+            let num_rows = probe_data_block.num_rows();
+            let mut selected = vec![!IS_SEMI; num_rows];
 
-        let num_rows = probe_data_block.num_rows();
-        let mut selected = vec![!IS_SEMI; num_rows];
+            loop {
+                check_interrupt()?;
 
-        loop {
-            check_interrupt()?;
+                self.probed_rows.clear();
+                self.probe_keys_stream
+                    .advance(self.probed_rows, self.eval_batch_limit.max_rows())?;
 
-            self.probed_rows.clear();
-            self.probe_keys_stream
-                .advance(self.probed_rows, self.batch_limit.max_rows())?;
-
-            if self.probed_rows.is_empty() {
-                break;
-            }
-
-            if self.probed_rows.is_all_unmatched() {
-                continue;
-            }
-
-            let probe_block = match probe_data_block.num_columns() {
-                0 => None,
-                _ => Some(DataBlock::take(
-                    &probe_data_block,
-                    self.probed_rows.matched_probe.as_slice(),
-                )?),
-            };
-
-            let build_block = self
-                .join_state
-                .take_build_block(self.probed_rows.matched_build.as_slice());
-
-            let result_block = final_result_block(
-                &self.desc,
-                probe_block,
-                build_block,
-                self.probed_rows.matched_build.len(),
-            );
-            self.batch_limit.observe(&result_block);
-
-            let selected_rows = self.filter_executor.select(&result_block)?;
-
-            if selected_rows == result_block.num_rows() {
-                for probe_idx in &self.probed_rows.matched_probe {
-                    assume((*probe_idx as usize) < selected.len());
-                    selected[*probe_idx as usize] = IS_SEMI;
+                if self.probed_rows.is_empty() {
+                    break;
                 }
-            } else if selected_rows != 0 {
-                let selection = self.filter_executor.true_selection();
-                for idx in &selection[..selected_rows] {
-                    assume((*idx as usize) < self.probed_rows.matched_probe.len());
-                    let idx = self.probed_rows.matched_probe[*idx as usize];
-                    assume((idx as usize) < selected.len());
-                    selected[idx as usize] = IS_SEMI;
+
+                if self.probed_rows.is_all_unmatched() {
+                    continue;
+                }
+
+                let probe_block = match probe_data_block.num_columns() {
+                    0 => None,
+                    _ => Some(DataBlock::take(
+                        &probe_data_block,
+                        self.probed_rows.matched_probe.as_slice(),
+                    )?),
+                };
+
+                let build_block = self
+                    .join_state
+                    .take_build_block(self.probed_rows.matched_build.as_slice());
+
+                let result_block = final_result_block(
+                    &self.desc,
+                    probe_block,
+                    build_block,
+                    self.probed_rows.matched_build.len(),
+                );
+                let obs = self.eval_batch_limit.observe(&result_block);
+                self.join_state
+                    .record_observed_build_row_bytes(obs.saturating_sub(self.probe_row_bytes));
+
+                let selected_rows = self.filter_executor.select(&result_block)?;
+
+                if selected_rows == result_block.num_rows() {
+                    for probe_idx in &self.probed_rows.matched_probe {
+                        assume((*probe_idx as usize) < selected.len());
+                        selected[*probe_idx as usize] = IS_SEMI;
+                    }
+                } else if selected_rows != 0 {
+                    let selection = self.filter_executor.true_selection();
+                    for idx in &selection[..selected_rows] {
+                        assume((*idx as usize) < self.probed_rows.matched_probe.len());
+                        let idx = self.probed_rows.matched_probe[*idx as usize];
+                        assume((idx as usize) < selected.len());
+                        selected[idx as usize] = IS_SEMI;
+                    }
                 }
             }
+
+            self.emitter.init(probe_data_block, selected);
         }
 
-        let bitmap = Bitmap::from_trusted_len_iter(selected.into_iter());
-        match bitmap.true_count() {
-            0 => Ok(None),
-            _ => Ok(Some(probe_data_block.filter_with_bitmap(&bitmap)?)),
-        }
+        self.emitter.next_batch()
     }
 }

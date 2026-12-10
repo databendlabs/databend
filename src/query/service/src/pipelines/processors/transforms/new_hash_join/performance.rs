@@ -20,7 +20,13 @@ use databend_common_expression::ColumnVec;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::types::decimal::DecimalColumnVec;
 use databend_common_expression::types::encoded::EncodedColumn;
+use databend_common_expression::types::number::NumberColumnVec;
+use databend_common_expression::types::opaque::OpaqueColumnVec;
+use databend_common_expression::types::vector::VectorColumnVec;
+use databend_common_expression::with_number_mapped_type;
+use databend_common_expression::with_opaque_mapped_type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::pipelines::processors::HashJoinDesc;
@@ -43,43 +49,50 @@ fn unshared_column_bytes(col: &Column) -> usize {
 }
 
 /// Row-proportional bytes of `cv` when materialized via `DataBlock::take_column_vec`.
-/// Shared `ColumnVec::Dict` dictionaries are excluded; encoded inputs that fell back to
-/// decoded `ColumnVec` storage are counted at their decoded width.
-pub(crate) fn column_vec_unshared_bytes(cv: &ColumnVec, cols: &[Column]) -> usize {
+/// Measures the already-constructed `ColumnVec` directly (no re-decoding) while excluding
+/// shared `ColumnVec::Dict` dictionary storage.
+pub(crate) fn column_vec_unshared_bytes(cv: &ColumnVec) -> usize {
     match cv {
+        ColumnVec::Null | ColumnVec::EmptyArray | ColumnVec::EmptyMap => 0,
         ColumnVec::Dict { keys, .. } => keys.iter().map(|k| k.memory_size()).sum(),
         ColumnVec::Nullable(n) => {
-            let mut validity = 0usize;
-            let mut inner = Vec::with_capacity(cols.len());
-            for col in cols {
-                if let Column::Nullable(c) = col {
-                    validity += c.validity().as_slice().0.len();
-                    inner.push(c.column().clone());
-                }
-            }
-            validity + column_vec_unshared_bytes(&n.column, &inner)
+            column_vec_unshared_bytes(&n.column) + column_vec_unshared_bytes(&n.validity)
         }
-        ColumnVec::Tuple(fields) => fields
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let sub: Vec<Column> = cols
-                    .iter()
-                    .filter_map(|c| match c {
-                        Column::Tuple(t) => t.get(i).cloned(),
-                        _ => None,
-                    })
-                    .collect();
-                column_vec_unshared_bytes(f, &sub)
-            })
-            .sum(),
-        _ => cols
-            .iter()
-            .map(|c| match c {
-                Column::Encoded(enc) => enc.decode().memory_size(true),
-                other => other.memory_size(true),
-            })
-            .sum(),
+        ColumnVec::Tuple(fields) => fields.iter().map(column_vec_unshared_bytes).sum(),
+        ColumnVec::Number(v) => with_number_mapped_type!(|T| match v {
+            NumberColumnVec::T(cols) => {
+                cols.iter()
+                    .map(|c| c.len() * std::mem::size_of::<T>())
+                    .sum()
+            }
+        }),
+        ColumnVec::Decimal(v) => match v {
+            DecimalColumnVec::Decimal64(cols, _) => cols.iter().map(|c| c.len() * 8).sum(),
+            DecimalColumnVec::Decimal128(cols, _) => cols.iter().map(|c| c.len() * 16).sum(),
+            DecimalColumnVec::Decimal256(cols, _) => cols.iter().map(|c| c.len() * 32).sum(),
+        },
+        ColumnVec::Boolean(cols) => cols.iter().map(|c| c.as_slice().0.len()).sum(),
+        ColumnVec::Binary(cols)
+        | ColumnVec::Bitmap(cols)
+        | ColumnVec::Variant(cols)
+        | ColumnVec::Geometry(cols) => cols.iter().map(|c| c.memory_size()).sum(),
+        ColumnVec::String(cols) => cols.iter().map(|c| c.memory_size(true)).sum(),
+        ColumnVec::Timestamp(cols) | ColumnVec::TimestampNtz(cols) => {
+            cols.iter().map(|c| c.len() * 8).sum()
+        }
+        ColumnVec::TimestampTz(cols) => cols.iter().map(|c| c.len() * 16).sum(),
+        ColumnVec::Interval(cols) => cols.iter().map(|c| c.len() * 16).sum(),
+        ColumnVec::Date(cols) => cols.iter().map(|c| c.len() * 4).sum(),
+        ColumnVec::Array(cols) => cols.iter().map(|c| c.memory_size(true)).sum(),
+        ColumnVec::Map(cols) => cols.iter().map(|c| c.memory_size(true)).sum(),
+        ColumnVec::Geography(cols) => cols.iter().map(|c| c.memory_size()).sum(),
+        ColumnVec::Vector(v) => match v {
+            VectorColumnVec::Int8((cols, _)) => cols.iter().map(|c| c.len()).sum(),
+            VectorColumnVec::Float32((cols, _)) => cols.iter().map(|c| c.len() * 4).sum(),
+        },
+        ColumnVec::Opaque(v) => with_opaque_mapped_type!(|T| match v {
+            OpaqueColumnVec::T(cols) => cols.iter().map(|c| c.len() * (T as usize * 8)).sum(),
+        }),
     }
 }
 
@@ -136,8 +149,9 @@ impl BatchRowLimit {
     }
 
     /// Tighten the row cap when a materialized block is wider per row than initially estimated.
+    /// Returns the observed per-row byte width.
     #[inline]
-    pub fn observe(&mut self, block: &DataBlock) {
+    pub fn observe(&mut self, block: &DataBlock) -> usize {
         let row_bytes = avg_block_row_bytes(block);
         if row_bytes > 0 {
             let observed = Self::compute_rows(self.rows_cap, self.max_bytes, row_bytes);
@@ -145,6 +159,7 @@ impl BatchRowLimit {
                 self.max_rows = observed;
             }
         }
+        row_bytes
     }
 }
 
@@ -208,8 +223,12 @@ impl PerformanceContext {
 mod tests {
     use databend_common_column::bitmap::Bitmap;
     use databend_common_expression::FromData;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::StringType;
     use databend_common_expression::types::encoded::DictColumn;
+    use databend_common_expression::types::encoded::ForColumn;
     use databend_common_expression::types::encoded::NarrowBuffer;
 
     use super::*;
@@ -240,10 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_dictionary_excluded_from_row_byte_feedback() {
-        // 128 dictionary entries x 16 KiB = 2 MiB shared dictionary (> 1 MiB max_block_bytes),
-        // referenced by 512 rows (1-byte keys). Repeated `observe` calls must not divide the
-        // 2 MiB shared dictionary by the batch row count or shrink `max_rows` toward 1.
+    fn test_shared_dictionary_and_for_column_vec_sizing() {
         let dict_vals: Vec<String> = (0..128)
             .map(|i| format!("{i:04}{}", "D".repeat(16 * 1024 - 4)))
             .collect();
@@ -266,7 +282,19 @@ mod tests {
         );
 
         let cv = Column::take_downcast_column_vec(std::slice::from_ref(&nullable_dict));
-        assert!(column_vec_unshared_bytes(&cv, &[nullable_dict]) <= 1024);
+        assert!(column_vec_unshared_bytes(&cv) <= 1024);
+
+        // Decoded FOR column in ColumnVec is measured directly from its retained Int64 buffer.
+        let raw_i64 = Int64Type::from_data((10_000..10_100i64).collect::<Vec<_>>());
+        let for_col = Column::Encoded(Box::new(EncodedColumn::For(
+            ForColumn::try_encode(&raw_i64).expect("FOR encodes narrow Int64 range"),
+        )));
+        let for_cv = Column::take_downcast_column_vec(&[for_col]);
+        assert_eq!(
+            column_vec_unshared_bytes(&for_cv),
+            100 * std::mem::size_of::<i64>()
+        );
+        let _ = DataType::Number(NumberDataType::Int64);
 
         let mut limit = BatchRowLimit::new(65_536, 1024 * 1024, avg_block_row_bytes(&block));
         assert_eq!(limit.max_rows(), 65_536);

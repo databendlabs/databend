@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_base::hints::assume;
-use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
@@ -33,7 +32,8 @@ use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::P
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbedRows;
 use crate::pipelines::processors::transforms::new_hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
-use crate::pipelines::processors::transforms::new_hash_join::join::OneBlockJoinStream;
+use crate::pipelines::processors::transforms::new_hash_join::join::SelectedProbeEmitter;
+use crate::pipelines::processors::transforms::new_hash_join::join::SlicedBlockJoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::performance::BatchRowLimit;
 
 pub struct AntiLeftHashJoin {
@@ -70,7 +70,8 @@ impl Join for AntiLeftHashJoin {
 
         if *self.basic_hash_join.state.build_rows == 0 {
             let result_block = data.project(&self.basic_hash_join.desc.probe_projection);
-            return Ok(Box::new(OneBlockJoinStream(Some(result_block))));
+            let batch_limit = self.basic_hash_join.probe_batch_limit(&result_block);
+            return Ok(SlicedBlockJoinStream::create(result_block, batch_limit));
         }
 
         if self.basic_hash_join.desc.other_predicate.is_some() {
@@ -80,12 +81,14 @@ impl Join for AntiLeftHashJoin {
                 .expect("filter_executor exists when other_predicate is set");
             Ok(LeftSemiAntiFilterStream::<false>::create(
                 prepared.probe_block,
+                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
                 prepared.probed_rows,
                 filter_executor,
                 prepared.both_batch_limit,
+                prepared.probe_batch_limit,
             ))
         } else {
             let prepared = self.basic_hash_join.prepare_probe::<false, false>(data)?;
@@ -94,6 +97,7 @@ impl Join for AntiLeftHashJoin {
                 prepared.probe_stream,
                 prepared.probed_rows,
                 prepared.full_batch_limit,
+                prepared.probe_batch_limit,
             ))
         }
     }
@@ -103,7 +107,8 @@ struct LeftAntiHashJoinStream<'a> {
     probe_data_block: Option<DataBlock>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
-    batch_limit: BatchRowLimit,
+    probe_batch_limit: BatchRowLimit,
+    emitter: SelectedProbeEmitter,
 }
 
 unsafe impl<'a> Send for LeftAntiHashJoinStream<'a> {}
@@ -114,43 +119,46 @@ impl<'a> LeftAntiHashJoinStream<'a> {
         probe_data_block: DataBlock,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         probed_rows: &'a mut ProbedRows,
-        batch_limit: BatchRowLimit,
+        probe_batch_limit: BatchRowLimit,
+        output_batch_limit: BatchRowLimit,
     ) -> Box<dyn JoinStream + 'a> {
         Box::new(LeftAntiHashJoinStream {
             probed_rows,
             probe_data_block: Some(probe_data_block),
             probe_keys_stream,
-            batch_limit,
+            probe_batch_limit,
+            emitter: SelectedProbeEmitter::new(output_batch_limit),
         })
     }
 }
 
 impl<'a> JoinStream for LeftAntiHashJoinStream<'a> {
     fn next(&mut self) -> Result<Option<DataBlock>> {
-        let Some(probe_data_block) = self.probe_data_block.take() else {
-            return Ok(None);
-        };
+        if let Some(probe_data_block) = self.probe_data_block.take() {
+            let num_rows = probe_data_block.num_rows();
+            let mut selected = vec![false; num_rows];
 
-        let num_rows = probe_data_block.num_rows();
-        let mut selected = vec![false; num_rows];
+            loop {
+                check_interrupt()?;
 
-        loop {
-            check_interrupt()?;
+                self.probed_rows.clear();
+                self.probe_keys_stream
+                    .advance(self.probed_rows, self.probe_batch_limit.max_rows())?;
 
-            self.probed_rows.clear();
-            self.probe_keys_stream
-                .advance(self.probed_rows, self.batch_limit.max_rows())?;
+                if self.probed_rows.is_empty() {
+                    break;
+                }
 
-            if self.probed_rows.is_empty() {
-                let bitmap = Bitmap::from_trusted_len_iter(selected.into_iter());
-                return Ok(Some(probe_data_block.filter_with_bitmap(&bitmap)?));
+                for idx in &self.probed_rows.unmatched {
+                    let idx = *idx as usize;
+                    assume(idx < selected.len());
+                    selected[idx] = true;
+                }
             }
 
-            for idx in &self.probed_rows.unmatched {
-                let idx = *idx as usize;
-                assume(idx < selected.len());
-                selected[idx] = true;
-            }
+            self.emitter.init(probe_data_block, selected);
         }
+
+        self.emitter.next_batch()
     }
 }
