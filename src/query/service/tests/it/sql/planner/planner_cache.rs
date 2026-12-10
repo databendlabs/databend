@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
+use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
@@ -152,5 +154,202 @@ async fn test_variables_key_values_by_type() -> Result<()> {
         keys.extend(resolve_context_values(ctx.as_ref(), ContextDep::Variables.into()).await?);
     }
     assert_eq!(keys.iter().unique().count(), keys.len(), "{keys:?}");
+    Ok(())
+}
+
+/// Plans `sql` and returns the first table of the plan. Binding resolves a new table instance,
+/// so a plan that comes from the cache, as it is or with its literals replaced, has the table
+/// of the cached plan.
+async fn plan_root(fixture: &TestFixture, sql: &str) -> Result<Arc<dyn Table>> {
+    let ctx = fixture.new_query_ctx().await?;
+    let (plan, _) = Planner::new(ctx).plan_sql(sql).await?;
+    let Plan::Query { metadata, .. } = plan else {
+        panic!("expected a query plan for {sql}");
+    };
+    let table = metadata.read().table(0).table();
+    Ok(table)
+}
+
+// A statement differing from a cached one in the literals compared with columns, or in the
+// query vector of a distance function, reuses its plan, and a statement differing in any other
+// literal does not. What the statements return is tested by `20_0020_planner_cache.test`; that
+// a plan is reused shows only here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_planner_cache_reuses_plans_for_other_literals() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    for sql in [
+        format!("CREATE TABLE {db}.t (id INT, name STRING, price DECIMAL(10, 2))"),
+        format!("CREATE TABLE {db}.t2 (id INT, v STRING)"),
+        format!(
+            "CREATE TABLE {db}.t_vector_index (id INT, embedding VECTOR(3), \
+             VECTOR INDEX idx (embedding) distance = 'cosine')"
+        ),
+        format!("CREATE TABLE {db}.t_vector (id INT, embedding VECTOR(3))"),
+        // A plan is cached only for tables that have a snapshot.
+        format!("INSERT INTO {db}.t VALUES (1, 'a', 1.50)"),
+        format!("INSERT INTO {db}.t2 VALUES (1, 'x')"),
+        format!("INSERT INTO {db}.t_vector_index VALUES (1, [1, 0, 0])"),
+        format!("INSERT INTO {db}.t_vector VALUES (1, [1, 0, 0])"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    // The statement of the cached plan, another statement of the same form, and whether the
+    // second reuses the plan.
+    let cases = [
+        (
+            "SELECT id FROM t WHERE id = 1",
+            "SELECT id FROM t WHERE id = 2",
+            true,
+        ),
+        (
+            "SELECT id FROM t WHERE 2 >= id",
+            "SELECT id FROM t WHERE 3 >= id",
+            true,
+        ),
+        (
+            "SELECT id FROM t WHERE id > -1",
+            "SELECT id FROM t WHERE id > -128",
+            true,
+        ),
+        (
+            "SELECT id FROM t WHERE name = 'a'",
+            "SELECT id FROM t WHERE name = 'ab'",
+            true,
+        ),
+        (
+            "SELECT id FROM t WHERE price > 1.50",
+            "SELECT id FROM t WHERE price > 2.25",
+            true,
+        ),
+        (
+            "SELECT id FROM t WHERE id BETWEEN 1 AND 2",
+            "SELECT id FROM t WHERE id BETWEEN 2 AND 3",
+            true,
+        ),
+        (
+            "SELECT count(*) FROM t WHERE id > 0 AND name <> 'a'",
+            "SELECT count(*) FROM t WHERE id > 1 AND name <> 'b'",
+            true,
+        ),
+        (
+            "SELECT t.id FROM t JOIN t2 ON t.id = t2.id WHERE t2.v = 'x'",
+            "SELECT t.id FROM t JOIN t2 ON t.id = t2.id WHERE t2.v = 'y'",
+            true,
+        ),
+        // The query vector of a distance function, whether the scan reads a vector index or
+        // computes the distance.
+        (
+            "SELECT id FROM t_vector_index ORDER BY cosine_distance(embedding, [1, 0, 0]::VECTOR(3)) LIMIT 1",
+            "SELECT id FROM t_vector_index ORDER BY cosine_distance(embedding, [0.1, 1, 0]::VECTOR(3)) LIMIT 1",
+            true,
+        ),
+        (
+            "SELECT id FROM t_vector ORDER BY cosine_distance(embedding, [1, 0, 0]::VECTOR(3)) LIMIT 1",
+            "SELECT id FROM t_vector ORDER BY cosine_distance(embedding, [0.1, 1, 0]::VECTOR(3)) LIMIT 1",
+            true,
+        ),
+        // A literal of a select target names its column and stays in the key.
+        (
+            "SELECT id, id = 1 FROM t WHERE id = 1",
+            "SELECT id, id = 1 FROM t WHERE id = 2",
+            true,
+        ),
+        (
+            "SELECT id, id = 1 FROM t WHERE id = 1",
+            "SELECT id, id = 2 FROM t WHERE id = 1",
+            false,
+        ),
+        (
+            "SELECT id, cosine_distance(embedding, [1, 0, 0]::VECTOR(3)) FROM t_vector ORDER BY 2 LIMIT 1",
+            "SELECT id, cosine_distance(embedding, [0, 1, 0]::VECTOR(3)) FROM t_vector ORDER BY 2 LIMIT 1",
+            false,
+        ),
+        // A literal of a group key stays in the key too: the other expressions of the statement
+        // are matched with it.
+        (
+            "SELECT count(*) FROM t WHERE id > 0 GROUP BY id > 1",
+            "SELECT count(*) FROM t WHERE id > 1 GROUP BY id > 1",
+            true,
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY id > 1",
+            "SELECT count(*) FROM t GROUP BY id > 2",
+            false,
+        ),
+        // A literal of another type keys another plan.
+        (
+            "SELECT id FROM t WHERE price > 1.5",
+            "SELECT id FROM t WHERE price > 2.25",
+            false,
+        ),
+        (
+            "SELECT id FROM t WHERE id = 1",
+            "SELECT id FROM t WHERE id = 300",
+            false,
+        ),
+        // A literal that binding or optimization looks at is not a parameter.
+        (
+            "SELECT id FROM t WHERE name LIKE 'a%'",
+            "SELECT id FROM t WHERE name LIKE 'a'",
+            false,
+        ),
+        (
+            "SELECT id FROM t ORDER BY id LIMIT 1",
+            "SELECT id FROM t ORDER BY id LIMIT 2",
+            false,
+        ),
+    ];
+
+    let qualify = |sql: &str| {
+        let mut sql = sql.to_string();
+        for table in ["t_vector_index", "t_vector", "t2", "t"] {
+            for (from, to) in [
+                (format!(" FROM {table} "), format!(" FROM {db}.{table} ")),
+                (format!(" JOIN {table} "), format!(" JOIN {db}.{table} ")),
+            ] {
+                sql = sql.replace(&from, &to);
+            }
+        }
+        sql
+    };
+    // A statement that is invalid because an expression is not a group key stays invalid after
+    // a statement of the same form, with that group key, is cached.
+    for (valid, invalid) in [
+        (
+            "SELECT id = 1, count(*) FROM t GROUP BY id = 1",
+            "SELECT id = 1, count(*) FROM t GROUP BY id = 2",
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY id > 1 HAVING id > 1",
+            "SELECT count(*) FROM t GROUP BY id > 1 HAVING id > 2",
+        ),
+    ] {
+        plan_root(&fixture, &qualify(valid)).await?;
+        assert!(
+            plan_root(&fixture, &qualify(invalid)).await.is_err(),
+            "{invalid} after {valid}"
+        );
+    }
+
+    for (cached, other, reused) in cases {
+        let (cached, other) = (qualify(cached), qualify(other));
+        let cached_root = plan_root(&fixture, &cached).await?;
+        assert!(
+            Arc::ptr_eq(&cached_root, &plan_root(&fixture, &cached).await?),
+            "{cached} must be cached"
+        );
+        let other_root = plan_root(&fixture, &other).await?;
+        assert_eq!(Arc::ptr_eq(&cached_root, &other_root), reused, "{other}");
+        // A statement of the same form does not evict the plan: it is still served from the
+        // cache, from its own plan or from the plan of the other statement.
+        let again = plan_root(&fixture, &cached).await?;
+        assert!(
+            Arc::ptr_eq(&again, &cached_root) || Arc::ptr_eq(&again, &other_root),
+            "{cached} must still be cached after {other}"
+        );
+    }
     Ok(())
 }
