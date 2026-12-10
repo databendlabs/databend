@@ -415,6 +415,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("allow_unsupported_ident_case_settings", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Set to 1 to allow unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0, which is not supported: its behavior is undefined and can change in any version.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("sql_dialect", DefaultSettingValue {
                     value: UserSettingValue::String("PostgreSQL".to_owned()),
                     desc: "Sets the SQL dialect. Available values include \"PostgreSQL\", \"MySQL\",  \"Experimental\", \"Prql\", and \"Hive\".",

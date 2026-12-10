@@ -57,6 +57,7 @@ use crate::DefinitionScope;
 use crate::Metadata;
 use crate::NameResolutionContext;
 use crate::VariableNormalizer;
+use crate::binder::check_supported_ident_case_settings;
 use crate::binder::lineage_enabled;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::optimize;
@@ -366,6 +367,8 @@ impl Planner {
             };
 
         if let Some(cache_ctx) = &plan_cache_context {
+            // A cached plan skips the binder, which checks the identifier case settings.
+            check_supported_ident_case_settings(self.ctx.as_ref(), stmt)?;
             if let Some(plan) = self.get_cache(cache_ctx).await {
                 info!(
                     "Logical plan retrieved from cache, elapsed: {:?}",
