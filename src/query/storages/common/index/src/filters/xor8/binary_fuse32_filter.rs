@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::fmt::Display;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -27,13 +26,14 @@ use xorf::DmaSerializable;
 use xorf::Filter as XorFilter;
 use xorf::FilterRef as XorFilterRef;
 
+use super::digest_set::DigestSet;
 use crate::Index;
 use crate::filters::Filter;
 use crate::filters::FilterBuilder;
 
 #[derive(Default)]
 pub struct BinaryFuse32Builder {
-    digests: HashSet<u64>,
+    digests: DigestSet,
 }
 
 // Databend-specific retry policy. The upstream xorf constructor does not expose
@@ -138,7 +138,7 @@ impl BinaryFuse32Builder {
     }
 
     pub(super) fn into_digests(self) -> Vec<u64> {
-        self.digests.into_iter().collect()
+        self.digests.into_vec()
     }
 
     pub(super) fn build_from_digests(
@@ -288,7 +288,7 @@ impl FilterBuilder for BinaryFuse32Builder {
     }
 
     fn add_digests<'i, I: IntoIterator<Item = &'i u64>>(&mut self, digests: I) {
-        self.digests.extend(digests.into_iter().copied());
+        self.digests.extend(digests);
     }
 
     fn build(self) -> Result<Self::Filter, Self::Error> {

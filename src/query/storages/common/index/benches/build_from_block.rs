@@ -209,6 +209,50 @@ mod dummy {
     }
 }
 
+// Filter of one column of a 125k-row block, built from its row digests (as BloomIndexBuilder
+// does), for columns with `distinct` distinct values.
+#[divan::bench_group(max_time = 1.0)]
+mod block_column_filter {
+    use std::hash::BuildHasher;
+
+    use databend_storages_common_index::filters::BinaryFuse32Builder;
+    use databend_storages_common_index::filters::FilterBuilder;
+    use databend_storages_common_index::filters::Xor8Builder;
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    const ROWS: usize = 125_000;
+
+    fn digests(distinct: u64) -> Vec<u64> {
+        let mut rng = StdRng::seed_from_u64(distinct);
+        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
+        (0..ROWS)
+            .map(|_| hasher.hash_one(rng.gen_range(0..distinct)))
+            .collect()
+    }
+
+    #[divan::bench(args = [10, 1_000, 10_000, 1_000_000_000])]
+    fn xor8(bencher: divan::Bencher, distinct: u64) {
+        let digests = digests(distinct);
+        bencher.bench_local(|| {
+            let mut builder = Xor8Builder::create();
+            builder.add_digests(digests.iter());
+            divan::black_box(builder.build().unwrap())
+        });
+    }
+
+    #[divan::bench(args = [10, 1_000, 10_000, 1_000_000_000])]
+    fn binary_fuse32(bencher: divan::Bencher, distinct: u64) {
+        let digests = digests(distinct);
+        bencher.bench_local(|| {
+            let mut builder = BinaryFuse32Builder::create();
+            builder.add_digests(digests.iter());
+            divan::black_box(builder.build().unwrap())
+        });
+    }
+}
+
 // Compare legacy and rolling NGRAM hashing through the complete builder path.
 #[divan::bench_group(sample_count = 2, max_time = 3.0)]
 mod rolling_hash_experiment {
