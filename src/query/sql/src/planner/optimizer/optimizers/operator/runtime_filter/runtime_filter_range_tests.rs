@@ -191,15 +191,21 @@ fn test_planner_skips_range_filters_on_left_mark_outer_multi_col_and_unsupported
         rules: vec![],
     };
 
-    // Multi-column probe `a + b >= lo` and unsupported Boolean `fp > fb` must be skipped on Inner join.
+    // Multi-column probe `a + b >= lo`, unsupported Boolean `fp > fb` and nondeterministic
+    // build bound `a < lo + rand()` must be skipped on Inner join.
     let sum: ScalarExpr = FunctionCall::new(None, "plus", vec![], vec![a.clone(), b])?.into();
     let multi_col: ScalarExpr =
         FunctionCall::new(None, "gte", vec![], vec![sum, lo.clone()])?.into();
     let bool_cmp: ScalarExpr =
         FunctionCall::new(None, "gt", vec![], vec![f_probe, f_build])?.into();
+    let rand: ScalarExpr = FunctionCall::new(None, "rand", vec![], vec![])?.into();
+    let random_bound: ScalarExpr =
+        FunctionCall::new(None, "plus", vec![], vec![lo.clone(), rand])?.into();
+    let nondeterministic: ScalarExpr =
+        FunctionCall::new(None, "lt", vec![], vec![a.clone(), random_bound])?.into();
     let inner = Join {
         join_type: JoinType::Inner,
-        non_equi_conditions: vec![multi_col, bool_cmp],
+        non_equi_conditions: vec![multi_col, bool_cmp, nondeterministic],
         ..Default::default()
     };
     let out = planner.optimize_expr(SExpr::create_binary(

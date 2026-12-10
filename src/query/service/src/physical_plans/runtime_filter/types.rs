@@ -85,8 +85,8 @@ pub struct PhysicalRuntimeFilter {
     #[serde(default)]
     pub build_key_index: Option<usize>,
 
-    /// True when the join came from a scalar single-row subquery (`single_to_inner`), so a
-    /// build side with more than one row must suppress pruning rather than mask the cardinality error.
+    /// True for a range filter whose build side is a scalar subquery (`LeftSingle`): a build
+    /// side with more than one row must suppress pruning rather than mask the cardinality error.
     #[serde(default)]
     pub single_row_build: bool,
 

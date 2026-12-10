@@ -27,6 +27,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
+use databend_common_sql::plans::RuntimeFilterOp;
 
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
@@ -179,6 +180,8 @@ pub struct RuntimeFilterLocalBuilder {
     builders: Vec<SingleFilterBuilder>,
     total_rows: usize,
     runtime_filters: Vec<RuntimeFilterDesc>,
+    /// Set when a range bound fails to evaluate; the join then builds no runtime filter.
+    disabled: bool,
 }
 
 impl RuntimeFilterLocalBuilder {
@@ -208,6 +211,7 @@ impl RuntimeFilterLocalBuilder {
             builders,
             total_rows: 0,
             runtime_filters: descs,
+            disabled: false,
         }))
     }
 
@@ -216,13 +220,24 @@ impl RuntimeFilterLocalBuilder {
             return Ok(());
         }
 
-        let evaluator = Evaluator::new(block, &self.func_ctx, &BUILTIN_FUNCTIONS);
-
-        for (builder, desc) in self.builders.iter_mut().zip(self.runtime_filters.iter()) {
-            let column = evaluator
-                .run(&desc.build_key)?
-                .convert_to_full_column(desc.build_key.data_type(), block.num_rows());
-            builder.add_column(&column, self.total_rows)?;
+        if !self.disabled {
+            let evaluator = Evaluator::new(block, &self.func_ctx, &BUILTIN_FUNCTIONS);
+            for (builder, desc) in self.builders.iter_mut().zip(self.runtime_filters.iter()) {
+                let value = match evaluator.run(&desc.build_key) {
+                    Ok(value) => value,
+                    // A range bound comes from a non-equi predicate, which the join only
+                    // evaluates on matched pairs: a build row it fails on must not fail the
+                    // query. An equality key is evaluated by the hash table build anyway.
+                    Err(_) if desc.op != RuntimeFilterOp::Eq => {
+                        self.disabled = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let column =
+                    value.convert_to_full_column(desc.build_key.data_type(), block.num_rows());
+                builder.add_column(&column, self.total_rows)?;
+            }
         }
 
         self.total_rows += block.num_rows();
@@ -232,7 +247,7 @@ impl RuntimeFilterLocalBuilder {
     pub fn finish(self, spill_happened: bool) -> Result<JoinRuntimeFilterPacket> {
         let total_rows = self.total_rows;
 
-        if spill_happened {
+        if spill_happened || self.disabled {
             return Ok(JoinRuntimeFilterPacket::disable_all(total_rows));
         }
 

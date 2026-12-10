@@ -185,6 +185,14 @@ pub async fn build_runtime_filter(
                     ConstantFolder::fold(Cow::Owned(right_expr), &func_ctx, &BUILTIN_FUNCTIONS);
                 (None, right_expr.as_remote_expr(), common_ty, true)
             };
+        // A range filter removes rows that fail the comparison, which a scalar subquery's
+        // cardinality check must still see. With the scalar side probed (`RightSingle`) it
+        // would prune the scalar rows themselves, so skip it. With the scalar side built
+        // (`LeftSingle`) it is only applied once the build is known to have one row, see
+        // `single_row_build`. Equality filters are safe: they only remove rows with no match.
+        if is_range && join.single_to_inner == Some(JoinType::RightSingle) {
+            continue;
+        }
 
         let mut probe_targets = Vec::new();
         // The scan-side key of each kept target, in the order of `probe_targets`.
@@ -228,7 +236,7 @@ pub async fn build_runtime_filter(
             id,
             op: runtime_filter.op,
             build_key_index,
-            single_row_build: join.single_to_inner.is_some(),
+            single_row_build: is_range && join.single_to_inner == Some(JoinType::LeftSingle),
             build_key,
             probe_targets,
             build_table_rows,

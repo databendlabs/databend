@@ -284,13 +284,14 @@ fn test_convert_one_sided_range_operators_evaluate_exact_rows() -> Result<()> {
     ])]);
 
     for (op, expected) in [
+        // `and_filters` maps a NULL probe key to false; both drop the row.
         (RuntimeFilterOp::Eq, vec![
             Some(false),
             Some(true),
             Some(true),
             Some(true),
             Some(false),
-            None,
+            Some(false),
         ]),
         (RuntimeFilterOp::Gt, vec![
             Some(false),

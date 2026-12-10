@@ -47,7 +47,7 @@ Exchange(Merge)
                             ├── build keys: [a1z.a0k (#48), a1z.a0n (#50)]
                             ├── probe keys: [a0c.a0k (#7), a0c.a0n (#10)]
                             ├── other filters: [lte(a1z.a2c (#52), a0c.a0d (#0)), gt(a1z.a2k (#61), a0c.a0d (#0))]
-                            ├── runtime filters: [#2: a1z.a0k (#48) -> a0c.a0k (#7), #3: a1z.a0n (#50) -> a0c.a0n (#10)]
+                            ├── runtime filters: [#2: a1z.a0k (#48) -> a0c.a0k (#7), #3: a1z.a0n (#50) -> a0c.a0n (#10), #4: a1z.a2c (#52) -> a0c.a0d (#0), #5: a1z.a2k (#61) -> a0c.a0d (#0)]
                             ├── Exchange(Broadcast)
                             │   └── Scan
                             │       ├── table: default.a1z (#1)
@@ -59,5 +59,5 @@ Exchange(Merge)
                                 ├── filters: [gte(a0c.a0d (#0), '20240526'), lte(a0c.a0d (#0), '20250525')]
                                 ├── order by: []
                                 ├── limit: NONE
-                                └── runtime filters: [#0: a0c.a0l (#8), #1: a0c.a0m (#9), #2: a0c.a0k (#7), #3: a0c.a0n (#10)]
+                                └── runtime filters: [#0: a0c.a0l (#8), #1: a0c.a0m (#9), #2: a0c.a0k (#7), #3: a0c.a0n (#10), #4: a0c.a0d (#0), #5: a0c.a0d (#0)]
 

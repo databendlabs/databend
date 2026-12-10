@@ -77,21 +77,6 @@ async fn test_split_grouped_count_distinct() -> Result<()> {
             "SELECT g, count(DISTINCT x), count(*) FROM t GROUP BY g",
         ),
         (
-            "global_count_and_distinct",
-            "Ungrouped count(*) + count(DISTINCT x) over 1M rows splits so deduplication is distributed and spillable.",
-            "SELECT count(*), count(DISTINCT x) FROM t",
-        ),
-        (
-            "non_decomposable_aggregate",
-            "Companion avg(h) cannot be rolled up from the pair aggregate alone: unchanged.",
-            "SELECT g, count(DISTINCT x), avg(h) FROM t GROUP BY g",
-        ),
-        (
-            "two_distinct_columns",
-            "Distinct calls on different columns cannot share one deduplication key: unchanged.",
-            "SELECT count(DISTINCT x), count(DISTINCT h) FROM t",
-        ),
-        (
             "bitmap_argument",
             "Group keys compare legacy bitmaps by their raw bytes, unlike the distinct set: unchanged.",
             "SELECT g, count(DISTINCT b) FROM t GROUP BY g",

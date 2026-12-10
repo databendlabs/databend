@@ -35,6 +35,7 @@ TopN
                         ├── build keys: [store_returns.sr_store_sk (#103)]
                         ├── probe keys: [store_returns.sr_store_sk (#7)]
                         ├── other filters: [gt(Sum(sr_return_amt) (#48), sum(ctr_total_return) / if(count(ctr_total_return) = 0, 1, count(ctr_total_return)) * 1.2 (#147))]
+                        ├── runtime filters: [#2: sum(ctr_total_return) / if(count(ctr_total_return) = 0, 1, count(ctr_total_return)) * 1.2 (#147) -> Sum(sr_return_amt) (#48)]
                         ├── Exchange(Broadcast)
                         │   └── EvalScalar
                         │       ├── scalars: [store_returns.sr_store_sk (#103) AS (#103), multiply(divide(sum(ctr_total_return) (#145), if(eq(count(ctr_total_return) (#146), 0), 1, count(ctr_total_return) (#146))), 1.2) AS (#147)]
@@ -60,7 +61,7 @@ TopN
                         │                                       ├── build keys: [date_dim.d_date_sk (#116)]
                         │                                       ├── probe keys: [store_returns.sr_returned_date_sk (#96)]
                         │                                       ├── other filters: []
-                        │                                       ├── runtime filters: [#3: date_dim.d_date_sk (#116) -> store_returns.sr_returned_date_sk (#96)]
+                        │                                       ├── runtime filters: [#4: date_dim.d_date_sk (#116) -> store_returns.sr_returned_date_sk (#96)]
                         │                                       ├── Exchange(Broadcast)
                         │                                       │   └── Scan
                         │                                       │       ├── table: default.date_dim (#5)
@@ -72,7 +73,7 @@ TopN
                         │                                           ├── filters: [eq(store_returns.sr_store_sk (#103), store_returns.sr_store_sk (#103))]
                         │                                           ├── order by: []
                         │                                           ├── limit: NONE
-                        │                                           └── runtime filters: [#3: store_returns.sr_returned_date_sk (#96)]
+                        │                                           └── runtime filters: [#4: store_returns.sr_returned_date_sk (#96)]
                         └── Aggregate(Final)
                             ├── group items: [store_returns.sr_customer_sk (#3) AS (#3), store_returns.sr_store_sk (#7) AS (#7)]
                             ├── aggregate functions: [sum(store_returns.sr_return_amt (#11)) AS (#48)]
@@ -87,7 +88,7 @@ TopN
                                             ├── build keys: [date_dim.d_date_sk (#20)]
                                             ├── probe keys: [store_returns.sr_returned_date_sk (#0)]
                                             ├── other filters: []
-                                            ├── runtime filters: [#2: date_dim.d_date_sk (#20) -> store_returns.sr_returned_date_sk (#0)]
+                                            ├── runtime filters: [#3: date_dim.d_date_sk (#20) -> store_returns.sr_returned_date_sk (#0)]
                                             ├── Exchange(Broadcast)
                                             │   └── Scan
                                             │       ├── table: default.date_dim (#1)
@@ -99,5 +100,5 @@ TopN
                                                 ├── filters: []
                                                 ├── order by: []
                                                 ├── limit: NONE
-                                                └── runtime filters: [#0: store_returns.sr_customer_sk (#3), #1: store_returns.sr_store_sk (#7), #2: store_returns.sr_returned_date_sk (#0)]
+                                                └── runtime filters: [#0: store_returns.sr_customer_sk (#3), #1: store_returns.sr_store_sk (#7), #3: store_returns.sr_returned_date_sk (#0)]
 

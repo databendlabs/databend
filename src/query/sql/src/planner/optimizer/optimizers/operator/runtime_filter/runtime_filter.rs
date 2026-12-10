@@ -153,10 +153,14 @@ impl RuntimeFilterPlanner<'_> {
                 else {
                     continue;
                 };
+                // The bound is evaluated once per build row, separately from the join
+                // predicate, so both operands must be deterministic.
                 if probe_key.used_columns().len() != 1
                     || probe_key.depends_on_other_rows()
+                    || !probe_key.is_deterministic()
                     || build_key.used_columns().is_empty()
                     || build_key.depends_on_other_rows()
+                    || !build_key.is_deterministic()
                     || build_key.has_subquery()
                 {
                     continue;

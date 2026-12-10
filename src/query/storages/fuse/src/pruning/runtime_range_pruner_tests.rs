@@ -52,13 +52,13 @@ fn range_expr(col: &str, ty: DataType, op: &str, bound: Scalar) -> Result<Expr<S
         scalar: bound,
         data_type: ty,
     });
-    Ok(check_function(
+    check_function(
         None,
         op,
         &[],
         vec![col_expr, bound_expr],
         &BUILTIN_FUNCTIONS,
-    )?)
+    )
 }
 
 #[test]

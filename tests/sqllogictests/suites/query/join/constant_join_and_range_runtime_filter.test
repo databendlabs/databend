@@ -210,6 +210,58 @@ WHERE rn = 1;
 ----
 25 7125
 
+# 7. A range filter must not prune the rows a scalar subquery's cardinality check needs.
+#    The one-row outer side is smaller, so the scalar side is probed (`RightSingle`); a
+#    `v <= 2` filter would drop the block holding 3 and hide the second row.
+statement ok
+CREATE TABLE t_rs_outer (x INT);
+
+statement ok
+CREATE TABLE t_rs_vals (v INT);
+
+statement ok
+INSERT INTO t_rs_outer VALUES (2);
+
+statement ok
+INSERT INTO t_rs_vals VALUES (1);
+
+statement ok
+INSERT INTO t_rs_vals VALUES (3);
+
+query error 1001.*Scalar subquery can't return more than one row
+SELECT x FROM t_rs_outer WHERE x >= (SELECT v FROM t_rs_vals);
+
+# 8. A range bound that fails on an unmatched build row must not fail the query:
+#    the join evaluates `CAST(b.s AS BIGINT)` only on matched pairs.
+statement ok
+CREATE TABLE t_rc_probe (id INT, x BIGINT);
+
+statement ok
+CREATE TABLE t_rc_build (id INT, s VARCHAR);
+
+statement ok
+INSERT INTO t_rc_probe VALUES (1, 3), (1, 7), (2, 1), (3, 1);
+
+statement ok
+INSERT INTO t_rc_build VALUES (1, '5'), (9, 'abc');
+
+query II
+SELECT p.id, p.x FROM t_rc_probe p JOIN t_rc_build b ON p.id = b.id AND p.x < CAST(b.s AS BIGINT);
+----
+1 3
+
+statement ok
+DROP TABLE t_rs_outer;
+
+statement ok
+DROP TABLE t_rs_vals;
+
+statement ok
+DROP TABLE t_rc_probe;
+
+statement ok
+DROP TABLE t_rc_build;
+
 statement ok
 DROP TABLE t_distinct;
 

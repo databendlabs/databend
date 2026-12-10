@@ -1206,3 +1206,47 @@ EvalScalar
                     └── runtime filters: [#1: rf_fact.k (#0)]
 
 
+=== non_equi_range_join_keys ===
+description: Direct and reversed range predicates on a probe-filtering join emit directional min/max runtime filters pushed to the probe scan.
+sql: SELECT f.v FROM rf_fact f JOIN rf_dim d ON f.k >= d.k AND d.k < f.v WHERE d.name = 'a'
+raw_plan:
+EvalScalar
+├── scalars: [rf_fact.v (#1) AS (#1)]
+└── Filter
+    ├── filters: [eq(rf_dim.name (#4), 'a')]
+    └── Join(Inner)
+        ├── build keys: []
+        ├── probe keys: []
+        ├── other filters: [gte(rf_fact.k (#0), rf_dim.k (#3)), lt(rf_dim.k (#3), rf_fact.v (#1))]
+        ├── Scan
+        │   ├── table: default.rf_dim (#1)
+        │   ├── filters: []
+        │   ├── order by: []
+        │   └── limit: NONE
+        └── Scan
+            ├── table: default.rf_fact (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+EvalScalar
+├── scalars: [rf_fact.v (#1) AS (#1), rf_fact.k (#0) AS (#5), rf_dim.k (#3) AS (#6), rf_dim.name (#4) AS (#7)]
+└── Join(Inner)
+    ├── build keys: []
+    ├── probe keys: []
+    ├── other filters: [gte(rf_fact.k (#0), rf_dim.k (#3)), lt(rf_dim.k (#3), rf_fact.v (#1))]
+    ├── runtime filters: [#0: rf_dim.k (#3) -> rf_fact.k (#0), #1: rf_dim.k (#3) -> rf_fact.v (#1)]
+    ├── Scan
+    │   ├── table: default.rf_dim (#1)
+    │   ├── filters: [eq(rf_dim.name (#4), 'a')]
+    │   ├── order by: []
+    │   └── limit: NONE
+    └── Scan
+        ├── table: default.rf_fact (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: rf_fact.k (#0), #1: rf_fact.v (#1)]
+
+
