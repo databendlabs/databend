@@ -1,0 +1,71 @@
+# unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0 matches a quoted
+# identifier less strictly than an unquoted one, and is not supported.
+statement ok
+create or replace database ident_case_combination
+
+statement ok
+use ident_case_combination
+
+statement ok
+create table t(a int)
+
+statement ok
+insert into t values (1)
+
+# Plan the query once, so that a cached plan exists for it.
+query I
+select a from t
+----
+1
+
+statement ok
+set unquoted_ident_case_sensitive = 1
+
+statement ok
+set quoted_ident_case_sensitive = 0
+
+statement error 2004
+select 1
+
+# The cached plan is not used either.
+statement error 2004
+select a from t
+
+# The settings can still be shown and changed.
+statement ok
+show settings like '%ident_case%'
+
+# Statement settings apply before the check.
+query I
+settings (quoted_ident_case_sensitive = 1) select a from t
+----
+1
+
+# The check can be skipped, with undefined behavior.
+statement ok
+set allow_unsupported_ident_case_settings = 1
+
+query I
+select 1
+----
+1
+
+statement ok
+unset allow_unsupported_ident_case_settings
+
+statement error 2004
+select 1
+
+statement ok
+unset quoted_ident_case_sensitive
+
+statement ok
+unset unquoted_ident_case_sensitive
+
+query I
+select a from t
+----
+1
+
+statement ok
+drop database ident_case_combination

@@ -390,6 +390,10 @@ impl Settings {
         Ok(self.try_get_u64("quoted_ident_case_sensitive")? != 0)
     }
 
+    pub fn get_allow_unsupported_ident_case_settings(&self) -> Result<bool> {
+        Ok(self.try_get_u64("allow_unsupported_ident_case_settings")? != 0)
+    }
+
     pub fn get_max_result_rows(&self) -> Result<u64> {
         self.try_get_u64("max_result_rows")
     }

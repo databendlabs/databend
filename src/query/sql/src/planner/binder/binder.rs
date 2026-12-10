@@ -117,6 +117,47 @@ pub struct Binder {
     pub subquery_executor: Option<Arc<dyn QueryExecutor>>,
 }
 
+/// Rejects `unquoted_ident_case_sensitive = 1` with `quoted_ident_case_sensitive = 0`.
+///
+/// In that combination a quoted identifier is matched less strictly than an unquoted
+/// one: `DIV` names `DIV`, but `"DIV"` names `div`. No other database works this way,
+/// and SQL text that code writes from resolved names cannot always be read back as the
+/// same names, so the combination is not supported. Statements that inspect or change
+/// settings still run, so that a session can leave the combination.
+pub(crate) fn check_supported_ident_case_settings(
+    ctx: &dyn TableContext,
+    stmt: &Statement,
+) -> Result<()> {
+    if is_settings_statement(stmt) {
+        return Ok(());
+    }
+    let settings = ctx.get_settings();
+    if settings.get_unquoted_ident_case_sensitive()?
+        && !settings.get_quoted_ident_case_sensitive()?
+        && !settings.get_allow_unsupported_ident_case_settings()?
+    {
+        return Err(ErrorCode::InvalidArgument(
+            "unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0 is not \
+             supported: a quoted identifier would be matched less strictly than an unquoted \
+             one. Migrate by hand: choose a supported combination of these settings, and \
+             rename the objects that cannot be named with it. Setting \
+             allow_unsupported_ident_case_settings = 1 skips this check, but the behavior is \
+             then undefined, with no guarantee across versions.",
+        ));
+    }
+    Ok(())
+}
+
+fn is_settings_statement(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::SetStmt { .. }
+        | Statement::UnSetStmt { .. }
+        | Statement::ShowSettings { .. } => true,
+        Statement::StatementWithSettings { stmt, .. } => is_settings_statement(stmt),
+        _ => false,
+    }
+}
+
 impl Binder {
     pub fn new(
         ctx: Arc<dyn TableContext>,
@@ -187,6 +228,7 @@ impl Binder {
     #[async_backtrace::framed]
     #[fastrace::trace]
     pub async fn bind(mut self, stmt: &Statement) -> Result<Plan> {
+        check_supported_ident_case_settings(self.ctx.as_ref(), stmt)?;
         let start = Instant::now();
         self.ctx
             .set_status_info("[SQL-BINDER] Binding SQL statement");

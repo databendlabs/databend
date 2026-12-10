@@ -75,6 +75,7 @@ pub use bind_table_reference::is_range_join_condition;
 pub use bind_table_reference::parse_result_scan_args;
 pub use binder::Binder;
 pub(crate) use binder::MVSourceBindings;
+pub(crate) use binder::check_supported_ident_case_settings;
 pub use builders::*;
 pub use column_binding::ColumnBinding;
 pub use column_binding::ColumnBindingBuilder;
