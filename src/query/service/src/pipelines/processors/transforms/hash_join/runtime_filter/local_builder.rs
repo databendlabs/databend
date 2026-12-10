@@ -353,88 +353,47 @@ mod tests {
         Ok(())
     }
 
-    fn make_desc(
-        op: RuntimeFilterOp,
-        data_type: DataType,
-        single_row_build: bool,
-    ) -> RuntimeFilterDesc {
-        RuntimeFilterDesc {
+    #[test]
+    fn test_local_builder_nullable_all_null_and_overflow() -> Result<()> {
+        let ty = DataType::Number(NumberDataType::Int64).wrap_nullable();
+        let desc = RuntimeFilterDesc {
             id: 0,
-            op,
+            op: RuntimeFilterOp::Gte,
             build_key_index: None,
-            single_row_build,
+            single_row_build: false,
             build_key: Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: 0,
-                data_type: data_type.clone(),
+                data_type: ty,
                 display_name: "b".to_string(),
             }),
-            probe_targets: vec![(
-                Expr::ColumnRef(ColumnRef {
-                    span: None,
-                    id: "p".to_string(),
-                    data_type,
-                    display_name: "p".to_string(),
-                }),
-                3,
-            )],
+            probe_targets: vec![],
             build_table_rows: Some(2),
             probe_table_rows: None,
             enable_bloom_runtime_filter: false,
             enable_inlist_runtime_filter: false,
             enable_min_max_runtime_filter: true,
-        }
-    }
-
-    #[test]
-    fn test_local_builder_nullable_ignores_null_backing_slots() -> Result<()> {
-        let desc = make_desc(
-            RuntimeFilterOp::Gte,
-            DataType::Number(NumberDataType::Int64).wrap_nullable(),
-            false,
-        );
-        let mut builder = SingleFilterBuilder::new(&desc, 0, 0, 10)?;
-        // Backing buffer for NULL slots contains 0, which must not pull min down from 50 to 0.
-        builder.add_column(&Int64Type::from_opt_data(vec![None, Some(50), Some(80)]), 0)?;
-        let packet = builder.finish(&FunctionContext::default())?;
-        assert!(!packet.min_max_all_null);
+        };
+        let run = |vals: Vec<Option<i64>>, threshold| -> Result<RuntimeFilterPacket> {
+            let mut b = SingleFilterBuilder::new(&desc, 0, 0, threshold)?;
+            b.add_column(&Int64Type::from_opt_data(vals), 0)?;
+            b.finish(&FunctionContext::default())
+        };
+        // NULL slot backing value (0) must not pull min down from 50.
+        let p = run(vec![None, Some(50), Some(80)], 10)?;
+        assert!(!p.min_max_all_null);
         assert_eq!(
-            packet.min_max,
+            p.min_max,
             Some(SerializableDomain {
                 min: Scalar::Number(NumberScalar::Int64(50)),
-                max: Scalar::Number(NumberScalar::Int64(80)),
+                max: Scalar::Number(NumberScalar::Int64(80))
             })
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_local_builder_all_null_marks_flag_without_domain() -> Result<()> {
-        let desc = make_desc(
-            RuntimeFilterOp::Gte,
-            DataType::Number(NumberDataType::Int64).wrap_nullable(),
-            false,
-        );
-        let mut builder = SingleFilterBuilder::new(&desc, 0, 0, 10)?;
-        builder.add_column(&Int64Type::from_opt_data(vec![None, None]), 0)?;
-        let packet = builder.finish(&FunctionContext::default())?;
-        assert!(packet.min_max.is_none());
-        assert!(packet.min_max_all_null);
-        Ok(())
-    }
-
-    #[test]
-    fn test_local_builder_threshold_overflow_clears_domain_and_all_null_flag() -> Result<()> {
-        let desc = make_desc(
-            RuntimeFilterOp::Gte,
-            DataType::Number(NumberDataType::Int64).wrap_nullable(),
-            false,
-        );
-        let mut builder = SingleFilterBuilder::new(&desc, 0, 0, 2)?;
-        builder.add_column(&Int64Type::from_opt_data(vec![None, None, None]), 0)?;
-        let packet = builder.finish(&FunctionContext::default())?;
-        assert!(packet.min_max.is_none());
-        assert!(!packet.min_max_all_null);
+        // All-NULL within threshold marks min_max_all_null; exceeding threshold clears both.
+        let p = run(vec![None, None], 10)?;
+        assert!(p.min_max.is_none() && p.min_max_all_null);
+        let p = run(vec![None, None, None], 2)?;
+        assert!(p.min_max.is_none() && !p.min_max_all_null);
         Ok(())
     }
 }

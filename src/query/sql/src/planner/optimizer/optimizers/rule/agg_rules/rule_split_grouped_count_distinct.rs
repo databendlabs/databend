@@ -117,13 +117,22 @@ fn classify_aggregate(item: &ScalarItem) -> Option<SplitAggregateKind<'_>> {
     if func.distinct || matches!(func.return_type.as_ref(), DataType::Null) {
         return None;
     }
-    let name = func.func_name.to_ascii_lowercase();
-    let outer_func_name = match (name.as_str(), func.args.as_slice()) {
-        ("count", [] | [_]) => "sum0",
-        ("sum0", [arg]) if !matches!(arg.data_type().as_ref(), DataType::Null) => "sum0",
-        ("min", [arg]) if !matches!(arg.data_type().as_ref(), DataType::Null) => "min",
-        ("max", [arg]) if !matches!(arg.data_type().as_ref(), DataType::Null) => "max",
-        _ => return None,
+    let outer_func_name = if func.func_name.eq_ignore_ascii_case("count") && func.args.len() <= 1 {
+        "sum0"
+    } else if let [arg] = func.args.as_slice()
+        && !matches!(arg.data_type().as_ref(), DataType::Null)
+    {
+        if func.func_name.eq_ignore_ascii_case("sum0") {
+            "sum0"
+        } else if func.func_name.eq_ignore_ascii_case("min") {
+            "min"
+        } else if func.func_name.eq_ignore_ascii_case("max") {
+            "max"
+        } else {
+            return None;
+        }
+    } else {
+        return None;
     };
     Some(SplitAggregateKind::Companion {
         func,
@@ -275,11 +284,7 @@ impl Rule for RuleSplitGroupedCountDistinct {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use databend_common_catalog::TableStatistics;
-    use databend_common_exception::Result;
-    use databend_common_expression::types::DataType;
     use databend_common_expression::types::NumberDataType;
 
     use super::*;
@@ -289,26 +294,21 @@ mod tests {
     use crate::plans::Scan;
     use crate::plans::Statistics;
 
-    fn int64_col(name: &str, idx: usize, nullable: bool) -> BoundColumnRef {
-        let ty = if nullable {
-            DataType::Number(NumberDataType::Int64).wrap_nullable()
-        } else {
-            DataType::Number(NumberDataType::Int64)
-        };
-        BoundColumnRef {
+    fn col(idx: usize, ty: DataType) -> ScalarExpr {
+        ScalarExpr::BoundColumnRef(BoundColumnRef {
             span: None,
             column: ColumnBindingBuilder::new(
-                name.to_string(),
+                format!("c{idx}"),
                 Symbol::new(idx),
                 Box::new(ty),
                 Visibility::Visible,
             )
             .build(),
-        }
+        })
     }
 
-    fn agg_item(
-        out_idx: usize,
+    fn agg_fn(
+        out: usize,
         name: &str,
         distinct: bool,
         args: Vec<ScalarExpr>,
@@ -325,20 +325,35 @@ mod tests {
                 display_name: name.to_string(),
                 sort_descs: vec![],
             }),
-            index: Symbol::new(out_idx),
+            index: Symbol::new(out),
         }
     }
 
-    fn uint64() -> DataType {
-        DataType::Number(NumberDataType::UInt64)
+    fn run(
+        group_items: Vec<ScalarItem>,
+        aggs: Vec<ScalarItem>,
+        child: SExpr,
+    ) -> Result<(Option<SExpr>, MetadataRef)> {
+        let metadata = Metadata::default_ref();
+        let rule = RuleSplitGroupedCountDistinct::new(
+            StatContext::without_settings(Default::default()),
+            metadata.clone(),
+        );
+        let agg = Aggregate {
+            group_items,
+            aggregate_functions: aggs,
+            ..Default::default()
+        };
+        let mut state = TransformResult::new();
+        rule.apply(
+            &SExpr::create_unary(Arc::new(agg.into()), Arc::new(child)),
+            &mut state,
+        )?;
+        Ok((state.results().first().cloned(), metadata))
     }
 
-    fn nullable_int64() -> DataType {
-        DataType::Number(NumberDataType::Int64).wrap_nullable()
-    }
-
-    fn scan_child(num_rows: Option<u64>) -> (StatContext, SExpr) {
-        let scan = Scan {
+    fn scan(num_rows: Option<u64>) -> SExpr {
+        SExpr::create_leaf(Scan {
             table_index: 0,
             columns: [0, 1, 2].into_iter().map(Symbol::new).collect(),
             statistics: Arc::new(Statistics {
@@ -351,57 +366,38 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
-        };
-        (
-            StatContext::without_settings(Default::default()),
-            SExpr::create_leaf(scan),
-        )
+        })
     }
 
     #[test]
-    fn test_splits_global_count_distinct_with_decomposable_companions() -> Result<()> {
-        let (stat_ctx, scan) = scan_child(Some(10_000));
-        let metadata = Metadata::default_ref();
-        for i in 0..8 {
-            metadata
-                .write()
-                .add_derived_column(format!("c{i}"), uint64());
-        }
-        let x = ScalarExpr::BoundColumnRef(int64_col("x", 1, true));
-        let y = ScalarExpr::BoundColumnRef(int64_col("y", 2, true));
-        let agg = Aggregate {
-            group_items: vec![],
-            aggregate_functions: vec![
-                agg_item(3, "count", false, vec![], uint64()),
-                agg_item(4, "count_distinct", false, vec![x], uint64()),
-                agg_item(
-                    5,
-                    "sum0",
-                    false,
-                    vec![y.clone()],
-                    DataType::Number(NumberDataType::Int64),
-                ),
-                agg_item(6, "min", false, vec![y.clone()], nullable_int64()),
-                agg_item(7, "max", false, vec![y], nullable_int64()),
+    fn test_split_global_count_distinct_and_guards() -> Result<()> {
+        let u64_ty = DataType::Number(NumberDataType::UInt64);
+        let i64_ty = DataType::Number(NumberDataType::Int64);
+        let ni64_ty = i64_ty.clone().wrap_nullable();
+        let x = col(1, ni64_ty.clone());
+        let y = col(2, ni64_ty.clone());
+
+        // Global count_distinct + decomposable companions split into two phases.
+        let (out, md) = run(
+            vec![],
+            vec![
+                agg_fn(3, "count", false, vec![], u64_ty.clone()),
+                agg_fn(4, "count_distinct", false, vec![x.clone()], u64_ty.clone()),
+                agg_fn(5, "sum0", false, vec![y.clone()], i64_ty),
+                agg_fn(6, "min", false, vec![y.clone()], ni64_ty.clone()),
+                agg_fn(7, "max", false, vec![y.clone()], ni64_ty),
             ],
-            ..Default::default()
-        };
-
-        let rule = RuleSplitGroupedCountDistinct::new(stat_ctx, metadata.clone());
-        let mut state = TransformResult::new();
-        rule.apply(
-            &SExpr::create_unary(Arc::new(agg.into()), Arc::new(scan)),
-            &mut state,
+            scan(Some(10_000)),
         )?;
-        let rewritten = state.results().first().expect("expected split");
-
-        let outer: Aggregate = rewritten.plan().clone().try_into()?;
-        let inner: Aggregate = rewritten.child(0)?.plan().clone().try_into()?;
-        assert!(outer.group_items.is_empty());
-        assert_eq!(inner.group_items.len(), 1);
-        assert_eq!(inner.aggregate_functions.len(), 4);
-
-        let outer_names: Vec<_> = outer
+        let out = out.expect("expected split");
+        let outer: Aggregate = out.plan().clone().try_into()?;
+        let inner: Aggregate = out.child(0)?.plan().clone().try_into()?;
+        assert!(
+            outer.group_items.is_empty()
+                && inner.group_items.len() == 1
+                && inner.aggregate_functions.len() == 4
+        );
+        let names: Vec<_> = outer
             .aggregate_functions
             .iter()
             .map(|it| match &it.scalar {
@@ -409,119 +405,70 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect();
-        assert_eq!(outer_names, vec!["sum0", "count", "sum0", "min", "max"]);
-        assert_eq!(metadata.read().columns().len(), 12);
-        Ok(())
-    }
+        assert_eq!(names, vec!["sum0", "count", "sum0", "min", "max"]);
+        assert_eq!(md.read().columns().len(), 4);
 
-    #[test]
-    fn test_splits_global_when_table_stats_missing() -> Result<()> {
-        let (stat_ctx, scan) = scan_child(None);
-        let metadata = Metadata::default_ref();
-        let x = ScalarExpr::BoundColumnRef(int64_col("x", 1, true));
-        let agg = Aggregate {
-            group_items: vec![],
-            aggregate_functions: vec![agg_item(3, "count", true, vec![x], uint64())],
-            ..Default::default()
-        };
-
-        let rule = RuleSplitGroupedCountDistinct::new(stat_ctx, metadata);
-        let mut state = TransformResult::new();
-        rule.apply(
-            &SExpr::create_unary(Arc::new(agg.into()), Arc::new(scan)),
-            &mut state,
-        )?;
-        assert_eq!(state.results().len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn test_skips_global_when_input_cardinality_known_below_threshold() -> Result<()> {
-        let (stat_ctx, small_scan) = scan_child(Some(50));
-        let metadata = Metadata::default_ref();
-        let x = ScalarExpr::BoundColumnRef(int64_col("x", 1, true));
-        let agg = Aggregate {
-            group_items: vec![],
-            aggregate_functions: vec![agg_item(3, "count_distinct", false, vec![x], uint64())],
-            ..Default::default()
-        };
-
-        let rule = RuleSplitGroupedCountDistinct::new(stat_ctx, metadata);
-        let mut state = TransformResult::new();
-        rule.apply(
-            &SExpr::create_unary(Arc::new(agg.clone().into()), Arc::new(small_scan)),
-            &mut state,
-        )?;
-        assert!(state.results().is_empty());
-
-        // DummyTableScan has precise_cardinality == Some(1) < 100 -> also skipped.
-        rule.apply(
-            &SExpr::create_unary(
-                Arc::new(agg.into()),
-                Arc::new(SExpr::create_leaf(DummyTableScan::new())),
-            ),
-            &mut state,
-        )?;
-        assert!(state.results().is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn test_deduplicates_multiple_count_distinct_on_same_column() -> Result<()> {
-        let (stat_ctx, scan) = scan_child(Some(10_000));
-        let metadata = Metadata::default_ref();
-        let x = ScalarExpr::BoundColumnRef(int64_col("x", 1, true));
-        let agg = Aggregate {
-            group_items: vec![],
-            aggregate_functions: vec![
-                agg_item(3, "count", true, vec![x.clone()], uint64()),
-                agg_item(4, "count_distinct", false, vec![x], uint64()),
+        // Missing stats and multiple distinct calls on the same column also split.
+        assert!(
+            run(
+                vec![],
+                vec![agg_fn(3, "count", true, vec![x.clone()], u64_ty.clone())],
+                scan(None)
+            )?
+            .0
+            .is_some()
+        );
+        let out = run(
+            vec![],
+            vec![
+                agg_fn(3, "count", true, vec![x.clone()], u64_ty.clone()),
+                agg_fn(4, "count_distinct", false, vec![x.clone()], u64_ty.clone()),
             ],
-            ..Default::default()
-        };
-
-        let rule = RuleSplitGroupedCountDistinct::new(stat_ctx, metadata);
-        let mut state = TransformResult::new();
-        rule.apply(
-            &SExpr::create_unary(Arc::new(agg.into()), Arc::new(scan)),
-            &mut state,
-        )?;
-        let rewritten = state.results().first().expect("expected split");
-        let inner: Aggregate = rewritten.child(0)?.plan().clone().try_into()?;
-        let outer: Aggregate = rewritten.plan().clone().try_into()?;
+            scan(Some(10_000)),
+        )?
+        .0
+        .unwrap();
+        let inner: Aggregate = out.child(0)?.plan().clone().try_into()?;
         assert!(inner.aggregate_functions.is_empty());
-        assert_eq!(outer.aggregate_functions.len(), 2);
-        Ok(())
-    }
 
-    #[test]
-    fn test_skips_two_distinct_columns_or_non_decomposable_companion() -> Result<()> {
-        let (stat_ctx, scan) = scan_child(Some(10_000));
-        let metadata = Metadata::default_ref();
-        let x = ScalarExpr::BoundColumnRef(int64_col("x", 1, true));
-        let y = ScalarExpr::BoundColumnRef(int64_col("y", 2, true));
-        let rule = RuleSplitGroupedCountDistinct::new(stat_ctx, metadata.clone());
-
-        let two_distinct = Aggregate {
-            group_items: vec![],
-            aggregate_functions: vec![
-                agg_item(3, "count_distinct", false, vec![x.clone()], uint64()),
-                agg_item(4, "count_distinct", false, vec![y.clone()], uint64()),
+        // Skipped: below threshold (stats or DummyTableScan), two distinct cols, avg, Bitmap/Null, group-key overlap.
+        let cd_x = vec![agg_fn(
+            3,
+            "count_distinct",
+            false,
+            vec![x.clone()],
+            u64_ty.clone(),
+        )];
+        assert!(run(vec![], cd_x.clone(), scan(Some(50)))?.0.is_none());
+        assert!(
+            run(
+                vec![],
+                cd_x.clone(),
+                SExpr::create_leaf(DummyTableScan::new())
+            )?
+            .0
+            .is_none()
+        );
+        assert!(
+            run(
+                vec![ScalarItem {
+                    scalar: x.clone(),
+                    index: Symbol::new(1)
+                }],
+                cd_x,
+                scan(Some(10_000))
+            )?
+            .0
+            .is_none()
+        );
+        for bad_aggs in [
+            vec![
+                agg_fn(3, "count_distinct", false, vec![x.clone()], u64_ty.clone()),
+                agg_fn(4, "count_distinct", false, vec![y.clone()], u64_ty.clone()),
             ],
-            ..Default::default()
-        };
-        let mut state = TransformResult::new();
-        rule.apply(
-            &SExpr::create_unary(Arc::new(two_distinct.into()), Arc::new(scan.clone())),
-            &mut state,
-        )?;
-        assert!(state.results().is_empty());
-
-        let with_avg = Aggregate {
-            group_items: vec![],
-            aggregate_functions: vec![
-                agg_item(3, "count_distinct", false, vec![x], uint64()),
-                agg_item(
+            vec![
+                agg_fn(3, "count_distinct", false, vec![x], u64_ty.clone()),
+                agg_fn(
                     4,
                     "avg",
                     false,
@@ -529,67 +476,24 @@ mod tests {
                     DataType::Number(NumberDataType::Float64),
                 ),
             ],
-            ..Default::default()
-        };
-        rule.apply(
-            &SExpr::create_unary(Arc::new(with_avg.into()), Arc::new(scan)),
-            &mut state,
-        )?;
-        assert!(state.results().is_empty());
-        assert!(metadata.read().columns().is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn test_skips_bitmap_null_and_group_key_overlap() -> Result<()> {
-        let (stat_ctx, scan) = scan_child(Some(10_000));
-        let rule = RuleSplitGroupedCountDistinct::new(stat_ctx, Metadata::default_ref());
-
-        for bad_type in [DataType::Bitmap, DataType::Null] {
-            let bad_col = ScalarExpr::BoundColumnRef(BoundColumnRef {
-                span: None,
-                column: ColumnBindingBuilder::new(
-                    "b".to_string(),
-                    Symbol::new(1),
-                    Box::new(bad_type),
-                    Visibility::Visible,
-                )
-                .build(),
-            });
-            let agg = Aggregate {
-                group_items: vec![],
-                aggregate_functions: vec![agg_item(
-                    3,
-                    "count_distinct",
-                    false,
-                    vec![bad_col],
-                    uint64(),
-                )],
-                ..Default::default()
-            };
-            let mut state = TransformResult::new();
-            rule.apply(
-                &SExpr::create_unary(Arc::new(agg.into()), Arc::new(scan.clone())),
-                &mut state,
-            )?;
-            assert!(state.results().is_empty());
+            vec![agg_fn(
+                3,
+                "count_distinct",
+                false,
+                vec![col(1, DataType::Bitmap)],
+                u64_ty.clone(),
+            )],
+            vec![agg_fn(
+                3,
+                "count_distinct",
+                false,
+                vec![col(1, DataType::Null)],
+                u64_ty,
+            )],
+        ] {
+            let (res, md) = run(vec![], bad_aggs, scan(Some(10_000)))?;
+            assert!(res.is_none() && md.read().columns().is_empty());
         }
-
-        let x = ScalarExpr::BoundColumnRef(int64_col("x", 1, true));
-        let overlap = Aggregate {
-            group_items: vec![ScalarItem {
-                scalar: x.clone(),
-                index: Symbol::new(1),
-            }],
-            aggregate_functions: vec![agg_item(3, "count_distinct", false, vec![x], uint64())],
-            ..Default::default()
-        };
-        let mut state = TransformResult::new();
-        rule.apply(
-            &SExpr::create_unary(Arc::new(overlap.into()), Arc::new(scan)),
-            &mut state,
-        )?;
-        assert!(state.results().is_empty());
         Ok(())
     }
 }

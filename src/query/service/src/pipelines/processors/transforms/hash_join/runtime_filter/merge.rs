@@ -278,88 +278,54 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_all_null_with_valid_bounds_keeps_bounds() -> Result<()> {
-        let bounds = SerializableDomain {
-            min: Scalar::Number(NumberScalar::Int32(10)),
-            max: Scalar::Number(NumberScalar::Int32(20)),
-        };
-        let p1 = JoinRuntimeFilterPacket::complete(
-            HashMap::from([(1, RuntimeFilterPacket {
-                id: 1,
-                inlist: None,
-                min_max: None,
-                min_max_all_null: true,
-                bloom: None,
-            })]),
-            2,
-        );
-        let p2 = JoinRuntimeFilterPacket::complete(
-            HashMap::from([(1, RuntimeFilterPacket {
-                id: 1,
-                inlist: None,
-                min_max: Some(bounds.clone()),
-                min_max_all_null: false,
-                bloom: None,
-            })]),
-            2,
-        );
-        let merged = merge_join_runtime_filter_packets(vec![p1, p2], 100, 100, 100)?;
-        let entry = merged.packets.unwrap().remove(&1).unwrap();
-        assert_eq!(entry.min_max, Some(bounds));
-        assert!(!entry.min_max_all_null);
-        Ok(())
-    }
-
-    #[test]
-    fn test_merge_two_all_null_packets_stays_all_null() -> Result<()> {
-        let make = || {
+    fn test_merge_min_max_all_null_and_overflow_semantics() -> Result<()> {
+        let pkt = |min_max, min_max_all_null| {
             JoinRuntimeFilterPacket::complete(
                 HashMap::from([(1, RuntimeFilterPacket {
                     id: 1,
                     inlist: None,
-                    min_max: None,
-                    min_max_all_null: true,
+                    min_max,
+                    min_max_all_null,
                     bloom: None,
                 })]),
                 2,
             )
         };
-        let merged = merge_join_runtime_filter_packets(vec![make(), make()], 100, 100, 100)?;
-        let entry = merged.packets.unwrap().remove(&1).unwrap();
-        assert!(entry.min_max.is_none());
-        assert!(entry.min_max_all_null);
-        Ok(())
-    }
+        let bounds = SerializableDomain {
+            min: Scalar::Number(NumberScalar::Int32(10)),
+            max: Scalar::Number(NumberScalar::Int32(20)),
+        };
 
-    #[test]
-    fn test_merge_overflowed_packet_clears_bounds_and_all_null() -> Result<()> {
-        let overflowed = JoinRuntimeFilterPacket::complete(
-            HashMap::from([(1, RuntimeFilterPacket {
-                id: 1,
-                inlist: None,
-                min_max: None,
-                min_max_all_null: false,
-                bloom: None,
-            })]),
-            2,
-        );
-        let valid = JoinRuntimeFilterPacket::complete(
-            HashMap::from([(1, RuntimeFilterPacket {
-                id: 1,
-                inlist: None,
-                min_max: Some(SerializableDomain {
-                    min: Scalar::Number(NumberScalar::Int32(10)),
-                    max: Scalar::Number(NumberScalar::Int32(20)),
-                }),
-                min_max_all_null: false,
-                bloom: None,
-            })]),
-            2,
-        );
-        let merged = merge_join_runtime_filter_packets(vec![overflowed, valid], 100, 100, 100)?;
-        let entry = merged.packets.unwrap().remove(&1).unwrap();
-        assert!(entry.min_max.is_none());
-        assert!(!entry.min_max_all_null);
+        // all-null + valid -> keeps valid bounds
+        let m = merge_join_runtime_filter_packets(
+            vec![pkt(None, true), pkt(Some(bounds.clone()), false)],
+            100,
+            100,
+            100,
+        )?;
+        let e = &m.packets.unwrap()[&1];
+        assert_eq!(e.min_max, Some(bounds.clone()));
+        assert!(!e.min_max_all_null);
+
+        // all-null + all-null -> stays all-null
+        let m = merge_join_runtime_filter_packets(
+            vec![pkt(None, true), pkt(None, true)],
+            100,
+            100,
+            100,
+        )?;
+        let e = &m.packets.unwrap()[&1];
+        assert!(e.min_max.is_none() && e.min_max_all_null);
+
+        // overflowed/disabled + valid -> clears both
+        let m = merge_join_runtime_filter_packets(
+            vec![pkt(None, false), pkt(Some(bounds), false)],
+            100,
+            100,
+            100,
+        )?;
+        let e = &m.packets.unwrap()[&1];
+        assert!(e.min_max.is_none() && !e.min_max_all_null);
         Ok(())
     }
 }

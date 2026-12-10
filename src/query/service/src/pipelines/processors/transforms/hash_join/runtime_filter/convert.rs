@@ -37,7 +37,6 @@ use super::builder::should_enable_runtime_filter;
 use super::packet::JoinRuntimeFilterPacket;
 use super::packet::SerializableDomain;
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
-use crate::pipelines::processors::transforms::hash_join::util::range_bound_filter;
 
 /// Target false positive probability of runtime bloom filters, used both to size the filter
 /// and to decide how far it can be folded after all hashes are inserted.
@@ -258,8 +257,40 @@ fn build_min_max_filter(
             build_type,
         )));
     }
+    let bound_type = probe_key.data_type().remove_nullable();
+    let span = probe_key.span();
+    let bound = |scalar| {
+        Expr::Constant(Constant {
+            span: None,
+            scalar,
+            data_type: bound_type.clone(),
+        })
+    };
     let max = (min_max.max != Scalar::Null).then_some(min_max.max);
-    range_bound_filter(op, min_max.min, max, probe_key)
+    let expr = match op {
+        RuntimeFilterOp::Eq => {
+            let Some(max) = max else { return Ok(None) };
+            let gte = local_fn!("gte")
+                .call_with_span(span, vec![probe_key.clone(), bound(min_max.min)])?;
+            let lte = local_fn!("lte").call_with_span(span, vec![probe_key.clone(), bound(max)])?;
+            local_fn!("and_filters").call(vec![gte, lte])?
+        }
+        RuntimeFilterOp::Gt => {
+            local_fn!("gt").call_with_span(span, vec![probe_key.clone(), bound(min_max.min)])?
+        }
+        RuntimeFilterOp::Gte => {
+            local_fn!("gte").call_with_span(span, vec![probe_key.clone(), bound(min_max.min)])?
+        }
+        RuntimeFilterOp::Lt => {
+            let Some(max) = max else { return Ok(None) };
+            local_fn!("lt").call_with_span(span, vec![probe_key.clone(), bound(max)])?
+        }
+        RuntimeFilterOp::Lte => {
+            let Some(max) = max else { return Ok(None) };
+            local_fn!("lte").call_with_span(span, vec![probe_key.clone(), bound(max)])?
+        }
+    };
+    Ok(Some(expr))
 }
 
 async fn build_bloom_filter(
@@ -894,7 +925,7 @@ mod tests {
         assert!(distinct.iter().all(|hash| bloom.filter.check_hash(*hash)));
     }
 
-    fn make_desc(
+    fn range_desc(
         op: RuntimeFilterOp,
         data_type: DataType,
         single_row_build: bool,
@@ -927,28 +958,10 @@ mod tests {
         }
     }
 
-    fn eval_bool_mask(filter: &Expr<String>, block: &DataBlock) -> Vec<Option<bool>> {
-        let projected = filter
-            .clone()
-            .project_column_ref(|name| if name == "p" { Ok(0) } else { unreachable!() })
-            .unwrap();
-        let col = Evaluator::new(block, &FunctionContext::default(), &BUILTIN_FUNCTIONS)
-            .run(&projected)
-            .unwrap()
-            .convert_to_full_column(projected.data_type(), block.num_rows());
-        (0..col.len())
-            .map(|i| match unsafe { col.index_unchecked(i) }.to_owned() {
-                Scalar::Boolean(v) => Some(v),
-                Scalar::Null => None,
-                other => panic!("unexpected scalar {other:?}"),
-            })
-            .collect()
-    }
-
     #[test]
-    fn test_convert_one_sided_range_operators_evaluate_exact_rows() -> Result<()> {
+    fn test_convert_range_operators_and_unbounded_string_max() -> Result<()> {
         let ty = DataType::Number(NumberDataType::Int64).wrap_nullable();
-        let desc = make_desc(RuntimeFilterOp::Eq, ty, false);
+        let desc = range_desc(RuntimeFilterOp::Eq, ty, false);
         let bounds = SerializableDomain {
             min: Scalar::Number(NumberScalar::Int64(10)),
             max: Scalar::Number(NumberScalar::Int64(20)),
@@ -961,7 +974,6 @@ mod tests {
             Some(25),
             None,
         ])]);
-
         for (op, expected) in [
             // `and_filters` maps a NULL probe key to false; both drop the row.
             (RuntimeFilterOp::Eq, vec![
@@ -1012,14 +1024,21 @@ mod tests {
                 &desc.build_key,
             )?
             .unwrap();
-            assert_eq!(eval_bool_mask(&expr, &block), expected, "failed for {op:?}");
+            let proj = expr.project_column_ref(|_| Ok(0))?;
+            let col = Evaluator::new(&block, &FunctionContext::default(), &BUILTIN_FUNCTIONS)
+                .run(&proj)?
+                .convert_to_full_column(proj.data_type(), block.num_rows());
+            let mask: Vec<_> = (0..col.len())
+                .map(|i| match unsafe { col.index_unchecked(i) }.to_owned() {
+                    Scalar::Boolean(v) => Some(v),
+                    Scalar::Null => None,
+                    o => panic!("{o:?}"),
+                })
+                .collect();
+            assert_eq!(mask, expected, "failed for {op:?}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_convert_string_unbounded_max_allows_lower_bound_and_skips_upper_bound() -> Result<()> {
-        let desc = make_desc(RuntimeFilterOp::Gte, DataType::String, false);
+        // Unbounded string max allows lower bound (Gte) and skips upper bounds (Lt/Lte/Eq).
+        let sdesc = range_desc(RuntimeFilterOp::Gte, DataType::String, false);
         let unbounded = SerializableDomain {
             min: Scalar::String("m".to_string()),
             max: Scalar::Null,
@@ -1028,12 +1047,12 @@ mod tests {
             build_min_max_filter(
                 unbounded.clone(),
                 RuntimeFilterOp::Gte,
-                &desc.probe_targets[0].0,
-                &desc.build_key,
+                &sdesc.probe_targets[0].0,
+                &sdesc.build_key
             )?
             .is_some()
         );
-        for upper_op in [
+        for op in [
             RuntimeFilterOp::Lt,
             RuntimeFilterOp::Lte,
             RuntimeFilterOp::Eq,
@@ -1041,9 +1060,9 @@ mod tests {
             assert!(
                 build_min_max_filter(
                     unbounded.clone(),
-                    upper_op,
-                    &desc.probe_targets[0].0,
-                    &desc.build_key,
+                    op,
+                    &sdesc.probe_targets[0].0,
+                    &sdesc.build_key
                 )?
                 .is_none()
             );
@@ -1052,25 +1071,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn test_convert_empty_and_all_null_builds_emit_false_for_range_only() -> Result<()> {
-        let range_desc = make_desc(RuntimeFilterOp::Gte, DataType::Timestamp, true);
-        let eq_desc = make_desc(RuntimeFilterOp::Eq, DataType::Timestamp, false);
+    async fn test_convert_empty_all_null_and_single_row_build_guards() -> Result<()> {
+        let range_d = range_desc(RuntimeFilterOp::Gte, DataType::Timestamp, true);
+        let eq_d = range_desc(RuntimeFilterOp::Eq, DataType::Timestamp, false);
+        let is_false = |e: &Option<Expr<String>>| {
+            matches!(
+                e,
+                Some(Expr::Constant(Constant {
+                    scalar: Scalar::Boolean(false),
+                    ..
+                }))
+            )
+        };
 
+        // Empty build emits always-false for range only.
         let empty = JoinRuntimeFilterPacket::complete_without_filters(0);
-        let range_empty =
-            build_runtime_filter_infos(empty.clone(), HashMap::from([(0, &range_desc)]), 10, 1)
-                .await?;
-        assert!(matches!(
-            range_empty[&3].filters[0].min_max,
-            Some(Expr::Constant(Constant {
-                scalar: Scalar::Boolean(false),
-                ..
-            }))
+        assert!(is_false(
+            &build_runtime_filter_infos(empty.clone(), HashMap::from([(0, &range_d)]), 10, 1)
+                .await?[&3]
+                .filters[0]
+                .min_max
         ));
-        let eq_empty =
-            build_runtime_filter_infos(empty, HashMap::from([(0, &eq_desc)]), 10, 1).await?;
-        assert!(eq_empty.is_empty());
+        assert!(
+            build_runtime_filter_infos(empty, HashMap::from([(0, &eq_d)]), 10, 1)
+                .await?
+                .is_empty()
+        );
 
+        // All-NULL build emits always-false for range only.
         let all_null = JoinRuntimeFilterPacket::complete(
             HashMap::from([(0, RuntimeFilterPacket {
                 id: 0,
@@ -1081,26 +1109,20 @@ mod tests {
             })]),
             1,
         );
-        let range_null =
-            build_runtime_filter_infos(all_null.clone(), HashMap::from([(0, &range_desc)]), 10, 1)
-                .await?;
-        assert!(matches!(
-            range_null[&3].filters[0].min_max,
-            Some(Expr::Constant(Constant {
-                scalar: Scalar::Boolean(false),
-                ..
-            }))
+        assert!(is_false(
+            &build_runtime_filter_infos(all_null.clone(), HashMap::from([(0, &range_d)]), 10, 1)
+                .await?[&3]
+                .filters[0]
+                .min_max
         ));
-        let eq_null =
-            build_runtime_filter_infos(all_null, HashMap::from([(0, &eq_desc)]), 10, 1).await?;
-        assert!(eq_null[&3].filters[0].min_max.is_none());
-        Ok(())
-    }
+        assert!(
+            build_runtime_filter_infos(all_null, HashMap::from([(0, &eq_d)]), 10, 1).await?[&3]
+                .filters[0]
+                .min_max
+                .is_none()
+        );
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_convert_single_row_build_allows_one_row_and_suppresses_multiple_rows()
-    -> Result<()> {
-        let desc = make_desc(RuntimeFilterOp::Gte, DataType::Timestamp, true);
+        // single_row_build allows 1 build row and suppresses >1 rows.
         let pkt = |rows| {
             JoinRuntimeFilterPacket::complete(
                 HashMap::from([(0, RuntimeFilterPacket {
@@ -1116,14 +1138,17 @@ mod tests {
                 rows,
             )
         };
-
-        let one_row =
-            build_runtime_filter_infos(pkt(1), HashMap::from([(0, &desc)]), 10, 1).await?;
-        assert!(one_row[&3].filters[0].min_max.is_some());
-
-        let two_rows =
-            build_runtime_filter_infos(pkt(2), HashMap::from([(0, &desc)]), 10, 1).await?;
-        assert!(two_rows.is_empty());
+        assert!(
+            build_runtime_filter_infos(pkt(1), HashMap::from([(0, &range_d)]), 10, 1).await?[&3]
+                .filters[0]
+                .min_max
+                .is_some()
+        );
+        assert!(
+            build_runtime_filter_infos(pkt(2), HashMap::from([(0, &range_d)]), 10, 1)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }

@@ -18,7 +18,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
@@ -48,9 +47,6 @@ impl RuntimeFilterPruneContext {
         scan_id: IndexType,
         table_schema: TableSchemaRef,
     ) -> Result<Option<Self>> {
-        if matches!(ctx.get_query_kind(), QueryKind::Explain) {
-            return Ok(None);
-        }
         let runtime_filter_ready = Self::statistics_ready(&ctx.get_runtime_filter_ready(scan_id));
         if runtime_filter_ready.is_empty() {
             return Ok(None);

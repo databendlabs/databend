@@ -1,4 +1,7 @@
 statement ok
+SET enable_timestamp_ntz = 1;
+
+statement ok
 DROP TABLE IF EXISTS t_fact;
 
 statement ok
@@ -210,6 +213,18 @@ WHERE rn = 1;
 ----
 25 7125
 
+# Partitioned window + LIMIT must not trigger global-sort stage lowering panic on serial window sort.
+query I
+SELECT COUNT(*)
+FROM (
+    SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS rn
+    FROM t_distinct
+    WHERE k IS NOT NULL
+    LIMIT 10
+);
+----
+10
+
 # 7. A range filter must not prune the rows a scalar subquery's cardinality check needs.
 #    The one-row outer side is smaller, so the scalar side is probed (`RightSingle`); a
 #    `v <= 2` filter would drop the block holding 3 and hide the second row.
@@ -273,3 +288,6 @@ DROP TABLE t_bounds;
 
 statement ok
 DROP TABLE t_ctrl;
+
+statement ok
+UNSET enable_timestamp_ntz;

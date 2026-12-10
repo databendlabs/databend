@@ -1023,102 +1023,85 @@ mod tests {
         check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)
     }
 
-    fn single_col_stats(col_id: u32, min: Scalar, max: Scalar) -> HashMap<u32, ColumnStatistics> {
-        HashMap::from([(col_id, ColumnStatistics::new(min, max, 0, 0, None))])
-    }
-
-    fn range_expr(col: &str, ty: DataType, op: &str, bound: Scalar) -> Result<Expr<String>> {
-        let col_expr = Expr::ColumnRef(ColumnRef {
-            span: None,
-            id: col.to_string(),
-            data_type: ty.clone(),
-            display_name: col.to_string(),
-        });
-        let bound_expr = Expr::Constant(Constant {
-            span: None,
-            scalar: bound,
-            data_type: ty,
-        });
-        check_function(
-            None,
-            op,
-            &[],
-            vec![col_expr, bound_expr],
-            &BUILTIN_FUNCTIONS,
-        )
-    }
-
     #[test]
-    fn test_runtime_stats_pruner_is_always_false() {
-        let schema = Arc::new(TableSchema::new(vec![TableField::new(
-            "ts",
-            TableDataType::Timestamp,
-        )]));
-        let false_pruner =
-            RuntimeStatsPruner::new(FunctionContext::default(), schema.clone(), vec![
-                RuntimeFilterExpr {
-                    filter_id: 0,
-                    kind: RuntimeFilterExprKind::MinMax,
-                    inlist_value_count: 0,
-                    expr: Expr::Constant(Constant {
-                        span: None,
-                        scalar: Scalar::Boolean(false),
-                        data_type: DataType::Boolean,
-                    }),
-                    stats: Arc::new(RuntimeFilterStats::default()),
-                },
-            ]);
-        assert!(false_pruner.is_always_false());
-        assert!(false_pruner.should_prune(None, 0));
-
-        let true_pruner = RuntimeStatsPruner::new(FunctionContext::default(), schema, vec![
-            RuntimeFilterExpr {
-                filter_id: 0,
-                kind: RuntimeFilterExprKind::MinMax,
-                inlist_value_count: 0,
-                expr: Expr::Constant(Constant {
-                    span: None,
-                    scalar: Scalar::Boolean(true),
-                    data_type: DataType::Boolean,
-                }),
-                stats: Arc::new(RuntimeFilterStats::default()),
-            },
-        ]);
-        assert!(!true_pruner.is_always_false());
-    }
-
-    #[test]
-    fn test_runtime_stats_pruner_prunes_timestamp_one_sided_ranges() -> Result<()> {
+    fn test_runtime_stats_pruner_always_false_and_one_sided_range() -> Result<()> {
         let schema = Arc::new(TableSchema::new(vec![TableField::new(
             "ts",
             TableDataType::Timestamp,
         )]));
         let col_id = schema.column_id_of("ts")?;
+        let mk_entry = |id, expr| RuntimeFilterExpr {
+            filter_id: id,
+            kind: RuntimeFilterExprKind::MinMax,
+            inlist_value_count: 0,
+            expr,
+            stats: Arc::new(RuntimeFilterStats::default()),
+        };
+        let const_bool = |v| {
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Boolean(v),
+                data_type: DataType::Boolean,
+            })
+        };
+
+        let false_pruner = RuntimeStatsPruner::new(
+            FunctionContext::default(),
+            schema.clone(),
+            vec![mk_entry(0, const_bool(false))],
+        );
+        assert!(false_pruner.is_always_false() && false_pruner.should_prune(None, 0));
+        let true_pruner = RuntimeStatsPruner::new(
+            FunctionContext::default(),
+            schema.clone(),
+            vec![mk_entry(0, const_bool(true))],
+        );
+        assert!(!true_pruner.is_always_false());
+
+        let col_ref = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "ts".to_string(),
+            data_type: DataType::Timestamp,
+            display_name: "ts".to_string(),
+        });
+        let bound = |v| {
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Timestamp(v),
+                data_type: DataType::Timestamp,
+            })
+        };
         let pruner = RuntimeStatsPruner::new(FunctionContext::default(), schema, vec![
-            RuntimeFilterExpr {
-                filter_id: 0,
-                kind: RuntimeFilterExprKind::MinMax,
-                inlist_value_count: 0,
-                expr: range_expr("ts", DataType::Timestamp, "gte", Scalar::Timestamp(1_000))?,
-                stats: Arc::new(RuntimeFilterStats::default()),
-            },
-            RuntimeFilterExpr {
-                filter_id: 1,
-                kind: RuntimeFilterExprKind::MinMax,
-                inlist_value_count: 0,
-                expr: range_expr("ts", DataType::Timestamp, "lt", Scalar::Timestamp(2_000))?,
-                stats: Arc::new(RuntimeFilterStats::default()),
-            },
+            mk_entry(
+                0,
+                check_function(
+                    None,
+                    "gte",
+                    &[],
+                    vec![col_ref.clone(), bound(1_000)],
+                    &BUILTIN_FUNCTIONS,
+                )?,
+            ),
+            mk_entry(
+                1,
+                check_function(
+                    None,
+                    "lt",
+                    &[],
+                    vec![col_ref, bound(2_000)],
+                    &BUILTIN_FUNCTIONS,
+                )?,
+            ),
         ]);
-
-        let before = single_col_stats(col_id, Scalar::Timestamp(100), Scalar::Timestamp(999));
-        let at_end = single_col_stats(col_id, Scalar::Timestamp(2_000), Scalar::Timestamp(2_500));
-        let overlapping =
-            single_col_stats(col_id, Scalar::Timestamp(950), Scalar::Timestamp(1_050));
-
-        assert!(pruner.should_prune(Some(&before), 100));
-        assert!(pruner.should_prune(Some(&at_end), 100));
-        assert!(!pruner.should_prune(Some(&overlapping), 100));
+        let stats = |lo, hi| {
+            HashMap::from([(
+                col_id,
+                ColumnStatistics::new(Scalar::Timestamp(lo), Scalar::Timestamp(hi), 0, 0, None),
+            )])
+        };
+        assert!(pruner.should_prune(Some(&stats(100, 999)), 100));
+        assert!(pruner.should_prune(Some(&stats(2_000, 2_500)), 100));
+        assert!(!pruner.should_prune(Some(&stats(950, 1_050)), 100));
         Ok(())
     }
 }
