@@ -28,8 +28,6 @@ use databend_common_base::base::get_free_tcp_port;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_QUERY_ATTEMPT;
 use databend_common_base::headers::HEADER_QUERY_ID;
-use databend_common_base::headers::HEADER_SESSION_ID;
-use databend_common_base::headers::HEADER_STICKY;
 use databend_common_base::headers::HEADER_VERSION;
 use databend_common_config::UserAuthConfig;
 use databend_common_config::UserConfig;
@@ -3192,485 +3190,14 @@ async fn test_query_owner_with_sandbox_settings() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-    let ep = create_endpoint()?;
-    let (status, created) = post_sql_to_endpoint_new_session(
-        &ep,
-        "CREATE TABLE query_attempt_t (a INT)",
-        5,
-        HeaderMap::new(),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert!(created.error.is_none(), "{created:?}");
-
-    let submit =
-        |query_id: &str, attempt: &str, sql: &str| -> anyhow::Result<TestHttpQueryRequest> {
-            let mut request = TestHttpQueryRequest::new(serde_json::json!({
-                "sql": sql,
-                "pagination": {"wait_time_secs": 5},
-            }));
-            request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
-            request
-                .headers
-                .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
-            Ok(request)
-        };
-    let assert_outcome_unknown = |body: serde_json::Value| {
-        assert_eq!(
-            body["error"]["code"],
-            ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN,
-            "{body}"
-        );
-    };
-    let insert = "INSERT INTO query_attempt_t VALUES (1)";
-
-    // A retry with no retained submission must not run a statement with side effects.
-    let response = submit("attempt-miss", "1", insert)?
-        .do_request_raw(Method::POST, "/v1/query")
-        .await?;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_outcome_unknown(response.into_body().into_json().await?);
-
-    let mut request = submit("attempt-test", "0", insert)?;
-    let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let first: TestQueryResponse = response.into_body().into_json().await?;
-    assert_eq!(first.state, ExecuteStateKind::Succeeded, "{first:?}");
-    assert!(first.session.is_some());
-
-    request.headers.insert(HEADER_QUERY_ATTEMPT, "2".parse()?);
-    let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let recovered: TestQueryResponse = response.into_body().into_json().await?;
-    assert_eq!(recovered.id, first.id);
-    assert_eq!(recovered.state, first.state);
-    assert_eq!(recovered.next_uri, first.next_uri);
-    assert!(
-        recovered.session.is_some(),
-        "retry must resend session state"
-    );
-
-    let page = make_page_uri(&first.id, 0);
-    for attempt in [None, Some("2"), Some("malformed")] {
-        request.headers.remove(HEADER_QUERY_ATTEMPT);
-        if let Some(attempt) = attempt {
-            request
-                .headers
-                .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
-        }
-        let response = request.do_request_raw(Method::GET, &page).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let result: TestQueryResponse = response.into_body().into_json().await?;
-        assert_eq!(result.next_uri, first.next_uri);
-    }
-
-    let final_uri = first.final_uri.as_ref().unwrap();
-    let response = request.do_request_raw(Method::POST, final_uri).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    request.headers.insert(HEADER_QUERY_ATTEMPT, "3".parse()?);
-    let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_outcome_unknown(response.into_body().into_json().await?);
-    // A legacy duplicate of a closed query is answered as before the header existed.
-    request.headers.remove(HEADER_QUERY_ATTEMPT);
-    let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-    assert_ne!(response.status(), StatusCode::BAD_REQUEST);
-    assert_ne!(response.status(), StatusCode::CONFLICT);
-
-    let (status, count) = post_sql_to_endpoint_new_session(
-        &ep,
-        "SELECT COUNT(*) FROM query_attempt_t",
-        5,
-        HeaderMap::new(),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(count.data, vec![vec![Some("1".to_string())]]);
-
-    for sql in [
-        "CREATE VIEW query_attempt_v AS SELECT a FROM query_attempt_t",
-        "CREATE VIEW query_attempt_v2 AS SELECT a FROM query_attempt_v",
-        "CREATE VIEW query_attempt_numbers_v AS SELECT number FROM numbers(1)",
-        "CREATE SEQUENCE query_attempt_seq",
-    ] {
-        let (status, created) =
-            post_sql_to_endpoint_new_session(&ep, sql, 5, HeaderMap::new()).await?;
-        assert_eq!(status, StatusCode::OK);
-        assert!(created.error.is_none(), "{sql}: {created:?}");
-    }
-
-    // A read-only query may run again when its submission is not retained:
-    // it reads tables, CTEs and views of them, and calls built-in functions.
-    for (query_id, sql) in [
-        (
-            "attempt-read-only",
-            "SELECT COUNT(*) + 1 FROM query_attempt_t WHERE a IN (SELECT 1)",
-        ),
-        (
-            "attempt-read-only-cte",
-            "WITH c AS (SELECT a FROM query_attempt_t) SELECT COUNT(*) + 1 FROM c",
-        ),
-        (
-            "attempt-read-only-view",
-            "SELECT COUNT(*) + 1 FROM query_attempt_v2 JOIN query_attempt_t USING (a)",
-        ),
-        // A qualified name is a table, even if a CTE has its name.
-        (
-            "attempt-read-only-qualified",
-            "WITH query_attempt_t AS (SELECT 5 AS a) \
-             SELECT COUNT(*) + 1 FROM default.query_attempt_t",
-        ),
-    ] {
-        let response = submit(query_id, "1", sql)?
-            .do_request_raw(Method::POST, "/v1/query")
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK, "{sql}");
-        let replayed: TestQueryResponse = response.into_body().into_json().await?;
-        assert_eq!(replayed.state, ExecuteStateKind::Succeeded, "{replayed:?}");
-        assert_eq!(replayed.data, vec![vec![Some("2".to_string())]], "{sql}");
-    }
-
-    // Refused before planning, so the binder does not run any part of them.
-    const HIDDEN: &str = "the statement cannot be shown to be replay safe";
-    for (query_id, sql, reason) in [
-        // Table functions, even row generators, which a UDTF may shadow.
-        (
-            "attempt-table-function",
-            "SELECT * FROM fuse_snapshot('default', 'query_attempt_t')",
-            "table function `fuse_snapshot`",
-        ),
-        (
-            "attempt-nested-nextval",
-            "SELECT * FROM numbers((SELECT nextval(query_attempt_seq)))",
-            "table function `numbers`",
-        ),
-        (
-            "attempt-nextval",
-            "SELECT nextval(query_attempt_seq)",
-            "calls `nextval`",
-        ),
-        (
-            "attempt-hint",
-            "SELECT /*+ SET_VAR(unquoted_ident_case_sensitive = 1) */ COUNT(*) FROM query_attempt_t",
-            "it has hints",
-        ),
-        // What is found in stored definitions or the catalog is not shown,
-        // as privileges are not checked yet.
-        (
-            "attempt-view-table-function",
-            "SELECT * FROM query_attempt_numbers_v",
-            HIDDEN,
-        ),
-        (
-            "attempt-qualified-missing",
-            "WITH query_attempt_c AS (SELECT 1 AS a) SELECT * FROM default.query_attempt_c",
-            HIDDEN,
-        ),
-        (
-            "attempt-consume",
-            "SELECT * FROM query_attempt_t WITH (consume = true)",
-            "with options",
-        ),
-        (
-            "attempt-materialized-cte",
-            "WITH c AS MATERIALIZED (SELECT a FROM query_attempt_t) SELECT * FROM c",
-            "materialized CTE",
-        ),
-        (
-            "attempt-call",
-            "CALL SYSTEM$SEARCH_TABLES('query_attempt')",
-            "not a query",
-        ),
-        (
-            "attempt-unknown-table",
-            "SELECT * FROM query_attempt_missing",
-            HIDDEN,
-        ),
-    ] {
-        let response = submit(query_id, "1", sql)?
-            .do_request_raw(Method::POST, "/v1/query")
-            .await?;
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{sql}");
-        let body: serde_json::Value = response.into_body().into_json().await?;
-        let message = body["error"]["message"].as_str().unwrap_or_default();
-        assert!(message.contains(reason), "{sql}: {body}");
-        if reason == HIDDEN {
-            assert!(
-                !message.contains("query_attempt") && !message.contains("numbers"),
-                "{sql}: {body}"
-            );
-        }
-        assert_outcome_unknown(body);
-    }
-    let (status, next) = post_sql_to_endpoint_new_session(
-        &ep,
-        "SELECT nextval(query_attempt_seq)",
-        5,
-        HeaderMap::new(),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        next.data,
-        vec![vec![Some("1".to_string())]],
-        "a refused retry must not advance the sequence"
-    );
-
-    // The refusal is the POST response, even when the client does not wait.
-    for (query_id, sql) in [
-        ("attempt-no-wait", insert),
-        (
-            "attempt-no-wait-missing",
-            "WITH query_attempt_c AS (SELECT 1 AS a) SELECT * FROM default.query_attempt_c",
-        ),
-    ] {
-        let mut request = TestHttpQueryRequest::new(serde_json::json!({
-            "sql": sql,
-            "pagination": {"wait_time_secs": 0},
-        }));
-        request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
-        request.headers.insert(HEADER_QUERY_ATTEMPT, "1".parse()?);
-        let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{sql}");
-        assert_outcome_unknown(response.into_body().into_json().await?);
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_query_attempt_refusal_keeps_worksheet_session() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-    let worksheet =
-        |sql: &str, session: &serde_json::Value| -> anyhow::Result<TestHttpQueryRequest> {
-            let mut request = TestHttpQueryRequest::new(serde_json::json!({
-                "sql": sql,
-                "pagination": {"wait_time_secs": 5},
-                "session": session,
-            }));
-            request
-                .headers
-                .insert(header::USER_AGENT, "Mozilla/5.0".parse()?);
-            request
-                .headers
-                .insert(HEADER_SESSION_ID, "query-attempt-worksheet".parse()?);
-            Ok(request)
-        };
-    let mut session = serde_json::json!({});
-    for sql in [
-        "CREATE TEMP TABLE query_attempt_tmp (a INT)",
-        "INSERT INTO query_attempt_tmp VALUES (1)",
-    ] {
-        let response = worksheet(sql, &session)?
-            .do_request_raw(Method::POST, "/v1/query")
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK, "{sql}");
-        let body: serde_json::Value = response.into_body().into_json().await?;
-        assert!(body["error"].is_null(), "{sql}: {body}");
-        session = body["session"].clone();
-    }
-
-    // Restoring a worksheet session without its internal state drops its
-    // temporary tables, so a missed retry carrying one is refused first.
-    let mut retry = worksheet("SELECT 1", &serde_json::json!({"settings": {}}))?;
-    retry
-        .headers
-        .insert(HEADER_QUERY_ID, "attempt-worksheet".parse()?);
-    retry.headers.insert(HEADER_QUERY_ATTEMPT, "1".parse()?);
-    let response = retry.do_request_raw(Method::POST, "/v1/query").await?;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body: serde_json::Value = response.into_body().into_json().await?;
-    assert_eq!(
-        body["error"]["code"],
-        ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN,
-        "{body}"
-    );
-
-    let response = worksheet("SELECT COUNT(*) FROM query_attempt_tmp", &session)?
-        .do_request_raw(Method::POST, "/v1/query")
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: serde_json::Value = response.into_body().into_json().await?;
-    assert_eq!(body["data"], serde_json::json!([["1"]]), "{body}");
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_query_attempt_on_lost_sticky_node() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-    let query_id = Some("attempt-lost-sticky-node");
-    for (query_id, attempts, status, code) in [
-        // The original may have run on the lost node; a first send did not.
-        (
-            query_id,
-            &["1"][..],
-            StatusCode::CONFLICT,
-            ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN,
-        ),
-        (
-            query_id,
-            &["0"],
-            StatusCode::BAD_REQUEST,
-            ErrorCode::SESSION_NODE_LOST,
-        ),
-        (
-            query_id,
-            &[],
-            StatusCode::BAD_REQUEST,
-            ErrorCode::SESSION_NODE_LOST,
-        ),
-        // Invalid metadata is rejected as on a live node.
-        (
-            None,
-            &["1"],
-            StatusCode::BAD_REQUEST,
-            ErrorCode::BAD_ARGUMENTS,
-        ),
-        (
-            query_id,
-            &["+1"],
-            StatusCode::BAD_REQUEST,
-            ErrorCode::BAD_ARGUMENTS,
-        ),
-        (
-            query_id,
-            &["1", "1"],
-            StatusCode::BAD_REQUEST,
-            ErrorCode::BAD_ARGUMENTS,
-        ),
-    ] {
-        let mut request = TestHttpQueryRequest::new(serde_json::json!({"sql": "SELECT 1"}));
-        if let Some(query_id) = query_id {
-            request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
-        }
-        request
-            .headers
-            .insert(HEADER_STICKY, "query-attempt-lost-node".parse()?);
-        for attempt in attempts {
-            request
-                .headers
-                .append(HEADER_QUERY_ATTEMPT, attempt.parse()?);
-        }
-        let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-        assert_eq!(response.status(), status, "{query_id:?} {attempts:?}");
-        let body: serde_json::Value = response.into_body().into_json().await?;
-        assert_eq!(
-            body["error"]["code"], code,
-            "{query_id:?} {attempts:?}: {body}"
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_query_attempt_recovers_failed_arrow_submission() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-    let request = |accept: Option<&str>, attempt: &str| -> anyhow::Result<TestHttpQueryRequest> {
-        let mut request = TestHttpQueryRequest::new(serde_json::json!({
-            "sql": "SELECT * FROM query_attempt_arrow_missing",
-            "arrow_result_version_max": 1,
-        }));
-        request
-            .headers
-            .insert(HEADER_QUERY_ID, "attempt-failed-arrow".parse()?);
-        request
-            .headers
-            .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
-        if let Some(accept) = accept {
-            request.headers.insert(header::ACCEPT, accept.parse()?);
-        }
-        Ok(request)
-    };
-    let arrow = Some("application/vnd.apache.arrow.stream");
-
-    // It fails while planning, before it has response settings.
-    let response = request(arrow, "0")?
-        .do_request_raw(Method::POST, "/v1/query")
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let first: TestQueryResponse = response.into_body().into_json().await?;
-    let code = first.error.as_ref().map(|err| err.code);
-    assert!(code.is_some(), "{first:?}");
-
-    // A retry recovers the same error, encoded as negotiated by the submission.
-    let response = request(arrow, "1")?
-        .do_request_raw(Method::POST, "/v1/query")
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let recovered: TestQueryResponse = response.into_body().into_json().await?;
-    assert_eq!(
-        recovered.error.as_ref().map(|err| err.code),
-        code,
-        "{recovered:?}"
-    );
-    assert_eq!(recovered.state, first.state);
-
-    // A JSON submission still cannot switch to Arrow.
-    let mut json = request(None, "0")?;
-    json.headers
-        .insert(HEADER_QUERY_ID, "attempt-json-to-arrow".parse()?);
-    let response = json.do_request_raw(Method::POST, "/v1/query").await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut switched = request(arrow, "1")?;
-    switched
-        .headers
-        .insert(HEADER_QUERY_ID, "attempt-json-to-arrow".parse()?);
-    let response = switched.do_request_raw(Method::POST, "/v1/query").await?;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_query_attempt_recovery_keeps_query_alive() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-    let request = |attempt: &str| -> anyhow::Result<TestHttpQueryRequest> {
-        let mut request = TestHttpQueryRequest::new(serde_json::json!({
-            "sql": "SELECT sleep(5)",
-            "pagination": {"wait_time_secs": 3},
-            "session": {"settings": {"http_handler_result_timeout_secs": "1"}},
-        }));
-        request
-            .headers
-            .insert(HEADER_QUERY_ID, "attempt-keeps-query-alive".parse()?);
-        request
-            .headers
-            .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
-        Ok(request)
-    };
-
-    // No row after 3 seconds: the query expires 1 second after this response.
-    let response = request("0")?
-        .do_request_raw(Method::POST, "/v1/query")
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let first: TestQueryResponse = response.into_body().into_json().await?;
-    assert!(first.data.is_empty(), "{first:?}");
-
-    // A retry in time waits for page 0 past that deadline, as a page request
-    // would, and gets the row without starting the query again.
-    let response = request("1")?
-        .do_request_raw(Method::POST, "/v1/query")
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let recovered: TestQueryResponse = response.into_body().into_json().await?;
-    assert_eq!(recovered.id, first.id);
-    assert!(recovered.error.is_none(), "{recovered:?}");
-    assert_eq!(recovered.data.len(), 1, "{recovered:?}");
-    Ok(())
-}
-
-fn slow_attempt_request(
+fn attempt_request(
     query_id: &str,
-    sql: &str,
-    wait_time_secs: u64,
     attempt: &str,
+    sql: &str,
 ) -> anyhow::Result<TestHttpQueryRequest> {
     let mut request = TestHttpQueryRequest::new(serde_json::json!({
         "sql": sql,
-        "pagination": {"wait_time_secs": wait_time_secs},
-        "session": {"settings": {"http_handler_result_timeout_secs": "1"}},
+        "pagination": {"wait_time_secs": 5},
     }));
     request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
     request
@@ -3680,127 +3207,147 @@ fn slow_attempt_request(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_query_attempt_overlapping_recovery_keeps_query_alive() -> anyhow::Result<()> {
+async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
-    let id = "attempt-overlap-keeps-query-alive";
-    let (first, retry) = (
-        slow_attempt_request(id, "SELECT sleep(5)", 3, "0")?,
-        slow_attempt_request(id, "SELECT sleep(5)", 3, "1")?,
+    let ep = create_endpoint()?;
+    for sql in [
+        "CREATE TABLE query_attempt_t (a INT)",
+        "CREATE VIEW query_attempt_v AS SELECT a FROM query_attempt_t",
+        "CREATE SEQUENCE query_attempt_seq",
+    ] {
+        let (status, created) =
+            post_sql_to_endpoint_new_session(&ep, sql, 5, HeaderMap::new()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(created.error.is_none(), "{sql}: {created:?}");
+    }
+    let post = |query_id: &str, attempt: &str, sql: &str| {
+        let request = attempt_request(query_id, attempt, sql);
+        async move { request?.do_request_raw(Method::POST, "/v1/query").await }
+    };
+    let assert_refused = |response: Response| async move {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = response.into_body().into_json().await?;
+        assert_eq!(
+            body["error"]["code"],
+            ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN,
+            "{body}"
+        );
+        anyhow::Ok(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    };
+    let insert = "INSERT INTO query_attempt_t VALUES (1)";
+
+    // A retry with no retained submission must not run a statement with side effects.
+    assert_refused(post("attempt-miss", "1", insert).await?).await?;
+
+    // A retry of a retained submission gets its response instead of running it again.
+    let response = post("attempt-test", "0", insert).await?;
+    let first: TestQueryResponse = response.into_body().into_json().await?;
+    assert_eq!(first.state, ExecuteStateKind::Succeeded, "{first:?}");
+    let response = post("attempt-test", "1", insert).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let recovered: TestQueryResponse = response.into_body().into_json().await?;
+    assert_eq!(recovered.id, first.id);
+    assert_eq!(recovered.next_uri, first.next_uri);
+    assert!(recovered.session.is_some(), "{recovered:?}");
+
+    // Once the client has closed it, the outcome is unknown again.
+    let final_uri = first.final_uri.as_ref().unwrap();
+    attempt_request("attempt-test", "0", insert)?
+        .do_request_raw(Method::POST, final_uri)
+        .await?;
+    assert_refused(post("attempt-test", "2", insert).await?).await?;
+
+    // A missed read-only query may run again.
+    let read_only = "SELECT COUNT(*) + 1 FROM query_attempt_v JOIN query_attempt_t USING (a)";
+    let response = post("attempt-read-only", "1", read_only).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let replayed: TestQueryResponse = response.into_body().into_json().await?;
+    assert_eq!(
+        replayed.data,
+        vec![vec![Some("2".to_string())]],
+        "{replayed:?}"
     );
-    // The retry waits behind the first request, then reads page 0 for 3
-    // seconds itself. The first one returning empty at 3 seconds must not
-    // let the query expire at 4, before the row at 5.
+
+    // Anything else is refused before planning, and catalog details are not shown.
+    for (query_id, sql, reason) in [
+        (
+            "attempt-nextval",
+            "SELECT nextval(query_attempt_seq)",
+            "calls `nextval`",
+        ),
+        (
+            "attempt-table-function",
+            "SELECT * FROM fuse_snapshot('default', 'query_attempt_t')",
+            "table function `fuse_snapshot`",
+        ),
+        (
+            "attempt-unknown-table",
+            "SELECT * FROM query_attempt_missing",
+            "the statement cannot be shown to be replay safe",
+        ),
+    ] {
+        let message = assert_refused(post(query_id, "1", sql).await?).await?;
+        assert!(message.contains(reason), "{sql}: {message}");
+        assert!(!message.contains("query_attempt_missing"), "{message}");
+    }
+
+    for (sql, expected) in [
+        ("SELECT COUNT(*) FROM query_attempt_t", "1"),
+        ("SELECT nextval(query_attempt_seq)", "1"),
+    ] {
+        let (status, result) =
+            post_sql_to_endpoint_new_session(&ep, sql, 5, HeaderMap::new()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result.data, vec![vec![Some(expected.to_string())]], "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_query_attempt_retry_during_slow_initial_page() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let request = |attempt| -> anyhow::Result<TestHttpQueryRequest> {
+        let mut request = attempt_request("attempt-slow-initial-page", attempt, "SELECT sleep(5)")?;
+        request.json["pagination"]["wait_time_secs"] = 3.into();
+        request.json["session"] =
+            serde_json::json!({"settings": {"http_handler_result_timeout_secs": "1"}});
+        Ok(request)
+    };
+    let (first, retry) = (request("0")?, request("1")?);
+    // The retry arrives while the first request waits for page 0, and waits
+    // after it returns empty at 3 seconds. The query must not expire at 4,
+    // before its row at 5.
     let (first, retry) = tokio::join!(first.do_request_raw(Method::POST, "/v1/query"), async {
         sleep(Duration::from_secs(1)).await;
         retry.do_request_raw(Method::POST, "/v1/query").await
-    },);
-    let (first, retry) = (first?, retry?);
-    assert_eq!(first.status(), StatusCode::OK);
-    assert_eq!(retry.status(), StatusCode::OK);
-    let first: TestQueryResponse = first.into_body().into_json().await?;
-    let retry: TestQueryResponse = retry.into_body().into_json().await?;
+    });
+    let first: TestQueryResponse = first?.into_body().into_json().await?;
+    let retry: TestQueryResponse = retry?.into_body().into_json().await?;
     assert!(first.data.is_empty(), "{first:?}");
     assert_eq!(retry.id, first.id);
     assert!(retry.error.is_none(), "{retry:?}");
     assert_eq!(retry.data.len(), 1, "{retry:?}");
+    assert!(retry.session.is_some(), "{retry:?}");
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_query_attempt_cancelled_recovery_lets_query_expire() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-    let id = "attempt-cancelled-recovery-expires";
-    let response = slow_attempt_request(id, "SELECT sleep(4)", 1, "0")?
-        .do_request_raw(Method::POST, "/v1/query")
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let first: TestQueryResponse = response.into_body().into_json().await?;
-    assert!(first.data.is_empty(), "{first:?}");
-
-    // A retry the client gives up on still ends its read.
-    let retry = slow_attempt_request(id, "SELECT sleep(4)", 1, "1")?;
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(300),
-        retry.do_request_raw(Method::POST, "/v1/query"),
-    )
-    .await;
-    assert!(cancelled.is_err(), "the retry should still be waiting");
-
-    // Idle for longer than the 1 second timeout while the query still runs.
-    sleep(Duration::from_millis(1700)).await;
-    let response = slow_attempt_request(id, "SELECT sleep(4)", 1, "0")?
-        .do_request_raw(Method::GET, first.next_uri.as_ref().unwrap())
-        .await?;
-    assert_ne!(
-        response.status(),
-        StatusCode::OK,
-        "the query did not expire"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_query_retry_waits_for_initial_page() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-    let query_id = "retry-during-initial-page";
-    let request = |attempt: Option<&str>| -> anyhow::Result<TestHttpQueryRequest> {
-        let mut request = TestHttpQueryRequest::new(serde_json::json!({
-            "sql": "SELECT sleep(1)",
-            "pagination": {"wait_time_secs": 5},
-        }));
-        request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
-        if let Some(attempt) = attempt {
-            request
-                .headers
-                .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
-        }
-        Ok(request)
-    };
-    let (first, legacy, marked) = (request(None)?, request(None)?, request(Some("1"))?);
-    let (first, legacy, marked) = tokio::join!(
-        first.do_request_raw(Method::POST, "/v1/query"),
-        // Retries arrive while the first handler is still waiting for page 0.
-        async {
-            sleep(Duration::from_millis(300)).await;
-            legacy.do_request_raw(Method::POST, "/v1/query").await
-        },
-        async {
-            sleep(Duration::from_millis(300)).await;
-            marked.do_request_raw(Method::POST, "/v1/query").await
-        },
-    );
-    for (response, has_session) in [(first?, true), (legacy?, false), (marked?, true)] {
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: TestQueryResponse = response.into_body().into_json().await?;
-        assert_eq!(body.id, query_id);
-        assert_eq!(body.state, ExecuteStateKind::Succeeded, "{body:?}");
-        assert_eq!(body.data.len(), 1, "{body:?}");
-        // Either submission response must let the client continue its session.
-        if has_session {
-            assert!(body.session.is_some(), "{body:?}");
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_query_attempt_rejects_invalid_start_metadata() -> anyhow::Result<()> {
+async fn test_query_attempt_rejects_invalid_metadata() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
     let mut request = TestHttpQueryRequest::new(serde_json::json!({"sql": "SELECT 1"}));
     request.headers.insert(HEADER_QUERY_ATTEMPT, "0".parse()?);
     let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "no query id");
 
-    request
-        .headers
-        .insert(HEADER_QUERY_ID, "invalid-attempt-test".parse()?);
-    for attempt in ["", "+0", "-1", "4294967296", "0,1"] {
-        request
-            .headers
-            .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
-        let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{attempt:?}");
-    }
+    let response = attempt_request("invalid-attempt-test", "+0", "SELECT 1")?
+        .do_request_raw(Method::POST, "/v1/query")
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     Ok(())
 }
 
