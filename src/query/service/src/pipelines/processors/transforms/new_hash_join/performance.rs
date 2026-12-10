@@ -120,6 +120,7 @@ pub fn avg_block_row_bytes(block: &DataBlock) -> usize {
 pub struct BatchRowLimit {
     rows_cap: usize,
     max_bytes: usize,
+    initial_rows: usize,
     max_rows: usize,
 }
 
@@ -130,6 +131,7 @@ impl BatchRowLimit {
         Self {
             rows_cap,
             max_bytes,
+            initial_rows: max_rows,
             max_rows,
         }
     }
@@ -148,18 +150,21 @@ impl BatchRowLimit {
         self.max_rows
     }
 
-    /// Tighten the row cap when a materialized block is wider per row than initially estimated.
-    /// Returns the observed per-row byte width.
+    /// Adjust the row cap from the per-row width of a materialized block: shrink at once when
+    /// rows are wider than expected, and grow back by doubling (never above the initial
+    /// estimate) when they are narrower, so one wide run does not shrink the rest of a scan.
     #[inline]
-    pub fn observe(&mut self, block: &DataBlock) -> usize {
+    pub fn observe(&mut self, block: &DataBlock) {
         let row_bytes = avg_block_row_bytes(block);
-        if row_bytes > 0 {
-            let observed = Self::compute_rows(self.rows_cap, self.max_bytes, row_bytes);
-            if observed < self.max_rows {
-                self.max_rows = observed;
-            }
+        if row_bytes == 0 {
+            return;
         }
-        row_bytes
+        let target = Self::compute_rows(self.rows_cap, self.max_bytes, row_bytes);
+        self.max_rows = if target < self.max_rows {
+            target
+        } else {
+            (self.max_rows * 2).min(target).min(self.initial_rows)
+        };
     }
 }
 
@@ -223,9 +228,7 @@ impl PerformanceContext {
 mod tests {
     use databend_common_column::bitmap::Bitmap;
     use databend_common_expression::FromData;
-    use databend_common_expression::types::DataType;
     use databend_common_expression::types::Int64Type;
-    use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::StringType;
     use databend_common_expression::types::encoded::DictColumn;
     use databend_common_expression::types::encoded::ForColumn;
@@ -256,6 +259,13 @@ mod tests {
         ])]);
         adaptive.observe(&skewed_block);
         assert!(adaptive.max_rows() <= 8, "got {}", adaptive.max_rows());
+
+        // Narrow blocks after a wide run grow the cap back to, but not above, the estimate.
+        let narrow_block = DataBlock::new_from_columns(vec![Int64Type::from_data(vec![1i64; 8])]);
+        for _ in 0..16 {
+            adaptive.observe(&narrow_block);
+        }
+        assert_eq!(adaptive.max_rows(), 1_024);
     }
 
     #[test]
@@ -294,7 +304,6 @@ mod tests {
             column_vec_unshared_bytes(&for_cv),
             100 * std::mem::size_of::<i64>()
         );
-        let _ = DataType::Number(NumberDataType::Int64);
 
         let mut limit = BatchRowLimit::new(65_536, 1024 * 1024, avg_block_row_bytes(&block));
         assert_eq!(limit.max_rows(), 65_536);

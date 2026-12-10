@@ -106,7 +106,7 @@ struct LeftAntiHashJoinStream<'a> {
     probe_data_block: Option<DataBlock>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
-    probe_batch_limit: BatchRowLimit,
+    scan_batch_limit: BatchRowLimit,
     emitter: SelectedProbeEmitter,
 }
 
@@ -118,14 +118,14 @@ impl<'a> LeftAntiHashJoinStream<'a> {
         probe_data_block: DataBlock,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         probed_rows: &'a mut ProbedRows,
-        probe_batch_limit: BatchRowLimit,
+        scan_batch_limit: BatchRowLimit,
         output_batch_limit: BatchRowLimit,
     ) -> Box<dyn JoinStream + 'a> {
         Box::new(LeftAntiHashJoinStream {
             probed_rows,
             probe_data_block: Some(probe_data_block),
             probe_keys_stream,
-            probe_batch_limit,
+            scan_batch_limit,
             emitter: SelectedProbeEmitter::new(output_batch_limit),
         })
     }
@@ -142,7 +142,7 @@ impl<'a> JoinStream for LeftAntiHashJoinStream<'a> {
 
                 self.probed_rows.clear();
                 self.probe_keys_stream
-                    .advance(self.probed_rows, self.probe_batch_limit.max_rows())?;
+                    .advance(self.probed_rows, self.scan_batch_limit.max_rows())?;
 
                 if self.probed_rows.is_empty() {
                     break;
