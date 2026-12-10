@@ -33,7 +33,7 @@ runs:
         artifacts: ${{ inputs.artifacts }}
         path: ${{ inputs.path }}
 
-    - uses: actions/setup-python@v6
+    - uses: ./.github/actions/setup_python
       with:
         python-version: "3.12"
 
