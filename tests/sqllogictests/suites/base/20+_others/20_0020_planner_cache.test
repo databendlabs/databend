@@ -648,12 +648,12 @@ SELECT id FROM t_vector_index ORDER BY cosine_distance(embedding, [1, 0, 0]::VEC
 ----
 1
 
-query IF
+query IR
 SELECT id, cosine_distance(embedding, [1, 0, 0]::VECTOR(3)) FROM t_vector_index ORDER BY 2 LIMIT 1;
 ----
 1 0.0
 
-query IF
+query IR
 SELECT id, cosine_distance(embedding, [0, 1, 0]::VECTOR(3)) FROM t_vector_index ORDER BY 2 LIMIT 1;
 ----
 2 0.0
@@ -689,12 +689,12 @@ SELECT id FROM t_vector ORDER BY cosine_distance(embedding, [1, 0, 0]::VECTOR(3)
 ----
 1
 
-query IF
+query IR
 SELECT id, cosine_distance(embedding, [1, 0, 0]::VECTOR(3)) FROM t_vector ORDER BY 2 LIMIT 1;
 ----
 1 0.0
 
-query IF
+query IR
 SELECT id, cosine_distance(embedding, [0, 1, 0]::VECTOR(3)) FROM t_vector ORDER BY 2 LIMIT 1;
 ----
 2 0.0
