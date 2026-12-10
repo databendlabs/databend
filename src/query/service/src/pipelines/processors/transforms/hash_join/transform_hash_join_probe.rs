@@ -45,7 +45,7 @@ pub enum Step {
 pub enum SyncStep {
     // Probe the hash table.
     Probe,
-    // Final scan for right-related join or merge into.
+    // Final scan for outer and mark joins.
     FinalScan,
 }
 
