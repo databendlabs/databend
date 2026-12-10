@@ -14,6 +14,7 @@
 
 mod basic;
 mod basic_state;
+mod full_join;
 mod inner_join;
 pub mod left_join;
 mod left_join_anti;
@@ -22,6 +23,7 @@ mod right_join;
 mod right_join_semi;
 
 pub use basic_state::BasicHashJoinState;
+pub use full_join::OuterFullHashJoin;
 pub use inner_join::InnerHashJoin;
 pub use left_join::OuterLeftHashJoin;
 pub use left_join_anti::AntiLeftHashJoin;

@@ -31,6 +31,7 @@ use crate::pipelines::processors::transforms::InnerHashJoin;
 use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::memory::AntiLeftHashJoin;
 use crate::pipelines::processors::transforms::memory::AntiRightHashJoin;
+use crate::pipelines::processors::transforms::memory::OuterFullHashJoin;
 use crate::pipelines::processors::transforms::memory::OuterRightHashJoin;
 use crate::pipelines::processors::transforms::memory::SemiLeftHashJoin;
 use crate::pipelines::processors::transforms::memory::SemiRightHashJoin;
@@ -127,6 +128,13 @@ impl HashJoinFactory {
                 basic_state,
             )?)),
             JoinType::RightAnti => Ok(Box::new(AntiRightHashJoin::create(
+                &settings,
+                self.function_ctx.clone(),
+                self.hash_method.clone(),
+                self.desc.clone(),
+                basic_state,
+            )?)),
+            JoinType::Full => Ok(Box::new(OuterFullHashJoin::create(
                 &settings,
                 self.function_ctx.clone(),
                 self.hash_method.clone(),
