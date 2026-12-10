@@ -62,14 +62,14 @@ pub async fn read(table: &paimon::Table) -> Result<DataBlock> {
     }
 
     Ok(DataBlock::new_from_columns(vec![
-        StringType::from_data(metas.iter().map(|m| m.file_name()).collect()),
-        Int64Type::from_data(metas.iter().map(|m| m.file_size()).collect()),
-        Int64Type::from_data(metas.iter().map(|m| m.num_added_files()).collect()),
-        Int64Type::from_data(metas.iter().map(|m| m.num_deleted_files()).collect()),
-        Int64Type::from_data(metas.iter().map(|m| m.schema_id()).collect()),
+        StringType::from_data(metas.iter().map(|m| m.file_name())),
+        Int64Type::from_data(metas.iter().map(|m| m.file_size())),
+        Int64Type::from_data(metas.iter().map(|m| m.num_added_files())),
+        Int64Type::from_data(metas.iter().map(|m| m.num_deleted_files())),
+        Int64Type::from_data(metas.iter().map(|m| m.schema_id())),
         StringType::from_opt_data(min_partition_stats),
         StringType::from_opt_data(max_partition_stats),
-        Int64Type::from_opt_data(metas.iter().map(|m| m.min_row_id()).collect()),
-        Int64Type::from_opt_data(metas.iter().map(|m| m.max_row_id()).collect()),
+        Int64Type::from_opt_data(metas.iter().map(|m| m.min_row_id())),
+        Int64Type::from_opt_data(metas.iter().map(|m| m.max_row_id())),
     ]))
 }

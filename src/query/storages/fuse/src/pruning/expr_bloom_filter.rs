@@ -95,7 +95,7 @@ mod tests {
     fn test_bloom_hashes_of_encoded_columns() {
         // Several chunks, the last one partial.
         let rows = ENCODED_HASH_CHUNK * 2 + 17;
-        let ints = Int64Type::from_data((0..rows as i64).map(|i| 1_000_000 + i * 7).collect());
+        let ints = Int64Type::from_data((0..rows as i64).map(|i| 1_000_000 + i * 7));
         let encoded = ForColumn::try_encode(&ints).unwrap();
         assert_same_hashes(ints, EncodedColumn::For(encoded));
 

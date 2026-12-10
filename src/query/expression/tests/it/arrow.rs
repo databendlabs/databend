@@ -137,8 +137,7 @@ fn null_const_round_trip_block(num_rows: usize) -> DataBlock {
             BlockEntry::new_const_column(nullable_int.clone(), Scalar::Null, num_rows),
             BlockEntry::new_const_column(DataType::String.wrap_nullable(), Scalar::Null, num_rows),
             // Some NULLs, but not all.
-            Int64Type::from_opt_data((0..num_rows as i64).map(|i| (i > 0).then_some(i)).collect())
-                .into(),
+            Int64Type::from_opt_data((0..num_rows as i64).map(|i| (i > 0).then_some(i))).into(),
             // A nullable column that is all NULL as a full column.
             BlockEntry::new_const_column(nullable_int, Scalar::Null, num_rows)
                 .to_column()

@@ -330,7 +330,7 @@ mod tests {
             (
                 "many_distinct",
                 "A sparse domain cannot hide an approximate count presented as exact.",
-                Int64Type::from_data((0..1000).map(|value| value * 100).collect()),
+                Int64Type::from_data((0..1000).map(|value| value * 100)),
                 1000,
                 0,
             ),

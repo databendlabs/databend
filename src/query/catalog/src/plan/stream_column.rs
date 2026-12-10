@@ -122,8 +122,9 @@ impl StreamColumnMeta {
 }
 
 pub fn build_origin_block_row_num(num_rows: usize) -> BlockEntry {
-    let row_ids = (0..num_rows as u64).collect();
-    UInt64Type::from_data(row_ids).wrap_nullable(None).into()
+    UInt64Type::from_data(0..num_rows as u64)
+        .wrap_nullable(None)
+        .into()
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]

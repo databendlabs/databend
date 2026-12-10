@@ -1127,11 +1127,7 @@ mod tests {
                 DataBlock::new_from_columns(vec![
                     Int32Type::from_data(x),
                     Int32Type::from_data(y),
-                    UInt64Type::from_data(
-                        (0..97)
-                            .map(|_| rng.gen_range(u64::MIN..=u64::MAX))
-                            .collect(),
-                    ),
+                    UInt64Type::from_data((0..97).map(|_| rng.gen_range(u64::MIN..=u64::MAX))),
                 ])
             } else {
                 block(x, y)

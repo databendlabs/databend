@@ -70,7 +70,7 @@ fn build_dict(plain: &Column) -> Column {
 
 fn dict(values: &[&str], keys: &[u32]) -> (Column, Column) {
     let dictionary = StringType::from_data(values.to_vec());
-    let plain = StringType::from_data(keys.iter().map(|k| values[*k as usize]).collect());
+    let plain = StringType::from_data(keys.iter().map(|k| values[*k as usize]));
     let keys = NarrowBuffer::pack(keys.iter().map(|k| *k as u64), values.len() as u64 - 1);
     let encoded = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(
         keys, dictionary,

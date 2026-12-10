@@ -1264,7 +1264,7 @@ mod tests {
 
     #[test]
     fn test_variant() {
-        let values = [
+        let values: Vec<_> = [
             None,
             Some("false"),
             Some("true"),

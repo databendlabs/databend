@@ -47,7 +47,7 @@ fn column_block(rows: usize, start: i32) -> DataBlock {
     DataBlock::new(
         vec![
             Int32Type::from_data((start..start + rows as i32).collect::<Vec<_>>()).into(),
-            Int64Type::from_opt_data((0..rows as i64).map(Some).collect()).into(),
+            Int64Type::from_opt_data((0..rows as i64).map(Some)).into(),
             StringType::from_data((0..rows).map(|i| i.to_string()).collect::<Vec<_>>()).into(),
         ],
         rows,
