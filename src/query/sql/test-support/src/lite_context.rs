@@ -1757,19 +1757,6 @@ impl TableContextCte for LiteTableContext {
     async fn drop_m_cte_temp_table(&self) -> Result<()> {
         Ok(())
     }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        _catalog_name: &str,
-        _database_name: &str,
-        _table_name: &str,
-    ) {
-        unimplemented!()
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        unsupported("table_ctx::drop_recursive_cte_temp_table")
-    }
 }
 
 impl TableContextMergeInto for LiteTableContext {

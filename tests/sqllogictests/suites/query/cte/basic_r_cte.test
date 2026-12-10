@@ -961,3 +961,19 @@ FROM (
 ) t
 ----
 5 10 5
+
+# Recursive CTE working tables belong to the query and are never put in the catalog,
+# so other users cannot list, rename or swap them. The recursive step runs after the
+# working table is created, so it would stop at the seed row if the table were listed
+# in the current database.
+query I
+WITH RECURSIVE r AS (
+    SELECT 1 AS n
+    UNION ALL
+    SELECT n + 1 FROM r
+    WHERE n < 3
+      AND (SELECT count(*) FROM system.tables WHERE database = 'default' AND substr(name, 1, 7) = '__rcte_') = 0
+)
+SELECT count(*) FROM r
+----
+3
