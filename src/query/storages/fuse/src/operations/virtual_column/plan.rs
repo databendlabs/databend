@@ -19,9 +19,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::ops::ControlFlow;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::base::WatchNotify;
+use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
@@ -46,6 +49,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+use futures::future::Either;
 use futures_util::StreamExt;
 use log::debug;
 use log::info;
@@ -171,15 +175,25 @@ fn needs_legacy_segment_sampling(block_metas: &[Arc<BlockMeta>]) -> bool {
     blocks_with_meta < block_metas.len().min(LEGACY_LAYOUT_SAMPLE_BLOCKS)
 }
 
+/// Segments planned at once. Under LIMIT a segment may only be planned once the
+/// segments before it are known, otherwise blocks past LIMIT are read and decoded
+/// for nothing, so LIMIT plans one segment at a time. A block selection plans at
+/// most one segment and only reads the others' metadata.
 #[inline]
-fn segment_prefetch_window(user_limit: usize, has_block_filter: bool, max_threads: usize) -> usize {
-    if user_limit > 0 {
-        user_limit.div_ceil(8).clamp(1, max_threads)
+fn planning_window(
+    user_limit: usize,
+    has_block_filter: bool,
+    max_threads: usize,
+    num_candidates: usize,
+) -> usize {
+    let window = if user_limit > 0 {
+        1
     } else if has_block_filter {
         max_threads.clamp(1, 4)
     } else {
-        max_threads.max(1)
-    }
+        max_threads
+    };
+    window.min(num_candidates).max(1)
 }
 
 fn unmatched_selection_error(selection: &RefreshSelection) -> ErrorCode {
@@ -208,14 +222,15 @@ fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
         || TableMetaLocationGenerator::is_legacy_virtual_block_location(&meta.virtual_location.0)
 }
 
-/// Compressed sample reads one segment keeps in flight. Segments are planned
-/// `planning_window` at a time, so the budget of `2 * max_threads` reads is split
-/// across them; a single segment never needs more than its sample size.
+/// Sample reads one segment keeps in flight. `window` segments share a budget of
+/// `2 * max_threads` reads; a segment planned alone gets `max_threads`, as on main,
+/// which matters when a pathless segment is scanned block by block.
 #[inline]
-fn sample_workers_per_segment(max_threads: usize, planning_window: usize) -> usize {
-    (max_threads.max(1) * 2)
-        .div_ceil(planning_window.max(1))
-        .clamp(1, LEGACY_LAYOUT_SAMPLE_BLOCKS)
+fn sample_workers_per_segment(max_threads: usize, window: usize) -> usize {
+    let max_threads = max_threads.max(1);
+    (max_threads * 2)
+        .div_ceil(window.max(1))
+        .clamp(1, max_threads)
 }
 
 /// Decoded sample blocks kept so the local workers do not read them from S3 again.
@@ -365,11 +380,17 @@ impl<T> OrderedTasks<T> {
     async fn next(&mut self) -> Option<Result<T>> {
         let joined = self.pending.front_mut()?.await;
         self.pending.pop_front();
-        Some(joined.unwrap_or_else(|e| {
-            Err(ErrorCode::Internal(format!(
-                "Virtual column refresh planning task failed: {e}"
-            )))
-        }))
+        Some(joined.map_err(ErrorCode::from).and_then(|res| res))
+    }
+
+    /// Like `next`, but fails as soon as `abort` is notified. A killed query is
+    /// only notified, so nothing else would stop waiting on a slow segment.
+    async fn next_unless_aborted(&mut self, abort: &WatchNotify) -> Result<Option<T>> {
+        let notified = pin!(abort.notified());
+        match futures::future::select(notified, pin!(self.next())).await {
+            Either::Left(((), _)) => Err(ErrorCode::aborting()),
+            Either::Right((next, _)) => next.transpose(),
+        }
     }
 }
 
@@ -378,6 +399,16 @@ impl<T> Drop for OrderedTasks<T> {
         for task in &self.pending {
             task.abort();
         }
+    }
+}
+
+/// Turns a panic in `fut` into an error, on the thread that panicked, so a memory
+/// limit panic stays `MemoryExceedsLimit` as it is when planning runs on the query
+/// task itself.
+async fn catch_unwind<T>(fut: impl Future<Output = Result<T>>, context: &'static str) -> Result<T> {
+    match CatchUnwindFuture::create(fut).await {
+        Ok(res) => res,
+        Err(cause) => Err(cause.with_context(context)),
     }
 }
 
@@ -428,11 +459,15 @@ impl SegmentPlanner {
         let layout = if selected.is_empty() {
             Ok(None)
         } else {
-            self.build_layout(
-                segment_idx,
-                segment_info.summary.virtual_segment_schema.as_ref(),
-                &block_metas,
-                &selected,
+            // Deferred like any other layout error: LIMIT decides whether it counts.
+            catch_unwind(
+                self.build_layout(
+                    segment_idx,
+                    segment_info.summary.virtual_segment_schema.as_ref(),
+                    &block_metas,
+                    &selected,
+                ),
+                "virtual column refresh layout planning panicked",
             )
             .await
         };
@@ -530,16 +565,28 @@ pub async fn plan_refresh_virtual_column(
         None => (None, None),
     };
 
-    let matched_selection = seg_filter.as_deref().is_some_and(|target| {
-        snapshot
-            .segments
-            .iter()
-            .any(|(loc, _)| loc.as_str() == target)
-    });
+    let candidates: Vec<(usize, Location)> = snapshot
+        .segments
+        .iter()
+        .enumerate()
+        .filter(|(_, (loc, _))| seg_filter.as_deref().is_none_or(|target| loc == target))
+        .map(|(idx, loc)| (idx, loc.clone()))
+        .collect();
+    if candidates.is_empty() {
+        return match selection.as_ref() {
+            Some(sel) => Err(unmatched_selection_error(sel)),
+            None => Ok(None),
+        };
+    }
 
     let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
     let user_limit = limit.unwrap_or_default() as usize;
-    let window = segment_prefetch_window(user_limit, block_filter.is_some(), max_threads);
+    let window = planning_window(
+        user_limit,
+        block_filter.is_some(),
+        max_threads,
+        candidates.len(),
+    );
     let planner = Arc::new(SegmentPlanner {
         operator: fuse_table.get_operator(),
         table_schema: table_schema.clone(),
@@ -559,37 +606,39 @@ pub async fn plan_refresh_virtual_column(
         sample_workers: sample_workers_per_segment(max_threads, window),
         presample: Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES)),
     });
-    let mut candidates = snapshot
-        .segments
-        .iter()
-        .enumerate()
-        .filter(|(_, (loc, _))| seg_filter.as_deref().is_none_or(|target| loc == target));
-
     // Sampling decodes VARIANT blocks and is CPU bound, so segments are planned
     // `window` at a time on their own runtime instead of one by one on this task.
     let runtime =
-        Runtime::with_worker_threads(max_threads, Some("refresh-virtual-column-plan".to_owned()))?;
+        Runtime::with_worker_threads(window, Some("refresh-virtual-column-plan".to_owned()))?;
     // Declared after `runtime` so pending tasks are aborted before the runtime is dropped.
     let mut tasks = OrderedTasks::default();
     let mut collector =
-        RefreshPlanCollector::new(user_limit, block_filter.is_some(), matched_selection);
-
+        RefreshPlanCollector::new(user_limit, block_filter.is_some(), seg_filter.is_some());
+    let abort_notify = ctx.get_abort_notify();
+    let mut candidates = candidates.into_iter();
     loop {
+        ctx.check_aborting()
+            .map_err(|e| e.with_context("failed to plan virtual column refresh"))?;
+        if abort_notify.has_notified() {
+            return Err(ErrorCode::aborting());
+        }
         while tasks.len() < window
             && let Some((segment_idx, location)) = candidates.next()
         {
-            tasks.push(runtime.spawn(planner.clone().plan(segment_idx, location.clone())));
+            tasks.push(runtime.spawn(catch_unwind(
+                planner.clone().plan(segment_idx, location),
+                "virtual column refresh segment planning panicked",
+            )));
         }
-        let Some(outcome) = tasks.next().await else {
+        let Some(outcome) = tasks.next_unless_aborted(&abort_notify).await? else {
             break;
         };
-        ctx.check_aborting()
-            .map_err(|e| e.with_context("failed to plan virtual column refresh"))?;
-        if collector.accept(outcome?)?.is_break() {
+        if collector.accept(outcome)?.is_break() {
             break;
         }
     }
     drop(tasks);
+    drop(runtime);
 
     let RefreshPlanCollector {
         matched_selection,
@@ -1003,10 +1052,7 @@ mod tests {
         use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 
         // 1. Loophole 6: LIMIT 1 uses window=1 and never polls an unreadable trailing segment.
-        assert_eq!(segment_prefetch_window(1, false, 16), 1);
-        assert_eq!(segment_prefetch_window(8, false, 16), 1);
-        assert_eq!(segment_prefetch_window(9, false, 16), 2);
-        assert_eq!(segment_prefetch_window(0, false, 16), 16);
+        assert_eq!(planning_window(1, false, 16, 100), 1);
 
         let trailing_polls = Arc::new(AtomicUsize::new(0));
         let polls_clone = trailing_polls.clone();
@@ -1022,7 +1068,7 @@ mod tests {
                 Ok(1usize)
             }
         }))
-        .buffered(segment_prefetch_window(1, false, 16));
+        .buffered(planning_window(1, false, 16, 100));
 
         let first_selected = seg_stream.next().await.unwrap()?;
         assert_eq!(first_selected, 1);
@@ -1292,7 +1338,7 @@ mod tests {
         let cloned_locs = Arc::new(AtomicUsize::new(0));
         let locs: Vec<(String, u64)> = (0..1000).map(|i| (format!("1/_sg/{i}.json"), 2)).collect();
         let clones_ref = cloned_locs.clone();
-        let window = segment_prefetch_window(1, false, 16);
+        let window = planning_window(1, false, 16, 1000);
         let mut lazy_seg_stream =
             futures_util::stream::iter(locs.iter().enumerate().map(move |(idx, loc_ver)| {
                 clones_ref.fetch_add(1, Ordering::SeqCst);
@@ -1341,17 +1387,33 @@ mod tests {
     }
 
     #[test]
-    fn test_sample_workers_per_segment_splits_read_budget() {
-        // A single segment in flight keeps the full 8-block sample concurrent.
-        assert_eq!(sample_workers_per_segment(16, 1), 8);
+    fn test_planning_window_and_sample_workers() {
+        // Full refresh plans `max_threads` segments; never more than there are.
+        assert_eq!(planning_window(0, false, 16, 451), 16);
+        assert_eq!(planning_window(0, false, 16, 3), 3);
+        // LIMIT plans one segment at a time, so no block past LIMIT is sampled.
+        for limit in [1, 9, 1000, 100_000] {
+            assert_eq!(planning_window(limit, false, 16, 451), 1);
+        }
+        // A block selection plans at most one segment; the others are only read.
+        assert_eq!(planning_window(0, true, 16, 451), 4);
+        assert_eq!(planning_window(0, true, 2, 451), 2);
+        // A segment selection has a single candidate.
+        assert_eq!(planning_window(0, false, 16, 1), 1);
+        assert_eq!(planning_window(0, false, 0, 0), 1);
+
+        // A segment planned alone keeps main's `max_threads` sample reads.
+        assert_eq!(sample_workers_per_segment(16, 1), 16);
+        assert_eq!(
+            sample_workers_per_segment(16, planning_window(0, false, 16, 1)),
+            16
+        );
         // `max_threads` segments in flight share `2 * max_threads` reads.
         assert_eq!(sample_workers_per_segment(16, 16), 2);
         assert_eq!(sample_workers_per_segment(16, 4), 8);
-        assert_eq!(sample_workers_per_segment(3, 4), 2);
-        // Never below one read per segment, never above the sample size.
+        assert_eq!(sample_workers_per_segment(3, 3), 2);
         assert_eq!(sample_workers_per_segment(1, 64), 1);
-        assert_eq!(sample_workers_per_segment(0, 0), 2);
-        assert_eq!(sample_workers_per_segment(64, 1), 8);
+        assert_eq!(sample_workers_per_segment(0, 0), 1);
     }
 
     #[test]
@@ -1538,12 +1600,92 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_ordered_tasks_report_panicked_task() -> Result<()> {
+    async fn test_planning_panics_become_errors() -> Result<()> {
         let runtime = Runtime::with_worker_threads(1, Some("test-ordered-tasks".to_owned()))?;
         let mut tasks = OrderedTasks::<()>::default();
-        tasks.push(runtime.spawn(async { panic!("planning task panicked") }));
-        let err = tasks.next().await.unwrap().unwrap_err();
-        assert!(err.message().contains("planning task failed"));
+        // Caught on the worker thread, as every planning task is.
+        tasks.push(runtime.spawn(catch_unwind(
+            async { panic!("segment planning panicked") },
+            "virtual column refresh segment planning panicked",
+        )));
+        // An uncaught panic still surfaces as an unwind error.
+        tasks.push(runtime.spawn(async { panic!("uncaught") }));
+        for _ in 0..2 {
+            let err = tasks.next().await.unwrap().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::UNWIND_ERROR);
+        }
+
+        // A layout that panicked is deferred like any layout error: dropped past
+        // LIMIT, reported within it.
+        let panicked = || async {
+            catch_unwind(
+                async { panic!("layout planning panicked") },
+                "virtual column refresh layout planning panicked",
+            )
+            .await
+        };
+        let mut c = RefreshPlanCollector::new(3, false, false);
+        assert!(c.accept(planned(0, 2, some_layout()))?.is_continue());
+        assert!(c.accept(planned(1, 2, panicked().await))?.is_break());
+        assert_eq!(c.selected_blocks, 2);
+        let mut c = RefreshPlanCollector::new(3, false, false);
+        assert!(c.accept(planned(0, 2, some_layout()))?.is_continue());
+        let err = c.accept(planned(1, 1, panicked().await)).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UNWIND_ERROR);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ordered_tasks_stop_waiting_when_query_is_killed() -> Result<()> {
+        struct SendOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for SendOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let runtime = Runtime::with_worker_threads(2, Some("test-ordered-tasks".to_owned()))?;
+        for notify_before in [false, true] {
+            let abort = Arc::new(WatchNotify::new());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut tasks = OrderedTasks::<()>::default();
+            // A head-of-line segment that never finishes. The guard is dropped with
+            // the task whether or not it was polled before being aborted.
+            let guard = SendOnDrop(Some(tx));
+            tasks.push(runtime.spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+                Ok(())
+            }));
+            if notify_before {
+                abort.notify_waiters();
+            } else {
+                let abort = abort.clone();
+                runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    abort.notify_waiters();
+                });
+            }
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tasks.next_unless_aborted(&abort),
+            )
+            .await
+            .expect("killed query kept waiting on a planning task");
+            assert_eq!(waited.unwrap_err().code(), ErrorCode::ABORTED_QUERY);
+            drop(tasks);
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("planning task was not aborted");
+        }
+
+        // Without a kill it simply joins.
+        let abort = WatchNotify::new();
+        let mut tasks = OrderedTasks::default();
+        tasks.push(runtime.spawn(async { Ok(7) }));
+        assert_eq!(tasks.next_unless_aborted(&abort).await?, Some(7));
+        assert_eq!(tasks.next_unless_aborted(&abort).await?, None);
         Ok(())
     }
 }
