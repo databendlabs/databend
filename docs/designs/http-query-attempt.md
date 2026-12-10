@@ -17,7 +17,10 @@ process. A send that arrives while the first one is still being prepared gets
 handler has read page zero, then recovers it. A marked recovery requires the
 original authenticated tenant, user and client session. It returns page zero
 with the session state, even if the lost response was the one that first
-carried it.
+carried it; so does the first handler, so either response lets the client
+continue the session. A recovered response is encoded with the Arrow
+negotiation of the original submission, even if it failed to start; a JSON
+submission cannot be recovered as Arrow.
 
 If the submission is still being prepared or is no longer recoverable, or a
 retry finds no submission and may not run it again, the server returns HTTP
@@ -37,7 +40,8 @@ query and answers no when in doubt, so a refused retry gets `1136` as the
 response to its POST, whatever its `wait_time_secs`. A failure to restore the
 session, to parse the statement or to resolve a name it reads is answered with
 `1136` too: it says nothing about the original. So is a retry whose sticky node
-is no longer in the cluster, where a first send gets `SessionNodeLost`.
+is no longer in the cluster, where a first send gets `SessionNodeLost`; its
+attempt and query ID are validated as on a live node first.
 
 Refusing must leave the session as it was. A retry in an active transaction is
 refused before the stored transaction is touched, and a worksheet retry whose

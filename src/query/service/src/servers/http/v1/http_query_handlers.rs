@@ -745,12 +745,11 @@ pub(crate) async fn query_handler(
     attempt: QueryAttempt,
     Json(mut req): Json<HttpQueryRequest>,
 ) -> PoemResult<impl IntoResponse> {
-    if attempt.0.is_some() && (!ctx.is_query_id_from_client || ctx.query_id.is_empty()) {
-        return Err(HttpErrorCode::bad_request(ErrorCode::BadArguments(format!(
-            "{HEADER_QUERY_ATTEMPT} requires a non-empty {HEADER_QUERY_ID}"
-        )))
-        .into());
-    }
+    check_attempt_query_id(
+        attempt.0,
+        ctx.is_query_id_from_client.then_some(&ctx.query_id),
+    )
+    .map_err(HttpErrorCode::bad_request)?;
     let session = ctx.session.clone();
     let query_handle = async {
         let agent_info = ctx
@@ -1005,15 +1004,18 @@ async fn recover_submitted_query(
             "no retained submission, and the statement is not replay safe",
         ));
     }
+    // As the original response was encoded, even if the query failed to start
+    // and so reports no response settings. A JSON submission cannot switch to Arrow.
+    let (arrow_result_version, arrow_features) = query.submission_arrow_encoding();
     let encoding = ResponseEncoding {
         format,
         arrow_result_version: require_negotiated_arrow_result_version(
             &ctx.query_id,
             format,
-            resp.state.arrow_result_version,
+            arrow_result_version,
         )
         .map_err(HttpErrorCode::bad_request)?,
-        arrow_features: resp.state.arrow_features.clone(),
+        arrow_features,
     };
     info!(query_id = ctx.query_id, attempt:? = attempt.0, state:? = resp.state.state;
         "Recovered existing query submission");
@@ -1063,14 +1065,17 @@ fn submission_outcome_unknown(
 ) -> Response {
     info!(query_id = ctx.query_id, node_id = ctx.node_id, attempt:? = attempt.0;
         "Query submission outcome unknown: {reason}");
+    outcome_unknown_response(ErrorCode::QuerySubmissionOutcomeUnknown(format!(
+        "Query submission outcome unknown: {reason}"
+    )))
+}
+
+/// The response to a submission whose earlier sends may have run, counted
+/// like the errors of other responses.
+pub(crate) fn outcome_unknown_response(err: ErrorCode) -> Response {
+    metrics_incr_http_response_errors_count(err.name(), err.code());
     // Return the actual error code rather than letting json_response flatten it to the HTTP status.
-    HttpErrorCode::new(
-        ErrorCode::QuerySubmissionOutcomeUnknown(format!(
-            "Query submission outcome unknown: {reason}"
-        )),
-        StatusCode::CONFLICT,
-    )
-    .as_response()
+    HttpErrorCode::new(err, StatusCode::CONFLICT).as_response()
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -1427,25 +1432,57 @@ impl QueryAttempt {
 
 impl<'a> FromRequest<'a> for QueryAttempt {
     async fn from_request(req: &'a Request, _body: &mut RequestBody) -> PoemResult<Self> {
-        let mut values = req.headers().get_all(HEADER_QUERY_ATTEMPT).iter();
-        let Some(value) = values.next() else {
-            return Ok(Self(None));
-        };
-        let attempt = value
-            .to_str()
-            .ok()
-            .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|value| value.parse().ok())
-            .filter(|_| values.next().is_none());
-        if attempt.is_none() && req.method() == Method::POST {
-            return Err(HttpErrorCode::bad_request(ErrorCode::BadArguments(format!(
-                "{HEADER_QUERY_ATTEMPT} must be a single unsigned 32-bit decimal integer"
-            )))
-            .into());
+        match parse_query_attempt(req.headers()) {
+            Ok(attempt) => Ok(Self(attempt)),
+            Err(err) if req.method() == Method::POST => Err(HttpErrorCode::bad_request(err).into()),
+            // On result GETs this header is telemetry only.
+            Err(_) => Ok(Self(None)),
         }
-        // On result GETs this header is telemetry only.
-        Ok(Self(attempt))
     }
+}
+
+/// `X-DATABEND-QUERY-ATTEMPT`: absent, or a single unsigned 32-bit decimal integer.
+fn parse_query_attempt(headers: &HeaderMap) -> Result<Option<u32>, ErrorCode> {
+    let mut values = headers.get_all(HEADER_QUERY_ATTEMPT).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse().ok())
+        .filter(|_| values.next().is_none())
+        .map(Some)
+        .ok_or_else(|| {
+            ErrorCode::BadArguments(format!(
+                "{HEADER_QUERY_ATTEMPT} must be a single unsigned 32-bit decimal integer"
+            ))
+        })
+}
+
+/// An attempt requires the stable query ID the client sent.
+fn check_attempt_query_id(
+    attempt: Option<u32>,
+    client_query_id: Option<&String>,
+) -> Result<(), ErrorCode> {
+    if attempt.is_some() && client_query_id.is_none_or(|id| id.is_empty()) {
+        return Err(ErrorCode::BadArguments(format!(
+            "{HEADER_QUERY_ATTEMPT} requires a non-empty {HEADER_QUERY_ID}"
+        )));
+    }
+    Ok(())
+}
+
+/// The attempt of a `POST /v1/query`, validated as `query_handler` does, for
+/// a path that answers before it, such as a lost sticky node.
+pub(crate) fn submission_attempt(
+    headers: &HeaderMap,
+    client_query_id: Option<&String>,
+) -> Result<Option<u32>, ErrorCode> {
+    let attempt = parse_query_attempt(headers)?;
+    check_attempt_query_id(attempt, client_query_id)?;
+    Ok(attempt)
 }
 
 #[derive(Debug, Clone, Copy)]

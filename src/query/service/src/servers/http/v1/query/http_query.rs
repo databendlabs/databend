@@ -681,6 +681,9 @@ pub struct HttpQuery {
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
     /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
     saved_result_cache_key: Mutex<String>,
+    /// Negotiated by the submission, see `submission_arrow_encoding`.
+    arrow_result_version: Option<u64>,
+    arrow_features: Option<ArrowFeatures>,
 }
 
 fn try_set_txn(
@@ -759,7 +762,7 @@ impl HttpQuery {
                 ctx: ctx.clone(),
                 sender: Some(sender),
                 arrow_result_version,
-                arrow_features,
+                arrow_features: arrow_features.clone(),
             }),
             last_session_conf: None,
             txn_saved: false,
@@ -788,6 +791,8 @@ impl HttpQuery {
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
             saved_result_cache_key: Default::default(),
+            arrow_result_version,
+            arrow_features,
         })
     }
 
@@ -801,12 +806,20 @@ impl HttpQuery {
 
     /// Page 0 for the handler that started the query, with the page manager
     /// it locked before the query was published. A retried submission waits
-    /// on that lock, then reads the same page 0.
+    /// on that lock, then reads the same page 0. The session state is always
+    /// included: a retry may have sent it first, but the client may receive
+    /// only this response.
     pub(crate) async fn get_initial_response(
         &self,
         page_manager: OwnedMutexGuard<PageManager>,
     ) -> Result<HttpQueryResponseInternal> {
-        self.get_response_page_inner(page_manager, 0, false).await
+        self.get_response_page_inner(page_manager, 0, true).await
+    }
+
+    /// The Arrow result version and features the submission negotiated, which
+    /// its responses are encoded with even if it failed to start.
+    pub(crate) fn submission_arrow_encoding(&self) -> (Option<u64>, Option<ArrowFeatures>) {
+        (self.arrow_result_version, self.arrow_features.clone())
     }
 
     /// Page 0 again for a retried submission, with the session state even

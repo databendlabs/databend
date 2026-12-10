@@ -3500,37 +3500,125 @@ async fn test_query_attempt_refusal_keeps_worksheet_session() -> anyhow::Result<
 #[tokio::test(flavor = "current_thread")]
 async fn test_query_attempt_on_lost_sticky_node() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
-    // The original may have run on the lost node; a first send did not.
-    for (attempt, status, code) in [
+    let query_id = Some("attempt-lost-sticky-node");
+    for (query_id, attempts, status, code) in [
+        // The original may have run on the lost node; a first send did not.
         (
-            Some("1"),
+            query_id,
+            &["1"][..],
             StatusCode::CONFLICT,
             ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN,
         ),
         (
-            Some("0"),
+            query_id,
+            &["0"],
             StatusCode::BAD_REQUEST,
             ErrorCode::SESSION_NODE_LOST,
         ),
-        (None, StatusCode::BAD_REQUEST, ErrorCode::SESSION_NODE_LOST),
+        (
+            query_id,
+            &[],
+            StatusCode::BAD_REQUEST,
+            ErrorCode::SESSION_NODE_LOST,
+        ),
+        // Invalid metadata is rejected as on a live node.
+        (
+            None,
+            &["1"],
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BAD_ARGUMENTS,
+        ),
+        (
+            query_id,
+            &["+1"],
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BAD_ARGUMENTS,
+        ),
+        (
+            query_id,
+            &["1", "1"],
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BAD_ARGUMENTS,
+        ),
     ] {
         let mut request = TestHttpQueryRequest::new(serde_json::json!({"sql": "SELECT 1"}));
-        request
-            .headers
-            .insert(HEADER_QUERY_ID, "attempt-lost-sticky-node".parse()?);
+        if let Some(query_id) = query_id {
+            request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
+        }
         request
             .headers
             .insert(HEADER_STICKY, "query-attempt-lost-node".parse()?);
-        if let Some(attempt) = attempt {
+        for attempt in attempts {
             request
                 .headers
-                .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
+                .append(HEADER_QUERY_ATTEMPT, attempt.parse()?);
         }
         let response = request.do_request_raw(Method::POST, "/v1/query").await?;
-        assert_eq!(response.status(), status, "{attempt:?}");
+        assert_eq!(response.status(), status, "{query_id:?} {attempts:?}");
         let body: serde_json::Value = response.into_body().into_json().await?;
-        assert_eq!(body["error"]["code"], code, "{attempt:?}: {body}");
+        assert_eq!(
+            body["error"]["code"], code,
+            "{query_id:?} {attempts:?}: {body}"
+        );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_query_attempt_recovers_failed_arrow_submission() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let request = |accept: Option<&str>, attempt: &str| -> anyhow::Result<TestHttpQueryRequest> {
+        let mut request = TestHttpQueryRequest::new(serde_json::json!({
+            "sql": "SELECT * FROM query_attempt_arrow_missing",
+            "arrow_result_version_max": 1,
+        }));
+        request
+            .headers
+            .insert(HEADER_QUERY_ID, "attempt-failed-arrow".parse()?);
+        request
+            .headers
+            .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
+        if let Some(accept) = accept {
+            request.headers.insert(header::ACCEPT, accept.parse()?);
+        }
+        Ok(request)
+    };
+    let arrow = Some("application/vnd.apache.arrow.stream");
+
+    // It fails while planning, before it has response settings.
+    let response = request(arrow, "0")?
+        .do_request_raw(Method::POST, "/v1/query")
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let first: TestQueryResponse = response.into_body().into_json().await?;
+    let code = first.error.as_ref().map(|err| err.code);
+    assert!(code.is_some(), "{first:?}");
+
+    // A retry recovers the same error, encoded as negotiated by the submission.
+    let response = request(arrow, "1")?
+        .do_request_raw(Method::POST, "/v1/query")
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let recovered: TestQueryResponse = response.into_body().into_json().await?;
+    assert_eq!(
+        recovered.error.as_ref().map(|err| err.code),
+        code,
+        "{recovered:?}"
+    );
+    assert_eq!(recovered.state, first.state);
+
+    // A JSON submission still cannot switch to Arrow.
+    let mut json = request(None, "0")?;
+    json.headers
+        .insert(HEADER_QUERY_ID, "attempt-json-to-arrow".parse()?);
+    let response = json.do_request_raw(Method::POST, "/v1/query").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut switched = request(arrow, "1")?;
+    switched
+        .headers
+        .insert(HEADER_QUERY_ID, "attempt-json-to-arrow".parse()?);
+    let response = switched.do_request_raw(Method::POST, "/v1/query").await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -3564,12 +3652,16 @@ async fn test_query_retry_waits_for_initial_page() -> anyhow::Result<()> {
             marked.do_request_raw(Method::POST, "/v1/query").await
         },
     );
-    for response in [first?, legacy?, marked?] {
+    for (response, has_session) in [(first?, true), (legacy?, false), (marked?, true)] {
         assert_eq!(response.status(), StatusCode::OK);
         let body: TestQueryResponse = response.into_body().into_json().await?;
         assert_eq!(body.id, query_id);
         assert_eq!(body.state, ExecuteStateKind::Succeeded, "{body:?}");
         assert_eq!(body.data.len(), 1, "{body:?}");
+        // Either submission response must let the client continue its session.
+        if has_session {
+            assert!(body.session.is_some(), "{body:?}");
+        }
     }
     Ok(())
 }

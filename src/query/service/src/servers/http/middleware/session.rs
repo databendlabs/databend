@@ -22,7 +22,6 @@ use databend_common_base::base::GlobalInstance;
 use databend_common_base::headers::HEADER_AUTH_METHOD;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_NODE_ID;
-use databend_common_base::headers::HEADER_QUERY_ATTEMPT;
 use databend_common_base::headers::HEADER_QUERY_CONTEXT;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_STICKY;
@@ -82,6 +81,8 @@ use crate::servers::http::v1::HttpQueryContext;
 use crate::servers::http::v1::HttpQueryManager;
 use crate::servers::http::v1::HttpSessionConf;
 use crate::servers::http::v1::QueryResponse;
+use crate::servers::http::v1::outcome_unknown_response;
+use crate::servers::http::v1::submission_attempt;
 use crate::servers::login_history::LoginEventType;
 use crate::servers::login_history::LoginHandler;
 use crate::servers::login_history::LoginHistory;
@@ -620,16 +621,19 @@ async fn sticky_node_lost_response(
     mut req: Request,
     sticky_node_id: &str,
     endpoint_kind: EndpointKind,
+    client_query_id: Option<&String>,
 ) -> Response {
     // A retried submission may have run on the lost node: its outcome is unknown,
-    // which a failed start would deny. See `docs/designs/http-query-attempt.md`.
-    let is_retried_submission = matches!(endpoint_kind, EndpointKind::StartQuery)
-        && req
-            .headers()
-            .get(HEADER_QUERY_ATTEMPT)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u32>().ok())
-            .is_some_and(|attempt| attempt > 0);
+    // which a failed start would deny. Its metadata is validated as on a live
+    // node first. See `docs/designs/http-query-attempt.md`.
+    let is_retried_submission = if matches!(endpoint_kind, EndpointKind::StartQuery) {
+        match submission_attempt(req.headers(), client_query_id) {
+            Ok(attempt) => attempt.is_some_and(|attempt| attempt > 0),
+            Err(err) => return HttpErrorCode::bad_request(err).as_response(),
+        }
+    } else {
+        false
+    };
     let session = match endpoint_kind {
         EndpointKind::StartQuery if !is_retried_submission => {
             request_body_session_conf(&mut req).await
@@ -642,11 +646,9 @@ async fn sticky_node_lost_response(
     );
     warn!("{}", msg);
     if is_retried_submission {
-        let err = ErrorCode::QuerySubmissionOutcomeUnknown(format!(
+        return outcome_unknown_response(ErrorCode::QuerySubmissionOutcomeUnknown(format!(
             "Query submission outcome unknown: sticky node '{sticky_node_id}' not found in cluster"
-        ));
-        metrics_incr_http_response_errors_count(err.name(), err.code());
-        return HttpErrorCode::new(err, StatusCode::CONFLICT).as_response();
+        )));
     }
     let err = ErrorCode::SessionNodeLost(msg);
     metrics_incr_http_response_errors_count(err.name(), err.code());
@@ -753,10 +755,13 @@ impl<E: Endpoint> Endpoint for HTTPSessionEndpoint<E> {
                         );
                         forward_request(req, node).await
                     } else {
-                        Ok(
-                            sticky_node_lost_response(req, &sticky_node_id, self.endpoint_kind)
-                                .await,
+                        Ok(sticky_node_lost_response(
+                            req,
+                            &sticky_node_id,
+                            self.endpoint_kind,
+                            is_query_id_from_client.then_some(&query_id),
                         )
+                        .await)
                     };
                 }
             } else if let Some(warehouse) = headers.get(HEADER_WAREHOUSE) {
