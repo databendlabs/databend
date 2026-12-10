@@ -11,7 +11,7 @@ WHERE target_database = 'lineage_history_task'
 ----
 src task_dst DML 1 1
 
-query ISS
+query ITT
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_task.task_dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----

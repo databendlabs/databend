@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod block_id_partition_exchange;
+mod direct_update;
 mod processor_merge_into_matched_and_split;
 mod processor_merge_into_not_matched;
 mod processor_merge_into_split;
@@ -30,3 +31,5 @@ pub use processor_merge_into_not_matched::UnMatchedExprs;
 pub use processor_merge_into_split::MutationSplitProcessor;
 pub use processor_merge_into_split_row_number_and_log::RowNumberAndLogSplitProcessor;
 pub use transform_matched_block_mutation::TransformMatchedBlockMutation;
+pub use transform_matched_block_mutation::TransformMatchedBlockPrefetch;
+pub use transform_matched_block_mutation::TransformMatchedBlockUpload;

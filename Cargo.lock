@@ -4199,7 +4199,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "simdutf8",
  "siphasher 0.3.11",
  "tantivy",
  "tantivy-jieba",
@@ -8938,7 +8937,7 @@ dependencies = [
 [[package]]
 name = "jsonb"
 version = "0.6.0"
-source = "git+https://github.com/b41sh/jsonb.git?rev=d0356d4a4a63fb33091d52547ed441e03c1cd93d#d0356d4a4a63fb33091d52547ed441e03c1cd93d"
+source = "git+https://github.com/databendlabs/jsonb.git?rev=cafa03d62851fbf25cac3c573a2abe994718c6e9#cafa03d62851fbf25cac3c573a2abe994718c6e9"
 dependencies = [
  "byteorder",
  "ethnum",

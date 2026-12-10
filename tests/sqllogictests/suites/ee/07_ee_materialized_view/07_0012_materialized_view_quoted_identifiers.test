@@ -108,7 +108,7 @@ select "Key", VAL from mv_unquoted order by "Key" desc
 100 100
 9 9
 
-query IF
+query IR
 select myid, MYAVG from mv_unquoted_alias where MyId in (-1, 100) order by MyId
 ----
 -1 -1.0
@@ -152,7 +152,7 @@ select * from mv_detail order by "Key"
 9 9
 100 100
 
-query IIF
+query IIR
 select * from mv_aggregate order by "Group"
 ----
 -1 -1 -1.0
@@ -196,7 +196,7 @@ select * from mv_detail order by "Key"
 9 200
 100 100
 
-query IIF
+query IIR
 select * from mv_aggregate order by "Group"
 ----
 -1 -1 -1.0

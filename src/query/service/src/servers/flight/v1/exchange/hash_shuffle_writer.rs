@@ -182,7 +182,7 @@ impl HashShuffleWriter {
         };
 
         self.buffered_rows += block.num_rows();
-        self.stream.partition(partition_ids, block, false);
+        self.stream.partition(partition_ids, block, false)?;
         // Constants stay constant in the partitions they fill alone, but are counted
         // as if expanded, so a block of constants still reaches the budget.
         self.buffered_bytes = self.stream.memory_size() + self.routed_bytes;

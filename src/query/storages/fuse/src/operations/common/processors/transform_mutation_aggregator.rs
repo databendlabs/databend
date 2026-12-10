@@ -188,9 +188,9 @@ pub struct TableMutationAggregator {
 #[async_trait::async_trait]
 impl AsyncAccumulatingTransform for TableMutationAggregator {
     const NAME: &'static str = "MutationAggregator";
+    const SYNC_TRANSFORM: bool = true;
 
-    #[async_backtrace::framed]
-    async fn transform(&mut self, data: DataBlock) -> Result<Option<DataBlock>> {
+    fn transform_sync(&mut self, data: DataBlock) -> Result<Option<DataBlock>> {
         let mutation_logs = MutationLogs::try_from(data)?;
         self.logical_updated_rows += mutation_logs.logical_updated_rows;
         self.logical_deleted_rows += mutation_logs.logical_deleted_rows;
@@ -199,6 +199,11 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
             self.accumulate_log_entry(entry)?;
         }
         Ok(None)
+    }
+
+    #[async_backtrace::framed]
+    async fn transform(&mut self, data: DataBlock) -> Result<Option<DataBlock>> {
+        self.transform_sync(data)
     }
 
     #[async_backtrace::framed]

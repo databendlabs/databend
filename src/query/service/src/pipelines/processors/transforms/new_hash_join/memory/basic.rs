@@ -105,6 +105,13 @@ impl BasicHashJoin {
         let keys_entries = self.desc.build_key(&chunk_block, &self.function_ctx)?;
         let mut keys_block = DataBlock::new(keys_entries, chunk_block.num_rows());
 
+        let mut row_id_block = self.desc.broadcast_row_id_offset.map(|offset| {
+            DataBlock::new(
+                vec![chunk_block.get_by_offset(offset).clone()],
+                chunk_block.num_rows(),
+            )
+        });
+
         chunk_block = chunk_block.project(&self.desc.build_projection);
         if let Some(bitmap) = self.desc.build_valids_by_keys(&keys_block)? {
             if bitmap.true_count() != bitmap.len() {
@@ -117,6 +124,16 @@ impl BasicHashJoin {
                     }
                     false => chunk_block.filter_with_bitmap(&bitmap)?,
                 };
+
+                if let Some(id_blk) = row_id_block.take() {
+                    row_id_block = Some(match SCAN_MAP {
+                        true => {
+                            let null_ids = id_blk.clone().filter_with_bitmap(&(!(&bitmap)))?;
+                            DataBlock::concat(&[id_blk.filter_with_bitmap(&bitmap)?, null_ids])?
+                        }
+                        false => id_blk.filter_with_bitmap(&bitmap)?,
+                    });
+                }
             }
         }
 
@@ -133,6 +150,18 @@ impl BasicHashJoin {
                 let mut scan_map = vec![0; chunk_block.num_rows()];
                 let scan_maps = self.state.scan_map.as_mut();
                 std::mem::swap(&mut scan_maps[chunk_index], &mut scan_map);
+
+                if let Some(id_blk) = row_id_block {
+                    let mut ids = id_blk
+                        .get_by_offset(0)
+                        .to_column()
+                        .into_number()
+                        .expect("broadcast_row_id must be number column")
+                        .into_u_int64()
+                        .expect("broadcast_row_id must be UInt64 column");
+                    let row_id_chunks = self.state.broadcast_row_ids.as_mut();
+                    std::mem::swap(&mut row_id_chunks[chunk_index], &mut ids);
+                }
             }
 
             std::mem::swap(&mut chunks[chunk_index], &mut chunk_block);

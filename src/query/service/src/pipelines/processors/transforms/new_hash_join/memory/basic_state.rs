@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+use databend_common_column::buffer::Buffer;
 use databend_common_expression::ColumnVec;
 use databend_common_expression::DataBlock;
 use databend_common_expression::types::DataType;
@@ -36,6 +37,7 @@ pub struct BasicHashJoinState {
 
     pub scan_map: CStyleCell<Vec<Vec<u8>>>,
     pub scan_queue: CStyleCell<VecDeque<usize>>,
+    pub broadcast_row_ids: CStyleCell<Vec<Buffer<u64>>>,
 }
 
 impl BasicHashJoinState {
@@ -51,6 +53,7 @@ impl BasicHashJoinState {
             hash_table: CStyleCell::new(HashJoinHashTable::Null),
             scan_map: CStyleCell::new(Vec::new()),
             scan_queue: CStyleCell::new(VecDeque::new()),
+            broadcast_row_ids: CStyleCell::new(Vec::new()),
         }
     }
 
@@ -64,6 +67,7 @@ impl BasicHashJoinState {
         self.build_queue.as_mut().push_back(chunk_index);
         self.scan_map.as_mut().push(vec![]);
         self.scan_queue.as_mut().push_back(chunk_index);
+        self.broadcast_row_ids.as_mut().push(Buffer::default());
     }
 
     pub fn steal_scan_chunk_index(&self) -> Option<(usize, usize)> {

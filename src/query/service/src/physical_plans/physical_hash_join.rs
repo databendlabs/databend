@@ -40,7 +40,10 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
+use databend_common_sql::executor::physical_plans::FragmentKind;
+use databend_common_sql::optimizer::ir::Distribution;
 use databend_common_sql::optimizer::ir::PExpr;
+use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinType;
 use tokio::sync::Barrier;
@@ -61,6 +64,7 @@ use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::HashJoinBuildState;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::HashJoinState;
+use crate::pipelines::processors::transforms::BroadcastRightSyncDesc;
 use crate::pipelines::processors::transforms::HashJoinFactory;
 use crate::pipelines::processors::transforms::HashJoinProbeState;
 use crate::pipelines::processors::transforms::RuntimeFiltersDesc;
@@ -129,6 +133,39 @@ pub struct HashJoin {
 
     pub runtime_filter: PhysicalRuntimeFilters,
     pub broadcast_id: Option<u32>,
+    #[serde(default)]
+    pub broadcast_right_sync_id: Option<u32>,
+    #[serde(default)]
+    pub broadcast_row_id_offset: Option<usize>,
+}
+
+impl HashJoin {
+    pub(super) fn clone_with_children(&self, probe: PhysicalPlan, build: PhysicalPlan) -> Self {
+        HashJoin {
+            build,
+            probe,
+            meta: self.meta.clone(),
+            projections: self.projections.clone(),
+            probe_projections: self.probe_projections.clone(),
+            build_projections: self.build_projections.clone(),
+            build_keys: self.build_keys.clone(),
+            probe_keys: self.probe_keys.clone(),
+            is_null_equal: self.is_null_equal.clone(),
+            non_equi_conditions: self.non_equi_conditions.clone(),
+            join_type: self.join_type,
+            marker_index: self.marker_index,
+            from_correlated_subquery: self.from_correlated_subquery,
+            probe_to_build: self.probe_to_build.clone(),
+            output_schema: self.output_schema.clone(),
+            stat_info: self.stat_info.clone(),
+            single_to_inner: self.single_to_inner,
+            build_side_cache_info: self.build_side_cache_info.clone(),
+            runtime_filter: self.runtime_filter.clone(),
+            broadcast_id: self.broadcast_id,
+            broadcast_right_sync_id: self.broadcast_right_sync_id,
+            broadcast_row_id_offset: self.broadcast_row_id_offset,
+        }
+    }
 }
 
 #[typetag::serde]
@@ -226,30 +263,7 @@ impl IPhysicalPlan for HashJoin {
         let probe_child = children.remove(0);
         let build_child = children.remove(0);
 
-        PhysicalPlan::new(HashJoin {
-            build: build_child,
-            probe: probe_child,
-
-            meta: self.meta.clone(),
-            projections: self.projections.clone(),
-            probe_projections: self.probe_projections.clone(),
-            build_projections: self.build_projections.clone(),
-
-            build_keys: self.build_keys.clone(),
-            probe_keys: self.probe_keys.clone(),
-            is_null_equal: self.is_null_equal.clone(),
-            non_equi_conditions: self.non_equi_conditions.clone(),
-            join_type: self.join_type,
-            marker_index: self.marker_index,
-            from_correlated_subquery: self.from_correlated_subquery,
-            probe_to_build: self.probe_to_build.clone(),
-            output_schema: self.output_schema.clone(),
-            stat_info: self.stat_info.clone(),
-            single_to_inner: self.single_to_inner,
-            build_side_cache_info: self.build_side_cache_info.clone(),
-            runtime_filter: self.runtime_filter.clone(),
-            broadcast_id: self.broadcast_id,
-        })
+        PhysicalPlan::new(self.clone_with_children(probe_child, build_child))
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -278,6 +292,12 @@ impl IPhysicalPlan for HashJoin {
             && !enable_optimization
         {
             return self.build_new_join_pipeline(builder, desc);
+        }
+
+        if self.broadcast_right_sync_id.is_some() {
+            return Err(ErrorCode::Internal(
+                "Broadcast RIGHT join requires experimental new hash join pipeline",
+            ));
         }
 
         // Create the join state with optimization flags
@@ -411,14 +431,14 @@ impl HashJoin {
         builder: &mut PipelineBuilder,
         desc: Arc<HashJoinDesc>,
     ) -> Result<()> {
-        let factory = self.join_factory(builder, desc)?;
-
-        // We must build the runtime filter before constructing the child nodes,
-        // as we will inject some runtime filter information into the context for the child nodes to use.
-        let rf_desc = RuntimeFiltersDesc::create(&builder.ctx, self)?;
+        let factory = self.join_factory(builder, desc.clone())?;
 
         // States shared by all join processors at spill level 0.
         let level_states = factory.create_level_states(0)?;
+
+        // We must build the runtime filter before constructing the child nodes,
+        // as we will inject some runtime filter information into the context for the child nodes to use.
+        let rf_desc = RuntimeFiltersDesc::create(&builder.ctx, self, desc, level_states.clone())?;
 
         // After common subexpression elimination is completed, we can delete this type of code.
         if let Some((build_cache_index, column_map)) = &self.build_side_cache_info {
@@ -450,6 +470,13 @@ impl HashJoin {
 
         debug_assert_eq!(build_sinks.len(), probe_sinks.len());
 
+        let broadcast_right_sync = self.broadcast_right_sync_id.map(|sync_id| {
+            (
+                BroadcastRightSyncDesc::create(builder.ctx.clone(), sync_id, self.join_type),
+                level_states.basic.clone(),
+            )
+        });
+
         let barrier = databend_common_base::base::Barrier::new(output_len);
         let stage_sync_barrier = Arc::new(barrier);
         let mut join_sinks = Vec::with_capacity(output_len * 2);
@@ -470,6 +497,7 @@ impl HashJoin {
                 stage_sync_barrier.clone(),
                 self.projections.clone(),
                 rf_desc.clone(),
+                broadcast_right_sync.clone(),
             )?;
 
             join_pipe_items.push(PipeItem::create(
@@ -1195,17 +1223,40 @@ impl PhysicalPlanBuilder {
 
         // Step 12: Create and return the HashJoin
         let build_side_data_distribution = s_expr.build_side_child().get_data_distribution()?;
-        let broadcast_id = if build_side_data_distribution.as_ref().is_some_and(|e| {
-            matches!(
-                e,
-                databend_common_sql::plans::Exchange::NodeToNodeHash(_)
-                    | databend_common_sql::plans::Exchange::GlobalHash(_)
-            )
-        }) {
+        let broadcast_id = if !self.in_recursive_cte
+            && build_side_data_distribution.as_ref().is_some_and(|e| {
+                matches!(
+                    e,
+                    databend_common_sql::plans::Exchange::NodeToNodeHash(_)
+                        | databend_common_sql::plans::Exchange::GlobalHash(_)
+                )
+            }) {
             Some(self.ctx.broadcast_registry().next_broadcast_id())
         } else {
             None
         };
+
+        // If a broadcast RIGHT / RIGHT ANTI / RIGHT SEMI join has a `Serial` probe, downgrade its
+        // build exchange to `Merge` immediately so enclosing fragments recognize the merge input.
+        // Final `AttachBroadcastRowId` wrapping and `broadcast_right_sync_id` allocation happen in
+        // `finalize_broadcast_right_joins` once all fragment boundaries (Root, Merge inputs,
+        // Mutation, and recursive CTE exchange stripping) are finalized.
+        let mut build_side = build_side;
+        let probe_distribution = RelExpr::with_p_expr(s_expr.probe_side_child())
+            .derive_physical_prop()?
+            .distribution;
+        if matches!(
+            join.join_type,
+            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
+        ) && matches!(
+            build_side_data_distribution.as_ref(),
+            Some(databend_common_sql::plans::Exchange::Broadcast)
+        ) && probe_distribution == Distribution::Serial
+            && let Some(build_exchange) = Exchange::from_mut_physical_plan(&mut build_side)
+        {
+            build_exchange.kind = FragmentKind::Merge;
+        }
+
         let mut hash_join = HashJoin {
             projections,
             build_projections,
@@ -1227,6 +1278,8 @@ impl PhysicalPlanBuilder {
             build_side_cache_info,
             runtime_filter,
             broadcast_id,
+            broadcast_right_sync_id: None,
+            broadcast_row_id_offset: None,
         };
         hash_join.build_zero_column_side();
         Ok(PhysicalPlan::new(hash_join))
@@ -1280,6 +1333,8 @@ mod tests {
             build_side_cache_info: None,
             runtime_filter: Default::default(),
             broadcast_id: None,
+            broadcast_right_sync_id: None,
+            broadcast_row_id_offset: None,
         }
     }
 

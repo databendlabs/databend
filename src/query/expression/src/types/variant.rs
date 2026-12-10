@@ -907,6 +907,37 @@ pub fn try_cast_nested_column_to_variants(
     encode_column_with_layout(column, &layout, tz, on_error)
 }
 
+/// Writes values of any column as JSONB values through a [`ValueWriter`], the
+/// way [`try_cast_column_to_variants`] encodes its rows, so callers can place
+/// them as members of a container they write. A NULL value is the JSON
+/// `null`, and an embedded VARIANT is checked as [`ValueWriter::raw`] does.
+pub struct ColumnValueWriter<'a> {
+    inner: NestedVariantWriter<'a>,
+}
+
+impl<'a> ColumnValueWriter<'a> {
+    pub fn new(tz: &'a Tz) -> Self {
+        Self {
+            inner: NestedVariantWriter::new(tz),
+        }
+    }
+
+    /// Writes the value of `column` at `row`. An error fails the enclosing
+    /// `jsonb::write_jsonb_to`, which then leaves its output unchanged.
+    pub fn write(
+        &mut self,
+        writer: &mut ValueWriter<'_>,
+        column: &Column,
+        row: usize,
+    ) -> std::result::Result<(), jsonb::Error> {
+        if row >= column.len() {
+            return Err(jsonb::Error::InvalidJsonb);
+        }
+        self.inner
+            .write_value(writer, &NestedVariantLayout::DYNAMIC, column, row)
+    }
+}
+
 /// Encodes each row of any column (ARRAY, MAP, anonymous Tuple, or scalar) directly as JSONB
 /// into a single buffer, matching [`try_cast_scalar_to_variant`] with `None`
 /// row by row for valid values. Embedded VARIANT values are checked by the

@@ -46,6 +46,7 @@ use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::types::i256;
+use databend_common_expression::utils::column_merge_validity;
 use databend_common_expression::with_decimal_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 
@@ -54,7 +55,6 @@ use super::adaptors::*;
 use super::arg_min_max::ExtremeRow;
 use super::arg_min_max::ExtremeValue;
 use super::arg_min_max::batch_extreme_row;
-use super::serialized_scalar_at;
 
 fn nullable_value_state(data_type: &DataType) -> bool {
     matches!(data_type, DataType::String | DataType::Decimal(_))
@@ -523,25 +523,27 @@ where
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        input.try_for_each_state::<MinMaxAnyState<T, CMP_TYPE>>(|state, row| {
-            if self.nullable_value {
-                let value = serialized_scalar_at(input.state, row, 0);
-                if !value.is_null() {
-                    let value = T::try_downcast_scalar(&value)?;
-                    state.add(value, &())?;
-                }
+        if input.filter.is_some_and(|filter| filter.true_count() == 0) {
+            return Ok(());
+        }
+        let (entry, filter) = if self.nullable_value {
+            let entry = project_serialized_fields(input.state, 0, 1);
+            if entry.data_type().is_null() {
                 return Ok(());
             }
-            let ScalarRef::Boolean(flag) = serialized_scalar_at(input.state, row, 0) else {
-                unreachable!()
-            };
-            if !flag {
-                return Ok(());
-            }
-            let value = serialized_scalar_at(input.state, row, 1);
-            let value = T::try_downcast_scalar(&value)?;
-            state.add(value, &())
-        })
+            let validity =
+                Bitmap::map_all_sets_to_none(column_merge_validity(&entry, input.filter.cloned()));
+            (entry.remove_nullable(), validity)
+        } else {
+            let flag_filter = combined_serialized_flag_filter(input.state, input.filter, 0);
+            (project_serialized_fields(input.state, 1, 2), flag_filter)
+        };
+        try_merge_serialized_values::<MinMaxAnyState<T, CMP_TYPE>, T>(
+            input.states,
+            &entry,
+            filter.as_ref(),
+            |state, value| state.add(value, &()),
+        )
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {

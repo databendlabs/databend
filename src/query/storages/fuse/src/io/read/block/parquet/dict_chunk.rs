@@ -147,19 +147,11 @@ fn dictionary_values(page: Bytes, num_values: usize) -> Result<StringViewArray> 
     }
     let mut views = Vec::with_capacity(num_values);
     let mut pos = 0;
-    // UTF-8 is validated in runs, as by the arrow reader: a length below 128 is encoded as four
-    // ASCII bytes, so a run of values with such lengths is validated in one call, the length
-    // prefixes included. A longer length ends the run before its prefix.
-    let mut run_start = 0;
     for _ in 0..num_values {
         let prefix = data
             .get(pos..pos + 4)
             .ok_or_else(|| error("truncated dictionary page"))?;
         let len = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
-        if len >= 128 {
-            validate_utf8(&data[run_start..pos])?;
-            run_start = pos + 4;
-        }
         pos += 4;
         let value = data
             .get(pos..pos + len)
@@ -167,16 +159,10 @@ fn dictionary_values(page: Bytes, num_values: usize) -> Result<StringViewArray> 
         views.push(make_view(value, 0, pos as u32));
         pos += len;
     }
-    validate_utf8(&data[run_start..pos])?;
     let buffer = ArrowBuffer::from(page);
-    // SAFETY: the views point into `buffer`, and their values are valid UTF-8.
+    // SAFETY: the views point into `buffer`. Their values are not validated as UTF-8: they are
+    // strings that Databend wrote from valid UTF-8, see `trusted_utf8_schema`.
     Ok(unsafe { StringViewArray::new_unchecked(ScalarBuffer::from(views), vec![buffer], None) })
-}
-
-fn validate_utf8(bytes: &[u8]) -> Result<()> {
-    simdutf8::basic::from_utf8(bytes)
-        .map(|_| ())
-        .map_err(|_| error("invalid UTF-8"))
 }
 
 /// The keys of the rows, in the narrowest width that indexes the dictionary.
@@ -427,8 +413,7 @@ mod tests {
     fn test_read_string_dictionary_chunk() {
         // Few values, long runs of one value: RLE runs.
         check((0..2000).map(|i| format!("v{}", i / 500)).collect(), 1);
-        // Inline (up to 12 bytes) and long values, non-ASCII, and lengths of 128 bytes and more,
-        // which split the UTF-8 validation runs.
+        // Inline (up to 12 bytes) and long values, non-ASCII, and lengths of 128 bytes and more.
         let distinct = |i: usize| match i % 4 {
             0 => format!("{i}"),
             1 => format!("https://example.com/{i}/{}", "path/".repeat(i % 50)),
@@ -483,14 +468,18 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_utf8() {
+    fn test_truncated_dictionary_page() {
         let mut page = Vec::new();
-        for value in [&b"ok"[..], &[0xff, 0xfe][..]] {
+        for value in [&b"ok"[..], "数据".as_bytes()] {
             page.extend_from_slice(&(value.len() as u32).to_le_bytes());
             page.extend_from_slice(value);
         }
-        assert!(dictionary_values(Bytes::from(page.clone()), 2).is_err());
-        assert!(dictionary_values(Bytes::from(page.clone()), 1).is_ok());
-        assert!(dictionary_values(Bytes::from(page), 3).is_err());
+        let values = dictionary_values(Bytes::from(page.clone()), 2).unwrap();
+        assert_eq!(values.value(0), "ok");
+        assert_eq!(values.value(1), "数据");
+        assert!(dictionary_values(Bytes::from(page.clone()), 3).is_err());
+        // A value longer than the rest of the page.
+        page.truncate(page.len() - 1);
+        assert!(dictionary_values(Bytes::from(page), 2).is_err());
     }
 }

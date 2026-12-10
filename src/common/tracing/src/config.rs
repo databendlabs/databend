@@ -491,11 +491,25 @@ impl HistoryConfig {
             .any(|table| table.table_name.eq_ignore_ascii_case(table_name))
     }
 
+    /// Whether user queries must not read `system_history.<table_name>`.
+    ///
+    /// Internal tables (e.g. `lineage_history`) follow their own flag. Without `on`, the user
+    /// has not enabled system history, so every other table is invisible regardless of its
+    /// `invisible` flag: such a table exists only as a source of an internal table
+    /// (`log_history` feeds `lineage_history`) or is left over from an earlier enablement.
     pub fn is_invisible(&self, table_name: &str) -> bool {
-        self.tables
-            .iter()
-            .chain(self.internal_tables.iter())
-            .find(|table| table.table_name.eq_ignore_ascii_case(table_name))
-            .is_some_and(|table| table.invisible)
+        let find = |tables: &[HistoryTableConfig]| {
+            tables
+                .iter()
+                .find(|table| table.table_name.eq_ignore_ascii_case(table_name))
+                .map(|table| table.invisible)
+        };
+        if let Some(invisible) = find(&self.internal_tables) {
+            return invisible;
+        }
+        if !self.on {
+            return true;
+        }
+        find(&self.tables).unwrap_or(false)
     }
 }

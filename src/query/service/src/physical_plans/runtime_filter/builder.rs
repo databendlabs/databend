@@ -180,6 +180,7 @@ pub async fn build_runtime_filter(
         let id = metadata.write().next_runtime_filter_id();
         filters.push(PhysicalRuntimeFilter {
             id,
+            build_key_index: Some(index),
             build_key: build_key.clone(),
             probe_targets,
             build_table_rows,

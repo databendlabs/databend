@@ -38,6 +38,7 @@ mod sync_crash_me;
 mod system;
 mod table_function;
 mod table_function_factory;
+mod table_visibility;
 mod tag_references;
 mod temporary_tables_table;
 mod udf_table;

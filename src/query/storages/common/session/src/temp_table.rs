@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
@@ -85,6 +86,38 @@ pub struct TempTable {
     pub table_name: String,
     pub meta: TableMeta,
     pub copied_files: BTreeMap<String, TableCopiedFileInfo>,
+}
+
+/// The names one query resolved to a temporary table.
+///
+/// The queries of a session share its temporary tables, so another query can drop or rename
+/// one while this query runs. The name then resolves to the permanent table the temporary table
+/// shadowed, which is not the table this query checked.
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedTempTables(Arc<Mutex<HashSet<String>>>);
+
+impl ResolvedTempTables {
+    /// Records that the name resolved to a temporary table or not. Fails if it resolved to a
+    /// temporary table earlier in this query and no longer does.
+    pub fn resolve(&self, database_name: &str, table_name: &str, is_temp: bool) -> Result<()> {
+        let mut resolved = self.0.lock();
+        if is_temp {
+            resolved.insert(TempTblMgr::temp_table_desc(database_name, table_name));
+            return Ok(());
+        }
+        // A permanent table fails only under a name this query resolved to a temporary table.
+        // Most queries resolve none; skip building the name for them.
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        let desc = TempTblMgr::temp_table_desc(database_name, table_name);
+        if resolved.contains(&desc) {
+            return Err(ErrorCode::UnknownTable(format!(
+                "Temporary table {desc} was dropped or renamed while the statement was running. Retry the statement."
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl TempTblMgr {

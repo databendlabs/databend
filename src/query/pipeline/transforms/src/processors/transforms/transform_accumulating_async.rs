@@ -26,8 +26,16 @@ use databend_common_pipeline::core::Processor;
 pub trait AsyncAccumulatingTransform: Send {
     const NAME: &'static str;
 
+    /// Set to `true` when `transform_sync` processes input blocks synchronously
+    /// without needing `.await`, while `on_finish` still runs asynchronously.
+    const SYNC_TRANSFORM: bool = false;
+
     async fn on_start(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    fn transform_sync(&mut self, _data: DataBlock) -> Result<Option<DataBlock>> {
+        unreachable!("transform_sync called when SYNC_TRANSFORM is false")
     }
 
     async fn transform(&mut self, data: DataBlock) -> Result<Option<DataBlock>>;
@@ -96,13 +104,19 @@ impl<T: AsyncAccumulatingTransform + 'static> Processor for AsyncAccumulatingTra
             return Ok(Event::NeedConsume);
         }
 
+        let transform_event = if T::SYNC_TRANSFORM {
+            Event::Sync
+        } else {
+            Event::Async
+        };
+
         if self.input_data.is_some() {
-            return Ok(Event::Async);
+            return Ok(transform_event);
         }
 
         if self.input.has_data() {
             self.input_data = Some(self.input.pull_data().unwrap()?);
-            return Ok(Event::Async);
+            return Ok(transform_event);
         }
 
         if self.input.is_finished() {
@@ -117,6 +131,13 @@ impl<T: AsyncAccumulatingTransform + 'static> Processor for AsyncAccumulatingTra
 
         self.input.set_need_data();
         Ok(Event::NeedData)
+    }
+
+    fn process(&mut self) -> Result<()> {
+        if let Some(data_block) = self.input_data.take() {
+            self.output_data = self.inner.transform_sync(data_block)?;
+        }
+        Ok(())
     }
 
     #[async_backtrace::framed]
@@ -255,6 +276,233 @@ mod tests {
             transform.called_on_finish,
             "completed on_finish errors must be recorded as attempted"
         );
+
+        Ok(())
+    }
+
+    struct SyncAccumTransform {
+        sync_calls: usize,
+        async_transform_calls: usize,
+        accumulated_rows: usize,
+        finish_calls: usize,
+        fail_on_sync: bool,
+        emit_every_block: bool,
+    }
+
+    #[async_trait]
+    impl AsyncAccumulatingTransform for SyncAccumTransform {
+        const NAME: &'static str = "SyncAccumTransform";
+        const SYNC_TRANSFORM: bool = true;
+
+        fn transform_sync(&mut self, data: DataBlock) -> Result<Option<DataBlock>> {
+            self.sync_calls += 1;
+            if self.fail_on_sync {
+                return Err(ErrorCode::Internal("sync transform failed"));
+            }
+            self.accumulated_rows += data.num_rows();
+            if self.emit_every_block {
+                Ok(Some(data))
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn transform(&mut self, data: DataBlock) -> Result<Option<DataBlock>> {
+            self.async_transform_calls += 1;
+            self.transform_sync(data)
+        }
+
+        async fn on_finish(&mut self, _output: bool) -> Result<Option<DataBlock>> {
+            self.finish_calls += 1;
+            Ok(Some(DataBlock::new(vec![], self.accumulated_rows)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_sync_transform_accumulates_synchronously_and_finishes_async() -> Result<()> {
+        use databend_common_pipeline::core::Event;
+        use databend_common_pipeline::core::port::connect;
+
+        let upstream_out = OutputPort::create();
+        let input = InputPort::create();
+        unsafe { connect(&input, &upstream_out) };
+
+        let output = OutputPort::create();
+        let downstream_in = InputPort::create();
+        unsafe { connect(&downstream_in, &output) };
+        downstream_in.set_need_data();
+
+        let mut proc = AsyncAccumulatingTransformer {
+            inner: SyncAccumTransform {
+                sync_calls: 0,
+                async_transform_calls: 0,
+                accumulated_rows: 0,
+                finish_calls: 0,
+                fail_on_sync: false,
+                emit_every_block: false,
+            },
+            input,
+            output,
+            called_on_start: false,
+            called_on_finish: false,
+            input_data: None,
+            output_data: None,
+        };
+
+        // 1. on_start still runs via Event::Async once.
+        assert!(matches!(proc.event()?, Event::Async));
+        proc.async_process().await?;
+        assert!(matches!(proc.event()?, Event::NeedData));
+
+        // 2. Every incoming block runs via Event::Sync without async bounce.
+        for rows in [3usize, 5, 7] {
+            upstream_out.push_data(Ok(DataBlock::new(vec![], rows)));
+            assert!(matches!(proc.event()?, Event::Sync));
+            proc.process()?;
+            assert!(matches!(proc.event()?, Event::NeedData));
+        }
+        assert_eq!(proc.inner.sync_calls, 3);
+        assert_eq!(proc.inner.async_transform_calls, 0);
+        assert_eq!(proc.inner.accumulated_rows, 15);
+
+        // 3. Input finish runs on_finish via Event::Async and emits final block.
+        upstream_out.finish();
+        assert!(matches!(proc.event()?, Event::Async));
+        proc.async_process().await?;
+        assert_eq!(proc.inner.finish_calls, 1);
+
+        assert!(matches!(proc.event()?, Event::NeedConsume));
+        let emitted = downstream_in.pull_data().unwrap()?;
+        assert_eq!(emitted.num_rows(), 15);
+        downstream_in.set_need_data();
+
+        assert!(matches!(proc.event()?, Event::Finished));
+        assert!(downstream_in.is_finished());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_sync_transform_propagates_error_without_hanging() -> Result<()> {
+        use databend_common_pipeline::core::Event;
+        use databend_common_pipeline::core::port::connect;
+
+        let upstream_out = OutputPort::create();
+        let input = InputPort::create();
+        unsafe { connect(&input, &upstream_out) };
+        let output = OutputPort::create();
+        let downstream_in = InputPort::create();
+        unsafe { connect(&downstream_in, &output) };
+        downstream_in.set_need_data();
+
+        let mut proc = AsyncAccumulatingTransformer {
+            inner: SyncAccumTransform {
+                sync_calls: 0,
+                async_transform_calls: 0,
+                accumulated_rows: 0,
+                finish_calls: 0,
+                fail_on_sync: true,
+                emit_every_block: false,
+            },
+            input,
+            output,
+            called_on_start: true,
+            called_on_finish: false,
+            input_data: None,
+            output_data: None,
+        };
+
+        upstream_out.push_data(Ok(DataBlock::new(vec![], 4)));
+        assert!(matches!(proc.event()?, Event::Sync));
+        let err = proc.process().unwrap_err();
+        assert!(err.message().contains("sync transform failed"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_sync_transform_early_output_finish_and_backpressure_and_empty() -> Result<()> {
+        use databend_common_pipeline::core::Event;
+        use databend_common_pipeline::core::port::connect;
+
+        // Case A: backpressure when transform_sync emits output while output cannot push.
+        {
+            let upstream_out = OutputPort::create();
+            let input = InputPort::create();
+            unsafe { connect(&input, &upstream_out) };
+            let output = OutputPort::create();
+            let downstream_in = InputPort::create();
+            unsafe { connect(&downstream_in, &output) };
+            downstream_in.set_need_data();
+
+            let mut proc = AsyncAccumulatingTransformer {
+                inner: SyncAccumTransform {
+                    sync_calls: 0,
+                    async_transform_calls: 0,
+                    accumulated_rows: 0,
+                    finish_calls: 0,
+                    fail_on_sync: false,
+                    emit_every_block: true,
+                },
+                input,
+                output,
+                called_on_start: true,
+                called_on_finish: false,
+                input_data: None,
+                output_data: None,
+            };
+
+            upstream_out.push_data(Ok(DataBlock::new(vec![], 2)));
+            assert!(matches!(proc.event()?, Event::Sync));
+            proc.process()?;
+            assert!(matches!(proc.event()?, Event::NeedConsume));
+            // Downstream has not pulled yet -> output cannot push -> NeedConsume.
+            assert!(matches!(proc.event()?, Event::NeedConsume));
+            assert_eq!(downstream_in.pull_data().unwrap()?.num_rows(), 2);
+            downstream_in.set_need_data();
+            // Early finish from downstream.
+            downstream_in.finish();
+            assert!(matches!(proc.event()?, Event::Async));
+            proc.async_process().await?;
+            assert_eq!(proc.inner.finish_calls, 1);
+            assert!(matches!(proc.event()?, Event::Finished));
+            assert!(upstream_out.is_finished());
+        }
+
+        // Case B: empty input still runs async on_finish and finishes cleanly.
+        {
+            let upstream_out = OutputPort::create();
+            let input = InputPort::create();
+            unsafe { connect(&input, &upstream_out) };
+            let output = OutputPort::create();
+            let downstream_in = InputPort::create();
+            unsafe { connect(&downstream_in, &output) };
+            downstream_in.set_need_data();
+
+            let mut proc = AsyncAccumulatingTransformer {
+                inner: SyncAccumTransform {
+                    sync_calls: 0,
+                    async_transform_calls: 0,
+                    accumulated_rows: 0,
+                    finish_calls: 0,
+                    fail_on_sync: false,
+                    emit_every_block: false,
+                },
+                input,
+                output,
+                called_on_start: true,
+                called_on_finish: false,
+                input_data: None,
+                output_data: None,
+            };
+
+            upstream_out.finish();
+            assert!(matches!(proc.event()?, Event::Async));
+            proc.async_process().await?;
+            assert_eq!(proc.inner.finish_calls, 1);
+            assert!(matches!(proc.event()?, Event::NeedConsume));
+            assert_eq!(downstream_in.pull_data().unwrap()?.num_rows(), 0);
+            downstream_in.set_need_data();
+            assert!(matches!(proc.event()?, Event::Finished));
+        }
 
         Ok(())
     }

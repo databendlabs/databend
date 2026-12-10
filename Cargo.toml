@@ -661,7 +661,7 @@ databend-meta = { git = "https://github.com/databendlabs/databend-meta.git", tag
 databend-meta-client = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v260205.13.7" }
 databend-meta-test-harness = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v260629.12.0" }
 # Use the streaming VARIANT writer until it is available on crates.io.
-jsonb = { git = "https://github.com/b41sh/jsonb.git", rev = "d0356d4a4a63fb33091d52547ed441e03c1cd93d" }
+jsonb = { git = "https://github.com/databendlabs/jsonb.git", rev = "cafa03d62851fbf25cac3c573a2abe994718c6e9" }
 map-api = { git = "https://github.com/databendlabs/map-api", tag = "v0.5.0" }
 # dev: v0.2.0 plus the reqwest rustls fix (datafuse-extras/paimon-rust#1).
 paimon = { git = "https://github.com/datafuse-extras/paimon-rust", branch = "dev" }
