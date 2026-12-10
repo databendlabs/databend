@@ -79,7 +79,6 @@ pub(super) struct AggregationContext {
     pub(super) stream_ctx: Option<StreamContext>,
     pub(super) prefetch_budget: ByteBudget,
     pub(super) upload_budget: ByteBudget,
-    pub(super) concurrent_upload: bool,
 }
 
 type UpdateOffset = HashSet<usize>;
@@ -174,7 +173,6 @@ impl MatchedAggregatorConfig {
                 stream_ctx,
                 prefetch_budget,
                 upload_budget,
-                concurrent_upload: mio > 1,
             }),
         })
     }
@@ -495,7 +493,6 @@ impl AggregationContext {
             origin_num_rows,
             (logical_updated_rows, logical_deleted_rows),
             upload_permit,
-            self.concurrent_upload,
         );
         Ok(MatchedBlockUploadTask::Upload(
             Box::new(payload),
