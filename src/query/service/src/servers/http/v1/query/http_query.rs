@@ -1180,20 +1180,21 @@ impl HttpQuery {
         let now = Instant::now();
         let expire_state = self.client_state.lock();
         match *expire_state {
-            ClientState::LastAccess { readers, .. } if readers > 0 => {
-                // Checked again once the readers may have finished.
-                TimeoutResult::Sleep(Duration::from_secs(self.result_timeout_secs.max(1)))
-            }
             ClientState::LastAccess {
                 ts,
+                readers,
                 awaiting_first_read,
                 ..
             } => {
                 let mut expire_at = ts + Duration::from_secs(self.result_timeout_secs);
-                if awaiting_first_read {
+                if readers > 0 || awaiting_first_read {
                     expire_at += Duration::from_secs(self.pagination.wait_time_secs as u64);
                 }
-                if now >= expire_at {
+                if readers > 0 {
+                    // Never expires under a reader; checked again when one may be done.
+                    let retry = Duration::from_secs(self.result_timeout_secs.max(1));
+                    TimeoutResult::Sleep(expire_at.checked_duration_since(now).unwrap_or(retry))
+                } else if now >= expire_at {
                     TimeoutResult::TimedOut
                 } else {
                     TimeoutResult::Sleep(expire_at - now)
