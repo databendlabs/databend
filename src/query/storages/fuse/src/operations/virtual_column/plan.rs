@@ -330,12 +330,12 @@ impl SampleBudget {
 
 /// Bytes a sample of `bm` holds: the compressed chunks of its VARIANT sources,
 /// plus their decoded size from column statistics (the whole block's when
-/// missing). A source the block predates is decoded as its default repeated for
-/// every row, so it costs `default_row_bytes` per row.
+/// missing). A source the block predates stays a `BlockEntry::Const` scalar
+/// without expanding per row, so it costs `default_scalar_bytes` once.
 fn estimated_sample_bytes(
     bm: &BlockMeta,
     source_column_ids: &[ColumnId],
-    default_row_bytes: &[usize],
+    default_scalar_bytes: &[usize],
 ) -> usize {
     let compressed: u64 = source_column_ids
         .iter()
@@ -350,9 +350,9 @@ fn estimated_sample_bytes(
     let decoded = if decoded > 0 { decoded } else { bm.block_size };
     let defaults: u64 = source_column_ids
         .iter()
-        .zip(default_row_bytes)
+        .zip(default_scalar_bytes)
         .filter(|(id, _)| !bm.col_metas.contains_key(id))
-        .map(|(_, bytes)| *bytes as u64 * bm.row_count)
+        .map(|(_, bytes)| *bytes as u64)
         .sum();
     (compressed + decoded + defaults) as usize
 }
@@ -1022,13 +1022,13 @@ async fn sample_legacy_segment_layout(
     source_column_ids: &[ColumnId],
 ) -> Result<()> {
     // The reader's defaults follow the projection, i.e. `source_column_ids`.
-    let default_row_bytes: Vec<usize> = reader
+    let default_scalar_bytes: Vec<usize> = reader
         .default_vals
         .iter()
         .map(|v| v.as_ref().memory_size())
         .collect();
     let sample_bytes =
-        |bm: &Arc<BlockMeta>| estimated_sample_bytes(bm, source_column_ids, &default_row_bytes);
+        |bm: &Arc<BlockMeta>| estimated_sample_bytes(bm, source_column_ids, &default_scalar_bytes);
     let sample_indices =
         equidistant_sample_indices(untracked_blocks.len(), LEGACY_LAYOUT_SAMPLE_BLOCKS);
     let sample_targets: Vec<Arc<BlockMeta>> = sample_indices
@@ -1904,8 +1904,8 @@ mod tests {
         let mut bm = test_block_meta(None);
         bm.block_size = 1000;
         bm.row_count = 10;
-        // A source the block predates decodes as its default for every row.
-        assert_eq!(estimated_sample_bytes(&bm, &[3], &[4096]), 1000 + 4096 * 10);
+        // A source the block predates stays a const scalar (not expanded per row).
+        assert_eq!(estimated_sample_bytes(&bm, &[3], &[4096]), 1000 + 4096);
         let stats = |in_memory_size| {
             ColumnStatistics::new(
                 databend_common_expression::Scalar::Null,
@@ -1929,10 +1929,10 @@ mod tests {
             estimated_sample_bytes(&bm, &[3, 4], &[4096, 4096]),
             150 + 450
         );
-        // Source 6 was added after the block was written.
+        // Source 6 was added after the block was written and stays a scalar.
         assert_eq!(
             estimated_sample_bytes(&bm, &[3, 6], &[4096, 2048]),
-            120 + 400 + 2048 * 10
+            120 + 400 + 2048
         );
     }
 
