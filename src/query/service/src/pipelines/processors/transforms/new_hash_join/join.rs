@@ -16,6 +16,9 @@ use databend_common_base::base::ProgressValues;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_pipeline::core::check_interrupt;
+
+use super::performance::BatchRowLimit;
 
 pub trait JoinStream: Send + Sync {
     fn next(&mut self) -> Result<Option<DataBlock>>;
@@ -51,11 +54,95 @@ impl JoinStream for EmptyJoinStream {
     }
 }
 
-pub struct OneBlockJoinStream(pub Option<DataBlock>);
+pub struct SlicedBlockJoinStream {
+    block: Option<DataBlock>,
+    offset: usize,
+    batch_limit: BatchRowLimit,
+}
 
-impl JoinStream for OneBlockJoinStream {
+impl SlicedBlockJoinStream {
+    pub fn create(block: DataBlock, batch_limit: BatchRowLimit) -> Box<dyn JoinStream> {
+        Box::new(Self {
+            block: Some(block),
+            offset: 0,
+            batch_limit,
+        })
+    }
+}
+
+impl JoinStream for SlicedBlockJoinStream {
     fn next(&mut self) -> Result<Option<DataBlock>> {
-        Ok(self.0.take())
+        let Some(block) = self.block.as_ref() else {
+            return Ok(None);
+        };
+        check_interrupt()?;
+        let step = self.batch_limit.max_rows();
+        if self.offset == 0 && block.num_rows() <= step {
+            let out = self.block.take().unwrap();
+            return Ok((!out.is_empty()).then_some(out));
+        }
+        if self.offset >= block.num_rows() {
+            self.block = None;
+            return Ok(None);
+        }
+        let end = (self.offset + step).min(block.num_rows());
+        let out = DataBlock::take_with_optimize_size(block, &(self.offset as u32..end as u32))?;
+        self.offset = end;
+        if self.offset >= block.num_rows() {
+            self.block = None;
+        }
+        self.batch_limit.observe(&out);
+        Ok(Some(out))
+    }
+}
+
+pub struct SelectedProbeEmitter {
+    block: Option<DataBlock>,
+    selected: Vec<u32>,
+    offset: usize,
+    batch_limit: BatchRowLimit,
+}
+
+impl SelectedProbeEmitter {
+    pub fn new(batch_limit: BatchRowLimit) -> Self {
+        Self {
+            block: None,
+            selected: Vec::new(),
+            offset: 0,
+            batch_limit,
+        }
+    }
+
+    pub fn init(&mut self, block: DataBlock, flags: Vec<bool>) {
+        self.selected = flags
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, keep)| keep.then_some(i as u32))
+            .collect();
+        self.offset = 0;
+        self.block = (!self.selected.is_empty()).then_some(block);
+    }
+
+    pub fn next_batch(&mut self) -> Result<Option<DataBlock>> {
+        let Some(block) = self.block.as_ref() else {
+            return Ok(None);
+        };
+        check_interrupt()?;
+        let step = self.batch_limit.max_rows();
+        if self.offset == 0
+            && self.selected.len() == block.num_rows()
+            && self.selected.len() <= step
+        {
+            return Ok(self.block.take());
+        }
+        let end = (self.offset + step).min(self.selected.len());
+        let out = DataBlock::take_with_optimize_size(block, &self.selected[self.offset..end])?;
+        self.offset = end;
+        if self.offset >= self.selected.len() {
+            self.block = None;
+        }
+        self.batch_limit.observe(&out);
+        Ok(Some(out))
     }
 }
 
