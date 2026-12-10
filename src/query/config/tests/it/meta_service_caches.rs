@@ -13,8 +13,15 @@
 // limitations under the License.
 
 use clap::Parser;
+use databend_common_config::CacheConfig;
 use databend_common_config::Config;
 use databend_common_config::MetaServiceCache;
+
+const DEFAULT: [MetaServiceCache; 3] = [
+    MetaServiceCache::User,
+    MetaServiceCache::Setting,
+    MetaServiceCache::ClusterNode,
+];
 
 #[derive(Parser)]
 struct Args {
@@ -43,7 +50,31 @@ fn test_meta_service_caches_from_flag() {
     assert!(Args::try_parse_from(unknown).is_err());
 
     let default = Args::try_parse_from(["databend-query"]).unwrap().config;
-    assert!(default.cache.meta_service_caches.is_empty());
+    assert_eq!(default.cache.meta_service_caches, DEFAULT);
+}
+
+/// `user`, `setting` and `cluster_node` are on by default, from the flags, a config file without
+/// the key, and `CacheConfig::default`; an empty list in a config file turns them all off.
+#[test]
+fn test_meta_service_caches_default() {
+    assert_eq!(CacheConfig::default().meta_service_caches, DEFAULT);
+
+    let config: Config = toml::from_str("[cache]\n").unwrap();
+    assert_eq!(config.cache.meta_service_caches, DEFAULT);
+    assert!(
+        !config
+            .cache
+            .is_meta_service_cache_enabled(MetaServiceCache::Ownership)
+    );
+
+    let config: Config = toml::from_str("[cache]\nmeta_service_caches = []\n").unwrap();
+    assert!(config.cache.meta_service_caches.is_empty());
+
+    let config = temp_env::with_var_unset("CACHE_META_SERVICE_CACHES", || {
+        Config::load_with_config_file("")
+    })
+    .unwrap();
+    assert_eq!(config.cache.meta_service_caches, DEFAULT);
 }
 
 /// A config file lists the names in a TOML array, and fails to load with any other name.
@@ -82,7 +113,8 @@ fn test_meta_service_caches_ownership() {
     assert!(cache.is_meta_service_cache_enabled(MetaServiceCache::Ownership));
 
     let deprecated: Config =
-        toml::from_str("[cache]\nmeta_service_ownership_cache = true\n").unwrap();
+        toml::from_str("[cache]\nmeta_service_ownership_cache = true\nmeta_service_caches = []\n")
+            .unwrap();
     let cache = deprecated.cache;
     assert!(cache.meta_service_caches.is_empty());
     assert!(cache.is_meta_service_cache_enabled(MetaServiceCache::Ownership));

@@ -3168,19 +3168,22 @@ pub struct CacheConfig {
 
     /// The meta-service data that this node watches, to read it from a local copy: names of
     /// [`MetaServiceCache`], such as `["user", "setting"]` in a config file or
-    /// `--cache-meta-service-caches user,setting`. Empty by default.
+    /// `--cache-meta-service-caches user,setting`. Defaults to `["user", "setting",
+    /// "cluster_node"]`, the data that every login, new session and cluster discovery reads; set
+    /// it to `[]` in a config file to read them all from meta-service.
     ///
     /// A watched copy may lag a change by the watch delay, a change made through this node
     /// included. Only the meta-service leader serves the watches: a copy can miss changes for up
-    /// to 5 s after the leader steps down. A leader cut off from the other meta nodes still leads
-    /// in its own view, and its copies stay stale with no time limit, until the cut heals
-    /// (databend-meta#193). What a stale copy can keep from taking effect is listed with each
-    /// [`MetaServiceCache`].
+    /// to 5 s after the leader steps down. A leader cut off from the other meta nodes ends its
+    /// watches once its quorum lease expires (databend-meta#193, fixed in v260629.8.0); with an
+    /// older meta-service its copies stay stale until the cut heals. What a stale copy can keep
+    /// from taking effect is listed with each [`MetaServiceCache`].
     #[clap(
         long = "cache-meta-service-caches",
         value_name = "VALUE",
         value_enum,
-        value_delimiter = ','
+        value_delimiter = ',',
+        default_values_t = default_meta_service_caches()
     )]
     pub meta_service_caches: Vec<MetaServiceCache>,
 
@@ -3615,7 +3618,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             meta_service_ownership_cache: false,
-            meta_service_caches: vec![],
+            meta_service_caches: default_meta_service_caches(),
             enable_table_meta_cache: true,
             table_meta_snapshot_count: 256,
             table_meta_segment_bytes: 1073741824,
@@ -3668,6 +3671,15 @@ impl Default for CacheConfig {
             table_meta_segment_count: None,
         }
     }
+}
+
+/// The default of `cache.meta_service_caches`: the meta-service data that every query reads.
+fn default_meta_service_caches() -> Vec<MetaServiceCache> {
+    vec![
+        MetaServiceCache::User,
+        MetaServiceCache::Setting,
+        MetaServiceCache::ClusterNode,
+    ]
 }
 
 impl CacheConfig {

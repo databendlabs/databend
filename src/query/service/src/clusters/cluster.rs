@@ -339,7 +339,7 @@ impl ClusterDiscovery {
             if common.cluster_id.is_empty() {
                 // A system-managed node: the warehouse management assigns its cluster at runtime
                 // and can move it, so there is no fixed cluster to watch.
-                warn!(
+                info!(
                     "cluster_node in cache.meta_service_caches needs a configured cluster_id: this node reads its cluster from meta-service"
                 );
             } else {
