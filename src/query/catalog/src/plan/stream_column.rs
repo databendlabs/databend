@@ -31,13 +31,16 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::Value;
 use databend_common_expression::types::AnyType;
+use databend_common_expression::types::ArgType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataType;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::ReturnType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::decimal::DecimalScalar;
 use databend_storages_common_table_meta::meta::try_extract_uuid_str_from_path;
+use roaring::RoaringTreemap;
 use uuid::Uuid;
 
 use crate::plan::PartInfo;
@@ -93,6 +96,10 @@ impl StreamTablePart {
 pub struct StreamColumnMeta {
     pub block_id: i128,
     pub inner: Option<BlockMetaInfoPtr>,
+    /// The offsets in the block of the rows of the data block, when filters dropped rows of
+    /// the block. `None` when the data block holds every row of the block, in order.
+    #[serde(default)]
+    pub offsets: Option<RoaringTreemap>,
 }
 
 #[typetag::serde(name = "stream_column_meta")]
@@ -124,6 +131,20 @@ impl StreamColumnMeta {
 pub fn build_origin_block_row_num(num_rows: usize) -> BlockEntry {
     let row_ids = (0..num_rows as u64).collect();
     UInt64Type::from_data(row_ids).wrap_nullable(None).into()
+}
+
+/// `_origin_block_row_num` of the `num_rows` rows at `offsets` in a block: the rows are numbered
+/// by their offsets in the block, not by their positions among the rows that filters left.
+fn build_origin_block_row_num_at(offsets: &RoaringTreemap, num_rows: usize) -> Result<BlockEntry> {
+    if offsets.len() != num_rows as u64 {
+        return Err(ErrorCode::Internal(format!(
+            "stream column meta has {} row offsets for a block of {} rows",
+            offsets.len(),
+            num_rows
+        )));
+    }
+    let column = UInt64Type::column_from_iter(offsets.iter(), &[]);
+    Ok(UInt64Type::upcast_column(column).wrap_nullable(None).into())
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -186,18 +207,25 @@ impl StreamColumn {
         }
     }
 
-    pub fn generate_column_values(&self, meta: &StreamColumnMeta, num_rows: usize) -> BlockEntry {
+    pub fn generate_column_values(
+        &self,
+        meta: &StreamColumnMeta,
+        num_rows: usize,
+    ) -> Result<BlockEntry> {
         match &self.column_type {
             StreamColumnType::OriginVersion => unreachable!(),
             StreamColumnType::OriginBlockId => {
-                BlockEntry::new(meta.build_origin_block_id(), || {
+                Ok(BlockEntry::new(meta.build_origin_block_id(), || {
                     (
                         DataType::Nullable(Box::new(DataType::Decimal(DecimalSize::default_128()))),
                         num_rows,
                     )
-                })
+                }))
             }
-            StreamColumnType::OriginRowNum => build_origin_block_row_num(num_rows),
+            StreamColumnType::OriginRowNum => match &meta.offsets {
+                Some(offsets) => build_origin_block_row_num_at(offsets, num_rows),
+                None => Ok(build_origin_block_row_num(num_rows)),
+            },
         }
     }
 }
@@ -214,5 +242,9 @@ pub fn gen_mutation_stream_meta(
     path: &str,
 ) -> Result<StreamColumnMeta> {
     let block_id = block_id_from_location(path)?;
-    Ok(StreamColumnMeta { block_id, inner })
+    Ok(StreamColumnMeta {
+        block_id,
+        inner,
+        offsets: None,
+    })
 }
