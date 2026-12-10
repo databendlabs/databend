@@ -979,7 +979,13 @@ async fn recover_submitted_query(
     }
 
     let response = if attempt.0.is_some() {
-        query.recover_initial_response().await
+        // Reading page 0 again may wait for data as long as a page request,
+        // and is kept from expiring the same way.
+        query.update_expire_time(true, false).await;
+        let response = query.recover_initial_response().await;
+        let drained = response.as_ref().is_ok_and(|resp| resp.is_data_drained());
+        query.update_expire_time(false, drained).await;
+        response
     } else {
         query.get_response_page(0).await
     };

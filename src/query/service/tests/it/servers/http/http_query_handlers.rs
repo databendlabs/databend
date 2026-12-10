@@ -3623,6 +3623,45 @@ async fn test_query_attempt_recovers_failed_arrow_submission() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_query_attempt_recovery_keeps_query_alive() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let request = |attempt: &str| -> anyhow::Result<TestHttpQueryRequest> {
+        let mut request = TestHttpQueryRequest::new(serde_json::json!({
+            "sql": "SELECT sleep(5)",
+            "pagination": {"wait_time_secs": 3},
+            "session": {"settings": {"http_handler_result_timeout_secs": "1"}},
+        }));
+        request
+            .headers
+            .insert(HEADER_QUERY_ID, "attempt-keeps-query-alive".parse()?);
+        request
+            .headers
+            .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
+        Ok(request)
+    };
+
+    // No row after 3 seconds: the query expires 1 second after this response.
+    let response = request("0")?
+        .do_request_raw(Method::POST, "/v1/query")
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let first: TestQueryResponse = response.into_body().into_json().await?;
+    assert!(first.data.is_empty(), "{first:?}");
+
+    // A retry in time waits for page 0 past that deadline, as a page request
+    // would, and gets the row without starting the query again.
+    let response = request("1")?
+        .do_request_raw(Method::POST, "/v1/query")
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let recovered: TestQueryResponse = response.into_body().into_json().await?;
+    assert_eq!(recovered.id, first.id);
+    assert!(recovered.error.is_none(), "{recovered:?}");
+    assert_eq!(recovered.data.len(), 1, "{recovered:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_query_retry_waits_for_initial_page() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
     let query_id = "retry-during-initial-page";
