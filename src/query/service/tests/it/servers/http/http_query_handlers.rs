@@ -3661,6 +3661,84 @@ async fn test_query_attempt_recovery_keeps_query_alive() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn slow_attempt_request(
+    query_id: &str,
+    sql: &str,
+    wait_time_secs: u64,
+    attempt: &str,
+) -> anyhow::Result<TestHttpQueryRequest> {
+    let mut request = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": sql,
+        "pagination": {"wait_time_secs": wait_time_secs},
+        "session": {"settings": {"http_handler_result_timeout_secs": "1"}},
+    }));
+    request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
+    request
+        .headers
+        .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
+    Ok(request)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_query_attempt_overlapping_recovery_keeps_query_alive() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let id = "attempt-overlap-keeps-query-alive";
+    let (first, retry) = (
+        slow_attempt_request(id, "SELECT sleep(5)", 3, "0")?,
+        slow_attempt_request(id, "SELECT sleep(5)", 3, "1")?,
+    );
+    // The retry waits behind the first request, then reads page 0 for 3
+    // seconds itself. The first one returning empty at 3 seconds must not
+    // let the query expire at 4, before the row at 5.
+    let (first, retry) = tokio::join!(first.do_request_raw(Method::POST, "/v1/query"), async {
+        sleep(Duration::from_secs(1)).await;
+        retry.do_request_raw(Method::POST, "/v1/query").await
+    },);
+    let (first, retry) = (first?, retry?);
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(retry.status(), StatusCode::OK);
+    let first: TestQueryResponse = first.into_body().into_json().await?;
+    let retry: TestQueryResponse = retry.into_body().into_json().await?;
+    assert!(first.data.is_empty(), "{first:?}");
+    assert_eq!(retry.id, first.id);
+    assert!(retry.error.is_none(), "{retry:?}");
+    assert_eq!(retry.data.len(), 1, "{retry:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_query_attempt_cancelled_recovery_lets_query_expire() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let id = "attempt-cancelled-recovery-expires";
+    let response = slow_attempt_request(id, "SELECT sleep(4)", 1, "0")?
+        .do_request_raw(Method::POST, "/v1/query")
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let first: TestQueryResponse = response.into_body().into_json().await?;
+    assert!(first.data.is_empty(), "{first:?}");
+
+    // A retry the client gives up on still ends its read.
+    let retry = slow_attempt_request(id, "SELECT sleep(4)", 1, "1")?;
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(300),
+        retry.do_request_raw(Method::POST, "/v1/query"),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the retry should still be waiting");
+
+    // Idle for longer than the 1 second timeout while the query still runs.
+    sleep(Duration::from_millis(1700)).await;
+    let response = slow_attempt_request(id, "SELECT sleep(4)", 1, "0")?
+        .do_request_raw(Method::GET, first.next_uri.as_ref().unwrap())
+        .await?;
+    assert_ne!(
+        response.status(),
+        StatusCode::OK,
+        "the query did not expire"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn test_query_retry_waits_for_initial_page() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;

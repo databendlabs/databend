@@ -648,7 +648,7 @@ async fn query_page_handler(
                 );
                 Err(query_id_closed(&query_id, st.reason))
             } else {
-                query.update_expire_time(true, false).await;
+                let reader = query.begin_read();
                 let resp = query.get_response_page(page_no).await.map_err(|err| {
                     info!(
                         "/query/{}/page/{} - get response page error (reason: {})",
@@ -668,9 +668,7 @@ async fn query_page_handler(
                     .map_err(HttpErrorCode::bad_request)?,
                     arrow_features: resp.state.arrow_features.clone(),
                 };
-                query
-                    .update_expire_time(false, resp.is_data_drained())
-                    .await;
+                reader.finish(resp.is_data_drained());
                 Ok(QueryResponse::from_internal(
                     query_id, resp, false, encoding,
                 ))
@@ -859,11 +857,12 @@ pub(crate) async fn query_handler(
                     }
                 };
                 let (query, page_manager) = query;
+                let reader = query.begin_read();
                 let resp = get_initial_query_response(ctx, &query, page_manager, &sql).await?;
                 if is_outcome_unknown(&resp) {
                     // Refused by `check_replay_safe_plan` after the syntax check passed.
                     // Retained, so later retries are refused too, but expires as a finished query.
-                    query.update_expire_time(false, true).await;
+                    reader.finish(true);
                     return Ok(submission_outcome_unknown(
                         ctx,
                         attempt,
@@ -883,9 +882,7 @@ pub(crate) async fn query_handler(
                     "Initial response for query_id={}, state={:?}, rows={}, next_page={:?}",
                     query.id, resp.state.state, rows, next_page
                 );
-                query
-                    .update_expire_time(false, resp.is_data_drained())
-                    .await;
+                reader.finish(resp.is_data_drained());
                 Ok(QueryResponse::from_internal(
                     query.id.to_string(),
                     resp,
@@ -981,10 +978,9 @@ async fn recover_submitted_query(
     let response = if attempt.0.is_some() {
         // Reading page 0 again may wait for data as long as a page request,
         // and is kept from expiring the same way.
-        query.update_expire_time(true, false).await;
+        let reader = query.begin_read();
         let response = query.recover_initial_response().await;
-        let drained = response.as_ref().is_ok_and(|resp| resp.is_data_drained());
-        query.update_expire_time(false, drained).await;
+        reader.finish(response.as_ref().is_ok_and(|resp| resp.is_data_drained()));
         response
     } else {
         query.get_response_page(0).await

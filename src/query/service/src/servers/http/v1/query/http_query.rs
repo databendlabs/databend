@@ -617,11 +617,37 @@ impl HttpQueryResponseInternal {
     }
 }
 
+/// See [`HttpQuery::begin_read`]. Dropping it, as when the request is
+/// cancelled, ends the read without marking the query drained.
+pub struct PageReader {
+    query: Option<Arc<HttpQuery>>,
+}
+
+impl PageReader {
+    pub fn finish(mut self, drained: bool) {
+        if let Some(query) = self.query.take() {
+            query.end_read(drained);
+        }
+    }
+}
+
+impl Drop for PageReader {
+    fn drop(&mut self) {
+        if let Some(query) = self.query.take() {
+            query.end_read(false);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ClientState {
     LastAccess {
         ts: Instant,
-        is_polling: bool,
+        /// Requests reading a page now. The query does not expire while any
+        /// reads, so one finishing cannot expire it under another.
+        readers: usize,
+        /// Before the first read, allow the submission its page wait as well.
+        awaiting_first_read: bool,
         // if is_drained (exec should be stopped):
         // 1. no longer update ts.
         // 2. heartbeat_handler should notify client that no need for heartbeat anymore.
@@ -785,7 +811,8 @@ impl HttpQuery {
             client_state: Arc::new(Mutex::new(ClientState::LastAccess {
                 ts: Instant::now(),
                 is_drained: false,
-                is_polling: true,
+                readers: 0,
+                awaiting_first_read: true,
             })),
             temp_tbl_mgr: session.temp_tbl_mgr(),
             query_mem_stat: ctx.get_query_memory_tracking(),
@@ -1083,17 +1110,42 @@ impl HttpQuery {
         self.page_manager.lock().await.close().await;
     }
 
-    #[async_backtrace::framed]
-    pub async fn update_expire_time(&self, is_polling: bool, drained: bool) {
-        let now = Instant::now();
+    /// Keep the query from expiring until the returned reader is finished or
+    /// dropped. A drained query is not extended.
+    pub fn begin_read(self: &Arc<Self>) -> PageReader {
         let mut t = self.client_state.lock();
-        if let ClientState::LastAccess { is_drained, .. } = *t {
-            if !is_drained {
-                *t = ClientState::LastAccess {
-                    is_drained: drained,
-                    is_polling,
-                    ts: now,
-                }
+        let counted = match &mut *t {
+            ClientState::LastAccess {
+                ts,
+                readers,
+                is_drained: false,
+                ..
+            } => {
+                *readers += 1;
+                *ts = Instant::now();
+                true
+            }
+            _ => false,
+        };
+        PageReader {
+            query: counted.then(|| self.clone()),
+        }
+    }
+
+    fn end_read(&self, drained: bool) {
+        let mut t = self.client_state.lock();
+        if let ClientState::LastAccess {
+            ts,
+            readers,
+            awaiting_first_read,
+            is_drained,
+        } = &mut *t
+        {
+            *readers = readers.saturating_sub(1);
+            *awaiting_first_read = false;
+            if !*is_drained {
+                *ts = Instant::now();
+                *is_drained = drained;
             }
         }
     }
@@ -1128,9 +1180,17 @@ impl HttpQuery {
         let now = Instant::now();
         let expire_state = self.client_state.lock();
         match *expire_state {
-            ClientState::LastAccess { ts, is_polling, .. } => {
+            ClientState::LastAccess { readers, .. } if readers > 0 => {
+                // Checked again once the readers may have finished.
+                TimeoutResult::Sleep(Duration::from_secs(self.result_timeout_secs.max(1)))
+            }
+            ClientState::LastAccess {
+                ts,
+                awaiting_first_read,
+                ..
+            } => {
                 let mut expire_at = ts + Duration::from_secs(self.result_timeout_secs);
-                if is_polling {
+                if awaiting_first_read {
                     expire_at += Duration::from_secs(self.pagination.wait_time_secs as u64);
                 }
                 if now >= expire_at {
