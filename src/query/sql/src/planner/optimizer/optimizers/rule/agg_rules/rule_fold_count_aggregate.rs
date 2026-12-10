@@ -219,13 +219,14 @@ fn fold_sum(
     };
     let count = table_card.checked_sub(null_count)?;
 
-    let arg_type = col.column.data_type.remove_nullable();
-    let sum_type = sum_statistics_type(&arg_type)?;
-    if sum.as_ref().infer_data_type() != sum_type {
-        return None;
-    }
+    // The constant must have exactly the type SUM returns, only without Nullable:
+    // the cast below adds Nullable, and would convert a sum of another type, e.g.
+    // one kept before the type of the column changed.
     let return_type = agg_func.return_type.as_ref();
-    if return_type.remove_nullable() != sum_type {
+    let sum_type = return_type.remove_nullable();
+    if sum_statistics_type(&col.column.data_type)? != sum_type
+        || sum.as_ref().infer_data_type() != sum_type
+    {
         return None;
     }
     // SUM returns NULL without a non-NULL value.

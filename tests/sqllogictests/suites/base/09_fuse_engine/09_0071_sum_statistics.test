@@ -206,7 +206,8 @@ SELECT sum(c), avg(c), sum(d) FROM t_add
 ----
 27 5.4 1.50
 
-# A metadata-only widening of a Decimal keeps the type of its sum.
+# The folded sum has the type SUM returns, also after the type of the column
+# changed. A metadata-only widening of a Decimal keeps the type of the sum.
 statement ok
 ALTER TABLE t_add MODIFY COLUMN d DECIMAL(15, 2) NULL
 
@@ -228,6 +229,121 @@ SELECT sum(c), avg(c) FROM t_add
 ----
 27 5.4
 
+statement ok
+CREATE TABLE t_type (u TINYINT UNSIGNED, d DECIMAL(10, 2), w DECIMAL(20, 2))
+
+statement ok
+INSERT INTO t_type VALUES (200, 1.25, 1.25), (100, 2.50, 2.50)
+
+query TTT
+SELECT typeof(sum(u)), typeof(sum(d)), typeof(sum(w)) FROM t_type
+----
+BIGINT UNSIGNED NULL DECIMAL(18, 2) NULL DECIMAL(38, 2) NULL
+
+# Signed: the sum of the rows written as unsigned is rewritten with the data.
+statement ok
+ALTER TABLE t_type MODIFY COLUMN u SMALLINT
+
+statement ok
+INSERT INTO t_type VALUES (-400, 0.00, 0.00)
+
+# Decimal64 to Decimal128 rewrites the data and its sum.
+statement ok
+ALTER TABLE t_type MODIFY COLUMN d DECIMAL(20, 2)
+
+# Within Decimal128 the widening is metadata-only.
+statement ok
+ALTER TABLE t_type MODIFY COLUMN w DECIMAL(30, 2)
+
+query T
+EXPLAIN SELECT sum(u), sum(d), sum(w) FROM t_type
+----
+<slt:ignore>DummyTableScan
+
+query ITRTRT
+SELECT sum(u), typeof(sum(u)), sum(d), typeof(sum(d)), sum(w), typeof(sum(w)) FROM t_type
+----
+-100 BIGINT NULL 3.75 DECIMAL(38, 2) NULL 3.75 DECIMAL(38, 2) NULL
+
+query IRR
+SELECT sum(u), sum(d), sum(w) FROM t_type WHERE u <> 1
+----
+-100 3.75 3.75
+
+# AVG is folded from the sum and the count of non-NULL values.
+statement ok
+CREATE TABLE t_avg (
+  i INT NULL,
+  u BIGINT UNSIGNED,
+  d DECIMAL(9, 1) NULL,
+  w DECIMAL(40, 5) NULL,
+  s STRING
+)
+
+statement ok
+INSERT INTO t_avg VALUES (1, 10, 0.1, -1.00001, 'a'), (NULL, 20, NULL, NULL, 'b')
+
+statement ok
+INSERT INTO t_avg VALUES (4, 30, 0.4, 3.00003, 'c'), (-2, 41, 0.2, NULL, 'd')
+
+query T
+EXPLAIN SELECT avg(i), avg(u), avg(d), avg(w) FROM t_avg
+----
+<slt:ignore>DummyTableScan
+
+# i: 3 / 3, u: 101 / 4, d: 0.7 / 3, w: 2.00002 / 2
+query RRRR
+SELECT avg(i), avg(u), avg(d), avg(w) FROM t_avg
+----
+1.0 25.25 0.2333333 1.00001000000
+
+query RRRR
+SELECT avg(i), avg(u), avg(d), avg(w) FROM t_avg WHERE s <> 'zzz'
+----
+1.0 25.25 0.2333333 1.00001000000
+
+query TTTT
+SELECT typeof(avg(i)), typeof(avg(u)), typeof(avg(d)), typeof(avg(w)) FROM t_avg
+----
+DOUBLE NULL DOUBLE NULL DECIMAL(24, 7) NULL DECIMAL(76, 11) NULL
+
+# Neither DISTINCT nor a filter can use the sum.
+query T
+EXPLAIN SELECT avg(DISTINCT u) FROM t_avg
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query T
+EXPLAIN SELECT avg(u) FROM t_avg WHERE i > 0
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query R
+SELECT avg(u) FROM t_avg WHERE i > 0
+----
+20.0
+
+statement ok
+DELETE FROM t_avg WHERE i IS NOT NULL
+
+query T
+EXPLAIN SELECT avg(i), avg(u), avg(d) FROM t_avg
+----
+<slt:ignore>DummyTableScan
+
+query RRR
+SELECT avg(i), avg(u), avg(d) FROM t_avg
+----
+NULL 20.0 NULL
+
+statement ok
+TRUNCATE TABLE t_avg
+
+query RR
+SELECT avg(i), avg(d) FROM t_avg
+----
+NULL NULL
+
 # A sum that overflows the result type of SUM is unknown: the aggregate
 # function reads the table and fails as it would without statistics.
 statement ok
@@ -246,21 +362,58 @@ EXPLAIN SELECT sum(i) FROM t_overflow
 ----
 <slt:ignore>└── TableScan<slt:ignore>
 
+query T
+EXPLAIN SELECT avg(d) FROM t_overflow
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
 statement error Decimal overflow
 SELECT sum(d) FROM t_overflow
 
+statement error Decimal overflow
+SELECT avg(d) FROM t_overflow
+
+# Blocks with a sum merged with one without have no sum, also once their
+# segments are compacted.
 statement ok
-DELETE FROM t_overflow WHERE d = 1
+INSERT INTO t_overflow VALUES (-5, -5)
 
 query T
 EXPLAIN SELECT sum(d), sum(i) FROM t_overflow
 ----
+<slt:ignore>└── TableScan<slt:ignore>
+
+statement ok
+OPTIMIZE TABLE t_overflow COMPACT SEGMENT
+
+query II
+SELECT count(*), sum(block_count) FROM fuse_segment('db_09_0071', 't_overflow')
+----
+1 2
+
+query T
+EXPLAIN SELECT sum(d), sum(i) FROM t_overflow
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+# Rewritten without the row that overflowed, the block has a sum again.
+statement ok
+DELETE FROM t_overflow WHERE d = 1
+
+query T
+EXPLAIN SELECT sum(d), sum(i), avg(d) FROM t_overflow
+----
 <slt:ignore>DummyTableScan
 
-query RI
-SELECT sum(d), sum(i) FROM t_overflow
+query RIR
+SELECT sum(d), sum(i), avg(d) FROM t_overflow
 ----
-999999999999999999 9223372036854775807
+999999999999999994 9223372036854775802 499999999999999997.000000
+
+query RIR
+SELECT sum(d), sum(i), avg(d) FROM t_overflow WHERE i <> 0
+----
+999999999999999994 9223372036854775802 499999999999999997.000000
 
 statement ok
 drop database db_09_0071
