@@ -148,9 +148,6 @@ impl SortAndLimitPushDownOptimizer {
         }
 
         let sort = s_expr.plan.as_sort().unwrap();
-        if sort.window_partition.is_some() {
-            return Ok(s_expr.clone());
-        }
 
         let new_exchange = PExpr::create_unary(
             Arc::new(Exchange::MergeSort.into()),

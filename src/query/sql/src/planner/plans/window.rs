@@ -111,13 +111,13 @@ impl WindowGroup {
             .any(|item| item.scalar.depends_on_other_rows())
     }
 
-    fn partition_distribution(&self) -> Distribution {
+    fn required_distribution(&self, rel_expr: &RelExpr) -> Result<Distribution> {
         let Some(first) = self.windows.first() else {
-            return Distribution::Any;
+            return Ok(Distribution::Any);
         };
 
         if first.partition_by.is_empty() {
-            return Distribution::Serial;
+            return Ok(Distribution::Serial);
         }
 
         let partition_by = first
@@ -132,10 +132,15 @@ impl WindowGroup {
                 .map(|item| &item.scalar)
                 .eq(partition_by.iter())
         }) {
-            return Distribution::Serial;
+            return Ok(Distribution::Serial);
         }
 
-        Distribution::GlobalHash(partition_by)
+        let child_physical_prop = rel_expr.derive_physical_prop_child(0)?;
+        if child_physical_prop.distribution == Distribution::Serial {
+            return Ok(Distribution::Serial);
+        }
+
+        Ok(Distribution::GlobalHash(partition_by))
     }
 }
 
@@ -604,14 +609,9 @@ impl PhysicalOperator for WindowGroup {
         required: &RequiredProperty,
     ) -> Result<RequiredProperty> {
         let mut required = required.clone();
-        match self.partition_distribution() {
+        match self.required_distribution(rel_expr)? {
             Distribution::Any => {}
-            dist if matches!(dist, Distribution::GlobalHash(_))
-                && rel_expr.derive_physical_prop_child(0)?.distribution == Distribution::Serial =>
-            {
-                required.distribution = Distribution::Serial;
-            }
-            dist => required.distribution = dist,
+            distribution => required.distribution = distribution,
         }
         Ok(required)
     }
@@ -619,24 +619,15 @@ impl PhysicalOperator for WindowGroup {
     fn compute_required_prop_children(
         &self,
         _ctx: Arc<dyn TableContext>,
-        _rel_expr: &RelExpr,
+        rel_expr: &RelExpr,
         required: &RequiredProperty,
     ) -> Result<Vec<Vec<RequiredProperty>>> {
-        match self.partition_distribution() {
-            Distribution::Any => Ok(vec![vec![required.clone()]]),
-            Distribution::Serial => {
-                let mut serial = required.clone();
-                serial.distribution = Distribution::Serial;
-                Ok(vec![vec![serial]])
-            }
-            dist => {
-                let mut partitioned = required.clone();
-                partitioned.distribution = dist;
-                let mut serial = required.clone();
-                serial.distribution = Distribution::Serial;
-                Ok(vec![vec![partitioned], vec![serial]])
-            }
+        let mut required = required.clone();
+        match self.required_distribution(rel_expr)? {
+            Distribution::Any => {}
+            distribution => required.distribution = distribution,
         }
+        Ok(vec![vec![required]])
     }
 }
 

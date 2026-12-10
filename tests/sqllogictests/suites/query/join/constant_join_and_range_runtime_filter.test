@@ -189,7 +189,7 @@ SELECT COUNT(*), COUNT(DISTINCT CAST(NULL AS BIGINT)) FROM numbers(150);
 ----
 150 0
 
-# 6. Partitioned window deduplication via Cascades distributed planning.
+# 6. Partitioned window deduplication.
 query II
 SELECT COUNT(*), SUM(v)
 FROM (
@@ -201,7 +201,7 @@ WHERE rn = 1;
 ----
 25 7125
 
-# Partitioned window + LIMIT must not trigger global-sort stage lowering panic on serial window sort.
+# Partitioned window + LIMIT 10 sanity check.
 query I
 SELECT COUNT(*)
 FROM (

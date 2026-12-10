@@ -78,13 +78,9 @@ impl Rule for RuleEliminateConstantJoin {
         let has_conds = !join.equi_conditions.is_empty() || !join.non_equi_conditions.is_empty();
         let (allow_left, allow_right, apply_conds, wrap_nullable) = match join.join_type {
             JoinType::Cross | JoinType::Inner => (true, true, true, false),
-            JoinType::Left | JoinType::LeftSingle if join.single_to_inner.is_some() => {
-                (false, true, true, true)
-            }
+            JoinType::LeftSingle if join.single_to_inner.is_some() => (false, true, true, true),
             JoinType::Left | JoinType::LeftSingle if !has_conds => (false, true, false, true),
-            JoinType::Right | JoinType::RightSingle if join.single_to_inner.is_some() => {
-                (true, false, true, true)
-            }
+            JoinType::RightSingle if join.single_to_inner.is_some() => (true, false, true, true),
             JoinType::Right | JoinType::RightSingle if !has_conds => (true, false, false, true),
             _ => return Ok(()),
         };
