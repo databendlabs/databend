@@ -21,12 +21,12 @@ use std::hash::Hasher;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::Runtime;
-use databend_common_base::runtime::Thread;
 use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
@@ -327,8 +327,13 @@ impl SampleBudget {
 
 /// Bytes a sample of `bm` holds: the compressed chunks of its VARIANT sources,
 /// plus their decoded size from column statistics (the whole block's when
-/// missing).
-fn estimated_sample_bytes(bm: &BlockMeta, source_column_ids: &[ColumnId]) -> usize {
+/// missing). A source the block predates is decoded as its default repeated for
+/// every row, so it costs `default_row_bytes` per row.
+fn estimated_sample_bytes(
+    bm: &BlockMeta,
+    source_column_ids: &[ColumnId],
+    default_row_bytes: &[usize],
+) -> usize {
     let compressed: u64 = source_column_ids
         .iter()
         .filter_map(|id| bm.col_metas.get(id))
@@ -340,7 +345,13 @@ fn estimated_sample_bytes(bm: &BlockMeta, source_column_ids: &[ColumnId]) -> usi
         .map(|stats| stats.in_memory_size)
         .sum();
     let decoded = if decoded > 0 { decoded } else { bm.block_size };
-    (compressed + decoded) as usize
+    let defaults: u64 = source_column_ids
+        .iter()
+        .zip(default_row_bytes)
+        .filter(|(id, _)| !bm.col_metas.contains_key(id))
+        .map(|(_, bytes)| *bytes as u64 * bm.row_count)
+        .sum();
+    (compressed + decoded + defaults) as usize
 }
 
 /// Blocks a segment contributes, decided from its metadata alone so nothing is
@@ -550,33 +561,20 @@ async fn catch_unwind<T>(fut: impl Future<Output = Result<T>>, context: &'static
     }
 }
 
-/// The planning runtime, shut down on a thread of its own. Dropping a runtime
-/// waits for its workers to finish their current poll, which can be a long
-/// decode; a killed refresh must return, and release the table lock, without that
-/// wait. The thread belongs to no runtime: a task left on a planning worker may
-/// hold the last reference to the query context, and dropping it shuts down the
-/// query's runtime, which must not be waiting on this shutdown in turn.
-struct PlanningRuntime(Option<Runtime>);
-
-impl std::ops::Deref for PlanningRuntime {
-    type Target = Runtime;
-
-    fn deref(&self) -> &Runtime {
-        self.0
-            .as_ref()
-            .expect("planning runtime is only taken on drop")
+/// The runtime planning tasks of all refreshes share. Sampling is CPU bound, so it
+/// runs off the query task; a shared pool keeps concurrent refreshes from each
+/// starting threads, and each refresh still keeps at most its window of tasks in
+/// flight. Nothing is shut down per refresh, so a killed refresh returns at once
+/// while an aborted decode finishes its current poll in the background.
+fn planning_runtime() -> Result<&'static Runtime> {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
     }
-}
-
-impl Drop for PlanningRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            Thread::named_spawn(
-                Some("refresh-virtual-column-plan-drop".to_owned()),
-                move || drop(runtime),
-            );
-        }
-    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let runtime =
+        Runtime::with_worker_threads(workers, Some("refresh-virtual-column-plan".to_owned()))?;
+    Ok(RUNTIME.get_or_init(|| runtime))
 }
 
 /// Segments to plan, in snapshot order. Locations are borrowed, and only copied
@@ -599,6 +597,12 @@ struct SegmentPlanner {
     cache_policy: CachePolicy,
     source_schema: TableSchemaRef,
     layout_policy: VirtualColumnLayoutPolicy,
+    /// Created when a segment is first sampled: it binds every column's default,
+    /// which a refresh that samples nothing must not depend on.
+    reader: Mutex<Option<Arc<BlockReader>>>,
+    ctx: Arc<dyn TableContext>,
+    reader_schema: TableSchemaRef,
+    field_indices: Vec<usize>,
     read_settings: ReadSettings,
     storage_format: FuseStorageFormat,
     sample_workers: usize,
@@ -630,12 +634,27 @@ impl SegmentPlanner {
         Ok(LoadedSegment { segment_idx, info })
     }
 
+    fn block_reader(&self) -> Result<Arc<BlockReader>> {
+        let mut reader = self.reader.lock();
+        if let Some(reader) = reader.as_ref() {
+            return Ok(reader.clone());
+        }
+        let created = BlockReader::create(
+            self.ctx.clone(),
+            self.file_owner.clone(),
+            self.operator.clone(),
+            self.reader_schema.clone(),
+            Projection::Columns(self.field_indices.clone()),
+            CachePolicy::READ_ONLY,
+        )?;
+        Ok(reader.insert(created).clone())
+    }
+
     async fn sample_segment(
         self: Arc<Self>,
         segment: LoadedSegment,
         block_metas: Vec<Arc<BlockMeta>>,
         selected: Vec<(usize, Arc<BlockMeta>)>,
-        reader: Arc<BlockReader>,
     ) -> Result<PlannedSegment> {
         let layout = self
             .build_layout(
@@ -643,7 +662,6 @@ impl SegmentPlanner {
                 segment.info.summary.virtual_segment_schema.as_ref(),
                 &block_metas,
                 &selected,
-                reader,
             )
             .await?;
         Ok(PlannedSegment {
@@ -659,7 +677,6 @@ impl SegmentPlanner {
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
         selected: &[(usize, Arc<BlockMeta>)],
-        reader: Arc<BlockReader>,
     ) -> Result<Option<VirtualColumnLayout>> {
         for (_, bm) in selected {
             ensure_legacy_block(bm, "virtual column refresh")?;
@@ -682,7 +699,7 @@ impl SegmentPlanner {
             sample_legacy_segment_layout(
                 segment_idx,
                 &untracked_blocks,
-                reader,
+                self.block_reader()?,
                 self.read_settings,
                 self.storage_format,
                 &self.source_schema,
@@ -769,6 +786,10 @@ pub async fn plan_refresh_virtual_column(
         cache_policy: policy,
         source_schema,
         layout_policy,
+        reader: Mutex::new(None),
+        ctx: ctx.clone(),
+        reader_schema: fuse_table.schema_with_stream(),
+        field_indices,
         read_settings: ReadSettings::from_ctx(&ctx)?,
         storage_format: fuse_table.get_write_settings().storage_format,
         sample_workers: sample_workers_per_segment(max_threads, window),
@@ -778,11 +799,8 @@ pub async fn plan_refresh_virtual_column(
     });
     // Sampling decodes VARIANT blocks and is CPU bound, so segments are sampled
     // `window` at a time on their own runtime instead of one by one on this task.
-    let runtime = PlanningRuntime(Some(Runtime::with_worker_threads(
-        window.max(meta_window),
-        Some("refresh-virtual-column-plan".to_owned()),
-    )?));
-    // Declared after `runtime` so pending tasks are aborted before the runtime is dropped.
+    let runtime = planning_runtime()?;
+    // Dropping these aborts the tasks still pending.
     let mut segments = OrderedTasks::default();
     let mut samples = OrderedTasks::default();
     let mut collector = RefreshPlanCollector::new(
@@ -794,7 +812,6 @@ pub async fn plan_refresh_virtual_column(
     let abort_notify = ctx.get_abort_notify();
     let aborted = || abort_error(ctx.check_aborting());
     let mut candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref());
-    let mut reader: Option<Arc<BlockReader>> = None;
     let mut deciding = true;
     loop {
         if ctx.check_aborting().is_err() || abort_notify.has_notified() {
@@ -821,21 +838,9 @@ pub async fn plan_refresh_virtual_column(
                 SegmentDecision::Skip => {}
                 SegmentDecision::Stop => deciding = false,
                 SegmentDecision::Sample(selected) => {
-                    // Created at the first sample: it binds every column's default,
-                    // which a refresh with nothing to sample must not depend on.
-                    let reader = match &reader {
-                        Some(reader) => reader,
-                        None => reader.insert(fuse_table.create_block_reader(
-                            ctx.clone(),
-                            Projection::Columns(field_indices.clone()),
-                            CachePolicy::READ_ONLY,
-                        )?),
-                    }
-                    .clone();
-                    let sample =
-                        planner
-                            .clone()
-                            .sample_segment(segment, block_metas, selected, reader);
+                    let sample = planner
+                        .clone()
+                        .sample_segment(segment, block_metas, selected);
                     samples.push(runtime.spawn(catch_unwind(
                         sample,
                         "virtual column refresh segment sampling panicked",
@@ -852,7 +857,6 @@ pub async fn plan_refresh_virtual_column(
     }
     drop(samples);
     drop(segments);
-    drop(runtime);
     drop(candidates);
 
     let RefreshPlanCollector {
@@ -981,7 +985,14 @@ async fn sample_legacy_segment_layout(
     sample_budget: &SampleBudget,
     source_column_ids: &[ColumnId],
 ) -> Result<()> {
-    let sample_bytes = |bm: &Arc<BlockMeta>| estimated_sample_bytes(bm, source_column_ids);
+    // The reader's defaults follow the projection, i.e. `source_column_ids`.
+    let default_row_bytes: Vec<usize> = reader
+        .default_vals
+        .iter()
+        .map(|v| v.as_ref().memory_size())
+        .collect();
+    let sample_bytes =
+        |bm: &Arc<BlockMeta>| estimated_sample_bytes(bm, source_column_ids, &default_row_bytes);
     let sample_indices =
         equidistant_sample_indices(untracked_blocks.len(), LEGACY_LAYOUT_SAMPLE_BLOCKS);
     let sample_targets: Vec<Arc<BlockMeta>> = sample_indices
@@ -1849,15 +1860,16 @@ mod tests {
     }
 
     #[test]
-    fn test_estimated_sample_bytes_counts_read_and_decoded_sources() {
+    fn test_estimated_sample_bytes_counts_reads_decodes_and_absent_defaults() {
         use databend_storages_common_table_meta::meta::ColumnMeta;
         use databend_storages_common_table_meta::meta::ColumnMetaV0;
         use databend_storages_common_table_meta::meta::ColumnStatistics;
 
         let mut bm = test_block_meta(None);
         bm.block_size = 1000;
-        // Without metadata for the sources, the whole block's size.
-        assert_eq!(estimated_sample_bytes(&bm, &[3]), 1000);
+        bm.row_count = 10;
+        // A source the block predates decodes as its default for every row.
+        assert_eq!(estimated_sample_bytes(&bm, &[3], &[4096]), 1000 + 4096 * 10);
         let stats = |in_memory_size| {
             ColumnStatistics::new(
                 databend_common_expression::Scalar::Null,
@@ -1874,9 +1886,18 @@ mod tests {
             .insert(3, ColumnMeta::Parquet(ColumnMetaV0::new(0, 120, 10)));
         bm.col_metas
             .insert(4, ColumnMeta::Parquet(ColumnMetaV0::new(120, 30, 10)));
-        // Compressed read plus decoded size of the sources only.
-        assert_eq!(estimated_sample_bytes(&bm, &[3]), 120 + 400);
-        assert_eq!(estimated_sample_bytes(&bm, &[3, 4]), 150 + 450);
+        // Compressed read plus decoded size of the sources only; sources the block
+        // has are not charged their default.
+        assert_eq!(estimated_sample_bytes(&bm, &[3], &[4096]), 120 + 400);
+        assert_eq!(
+            estimated_sample_bytes(&bm, &[3, 4], &[4096, 4096]),
+            150 + 450
+        );
+        // Source 6 was added after the block was written.
+        assert_eq!(
+            estimated_sample_bytes(&bm, &[3, 6], &[4096, 2048]),
+            120 + 400 + 2048 * 10
+        );
     }
 
     /// Starts one task per size, each holding its permit until `gate` opens, waits
@@ -2059,84 +2080,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_planning_runtime_shutdown_does_not_wait_on_the_caller_runtime() -> Result<()> {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        struct SendOnDrop(mpsc::Sender<&'static str>, &'static str);
-        impl Drop for SendOnDrop {
-            fn drop(&mut self) {
-                let _ = self.0.send(self.1);
-            }
-        }
-
-        // `caller` stands for the query's runtime; the refresh runs on it.
-        let (shutdown_tx, shutdown_rx) = mpsc::channel();
-        let caller = Arc::new(Runtime::with_worker_threads(
-            1,
-            Some("test-caller".to_owned()),
-        )?);
-        let caller_guard = SendOnDrop(shutdown_tx.clone(), "caller");
-        caller.spawn(async move {
-            let _guard = caller_guard;
-            std::future::pending::<()>().await
-        });
-
-        let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let (started_tx, started_rx) = mpsc::channel::<()>();
-        let (returned_tx, returned_rx) = mpsc::channel::<()>();
-        let planning_guard = SendOnDrop(shutdown_tx, "planning");
-        let last_owner = caller.clone();
-        caller.spawn(async move {
-            let planning = PlanningRuntime(Some(
-                Runtime::with_worker_threads(1, Some("test-planning".to_owned())).unwrap(),
-            ));
-            planning.spawn(async move {
-                let _guard = planning_guard;
-                std::future::pending::<()>().await
-            });
-            // A cancelled decode that has not yielded yet, holding the last
-            // reference to the caller's runtime (as a reader holds the query context).
-            planning.spawn(async move {
-                let _ = started_tx.send(());
-                let _ = gate_rx.recv();
-                drop(last_owner);
-            });
-            started_rx.recv().unwrap();
-            drop(planning);
-            let _ = returned_tx.send(());
-        });
-        returned_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the refresh did not return while a decode was running");
-
-        // The decode finishes and drops the caller runtime from a planning worker;
-        // both runtimes must still shut down.
-        drop(caller);
-        gate_tx.send(()).unwrap();
-        let mut stopped: Vec<_> = (0..2)
-            .map(|_| {
-                shutdown_rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("a runtime did not shut down")
-            })
-            .collect();
-        stopped.sort();
-        assert_eq!(stopped, vec!["caller", "planning"]);
-        Ok(())
-    }
-
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_planning_runtime_drop_does_not_wait_for_running_decode() -> Result<()> {
+    async fn test_killed_refresh_returns_while_a_decode_is_running() -> Result<()> {
         use std::time::Duration;
 
-        let runtime = PlanningRuntime(Some(Runtime::with_worker_threads(
-            1,
-            Some("test-planning-runtime".to_owned()),
-        )?));
+        // All refreshes share one planning pool; nothing is started per refresh.
+        assert!(std::ptr::eq(planning_runtime()?, planning_runtime()?));
+
+        let runtime = planning_runtime()?;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let abort = WatchNotify::new();
         let mut tasks = OrderedTasks::<()>::default();
         // A decode that does not yield for 2 s.
         tasks.push(runtime.spawn(async move {
@@ -2147,16 +2101,21 @@ mod tests {
         }));
         started_rx.await.unwrap();
 
-        // What a killed refresh does on return: abort the tasks, then drop the runtime.
+        // What a killed refresh does: stop waiting, then drop its tasks.
         let start = Instant::now();
+        abort.notify_waiters();
+        let err = tasks
+            .next_unless_aborted(&abort, ErrorCode::aborting)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ABORTED_QUERY);
         drop(tasks);
-        drop(runtime);
         assert!(
             start.elapsed() < Duration::from_millis(500),
             "returning waited {:?} for a running decode",
             start.elapsed()
         );
-        // The decode still finishes, off the query task.
+        // The decode still finishes in the background.
         done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         Ok(())
     }
