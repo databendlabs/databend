@@ -40,7 +40,7 @@ OPTIMIZE TABLE t_compact COMPACT
 # A committed TTL delete counts its rows by operation. Checked at once: other tests
 # truncate system.metrics.
 query B
-SELECT count() > 0 FROM system.metrics WHERE metric = 'fuse_ttl_deleted_rows_total' AND value::UINT64 > 0 AND labels LIKE '%"operation":"compact"%'
+SELECT max(value::UINT64 > 0) FROM system.metrics WHERE metric = 'fuse_ttl_deleted_rows_total' AND labels LIKE '%"operation":"compact"%'
 ----
 1
 
@@ -258,7 +258,7 @@ statement ok
 ALTER TABLE t_recluster RECLUSTER
 
 query B
-SELECT count() > 0 FROM system.metrics WHERE metric = 'fuse_ttl_deleted_rows_total' AND value::UINT64 > 0 AND labels LIKE '%"operation":"recluster"%'
+SELECT max(value::UINT64 > 0) FROM system.metrics WHERE metric = 'fuse_ttl_deleted_rows_total' AND labels LIKE '%"operation":"recluster"%'
 ----
 1
 
