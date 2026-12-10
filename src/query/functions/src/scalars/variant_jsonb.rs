@@ -12,28 +12,67 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Fast paths for VARIANT functions. The `jsonb` crate does all JSONB encoding
+//! and lookups; these plan the work once per block and write each row straight
+//! into the output column.
+
 use databend_common_expression::display::error_value;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
-use databend_common_expression::types::jsonb_codec::*;
-use databend_common_expression::types::jsonb_writer::JsonbBufWriter;
-use databend_common_expression::types::jsonb_writer::ObjectTemplate;
 use databend_common_expression::types::nullable::NullableColumnBuilder;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::types::variant::*;
 use databend_common_expression::types::*;
 use databend_common_expression::*;
+use jsonb::DuplicateKeyPolicy;
+use jsonb::ObjectTemplate;
 use jsonb::RawJsonb;
+use jsonb::ValueWriter;
 use jsonb::jsonpath::*;
 use jsonb::keypath::*;
+use jsonb::write_jsonb_to;
 
 type NVar = NullableType<VariantType>;
 
+const MAX_PREALLOC_BYTES: usize = 256 << 20;
+
 enum FieldVal<'a> {
     Null,
-    Const(u32, Vec<u8>),
-    Col(&'a Column, Option<&'a Bitmap>),
+    /// A constant value, encoded once as a JSONB value of its own.
+    Const(Vec<u8>),
+    /// A column, with the validity of a nullable column that has NULL rows, and
+    /// whether it is encoded, as an encoded column may hold NULL values too.
+    Col(&'a Column, Option<&'a Bitmap>, bool),
 }
 
+impl FieldVal<'_> {
+    #[inline]
+    fn is_null_at(&self, row: usize) -> bool {
+        match self {
+            FieldVal::Null => true,
+            FieldVal::Const(_) => false,
+            FieldVal::Col(col, validity, encoded) => {
+                validity.is_some_and(|bm| !bm.get_bit(row))
+                    || (*encoded && col.index(row) == Some(ScalarRef::Null))
+            }
+        }
+    }
+
+    #[inline]
+    fn write(
+        &self,
+        w: &mut ValueWriter<'_>,
+        values: &mut ColumnValueWriter<'_>,
+        row: usize,
+    ) -> Result<(), jsonb::Error> {
+        match self {
+            FieldVal::Null => w.null(),
+            FieldVal::Const(bytes) => w.raw(RawJsonb::new(bytes)),
+            FieldVal::Col(col, ..) => values.write(w, col, row),
+        }
+    }
+}
+
+/// Repeats one row on the general path, for its exact result or error.
 #[cold]
 #[inline(never)]
 fn fallback_row(
@@ -68,6 +107,10 @@ fn fallback_row(
     }
 }
 
+/// `object_construct` / `object_construct_keep_null` when every key is a constant string
+/// or NULL and the non-NULL keys are distinct. Returns `None` to leave the call to the
+/// general path: odd arguments, other keys, duplicate or oversized keys, or a constant
+/// value that is not valid JSONB.
 pub(super) fn try_object_construct_fast(
     args: &[Value<AnyType>],
     ctx: &mut EvalContext,
@@ -81,30 +124,28 @@ pub(super) fn try_object_construct_fast(
     let mut pairs = Vec::with_capacity(args.len() / 2);
     for [k, v] in args.as_chunks::<2>().0 {
         match k {
-            Value::Scalar(Scalar::String(k)) if k.len() <= JENTRY_LEN_MASK as usize => {
-                pairs.push((k.as_str(), v))
-            }
+            Value::Scalar(Scalar::String(k)) => pairs.push((k.as_str(), v)),
             Value::Scalar(Scalar::Null) => {}
             _ => return None,
         }
     }
-    pairs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    if pairs.len() > CONTAINER_HEADER_LEN_MASK as usize
-        || pairs.windows(2).any(|w| w[0].0 == w[1].0)
-    {
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
         return None;
     }
 
-    let (mut tmp, mut fields) = (Vec::new(), Vec::with_capacity(pairs.len()));
+    let tz = ctx.func_ctx.tz;
+    let mut fields = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
         let fv = match v {
             Value::Scalar(Scalar::Null) if !kn => continue,
             Value::Scalar(Scalar::Null) => FieldVal::Null,
             Value::Scalar(s) => {
-                tmp.clear();
-                try_cast_scalar_to_variant(s.as_ref(), &ctx.func_ctx.tz, &mut tmp, None).ok()?;
-                let mut pw = JsonbBufWriter::with_capacity(tmp.len());
-                FieldVal::Const(pw.append_raw_member(&tmp)?, pw.into_vec())
+                let mut bytes = Vec::new();
+                try_cast_scalar_to_variant(s.as_ref(), &tz, &mut bytes, None).ok()?;
+                // Check the constant once instead of failing every row.
+                write_jsonb_to(&mut Vec::new(), |w| w.raw(RawJsonb::new(&bytes))).ok()?;
+                FieldVal::Const(bytes)
             }
             Value::Column(col) => {
                 let (inner, bm) = match col {
@@ -119,160 +160,104 @@ pub(super) fn try_object_construct_fast(
                     }
                     FieldVal::Null
                 } else {
-                    FieldVal::Col(inner, bm.filter(|b| b.null_count() > 0))
+                    let validity = bm.filter(|b| b.null_count() > 0);
+                    FieldVal::Col(col, validity, matches!(inner, Column::Encoded(_)))
                 }
             }
         };
-        fields.push((k.as_bytes(), fv));
+        fields.push((k, fv));
     }
-    let tpl = ObjectTemplate::try_new(fields.iter().map(|(k, _)| *k)).ok()?;
+
+    let mut empty_object = Vec::new();
+    write_jsonb_to(&mut empty_object, |w| w.object(0, |_| Ok(()))).ok()?;
+    // Oversized keys or too many fields are left to the general path.
+    let tpl =
+        ObjectTemplate::try_new(fields.iter().map(|(k, _)| *k), DuplicateKeyPolicy::Reject).ok()?;
     let hdr = 4 + 8 * fields.len() + fields.iter().map(|(k, _)| k.len()).sum::<usize>();
-    let est = cap.saturating_mul(hdr + 32).min(256 << 20);
-    let mut nvw = NestedVariantWriter::with_capacity(&ctx.func_ctx.tz, est);
-    let mut offs = Vec::with_capacity(cap + 1);
-    offs.push(0u64);
+    let est = cap.saturating_mul(hdr + 32).min(MAX_PREALLOC_BYTES);
+    let mut builder = BinaryColumnBuilder::with_capacity(cap, est);
+    let mut values = ColumnValueWriter::new(&tz);
     let sc = len_opt.is_none();
-    let all_ok = kn
-        || fields.iter().all(|(_, f)| match f {
-            FieldVal::Const(..) => true,
-            FieldVal::Col(c, None) => !matches!(c, Column::Encoded(_)),
-            _ => false,
-        });
+    let all_present = kn
+        || fields
+            .iter()
+            .all(|(_, f)| matches!(f, FieldVal::Const(_) | FieldVal::Col(_, None, false)));
     let mut pres = Vec::with_capacity(fields.len());
-    macro_rules! put {
-        ($f:expr, $chk:expr, $i:expr, $j:expr) => {{
-            let ent = match $f {
-                FieldVal::Null => Some(NULL_JENTRY),
-                FieldVal::Const(je, p) => {
-                    nvw.writer.extend_from_slice(p);
-                    Some(*je)
-                }
-                FieldVal::Col(_, Some(bm)) if $chk && !bm.get_bit($i) => Some(NULL_JENTRY),
-                FieldVal::Col(c, _) => nvw.write_dynamic_member(c, $i),
-            };
-            ent.map(|x| nvw.writer.set_jentry(&mut $j, x)).is_some()
-        }};
-    }
     for i in 0..cap {
-        let start = nvw.writer.len();
-        if !all_ok {
+        if !all_present {
             pres.clear();
-            for (fi, (_, f)) in fields.iter().enumerate() {
-                let is_null = match f {
-                    FieldVal::Null => true,
-                    FieldVal::Const(..) => false,
-                    FieldVal::Col(c, bm) => {
-                        bm.is_some_and(|b| !b.get_bit(i))
-                            || matches!(c, Column::Encoded(_) if matches!(c.index(i), Some(ScalarRef::Null)))
-                    }
-                };
-                if !is_null {
-                    pres.push(fi);
-                }
-            }
+            pres.extend((0..fields.len()).filter(|&fi| !fields[fi].1.is_null_at(i)));
         }
-        let ok = if all_ok || pres.len() == fields.len() {
-            let mut j = nvw.writer.begin_templated_object(&tpl);
-            fields.iter().all(|(_, f)| put!(f, kn, i, j))
+        // A failed row leaves no bytes.
+        let written = if all_present || pres.len() == fields.len() {
+            write_jsonb_to(&mut builder.data, |w| {
+                w.object_with_template(&tpl, |fi, child| fields[fi].1.write(child, &mut values, i))
+            })
         } else if pres.is_empty() {
-            nvw.writer.write_empty_object_row();
-            true
+            builder.data.extend_from_slice(&empty_object);
+            Ok(())
         } else {
-            nvw.writer.begin_object(pres.len()).is_ok_and(|mut j| {
-                pres.iter()
-                    .all(|&fi| nvw.writer.write_object_key(&mut j, fields[fi].0).is_ok())
-                    && pres.iter().all(|&fi| put!(&fields[fi].1, false, i, j))
+            write_jsonb_to(&mut builder.data, |w| {
+                w.object_from_sorted_keys(
+                    pres.iter().map(|&fi| fields[fi].0),
+                    DuplicateKeyPolicy::Reject,
+                    |j, child| fields[pres[j]].1.write(child, &mut values, i),
+                )
             })
         };
-        if !ok {
-            nvw.writer.truncate(start);
-            fallback_row(args, ctx, kn, sc, i, nvw.writer.buf_mut());
+        if written.is_err() {
+            fallback_row(args, ctx, kn, sc, i, &mut builder.data);
         }
-        offs.push(nvw.writer.len() as u64);
+        builder.commit_row();
     }
-    let data = nvw.writer.into_vec();
     Some(match len_opt {
-        Some(_) => Value::Column(Column::Variant(BinaryColumn::new(data.into(), offs.into()))),
-        None => Value::Scalar(Scalar::Variant(data)),
+        Some(_) => Value::Column(Column::Variant(builder.build())),
+        None => Value::Scalar(Scalar::Variant(builder.build_scalar())),
     })
 }
 
-enum Step<'a> {
-    Name(&'a [u8]),
-    Index(i32, String),
-}
-enum Ext<'a> {
-    Raw(&'a [u8]),
-    Scalar(u32, &'a [u8]),
+/// Finishes a VARIANT output row after a lookup appended its value to the row data:
+/// the value if found, else NULL. Returns the lookup error for the caller to report.
+#[inline]
+fn finish_lookup(
+    found: Result<bool, jsonb::Error>,
+    out: &mut NullableColumnBuilder<VariantType>,
+) -> Result<(), jsonb::Error> {
+    match found {
+        Ok(true) => {
+            out.builder.commit_row();
+            out.validity.push(true);
+            Ok(())
+        }
+        Ok(false) => {
+            out.push_null();
+            Ok(())
+        }
+        Err(err) => {
+            out.push_null();
+            Err(err)
+        }
+    }
 }
 
+/// Appends the text of a JSONB value: a JSON string without quotes, anything else as
+/// JSON text. Returns false for JSON null, which the text functions return as SQL NULL.
 #[inline]
-fn extract_kp<'a>(raw: &'a [u8], steps: &[Step<'_>]) -> Result<Option<Ext<'a>>, ()> {
-    if steps.is_empty() {
-        return Ok(Some(Ext::Raw(raw)));
+fn put_text(value: &[u8], out: &mut StringColumnBuilder) -> bool {
+    let value = RawJsonb::new(value);
+    if value.is_null().unwrap_or_default() {
+        return false;
     }
-    let (mut cur, last) = (raw, steps.len() - 1);
-    for (si, step) in steps.iter().enumerate() {
-        let (hdr, len) = validate_header(cur).ok_or(())?;
-        let found = match (hdr, step) {
-            (OBJECT_CONTAINER_TAG, s) => {
-                let k = match s {
-                    Step::Name(k) => *k,
-                    Step::Index(_, s) => s.as_bytes(),
-                };
-                find_object_member(cur, len, k)
-            }
-            (ARRAY_CONTAINER_TAG, Step::Index(idx, _)) => get_array_member(cur, len, *idx),
-            _ => return Ok(None),
-        };
-        let (tc, p) = match found {
-            MemberLookup::Found(tc, p) => (tc, p),
-            MemberLookup::NotFound => return Ok(None),
-            MemberLookup::Invalid => return Err(()),
-        };
-        if tc == CONTAINER_TAG {
-            if si < last {
-                cur = p;
-                continue;
-            }
-            return Ok(Some(Ext::Raw(p)));
-        }
-        return Ok((si == last).then_some(Ext::Scalar(tc, p)));
-    }
-    Ok(None)
-}
-
-#[inline]
-fn push_ext(ext: Ext<'_>, out: &mut ColumnBuilder, tmp: &mut Vec<u8>) -> bool {
-    match (out, ext) {
-        (ColumnBuilder::Variant(vb), Ext::Raw(p)) => vb.put_slice(p),
-        (ColumnBuilder::Variant(vb), Ext::Scalar(je, p)) => write_scalar_bytes(&mut vb.data, je, p),
-        (ColumnBuilder::String(_), Ext::Scalar(NULL_JENTRY, _)) => return false,
-        (ColumnBuilder::String(sb), Ext::Scalar(je, p))
-            if (je & JENTRY_TYPE_MASK) == STRING_TAG =>
-        {
-            sb.put_slice(p);
-        }
-        (ColumnBuilder::String(sb), Ext::Scalar(je, p)) => {
-            tmp.clear();
-            write_scalar_bytes(tmp, je, p);
-            sb.put_str(&RawJsonb::new(tmp).to_string());
-        }
-        (ColumnBuilder::String(sb), Ext::Raw(p)) => {
-            let r = RawJsonb::new(p);
-            if r.is_null().unwrap_or_default() {
-                return false;
-            }
-            match r.as_str() {
-                Ok(Some(s)) => sb.put_str(&s),
-                _ => sb.put_str(&r.to_string()),
-            }
-        }
-        _ => unreachable!(),
+    match value.as_str() {
+        Ok(Some(s)) => out.put_str(&s),
+        _ => out.put_str(&value.to_string()),
     }
     true
 }
 
+/// `get_by_keypath` / `get_by_keypath_string`, which `v['a']['b']` and `v['a'][0]` bind
+/// to, when the key path is a constant and the value a VARIANT, nullable or not. A lookup
+/// error is NULL, as on the general path.
 pub(super) fn try_get_by_keypath_fast(
     args: &[Value<AnyType>],
     _ctx: &mut EvalContext,
@@ -295,52 +280,38 @@ pub(super) fn try_get_by_keypath_fast(
         Value::Scalar(Scalar::Variant(_)) => (None, None, None),
         _ => return None,
     };
-    let steps: Vec<_> = kps
-        .paths
-        .iter()
-        .map(|kp| match kp {
-            KeyPath::Name(s) | KeyPath::QuotedName(s) => Step::Name(s.as_bytes()),
-            KeyPath::Index(i) => Step::Index(*i, i.to_string()),
-        })
-        .collect();
-    let len = len_opt.unwrap_or(1);
-    let (mut val, mut tmp) = (MutableBitmap::with_capacity(len), Vec::new());
-    let mut out = if str_res {
-        ColumnBuilder::String(StringColumnBuilder::with_capacity(len))
-    } else {
-        ColumnBuilder::Variant(BinaryColumnBuilder::with_capacity(
-            len,
-            len.saturating_mul(32),
-        ))
+    let scalar: &[u8] = match &args[0] {
+        Value::Scalar(Scalar::Variant(v)) => v,
+        _ => &[],
     };
-    for i in 0..len {
-        let ok = !vval.is_some_and(|bm| !bm.get_bit(i)) && {
-            let raw = match vcol {
-                Some(c) => unsafe { c.index_unchecked(i) },
-                None => args[0]
-                    .as_scalar()
-                    .unwrap()
-                    .as_variant()
-                    .unwrap()
-                    .as_slice(),
-            };
-            match extract_kp(raw, &steps) {
-                Ok(Some(e)) => push_ext(e, &mut out, &mut tmp),
-                Ok(None) => false,
-                Err(()) => RawJsonb::new(raw)
-                    .get_by_keypath(kps.paths.iter())
-                    .ok()
-                    .flatten()
-                    .is_some_and(|r| push_ext(Ext::Raw(r.as_ref()), &mut out, &mut tmp)),
-            }
-        };
-        val.push(ok);
-        match &mut out {
-            ColumnBuilder::String(sb) => sb.commit_row(),
-            ColumnBuilder::Variant(vb) => vb.commit_row(),
-            _ => unreachable!(),
+    let lookup = |i: usize, out: &mut Vec<u8>| {
+        if vval.is_some_and(|bm| !bm.get_bit(i)) {
+            return false;
         }
-    }
+        let raw = vcol.map_or(scalar, |c| unsafe { c.index_unchecked(i) });
+        matches!(
+            RawJsonb::new(raw).get_by_keypath_to(kps.paths.iter(), out),
+            Ok(true)
+        )
+    };
+    let len = len_opt.unwrap_or(1);
+    let mut val = MutableBitmap::with_capacity(len);
+    let out = if str_res {
+        let (mut sb, mut tmp) = (StringColumnBuilder::with_capacity(len), Vec::new());
+        for i in 0..len {
+            tmp.clear();
+            val.push(lookup(i, &mut tmp) && put_text(&tmp, &mut sb));
+            sb.commit_row();
+        }
+        ColumnBuilder::String(sb)
+    } else {
+        let mut vb = BinaryColumnBuilder::with_capacity(len, len.saturating_mul(32));
+        for i in 0..len {
+            val.push(lookup(i, &mut vb.data));
+            vb.commit_row();
+        }
+        ColumnBuilder::Variant(vb)
+    };
     let b = ColumnBuilder::Nullable(Box::new(NullableColumnBuilder {
         builder: out,
         validity: val,
@@ -351,37 +322,6 @@ pub(super) fn try_get_by_keypath_fast(
     })
 }
 
-#[inline]
-fn push_kp(raw: &[u8], steps: &[Step<'_>], out: &mut NullableColumnBuilder<VariantType>) -> bool {
-    match extract_kp(raw, steps) {
-        Ok(Some(Ext::Raw(p))) => out.push(p),
-        Ok(Some(Ext::Scalar(je, p))) => {
-            write_scalar_bytes(&mut out.builder.data, je, p);
-            out.builder.commit_row();
-            out.validity.push(true);
-        }
-        Ok(None) => out.push_null(),
-        Err(()) => return false,
-    }
-    true
-}
-
-#[inline]
-fn finish_opt(
-    res: Result<Option<jsonb::OwnedJsonb>, String>,
-    out: &mut NullableColumnBuilder<VariantType>,
-) -> Result<(), String> {
-    match res {
-        Ok(Some(r)) => out.push(r.as_ref()),
-        Ok(None) => out.push_null(),
-        Err(e) => {
-            out.push_null();
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn get_by_name_fast(
     a1: Value<VariantType>,
     a2: Value<StringType>,
@@ -390,20 +330,15 @@ pub(super) fn get_by_name_fast(
     let f = try_vectorize_with_builder_2_arg_with_policy::<VariantType, StringType, NVar, _>(
         PartialEvalPolicy::SkipInactiveRows,
         |v, n, o, _| {
-            if push_kp(v, &[Step::Name(n.as_bytes())], o) {
-                return Ok(());
-            }
-            finish_opt(
-                RawJsonb::new(v)
-                    .get_by_name(n, false)
-                    .map_err(|e| e.to_string()),
-                o,
-            )
+            let found = RawJsonb::new(v).get_by_name_to(n, false, &mut o.builder.data);
+            finish_lookup(found, o).map_err(|e| e.to_string())
         },
     );
     f(a1, a2, ctx)
 }
 
+/// `get_path`, parsing a constant path once per block. `jsonb` looks up a path of
+/// object fields only without the general selector.
 pub(super) fn get_path_fast(
     a1: Value<VariantType>,
     a2: Value<StringType>,
@@ -412,43 +347,38 @@ pub(super) fn get_path_fast(
     fn parse_jp(p: &str) -> Result<JsonPath<'_>, String> {
         parse_json_path(p.as_bytes()).map_err(|_| format!("Invalid JSON Path '{}'", error_value(p)))
     }
+    fn select(
+        v: &[u8],
+        jp: &JsonPath<'_>,
+        o: &mut NullableColumnBuilder<VariantType>,
+    ) -> Result<(), String> {
+        let found = RawJsonb::new(v).select_value_by_path_to(jp, &mut o.builder.data);
+        finish_lookup(found, o).map_err(|e| format!("Select json path failed err: {e}"))
+    }
     let sp_str = a2.as_scalar().cloned();
     let sp = sp_str.as_deref().map(parse_jp);
-    let ssteps: Option<Vec<_>> = sp.as_ref().and_then(|r| r.as_ref().ok()).and_then(|jp| {
-        let s = match jp.paths.as_slice() {
-            [Path::Root, r @ ..] => r,
-            r => r,
-        };
-        (!s.is_empty()).then(|| {
-            s.iter()
-                .map(|p| match p {
-                    Path::DotField(n) | Path::ColonField(n) | Path::ObjectField(n) => {
-                        Some(Step::Name(n.as_bytes()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })?
-    });
     let f = try_vectorize_with_builder_2_arg_with_policy::<VariantType, StringType, NVar, _>(
         PartialEvalPolicy::SkipInactiveRows,
         |v, path, o, _| {
-            if let Some(steps) = ssteps.as_deref()
-                && push_kp(v, steps, o)
-            {
-                return Ok(());
-            }
-            let sel = |jp: &JsonPath<'_>| {
-                RawJsonb::new(v)
-                    .select_value_by_path(jp)
-                    .map_err(|e| format!("Select json path failed err: {e}"))
+            let parsed;
+            let jp = match &sp {
+                Some(Ok(jp)) => jp,
+                Some(Err(e)) => {
+                    o.push_null();
+                    return Err(e.clone());
+                }
+                None => {
+                    parsed = parse_jp(path);
+                    match &parsed {
+                        Ok(jp) => jp,
+                        Err(e) => {
+                            o.push_null();
+                            return Err(e.clone());
+                        }
+                    }
+                }
             };
-            let r = match &sp {
-                Some(Ok(jp)) => sel(jp),
-                Some(Err(e)) => Err(e.clone()),
-                None => parse_jp(path).and_then(|jp| sel(&jp)),
-            };
-            finish_opt(r, o)
+            select(v, jp, o)
         },
     );
     f(a1, a2, ctx)
