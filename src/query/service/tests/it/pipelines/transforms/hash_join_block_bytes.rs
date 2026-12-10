@@ -401,9 +401,11 @@ async fn test_left_unmatched_tail_skewed_rows_and_single_grace_partition() -> an
         assert_eq!(blocks.iter().map(DataBlock::num_rows).sum::<usize>(), 160);
     }
 
-    // 2. Skewed build rows across TWO consecutive probe_block calls: 400 tiny 4-byte rows +
-    //    120 huge 32 KiB rows. Probe input #1 observes 32 KiB/row and records it on shared join
-    //    state so probe input #2 starts already tightened (even block 0 of input #2 stays <= 1 MiB).
+    // 2. Skewed build rows: 400 tiny 4-byte rows + 120 huge 32 KiB rows.
+    //    Probe input #1 matches only the huge rows: block 0 is sized from the build average,
+    //    then `observe` tightens the rest of that input.
+    //    Probe input #2 matches only the tiny rows: it must not inherit input #1's wide feedback
+    //    and stays at the build-average batch size (~137 rows at 1 MiB).
     let big = "S".repeat(32 * 1024);
     let skew_payloads: Vec<&str> = (0..400)
         .map(|_| "tiny")
@@ -462,9 +464,14 @@ async fn test_left_unmatched_tail_skewed_rows_and_single_grace_partition() -> an
             .all(|b| b.memory_size() <= max_allowed)
     );
 
+    let probe_narrow = DataBlock::new_from_columns(vec![
+        Int64Type::from_data((1000..1400).collect::<Vec<i64>>()),
+        BooleanType::from_data(vec![true; 400]),
+        StringType::from_data(vec!["p"; 400]),
+    ]);
     let mut second_input_blocks = Vec::new();
     {
-        let mut s2 = skew_join.probe_block(probe_skew)?;
+        let mut s2 = skew_join.probe_block(probe_narrow)?;
         while let Some(b) = s2.next()? {
             second_input_blocks.push(b);
         }
@@ -474,17 +481,20 @@ async fn test_left_unmatched_tail_skewed_rows_and_single_grace_partition() -> an
             .iter()
             .map(DataBlock::num_rows)
             .sum::<usize>(),
-        240
+        400
+    );
+    assert!(
+        second_input_blocks.len() <= 4,
+        "narrow probe input inherited wide feedback: {:?}",
+        second_input_blocks
+            .iter()
+            .map(DataBlock::num_rows)
+            .collect::<Vec<_>>()
     );
     assert!(
         second_input_blocks
             .iter()
-            .all(|b| b.memory_size() <= max_allowed),
-        "second probe input re-spiked on block 0: {:?}",
-        second_input_blocks
-            .iter()
-            .map(DataBlock::memory_size)
-            .collect::<Vec<_>>()
+            .all(|b| b.memory_size() <= max_allowed)
     );
 
     // 3. Single Grace partition stress: 120 matched rows (key=42) + 120 unmatched rows (key=99)

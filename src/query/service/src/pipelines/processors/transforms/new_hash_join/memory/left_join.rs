@@ -92,7 +92,6 @@ impl Join for OuterLeftHashJoin {
         match prepared.filter_executor {
             None => Ok(OuterLeftHashJoinStream::<false>::create(
                 prepared.probe_block,
-                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -103,7 +102,6 @@ impl Join for OuterLeftHashJoin {
             )),
             Some(filter_executor) => Ok(OuterLeftHashJoinStream::<true>::create(
                 prepared.probe_block,
-                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -119,7 +117,6 @@ impl Join for OuterLeftHashJoin {
 struct OuterLeftHashJoinStream<'a, const CONJUNCT: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
-    probe_row_bytes: usize,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
@@ -185,9 +182,7 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterLeftHashJoinStream<'a, CONJUN
 
             let mut result_block =
                 final_result_block(&self.desc, probe_block, build_block, row_ptrs.len());
-            let obs = self.both_batch_limit.observe(&result_block);
-            self.join_state
-                .record_observed_build_row_bytes(obs.saturating_sub(self.probe_row_bytes));
+            self.both_batch_limit.observe(&result_block);
 
             if CONJUNCT && let Some(filter_executor) = self.filter_executor.as_mut() {
                 let result_count = filter_executor.select(&result_block)?;
@@ -235,7 +230,6 @@ impl<'a, const CONJUNCT: bool> OuterLeftHashJoinStream<'a, CONJUNCT> {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         probe_data_block: DataBlock,
-        probe_row_bytes: usize,
         join_state: Arc<BasicHashJoinState>,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         desc: Arc<HashJoinDesc>,
@@ -261,7 +255,6 @@ impl<'a, const CONJUNCT: bool> OuterLeftHashJoinStream<'a, CONJUNCT> {
             join_state,
             probed_rows,
             probe_data_block,
-            probe_row_bytes,
             probe_keys_stream,
             filter_executor,
             unmatched_rows,

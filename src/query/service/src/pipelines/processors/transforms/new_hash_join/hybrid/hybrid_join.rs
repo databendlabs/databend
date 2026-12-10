@@ -103,9 +103,6 @@ impl HybridHashJoin {
         self.basic_state
             .columns_finalized
             .store(false, Ordering::Release);
-        self.basic_state
-            .observed_build_row_bytes
-            .store(0, Ordering::Relaxed);
         *self.basic_state.build_rows.as_mut() = 0;
         *self.basic_state.projected_row_bytes.as_mut() = 0;
         self.basic_state.build_queue.as_mut().clear();

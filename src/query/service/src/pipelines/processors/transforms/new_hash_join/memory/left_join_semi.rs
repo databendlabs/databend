@@ -78,7 +78,6 @@ impl Join for SemiLeftHashJoin {
             )),
             Some(filter_executor) => Ok(LeftSemiAntiFilterStream::<true>::create(
                 prepared.probe_block,
-                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
@@ -147,7 +146,6 @@ impl<'a> JoinStream for LeftSemiHashJoinStream<'a> {
 pub(super) struct LeftSemiAntiFilterStream<'a, const IS_SEMI: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: Option<DataBlock>,
-    probe_row_bytes: usize,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
@@ -163,7 +161,6 @@ impl<'a, const IS_SEMI: bool> LeftSemiAntiFilterStream<'a, IS_SEMI> {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         probe_data_block: DataBlock,
-        probe_row_bytes: usize,
         join_state: Arc<BasicHashJoinState>,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         desc: Arc<HashJoinDesc>,
@@ -179,7 +176,6 @@ impl<'a, const IS_SEMI: bool> LeftSemiAntiFilterStream<'a, IS_SEMI> {
             filter_executor,
             probe_keys_stream,
             probe_data_block: Some(probe_data_block),
-            probe_row_bytes,
             eval_batch_limit,
             emitter: SelectedProbeEmitter::new(output_batch_limit),
         })
@@ -225,9 +221,7 @@ impl<'a, const IS_SEMI: bool> JoinStream for LeftSemiAntiFilterStream<'a, IS_SEM
                     build_block,
                     self.probed_rows.matched_build.len(),
                 );
-                let obs = self.eval_batch_limit.observe(&result_block);
-                self.join_state
-                    .record_observed_build_row_bytes(obs.saturating_sub(self.probe_row_bytes));
+                self.eval_batch_limit.observe(&result_block);
 
                 let selected_rows = self.filter_executor.select(&result_block)?;
 

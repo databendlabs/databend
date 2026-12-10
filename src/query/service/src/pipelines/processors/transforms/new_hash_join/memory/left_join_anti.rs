@@ -81,7 +81,6 @@ impl Join for AntiLeftHashJoin {
                 .expect("filter_executor exists when other_predicate is set");
             Ok(LeftSemiAntiFilterStream::<false>::create(
                 prepared.probe_block,
-                prepared.probe_row_bytes,
                 prepared.state,
                 prepared.probe_stream,
                 prepared.desc,
