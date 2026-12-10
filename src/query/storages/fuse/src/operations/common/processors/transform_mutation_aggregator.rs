@@ -374,9 +374,14 @@ impl TableMutationAggregator {
         self
     }
 
-    /// Whether the COMPACT or RECLUSTER applies the table TTL.
+    /// Whether the COMPACT or RECLUSTER applies the table TTL. Not for MATERIALIZE TTL:
+    /// a DELETE counts the rows it deletes.
     pub fn with_ttl(mut self, ttl: bool) -> Self {
-        self.ttl_deletes = ttl;
+        self.ttl_deletes = ttl
+            && matches!(
+                self.write_segment_ctx.kind,
+                MutationKind::Compact | MutationKind::Recluster
+            );
         self
     }
 
