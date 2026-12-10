@@ -27,7 +27,6 @@ use databend_common_expression::FunctionEval;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::conversion::classify_conversion;
 use databend_common_expression::type_check::check_cast;
-use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::ColumnEntry;
@@ -44,6 +43,7 @@ use databend_common_sql::plans::RuntimeFilterOp;
 use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::Scan;
 use databend_common_sql::plans::is_min_max_runtime_filter_type;
+use databend_common_sql::plans::range_runtime_filter_common_type;
 
 use super::types::PhysicalRuntimeFilter;
 use super::types::PhysicalRuntimeFilters;
@@ -127,7 +127,6 @@ pub async fn build_runtime_filter(
     collect_scan_runtime_filters(s_expr.probe_side_child(), &mut scan_targets);
 
     let mut filters = Vec::new();
-    let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
     for runtime_filter in join.runtime_filters.iter() {
         let Some(targets) = scan_targets.get(&runtime_filter.id) else {
             continue;
@@ -157,16 +156,13 @@ pub async fn build_runtime_filter(
                 else {
                     continue;
                 };
-                let Some(common_ty) = common_super_type(
-                    left_expr.data_type().clone(),
-                    right_expr.data_type().clone(),
-                    cast_rules,
+                let Some(common_ty) = range_runtime_filter_common_type(
+                    runtime_filter.op,
+                    left_expr.data_type(),
+                    right_expr.data_type(),
                 ) else {
                     continue;
                 };
-                if !is_min_max_runtime_filter_type(&common_ty.remove_nullable()) {
-                    continue;
-                }
                 let Ok(right_expr) = check_cast(
                     right_expr.span(),
                     false,

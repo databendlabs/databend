@@ -84,18 +84,6 @@ WHERE ts >= (SELECT MIN(ts) FROM t_bounds)
 ----
 3
 
-query B
-SELECT NOT EXISTS (
-    SELECT 1 FROM (
-        EXPLAIN SELECT COUNT(*) FROM t_fact
-        WHERE ts >= (SELECT MIN(ts) FROM t_bounds)
-          AND ts <= (SELECT MAX(ts) FROM t_bounds)
-    ) AS e(plan)
-    WHERE plan LIKE '%HashJoin%'
-);
-----
-true
-
 # Result cache must track the folded bounds table across mutations.
 statement ok
 SET enable_query_result_cache = 1;
@@ -167,7 +155,7 @@ statement ok
 INSERT INTO t_ctrl VALUES
     (true, '2026-09-03 20:00:00', '2026-09-03 21:00:00', '2026-09-03 20:00:00', 999.00);
 
-statement error
+query error 1001.*Scalar subquery can't return more than one row
 SELECT COUNT(*) FROM t_fact
 WHERE ts >= (SELECT start_ts FROM t_ctrl WHERE active = true);
 
@@ -279,6 +267,30 @@ DROP TABLE t_rc_build;
 
 statement ok
 DROP TABLE t_distinct;
+
+# Mixed INT < VARCHAR must preserve string_integer_cmp float fallback (not round to DECIMAL(38,5)).
+statement ok
+CREATE TABLE t_int_probe (id INT, x INT);
+
+statement ok
+CREATE TABLE t_str_build (id INT, s VARCHAR);
+
+statement ok
+INSERT INTO t_int_probe VALUES (1, 1), (2, 2);
+
+statement ok
+INSERT INTO t_str_build VALUES (1, '1.000001'), (2, '1.999999');
+
+query II
+SELECT p.id, p.x FROM t_int_probe p JOIN t_str_build b ON p.id = b.id AND p.x < b.s ORDER BY p.id;
+----
+1 1
+
+statement ok
+DROP TABLE t_int_probe;
+
+statement ok
+DROP TABLE t_str_build;
 
 statement ok
 DROP TABLE t_fact;

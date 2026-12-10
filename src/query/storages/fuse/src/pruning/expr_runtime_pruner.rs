@@ -165,6 +165,15 @@ impl RuntimeStatsPruner {
     }
 
     pub fn should_prune(&self, column_stats: Option<&StatisticsOfColumns>, rows: usize) -> bool {
+        self.should_prune_with_parts(column_stats, rows, 1)
+    }
+
+    pub fn should_prune_with_parts(
+        &self,
+        column_stats: Option<&StatisticsOfColumns>,
+        rows: usize,
+        parts: usize,
+    ) -> bool {
         let _profile_guard =
             ProfileGuard::new(ProfileStatisticsName::RuntimeFilterInlistMinMaxTime);
         for entry in self.exprs.iter() {
@@ -180,11 +189,14 @@ impl RuntimeStatsPruner {
             entry.stats.record_inlist_min_max(
                 elapsed.as_nanos() as u64,
                 if should_prune { rows as u64 } else { 0 },
-                if should_prune { 1 } else { 0 },
+                if should_prune { parts as u64 } else { 0 },
             );
 
             if should_prune {
-                Profile::record_usize_profile(ProfileStatisticsName::RuntimeFilterPruneParts, 1);
+                Profile::record_usize_profile(
+                    ProfileStatisticsName::RuntimeFilterPruneParts,
+                    parts,
+                );
                 return true;
             }
         }

@@ -114,6 +114,8 @@ CommitSink
             ├── probe keys: []
             ├── keys is null equal: []
             ├── filters: [t1.a (#1) > t.a (#0)]
+            ├── build join filters:
+            │   └── filter id:0, build key:t.a (#0), probe targets:[t1.a (#1)@scan1], filter type:min_max, op:>
             ├── estimated rows: 7.00
             ├── TableScan(Build)
             │   ├── table: default.default.t2
@@ -136,6 +138,7 @@ CommitSink
                 ├── partitions scanned: 3
                 ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 3 to 3 cost: <slt:ignore>>, blocks: <range pruning: 3 to 3 cost: <slt:ignore>>]
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 15.00
 
 ## check there is no add row_number.
@@ -155,6 +158,8 @@ CommitSink
             ├── probe keys: []
             ├── keys is null equal: []
             ├── filters: [t1.a (#1) < t2.a (#0)]
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#1)@scan1], filter type:min_max, op:<
             ├── estimated rows: 7.00
             ├── TableScan(Build)
             │   ├── table: default.default.t2
@@ -177,6 +182,7 @@ CommitSink
                 ├── partitions scanned: 3
                 ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 3 to 3 cost: <slt:ignore>>, blocks: <range pruning: 3 to 3 cost: <slt:ignore>>]
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 15.00
 
 query II
@@ -260,7 +266,7 @@ CommitSink
                     ├── keys is null equal: [false]
                     ├── filters: []
                     ├── build join filters(distributed):
-                    │   └── filter id:0, build key:CAST(t2.a (#0) AS Decimal(38, 5) NULL), probe targets:[CAST(t1.a (#1) AS Decimal(38, 5) NULL)@scan1], filter type:inlist
+                    │   └── filter id:0, build key:CAST(t2.a (#0) AS Decimal(38, 5) NULL), probe targets:[CAST(t1.a (#1) AS Decimal(38, 5) NULL)@scan1], filter type:inlist,min_max
                     ├── estimated rows: 0.00
                     ├── Exchange(Build)
                     │   ├── output columns: [stage._$1 (#0)]

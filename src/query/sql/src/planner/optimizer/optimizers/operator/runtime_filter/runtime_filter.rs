@@ -15,8 +15,6 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
-use databend_common_expression::type_check::common_super_type;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::MetadataRef;
 use crate::binder::JoinPredicate;
@@ -37,7 +35,7 @@ use crate::plans::RuntimeFilterOp;
 use crate::plans::ScalarExpr;
 use crate::plans::ScanRuntimeFilter;
 use crate::plans::as_runtime_filter_predicate;
-use crate::plans::is_min_max_runtime_filter_type;
+use crate::plans::range_runtime_filter_common_type;
 use crate::plans::runtime_filter_predicate;
 
 /// Filter push-down rules that move runtime filter predicates towards scans.
@@ -146,7 +144,6 @@ impl RuntimeFilterPlanner<'_> {
             let rel_expr = RelExpr::with_s_expr(&s_expr);
             let probe_prop = rel_expr.derive_relational_prop_child(0)?;
             let build_prop = rel_expr.derive_relational_prop_child(1)?;
-            let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
             for condition in join.non_equi_conditions.iter() {
                 let Some((op, probe_key, build_key)) =
                     extract_range_condition(condition, &probe_prop, &build_prop)
@@ -165,14 +162,13 @@ impl RuntimeFilterPlanner<'_> {
                 {
                     continue;
                 }
-                let Some(common_ty) = common_super_type(
-                    probe_key.data_type().into_owned(),
-                    build_key.data_type().into_owned(),
-                    cast_rules,
-                ) else {
-                    continue;
-                };
-                if !is_min_max_runtime_filter_type(&common_ty.remove_nullable()) {
+                if range_runtime_filter_common_type(
+                    op,
+                    probe_key.data_type().as_ref(),
+                    build_key.data_type().as_ref(),
+                )
+                .is_none()
+                {
                     continue;
                 }
                 let id = self.metadata.write().next_join_runtime_filter_key();
@@ -416,12 +412,13 @@ mod tests {
             Some((RuntimeFilterOp::Gt, &p, &b))
         );
 
-        let (a, a2, fp, lo, fb) = (
+        let (a, a2, fp, lo, fb, sb) = (
             col(0, i64_ty.clone()),
             col(1, i64_ty.clone()),
             col(2, DataType::Boolean),
             col(3, i64_ty),
             col(4, DataType::Boolean),
+            col(5, DataType::String),
         );
         let mixed: ScalarExpr = FunctionCall::new(None, "gt", vec![], vec![
             FunctionCall::new(None, "plus", vec![], vec![a.clone(), lo.clone()])?.into(),
@@ -437,7 +434,7 @@ mod tests {
         });
         let build = SExpr::create_leaf(Scan {
             table_index: 1,
-            columns: [3, 4].into_iter().map(Symbol::new).collect(),
+            columns: [3, 4, 5].into_iter().map(Symbol::new).collect(),
             ..Default::default()
         });
         let metadata = Metadata::default_ref();
@@ -453,6 +450,8 @@ mod tests {
         ])?
         .into();
         let bool_cmp: ScalarExpr = FunctionCall::new(None, "gt", vec![], vec![fp, fb])?.into();
+        let mixed_int_str: ScalarExpr =
+            FunctionCall::new(None, "lt", vec![], vec![a.clone(), sb])?.into();
         let nondet: ScalarExpr = FunctionCall::new(None, "lt", vec![], vec![
             a.clone(),
             FunctionCall::new(None, "plus", vec![], vec![
@@ -467,7 +466,7 @@ mod tests {
         for join in [
             Join {
                 join_type: JoinType::Inner,
-                non_equi_conditions: vec![multi, bool_cmp, nondet],
+                non_equi_conditions: vec![multi, bool_cmp, mixed_int_str, nondet],
                 ..Default::default()
             },
             Join {

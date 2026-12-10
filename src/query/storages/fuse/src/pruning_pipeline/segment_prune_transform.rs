@@ -95,7 +95,11 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
                 let segment = pruned_segments.pop().unwrap();
                 if let Some(pruner) = &runtime_stats_pruner {
                     let summary = segment.1.summary();
-                    if pruner.should_prune(Some(&summary.col_stats), summary.row_count as usize) {
+                    if pruner.should_prune_with_parts(
+                        Some(&summary.col_stats),
+                        summary.row_count as usize,
+                        summary.block_count as usize,
+                    ) {
                         return Ok(None);
                     }
                 }
