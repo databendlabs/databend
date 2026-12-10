@@ -78,6 +78,7 @@ use super::query::HttpQueryRequest;
 use super::query::HttpQueryResponseInternal;
 use super::query::PageManager;
 use super::query::QueryStart;
+use super::query::ReplayRefusal;
 use super::query::ResponseState;
 use super::query::check_replay_safe;
 use super::query::execute_state::ARROW_FEATURE_NEGOTIATION_VERSION;
@@ -797,6 +798,14 @@ pub(crate) async fn query_handler(
                 "no retained submission in an active transaction",
             ));
         }
+        // Restoring such a session drops its temporary tables, which a refusal must keep.
+        if require_read_only && ctx.resets_worksheet_session(&req.session) {
+            return Ok(submission_outcome_unknown(
+                ctx,
+                attempt,
+                "no retained submission, and restoring the session would reset it",
+            ));
+        }
         let sql = req.sql.clone();
 
         let arrow_result_version =
@@ -807,7 +816,9 @@ pub(crate) async fn query_handler(
         match HttpQuery::try_create(ctx, &req, arrow_result_version, arrow_features.clone()).await {
             // The original may have run: a failure to restore its session says nothing about it.
             Err(err) if require_read_only => {
-                info!(query_id = ctx.query_id; "Cannot restore the session of a retried submission: {err}");
+                // The message may quote SQL.
+                info!(query_id = ctx.query_id;
+                    "Cannot restore the session of a retried submission: {} ({})", err.name(), err.code());
                 Ok(submission_outcome_unknown(
                     ctx,
                     attempt,
@@ -826,21 +837,10 @@ pub(crate) async fn query_handler(
                     let query_ctx = query
                         .starting_context()
                         .map_err(HttpErrorCode::server_error)?;
-                    if let Err(err) = check_replay_safe(&query_ctx, &sql, req.params.as_ref()).await
+                    if let Err(refusal) =
+                        check_replay_safe(&query_ctx, &sql, req.params.as_ref()).await
                     {
-                        let reason = if err.code() == ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN {
-                            err.message()
-                        } else {
-                            format!(
-                                "the statement cannot be checked for replay: {}",
-                                err.message()
-                            )
-                        };
-                        return Ok(submission_outcome_unknown(
-                            ctx,
-                            attempt,
-                            &format!("no retained submission, and {reason}"),
-                        ));
+                        return Ok(replay_refused(ctx, attempt, refusal));
                     }
                     // In case the binder still finds SQL to run.
                     query_ctx.forbid_nested_execution();
@@ -1031,6 +1031,29 @@ fn is_outcome_unknown(resp: &HttpQueryResponseInternal) -> bool {
         .error
         .as_ref()
         .is_some_and(|err| err.code() == ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN)
+}
+
+fn replay_refused(
+    ctx: &HttpQueryContext,
+    attempt: QueryAttempt,
+    refusal: ReplayRefusal,
+) -> Response {
+    match refusal {
+        ReplayRefusal::Statement(reason) => submission_outcome_unknown(
+            ctx,
+            attempt,
+            &format!("no retained submission, and the statement is not replay safe: {reason}"),
+        ),
+        // The check ran before privileges were checked: keep what it found from the client.
+        ReplayRefusal::Hidden(detail) => {
+            info!(query_id = ctx.query_id; "Retried submission is not replayed: {detail}");
+            submission_outcome_unknown(
+                ctx,
+                attempt,
+                "no retained submission, and the statement cannot be shown to be replay safe",
+            )
+        }
+    }
 }
 
 fn submission_outcome_unknown(

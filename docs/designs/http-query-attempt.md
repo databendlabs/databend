@@ -36,7 +36,17 @@ only if running it twice is harmless. The handler decides before it starts the
 query and answers no when in doubt, so a refused retry gets `1136` as the
 response to its POST, whatever its `wait_time_secs`. A failure to restore the
 session, to parse the statement or to resolve a name it reads is answered with
-`1136` too: it says nothing about the original.
+`1136` too: it says nothing about the original. So is a retry whose sticky node
+is no longer in the cluster, where a first send gets `SessionNodeLost`.
+
+Refusing must leave the session as it was. A retry in an active transaction is
+refused before the stored transaction is touched, and a worksheet retry whose
+session carries no internal state is refused before restoring it would drop
+the session's temporary tables.
+
+The response names the reason only if it is in the statement the client sent.
+A reason found in the catalog or in a stored view definition is only logged,
+since privileges are not checked yet, and a log never quotes SQL text.
 
 The decision is made from the syntax, not the bound plan, because binding can
 run SQL: a subquery in a table function argument or a time travel point, the
@@ -45,9 +55,9 @@ statement is replay safe only if all of these hold:
 
 - It is a query (`SELECT`, including `WITH` and set operations). `EXPLAIN`,
   DML, DDL, `COPY`, `CALL` and scripts are not.
-- The session has no active transaction. A retry in an active transaction is
-  refused before the stored transaction is touched, so the session can still
-  continue it.
+- The session has no active transaction.
+- It has no hints: `SET_VAR` can change how names resolve when the planner
+  applies it before binding.
 - It has no table function (a UDTF may take the name of a row generator such
   as `numbers`), no stage or URI source, no time travel or `CHANGES` clause, no
   table `WITH` options (`consume` advances a stream), no `PIVOT` or `UNPIVOT`,
@@ -58,7 +68,8 @@ statement is replay safe only if all of these hold:
   Fuse table, a system table, or a view whose definition is replay safe by
   these rules, checked in the view's own namespace. Streams, materialized
   views, tables with a masking or row access policy, and other engines are
-  refused. A name that may denote both a CTE and a table is refused.
+  refused. A name that may denote both a CTE and a table is refused; as in the
+  binder, a qualified name in ordinary SQL denotes a table.
 
 The handler resolves these names through the query's context, which keeps the
 table object it returns for the rest of the query. Binding then reads the same

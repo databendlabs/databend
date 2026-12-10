@@ -22,6 +22,7 @@ use databend_common_base::base::GlobalInstance;
 use databend_common_base::headers::HEADER_AUTH_METHOD;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_NODE_ID;
+use databend_common_base::headers::HEADER_QUERY_ATTEMPT;
 use databend_common_base::headers::HEADER_QUERY_CONTEXT;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_STICKY;
@@ -620,8 +621,19 @@ async fn sticky_node_lost_response(
     sticky_node_id: &str,
     endpoint_kind: EndpointKind,
 ) -> Response {
+    // A retried submission may have run on the lost node: its outcome is unknown,
+    // which a failed start would deny. See `docs/designs/http-query-attempt.md`.
+    let is_retried_submission = matches!(endpoint_kind, EndpointKind::StartQuery)
+        && req
+            .headers()
+            .get(HEADER_QUERY_ATTEMPT)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|attempt| attempt > 0);
     let session = match endpoint_kind {
-        EndpointKind::StartQuery => request_body_session_conf(&mut req).await,
+        EndpointKind::StartQuery if !is_retried_submission => {
+            request_body_session_conf(&mut req).await
+        }
         _ => None,
     };
     let msg = format!(
@@ -629,6 +641,13 @@ async fn sticky_node_lost_response(
         get_request_info(req)
     );
     warn!("{}", msg);
+    if is_retried_submission {
+        let err = ErrorCode::QuerySubmissionOutcomeUnknown(format!(
+            "Query submission outcome unknown: sticky node '{sticky_node_id}' not found in cluster"
+        ));
+        metrics_incr_http_response_errors_count(err.name(), err.code());
+        return HttpErrorCode::new(err, StatusCode::CONFLICT).as_response();
+    }
     let err = ErrorCode::SessionNodeLost(msg);
     metrics_incr_http_response_errors_count(err.name(), err.code());
     // Built here instead of returned as Err: the outer `json_response`

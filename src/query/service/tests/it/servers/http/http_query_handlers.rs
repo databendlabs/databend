@@ -28,6 +28,8 @@ use databend_common_base::base::get_free_tcp_port;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_QUERY_ATTEMPT;
 use databend_common_base::headers::HEADER_QUERY_ID;
+use databend_common_base::headers::HEADER_SESSION_ID;
+use databend_common_base::headers::HEADER_STICKY;
 use databend_common_base::headers::HEADER_VERSION;
 use databend_common_config::UserAuthConfig;
 use databend_common_config::UserConfig;
@@ -3315,6 +3317,12 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
             "attempt-read-only-view",
             "SELECT COUNT(*) + 1 FROM query_attempt_v2 JOIN query_attempt_t USING (a)",
         ),
+        // A qualified name is a table, even if a CTE has its name.
+        (
+            "attempt-read-only-qualified",
+            "WITH query_attempt_t AS (SELECT 5 AS a) \
+             SELECT COUNT(*) + 1 FROM default.query_attempt_t",
+        ),
     ] {
         let response = submit(query_id, "1", sql)?
             .do_request_raw(Method::POST, "/v1/query")
@@ -3326,6 +3334,7 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     }
 
     // Refused before planning, so the binder does not run any part of them.
+    const HIDDEN: &str = "the statement cannot be shown to be replay safe";
     for (query_id, sql, reason) in [
         // Table functions, even row generators, which a UDTF may shadow.
         (
@@ -3344,9 +3353,21 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
             "calls `nextval`",
         ),
         (
+            "attempt-hint",
+            "SELECT /*+ SET_VAR(unquoted_ident_case_sensitive = 1) */ COUNT(*) FROM query_attempt_t",
+            "it has hints",
+        ),
+        // What is found in stored definitions or the catalog is not shown,
+        // as privileges are not checked yet.
+        (
             "attempt-view-table-function",
             "SELECT * FROM query_attempt_numbers_v",
-            "table function `numbers`",
+            HIDDEN,
+        ),
+        (
+            "attempt-qualified-missing",
+            "WITH query_attempt_c AS (SELECT 1 AS a) SELECT * FROM default.query_attempt_c",
+            HIDDEN,
         ),
         (
             "attempt-consume",
@@ -3366,7 +3387,7 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
         (
             "attempt-unknown-table",
             "SELECT * FROM query_attempt_missing",
-            "cannot be checked for replay",
+            HIDDEN,
         ),
     ] {
         let response = submit(query_id, "1", sql)?
@@ -3374,12 +3395,14 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
             .await?;
         assert_eq!(response.status(), StatusCode::CONFLICT, "{sql}");
         let body: serde_json::Value = response.into_body().into_json().await?;
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains(reason)),
-            "{sql}: {body}"
-        );
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(reason), "{sql}: {body}");
+        if reason == HIDDEN {
+            assert!(
+                !message.contains("query_attempt") && !message.contains("numbers"),
+                "{sql}: {body}"
+            );
+        }
         assert_outcome_unknown(body);
     }
     let (status, next) = post_sql_to_endpoint_new_session(
@@ -3397,17 +3420,117 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     );
 
     // The refusal is the POST response, even when the client does not wait.
-    let mut request = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": insert,
-        "pagination": {"wait_time_secs": 0},
-    }));
-    request
+    for (query_id, sql) in [
+        ("attempt-no-wait", insert),
+        (
+            "attempt-no-wait-missing",
+            "WITH query_attempt_c AS (SELECT 1 AS a) SELECT * FROM default.query_attempt_c",
+        ),
+    ] {
+        let mut request = TestHttpQueryRequest::new(serde_json::json!({
+            "sql": sql,
+            "pagination": {"wait_time_secs": 0},
+        }));
+        request.headers.insert(HEADER_QUERY_ID, query_id.parse()?);
+        request.headers.insert(HEADER_QUERY_ATTEMPT, "1".parse()?);
+        let response = request.do_request_raw(Method::POST, "/v1/query").await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{sql}");
+        assert_outcome_unknown(response.into_body().into_json().await?);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_query_attempt_refusal_keeps_worksheet_session() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let worksheet =
+        |sql: &str, session: &serde_json::Value| -> anyhow::Result<TestHttpQueryRequest> {
+            let mut request = TestHttpQueryRequest::new(serde_json::json!({
+                "sql": sql,
+                "pagination": {"wait_time_secs": 5},
+                "session": session,
+            }));
+            request
+                .headers
+                .insert(header::USER_AGENT, "Mozilla/5.0".parse()?);
+            request
+                .headers
+                .insert(HEADER_SESSION_ID, "query-attempt-worksheet".parse()?);
+            Ok(request)
+        };
+    let mut session = serde_json::json!({});
+    for sql in [
+        "CREATE TEMP TABLE query_attempt_tmp (a INT)",
+        "INSERT INTO query_attempt_tmp VALUES (1)",
+    ] {
+        let response = worksheet(sql, &session)?
+            .do_request_raw(Method::POST, "/v1/query")
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{sql}");
+        let body: serde_json::Value = response.into_body().into_json().await?;
+        assert!(body["error"].is_null(), "{sql}: {body}");
+        session = body["session"].clone();
+    }
+
+    // Restoring a worksheet session without its internal state drops its
+    // temporary tables, so a missed retry carrying one is refused first.
+    let mut retry = worksheet("SELECT 1", &serde_json::json!({"settings": {}}))?;
+    retry
         .headers
-        .insert(HEADER_QUERY_ID, "attempt-no-wait".parse()?);
-    request.headers.insert(HEADER_QUERY_ATTEMPT, "1".parse()?);
-    let response = request.do_request_raw(Method::POST, "/v1/query").await?;
+        .insert(HEADER_QUERY_ID, "attempt-worksheet".parse()?);
+    retry.headers.insert(HEADER_QUERY_ATTEMPT, "1".parse()?);
+    let response = retry.do_request_raw(Method::POST, "/v1/query").await?;
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_outcome_unknown(response.into_body().into_json().await?);
+    let body: serde_json::Value = response.into_body().into_json().await?;
+    assert_eq!(
+        body["error"]["code"],
+        ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN,
+        "{body}"
+    );
+
+    let response = worksheet("SELECT COUNT(*) FROM query_attempt_tmp", &session)?
+        .do_request_raw(Method::POST, "/v1/query")
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.into_body().into_json().await?;
+    assert_eq!(body["data"], serde_json::json!([["1"]]), "{body}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_query_attempt_on_lost_sticky_node() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    // The original may have run on the lost node; a first send did not.
+    for (attempt, status, code) in [
+        (
+            Some("1"),
+            StatusCode::CONFLICT,
+            ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN,
+        ),
+        (
+            Some("0"),
+            StatusCode::BAD_REQUEST,
+            ErrorCode::SESSION_NODE_LOST,
+        ),
+        (None, StatusCode::BAD_REQUEST, ErrorCode::SESSION_NODE_LOST),
+    ] {
+        let mut request = TestHttpQueryRequest::new(serde_json::json!({"sql": "SELECT 1"}));
+        request
+            .headers
+            .insert(HEADER_QUERY_ID, "attempt-lost-sticky-node".parse()?);
+        request
+            .headers
+            .insert(HEADER_STICKY, "query-attempt-lost-node".parse()?);
+        if let Some(attempt) = attempt {
+            request
+                .headers
+                .insert(HEADER_QUERY_ATTEMPT, attempt.parse()?);
+        }
+        let response = request.do_request_raw(Method::POST, "/v1/query").await?;
+        assert_eq!(response.status(), status, "{attempt:?}");
+        let body: serde_json::Value = response.into_body().into_json().await?;
+        assert_eq!(body["error"]["code"], code, "{attempt:?}: {body}");
+    }
     Ok(())
 }
 

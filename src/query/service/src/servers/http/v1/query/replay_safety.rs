@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::Query;
+use databend_common_ast::ast::SelectStmt;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableRef;
 use databend_common_ast::ast::TableReference;
@@ -46,6 +47,7 @@ use databend_common_functions::ASYNC_FUNCTIONS;
 use databend_common_functions::is_builtin_function;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_ENGINE;
 use databend_common_sql::Binder;
+use databend_common_sql::CteResolution;
 use databend_common_sql::DefinitionScope;
 use databend_common_sql::Metadata;
 use databend_common_sql::NameResolutionContext;
@@ -56,6 +58,7 @@ use databend_common_sql::normalize_identifier;
 use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_storages_common_table_meta::table::is_fuse_engine;
+use log::info;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSession;
@@ -80,39 +83,58 @@ use crate::sql::plans::Visitor as ScalarVisitor;
 /// refused as too costly to check.
 const MAX_TABLE_REFERENCES: usize = 256;
 
+/// Why a missed retry may not run again.
+pub(crate) enum ReplayRefusal {
+    /// Found in the statement the client sent, so the client may be told.
+    Statement(String),
+    /// Found in catalog objects or stored definitions, which the client may
+    /// not be allowed to see, or a failure to check, whose message may quote
+    /// SQL. For the server log only; it never contains SQL text.
+    Hidden(String),
+}
+
+impl ReplayRefusal {
+    fn error(err: &ErrorCode) -> Self {
+        Self::Hidden(format!("{} ({})", err.name(), err.code()))
+    }
+}
+
 /// `Ok` if `sql` may run again although an earlier submission of it may have
-/// run. Every error, including a failure to resolve a name, means it may not.
+/// run. Every failure, including one to resolve a name, means it may not.
 pub(crate) async fn check_replay_safe(
     ctx: &Arc<QueryContext>,
     sql: &str,
     params: Option<&serde_json::Value>,
-) -> Result<()> {
+) -> std::result::Result<(), ReplayRefusal> {
     if ctx.txn_mgr().lock().is_active() {
-        return Err(not_replay_safe("it runs in an active transaction"));
+        return Err(ReplayRefusal::Statement(
+            "it runs in an active transaction".to_string(),
+        ));
     }
     // Parse as the planner will, so the check sees the statement that runs.
     let planner = Planner::new(ctx.clone());
     let extras = match params {
-        Some(params) => planner.parse_sql_with_params(sql, params)?,
-        None => planner.parse_sql(sql)?,
-    };
+        Some(params) => planner.parse_sql_with_params(sql, params),
+        None => planner.parse_sql(sql),
+    }
+    .map_err(|err| ReplayRefusal::error(&err))?;
     let Statement::Query(query) = extras.statement else {
-        return Err(not_replay_safe("it is not a query"));
+        return Err(ReplayRefusal::Statement("it is not a query".to_string()));
     };
 
     let settings = ctx.get_settings();
     let mut check = ReplayCheck {
         ctx: ctx.clone(),
-        name_resolution_ctx: NameResolutionContext::try_from(settings.as_ref())?,
-        dialect: settings.get_sql_dialect()?,
+        // The statement has no hints, which the planner would apply first.
+        name_resolution_ctx: NameResolutionContext::try_from(settings.as_ref())
+            .map_err(|err| ReplayRefusal::error(&err))?,
+        dialect: settings
+            .get_sql_dialect()
+            .map_err(|err| ReplayRefusal::error(&err))?,
         checked_views: HashSet::new(),
         table_references: 0,
     };
-    check.check(query, DefinitionScope::session()).await
-}
-
-fn not_replay_safe(reason: impl std::fmt::Display) -> ErrorCode {
-    ErrorCode::QuerySubmissionOutcomeUnknown(format!("the statement is not replay safe: {reason}"))
+    check.check(query).await
 }
 
 struct ReplayCheck {
@@ -123,18 +145,35 @@ struct ReplayCheck {
     table_references: usize,
 }
 
+/// A query to check, and the view whose definition it is, if any.
+struct Pending {
+    query: Box<Query>,
+    scope: DefinitionScope,
+    view: Option<String>,
+}
+
 impl ReplayCheck {
     /// Checks a query and, through the views it reads, their definitions. A
     /// view definition binds in its own namespace, without the caller's CTEs.
-    async fn check(&mut self, query: Box<Query>, scope: DefinitionScope) -> Result<()> {
-        let mut pending = vec![(query, scope)];
-        while let Some((query, scope)) = pending.pop() {
+    async fn check(&mut self, query: Box<Query>) -> std::result::Result<(), ReplayRefusal> {
+        let mut pending = vec![Pending {
+            query,
+            scope: DefinitionScope::session(),
+            view: None,
+        }];
+        while let Some(Pending { query, scope, view }) = pending.pop() {
             let mut syntax = SyntaxCheck {
                 name_resolution_ctx: &self.name_resolution_ctx,
+                cte_resolution: scope.cte_resolution(),
                 ctes: vec![],
                 tables: vec![],
             };
-            query.walk(&mut syntax)?;
+            if let Err(reason) = query.walk(&mut syntax) {
+                return Err(match view {
+                    None => ReplayRefusal::Statement(reason),
+                    Some(view) => ReplayRefusal::Hidden(format!("view {view}: {reason}")),
+                });
+            }
 
             // The same names the binder resolves, in the same namespace.
             let names = {
@@ -162,11 +201,14 @@ impl ReplayCheck {
             for (catalog, database, name, may_name_cte) in names {
                 self.table_references += 1;
                 if self.table_references > MAX_TABLE_REFERENCES {
-                    return Err(not_replay_safe("it reads too many tables to check"));
+                    return Err(ReplayRefusal::Hidden(
+                        "it reads too many tables to check".to_string(),
+                    ));
                 }
+                let object = format!("{catalog}.{database}.{name}");
                 if catalog != CATALOG_DEFAULT {
-                    return Err(not_replay_safe(format!(
-                        "`{catalog}.{database}.{name}` is not in the default catalog"
+                    return Err(ReplayRefusal::Hidden(format!(
+                        "{object} is not in the default catalog"
                     )));
                 }
                 // Through the query's table cache, so the binder sees this object
@@ -186,34 +228,44 @@ impl ReplayCheck {
                     {
                         continue;
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(ReplayRefusal::error(&err)),
                 };
                 if may_name_cte {
-                    return Err(not_replay_safe(format!(
-                        "`{name}` names both a CTE and a table"
+                    return Err(ReplayRefusal::Hidden(format!(
+                        "{object} names both a CTE and a table"
                     )));
                 }
-                match readable_kind(table.as_ref(), &database)? {
-                    Readable::Table => {}
-                    Readable::View => {
+                match readable_kind(table.as_ref(), &database) {
+                    Err(reason) => {
+                        return Err(ReplayRefusal::Hidden(format!("{object} {reason}")));
+                    }
+                    Ok(Readable::Table) => {}
+                    Ok(Readable::View) => {
                         if !self
                             .checked_views
                             .insert((catalog, database.clone(), name.clone()))
                         {
                             continue;
                         }
-                        let definition = table.options().get(QUERY).ok_or_else(|| {
-                            not_replay_safe(format!("view `{database}.{name}` has no definition"))
-                        })?;
-                        let tokens = tokenize_sql(definition)?;
-                        let (stmt, _) = parse_sql(&tokens, self.dialect)?;
-                        let Statement::Query(query) = stmt else {
-                            return Err(not_replay_safe(format!(
-                                "view `{database}.{name}` is not defined by a query"
+                        let Some(definition) = table.options().get(QUERY) else {
+                            return Err(ReplayRefusal::Hidden(format!(
+                                "view {object} has no definition"
                             )));
                         };
-                        pending
-                            .push((query, DefinitionScope::from_stored_options(table.options())));
+                        let stmt = tokenize_sql(definition)
+                            .and_then(|tokens| parse_sql(&tokens, self.dialect))
+                            .map_err(|err| ReplayRefusal::error(&ErrorCode::from(err)))?
+                            .0;
+                        let Statement::Query(query) = stmt else {
+                            return Err(ReplayRefusal::Hidden(format!(
+                                "view {object} is not defined by a query"
+                            )));
+                        };
+                        pending.push(Pending {
+                            query,
+                            scope: DefinitionScope::from_stored_options(table.options()),
+                            view: Some(object),
+                        });
                     }
                 }
             }
@@ -223,26 +275,29 @@ impl ReplayCheck {
 }
 
 /// Rejects syntax that may have side effects or run SQL while binding, and
-/// collects the table names to resolve.
+/// collects the table names to resolve. Its error is the reason.
 struct SyntaxCheck<'a> {
     name_resolution_ctx: &'a NameResolutionContext,
+    cte_resolution: CteResolution,
     /// The CTE names of the enclosing queries.
     ctes: Vec<Vec<String>>,
     /// Each table name, and whether it may name a CTE instead.
     tables: Vec<(TableRef, bool)>,
 }
 
+type SyntaxResult<T> = std::result::Result<T, String>;
+
 impl Visitor for SyntaxCheck<'_> {
-    type Error = ErrorCode;
+    type Error = String;
     type Break = ();
 
-    fn visit_query(&mut self, query: &Query) -> Result<VisitControl> {
+    fn visit_query(&mut self, query: &Query) -> SyntaxResult<VisitControl> {
         let mut names = vec![];
         if let Some(with) = &query.with {
             for cte in &with.ctes {
                 // Binding a materialized CTE creates a temporary table.
                 if cte.user_specified_materialized || cte.materialized {
-                    return Err(not_replay_safe("it has a materialized CTE"));
+                    return Err("it has a materialized CTE".to_string());
                 }
                 names.push(normalize_identifier(&cte.alias.name, self.name_resolution_ctx).name);
             }
@@ -251,12 +306,21 @@ impl Visitor for SyntaxCheck<'_> {
         Ok(VisitControl::Continue)
     }
 
-    fn leave_query(&mut self, _query: &Query) -> Result<()> {
+    fn leave_query(&mut self, _query: &Query) -> SyntaxResult<()> {
         self.ctes.pop();
         Ok(())
     }
 
-    fn visit_table_reference(&mut self, table: &TableReference) -> Result<VisitControl> {
+    fn visit_select_stmt(&mut self, select: &SelectStmt) -> SyntaxResult<VisitControl> {
+        // The planner applies SET_VAR hints before binding. They can change how
+        // names resolve, so the names checked here might not be the names bound.
+        if select.hints.is_some() {
+            return Err("it has hints".to_string());
+        }
+        Ok(VisitControl::Continue)
+    }
+
+    fn visit_table_reference(&mut self, table: &TableReference) -> SyntaxResult<VisitControl> {
         // Exhaustive, so that new syntax needs a decision here.
         match table {
             TableReference::Table {
@@ -272,40 +336,42 @@ impl Visitor for SyntaxCheck<'_> {
                 // A time travel point may be a subquery that the binder runs, and
                 // WITH options may consume a stream.
                 if temporal.is_some() {
-                    return Err(not_replay_safe("it reads a table at a time travel point"));
+                    return Err("it reads a table at a time travel point".to_string());
                 }
                 if with_options.is_some() {
-                    return Err(not_replay_safe("it reads a table with options"));
+                    return Err("it reads a table with options".to_string());
                 }
                 if pivot.is_some() || unpivot.is_some() {
-                    return Err(not_replay_safe("it uses PIVOT or UNPIVOT"));
+                    return Err("it uses PIVOT or UNPIVOT".to_string());
                 }
-                // Any CTE of this name: the binder may still resolve a table of
-                // the same name, so such a name is refused if a table exists.
+                // A name the binder may resolve to a CTE: it then still resolves
+                // a table of the same name if no CTE of an enclosing query has it,
+                // so such a name is refused if a table exists.
                 let name = normalize_identifier(&table.table, self.name_resolution_ctx).name;
-                let may_name_cte = self.ctes.iter().flatten().any(|cte| *cte == name);
+                let may_name_cte = self
+                    .cte_resolution
+                    .may_reference_cte(table.database.is_some())
+                    && self.ctes.iter().flatten().any(|cte| *cte == name);
                 self.tables.push((table.clone(), may_name_cte));
             }
             TableReference::TableFunction { name, .. } => {
                 // Even row generators: a UDTF may take the name of one.
-                return Err(not_replay_safe(format!(
-                    "it calls the table function `{name}`"
-                )));
+                return Err(format!("it calls the table function `{name}`"));
             }
             TableReference::Subquery { pivot, unpivot, .. } => {
                 if pivot.is_some() || unpivot.is_some() {
-                    return Err(not_replay_safe("it uses PIVOT or UNPIVOT"));
+                    return Err("it uses PIVOT or UNPIVOT".to_string());
                 }
             }
             TableReference::Join { .. } => {}
             TableReference::Location { .. } => {
-                return Err(not_replay_safe("it reads a stage or a URI"));
+                return Err("it reads a stage or a URI".to_string());
             }
         }
         Ok(VisitControl::Continue)
     }
 
-    fn visit_function_call(&mut self, call: &FunctionCall) -> Result<VisitControl> {
+    fn visit_function_call(&mut self, call: &FunctionCall) -> SyntaxResult<VisitControl> {
         // The type checker looks up a UDF only for a name that is none of
         // these, and a UDF may not take a built-in name.
         let name = call.name.name.to_ascii_lowercase();
@@ -315,17 +381,14 @@ impl Visitor for SyntaxCheck<'_> {
                 .chain(TypeChecker::<()>::all_rewrite_functions())
                 .any(|function| AsRef::<str>::as_ref(function).eq_ignore_ascii_case(&name));
         if !is_builtin {
-            return Err(not_replay_safe(format!(
-                "`{}` is not a built-in function",
-                call.name
-            )));
+            return Err(format!("`{}` is not a built-in function", call.name));
         }
         // Such as `nextval`, which advances a sequence.
         if ASYNC_FUNCTIONS
             .iter()
             .any(|function| AsRef::<str>::as_ref(function).eq_ignore_ascii_case(&name))
         {
-            return Err(not_replay_safe(format!("it calls `{name}`")));
+            return Err(format!("it calls `{name}`"));
         }
         Ok(VisitControl::Continue)
     }
@@ -337,20 +400,17 @@ enum Readable {
 }
 
 /// Whether reading `table` has no side effect, given that a view's
-/// definition is checked separately.
-fn readable_kind(table: &dyn Table, database: &str) -> Result<Readable> {
-    let name = table.name();
+/// definition is checked separately. The error completes "<table> ...".
+fn readable_kind(table: &dyn Table, database: &str) -> std::result::Result<Readable, String> {
     if table.is_stream() || table.has_changes_source() {
-        return Err(not_replay_safe(format!("`{name}` reads change data")));
+        return Err("reads change data".to_string());
     }
     // A policy's expression is part of every query of the table.
     if table.get_table_info().meta.has_security_policy() {
-        return Err(not_replay_safe(format!(
-            "`{name}` has a masking or row access policy"
-        )));
+        return Err("has a masking or row access policy".to_string());
     }
     if table.table_args().is_some() {
-        return Err(not_replay_safe(format!("`{name}` is a table function")));
+        return Err("is a table function".to_string());
     }
     let engine = table.engine();
     if engine == VIEW_ENGINE {
@@ -358,26 +418,34 @@ fn readable_kind(table: &dyn Table, database: &str) -> Result<Readable> {
     } else if is_fuse_engine(engine) || database.eq_ignore_ascii_case("system") {
         Ok(Readable::Table)
     } else if engine == MATERIALIZED_VIEW_ENGINE {
-        Err(not_replay_safe(format!("`{name}` is a materialized view")))
+        Err("is a materialized view".to_string())
     } else {
-        Err(not_replay_safe(format!(
-            "`{name}` is a table of engine {engine}"
-        )))
+        Err(format!("has engine {engine}"))
     }
 }
 
 /// Checks the bound plan of a statement that `check_replay_safe` accepted.
 /// It is a second line of defense against an object that the syntax check
 /// resolved differently than the binder, and refuses what that check refuses.
+/// It runs before privileges are checked, so the reason is only logged.
 pub(crate) fn check_replay_safe_plan(ctx: &QueryContext, plan: &Plan) -> Result<()> {
+    plan_refusal(ctx, plan).map_err(|reason| {
+        info!("Replayed statement refused after binding: {reason}");
+        ErrorCode::QuerySubmissionOutcomeUnknown(
+            "Query submission outcome unknown: the statement cannot be shown to be replay safe",
+        )
+    })
+}
+
+fn plan_refusal(ctx: &QueryContext, plan: &Plan) -> std::result::Result<(), String> {
     let Plan::Query {
         s_expr, metadata, ..
     } = plan
     else {
-        return Err(not_replay_safe("it is not a query"));
+        return Err("it is not a query".to_string());
     };
     if ctx.txn_mgr().lock().is_active() {
-        return Err(not_replay_safe("it runs in an active transaction"));
+        return Err("it runs in an active transaction".to_string());
     }
     check_tables(ctx, metadata)?;
     let safe = match s_expr.as_ref() {
@@ -385,32 +453,28 @@ pub(crate) fn check_replay_safe_plan(ctx: &QueryContext, plan: &Plan) -> Result<
         QueryPlan::Planned(planned) => expr_is_replay_safe(planned.expr()),
     };
     if !safe {
-        return Err(not_replay_safe(
-            "its plan calls a UDF or an async function, or writes",
-        ));
+        return Err("its plan calls a UDF or an async function, or writes".to_string());
     }
     Ok(())
 }
 
-fn check_tables(ctx: &QueryContext, metadata: &MetadataRef) -> Result<()> {
-    let catalog = ctx.get_default_catalog()?;
+fn check_tables(ctx: &QueryContext, metadata: &MetadataRef) -> std::result::Result<(), String> {
+    let catalog = ctx
+        .get_default_catalog()
+        .map_err(|err| format!("{} ({})", err.name(), err.code()))?;
     let metadata = metadata.read();
     for entry in metadata.tables() {
         let table = entry.table();
+        let object = format!("{}.{}.{}", entry.catalog(), entry.database(), table.name());
         // The binder registers table functions under the `system` database.
         if entry.database() == "system" && catalog.exists_table_function(table.name()) {
-            return Err(not_replay_safe(format!(
-                "`{}` is a table function",
-                table.name()
-            )));
+            return Err(format!("{object} is a table function"));
         }
         if entry.catalog() != CATALOG_DEFAULT {
-            return Err(not_replay_safe(format!(
-                "`{}` is not in the default catalog",
-                table.name()
-            )));
+            return Err(format!("{object} is not in the default catalog"));
         }
-        readable_kind(table.as_ref(), entry.database())?;
+        readable_kind(table.as_ref(), entry.database())
+            .map_err(|reason| format!("{object} {reason}"))?;
     }
     Ok(())
 }
