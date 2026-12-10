@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_ast::ast::UriLocation;
 use databend_common_base::runtime::CaptureLogSettings;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
@@ -25,11 +24,10 @@ use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_sql::Planner;
-use databend_common_sql::binder::parse_uri_location;
 use databend_common_sql::plans::Plan;
+use databend_common_storage::history_log_storage_matches;
 use log::info;
 
-use crate::history_tables::external::ExternalStorageConnection;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextTableAccess;
 
@@ -109,9 +107,12 @@ pub async fn get_alter_table_sql(
 /// 3. External1 -> External2: If the external table exist and new config connection is different from the current one, need manually drop the table and stage first.
 ///
 /// Note: We only support converting from internal to external.
+///
+/// `expected` is the storage params of `log_history` resolved from
+/// `log.history.storage`, `None` without external storage.
 pub async fn should_reset(
     context: Arc<QueryContext>,
-    connection: &Option<ExternalStorageConnection>,
+    expected: Option<&StorageParams>,
 ) -> Result<bool> {
     let table = get_log_table(context.clone()).await?;
 
@@ -126,16 +127,16 @@ pub async fn should_reset(
     let current_storage_params = table_info.meta.storage_params.as_ref();
 
     // Internal -> External
-    if current_storage_params.is_none() && connection.is_some() {
+    if current_storage_params.is_none() && expected.is_some() {
         info!(
             "Converting internal table to external table, current None vs new {:?}",
-            connection
+            expected
         );
         return Ok(true);
     }
 
     // External -> Internal
-    if current_storage_params.is_some() && connection.is_none() {
+    if current_storage_params.is_some() && expected.is_none() {
         info!(
             "Converting external table to internal table, current {:?} vs new None",
             current_storage_params
@@ -143,21 +144,11 @@ pub async fn should_reset(
         return Ok(false);
     }
 
-    if let Some(c) = connection {
-        let uri = format!("{}{}/", c.uri, "log_history");
-        let mut uri_location = UriLocation::from_uri(uri, c.params.clone())?;
-        let mut payload = ThreadTracker::new_tracking_payload();
-        payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
-
-        let (new_storage_params, _) = payload
-            // History storage comes from server config.
-            .tracking(parse_uri_location(&mut uri_location, true))
-            .await?;
-
+    if let Some(new_storage_params) = expected {
         // External1 -> External2
         // return error to prevent cyclic conversion
         let is_same_params = current_storage_params
-            .map(|sp| storage_params_equal(sp, &new_storage_params))
+            .map(|sp| history_log_storage_matches(sp, new_storage_params))
             .unwrap_or(false);
         if !is_same_params {
             info!(
@@ -186,35 +177,6 @@ pub async fn get_log_table(context: Arc<QueryContext>) -> Result<Option<Arc<dyn 
     }
 
     Ok(Some(table?))
-}
-
-fn storage_params_equal(lhs: &StorageParams, rhs: &StorageParams) -> bool {
-    match (lhs, rhs) {
-        (StorageParams::S3(left), StorageParams::S3(right)) => {
-            let mut left = left.clone();
-            let mut right = right.clone();
-            left.disable_credential_loader = false;
-            right.disable_credential_loader = false;
-            left.allow_credential_chain = None;
-            right.allow_credential_chain = None;
-            left == right
-        }
-        (StorageParams::Gcs(left), StorageParams::Gcs(right)) => {
-            let mut left = left.clone();
-            let mut right = right.clone();
-            left.allow_credential_chain = None;
-            right.allow_credential_chain = None;
-            left == right
-        }
-        (StorageParams::Azblob(left), StorageParams::Azblob(right)) => {
-            let mut left = left.clone();
-            let mut right = right.clone();
-            left.allow_credential_chain = None;
-            right.allow_credential_chain = None;
-            left == right
-        }
-        _ => lhs == rhs,
-    }
 }
 
 #[cfg(test)]
@@ -284,12 +246,11 @@ mod tests {
     }
 
     mod should_reset_tests {
-        use std::collections::BTreeMap;
-
         use databend_common_exception::ErrorCode;
+        use databend_common_meta_app::storage::StorageParams;
+        use databend_common_meta_app::storage::StorageS3Config;
 
         use crate::history_tables::alter_table::should_reset;
-        use crate::history_tables::external::ExternalStorageConnection;
         use crate::test_kits::TestFixture;
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -299,8 +260,7 @@ mod tests {
             let ctx = test_fixture.new_query_ctx().await?;
 
             // Don't create the table, it should not exist
-            let connection = None;
-            let result = should_reset(ctx, &connection).await?;
+            let result = should_reset(ctx, None).await?;
             assert!(!result, "Should not reset when table doesn't exist");
 
             Ok(())
@@ -318,8 +278,7 @@ mod tests {
             let _ = test_fixture.execute_query(create_db).await?;
             let _ = test_fixture.execute_query(create_table).await?;
 
-            let connection = None;
-            let result = should_reset(ctx, &connection).await?;
+            let result = should_reset(ctx, None).await?;
             assert!(!result, "Should not reset when table doesn't exist");
 
             Ok(())
@@ -337,17 +296,14 @@ mod tests {
             let _ = test_fixture.execute_query(create_db).await?;
             let _ = test_fixture.execute_query(create_table).await?;
 
-            // Create external connection
-            let mut external_connection = ExternalStorageConnection::new(BTreeMap::new());
-            external_connection.set_uri(
-                "s3".to_string(),
-                "test-bucket".to_string(),
-                "test-root".to_string(),
-            );
-            external_connection.set_value("access_key_id".to_string(), "test_key".to_string());
-
-            let connection = Some(external_connection);
-            let result = should_reset(ctx, &connection).await?;
+            // Configure external storage
+            let expected = StorageParams::S3(StorageS3Config {
+                bucket: "test-bucket".to_string(),
+                root: "/test-root/log_history/".to_string(),
+                access_key_id: "test_key".to_string(),
+                ..Default::default()
+            });
+            let result = should_reset(ctx, Some(&expected)).await?;
             assert!(
                 result,
                 "Should reset when converting internal table to external"

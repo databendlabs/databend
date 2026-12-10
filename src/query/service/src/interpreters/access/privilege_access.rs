@@ -2217,7 +2217,13 @@ impl AccessChecker for PrivilegeAccess {
             Plan::ShowCreateDatabase(plan) => {
                 self.validate_db_access(&plan.catalog, &plan.database, UserPrivilegeType::Select, false).await?
             }
-            Plan::CreateDatabase(_) | Plan::CreateDatabaseFromShare(_) => {
+            Plan::CreateDatabase(plan) => {
+                self.access_system_history(Some(&plan.catalog), Some(&plan.database), None, UserPrivilegeType::CreateDatabase)?;
+                self.validate_access(&GrantObject::Global, UserPrivilegeType::CreateDatabase, true, false)
+                    .await?;
+            }
+            Plan::CreateDatabaseFromShare(plan) => {
+                self.access_system_history(Some(&plan.catalog), Some(&plan.database), None, UserPrivilegeType::CreateDatabase)?;
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::CreateDatabase, true, false)
                     .await?;
             }
@@ -2302,7 +2308,8 @@ impl AccessChecker for PrivilegeAccess {
                 self.validate_drop_table_index_access(&plan.catalog, &plan.database, &plan.table)
                     .await?;
             }
-            Plan::CreateStage(_) => {
+            Plan::CreateStage(plan) => {
+                self.access_system_history(None, None, Some(&plan.stage_info.stage_name), UserPrivilegeType::Write)?;
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, true, false)
                     .await?;
             }
@@ -2782,6 +2789,8 @@ impl AccessChecker for PrivilegeAccess {
                 }
             }
             Plan::CreateView(plan) => {
+                // Also covers CREATE OR REPLACE VIEW.
+                self.access_system_history(Some(&plan.catalog), Some(&plan.database), None, UserPrivilegeType::Create)?;
                 let mut planner = Planner::new(self.ctx.clone()).with_definition_scope(DefinitionScope::in_namespace(
                     plan.catalog.clone(),
                     plan.database.clone(),
@@ -2942,8 +2951,14 @@ impl AccessChecker for PrivilegeAccess {
                     .await?;
             }
 
-            Plan::RenameDatabase(_)
-            | Plan::RevertTable(_)
+            Plan::RenameDatabase(plan) => {
+                for entity in &plan.entities {
+                    self.access_system_history(Some(&entity.catalog), Some(&entity.new_database), None, UserPrivilegeType::Alter)?;
+                }
+                self.validate_access(&GrantObject::Global, UserPrivilegeType::Alter, false, false)
+                    .await?;
+            }
+            Plan::RevertTable(_)
             | Plan::AlterRole(_)
             | Plan::AlterUser(_) => {
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::Alter, false, false)

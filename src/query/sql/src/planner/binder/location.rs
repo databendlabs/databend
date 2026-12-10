@@ -23,7 +23,6 @@ use std::io::Result;
 use anyhow::anyhow;
 use databend_common_ast::ast::Connection;
 use databend_common_ast::ast::UriLocation;
-use databend_common_base::runtime::ThreadTracker;
 use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::UserDefinedConnection;
 use databend_common_meta_app::storage::S3StorageClass;
@@ -47,8 +46,7 @@ use databend_common_storage::STDIN_FD;
 use databend_common_storage::auto_detect_storage_params;
 use databend_common_storage::check_storage_params_endpoints;
 use databend_common_storage::ensure_secure_storage_params;
-use log::LevelFilter;
-use log::info;
+use databend_common_storage::is_history_log_location;
 use opendal::Scheme;
 use opendal::raw::normalize_path;
 use opendal::raw::normalize_root;
@@ -62,17 +60,6 @@ fn secure_omission(endpoint: String) -> String {
     } else {
         endpoint
     }
-}
-
-/// History table locations come from the server config, so they may use the
-/// ambient credential chain.
-fn history_credential_chain() -> Option<bool> {
-    ThreadTracker::capture_log_settings()
-        .is_some_and(|settings| settings.level == LevelFilter::Off)
-        .then(|| {
-            info!("Allow credential chain for history tables");
-            true
-        })
 }
 
 fn parse_azure_params(l: &mut UriLocation, root: String) -> Result<StorageParams> {
@@ -93,7 +80,7 @@ fn parse_azure_params(l: &mut UriLocation, root: String) -> Result<StorageParams
             .unwrap_or_default(),
         account_key: l.connection.get("account_key").cloned().unwrap_or_default(),
         root,
-        allow_credential_chain: history_credential_chain(),
+        allow_credential_chain: None,
         network_config: None,
     });
 
@@ -190,9 +177,6 @@ fn parse_s3_params(l: &mut UriLocation, root: String) -> Result<StorageParams> {
     }
     .to_string();
 
-    // Enable credential chain explicitly only in history-table scope.
-    let allow_credential_chain = history_credential_chain();
-
     let sp = StorageParams::S3(StorageS3Config {
         endpoint_url: endpoint,
         region,
@@ -203,7 +187,7 @@ fn parse_s3_params(l: &mut UriLocation, root: String) -> Result<StorageParams> {
         master_key,
         root,
         disable_credential_loader: false,
-        allow_credential_chain,
+        allow_credential_chain: None,
         enable_virtual_host_style,
         role_arn,
         external_id,
@@ -231,7 +215,7 @@ fn parse_gcs_params(l: &mut UriLocation, root: String) -> Result<StorageParams> 
         bucket: l.name.clone(),
         root,
         credential: l.connection.get("credential").cloned().unwrap_or_default(),
-        allow_credential_chain: history_credential_chain(),
+        allow_credential_chain: None,
         network_config: None,
     });
 
@@ -561,6 +545,26 @@ pub async fn parse_uri_location(
     l: &mut UriLocation,
     allow_insecure: bool,
 ) -> databend_common_exception::Result<(StorageParams, String)> {
+    let (sp, path) = build_uri_location(l)?;
+    // Storage trust is decided by comparing params with `log.history.storage`.
+    let is_history_log = is_history_log_location(&sp);
+    resolve_uri_location(sp, path, allow_insecure, is_history_log).await
+}
+
+/// Parses a location built from `log.history.storage`.
+///
+/// The location comes from server config, so it may use insecure storage and
+/// the ambient credential chain.
+pub async fn parse_history_log_uri_location(
+    l: &mut UriLocation,
+) -> databend_common_exception::Result<(StorageParams, String)> {
+    let (sp, path) = build_uri_location(l)?;
+    resolve_uri_location(sp, path, true, true).await
+}
+
+fn build_uri_location(
+    l: &mut UriLocation,
+) -> databend_common_exception::Result<(StorageParams, String)> {
     let parts = parse_uri_location_parts(l)?;
 
     if l.connection.get("connection_name").is_some() {
@@ -571,10 +575,44 @@ pub async fn parse_uri_location(
         .into());
     }
 
-    let (sp, path) = build_uri_storage_params(l, parts)?;
-    ensure_secure_storage_params(&sp, allow_insecure)?;
+    Ok(build_uri_storage_params(l, parts)?)
+}
+
+/// Checks and probes the params built from a location. `is_history_log`
+/// marks a location of the history log storage from server config.
+async fn resolve_uri_location(
+    sp: StorageParams,
+    path: String,
+    allow_insecure: bool,
+    is_history_log: bool,
+) -> databend_common_exception::Result<(StorageParams, String)> {
+    ensure_secure_storage_params(&sp, allow_insecure || is_history_log)?;
     let sp = probe_uri_storage_params(sp).await?;
+    let sp = if is_history_log {
+        allow_credential_chain(sp)
+    } else {
+        sp
+    };
     Ok((sp, path))
+}
+
+/// Allows the ambient credential chain on storage that supports it.
+fn allow_credential_chain(sp: StorageParams) -> StorageParams {
+    match sp {
+        StorageParams::S3(mut cfg) => {
+            cfg.allow_credential_chain = Some(true);
+            StorageParams::S3(cfg)
+        }
+        StorageParams::Gcs(mut cfg) => {
+            cfg.allow_credential_chain = Some(true);
+            StorageParams::Gcs(cfg)
+        }
+        StorageParams::Azblob(mut cfg) => {
+            cfg.allow_credential_chain = Some(true);
+            StorageParams::Azblob(cfg)
+        }
+        sp => sp,
+    }
 }
 
 pub fn apply_uri_connection(
