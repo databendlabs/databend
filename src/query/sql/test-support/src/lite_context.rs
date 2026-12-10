@@ -43,7 +43,6 @@ use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::cluster_info::Cluster;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
@@ -740,7 +739,6 @@ pub struct LiteTableContext {
     copy_state: CopyState,
     fragment_id: FragmentId,
     mutation_state: MutationState,
-    merge_into_join: RwLock<MergeIntoJoin>,
     read_block_thresholds: ReadBlockThresholdsState,
     result_cache_state: ResultCacheState,
     variables: RwLock<HashMap<String, Scalar>>,
@@ -990,7 +988,6 @@ impl LiteTableContext {
             copy_state: Default::default(),
             fragment_id: Default::default(),
             mutation_state: Default::default(),
-            merge_into_join: RwLock::new(MergeIntoJoin::default()),
             read_block_thresholds: Default::default(),
             result_cache_state: Default::default(),
             variables: RwLock::new(HashMap::new()),
@@ -1769,21 +1766,6 @@ impl TableContextCte for LiteTableContext {
 
     async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
         unsupported("table_ctx::drop_recursive_cte_temp_table")
-    }
-}
-
-impl TableContextMergeInto for LiteTableContext {
-    fn set_merge_into_join(&self, join: MergeIntoJoin) {
-        *self.merge_into_join.write().unwrap() = join;
-    }
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin {
-        let join = self.merge_into_join.read().unwrap();
-        MergeIntoJoin {
-            merge_into_join_type: join.merge_into_join_type.clone(),
-            is_distributed: join.is_distributed,
-            target_tbl_idx: join.target_tbl_idx,
-        }
     }
 }
 

@@ -102,6 +102,4 @@ pub type LookupHashMapIterMut<'a, K, const CAPACITY: usize, V> =
 pub use keys_ref::KeysRef;
 pub use partitioned_hashtable::hash2bucket;
 pub use row_ptr::RowPtr;
-pub use utils::Interval;
-pub use utils::MergeIntoBlockInfoIndex;
 pub use utils::fast_memcmp;

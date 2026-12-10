@@ -34,11 +34,6 @@ use crate::pipelines::processors::transforms::hash_join::HashJoinSpiller;
 use crate::pipelines::processors::transforms::hash_join::ProbeState;
 use crate::pipelines::processors::transforms::hash_join::transform_hash_join_build::HashTableType;
 
-enum FinalScanType {
-    HashJoin,
-    MergeInto,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Step {
     Sync(SyncStep),
@@ -93,10 +88,6 @@ pub struct TransformHashJoinProbe {
     // 2. Restored: the hash table is restored from the spilled data.
     // 3. Empty: the hash table is empty.
     hash_table_type: HashTableType,
-    // There are two types of final scan:
-    // 1. HashJoin: the final scan for right-related join type.
-    // 2. MergeInto: the final scan for merge into.
-    final_scan_type: FinalScanType,
 
     // States for various steps.
     // Whether spill has happened.
@@ -169,7 +160,6 @@ impl TransformHashJoinProbe {
             probe_state,
             max_block_size,
             hash_table_type: HashTableType::Empty,
-            final_scan_type: FinalScanType::HashJoin,
             is_spill_happened: false,
             is_build_finished: false,
             is_final_scan_finished: false,
@@ -269,11 +259,10 @@ impl TransformHashJoinProbe {
         }
 
         // If there are no data blocks to probe, go to the final scan.
-        if let Some(final_scan_type) = self.final_scan_type() {
+        if self.join_probe_state.hash_join_state.need_final_scan() {
             // If spill does not happen or spill happened but it is not the first round,
             // go to the final scan.
             if !self.is_spill_happened || !self.is_first_round() {
-                self.final_scan_type = final_scan_type;
                 return self.next_step(Step::Async(AsyncStep::WaitProbe));
             }
         }
@@ -386,22 +375,9 @@ impl Processor for TransformHashJoinProbe {
                 Ok(())
             }
             Step::Sync(SyncStep::FinalScan) => {
-                match self.final_scan_type {
-                    FinalScanType::HashJoin => {
-                        if let Some(task) = self.join_probe_state.final_scan_task() {
-                            self.fill_rows(task)?;
-                            return Ok(());
-                        }
-                    }
-                    FinalScanType::MergeInto => {
-                        if let Some(item) = self
-                            .join_probe_state
-                            .final_merge_into_partial_unmodified_scan_task()
-                        {
-                            self.final_merge_into_partial_unmodified_scan(item)?;
-                            return Ok(());
-                        }
-                    }
+                if let Some(task) = self.join_probe_state.final_scan_task() {
+                    self.fill_rows(task)?;
+                    return Ok(());
                 }
                 // No more task, final scan finished.
                 self.is_final_scan_finished = true;
@@ -428,15 +404,7 @@ impl Processor for TransformHashJoinProbe {
                 self.is_build_finished = true;
             }
             Step::Async(AsyncStep::WaitProbe) => {
-                match self.final_scan_type {
-                    FinalScanType::HashJoin => {
-                        self.join_probe_state.probe_done()?;
-                    }
-                    FinalScanType::MergeInto => {
-                        self.join_probe_state
-                            .probe_merge_into_partial_modified_done()?;
-                    }
-                }
+                self.join_probe_state.probe_done()?;
                 self.join_probe_state.barrier.wait().await;
             }
             Step::Async(AsyncStep::Spill) => {
@@ -610,20 +578,6 @@ impl TransformHashJoinProbe {
             if let Some(remain) = remain_block {
                 data_blocks.push_back(remain);
             }
-        }
-    }
-
-    fn final_scan_type(&self) -> Option<FinalScanType> {
-        if self.join_probe_state.hash_join_state.need_final_scan() {
-            Some(FinalScanType::HashJoin)
-        } else if self
-            .join_probe_state
-            .hash_join_state
-            .merge_into_need_target_partial_modified_scan()
-        {
-            Some(FinalScanType::MergeInto)
-        } else {
-            None
         }
     }
 
