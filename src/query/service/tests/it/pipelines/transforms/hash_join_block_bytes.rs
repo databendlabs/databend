@@ -16,16 +16,23 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::Expr;
 use databend_common_expression::FromData;
+use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
+use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
+use databend_common_expression::types::encoded::DictColumn;
+use databend_common_expression::types::encoded::EncodedColumn;
+use databend_common_expression::types::encoded::NarrowBuffer;
 use databend_common_expression::types::number::Int64Type;
 use databend_common_expression::types::number::NumberScalar;
 use databend_common_sql::plans::JoinType;
@@ -61,14 +68,24 @@ fn scan(block: DataBlock, prefix: &str) -> PhysicalPlan {
     })
 }
 
-fn wide_kv_block(keys: std::ops::Range<i64>, ch: char, payload_bytes: usize) -> DataBlock {
+fn wide_block(keys: std::ops::Range<i64>, ch: char, payload_bytes: usize) -> DataBlock {
     let ks: Vec<i64> = keys.collect();
+    let flags: Vec<bool> = ks.iter().map(|k| k % 2 == 0).collect();
     let payload = ch.to_string().repeat(payload_bytes);
     let strs: Vec<&str> = vec![payload.as_str(); ks.len()];
-    DataBlock::new_from_columns(vec![Int64Type::from_data(ks), StringType::from_data(strs)])
+    DataBlock::new_from_columns(vec![
+        Int64Type::from_data(ks),
+        BooleanType::from_data(flags),
+        StringType::from_data(strs),
+    ])
 }
 
-fn build_equi_hash_join(join_type: JoinType, probe: DataBlock, build: DataBlock) -> HashJoin {
+fn build_hash_join(
+    join_type: JoinType,
+    probe: DataBlock,
+    build: DataBlock,
+    with_predicate: bool,
+) -> HashJoin {
     let int64 = DataType::Number(NumberDataType::Int64);
     let probe_key_ty = if join_type == JoinType::Right {
         int64.wrap_nullable()
@@ -82,17 +99,36 @@ fn build_equi_hash_join(join_type: JoinType, probe: DataBlock, build: DataBlock)
     };
 
     let probe_projections: BTreeSet<usize> =
-        if matches!(join_type, JoinType::RightSemi | JoinType::RightAnti) {
+        if matches!(join_type, JoinType::RightSemi | JoinType::RightAnti) && !with_predicate {
             BTreeSet::new()
         } else {
             (0..probe.num_columns()).collect()
         };
     let build_projections: BTreeSet<usize> =
-        if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+        if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) && !with_predicate {
             BTreeSet::new()
         } else {
             (0..build.num_columns()).collect()
         };
+
+    let non_equi_conditions = if with_predicate {
+        let flag_ty = if join_type == JoinType::Right {
+            DataType::Boolean.wrap_nullable()
+        } else {
+            DataType::Boolean
+        };
+        vec![
+            Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 1,
+                data_type: flag_ty,
+                display_name: "p_flag".into(),
+            })
+            .as_remote_expr(),
+        ]
+    } else {
+        vec![]
+    };
 
     let probe_plan = scan(probe, "p");
     let build_plan = scan(build, "b");
@@ -154,7 +190,7 @@ fn build_equi_hash_join(join_type: JoinType, probe: DataBlock, build: DataBlock)
             .as_remote_expr(),
         ],
         is_null_equal: vec![false],
-        non_equi_conditions: vec![],
+        non_equi_conditions,
         join_type,
         marker_index: None,
         from_correlated_subquery: false,
@@ -174,11 +210,12 @@ async fn execute_hash_join(
     fixture: &TestFixture,
     join: HashJoin,
     spill: bool,
+    threads: u64,
 ) -> anyhow::Result<Vec<DataBlock>> {
     fixture
         .default_session()
         .get_settings()
-        .set_max_threads(2)?;
+        .set_max_threads(threads)?;
     let ctx = fixture.new_query_ctx().await?;
     let settings = ctx.get_settings();
     settings.set_setting("max_block_size".into(), "65536".into())?;
@@ -193,7 +230,7 @@ async fn execute_hash_join(
     let display = pipelines.main_pipeline.display_indent().to_string();
     assert!(display.contains("TransformHashJoin"), "{display}");
 
-    pipelines.set_max_threads(2);
+    pipelines.set_max_threads(threads as usize);
     let mut executor = PipelinePullingExecutor::from_pipelines(
         pipelines,
         ExecutorSettings::try_create(ctx.clone())?,
@@ -221,100 +258,242 @@ async fn execute_hash_join(
     Ok(blocks)
 }
 
+fn extract_i64_col(blocks: &[DataBlock], col_idx: usize) -> Vec<Option<i64>> {
+    let mut vals = Vec::new();
+    for blk in blocks {
+        let col = blk.get_by_offset(col_idx);
+        for row in 0..blk.num_rows() {
+            match col.index(row) {
+                None | Some(ScalarRef::Null) => vals.push(None),
+                Some(ScalarRef::Number(NumberScalar::Int64(v))) => vals.push(Some(v)),
+                other => panic!("unexpected scalar: {other:?}"),
+            }
+        }
+    }
+    vals
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_transform_hash_join_bounds_blocks_across_memory_and_grace_restore()
--> anyhow::Result<()> {
+async fn test_all_join_modes_bound_blocks_across_memory_and_grace_restore() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
-    // 240 rows/side x 16 KiB payload (~32 KiB combined) -> ~3.8-7.6 MiB total output.
-    // Even across 16 Grace partitions (~15 rows/partition on average, plus a skewed key cluster
-    // landing in the same partition), no single emitted DataBlock may exceed the 1 MiB budget.
-    let probe = wide_kv_block(0..240, 'P', 16 * 1024);
-    let build = wide_kv_block(60..300, 'B', 16 * 1024);
+    // 160 rows/side x 16 KiB payload (~32 KiB combined) -> ~2-5 MiB total output,
+    // which must split into <= ~1 MiB batches even with max_block_size = 65536.
+    let probe = wide_block(0..160, 'P', 16 * 1024);
+    let build = wide_block(40..200, 'B', 16 * 1024);
     let max_allowed_block_bytes = MAX_BLOCK_BYTES + 64 * 1024;
 
     for spill in [false, true] {
-        for (join_type, key_col, expected_keys) in [
-            (JoinType::Inner, 0usize, (60..240).collect::<Vec<i64>>()),
-            (JoinType::Left, 0, (0..240).collect()),
-            (JoinType::Right, 2, (60..300).collect()),
-            (JoinType::LeftSemi, 0, (60..240).collect()),
-            (JoinType::RightSemi, 0, (60..240).collect()),
-            (JoinType::RightAnti, 0, (240..300).collect()),
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
         ] {
-            let join = build_equi_hash_join(join_type, probe.clone(), build.clone());
-            let blocks = execute_hash_join(&fixture, join, spill).await?;
+            for with_pred in [false, true] {
+                let join = build_hash_join(join_type, probe.clone(), build.clone(), with_pred);
+                let blocks = execute_hash_join(&fixture, join, spill, 2).await?;
 
-            if !spill {
-                // In single-table memory mode, multi-megabyte outputs must split into multiple blocks.
-                let total_bytes: usize = blocks.iter().map(DataBlock::memory_size).sum();
-                if total_bytes > max_allowed_block_bytes {
-                    assert!(
-                        blocks.len() >= 2,
-                        "spill={spill} {join_type:?} did not split {total_bytes} bytes"
-                    );
-                }
-            }
-
-            for (i, blk) in blocks.iter().enumerate() {
-                assert!(
-                    blk.memory_size() <= max_allowed_block_bytes,
-                    "spill={spill} {join_type:?} block #{i} ({} rows) has {} bytes > {max_allowed_block_bytes}",
-                    blk.num_rows(),
-                    blk.memory_size()
-                );
-            }
-
-            let mut actual = Vec::new();
-            for blk in &blocks {
-                let col = blk.get_by_offset(key_col);
-                for row in 0..blk.num_rows() {
-                    if let Some(ScalarRef::Number(NumberScalar::Int64(v))) = col.index(row) {
-                        actual.push(v);
-                    } else {
-                        panic!("expected non-null Int64 key in {join_type:?} (spill={spill})");
+                if join_type != JoinType::LeftAnti {
+                    if !spill {
+                        let total_bytes: usize = blocks.iter().map(DataBlock::memory_size).sum();
+                        if total_bytes > max_allowed_block_bytes {
+                            assert!(
+                                blocks.len() >= 2,
+                                "spill={spill} {join_type:?} (pred={with_pred}) did not split {total_bytes} bytes"
+                            );
+                        }
+                    }
+                    for (i, blk) in blocks.iter().enumerate() {
+                        assert!(
+                            blk.memory_size() <= max_allowed_block_bytes,
+                            "spill={spill} {join_type:?} (pred={with_pred}) block #{i} ({} rows) has {} bytes > {max_allowed_block_bytes}",
+                            blk.num_rows(),
+                            blk.memory_size()
+                        );
                     }
                 }
+
+                let key_col = if join_type == JoinType::Right { 3 } else { 0 };
+                let mut actual: Vec<i64> = extract_i64_col(&blocks, key_col)
+                    .into_iter()
+                    .map(|v| v.expect("primary key column must not be null"))
+                    .collect();
+                actual.sort_unstable();
+
+                let expected: Vec<i64> = match (join_type, with_pred) {
+                    (JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi, false) => {
+                        (40..160).collect()
+                    }
+                    (JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi, true) => {
+                        (40..160).filter(|k| k % 2 == 0).collect()
+                    }
+                    (JoinType::Left, _) => (0..160).collect(),
+                    (JoinType::Right, _) => (40..200).collect(),
+                    (JoinType::LeftAnti, false) => (0..40).collect(),
+                    (JoinType::LeftAnti, true) => {
+                        (0..40).chain((40..160).filter(|k| k % 2 != 0)).collect()
+                    }
+                    (JoinType::RightAnti, false) => (160..200).collect(),
+                    (JoinType::RightAnti, true) => {
+                        (40..160).filter(|k| k % 2 != 0).chain(160..200).collect()
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    actual, expected,
+                    "spill={spill} {join_type:?} (pred={with_pred})"
+                );
+
+                if join_type == JoinType::Left {
+                    let non_null = extract_i64_col(&blocks, 3).into_iter().flatten().count();
+                    assert_eq!(non_null, if with_pred { 60 } else { 120 });
+                } else if join_type == JoinType::Right {
+                    let non_null = extract_i64_col(&blocks, 0).into_iter().flatten().count();
+                    assert_eq!(non_null, if with_pred { 60 } else { 120 });
+                }
             }
-            actual.sort_unstable();
-            assert_eq!(actual, expected_keys, "spill={spill} {join_type:?}");
         }
     }
+    Ok(())
+}
 
-    // Dedicated Grace Restore single-partition stress: 160 build rows and 160 probe rows all sharing
-    // the SAME join key (key = 42, 16 KiB/row, 160 rows when unique or 160x1 = 160 matched rows
-    // all landing in the exact SAME Grace partition!). Even inside one Grace partition during
-    // RestoreProbe and RestoreProbeFinal, output blocks must split by max_block_bytes.
-    let single_part_probe = DataBlock::new_from_columns(vec![
-        Int64Type::from_data(vec![42i64; 1]),
-        StringType::from_data(vec!["P".repeat(16 * 1024).as_str(); 1]),
-    ]);
-    let build_payload = "B".repeat(16 * 1024);
-    let mut same_part_build_keys = vec![42i64; 120];
-    // Add 120 unmatched rows that also hash to the same key=99 partition? No — 120 duplicate keys=99
-    // all land in ONE Grace partition so RestoreProbeFinal of that single partition has 120 * 16 KiB = 1.92 MiB > 1 MiB!
-    same_part_build_keys.extend(std::iter::repeat_n(99i64, 120));
-    let single_part_build = DataBlock::new_from_columns(vec![
-        Int64Type::from_data(same_part_build_keys),
-        StringType::from_data(vec![build_payload.as_str(); 240]),
-    ]);
-    let join = build_equi_hash_join(JoinType::Right, single_part_probe, single_part_build);
-    let blocks = execute_hash_join(&fixture, join, true).await?;
-    assert_eq!(blocks.iter().map(DataBlock::num_rows).sum::<usize>(), 240);
-    // 120 matched (key=42, ~3.84 MiB) -> >= 4 RestoreProbe blocks;
-    // 120 unmatched (key=99, ~1.92 MiB) -> >= 2 RestoreProbeFinal blocks!
-    assert!(
-        blocks.len() >= 6,
-        "expected Grace RestoreProbe + RestoreProbeFinal to split single-partition output into >= 6 blocks, got {}",
-        blocks.len()
-    );
-    for (i, blk) in blocks.iter().enumerate() {
-        assert!(
-            blk.memory_size() <= max_allowed_block_bytes,
-            "Grace single-partition block #{i} ({} rows) has {} bytes > {max_allowed_block_bytes}",
-            blk.num_rows(),
-            blk.memory_size()
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_left_unmatched_tail_skewed_rows_and_single_grace_partition() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let max_allowed = MAX_BLOCK_BYTES + 64 * 1024;
+
+    // 1. 100%-unmatched wide LEFT JOIN tail must also split by max_block_bytes.
+    let probe_unmatched = wide_block(0..160, 'U', 16 * 1024);
+    let build_disjoint = wide_block(1000..1010, 'B', 16 * 1024);
+    for with_pred in [false, true] {
+        let join = build_hash_join(
+            JoinType::Left,
+            probe_unmatched.clone(),
+            build_disjoint.clone(),
+            with_pred,
         );
+        let blocks = execute_hash_join(&fixture, join, false, 1).await?;
+        assert!(blocks.len() >= 3, "got {} blocks", blocks.len());
+        assert!(blocks.iter().all(|b| b.memory_size() <= max_allowed));
+        assert!(extract_i64_col(&blocks, 3).into_iter().all(|v| v.is_none()));
     }
 
+    // 2. Skewed build rows: 400 tiny 4-byte rows + 120 huge 32 KiB rows. Probe matches only the
+    //    32 KiB outliers twice (240 matches); batch 0 observes 32 KiB/row and tightens batch 1+.
+    let big = "S".repeat(32 * 1024);
+    let skew_payloads: Vec<&str> = (0..400)
+        .map(|_| "tiny")
+        .chain((0..120).map(|_| big.as_str()))
+        .collect();
+    let build_skew = DataBlock::new_from_columns(vec![
+        Int64Type::from_data((1000..1400).chain(0..120).collect::<Vec<i64>>()),
+        BooleanType::from_data(vec![true; 520]),
+        StringType::from_data(skew_payloads),
+    ]);
+    let probe_skew = DataBlock::new_from_columns(vec![
+        Int64Type::from_data((0..240).map(|i| i % 120).collect::<Vec<i64>>()),
+        BooleanType::from_data(vec![true; 240]),
+        StringType::from_data(vec!["p"; 240]),
+    ]);
+    let skew_blocks = execute_hash_join(
+        &fixture,
+        build_hash_join(JoinType::Inner, probe_skew, build_skew, false),
+        false,
+        1,
+    )
+    .await?;
+    assert_eq!(
+        skew_blocks.iter().map(DataBlock::num_rows).sum::<usize>(),
+        240
+    );
+    assert!(skew_blocks.len() >= 4, "got {} blocks", skew_blocks.len());
+    assert!(skew_blocks[1].num_rows() < skew_blocks[0].num_rows());
+    assert!(
+        skew_blocks[1..]
+            .iter()
+            .all(|b| b.memory_size() <= max_allowed)
+    );
+
+    // 3. Single Grace partition stress: 120 matched rows (key=42) + 120 unmatched rows (key=99)
+    //    all land in their single respective Grace partitions, exercising multi-block splitting
+    //    inside both RestoreProbe and RestoreProbeFinal of one partition.
+    let single_probe = DataBlock::new_from_columns(vec![
+        Int64Type::from_data(vec![42i64; 1]),
+        BooleanType::from_data(vec![true; 1]),
+        StringType::from_data(vec!["P".repeat(16 * 1024).as_str(); 1]),
+    ]);
+    let b_str = "B".repeat(16 * 1024);
+    let single_build = DataBlock::new_from_columns(vec![
+        Int64Type::from_data(
+            std::iter::repeat_n(42i64, 120)
+                .chain(std::iter::repeat_n(99i64, 120))
+                .collect::<Vec<_>>(),
+        ),
+        BooleanType::from_data(vec![true; 240]),
+        StringType::from_data(vec![b_str.as_str(); 240]),
+    ]);
+    let grace_blocks = execute_hash_join(
+        &fixture,
+        build_hash_join(JoinType::Right, single_probe, single_build, false),
+        true,
+        2,
+    )
+    .await?;
+    assert_eq!(
+        grace_blocks.iter().map(DataBlock::num_rows).sum::<usize>(),
+        240
+    );
+    assert!(grace_blocks.len() >= 6, "got {} blocks", grace_blocks.len());
+    assert!(grace_blocks.iter().all(|b| b.memory_size() <= max_allowed));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_shared_dictionary_exceeding_max_block_bytes_does_not_collapse_batches()
+-> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    // Build carries a DictColumn whose shared dictionary is 2 MiB (> 1 MiB max_block_bytes),
+    // referenced by 500 rows (250 matched + 250 unmatched in RIGHT JOIN). Because `take_column_vec`
+    // shares the dictionary across output blocks without copying it, neither `probe_block` nor
+    // `final_probe` may degenerate into 1-row blocks.
+    let dict_vals: Vec<String> = (0..128)
+        .map(|i| format!("{i:04}{}", "D".repeat(16 * 1024 - 4)))
+        .collect();
+    let values_col =
+        StringType::from_data(dict_vals.iter().map(String::as_str).collect::<Vec<_>>());
+    let keys = NarrowBuffer::pack((0..500usize).map(|i| (i % 128) as u64), 127);
+    let dict_col = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(
+        keys, values_col,
+    ))));
+    let build = DataBlock::new(
+        vec![
+            BlockEntry::Column(Int64Type::from_data((0..500i64).collect::<Vec<_>>())),
+            BlockEntry::Column(BooleanType::from_data(vec![true; 500])),
+            BlockEntry::Column(dict_col),
+        ],
+        500,
+    );
+    let probe = DataBlock::new_from_columns(vec![
+        Int64Type::from_data((0..250i64).collect::<Vec<_>>()),
+        BooleanType::from_data(vec![true; 250]),
+        StringType::from_data(vec!["p"; 250]),
+    ]);
+
+    let join = build_hash_join(JoinType::Right, probe, build, false);
+    let blocks = execute_hash_join(&fixture, join, false, 1).await?;
+
+    assert_eq!(blocks.iter().map(DataBlock::num_rows).sum::<usize>(), 500);
+    // 1 block from probe_block (250 matched rows) + 1 block from final_probe (250 unmatched rows),
+    // NOT hundreds of 1-row blocks.
+    assert_eq!(
+        blocks.len(),
+        2,
+        "shared dictionary caused batch collapse into {} blocks",
+        blocks.len()
+    );
     Ok(())
 }

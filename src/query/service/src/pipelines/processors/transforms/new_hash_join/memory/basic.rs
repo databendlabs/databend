@@ -52,6 +52,7 @@ use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::P
 use crate::pipelines::processors::transforms::new_hash_join::performance::BatchRowLimit;
 use crate::pipelines::processors::transforms::new_hash_join::performance::PerformanceContext;
 use crate::pipelines::processors::transforms::new_hash_join::performance::avg_block_row_bytes;
+use crate::pipelines::processors::transforms::new_hash_join::performance::column_vec_unshared_bytes;
 use crate::pipelines::processors::transforms::wrap_nullable_block;
 
 pub(crate) struct PreparedProbe<'a> {
@@ -320,14 +321,12 @@ impl BasicHashJoin {
                 .state
                 .chunks
                 .iter()
-                .map(|block| {
-                    let col = block.get_by_offset(offset).to_column();
-                    total_bytes += col.memory_size(true);
-                    col
-                })
+                .map(|block| block.get_by_offset(offset).to_column())
                 .collect::<Vec<_>>();
 
-            columns.push(Column::take_downcast_column_vec(&full_columns));
+            let col_vec = Column::take_downcast_column_vec(&full_columns);
+            total_bytes += column_vec_unshared_bytes(&col_vec, &full_columns);
+            columns.push(col_vec);
         }
 
         *self.state.projected_row_bytes.as_mut() = if total_rows == 0 {
@@ -529,4 +528,148 @@ pub(super) fn null_block(types: &[DataType], num_rows: usize) -> Option<DataBloc
             .collect();
         DataBlock::new(columns, num_rows)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::DataField;
+    use databend_common_expression::DataSchema;
+    use databend_common_expression::Expr;
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::StringType;
+    use databend_common_expression::types::encoded::DictColumn;
+    use databend_common_expression::types::encoded::EncodedColumn;
+    use databend_common_expression::types::encoded::NarrowBuffer;
+    use databend_common_meta_app::tenant::Tenant;
+
+    use super::*;
+    use crate::physical_plans::ConstantTableScan;
+    use crate::physical_plans::HashJoin;
+    use crate::physical_plans::PhysicalPlan;
+    use crate::physical_plans::PhysicalPlanMeta;
+
+    fn make_basic_join(sample: &DataBlock) -> Result<(BasicHashJoin, Arc<BasicHashJoinState>)> {
+        let settings = Settings::create(Tenant::new_literal("test"));
+        settings.set_setting("max_block_size".into(), "65536".into())?;
+        settings.set_setting("max_block_bytes".into(), (1024 * 1024).to_string())?;
+
+        let int64 = DataType::Number(NumberDataType::Int64);
+        let fields = sample
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(i, e)| DataField::new(&format!("c{i}"), e.data_type()))
+            .collect();
+        let scan = PhysicalPlan::new(ConstantTableScan {
+            meta: PhysicalPlanMeta::new("ConstantTableScan"),
+            values: sample.columns().iter().map(|e| e.to_column()).collect(),
+            num_rows: sample.num_rows(),
+            output_schema: Arc::new(DataSchema::new(fields)),
+        });
+        let key = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: int64.clone(),
+            display_name: "k".into(),
+        })
+        .as_remote_expr();
+        let hj = HashJoin {
+            meta: PhysicalPlanMeta::new("HashJoin"),
+            projections: (0..sample.num_columns() * 2).collect(),
+            probe_projections: (0..sample.num_columns()).collect(),
+            build_projections: (0..sample.num_columns()).collect(),
+            probe: scan.clone(),
+            build: scan,
+            probe_keys: vec![key.clone()],
+            build_keys: vec![key],
+            is_null_equal: vec![false],
+            non_equi_conditions: vec![],
+            join_type: JoinType::Inner,
+            marker_index: None,
+            from_correlated_subquery: false,
+            probe_to_build: vec![],
+            output_schema: Arc::new(DataSchema::empty()),
+            stat_info: None,
+            single_to_inner: None,
+            build_side_cache_info: None,
+            runtime_filter: Default::default(),
+            broadcast_id: None,
+            broadcast_right_sync_id: None,
+            broadcast_row_id_offset: None,
+        };
+        let desc = Arc::new(HashJoinDesc::create(&hj)?);
+        let method = DataBlock::choose_hash_method_with_types(&[int64])?;
+        let state = Arc::new(BasicHashJoinState::create());
+        let join = BasicHashJoin::create(
+            &settings,
+            FunctionContext::default(),
+            method,
+            desc,
+            state.clone(),
+        )?;
+        Ok((join, state))
+    }
+
+    #[test]
+    fn test_finalize_chunks_const_expansion_shared_dict_and_reset() -> Result<()> {
+        // 1. BlockEntry::Const on build side expands in finalize_chunks and must be reflected in
+        //    projected_row_bytes (and build_batch_limit), then cleared on reset().
+        let const_block = DataBlock::new(
+            vec![
+                Int64Type::from_data((0..160i64).collect::<Vec<_>>()).into(),
+                BlockEntry::new_const_column(
+                    DataType::String,
+                    Scalar::String("C".repeat(16 * 1024)),
+                    160,
+                ),
+            ],
+            160,
+        );
+        let (mut join, state) = make_basic_join(&const_block)?;
+        join.add_block(Some(const_block))?;
+        join.add_block(None)?;
+        while join.final_build::<false>()?.is_some() {}
+        join.finalize_chunks();
+
+        assert!(state.projected_row_bytes() >= 16 * 1024);
+        assert!(join.build_batch_limit().max_rows() <= 64);
+
+        join.reset();
+        assert_eq!(state.projected_row_bytes(), 0);
+        assert_eq!(*state.build_rows, 0);
+        assert!(state.columns.is_empty());
+
+        // 2. Merged ColumnVec::Dict excludes the shared 2 MiB dictionary from projected_row_bytes.
+        let dict_vals: Vec<String> = (0..128)
+            .map(|i| format!("{i:04}{}", "D".repeat(16 * 1024 - 4)))
+            .collect();
+        let values_col =
+            StringType::from_data(dict_vals.iter().map(String::as_str).collect::<Vec<_>>());
+        let keys = NarrowBuffer::pack((0..500usize).map(|i| (i % 128) as u64), 127);
+        let dict_col = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(
+            keys, values_col,
+        ))));
+        let dict_block = DataBlock::new(
+            vec![
+                BlockEntry::Column(Int64Type::from_data((0..500i64).collect::<Vec<_>>())),
+                BlockEntry::Column(dict_col),
+            ],
+            500,
+        );
+        join.add_block(Some(dict_block))?;
+        join.add_block(None)?;
+        while join.final_build::<false>()?.is_some() {}
+        join.finalize_chunks();
+
+        assert!(
+            state.projected_row_bytes() <= 16,
+            "shared dictionary leaked into projected_row_bytes: {}",
+            state.projected_row_bytes()
+        );
+        assert_eq!(join.build_batch_limit().max_rows(), 65_536);
+        Ok(())
+    }
 }

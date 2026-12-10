@@ -14,23 +14,90 @@
 
 use std::sync::Arc;
 
+use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnVec;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::types::encoded::EncodedColumn;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::ProbeHashStatistics;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbedRows;
 
+fn unshared_column_bytes(col: &Column) -> usize {
+    match col {
+        Column::Encoded(enc) => match enc.as_ref() {
+            // `take` and `take_column_vec` keep dictionary columns encoded and share `c.values`
+            // across output blocks, allocating only `c.keys` per batch. Excluding `c.values`
+            // prevents dividing a fixed shared dictionary by a shrinking batch size.
+            EncodedColumn::Dict(c) => c.keys.memory_size(),
+            EncodedColumn::For(c) => c.deltas().memory_size(),
+        },
+        Column::Nullable(c) => c.validity().as_slice().0.len() + unshared_column_bytes(c.column()),
+        Column::Tuple(fields) => fields.iter().map(unshared_column_bytes).sum(),
+        other => other.memory_size(true),
+    }
+}
+
+/// Row-proportional bytes of `cv` when materialized via `DataBlock::take_column_vec`.
+/// Shared `ColumnVec::Dict` dictionaries are excluded; encoded inputs that fell back to
+/// decoded `ColumnVec` storage are counted at their decoded width.
+pub(crate) fn column_vec_unshared_bytes(cv: &ColumnVec, cols: &[Column]) -> usize {
+    match cv {
+        ColumnVec::Dict { keys, .. } => keys.iter().map(|k| k.memory_size()).sum(),
+        ColumnVec::Nullable(n) => {
+            let mut validity = 0usize;
+            let mut inner = Vec::with_capacity(cols.len());
+            for col in cols {
+                if let Column::Nullable(c) = col {
+                    validity += c.validity().as_slice().0.len();
+                    inner.push(c.column().clone());
+                }
+            }
+            validity + column_vec_unshared_bytes(&n.column, &inner)
+        }
+        ColumnVec::Tuple(fields) => fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let sub: Vec<Column> = cols
+                    .iter()
+                    .filter_map(|c| match c {
+                        Column::Tuple(t) => t.get(i).cloned(),
+                        _ => None,
+                    })
+                    .collect();
+                column_vec_unshared_bytes(f, &sub)
+            })
+            .sum(),
+        _ => cols
+            .iter()
+            .map(|c| match c {
+                Column::Encoded(enc) => enc.decode().memory_size(true),
+                other => other.memory_size(true),
+            })
+            .sum(),
+    }
+}
+
 #[inline]
 pub fn avg_block_row_bytes(block: &DataBlock) -> usize {
     let rows = block.num_rows();
     if rows == 0 || block.num_columns() == 0 {
-        0
-    } else {
-        block.memory_size().div_ceil(rows)
+        return 0;
     }
+    let bytes: usize = block
+        .columns()
+        .iter()
+        .map(|entry| match entry {
+            BlockEntry::Const(..) => 0,
+            BlockEntry::Column(col) => unshared_column_bytes(col),
+        })
+        .sum();
+    bytes.div_ceil(rows)
 }
 
 /// Bounds join output and predicate-evaluation batches by both `max_block_size` (rows)
@@ -139,30 +206,28 @@ impl PerformanceContext {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_column::bitmap::Bitmap;
     use databend_common_expression::FromData;
     use databend_common_expression::types::StringType;
+    use databend_common_expression::types::encoded::DictColumn;
+    use databend_common_expression::types::encoded::NarrowBuffer;
 
     use super::*;
 
     #[test]
     fn test_batch_row_limit_scales_by_bytes_and_observes_skew() {
-        // Narrow rows keep max_block_size.
         let narrow = BatchRowLimit::new(65_536, 50 * 1024 * 1024, 64);
         assert_eq!(narrow.max_rows(), 65_536);
 
-        // Wide rows (e.g. ~16 KiB/row) cap max_rows by max_block_bytes.
         let wide = BatchRowLimit::new(65_536, 50 * 1024 * 1024, 16 * 1024);
         assert_eq!(wide.max_rows(), 3_200);
 
-        // Single row exceeding max_block_bytes still makes forward progress with 1 row.
         let huge = BatchRowLimit::new(65_536, 1024, 64 * 1024);
         assert_eq!(huge.max_rows(), 1);
 
-        // Zero max_block_bytes disables byte capping.
         let uncapped = BatchRowLimit::new(65_536, 0, 64 * 1024);
         assert_eq!(uncapped.max_rows(), 65_536);
 
-        // Skewed materialized block tightens subsequent batches.
         let mut adaptive = BatchRowLimit::new(65_536, 64 * 1024, 64);
         assert_eq!(adaptive.max_rows(), 1_024);
         let big_str = "x".repeat(8 * 1024);
@@ -172,5 +237,42 @@ mod tests {
         ])]);
         adaptive.observe(&skewed_block);
         assert!(adaptive.max_rows() <= 8, "got {}", adaptive.max_rows());
+    }
+
+    #[test]
+    fn test_shared_dictionary_excluded_from_row_byte_feedback() {
+        // 128 dictionary entries x 16 KiB = 2 MiB shared dictionary (> 1 MiB max_block_bytes),
+        // referenced by 512 rows (1-byte keys). Repeated `observe` calls must not divide the
+        // 2 MiB shared dictionary by the batch row count or shrink `max_rows` toward 1.
+        let dict_vals: Vec<String> = (0..128)
+            .map(|i| format!("{i:04}{}", "D".repeat(16 * 1024 - 4)))
+            .collect();
+        let values_col =
+            StringType::from_data(dict_vals.iter().map(String::as_str).collect::<Vec<_>>());
+        let keys = NarrowBuffer::pack((0..512usize).map(|i| (i % 128) as u64), 127);
+        let dict_col = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(
+            keys, values_col,
+        ))));
+        let nullable_dict = dict_col
+            .clone()
+            .wrap_nullable(Some(Bitmap::new_constant(true, 512)));
+
+        let block = DataBlock::new_from_columns(vec![dict_col.clone(), nullable_dict.clone()]);
+        assert!(block.memory_size() > 4 * 1024 * 1024);
+        assert!(
+            avg_block_row_bytes(&block) <= 4,
+            "expected only key + validity bytes per row, got {}",
+            avg_block_row_bytes(&block)
+        );
+
+        let cv = Column::take_downcast_column_vec(std::slice::from_ref(&nullable_dict));
+        assert!(column_vec_unshared_bytes(&cv, &[nullable_dict]) <= 1024);
+
+        let mut limit = BatchRowLimit::new(65_536, 1024 * 1024, avg_block_row_bytes(&block));
+        assert_eq!(limit.max_rows(), 65_536);
+        for _ in 0..10 {
+            limit.observe(&block);
+            assert_eq!(limit.max_rows(), 65_536);
+        }
     }
 }
