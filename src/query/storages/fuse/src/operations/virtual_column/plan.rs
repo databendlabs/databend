@@ -22,11 +22,14 @@ use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::Runtime;
+use databend_common_base::runtime::ThreadTracker;
+use databend_common_base::runtime::TrackingPayload;
 use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
@@ -561,6 +564,35 @@ async fn catch_unwind<T>(fut: impl Future<Output = Result<T>>, context: &'static
     }
 }
 
+fn empty_tracking_payload() -> TrackingPayload {
+    TrackingPayload {
+        query_id: None,
+        warehouse_id: None,
+        io_stats: None,
+        profile: None,
+        mem_stat: None,
+        metrics: None,
+        capture_log_settings: None,
+        time_series_profile: None,
+        local_time_series_profile: None,
+        workload_group_resource: None,
+        processor_interrupt: None,
+        perf_enabled: false,
+        perf_query_token: 0,
+        process_rows: AtomicUsize::new(0),
+    }
+}
+
+/// Builds a planning runtime under an empty tracking scope so its watchdog
+/// thread (spawned via `Thread::named_spawn`) cannot retain the first caller's
+/// `TrackingPayload` (e.g. `Arc<WorkloadGroupResource>`) for the lifetime of
+/// the process.
+fn create_planning_runtime(workers: usize, name: &str) -> Result<Runtime> {
+    let _untracked = ThreadTracker::tracking(empty_tracking_payload());
+    ThreadTracker::flush_worker_memory();
+    Runtime::with_worker_threads(workers, Some(name.to_owned()))
+}
+
 /// The runtime planning tasks of all refreshes share. Sampling is CPU bound, so it
 /// runs off the query task; a shared pool keeps concurrent refreshes from each
 /// starting threads, and each refresh still keeps at most its window of tasks in
@@ -571,9 +603,13 @@ fn planning_runtime() -> Result<&'static Runtime> {
     if let Some(runtime) = RUNTIME.get() {
         return Ok(runtime);
     }
+    static INIT: Mutex<()> = Mutex::new(());
+    let _init = INIT.lock();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let runtime =
-        Runtime::with_worker_threads(workers, Some("refresh-virtual-column-plan".to_owned()))?;
+    let runtime = create_planning_runtime(workers, "refresh-virtual-column-plan")?;
     Ok(RUNTIME.get_or_init(|| runtime))
 }
 
@@ -2077,6 +2113,32 @@ mod tests {
         )
         .await?;
         assert_eq!(inspected, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_planning_runtime_does_not_retain_caller_tracking() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+
+        let marker = Arc::new(AtomicBool::new(false));
+        let weak = Arc::downgrade(&marker);
+        let mut payload = empty_tracking_payload();
+        payload.processor_interrupt = Some(marker);
+
+        let guard = ThreadTracker::tracking(payload);
+        let runtime = create_planning_runtime(1, "test-untracked-planning")?;
+        assert!(
+            ThreadTracker::new_tracking_payload()
+                .processor_interrupt
+                .is_some()
+        );
+        drop(guard);
+
+        assert!(
+            weak.upgrade().is_none(),
+            "planning runtime watchdog retained caller TrackingPayload"
+        );
+        drop(runtime);
         Ok(())
     }
 
