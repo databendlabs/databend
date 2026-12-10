@@ -352,7 +352,6 @@ pub async fn auto_commit_if_not_allowed_in_transaction(
     Ok(())
 }
 
-// Note: Please synchronize the changes made in the plan_sql function to src/query/service/src/interpreters/interpreter_report_issue.rs
 /// A replayed query must bind only the tables its replay check allowed, and a
 /// materialized view rewrite, or a cached plan, may add one.
 async fn plan_stmt(ctx: &QueryContext, planner: &mut Planner, stmt: &Statement) -> Result<Plan> {
@@ -365,6 +364,7 @@ async fn plan_stmt(ctx: &QueryContext, planner: &mut Planner, stmt: &Statement) 
     }
 }
 
+// Note: Please synchronize the changes made in the plan_sql function to src/query/service/src/interpreters/interpreter_report_issue.rs
 async fn plan_sql(
     ctx: Arc<QueryContext>,
     sql: &str,

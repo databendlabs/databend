@@ -3213,6 +3213,7 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     for sql in [
         "CREATE TABLE query_attempt_t (a INT)",
         "CREATE VIEW query_attempt_v AS SELECT a FROM query_attempt_t",
+        "CREATE VIEW query_attempt_numbers_v AS SELECT number FROM numbers(1)",
         "CREATE SEQUENCE query_attempt_seq",
         // Only the built-in `system` database holds system tables.
         r#"CREATE DATABASE "SYSTEM""#,
@@ -3266,17 +3267,27 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     assert_refused(post("attempt-test", "2", insert).await?).await?;
 
     // A missed read-only query may run again.
-    let read_only = "SELECT COUNT(*) + 1 FROM query_attempt_v JOIN query_attempt_t USING (a)";
-    let response = post("attempt-read-only", "1", read_only).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let replayed: TestQueryResponse = response.into_body().into_json().await?;
-    assert_eq!(
-        replayed.data,
-        vec![vec![Some("2".to_string())]],
-        "{replayed:?}"
-    );
+    for (query_id, sql) in [
+        (
+            "attempt-read-only",
+            "SELECT COUNT(*) + 1 FROM query_attempt_v JOIN query_attempt_t USING (a)",
+        ),
+        // A qualified name is a table, even if a CTE has its name.
+        (
+            "attempt-read-only-qualified",
+            "WITH query_attempt_t AS (SELECT 5 AS a) \
+             SELECT COUNT(*) + 1 FROM default.query_attempt_t",
+        ),
+    ] {
+        let response = post(query_id, "1", sql).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{sql}");
+        let replayed: TestQueryResponse = response.into_body().into_json().await?;
+        assert_eq!(replayed.data, vec![vec![Some("2".to_string())]], "{sql}");
+    }
 
-    // Anything else is refused before planning, and catalog details are not shown.
+    // Anything else is refused before planning. What is found in stored
+    // definitions or the catalog is not shown, as privileges are not checked yet.
+    const HIDDEN: &str = "the statement cannot be shown to be replay safe";
     for (query_id, sql, reason) in [
         (
             "attempt-nextval",
@@ -3289,19 +3300,59 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
             "table function `fuse_snapshot`",
         ),
         (
+            "attempt-nested-nextval",
+            "SELECT * FROM numbers((SELECT nextval(query_attempt_seq)))",
+            "table function `numbers`",
+        ),
+        (
+            "attempt-hint",
+            "SELECT /*+ SET_VAR(unquoted_ident_case_sensitive = 1) */ COUNT(*) FROM query_attempt_t",
+            "it has hints",
+        ),
+        (
+            "attempt-consume",
+            "SELECT * FROM query_attempt_t WITH (consume = true)",
+            "with options",
+        ),
+        (
+            "attempt-materialized-cte",
+            "WITH c AS MATERIALIZED (SELECT a FROM query_attempt_t) SELECT * FROM c",
+            "materialized CTE",
+        ),
+        (
+            "attempt-call",
+            "CALL SYSTEM$SEARCH_TABLES('query_attempt')",
+            "not a query",
+        ),
+        (
+            "attempt-view-table-function",
+            "SELECT * FROM query_attempt_numbers_v",
+            HIDDEN,
+        ),
+        (
+            "attempt-qualified-missing",
+            "WITH query_attempt_c AS (SELECT 1 AS a) SELECT * FROM default.query_attempt_c",
+            HIDDEN,
+        ),
+        (
             "attempt-user-system-db",
             r#"SELECT * FROM "SYSTEM".query_attempt_mem"#,
-            "the statement cannot be shown to be replay safe",
+            HIDDEN,
         ),
         (
             "attempt-unknown-table",
             "SELECT * FROM query_attempt_missing",
-            "the statement cannot be shown to be replay safe",
+            HIDDEN,
         ),
     ] {
         let message = assert_refused(post(query_id, "1", sql).await?).await?;
         assert!(message.contains(reason), "{sql}: {message}");
-        assert!(!message.contains("query_attempt_m"), "{message}");
+        if reason == HIDDEN {
+            assert!(
+                !message.contains("query_attempt") && !message.contains("numbers"),
+                "{sql}: {message}"
+            );
+        }
     }
 
     for (sql, expected) in [

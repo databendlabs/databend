@@ -555,3 +555,56 @@ impl<'a> ScalarVisitor<'a> for ReplaySafeScalar {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use databend_common_sql::planner::QueryExecutor;
+
+    use super::*;
+    use crate::schedulers::ServiceQueryExecutor;
+    use crate::test_kits::TestFixture;
+
+    /// The checks after binding do not rely on the syntax check: each statement
+    /// here is refused, or allowed, by the bound plan alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_plan_check_without_syntax_check() -> anyhow::Result<()> {
+        let fixture = TestFixture::setup().await?;
+        for sql in [
+            "CREATE TABLE replay_plan_t (a INT)",
+            "CREATE VIEW replay_plan_v AS SELECT number FROM numbers(1)",
+            "CREATE SEQUENCE replay_plan_seq",
+        ] {
+            fixture.execute_command(sql).await?;
+        }
+        for (sql, allowed) in [
+            ("SELECT COUNT(*) FROM replay_plan_t", true),
+            ("SELECT * FROM system.one", true),
+            ("SELECT * FROM numbers(1)", false),
+            ("SELECT * FROM replay_plan_v", false),
+            ("SELECT nextval(replay_plan_seq)", false),
+            ("INSERT INTO replay_plan_t VALUES (1)", false),
+        ] {
+            let ctx = fixture.new_query_ctx().await?;
+            let (plan, _) = Planner::new(ctx.clone()).plan_sql(sql).await?;
+            let result = check_replay_safe_plan(&ctx, &plan);
+            assert_eq!(result.is_ok(), allowed, "{sql}: {result:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_replay_runs_no_nested_sql() -> anyhow::Result<()> {
+        let fixture = TestFixture::setup().await?;
+        let ctx = fixture.new_query_ctx().await?;
+        ctx.forbid_nested_execution();
+        // As the planner's executor is made, sharing the query's state.
+        let executor = ServiceQueryExecutor::new(QueryContext::create_from(ctx.as_ref()));
+        let err = executor
+            .execute_query_with_sql_string("SELECT 1")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN);
+        Ok(())
+    }
+}
