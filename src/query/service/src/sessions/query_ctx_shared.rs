@@ -224,11 +224,11 @@ pub struct QueryContextShared {
     /// Materialized CTEs read inside a recursive CTE, whose consumers are built only when
     /// the recursive steps run.
     pub(super) deferred_materialized_cte_consumers: Arc<Mutex<HashSet<String>>>,
-    // Temp tables created for recursive CTE cleanup.
-    // This must be shared across QueryContext instances created from the same query,
-    // otherwise cleanup hooks running on the parent context cannot see registrations
-    // performed inside child contexts.
-    pub(super) recursive_cte_temp_tables: Arc<RwLock<Vec<(String, String, String)>>>,
+    // Recursive CTE working tables, keyed by their per-query internal name.
+    // They are private to this query: never registered in a catalog, so no other query
+    // can resolve, rename or swap them. This must be shared across QueryContext instances
+    // created from the same query, so every recursive source and scan sees the same tables.
+    pub(super) recursive_cte_tables: Arc<RwLock<HashMap<String, Arc<dyn Table>>>>,
     pub(super) logical_recursive_cte_runtime_ids: Arc<RwLock<HashMap<u32, String>>>,
 
     /// Cached full visibility checker (ignore_ownership=false, Object::All).
@@ -337,7 +337,7 @@ impl QueryContextShared {
             nodes_perf_counters: Arc::new(Mutex::new(HashMap::new())),
             materialized_cte_receivers: Arc::new(Mutex::new(HashMap::new())),
             deferred_materialized_cte_consumers: Arc::new(Mutex::new(HashSet::new())),
-            recursive_cte_temp_tables: Arc::new(RwLock::new(Vec::new())),
+            recursive_cte_tables: Arc::new(RwLock::new(HashMap::new())),
             logical_recursive_cte_runtime_ids: Arc::new(RwLock::new(HashMap::new())),
             visibility_checker_cache: Default::default(),
             sequence_visibility_checker_cache: Default::default(),
