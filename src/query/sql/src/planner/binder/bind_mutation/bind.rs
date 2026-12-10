@@ -319,6 +319,11 @@ impl Binder {
 
         // rewrite async function and udf
         s_expr = self.rewrite_udf(&mut bind_context, s_expr)?;
+        if let RelOperator::Mutation(mutation) = Arc::make_mut(&mut s_expr.plan)
+            && mutation.mutation_type == MutationType::Merge
+        {
+            mutation.refresh_merge_required_columns();
+        }
 
         Ok(Plan::DataMutation {
             s_expr: Box::new(s_expr.into()),

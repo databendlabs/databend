@@ -1398,5 +1398,137 @@ when not matched then insert *;
 ----
 0 40000
 
+## issue#21304: prune unused source columns in MERGE INTO
+statement ok
+CREATE TABLE merge_prune_target(id INT, val STRING);
+
+statement ok
+CREATE TABLE merge_prune_source(id INT, val STRING, flag INT, unused STRING);
+
+statement ok
+INSERT INTO merge_prune_target VALUES (1, 't1'), (2, 't2'), (3, 't3');
+
+statement ok
+INSERT INTO merge_prune_source VALUES (1, 's1', 1, 'u1'), (2, 's2', 0, 'u2'), (4, 's4', 1, 'u4'), (5, 's5', 0, 'u5');
+
+query II
+MERGE INTO merge_prune_target t USING merge_prune_source s
+ON t.id = s.id
+WHEN MATCHED AND s.flag = 1 THEN UPDATE SET t.val = s.val
+WHEN NOT MATCHED AND s.flag = 1 THEN INSERT (id, val) VALUES (s.id, s.val);
+----
+1 1
+
+query IT
+SELECT id, val FROM merge_prune_target ORDER BY id;
+----
+1 s1
+2 t2
+3 t3
+4 s4
+
+statement ok
+SET enable_merge_into_row_fetch = 0;
+
+query I
+MERGE INTO merge_prune_target t USING merge_prune_source s
+ON t.id = s.id
+WHEN MATCHED AND s.flag = 0 THEN DELETE;
+----
+1
+
+query IT
+SELECT id, val FROM merge_prune_target ORDER BY id;
+----
+1 s1
+3 t3
+4 s4
+
+statement ok
+SET enable_merge_into_row_fetch = 1;
+
+query I
+MERGE INTO merge_prune_target t USING merge_prune_source s
+ON t.id = s.id
+WHEN NOT MATCHED THEN INSERT (id, val) VALUES (99, 'const');
+----
+2
+
+query IT
+SELECT id, val FROM merge_prune_target ORDER BY id, val;
+----
+1 s1
+3 t3
+4 s4
+99 const
+99 const
+
+query II
+MERGE INTO merge_prune_target t USING merge_prune_source s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE *
+WHEN NOT MATCHED THEN INSERT *;
+----
+2 2
+
+query IT
+SELECT id, val FROM merge_prune_target ORDER BY id, val;
+----
+1 s1
+2 s2
+3 t3
+4 s4
+5 s5
+99 const
+99 const
+
+query I
+MERGE INTO merge_prune_target t
+USING (WITH c AS MATERIALIZED (SELECT id, val, unused FROM merge_prune_source) SELECT * FROM c) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET t.val = concat(s.val, '_cte');
+----
+4
+
+query IT
+SELECT id, val FROM merge_prune_target ORDER BY id, val;
+----
+1 s1_cte
+2 s2_cte
+3 t3
+4 s4_cte
+5 s5_cte
+99 const
+99 const
+
+query I
+MERGE INTO merge_prune_target t1 USING merge_prune_target t2
+ON t1.id = t2.id AND t2.id = 3
+WHEN MATCHED THEN UPDATE SET t1.val = 'self';
+----
+1
+
+query IT
+SELECT id, val FROM merge_prune_target ORDER BY id, val;
+----
+1 s1_cte
+2 s2_cte
+3 self
+4 s4_cte
+5 s5_cte
+99 const
+99 const
+
+statement ok
+EXPLAIN ANALYZE MERGE INTO merge_prune_target t USING merge_prune_source s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET t.val = s.val;
+
+statement ok
+DROP TABLE merge_prune_target;
+
+statement ok
+DROP TABLE merge_prune_source;
+
 statement ok
 set enable_distributed_merge_into = 0;
