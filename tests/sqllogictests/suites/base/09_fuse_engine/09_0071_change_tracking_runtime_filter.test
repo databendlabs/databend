@@ -1,0 +1,67 @@
+# UPDATE and MERGE on a change-tracking table number the target rows that have no
+# `_origin_block_row_num` yet by their offsets in the block. A join runtime filter on the
+# target scan drops rows inside a block, which must not shift the numbers of the others.
+
+statement ok
+CREATE OR REPLACE DATABASE change_tracking_runtime_filter
+
+statement ok
+USE change_tracking_runtime_filter
+
+statement ok
+set enable_join_runtime_filter = 1
+
+statement ok
+CREATE TABLE src(k INT, v INT)
+
+statement ok
+INSERT INTO src VALUES (10, -10), (20, -20), (30, -30)
+
+# One block of 100 rows. Plain inserts leave the origin columns NULL.
+statement ok
+CREATE TABLE t_update(k INT, v INT) change_tracking = true
+
+statement ok
+INSERT INTO t_update SELECT number, number FROM numbers(100)
+
+statement ok
+UPDATE t_update SET v = src.v FROM src WHERE t_update.k = src.k
+
+query IIII
+SELECT count(), count(DISTINCT _origin_block_row_num), count_if(_origin_block_row_num != k), sum(v) FROM t_update
+----
+100 100 0 4830
+
+query III
+SELECT k, v, _origin_block_row_num FROM t_update WHERE k IN (10, 20, 30) ORDER BY k
+----
+10 -10 10
+20 -20 20
+30 -30 30
+
+statement ok
+CREATE TABLE t_merge(k INT, v INT) change_tracking = true
+
+statement ok
+INSERT INTO t_merge SELECT number, number FROM numbers(100)
+
+statement ok
+MERGE INTO t_merge USING src ON t_merge.k = src.k WHEN MATCHED THEN UPDATE SET v = src.v
+
+query IIII
+SELECT count(), count(DISTINCT _origin_block_row_num), count_if(_origin_block_row_num != k), sum(v) FROM t_merge
+----
+100 100 0 4830
+
+query III
+SELECT k, v, _origin_block_row_num FROM t_merge WHERE k IN (10, 20, 30) ORDER BY k
+----
+10 -10 10
+20 -20 20
+30 -30 30
+
+statement ok
+unset enable_join_runtime_filter
+
+statement ok
+DROP DATABASE change_tracking_runtime_filter

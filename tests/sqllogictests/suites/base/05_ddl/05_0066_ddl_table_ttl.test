@@ -252,12 +252,9 @@ statement error 1065
 ALTER TABLE IF EXISTS `05_0066_ttl_t1` SET TTL no_such_col
 
 # Persist resolved mixed-case TTL column names with quotes even when the
-# defining session treats quoted identifiers as case-insensitive.
+# defining session treats unquoted identifiers as case-sensitive.
 statement ok
 SET unquoted_ident_case_sensitive=1
-
-statement ok
-SET quoted_ident_case_sensitive=0
 
 statement ok
 CREATE TABLE ttl_canonical (EventTime TIMESTAMP) TTL EventTime
@@ -270,9 +267,6 @@ ALTER TABLE ttl_canonical RENAME COLUMN EventTime TO NewTime
 
 statement ok
 SET unquoted_ident_case_sensitive=0
-
-statement ok
-SET quoted_ident_case_sensitive=1
 
 query TT
 SHOW CREATE TABLE ttl_canonical

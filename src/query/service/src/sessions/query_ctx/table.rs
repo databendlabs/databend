@@ -216,31 +216,6 @@ impl TableContextCte for QueryContext {
         self.m_cte_temp_table.write().clear();
         Ok(())
     }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        catalog_name: &str,
-        database_name: &str,
-        table_name: &str,
-    ) {
-        let entry = (
-            catalog_name.to_string(),
-            database_name.to_string(),
-            table_name.to_string(),
-        );
-        let mut tables = self.shared.recursive_cte_temp_tables.write();
-        if !tables.contains(&entry) {
-            tables.push(entry);
-        }
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        let recursive_cte_temp_tables = self.shared.recursive_cte_temp_tables.read().clone();
-        self.drop_registered_cte_temp_tables(&recursive_cte_temp_tables)
-            .await?;
-        self.shared.recursive_cte_temp_tables.write().clear();
-        Ok(())
-    }
 }
 
 #[async_trait::async_trait]

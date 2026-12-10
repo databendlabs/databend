@@ -23,15 +23,6 @@ pub trait TableContextCte: Send + Sync {
     fn add_m_cte_temp_table(&self, database_name: &str, table_name: &str);
 
     async fn drop_m_cte_temp_table(&self) -> Result<()>;
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        catalog_name: &str,
-        database_name: &str,
-        table_name: &str,
-    );
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()>;
 }
 
 pub trait TableContextStream: Send + Sync {

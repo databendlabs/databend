@@ -303,8 +303,6 @@ async fn test_cluster_key_storage_and_legacy_names() -> Result<()> {
     let ctx = fixture.new_query_ctx().await?;
     ctx.get_settings()
         .set_setting("unquoted_ident_case_sensitive".into(), "1".into())?;
-    ctx.get_settings()
-        .set_setting("quoted_ident_case_sensitive".into(), "0".into())?;
 
     let (plan, _) = Planner::new(ctx.clone())
         .plan_sql(
