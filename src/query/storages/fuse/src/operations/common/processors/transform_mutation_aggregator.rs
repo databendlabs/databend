@@ -691,6 +691,7 @@ impl TableMutationAggregator {
             tasks.push(async move {
                 let mut force_all_blocks_perfect = false;
                 if let Some(loc) = location {
+                    segment_mutation.check_one_change_per_block(index, write_segment_ctx.kind)?;
                     // read the old segment
                     let compact_segment_info = SegmentsIO::read_compact_segment(
                         write_segment_ctx.dal.clone(),
@@ -997,6 +998,32 @@ impl BlockMutations {
     fn push_deleted(&mut self, block_idx: BlockIndex) {
         self.deleted_blocks.push(block_idx)
     }
+
+    /// Each change of a block of an existing segment is made from the block as the snapshot
+    /// holds it, so a second change of the same block would silently drop or corrupt the
+    /// first: a replacement overwrites a replacement, a column group lands on a replacement,
+    /// a deletion drops both. Two writers changing one block, such as two nodes of a MERGE
+    /// that did not shuffle by row id, are a bug to report instead.
+    fn check_one_change_per_block(
+        &self,
+        segment_idx: SegmentIndex,
+        kind: MutationKind,
+    ) -> Result<()> {
+        let mut changed = HashSet::new();
+        let twice_changed = self
+            .replaced_blocks
+            .iter()
+            .map(|(idx, _)| *idx)
+            .chain(self.appended_column_groups.iter().map(|(idx, _)| *idx))
+            .chain(self.deleted_blocks.iter().copied())
+            .find(|idx| !changed.insert(*idx));
+        match twice_changed {
+            Some(block_idx) => Err(ErrorCode::Internal(format!(
+                "{kind} mutation changes block {block_idx} of segment {segment_idx} more than once"
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 struct SegmentLite {
@@ -1104,5 +1131,107 @@ fn generate_segment_stats(
         let blocks = hlls.into_iter().map(|x| x.unwrap_or_default()).collect();
         let data = SegmentStatistics::new(blocks, top_ns).to_bytes()?;
         Ok(Some(data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
+    use databend_storages_common_table_meta::meta::Compression;
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Replace,
+        ColumnGroup,
+        Delete,
+    }
+
+    fn block_mutations(changes: &[(BlockIndex, Change)]) -> BlockMutations {
+        let mut mutations = BlockMutations::default();
+        for &(idx, change) in changes {
+            let location = (format!("1/2/_b/{idx}.parquet"), 0);
+            match change {
+                Change::Replace => mutations.push_replaced(idx, PendingSegmentBlock {
+                    block_meta: Arc::new(BlockMeta::new(
+                        1,
+                        0,
+                        0,
+                        HashMap::new(),
+                        HashMap::new(),
+                        None,
+                        location,
+                        None,
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Compression::Lz4,
+                        None,
+                    )),
+                    hll: None,
+                    top_n: None,
+                    virtual_input: VirtualBlockInput::None,
+                }),
+                Change::ColumnGroup => {
+                    mutations
+                        .appended_column_groups
+                        .push((idx, RewrittenColumnGroup {
+                            group: ColumnGroupFileMeta {
+                                location,
+                                file_size: 0,
+                                leaf_column_metas: HashMap::new(),
+                                bloom: None,
+                                compression: Compression::Lz4,
+                            },
+                            col_stats: HashMap::new(),
+                            column_hlls: None,
+                        }))
+                }
+                Change::Delete => mutations.push_deleted(idx),
+            }
+        }
+        mutations
+    }
+
+    #[test]
+    fn test_one_change_per_block_accepts_distinct_blocks() -> Result<()> {
+        let mutations = block_mutations(&[
+            (0, Change::Replace),
+            (1, Change::ColumnGroup),
+            (2, Change::Delete),
+            (3, Change::Replace),
+        ]);
+        mutations.check_one_change_per_block(5, MutationKind::Update)
+    }
+
+    #[test]
+    fn test_one_change_per_block_rejects_a_second_change() {
+        use Change::*;
+        for (first, second) in [
+            (Replace, Replace),
+            (ColumnGroup, ColumnGroup),
+            (Replace, ColumnGroup),
+            (Replace, Delete),
+            (ColumnGroup, Delete),
+            (Delete, Delete),
+        ] {
+            let mutations = block_mutations(&[(0, Replace), (7, first), (1, Delete), (7, second)]);
+            let err = mutations
+                .check_one_change_per_block(5, MutationKind::MergeInto)
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::INTERNAL, "{first:?} then {second:?}");
+            assert!(
+                err.message().contains("block 7 of segment 5"),
+                "{first:?} then {second:?}: {}",
+                err.message()
+            );
+        }
     }
 }

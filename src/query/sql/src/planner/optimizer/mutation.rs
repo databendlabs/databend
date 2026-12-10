@@ -282,3 +282,108 @@ fn target_is_local_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bo
 
     walk_local_probe(s_expr.child(0)?, target_table_index)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plans::Exchange;
+    use crate::plans::Filter;
+    use crate::plans::Scan;
+
+    const TARGET: usize = 1;
+
+    fn scan(table_index: usize) -> PExpr {
+        PExpr::create_leaf(PhysicalRelOperator::Scan(Scan {
+            table_index,
+            ..Default::default()
+        }))
+    }
+
+    fn exchange(kind: Exchange, child: PExpr) -> PExpr {
+        PExpr::create_unary(PhysicalRelOperator::Exchange(kind), child)
+    }
+
+    fn broadcast(child: PExpr) -> PExpr {
+        exchange(Exchange::Broadcast, child)
+    }
+
+    fn hash(child: PExpr) -> PExpr {
+        exchange(Exchange::NodeToNodeHash(vec![]), child)
+    }
+
+    /// An inner join of `probe` with `build`.
+    fn join(probe: PExpr, build: PExpr) -> PExpr {
+        PExpr::create_binary(
+            PhysicalRelOperator::Join(Join {
+                join_type: JoinType::Inner,
+                ..Default::default()
+            }),
+            probe,
+            build,
+        )
+    }
+
+    #[test]
+    fn test_target_is_local_probe_keeps_target_rows_on_their_node() -> Result<()> {
+        // The target scanned on the probe side of a broadcast join.
+        assert!(target_is_local_probe(
+            &join(scan(TARGET), broadcast(scan(0))),
+            TARGET
+        )?);
+        // Through a filter, and on the probe side of a broadcast join below.
+        let filtered = PExpr::create_unary(
+            PhysicalRelOperator::Filter(Filter { predicates: vec![] }),
+            scan(TARGET),
+        );
+        let below = join(filtered, broadcast(scan(2)));
+        assert!(target_is_local_probe(
+            &join(below, broadcast(scan(0))),
+            TARGET
+        )?);
+        // Not a join.
+        assert!(!target_is_local_probe(&scan(TARGET), TARGET)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_target_is_local_probe_refuses_target_rows_that_move() -> Result<()> {
+        // The target on the build side.
+        assert!(!target_is_local_probe(
+            &join(scan(0), broadcast(scan(TARGET))),
+            TARGET
+        )?);
+        // An exchange on the probe side moves the target rows, so the rows of a block may
+        // reach several nodes, or all of them.
+        for kind in [
+            Exchange::NodeToNodeHash(vec![]),
+            Exchange::GlobalHash(vec![]),
+            Exchange::Broadcast,
+            Exchange::Merge,
+        ] {
+            let moved = exchange(kind, scan(TARGET));
+            assert!(!target_is_local_probe(
+                &join(moved, broadcast(scan(0))),
+                TARGET
+            )?);
+        }
+        // A join below whose build side holds the target sends every target row to every node.
+        let below = join(scan(2), broadcast(scan(TARGET)));
+        assert!(!target_is_local_probe(
+            &join(below, broadcast(scan(0))),
+            TARGET
+        )?);
+        // A hash join below moves the target rows, too.
+        let below = join(hash(scan(TARGET)), hash(scan(2)));
+        assert!(!target_is_local_probe(
+            &join(below, broadcast(scan(0))),
+            TARGET
+        )?);
+        // A join below with a serial build side runs on one node.
+        let below = join(scan(TARGET), exchange(Exchange::Merge, scan(2)));
+        assert!(!target_is_local_probe(
+            &join(below, broadcast(scan(0))),
+            TARGET
+        )?);
+        Ok(())
+    }
+}
