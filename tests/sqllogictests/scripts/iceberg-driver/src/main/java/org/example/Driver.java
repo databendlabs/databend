@@ -5,6 +5,9 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.deletes.PositionDeleteWriter;
+import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
@@ -149,6 +152,75 @@ public class Driver {
         spark.sql("INSERT INTO iceberg.test.test_merge_on_read_deletes VALUES (CAST('2023-03-30' AS date), 6, 'z');");
 
         writeCompositeEqualityDeletes(spark, restCatalog);
+        writeSharedPositionDeletes(spark, restCatalog);
+    }
+
+    // Two data files A (ids 1..4) and B (ids 11..14), deleted by two position delete files:
+    // - shared: (A, 1), (B, 2), which holds the positions of both data files;
+    // - repeated: (A, 1), (A, 3), which deletes again the row that `shared` deletes.
+    // Only ids 2, 4 and 13 are deleted.
+    static void writeSharedPositionDeletes(SparkSession spark, RESTCatalog restCatalog) throws IOException {
+        spark.sql("CREATE OR REPLACE TABLE iceberg.test.test_position_deletes_shared (\n" +
+                "    id   integer,\n" +
+                "    note string\n" +
+                ")\n" +
+                "USING iceberg\n" +
+                "TBLPROPERTIES ('format-version'='2');");
+
+        Table table = restCatalog.loadTable(TableIdentifier.of("test", "test_position_deletes_shared"));
+        String dir = "s3://iceberg-tpch/test/test_position_deletes_shared/data/";
+        DataFile dataA = writeDataFile(table, dir + "data-file-a.parquet", 1);
+        DataFile dataB = writeDataFile(table, dir + "data-file-b.parquet", 11);
+        table.newAppend().appendFile(dataA).appendFile(dataB).commit();
+
+        String pathA = dataA.path().toString();
+        String pathB = dataB.path().toString();
+        DeleteFile shared = writePositionDeletes(table, dir + "position-delete-file-shared.parquet",
+                new String[] {pathA, pathB}, new long[] {1, 2});
+        DeleteFile repeated = writePositionDeletes(table, dir + "position-delete-file-repeated.parquet",
+                new String[] {pathA, pathA}, new long[] {1, 3});
+        table.newRowDelta().addDeletes(shared).addDeletes(repeated).commit();
+    }
+
+    // A data file of 4 rows with ids from `firstId`, in the order of their positions.
+    static DataFile writeDataFile(Table table, String path, int firstId) throws IOException {
+        DataWriter<Record> writer = Parquet.writeData(table.io().newOutputFile(path))
+                .schema(table.schema())
+                .withSpec(table.spec())
+                .withPartition(new PartitionData(table.spec().partitionType()))
+                .createWriterFunc(GenericParquetWriter::buildWriter)
+                .build();
+        try {
+            for (int i = 0; i < 4; i++) {
+                Record record = GenericRecord.create(table.schema());
+                record.setField("id", firstId + i);
+                record.setField("note", "pos " + i);
+                writer.write(record);
+            }
+        } finally {
+            writer.close();
+        }
+        return writer.toDataFile();
+    }
+
+    // A position delete file of the (path, pos) entries, given sorted as the spec requires.
+    static DeleteFile writePositionDeletes(Table table, String path, String[] paths, long[] positions)
+            throws IOException {
+        // No `forTable`, which would set a row schema: the file only has `file_path` and `pos`.
+        PositionDeleteWriter<Record> writer = Parquet.writeDeletes(table.io().newOutputFile(path))
+                .withSpec(table.spec())
+                .withPartition(new PartitionData(table.spec().partitionType()))
+                .createWriterFunc(GenericParquetWriter::buildWriter)
+                .buildPositionWriter();
+        try {
+            for (int i = 0; i < paths.length; i++) {
+                PositionDelete<Record> delete = PositionDelete.create();
+                writer.write(delete.set(paths[i], positions[i], null));
+            }
+        } finally {
+            writer.close();
+        }
+        return writer.toDeleteFile();
     }
 
     // An equality delete file on (id, name) with the rows (1, 'a'), (NULL, 'n') and (4, NULL).

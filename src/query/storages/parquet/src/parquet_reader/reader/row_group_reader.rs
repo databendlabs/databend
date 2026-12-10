@@ -489,17 +489,21 @@ fn collect_equality_delete_rows(
         let field_idx = schema
             .fields()
             .iter()
-            .position(|field| {
-                field
-                    .metadata()
-                    .get(PARQUET_FIELD_ID_META_KEY)
-                    .and_then(|value| value.parse::<i32>().ok())
-                    == Some(*field_id)
-            })
+            .position(|field| parquet_field_id(field) == Some(*field_id))
             .ok_or_else(|| {
-                ErrorCode::StorageOther(format!(
-                    "Iceberg equality delete file {path} has no column with field id {field_id}"
-                ))
+                if schema
+                    .fields()
+                    .iter()
+                    .any(|field| has_nested_field_id(field, *field_id))
+                {
+                    ErrorCode::Unimplemented(format!(
+                        "Iceberg equality delete on nested field id {field_id} is not supported, in delete file {path}"
+                    ))
+                } else {
+                    ErrorCode::StorageOther(format!(
+                        "Iceberg equality delete file {path} has no column with field id {field_id}"
+                    ))
+                }
             })?;
         let delete_field = TableField::try_from(schema.field(field_idx))?;
         let (field_index, table_field) = table_schema
@@ -544,6 +548,29 @@ fn collect_equality_delete_rows(
     Ok(())
 }
 
+fn parquet_field_id(field: &arrow_schema::Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .and_then(|value| value.parse::<i32>().ok())
+}
+
+/// Whether a field nested in `field`, such as a struct member, has the field id.
+fn has_nested_field_id(field: &arrow_schema::Field, field_id: i32) -> bool {
+    use arrow_schema::DataType as ArrowType;
+    let children: &[arrow_schema::FieldRef] = match field.data_type() {
+        ArrowType::Struct(fields) => &fields[..],
+        ArrowType::List(f)
+        | ArrowType::LargeList(f)
+        | ArrowType::FixedSizeList(f, _)
+        | ArrowType::Map(f, _) => std::slice::from_ref(f),
+        _ => &[],
+    };
+    children.iter().any(|child| {
+        parquet_field_id(child) == Some(field_id) || has_nested_field_id(child, field_id)
+    })
+}
+
 /// A non-null predicate, true when the column value equals `value`.
 fn equality_delete_column_match(
     column_expr: Expr<String>,
@@ -569,6 +596,7 @@ fn equality_delete_column_match(
 mod tests {
     use std::collections::HashMap;
 
+    use arrow_array::Array;
     use arrow_array::Int32Array;
     use arrow_array::StringArray;
     use databend_common_expression::DataBlock;
@@ -758,6 +786,41 @@ mod tests {
             );
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn test_equality_deletes_nested_field_id() {
+        let field_id = |field: arrow_schema::Field, id: i32| {
+            field.with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let child = Arc::new(field_id(
+            arrow_schema::Field::new("x", arrow_schema::DataType::Int32, true),
+            4,
+        ));
+        let column = arrow_array::StructArray::from(vec![(
+            child,
+            Arc::new(Int32Array::from(vec![Some(1)])) as arrow_array::ArrayRef,
+        )]);
+        let schema = arrow_schema::Schema::new(vec![field_id(
+            arrow_schema::Field::new("s", column.data_type().clone(), true),
+            3,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(column)]).unwrap();
+
+        let err = collect_equality_delete_rows(
+            &table_schema(),
+            &[4],
+            "delete.parquet",
+            &batch,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UNIMPLEMENTED);
+        assert!(err.message().contains("nested field id 4"), "{err}");
     }
 
     #[test]
