@@ -1696,7 +1696,7 @@ impl Table for FuseTable {
         ctx: Arc<dyn TableContext>,
         limits: CompactionLimits,
     ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
-        self.do_compact_blocks(ctx, limits).await
+        self.compact_blocks_with_ttl(ctx, limits, None).await
     }
 
     #[async_backtrace::framed]

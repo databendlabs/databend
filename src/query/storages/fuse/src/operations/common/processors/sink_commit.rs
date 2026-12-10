@@ -856,17 +856,21 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         if let Some(ttl) = &self.expected_ttl
                             && self.deleted_rows > 0
                         {
-                            let operation = self
+                            let kind = self
                                 .snapshot_gen
                                 .as_any()
                                 .downcast_ref::<MutationGenerator>()
-                                .map(|generator| {
-                                    generator.mutation_kind.to_string().to_ascii_lowercase()
-                                })
-                                .unwrap_or_default();
+                                .map(|generator| generator.mutation_kind);
+                            // Only COMPACT, RECLUSTER and MATERIALIZE TTL, a DELETE, commit by a TTL.
+                            let operation = match kind {
+                                Some(MutationKind::Compact) => "compact",
+                                Some(MutationKind::Recluster) => "recluster",
+                                _ => "materialize_ttl",
+                            };
+                            metrics_inc_ttl_deleted_rows(operation, self.deleted_rows);
                             info!(
                                 event = "mutation.ttl_deleted",
-                                operation = operation.as_str(),
+                                operation,
                                 table_id = self.table.get_id(),
                                 deleted_rows = self.deleted_rows,
                                 ttl = ttl.as_str();

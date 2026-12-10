@@ -146,15 +146,6 @@ impl FuseTable {
         })
     }
 
-    #[async_backtrace::framed]
-    pub(crate) async fn do_compact_blocks(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        limits: CompactionLimits,
-    ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
-        self.compact_blocks_with_ttl(ctx, limits, None).await
-    }
-
     /// Compact blocks, also dropping what `ttl` proves expired.
     #[async_backtrace::framed]
     pub async fn compact_blocks_with_ttl(
