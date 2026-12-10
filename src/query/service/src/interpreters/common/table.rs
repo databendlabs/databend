@@ -17,7 +17,11 @@ use std::sync::Arc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
+use databend_common_meta_app::schema::TableMeta;
 use databend_common_sql::parse_computed_expr;
 
 use crate::sessions::TableContext;
@@ -65,6 +69,35 @@ pub fn check_referenced_computed_columns(
                     )));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a computed `field` that reads a column a masking policy covers: the masking
+/// applies to that column only, so the computed column would hold or return its unmasked
+/// values. `schema` is the one the expression was bound against.
+pub fn check_computed_column_reads_no_masked_column(
+    ctx: Arc<dyn TableContext>,
+    meta: &TableMeta,
+    schema: &TableSchema,
+    field: &TableField,
+) -> Result<()> {
+    let Some(ComputedExpr::Stored(sql) | ComputedExpr::Virtual(sql)) = field.computed_expr() else {
+        return Ok(());
+    };
+    if meta.column_mask_policy_columns_ids.is_empty() {
+        return Ok(());
+    }
+    let expr = parse_computed_expr(ctx, Arc::new(DataSchema::from(schema)), sql)?;
+    for binding in expr.column_refs().keys() {
+        let column_id = schema.field_with_name(&binding.column_name)?.column_id;
+        if meta.column_mask_policy_columns_ids.contains_key(&column_id) {
+            return Err(ErrorCode::AlterTableError(format!(
+                "Computed column '{}' cannot reference column '{}', which has a masking policy",
+                field.name(),
+                binding.column_name
+            )));
         }
     }
     Ok(())

@@ -91,6 +91,7 @@ use crate::interpreters::common::MVSourceChange;
 use crate::interpreters::common::check_policy_target_without_materialized_view;
 use crate::interpreters::common::check_referenced_computed_columns;
 use crate::interpreters::common::cluster_key_referenced_columns;
+use crate::interpreters::common::quote_ident;
 use crate::interpreters::common::stored_computed_column_references;
 use crate::interpreters::common::ttl_referenced_columns;
 use crate::interpreters::common::update_materialized_view_validity;
@@ -688,7 +689,7 @@ impl ModifyTableColumnInterpreter {
                             .map(|(new_field_name, new_field_type)| {
                                 match old_fields_name.iter().position(|n| n == new_field_name) {
                                     Some(idx) => {
-                                        format!("`{}`.{}", field.name, idx + 1)
+                                        format!("{}.{}", quote_ident(&field.name), idx + 1)
                                     }
                                     None => {
                                         let new_data_type = DataType::from(new_field_type);
@@ -700,10 +701,8 @@ impl ModifyTableColumnInterpreter {
                             .collect::<Vec<_>>()
                             .join(", ");
 
-                        format!(
-                            "if(is_not_null(`{}`), tuple({}), NULL) AS {}",
-                            field.name, transform_funcs, field.name
-                        )
+                        let name = quote_ident(&field.name);
+                        format!("if(is_not_null({name}), tuple({transform_funcs}), NULL) AS {name}")
                     }
                     (
                         TableDataType::Array(
@@ -768,8 +767,8 @@ impl ModifyTableColumnInterpreter {
                                 match old_fields_name.iter().position(|n| n == new_field_name) {
                                     Some(idx) => {
                                         format!(
-                                            "array_transform(`{}`, v -> v.{})",
-                                            field.name,
+                                            "array_transform({}, v -> v.{})",
+                                            quote_ident(&field.name),
                                             idx + 1
                                         )
                                     }
@@ -783,21 +782,25 @@ impl ModifyTableColumnInterpreter {
                             .collect::<Vec<_>>()
                             .join(", ");
 
+                        let name = quote_ident(&field.name);
                         format!(
-                            "if(is_not_null(`{}`), arrays_zip({}), NULL) AS {}",
-                            field.name, transform_funcs, field.name
+                            "if(is_not_null({name}), arrays_zip({transform_funcs}), NULL) AS {name}"
                         )
                     }
                     (_, _) => {
                         // No need to remove_nullable already check NULL value
-                        format!("`{}`", field.name)
+                        quote_ident(&field.name)
                     }
                 }
             })
             .collect::<Vec<_>>()
             .join(", ");
 
-        let table_ref = format!("`{}`.`{}`", self.plan.database, self.plan.table);
+        let table_ref = format!(
+            "{}.{}",
+            quote_ident(&self.plan.database),
+            quote_ident(&self.plan.table)
+        );
         let sql = format!("SELECT {} FROM {}", query_fields, table_ref);
         table_info.meta.schema = new_schema;
 

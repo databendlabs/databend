@@ -359,3 +359,24 @@ ALTER TABLE t_ct_emptied MODIFY COLUMN a STRING
 
 statement ok
 DROP TABLE t_ct_emptied
+
+# The SQL the rewrites build quotes the names: a backtick in a name stays in the name.
+statement ok
+CREATE OR REPLACE TABLE `t``q` (`c``1` INT)
+
+statement ok
+INSERT INTO `t``q` VALUES (1)
+
+statement ok
+ALTER TABLE `t``q` MODIFY COLUMN `c``1` STRING
+
+statement ok
+ALTER TABLE `t``q` ADD COLUMN d TIMESTAMP DEFAULT now()
+
+query TB
+SELECT `c``1`, d IS NOT NULL FROM `t``q`
+----
+1 1
+
+statement ok
+DROP TABLE `t``q`

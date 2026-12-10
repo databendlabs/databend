@@ -49,6 +49,8 @@ use log::info;
 use crate::interpreters::Interpreter;
 use crate::interpreters::MutationInterpreter;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::check_computed_column_reads_no_masked_column;
+use crate::interpreters::common::quote_ident;
 use crate::interpreters::interpreter_table_create::is_valid_column;
 use crate::interpreters::interpreter_table_modify_column::build_select_insert_plan;
 use crate::pipelines::PipelineBuildResult;
@@ -127,6 +129,12 @@ impl Interpreter for AddTableColumnInterpreter {
             if field.computed_expr().is_some() {
                 LicenseManagerSwitch::instance()
                     .check_enterprise_enabled(self.ctx.get_license_key(), ComputedColumn)?;
+                check_computed_column_reads_no_masked_column(
+                    self.ctx.clone(),
+                    &table_info.meta,
+                    &table_info.meta.schema,
+                    &field,
+                )?;
             }
 
             let num_rows = table_info.meta.statistics.number_of_rows;
@@ -171,11 +179,15 @@ impl Interpreter for AddTableColumnInterpreter {
                 let query_fields = new_schema
                     .fields()
                     .iter()
-                    .map(|field| format!("`{}`", field.name))
+                    .map(|field| quote_ident(&field.name))
                     .collect::<Vec<_>>()
                     .join(", ");
 
-                let table_ref = format!("`{}`.`{}`", self.plan.database, self.plan.table);
+                let table_ref = format!(
+                    "{}.{}",
+                    quote_ident(&self.plan.database),
+                    quote_ident(&self.plan.table)
+                );
 
                 let sql = format!("SELECT {} FROM {}", query_fields, table_ref);
                 return build_select_insert_plan(
@@ -226,10 +238,10 @@ impl Interpreter for AddTableColumnInterpreter {
                 self.ctx
                     .evict_table_from_cache(catalog_name, db_name, tbl_name)?;
                 let query = format!(
-                    "UPDATE `{}`.`{}` SET `{}` = {};",
-                    db_name,
-                    tbl_name,
-                    field.name(),
+                    "UPDATE {}.{} SET {} = {};",
+                    quote_ident(db_name),
+                    quote_ident(tbl_name),
+                    quote_ident(field.name()),
                     field.default_expr().unwrap()
                 );
                 let mut planner = Planner::new(self.ctx.clone());
