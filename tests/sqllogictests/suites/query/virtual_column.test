@@ -1228,9 +1228,10 @@ select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_par
 ----
 12
 
-# Every segment's layout holds the shared path and the path only its own block has.
+# Every block materializes the shared path and the private path of its own row,
+# so a segment given another segment's layout fails this.
 query I
-select count() from fuse_virtual_column_segment_schema('test_virtual_column', 't_parallel_plan') where virtual_schema::string like '%"path":"data.common"%' and virtual_schema::string like '%"path":"data.p%'
+select count() from (select id, _block_name as block_name from t_parallel_plan) t join fuse_virtual_column_block_meta('test_virtual_column', 't_parallel_plan') m on m.block_location like concat('%', t.block_name) where m.virtual_column_metas::string like '%"path":"data.common"%' and m.virtual_column_metas::string like concat('%"path":"data.p', t.id::string, '"%')
 ----
 12
 

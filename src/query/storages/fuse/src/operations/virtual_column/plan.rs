@@ -26,7 +26,7 @@ use std::time::Instant;
 use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::Runtime;
-use databend_common_base::runtime::try_spawn_blocking;
+use databend_common_base::runtime::Thread;
 use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
@@ -550,9 +550,12 @@ async fn catch_unwind<T>(fut: impl Future<Output = Result<T>>, context: &'static
     }
 }
 
-/// The planning runtime, shut down off the query task. Dropping a runtime waits
-/// for its workers to finish their current poll, which can be a long decode; a
-/// killed refresh must return, and release the table lock, without that wait.
+/// The planning runtime, shut down on a thread of its own. Dropping a runtime
+/// waits for its workers to finish their current poll, which can be a long
+/// decode; a killed refresh must return, and release the table lock, without that
+/// wait. The thread belongs to no runtime: a task left on a planning worker may
+/// hold the last reference to the query context, and dropping it shuts down the
+/// query's runtime, which must not be waiting on this shutdown in turn.
 struct PlanningRuntime(Option<Runtime>);
 
 impl std::ops::Deref for PlanningRuntime {
@@ -567,10 +570,11 @@ impl std::ops::Deref for PlanningRuntime {
 
 impl Drop for PlanningRuntime {
     fn drop(&mut self) {
-        if let Some(runtime) = self.0.take()
-            && let Err(drop_runtime) = try_spawn_blocking(move || drop(runtime))
-        {
-            drop_runtime();
+        if let Some(runtime) = self.0.take() {
+            Thread::named_spawn(
+                Some("refresh-virtual-column-plan-drop".to_owned()),
+                move || drop(runtime),
+            );
         }
     }
 }
@@ -595,7 +599,6 @@ struct SegmentPlanner {
     cache_policy: CachePolicy,
     source_schema: TableSchemaRef,
     layout_policy: VirtualColumnLayoutPolicy,
-    reader: Arc<BlockReader>,
     read_settings: ReadSettings,
     storage_format: FuseStorageFormat,
     sample_workers: usize,
@@ -605,11 +608,11 @@ struct SegmentPlanner {
     presample: Mutex<PresampleCache>,
 }
 
-/// A segment's metadata, read ahead of the decision about it.
+/// A segment's metadata, read ahead of the decision about it. It stays compact
+/// until the segment is decided.
 struct LoadedSegment {
     segment_idx: usize,
     info: Arc<CompactSegmentInfo>,
-    block_metas: Vec<Arc<BlockMeta>>,
 }
 
 impl SegmentPlanner {
@@ -624,25 +627,23 @@ impl SegmentPlanner {
             .with_policy(self.cache_policy)
             .get_for_table(&self.file_owner, &reader, &location)
             .await?;
-        let block_metas = info.block_metas()?;
-        Ok(LoadedSegment {
-            segment_idx,
-            info,
-            block_metas,
-        })
+        Ok(LoadedSegment { segment_idx, info })
     }
 
     async fn sample_segment(
         self: Arc<Self>,
         segment: LoadedSegment,
+        block_metas: Vec<Arc<BlockMeta>>,
         selected: Vec<(usize, Arc<BlockMeta>)>,
+        reader: Arc<BlockReader>,
     ) -> Result<PlannedSegment> {
         let layout = self
             .build_layout(
                 segment.segment_idx,
                 segment.info.summary.virtual_segment_schema.as_ref(),
-                &segment.block_metas,
+                &block_metas,
                 &selected,
+                reader,
             )
             .await?;
         Ok(PlannedSegment {
@@ -658,6 +659,7 @@ impl SegmentPlanner {
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
         selected: &[(usize, Arc<BlockMeta>)],
+        reader: Arc<BlockReader>,
     ) -> Result<Option<VirtualColumnLayout>> {
         for (_, bm) in selected {
             ensure_legacy_block(bm, "virtual column refresh")?;
@@ -680,7 +682,7 @@ impl SegmentPlanner {
             sample_legacy_segment_layout(
                 segment_idx,
                 &untracked_blocks,
-                self.reader.clone(),
+                reader,
                 self.read_settings,
                 self.storage_format,
                 &self.source_schema,
@@ -767,11 +769,6 @@ pub async fn plan_refresh_virtual_column(
         cache_policy: policy,
         source_schema,
         layout_policy,
-        reader: fuse_table.create_block_reader(
-            ctx.clone(),
-            Projection::Columns(field_indices),
-            CachePolicy::READ_ONLY,
-        )?,
         read_settings: ReadSettings::from_ctx(&ctx)?,
         storage_format: fuse_table.get_write_settings().storage_format,
         sample_workers: sample_workers_per_segment(max_threads, window),
@@ -797,6 +794,7 @@ pub async fn plan_refresh_virtual_column(
     let abort_notify = ctx.get_abort_notify();
     let aborted = || abort_error(ctx.check_aborting());
     let mut candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref());
+    let mut reader: Option<Arc<BlockReader>> = None;
     let mut deciding = true;
     loop {
         if ctx.check_aborting().is_err() || abort_notify.has_notified() {
@@ -818,11 +816,26 @@ pub async fn plan_refresh_virtual_column(
                 deciding = false;
                 break;
             };
-            match collector.decide(&segment.block_metas) {
+            let block_metas = segment.info.block_metas()?;
+            match collector.decide(&block_metas) {
                 SegmentDecision::Skip => {}
                 SegmentDecision::Stop => deciding = false,
                 SegmentDecision::Sample(selected) => {
-                    let sample = planner.clone().sample_segment(segment, selected);
+                    // Created at the first sample: it binds every column's default,
+                    // which a refresh with nothing to sample must not depend on.
+                    let reader = match &reader {
+                        Some(reader) => reader,
+                        None => reader.insert(fuse_table.create_block_reader(
+                            ctx.clone(),
+                            Projection::Columns(field_indices.clone()),
+                            CachePolicy::READ_ONLY,
+                        )?),
+                    }
+                    .clone();
+                    let sample =
+                        planner
+                            .clone()
+                            .sample_segment(segment, block_metas, selected, reader);
                     samples.push(runtime.spawn(catch_unwind(
                         sample,
                         "virtual column refresh segment sampling panicked",
@@ -2043,6 +2056,74 @@ mod tests {
         )
         .await?;
         assert_eq!(inspected, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_planning_runtime_shutdown_does_not_wait_on_the_caller_runtime() -> Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct SendOnDrop(mpsc::Sender<&'static str>, &'static str);
+        impl Drop for SendOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(self.1);
+            }
+        }
+
+        // `caller` stands for the query's runtime; the refresh runs on it.
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let caller = Arc::new(Runtime::with_worker_threads(
+            1,
+            Some("test-caller".to_owned()),
+        )?);
+        let caller_guard = SendOnDrop(shutdown_tx.clone(), "caller");
+        caller.spawn(async move {
+            let _guard = caller_guard;
+            std::future::pending::<()>().await
+        });
+
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (returned_tx, returned_rx) = mpsc::channel::<()>();
+        let planning_guard = SendOnDrop(shutdown_tx, "planning");
+        let last_owner = caller.clone();
+        caller.spawn(async move {
+            let planning = PlanningRuntime(Some(
+                Runtime::with_worker_threads(1, Some("test-planning".to_owned())).unwrap(),
+            ));
+            planning.spawn(async move {
+                let _guard = planning_guard;
+                std::future::pending::<()>().await
+            });
+            // A cancelled decode that has not yielded yet, holding the last
+            // reference to the caller's runtime (as a reader holds the query context).
+            planning.spawn(async move {
+                let _ = started_tx.send(());
+                let _ = gate_rx.recv();
+                drop(last_owner);
+            });
+            started_rx.recv().unwrap();
+            drop(planning);
+            let _ = returned_tx.send(());
+        });
+        returned_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the refresh did not return while a decode was running");
+
+        // The decode finishes and drops the caller runtime from a planning worker;
+        // both runtimes must still shut down.
+        drop(caller);
+        gate_tx.send(()).unwrap();
+        let mut stopped: Vec<_> = (0..2)
+            .map(|_| {
+                shutdown_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("a runtime did not shut down")
+            })
+            .collect();
+        stopped.sort();
+        assert_eq!(stopped, vec!["caller", "planning"]);
         Ok(())
     }
 
