@@ -111,8 +111,8 @@ SELECT cluster_key FROM clustering_information('db_09_0057', 't')
 ----
 (b)
 
-# RECLUSTER FINAL after a key change, in both recluster modes: blocks written under
-# the old key are rewritten without losing or duplicating rows.
+# RECLUSTER FINAL after a key change succeeds in both recluster modes without losing or
+# duplicating rows.
 statement ok
 CREATE TABLE key_change_0(a INT, b INT) CLUSTER BY (a) ROW_PER_BLOCK=2 BLOCK_PER_SEGMENT=2 AGGRESSIVE_RECLUSTER=0
 

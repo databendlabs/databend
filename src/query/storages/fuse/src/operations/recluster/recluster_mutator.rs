@@ -54,7 +54,6 @@ use tokio::sync::Semaphore;
 use crate::DEFAULT_RECLUSTER_DEPTH;
 use crate::FUSE_OPT_KEY_RECLUSTER_DEPTH;
 use crate::FuseTable;
-use crate::MAX_RECLUSTER_DEPTH;
 use crate::MIN_RECLUSTER_DEPTH;
 use crate::SegmentLocation;
 use crate::io::FuseCaches;
@@ -94,7 +93,7 @@ const MIN_HILBERT_RECLUSTER_DEPTH: u64 = 8;
 /// Maximum block count for applying the Linear small-table depth threshold.
 const SMALL_TABLE_RECLUSTER_BLOCK_COUNT: u64 = 1000;
 const MULTI_PEAK_LIMIT: usize = 4;
-/// Bound scoring across singleton, full-run and shared-resource competitors.
+/// Gain evaluations per window without a shared node budget.
 const MAX_BATCH_GAIN_CALLS: usize = 11;
 /// Peaks proposing tasks under a shared node budget: enough to fill one node.
 const SHARED_PEAK_LIMIT: usize = ReclusterTaskBudget::MAX_TASKS_PER_NODE;
@@ -425,9 +424,14 @@ impl ReclusterMutator {
         self
     }
 
-    /// Sets the shared node budget `try_create` derives, for mutators built with `new`.
-    pub fn with_task_budget(mut self, budget: ReclusterTaskBudget) -> Self {
-        self.task_budget = Some(budget);
+    /// Sets a shared budget over `nodes` nodes, sized as in `try_create`, for mutators
+    /// built with `new`.
+    pub fn with_task_budget(mut self, nodes: usize) -> Self {
+        self.task_budget = Some(ReclusterTaskBudget {
+            nodes,
+            tasks_per_node: ReclusterTaskBudget::MAX_TASKS_PER_NODE,
+            bytes_per_node: self.properties.memory_threshold,
+        });
         self
     }
 
@@ -705,6 +709,7 @@ impl ReclusterMutator {
 
     /// The sole scalar overlap selector, shared by whole windows and prepared groups.
     /// Preparation may split unordered inputs or compact small blocks before reaching here.
+    /// Under a shared node budget it delegates to `plan_shared_batch`.
     ///
     /// Returns the winning tasks and, under a shared node budget, their scored prefix
     /// lengths.
@@ -744,7 +749,6 @@ impl ReclusterMutator {
                     (groups[*left_group].0, left.pos).cmp(&(groups[*right_group].0, right.pos))
                 })
         });
-        let selected_peaks = &peaks[..peaks.len().min(MULTI_PEAK_LIMIT)];
         let make_tasks = |group_idx: usize,
                           peak: HotspotPeak,
                           centered: bool,
@@ -771,19 +775,20 @@ impl ReclusterMutator {
             .collect::<Vec<_>>()
         };
 
+        let stats = super::linear_recluster::ReclusterDepthStats::create(
+            blocks,
+            &properties.scalar_cluster_key_types,
+        )?;
+        let score = |batch: &[PlannedLinearTask]| {
+            stats.gain(batch.iter().map(|task| task.blocks.as_slice()), properties)
+        };
         if let Some(budget) = task_budget {
-            let stats = super::linear_recluster::ReclusterDepthStats::create(
-                blocks,
-                &properties.scalar_cluster_key_types,
-            )?;
-            let score = |batch: &[PlannedLinearTask]| {
-                stats.gain(batch.iter().map(|task| task.blocks.as_slice()), properties)
-            };
             let (best, prefixes) =
                 Self::plan_shared_batch(&peaks, &make_tasks, score, budget, task_limit)?;
             return Ok((planned_task_candidates(blocks, best), prefixes));
         }
 
+        let selected_peaks = &peaks[..peaks.len().min(MULTI_PEAK_LIMIT)];
         let mut spread = Vec::with_capacity(MULTI_PEAK_LIMIT);
         for (rank, &(group_idx, peak)) in peaks.iter().enumerate() {
             let quota =
@@ -868,16 +873,12 @@ impl ReclusterMutator {
         }
         batches.truncate(MAX_BATCH_GAIN_CALLS);
 
-        let stats = super::linear_recluster::ReclusterDepthStats::create(
-            blocks,
-            &properties.scalar_cluster_key_types,
-        )?;
         let mut best_gain = 0i64;
         let mut best_bytes = usize::MAX;
         let mut best = Vec::new();
         let gain_calls = batches.len();
         for batch in batches {
-            let gain = stats.gain(batch.iter().map(|task| task.blocks.as_slice()), properties)?;
+            let gain = score(&batch)?;
             let bytes = batch.iter().map(|task| task.bytes).sum();
             if gain > best_gain
                 || gain == best_gain
@@ -943,9 +944,8 @@ impl ReclusterMutator {
             let mut run = make_tasks(group_idx, peak, false, true, run_limit + 1);
             let covers = (2..=run_limit).contains(&run.len());
             if covers {
-                if !fits(&run) {
-                    continue;
-                }
+                // Each run task fits `memory_threshold`, the node budget, one per node.
+                debug_assert!(fits(&run));
                 calls += 1;
                 let gain = score(&run)?;
                 if gain > 0 {
@@ -1448,8 +1448,7 @@ impl ReclusterMutator {
 
     /// Fast-path acceptance for very deep, sufficiently large candidates.
     pub(crate) fn passes_early_accept(&self, candidate: &ReclusterTaskCandidate) -> bool {
-        let mature_gate = (2.0 * self.properties.depth_threshold).min(MAX_RECLUSTER_DEPTH as f64);
-        let early_accept_depth = (mature_gate + 1.0).max(self.properties.depth_threshold * 4.0);
+        let early_accept_depth = (4.0 * self.properties.depth_threshold).max(1.0);
         let min_task_bytes = self.large_task_bytes_threshold();
         candidate.score.max_depth as f64 >= early_accept_depth
             && candidate.score.selected_total_bytes >= min_task_bytes

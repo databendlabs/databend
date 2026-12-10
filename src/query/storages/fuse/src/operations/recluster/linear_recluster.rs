@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -412,6 +413,9 @@ impl HotspotScan {
         blocks: &[&ReclusterBlock],
         budget: usize,
     ) -> Vec<(Vec<usize>, usize)> {
+        if limit == 0 {
+            return Vec::new();
+        }
         // The plateau: points around the peak at its contact-free depth.
         let level = self.plateau_depths[peak];
         let mut left = peak;
@@ -577,7 +581,7 @@ pub(crate) fn select_scalar_segments(
     let max_window_len = properties
         .max_window_segments
         .map(|max_window_len| max_window_len.max(window_len));
-    // Segments left open at a cut: under half the depth gate.
+    // Segments left open across a cut: half the depth threshold, rounded down, at least one.
     let cut_slack = ((properties.depth_threshold / 2.0).floor() as usize).max(1);
     let block_per_seg = properties.block_thresholds.block_per_segment;
 
@@ -619,8 +623,8 @@ pub(crate) fn select_scalar_segments(
     // Phase 2: sweep the cluster-key points and cut the candidate segments
     // into consecutive, segment-disjoint windows. Each segment joins exactly
     // one window (at its start point), so windows never share a segment and
-    // tasks never read the same block twice. A window closes at `window_len`;
-    // `prev_window` holds the last closed one so a small tail can fold into it.
+    // tasks never read the same block twice. `prev_window` holds the last closed
+    // one so a small tail can fold into it.
     let mut unfinished_intervals = BTreeMap::new();
     let mut prev_window: Option<(IndexSet<usize>, usize)> = None;
     let mut current_window: IndexSet<usize> = IndexSet::new();
@@ -695,17 +699,11 @@ pub(crate) fn select_scalar_segments(
         }
     }
 
-    // A window rewrites only its own segments, so it ranks no deeper than their count.
-    for (indices, depth) in &mut windows {
-        *depth = (*depth).min(indices.len());
-    }
-
-    // Try the deepest windows first; for equal depth, prefer the larger
-    // window because it gives candidate probing more room to build tasks.
-    windows.sort_by(|(left_indices, left_depth), (right_indices, right_depth)| {
-        right_depth
-            .cmp(left_depth)
-            .then_with(|| right_indices.len().cmp(&left_indices.len()))
+    // Try the deepest windows first. A window rewrites only its own segments, so its
+    // depth counts at most those; ties prefer the larger window, which gives probing
+    // more room, then the deeper sweep point.
+    windows.sort_by_key(|(indices, depth)| {
+        Reverse(((*depth).min(indices.len()), indices.len(), *depth))
     });
 
     if forced_cut_open > 0 {

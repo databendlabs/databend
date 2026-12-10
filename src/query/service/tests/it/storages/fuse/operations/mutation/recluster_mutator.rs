@@ -1570,6 +1570,18 @@ async fn test_select_segments_normal_conservative() -> anyhow::Result<()> {
         vec![4]
     );
 
+    // Six overlapping segments in windows of 3: both windows rank at their 3 segments,
+    // and the tie goes to the later window, whose sweep point is deeper.
+    let ranges = (0..6).map(|i| vec![(i, 100 + i)]).collect::<Vec<_>>();
+    let segments = prune_ranges(&ctx, &data_accessor, &ranges, thresholds).await?;
+    let windows = conservative_mutator.select_segments(&segments, 3)?;
+    let selected = windows
+        .iter()
+        .flatten()
+        .map(|segment| segment.loc.segment_idx)
+        .collect::<Vec<_>>();
+    assert_eq!(selected, vec![3, 4, 5]);
+
     let segment_locations = write_ranges(
         &data_accessor,
         &[vec![(1, 2)], vec![(3, 4)], vec![(5, 6)]],
@@ -2295,16 +2307,15 @@ async fn test_safety_for_recluster() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Probes the only window under a shared budget of `nodes` nodes; returns each task's
-/// input bytes and the scored prefixes.
-async fn probe_shared_window(
+/// A mutator under a shared budget of `nodes` nodes of `recluster_block_size` bytes,
+/// and the only window it selects.
+fn shared_window(
     ctx: &Arc<dyn TableContext>,
     data_accessor: &opendal::Operator,
     segments: &[(SegmentLocation, Arc<CompactSegmentInfo>)],
     thresholds: BlockThresholds,
     nodes: usize,
-    bytes_per_node: usize,
-) -> anyhow::Result<(Vec<usize>, Vec<usize>)> {
+) -> anyhow::Result<(ReclusterMutator, Vec<SelectedReclusterSegment>)> {
     let mutator = new_test_mutator(
         ctx.clone(),
         data_accessor.clone(),
@@ -2314,19 +2325,23 @@ async fn probe_shared_window(
         nodes,
         ReclusterMode::Aggressive,
     )
-    .with_task_budget(ReclusterTaskBudget {
-        nodes,
-        tasks_per_node: ReclusterTaskBudget::MAX_TASKS_PER_NODE,
-        bytes_per_node,
-    });
+    .with_task_budget(nodes);
     let mut windows = mutator.select_segments(segments, 1000)?;
     assert_eq!(windows.len(), 1);
-    let window = probe(
-        &mutator,
-        windows.remove(0),
-        ReclusterTaskBudget::MAX_TASKS_PER_NODE,
-    )
-    .await?;
+    Ok((mutator, windows.remove(0)))
+}
+
+/// Probes the only window under a shared budget of `nodes` nodes; returns each task's
+/// input bytes and the scored prefixes.
+async fn probe_shared_window(
+    ctx: &Arc<dyn TableContext>,
+    data_accessor: &opendal::Operator,
+    segments: &[(SegmentLocation, Arc<CompactSegmentInfo>)],
+    thresholds: BlockThresholds,
+    nodes: usize,
+) -> anyhow::Result<(Vec<usize>, Vec<usize>)> {
+    let (mutator, window) = shared_window(ctx, data_accessor, segments, thresholds, nodes)?;
+    let window = probe(&mutator, window, ReclusterTaskBudget::MAX_TASKS_PER_NODE).await?;
     let sizes = (0..window.task_count())
         .map(|task_idx| window.task_score(task_idx).selected_total_bytes)
         .collect();
@@ -2336,9 +2351,7 @@ async fn probe_shared_window(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_shared_budget_window_chains_disjoint_hotspots() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings().set_recluster_block_size(10_000)?;
-    let ctx: Arc<dyn TableContext> = ctx;
+    let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
     let thresholds = BlockThresholds::new(1000, 100, 100, 10);
 
@@ -2353,15 +2366,10 @@ async fn test_shared_budget_window_chains_disjoint_hotspots() -> anyhow::Result<
     let segments = prune_ranges(&ctx, &data_accessor, &ranges, thresholds).await?;
 
     for (bytes_per_node, expected_tasks) in [(10_000, 6), (600, 2)] {
-        let (sizes, prefixes) = probe_shared_window(
-            &ctx,
-            &data_accessor,
-            &segments,
-            thresholds,
-            1,
-            bytes_per_node,
-        )
-        .await?;
+        ctx.get_settings()
+            .set_recluster_block_size(bytes_per_node)?;
+        let (sizes, prefixes) =
+            probe_shared_window(&ctx, &data_accessor, &segments, thresholds, 1).await?;
         // Each task is one whole hotspot; each prefix was scored.
         assert_eq!(sizes, vec![300; expected_tasks], "{bytes_per_node}");
         let expected_prefixes = (1..=expected_tasks).collect::<Vec<_>>();
@@ -2391,7 +2399,7 @@ async fn test_shared_budget_window_takes_covered_hotspot_whole() -> anyhow::Resu
         .collect::<Vec<_>>();
     let segments = prune_ranges(&ctx, &data_accessor, &ranges, thresholds).await?;
     let (sizes, prefixes) =
-        probe_shared_window(&ctx, &data_accessor, &segments, thresholds, 3, 450).await?;
+        probe_shared_window(&ctx, &data_accessor, &segments, thresholds, 3).await?;
     // One hotspot in three tasks, taken whole.
     assert_eq!(sizes, vec![400; 3]);
     assert_eq!(prefixes, [3]);
@@ -2422,7 +2430,7 @@ async fn test_shared_budget_window_takes_covered_hotspot_whole() -> anyhow::Resu
     .await?;
     for nodes in [2, 3] {
         let (sizes, prefixes) =
-            probe_shared_window(&ctx, &data_accessor, &segments, thresholds, nodes, 300).await?;
+            probe_shared_window(&ctx, &data_accessor, &segments, thresholds, nodes).await?;
         assert_eq!((sizes, prefixes), (vec![300], vec![1]), "{nodes} nodes");
     }
     Ok(())
@@ -2434,7 +2442,7 @@ async fn test_adaptive_windows_keep_deep_overlap_together() -> anyhow::Result<()
     let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
     let data_accessor = ctx.get_application_level_data_operator()?.operator();
     let thresholds = BlockThresholds::new(1000, 100, 100, 10);
-    let mutator = || {
+    let mutator = |mode| {
         new_test_mutator(
             ctx.clone(),
             data_accessor.clone(),
@@ -2442,7 +2450,7 @@ async fn test_adaptive_windows_keep_deep_overlap_together() -> anyhow::Result<()
             thresholds,
             0,
             1,
-            ReclusterMode::Aggressive,
+            mode,
         )
     };
     let window_sizes = |windows: Vec<Vec<SelectedReclusterSegment>>| {
@@ -2455,7 +2463,7 @@ async fn test_adaptive_windows_keep_deep_overlap_together() -> anyhow::Result<()
     // the tail does not fold into a full window.
     let wide = (0..40).map(|i| vec![(i, 1000 + i)]).collect::<Vec<_>>();
     let wide = prune_ranges(&ctx, &data_accessor, &wide, thresholds).await?;
-    let adaptive = mutator().with_adaptive_windows(16);
+    let adaptive = mutator(ReclusterMode::Aggressive).with_adaptive_windows(16);
     let capped = adaptive.select_segments(&wide, 8)?;
     assert_eq!(window_sizes(capped), vec![8, 16, 16]);
 
@@ -2464,7 +2472,7 @@ async fn test_adaptive_windows_keep_deep_overlap_together() -> anyhow::Result<()
         .map(|i| vec![(10 * i, 10 * i + 5)])
         .collect::<Vec<_>>();
     let narrow = prune_ranges(&ctx, &data_accessor, &narrow, thresholds).await?;
-    let adaptive = mutator().with_adaptive_windows(128);
+    let adaptive = mutator(ReclusterMode::Aggressive).with_adaptive_windows(128);
     let windows = adaptive.select_segments(&narrow, 8)?;
     assert_eq!(window_sizes(windows), vec![8, 8, 8, 8, 8]);
 
@@ -2472,16 +2480,7 @@ async fn test_adaptive_windows_keep_deep_overlap_together() -> anyhow::Result<()
     // tail under it.
     let deep = (0..129).map(|i| vec![(i, 100_000 + i)]).collect::<Vec<_>>();
     let deep = prune_ranges(&ctx, &data_accessor, &deep, thresholds).await?;
-    let conservative = new_test_mutator(
-        ctx.clone(),
-        data_accessor.clone(),
-        test_cluster_schema(),
-        thresholds,
-        0,
-        1,
-        ReclusterMode::Conservative,
-    )
-    .with_adaptive_windows(128);
+    let conservative = mutator(ReclusterMode::Conservative).with_adaptive_windows(128);
     let windows = conservative.select_segments(&deep, 32)?;
     assert_eq!(window_sizes(windows), vec![128]);
     Ok(())
@@ -2521,28 +2520,10 @@ async fn test_shared_budget_window_mixes_sorted_loads() -> anyhow::Result<()> {
         segment_locations,
     )
     .await?;
-    let mutator = new_test_mutator(
-        ctx.clone(),
-        data_accessor.clone(),
-        test_cluster_schema(),
-        thresholds,
-        0,
-        2,
-        ReclusterMode::Aggressive,
-    )
-    .with_task_budget(ReclusterTaskBudget {
-        nodes: 2,
-        tasks_per_node: ReclusterTaskBudget::MAX_TASKS_PER_NODE,
-        bytes_per_node: 2000,
-    });
-    let mut windows = mutator.select_segments(&segments, 1000)?;
-    assert_eq!(windows.len(), 1);
-    let (_, parts) = materialize_candidate_window(
-        &mutator,
-        windows.remove(0),
-        ReclusterTaskBudget::MAX_TASKS_PER_NODE,
-    )
-    .await?;
+    let (mutator, window) = shared_window(&ctx, &data_accessor, &segments, thresholds, 2)?;
+    let (_, parts) =
+        materialize_candidate_window(&mutator, window, ReclusterTaskBudget::MAX_TASKS_PER_NODE)
+            .await?;
     assert!(!parts.tasks.is_empty());
     for task in &parts.tasks {
         let mut loads = HashSet::new();
