@@ -744,16 +744,21 @@ impl SegmentZoneMapFile {
         let read = storage
             .read_units(kind, &self.path, &misses, fill, settings)
             .await?;
+        let fill_mem = caches.policy().memory.writes() && caches.is_enabled();
         for (field_id, _) in misses {
             let truncated = || invalid(&self.path, format!("truncated field {field_id}"));
-            let bytes = read.unit(field_id).ok_or_else(truncated)?;
-            // The cache charges the field's length: copy it out of the merged read buffer so
-            // that a cached field does not keep the whole buffer alive.
-            let bytes = Bytes::copy_from_slice(&bytes);
-            caches.fill(
-                &self.chunk_key(group, field_id as usize),
-                SegmentZoneMapChunk::new(bytes.clone()),
-            );
+            let mut bytes = read.unit(field_id).ok_or_else(truncated)?;
+            if fill_mem {
+                // The cache charges the field's length: copy a storage read out of the merged
+                // buffer so that a cached field does not keep the whole buffer alive.
+                if !read.cached.contains_key(&field_id) {
+                    bytes = Bytes::copy_from_slice(&bytes);
+                }
+                caches.fill(
+                    &self.chunk_key(group, field_id as usize),
+                    SegmentZoneMapChunk::new(bytes.clone()),
+                );
+            }
             chunks.insert(field_id, DataItem::RawData(bytes.into()));
         }
         Ok(chunks)

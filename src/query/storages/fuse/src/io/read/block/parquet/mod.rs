@@ -32,6 +32,8 @@ use databend_common_expression::Value;
 use databend_common_expression::types::DataType;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_storages_common_cache::CachedColumnArray;
+use databend_storages_common_cache::MemCache;
+use databend_storages_common_cache::SizedColumnArray;
 use databend_storages_common_cache::TableDataCacheKey;
 use databend_storages_common_table_meta::meta::BlockDataFile;
 use databend_storages_common_table_meta::meta::ColumnMeta;
@@ -187,7 +189,7 @@ impl BlockReader {
         &self,
         num_rows: usize,
         files: &[BlockDataFile<'_>],
-        column_chunks: HashMap<ColumnId, DataItem>,
+        mut column_chunks: HashMap<ColumnId, DataItem>,
         selection: Option<&RowSelection>,
         field_levels: Option<&mut FieldLevelsCache>,
     ) -> databend_common_exception::Result<DataBlock> {
@@ -218,6 +220,32 @@ impl BlockReader {
             },
             selection,
         )?;
+        // Only the columns of all rows are cached. Decide once per block so another session
+        // enabling the cache mid-decode cannot cache an uncopied chunk.
+        let caches = FuseCaches::instance();
+        let array_cache = (self.policy.memory.writes()
+            && selection.is_none()
+            && caches.column_arrays.is_enabled())
+        .then_some(&caches.column_arrays);
+        if array_cache.is_some() {
+            // Uncompressed pages (including V2 pages left uncompressed in a compressed file)
+            // decode into arrays that borrow the chunk, a slice of the merged read. The column
+            // array cache charges a column for its own size: copy the chunks it may keep, so
+            // that a cached column does not keep the whole merged read alive.
+            for (field, column_node) in self
+                .projected_schema
+                .fields
+                .iter()
+                .zip(self.project_column_nodes.iter())
+            {
+                if column_node.is_nested || length_columns.contains_key(&field.column_id) {
+                    continue;
+                }
+                if let Some(DataItem::RawData(chunk)) = column_chunks.get_mut(&field.column_id) {
+                    *chunk = Buffer::from(chunk.to_vec());
+                }
+            }
+        }
         let arrow_chunks;
         let arrow_chunks = if dictionary_chunks.is_empty() && length_columns.is_empty() {
             &column_chunks
@@ -251,6 +279,7 @@ impl BlockReader {
             &length_columns,
             num_rows,
             selection,
+            array_cache,
         )
     }
 
@@ -330,13 +359,9 @@ impl BlockReader {
         length_columns: &HashMap<ColumnId, StringLengths>,
         num_rows: usize,
         selection: Option<&RowSelection>,
+        array_cache: Option<&MemCache<SizedColumnArray>>,
     ) -> databend_common_exception::Result<DataBlock> {
         let mut entries = Vec::with_capacity(self.projected_schema.fields.len());
-        let caches = FuseCaches::instance();
-        // Only the columns of all rows are cached.
-        let array_cache = Some(&caches.column_arrays).filter(|cache| {
-            self.policy.memory.writes() && selection.is_none() && cache.is_enabled()
-        });
 
         for ((i, field), column_node) in self
             .projected_schema
