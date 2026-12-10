@@ -93,12 +93,20 @@ impl Binder {
         let definition = if column_names.is_empty() {
             subquery.clone()
         } else {
+            // The names are written unquoted, as they were before; an identifier keeps
+            // its type, so the value of `IDENTIFIER($var)` is checked when it is written.
+            let as_unquoted = |ident: &Identifier, name: &str| Identifier {
+                name: name.to_string(),
+                quote: None,
+                ..ident.clone()
+            };
             let definition = view_definition_with_columns(
                 &query,
-                Identifier::resolved_as_unquoted(view.span, view_name.clone()),
-                column_names
+                as_unquoted(view, &view_name),
+                columns
                     .iter()
-                    .map(|name| Identifier::resolved_as_unquoted(None, name.clone()))
+                    .zip(&column_names)
+                    .map(|(ident, name)| as_unquoted(ident, name))
                     .collect(),
             );
             format_sql(&definition, FormatOptions::PERSISTED)?

@@ -94,10 +94,10 @@ pub enum IdentifierFormat {
     /// A quoted identifier keeps its quote, unless the name does not read back with it,
     /// see `round_trip_quote`; it is then written with a backtick, which quotes an
     /// identifier in every dialect and is only escaped by doubling it. An unquoted
-    /// identifier is written verbatim and must be a plain name, and `IDENTIFIER($var)` /
-    /// `IDENTIFIER(:hole)` must have been resolved: writing fails otherwise. The value of
-    /// a resolved `IDENTIFIER($var)` must also be lexed as one identifier token, not a
-    /// keyword (see `is_ident_token`).
+    /// identifier is written verbatim and must be lexed as one identifier or keyword
+    /// token, and `IDENTIFIER($var)` / `IDENTIFIER(:hole)` must have been resolved:
+    /// writing fails otherwise. The value of a resolved `IDENTIFIER($var)` must also be
+    /// lexed as one identifier token, not a keyword (see `is_ident_token`).
     ///
     /// Whether a plain name is a keyword that is not read as an identifier depends on
     /// where it is, so it is not checked: the parser accepts every unquoted name it read

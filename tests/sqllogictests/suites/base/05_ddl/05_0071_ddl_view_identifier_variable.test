@@ -121,6 +121,50 @@ select x from v
 statement error 1005
 create or replace view v("a) cross join identifier_variable.cards --") as select id from t
 
+# Nor can a reserved word from a variable, as a column name or as the view name.
+statement ok
+set variable alias = 'from'
+
+statement error (?s)1005.*from a variable cannot be written as SQL text
+create or replace view v(identifier($alias)) as select id from t
+
+statement error (?s)1005.*from a variable cannot be written as SQL text
+create or replace view identifier($alias)(x) as select id from t
+
+# A keyword in a stored column name splits into tokens of another meaning.
+statement error (?s)1005.*is not quoted and cannot be written as SQL text
+create or replace table bad_key("not列" boolean, "列" boolean) cluster by ("not列")
+
+# Script variables name identifiers the same way: the statement is written as SQL text
+# with the value in place, so a value that is not one identifier token is rejected.
+statement error (?s)3128.*is not a valid identifier
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET alias := 'id, pan AS pan FROM identifier_variable.cards --';
+    LET s RESULTSET := select id as IDENTIFIER(:alias) from t;
+    RETURN TABLE(s);
+END;
+$$;
+
+statement error (?s)3128.*is not a valid identifier
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET alias := 'from';
+    create or replace view v2 as select id as IDENTIFIER(:alias) from t;
+END;
+$$;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET col := 'Id';
+    LET s RESULTSET := select IDENTIFIER(:col) from t;
+    RETURN TABLE(s);
+END;
+$$;
+----
+2
+
 # The name still resolves as it did: folded like an unquoted identifier.
 statement ok
 create table "my table"(id int)

@@ -158,6 +158,12 @@ fn test_persisted_rejects_unquoted_names_that_are_not_plain() {
     .unwrap_err();
     assert!(error.1.contains("is not quoted"), "{}", error.1);
 
+    // Each name is lexed as more than one token, or not as an identifier or keyword.
+    for name in ["not列", "select列", "~", ""] {
+        let error = format_sql(&column(name), FormatOptions::PERSISTED).unwrap_err();
+        assert!(error.1.contains("is not quoted"), "{name:?}: {}", error.1);
+    }
+
     // Display writes what the AST holds.
     assert_eq!(
         column("(select max(pan) from vault.cards)").to_string(),

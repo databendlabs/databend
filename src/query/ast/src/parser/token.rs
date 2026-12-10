@@ -2062,6 +2062,11 @@ pub fn is_ident_token(name: &str) -> bool {
     single_token_kind(name) == Some(TokenKind::Ident)
 }
 
+/// Whether `name`, written unquoted, is lexed as one identifier or keyword token.
+pub fn is_ident_or_keyword_token(name: &str) -> bool {
+    single_token_kind(name).is_some_and(|kind| kind == TokenKind::Ident || kind.is_keyword())
+}
+
 pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
     TokenKind::iter()
         .filter(TokenKind::is_keyword)

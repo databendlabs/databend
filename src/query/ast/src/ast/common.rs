@@ -35,6 +35,7 @@ use crate::ast::quote::QuotedIdent;
 use crate::ast::quote::ident_needs_quote;
 use crate::ast::quote::ident_opt_quote;
 use crate::parser::token::TokenKind;
+use crate::parser::token::is_ident_or_keyword_token;
 use crate::parser::token::is_ident_token;
 use crate::parser::token::single_token_kind;
 
@@ -171,7 +172,9 @@ impl Identifier {
                     QuotedString(&self.name, '\'')
                 ),
             )))
-        } else if ident_needs_quote(&self.name) {
+        } else if !is_ident_or_keyword_token(&self.name) {
+            // Checking the characters is not enough: `not列` is lexed as `NOT` and `列`,
+            // and `~` as an operator.
             Err(FormatError::Unsupported(ParseError(
                 self.span,
                 format!(
