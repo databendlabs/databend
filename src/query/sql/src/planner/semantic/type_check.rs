@@ -434,7 +434,7 @@ pub trait UdfAdapter: Clone {
     fn fold_udf_server(
         &self,
         _name: &str,
-        _args: Vec<Scalar>,
+        _args: impl Iterator<Item = Scalar>,
         _udf_definition: UDFServer,
     ) -> Result<Scalar> {
         Err(missing_type_check_adapter_dependency("udf server folding"))
@@ -618,6 +618,8 @@ pub struct TypeChecker<'a, A> {
     require_context_independent: bool,
     // Whether a persisted table key is being bound, see `set_binding_table_key`.
     binding_table_key: bool,
+    // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.
+    binding_udf_body: bool,
 }
 
 #[cfg(test)]

@@ -82,6 +82,7 @@ where A: TypeCheckAdapter
             lambda_params: Vec::new(),
             require_context_independent: false,
             binding_table_key: false,
+            binding_udf_body: false,
         })
     }
 
