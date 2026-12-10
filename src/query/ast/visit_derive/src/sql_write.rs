@@ -89,7 +89,7 @@ enum Piece {
     Str(String),
     Next,
     Index(usize),
-    Name(String),
+    Name(Ident),
 }
 
 fn parse_format(format: &str, span: Span) -> syn::Result<Vec<Piece>> {
@@ -131,8 +131,9 @@ fn parse_format(format: &str, span: Span) -> syn::Result<Vec<Piece>> {
                     pieces.push(Piece::Next);
                 } else if let Ok(index) = arg.parse::<usize>() {
                     pieces.push(Piece::Index(index));
-                } else if syn::parse_str::<Ident>(arg).is_ok() {
-                    pieces.push(Piece::Name(arg.to_string()));
+                } else if let Ok(mut name) = syn::parse_str::<Ident>(arg) {
+                    name.set_span(span);
+                    pieces.push(Piece::Name(name));
                 } else {
                     return Err(Error::new(span, format!("invalid argument `{{{arg}}}`")));
                 }
@@ -185,13 +186,12 @@ pub(crate) fn expand(input: TokenStream, newline: bool) -> syn::Result<TokenStre
                 next - 1
             }
             Piece::Index(index) => *index,
-            Piece::Name(name) => match names.get(name) {
+            Piece::Name(name) => match names.get(&name.to_string()) {
                 Some(index) => *index,
                 None => {
-                    let ident = Ident::new(name, span);
                     let index = args.len();
-                    names.insert(name.clone(), index);
-                    args.push(quote!(#ident));
+                    names.insert(name.to_string(), index);
+                    args.push(quote!(#name));
                     used.push(false);
                     index
                 }
@@ -240,4 +240,17 @@ pub(crate) fn expand(input: TokenStream, newline: bool) -> syn::Result<TokenStre
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use quote::quote;
+
+    use super::expand;
+
+    #[test]
+    fn test_captured_raw_identifier() {
+        let tokens = expand(quote!(f, "{r#type}"), false).unwrap();
+        assert!(tokens.to_string().contains("r#type"), "{tokens}");
+    }
 }
