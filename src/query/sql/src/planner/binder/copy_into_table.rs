@@ -390,7 +390,7 @@ impl Binder {
                                 Some('"'),
                             )
                         } else {
-                            Identifier::from_name(None, dest_field.name().to_lowercase())
+                            Identifier::unquoted(None, dest_field.name().to_lowercase())
                         }),
                     },
                 };
@@ -408,7 +408,7 @@ impl Binder {
                 };
                 select_list.push(SelectTarget::AliasedExpr {
                     expr: Box::new(expr),
-                    alias: Some(Identifier::from_name(
+                    alias: Some(Identifier::resolved_as_unquoted(
                         Span::None,
                         dest_field.name().to_string(),
                     )),

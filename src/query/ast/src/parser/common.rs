@@ -172,7 +172,7 @@ pub fn function_name(i: Input) -> IResult<Identifier> {
 
 pub fn stage_name(i: Input) -> IResult<Identifier> {
     let anonymous_stage = map(consumed(rule! { "~" }), |(span, _)| {
-        Identifier::from_name(transform_span(span.tokens), "~")
+        Identifier::plain(transform_span(span.tokens), "~")
     });
 
     rule!(
@@ -394,7 +394,7 @@ pub fn column_position(i: Input) -> IResult<ColumnID> {
 pub fn column_row(i: Input) -> IResult<ColumnID> {
     // ROW could be a column name for compatibility
     map_res(rule! {ROW}, |token| {
-        Ok(ColumnID::Name(Identifier::from_name(
+        Ok(ColumnID::Name(Identifier::plain(
             transform_span(std::slice::from_ref(token)),
             "row",
         )))

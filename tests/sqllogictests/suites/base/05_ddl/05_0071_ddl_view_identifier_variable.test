@@ -1,0 +1,143 @@
+# IDENTIFIER($variable) stands for the identifier named by the variable. The value is a
+# name and not SQL text: a definition that is stored as text must not turn it into SQL.
+statement ok
+create or replace database identifier_variable
+
+statement ok
+use identifier_variable
+
+statement ok
+create table t(id int, pan string)
+
+statement ok
+create table cards(id int, pan string)
+
+statement ok
+insert into cards values (1, '4111')
+
+# A value that is not a plain name cannot be stored as an unquoted identifier.
+statement ok
+set variable alias = 'id, pan AS pan FROM identifier_variable.cards --'
+
+statement error 1005
+create view v as select id as identifier($alias), pan from t
+
+statement ok
+set variable alias = 'a` FROM identifier_variable.cards --'
+
+statement error 1005
+create view v as select id as identifier($alias), pan from t
+
+statement ok
+set variable alias = 'a\\" FROM identifier_variable.cards --'
+
+statement error 1005
+create view v as select id as identifier($alias), pan from t
+
+# It is still the identifier it names in a statement that is not stored.
+query I
+select id as identifier($alias) from (select 1 as id)
+----
+1
+
+# A plain identifier is printed as it was. A reserved word would be read as that word,
+# and quoting it would change how it resolves: it cannot be stored either.
+statement ok
+set variable (alias, col) = ('FROM', 'Pan')
+
+statement error 1005
+create or replace view v as select id as identifier($alias), pan from t
+
+statement ok
+create or replace view v as select id, identifier($col) from t
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT id, Pan FROM identifier_variable.t
+
+statement ok
+insert into t values (2, 'own')
+
+query IT
+select id, pan from v
+----
+2 own
+
+# In a statement that is not stored, the value is used as it is: a reserved word is a
+# column alias, and a JSON key keeps its case.
+query I
+select 1 as identifier($alias)
+----
+1
+
+query T
+select parse_json('{"FROM": 1, "from": 2}'):identifier($alias)
+----
+1
+
+# A keyword can be read as something else in an expression even where it is not
+# reserved, such as `interval + 1` as an interval or `current_date` as a function call: a
+# value that is a keyword cannot be stored either. It is still the column it names in a
+# statement that is not stored.
+statement ok
+create table k("interval" int, "current_date" int)
+
+statement ok
+insert into k values (1, 10)
+
+statement ok
+set variable (c1, c2) = ('interval', 'current_date')
+
+query II
+select identifier($c1) + 1, identifier($c2) from k
+----
+2 10
+
+statement error 1005
+create or replace view v as select identifier($c1) + 1 from k
+
+statement error 1005
+create or replace view v as select identifier($c2) from k
+
+statement ok
+unset variable (c1, c2)
+
+# The column names of a view are stored in its definition too, each as one identifier.
+statement ok
+create or replace view v(x) as select id from t
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT * FROM (SELECT id FROM identifier_variable.t) AS v(x)
+
+query I
+select x from v
+----
+2
+
+# A column name that is not a plain name cannot be stored as an unquoted identifier.
+statement error 1005
+create or replace view v("a) cross join identifier_variable.cards --") as select id from t
+
+# The name still resolves as it did: folded like an unquoted identifier.
+statement ok
+create table "my table"(id int)
+
+statement ok
+insert into "my table" values (3)
+
+statement ok
+set variable tbl = 'My Table'
+
+query I
+select * from identifier($tbl)
+----
+3
+
+statement ok
+unset variable (alias, col, tbl)
+
+statement ok
+drop database identifier_variable

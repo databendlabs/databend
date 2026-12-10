@@ -819,7 +819,7 @@ pub fn validate_table_indexes_by_schema(
             .map(|column_id| {
                 schema
                     .field_of_column_id(*column_id)
-                    .map(|field| Identifier::from_name(None, field.name()))
+                    .map(|field| Identifier::resolved_as_unquoted(None, field.name()))
                     .map_err(|_| {
                         ErrorCode::UnsupportedIndex(format!(
                             "Index '{}' references column ID {} that does not exist in the target schema",

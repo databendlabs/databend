@@ -19,24 +19,68 @@ use crate::ParseError;
 use crate::ast::quote::AtString;
 use crate::ast::quote::QuotedIdent;
 use crate::ast::quote::QuotedString;
+use crate::parser::Dialect;
 
 /// How an AST is written as SQL text.
+///
+/// Each consumer of the text has its own needs, so it picks the preset made for it:
+///
+/// - [`FormatOptions::DISPLAY`] (`Display`): text for people and names derived from
+///   it, such as error messages, logs, `EXPLAIN` and the names of result columns. It
+///   is written as the AST holds it and must not change.
+/// - [`FormatOptions::SESSION_SQL`]: SQL that the engine builds from an AST and parses
+///   again in the same session, such as the queries `SHOW ... WHERE` is rewritten to,
+///   and keys that must tell different statements apart.
+/// - [`FormatOptions::PERSISTED`]: SQL of a definition that is stored and parsed again
+///   later, in other sessions, such as a view or a computed column.
+/// - [`FormatOptions::show_create`]: a stored definition shown to a session by
+///   `SHOW CREATE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FormatOptions {
     pub identifier: IdentifierFormat,
+    pub column_name: ColumnNameFormat,
 }
 
 impl FormatOptions {
     /// The options `Display` writes with.
     pub const DISPLAY: Self = Self {
         identifier: IdentifierFormat::AsWritten,
+        column_name: ColumnNameFormat::AsIdentifier,
     };
 
-    /// The options for SQL text that is stored and parsed again later, such as the
-    /// definition of a view or the expression of a computed column.
-    pub const PERSISTED: Self = Self {
-        identifier: IdentifierFormat::Persisted,
+    /// SQL text parsed again in the session that wrote it.
+    pub const SESSION_SQL: Self = Self {
+        identifier: IdentifierFormat::RoundTrip,
+        column_name: ColumnNameFormat::AsIdentifier,
     };
+
+    /// SQL text that is stored and parsed again later.
+    ///
+    /// It is read in other sessions, and written like [`FormatOptions::SESSION_SQL`]. A
+    /// quoted identifier keeps its quote, so a name quoted with `"` is read back as an
+    /// identifier by a dialect that quotes identifiers with `"`; names are not made
+    /// independent of the dialect or the identifier case settings of the session that
+    /// reads them.
+    pub const PERSISTED: Self = Self {
+        identifier: IdentifierFormat::RoundTrip,
+        column_name: ColumnNameFormat::AsIdentifier,
+    };
+
+    /// A stored definition shown by `SHOW CREATE` to a session with these settings.
+    pub fn show_create(
+        dialect: Dialect,
+        force_quoted_ident: bool,
+        quoted_ident_case_sensitive: bool,
+    ) -> Self {
+        Self {
+            identifier: IdentifierFormat::AsWritten,
+            column_name: ColumnNameFormat::Session {
+                dialect,
+                force_quoted_ident,
+                quoted_ident_case_sensitive,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,16 +89,37 @@ pub enum IdentifierFormat {
     /// an unquoted one verbatim, and `IDENTIFIER($var)` / `IDENTIFIER(:hole)` as such.
     #[default]
     AsWritten,
-    /// The text parses back, in every dialect, to the identifiers of the AST.
+    /// The text parses back to the identifiers of the AST, in the dialect it was read in.
     ///
-    /// A quoted identifier is written with a backtick, which quotes an identifier in
-    /// every dialect and is only escaped by doubling it. An unquoted identifier is
-    /// written verbatim and must be a plain name, and `IDENTIFIER($var)` /
-    /// `IDENTIFIER(:hole)` must have been resolved: writing fails otherwise.
+    /// A quoted identifier keeps its quote, unless the name does not read back with it,
+    /// see `round_trip_quote`; it is then written with a backtick, which quotes an
+    /// identifier in every dialect and is only escaped by doubling it. An unquoted
+    /// identifier is written verbatim and must be a plain name, and `IDENTIFIER($var)` /
+    /// `IDENTIFIER(:hole)` must have been resolved: writing fails otherwise. The value of
+    /// a resolved `IDENTIFIER($var)` must also be lexed as one identifier token, not a
+    /// keyword (see `is_ident_token`).
     ///
-    /// Whether a plain name is a reserved keyword depends on where it is, so it is not
-    /// checked: the parser accepts every unquoted name it produced at its position.
-    Persisted,
+    /// Whether a plain name is a keyword that is not read as an identifier depends on
+    /// where it is, so it is not checked: the parser accepts every unquoted name it read
+    /// at its position. A name that code puts into an AST unquoted, rather than one the
+    /// parser read, is written as it is: whether it reads back as that name is up to
+    /// the code that built it.
+    RoundTrip,
+}
+
+/// How the column name of a column reference is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnNameFormat {
+    /// Like any identifier, see [`IdentifierFormat`].
+    #[default]
+    AsIdentifier,
+    /// The column name is a resolved name, quoted with the quote of `dialect` when the
+    /// session settings need a quote to read it back (see `ident_opt_quote`).
+    Session {
+        dialect: Dialect,
+        force_quoted_ident: bool,
+        quoted_ident_case_sensitive: bool,
+    },
 }
 
 /// What [`SqlFormat::fmt_sql`] returns.

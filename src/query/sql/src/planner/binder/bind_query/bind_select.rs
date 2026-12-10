@@ -20,6 +20,7 @@ use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::GroupBy;
 use databend_common_ast::ast::Identifier;
@@ -38,6 +39,7 @@ use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::format_sql;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::Visitor;
 use databend_common_ast::visit::Walk;
@@ -656,7 +658,7 @@ impl SelectRewriter {
                 )?;
             }
             PivotValues::Subquery(subquery) => {
-                let query_sql = subquery.to_string();
+                let query_sql = format_sql(subquery, FormatOptions::SESSION_SQL)?;
                 if let Some(subquery_executor) = &self.subquery_executor {
                     let scope = self.definition_scope.clone();
                     let data_blocks = databend_common_base::runtime::block_on(async move {
@@ -686,7 +688,7 @@ impl SelectRewriter {
                     // Build a query to get all distinct values from the pivot column
                     let mut query_sql = format!(
                         "SELECT DISTINCT {} FROM ({}) AS pivot_source",
-                        pivot.value_column,
+                        format_sql(&pivot.value_column, FormatOptions::SESSION_SQL)?,
                         self.build_pivot_source_query(stmt)?
                     );
 
@@ -697,7 +699,8 @@ impl SelectRewriter {
                             if i > 0 {
                                 query_sql.push_str(", ");
                             }
-                            query_sql.push_str(&order_expr.to_string());
+                            query_sql
+                                .push_str(&format_sql(order_expr, FormatOptions::SESSION_SQL)?);
                         }
                     }
 
@@ -786,7 +789,7 @@ impl SelectRewriter {
             new_select_list.push(Self::target_func_from_name_args(
                 new_aggregate_name.clone(),
                 args,
-                Some(Identifier::from_name(stmt.span, alias)),
+                Some(Identifier::unquoted(stmt.span, alias)),
             ));
         }
         Ok(())
@@ -868,12 +871,12 @@ impl SelectRewriter {
                 })
             }
             TableReference::Subquery { alias, .. } => alias.clone().unwrap_or_else(|| TableAlias {
-                name: Identifier::from_name(Self::table_ref_span(table_ref), "__pivot_subquery"),
+                name: Identifier::plain(Self::table_ref_span(table_ref), "__pivot_subquery"),
                 columns: vec![],
                 keep_database_name: false,
             }),
             _ => TableAlias {
-                name: Identifier::from_name(Self::table_ref_span(table_ref), "__pivot_subquery"),
+                name: Identifier::plain(Self::table_ref_span(table_ref), "__pivot_subquery"),
                 columns: vec![],
                 keep_database_name: false,
             },
@@ -895,7 +898,7 @@ impl SelectRewriter {
                 }
                 let mut from_item = from_item.clone();
                 Self::strip_pivot(&mut from_item);
-                source_query.push_str(&from_item.to_string());
+                source_query.push_str(&format_sql(&from_item, FormatOptions::SESSION_SQL)?);
             }
         } else {
             return Err(ErrorCode::SemanticError(
@@ -906,19 +909,19 @@ impl SelectRewriter {
         // Add WHERE clause if present
         if let Some(where_clause) = &stmt.selection {
             source_query.push_str(" WHERE ");
-            source_query.push_str(&where_clause.to_string());
+            source_query.push_str(&format_sql(where_clause, FormatOptions::SESSION_SQL)?);
         }
 
         // Add GROUP BY clause if present
         if let Some(group_by) = &stmt.group_by {
             source_query.push_str(" GROUP BY ");
-            source_query.push_str(&group_by.to_string());
+            source_query.push_str(&format_sql(group_by, FormatOptions::SESSION_SQL)?);
         }
 
         // Add HAVING clause if present
         if let Some(having) = &stmt.having {
             source_query.push_str(" HAVING ");
-            source_query.push_str(&having.to_string());
+            source_query.push_str(&format_sql(having, FormatOptions::SESSION_SQL)?);
         }
 
         Ok(source_query)

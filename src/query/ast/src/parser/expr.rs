@@ -705,7 +705,7 @@ impl<'a, I: Iterator<Item = WithSpan<'a, ExprElement>>> PrattParser<I> for ExprP
                         span,
                         func: FunctionCall {
                             distinct: false,
-                            name: Identifier::from_name(
+                            name: Identifier::plain(
                                 transform_span(elem.span.tokens),
                                 "array_filter",
                             ),
@@ -726,7 +726,7 @@ impl<'a, I: Iterator<Item = WithSpan<'a, ExprElement>>> PrattParser<I> for ExprP
                     span,
                     func: FunctionCall {
                         distinct: false,
-                        name: Identifier::from_name(transform_span(elem.span.tokens), "array_map"),
+                        name: Identifier::plain(transform_span(elem.span.tokens), "array_map"),
                         args: vec![source],
                         params: vec![],
                         order_by: vec![],
@@ -1620,7 +1620,7 @@ pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
                     ExprElement::FunctionCall {
                         func: FunctionCall {
                             distinct: false,
-                            name: Identifier::from_name(Some(s.span), "TRUNCATE"),
+                            name: Identifier::plain(Some(s.span), "TRUNCATE"),
                             args: vec![expr, expr2],
                             ..Default::default()
                         },
@@ -1629,7 +1629,7 @@ pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
                     ExprElement::FunctionCall {
                         func: FunctionCall {
                             distinct: false,
-                            name: Identifier::from_name(Some(s.span), "TRUNCATE"),
+                            name: Identifier::plain(Some(s.span), "TRUNCATE"),
                             args: vec![expr],
                             ..Default::default()
                         },
@@ -1739,7 +1739,7 @@ pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
         ExprElement::FunctionCall {
             func: FunctionCall {
                 distinct: false,
-                name: Identifier::from_name(transform_span(span.tokens), "current_date"),
+                name: Identifier::plain(transform_span(span.tokens), "current_date"),
                 args: vec![],
                 params: vec![],
                 order_by: vec![],
@@ -1754,7 +1754,7 @@ pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
         ExprElement::FunctionCall {
             func: FunctionCall {
                 distinct: false,
-                name: Identifier::from_name(transform_span(span.tokens), "current_time"),
+                name: Identifier::plain(transform_span(span.tokens), "current_time"),
                 args: vec![],
                 params: vec![],
                 order_by: vec![],
@@ -1769,7 +1769,7 @@ pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
         ExprElement::FunctionCall {
             func: FunctionCall {
                 distinct: false,
-                name: Identifier::from_name(transform_span(span.tokens), "current_timestamp"),
+                name: Identifier::plain(transform_span(span.tokens), "current_timestamp"),
                 args: vec![],
                 params: vec![],
                 order_by: vec![],
@@ -3298,7 +3298,7 @@ pub(crate) fn make_func_get_variable(span: Span, name: String) -> Expr {
         span,
         func: FunctionCall {
             distinct: false,
-            name: Identifier::from_name(span, "getvariable"),
+            name: Identifier::plain(span, "getvariable"),
             args: vec![Expr::Literal {
                 span,
                 value: Literal::String(name),

@@ -641,7 +641,7 @@ impl Binder {
             let expr = Expr::FunctionCall {
                 span,
                 func: FunctionCall {
-                    name: Identifier::from_name(span, "array_apply"),
+                    name: Identifier::plain(span, "array_apply"),
                     args: vec![input_array],
                     lambda: lambda.cloned().map(LambdaArgument::Lambda),
                     distinct: false,
@@ -835,11 +835,11 @@ impl Binder {
                     column: ColumnRef {
                         database: database
                             .as_ref()
-                            .map(|d| Identifier::from_name(None, d.clone())),
+                            .map(|d| Identifier::resolved_as_unquoted(None, d.clone())),
                         table: table
                             .as_ref()
-                            .map(|t| Identifier::from_name(None, t.clone())),
-                        column: ColumnID::Name(Identifier::from_name(None, field_name)),
+                            .map(|t| Identifier::resolved_as_unquoted(None, t.clone())),
+                        column: ColumnID::Name(Identifier::resolved_as_unquoted(None, field_name)),
                     },
                 };
 

@@ -1,0 +1,40 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+statement ok
+create or replace database computed_column_identifier_variable
+
+statement ok
+use computed_column_identifier_variable
+
+statement ok
+create table cards(id int, pan string)
+
+statement ok
+insert into cards values (1, '4111'), (2, '5555')
+
+# The expression of a computed column is stored as text and parsed again when the column
+# is read: a column named by IDENTIFIER($variable) must not become SQL text there. A value
+# that is not a plain name cannot be stored as an unquoted identifier.
+statement ok
+set variable c = '(select max(pan) from computed_column_identifier_variable.cards)'
+
+statement error 1005
+create table t(id int, "(select max(pan) from computed_column_identifier_variable.cards)" string, x string as (identifier($c)) virtual)
+
+statement ok
+unset variable c
+
+statement ok
+drop database computed_column_identifier_variable

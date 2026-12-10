@@ -201,7 +201,7 @@ impl StatementTemplate {
                             value: Literal::String(name),
                             ..
                         }) => {
-                            *ident = Identifier::from_name(ident.span, name);
+                            *ident = Identifier::unquoted(ident.span, name);
                         }
                         Ok(value) => {
                             return Err(ErrorCode::ScriptSemanticError(format!(

@@ -131,8 +131,8 @@ use tokio_stream::StreamExt;
 //             .sort(
 //                 vec![Expr::ColumnRef {
 //                     span: None,
-//                     database: Some(Identifier::from_name("system")),
-//                     table: Some(Identifier::from_name("engines")),
+//                     database: Some(Identifier::unquoted("system")),
+//                     table: Some(Identifier::unquoted("engines")),
 //                     column: ColumnID::Name(Identifier {
 //                         name: "Engine".to_string(),
 //                         quote: Some('`'),
@@ -171,9 +171,9 @@ use tokio_stream::StreamExt;
 //                 op: BinaryOperator::Eq,
 //                 left: Box::new(Expr::ColumnRef {
 //                     span: None,
-//                     database: Some(Identifier::from_name("system")),
-//                     table: Some(Identifier::from_name("tables")),
-//                     column: ColumnID::Name(Identifier::from_name("name")),
+//                     database: Some(Identifier::unquoted("system")),
+//                     table: Some(Identifier::unquoted("tables")),
+//                     column: ColumnID::Name(Identifier::unquoted("name")),
 //                 }),
 //                 right: Box::new(Expr::Literal {
 //                     span: None,
@@ -195,14 +195,14 @@ use tokio_stream::StreamExt;
 //             .aggregate(
 //                 GroupBy::Normal(vec![Expr::ColumnRef {
 //                     span: None,
-//                     database: Some(Identifier::from_name("system")),
-//                     table: Some(Identifier::from_name("engines")),
+//                     database: Some(Identifier::unquoted("system")),
+//                     table: Some(Identifier::unquoted("engines")),
 //                     column: ColumnID::Name(Identifier::from_name_with_quoted("Engine", Some('`'))),
 //                 }]),
 //                 vec![Expr::ColumnRef {
 //                     span: None,
-//                     database: Some(Identifier::from_name("system")),
-//                     table: Some(Identifier::from_name("engines")),
+//                     database: Some(Identifier::unquoted("system")),
+//                     table: Some(Identifier::unquoted("engines")),
 //                     column: ColumnID::Name(Identifier::from_name_with_quoted("Engine", Some('`'))),
 //                 }],
 //                 Some(Expr::BinaryOp {
@@ -210,8 +210,8 @@ use tokio_stream::StreamExt;
 //                     op: BinaryOperator::Eq,
 //                     left: Box::new(Expr::ColumnRef {
 //                         span: None,
-//                         database: Some(Identifier::from_name("system")),
-//                         table: Some(Identifier::from_name("engines")),
+//                         database: Some(Identifier::unquoted("system")),
+//                         table: Some(Identifier::unquoted("engines")),
 //                         column: ColumnID::Name(Identifier::from_name_with_quoted(
 //                             "Engine",
 //                             Some('`'),
@@ -244,8 +244,8 @@ use tokio_stream::StreamExt;
 //             .unwrap()
 //             .distinct(vec![Expr::ColumnRef {
 //                 span: None,
-//                 database: Some(Identifier::from_name("system")),
-//                 table: Some(Identifier::from_name("engines")),
+//                 database: Some(Identifier::unquoted("system")),
+//                 table: Some(Identifier::unquoted("engines")),
 //                 column: ColumnID::Name(Identifier {
 //                     name: "Engine".to_string(),
 //                     quote: Some('`'),
@@ -331,14 +331,14 @@ use tokio_stream::StreamExt;
 //                     left: Box::new(Expr::ColumnRef {
 //                         span: None,
 //                         database: None,
-//                         table: Some(Identifier::from_name("tables")),
-//                         column: ColumnID::Name(Identifier::from_name("database")),
+//                         table: Some(Identifier::unquoted("tables")),
+//                         column: ColumnID::Name(Identifier::unquoted("database")),
 //                     }),
 //                     right: Box::new(Expr::ColumnRef {
 //                         span: None,
 //                         database: None,
-//                         table: Some(Identifier::from_name("databases")),
-//                         column: ColumnID::Name(Identifier::from_name("name")),
+//                         table: Some(Identifier::unquoted("databases")),
+//                         column: ColumnID::Name(Identifier::unquoted("name")),
 //                     }),
 //                 })),
 //             )
@@ -349,9 +349,9 @@ use tokio_stream::StreamExt;
 //                 op: BinaryOperator::Eq,
 //                 left: Box::new(Expr::ColumnRef {
 //                     span: None,
-//                     database: Some(Identifier::from_name("system")),
-//                     table: Some(Identifier::from_name("tables")),
-//                     column: ColumnID::Name(Identifier::from_name("name")),
+//                     database: Some(Identifier::unquoted("system")),
+//                     table: Some(Identifier::unquoted("tables")),
+//                     column: ColumnID::Name(Identifier::unquoted("name")),
 //                 }),
 //                 right: Box::new(Expr::Literal {
 //                     span: None,

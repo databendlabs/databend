@@ -22,6 +22,7 @@ use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::GroupBy;
 use databend_common_ast::ast::Identifier;
@@ -33,6 +34,7 @@ use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::format_sql;
 use databend_common_ast::ast::quote::ident_opt_quote;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_sql;
@@ -367,10 +369,10 @@ impl MaterializedViewRewriter {
                 column: ColumnRef {
                     database: None,
                     table: None,
-                    column: ColumnID::Name(Identifier::from_name(None, CHANGE_ROW_ID_COL_NAME)),
+                    column: ColumnID::Name(Identifier::plain(None, CHANGE_ROW_ID_COL_NAME)),
                 },
             }),
-            alias: Some(Identifier::from_name(
+            alias: Some(Identifier::plain(
                 None,
                 MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN,
             )),
@@ -393,14 +395,13 @@ impl MaterializedViewRewriter {
                 ));
             };
             let physical_field_count = AggregateFieldCounter::count(expr);
-            let default_expr = self
-                .rewrite_aggregate_expr(
-                    expr,
-                    output_name,
-                    physical_field_count,
-                    &mut aggregate_targets,
-                )?
-                .to_string();
+            let default_expr = self.rewrite_aggregate_expr(
+                expr,
+                output_name,
+                physical_field_count,
+                &mut aggregate_targets,
+            )?;
+            let default_expr = format_sql(&default_expr, FormatOptions::PERSISTED)?;
             self.logical_define_exprs.push(default_expr);
         }
 
@@ -448,12 +449,13 @@ impl MaterializedViewRewriter {
                     {
                         // The first output is an identity projection of its physical column;
                         // later outputs persist an expression referencing that column.
-                        self.logical_define_exprs[output_index] =
-                            if output_index == first_output_index {
-                                name.clone()
-                            } else {
-                                materialized_view_ident(&name).to_string()
-                            };
+                        let define_expr = if output_index == first_output_index {
+                            name.clone()
+                        } else {
+                            let ident = materialized_view_ident(&name);
+                            format_sql(&ident, FormatOptions::PERSISTED)?
+                        };
+                        self.logical_define_exprs[output_index] = define_expr;
                     }
                 }
                 aggregate_targets.push(AggregateExprRewriter::target(
@@ -551,7 +553,7 @@ impl AggregateExprRewriter<'_> {
         Expr::FunctionCall {
             span: original.span(),
             func: FunctionCall {
-                name: Identifier::from_name(original.span(), name),
+                name: Identifier::unquoted(original.span(), name),
                 ..func.clone()
             },
         }
@@ -605,7 +607,7 @@ impl AggregateExprRewriter<'_> {
             span: expr.span(),
             func: FunctionCall {
                 distinct: false,
-                name: Identifier::from_name(expr.span(), "if"),
+                name: Identifier::plain(expr.span(), "if"),
                 args: vec![
                     Expr::BinaryOp {
                         span: expr.span(),
@@ -679,7 +681,7 @@ impl VisitorMut for AggregateExprRewriter<'_> {
                     span: expr.span(),
                     func: FunctionCall {
                         distinct: false,
-                        name: Identifier::from_name(expr.span(), "count_state"),
+                        name: Identifier::plain(expr.span(), "count_state"),
                         args: vec![],
                         params: vec![],
                         order_by: vec![],

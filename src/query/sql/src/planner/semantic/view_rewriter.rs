@@ -74,7 +74,10 @@ impl VisitorMut for ViewRewriter {
                 .as_ref()
                 .is_some_and(|names| names.contains(&name))
             {
-                table.database = Some(Identifier::from_name(*span, self.current_database.clone()));
+                table.database = Some(Identifier::resolved_as_unquoted(
+                    *span,
+                    self.current_database.clone(),
+                ));
             }
         }
         Ok(VisitControl::Continue)

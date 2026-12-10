@@ -207,8 +207,11 @@ impl<'a> VariableNormalizer<'a> {
 
             let scalar = self.table_ctx.get_variable(&normalized_ident.name);
             if let Some(Scalar::String(s)) = scalar {
+                // The value is bound as an unquoted identifier, as before. It is marked so
+                // that a value that does not read back as one identifier is not written as
+                // SQL text (see `IdentifierFormat::RoundTrip`).
                 normalized_ident.name = s;
-                normalized_ident.ident_type = IdentifierType::None;
+                normalized_ident.ident_type = IdentifierType::VariableValue;
             } else {
                 self.error = Some(ErrorCode::SemanticError(format!(
                     "invalid variable identifier {} in session",

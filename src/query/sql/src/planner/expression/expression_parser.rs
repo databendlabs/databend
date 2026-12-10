@@ -15,6 +15,8 @@
 use std::sync::Arc;
 
 use databend_common_ast::ast::Expr as AExpr;
+use databend_common_ast::ast::FormatOptions;
+use databend_common_ast::ast::format_sql_alternate;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_cluster_key_exprs;
 use databend_common_ast::parser::parse_comma_separated_exprs;
@@ -450,7 +452,7 @@ pub fn parse_computed_expr_to_string(
     let mut ast = ast.clone();
     let mut normalizer = IdentifierNormalizer::new(&name_resolution_ctx);
     ast.drive_mut(&mut normalizer);
-    Ok(format!("{:#}", ast))
+    Ok(format_sql_alternate(&ast, FormatOptions::PERSISTED)?)
 }
 
 pub fn parse_cluster_keys(
@@ -608,7 +610,7 @@ pub fn analyze_cluster_keys(
 
         let mut cluster_by = ast.clone();
         cluster_by.drive_mut(&mut normalizer);
-        cluster_keys.push(format!("{:#}", cluster_by));
+        cluster_keys.push(format_sql_alternate(&cluster_by, FormatOptions::PERSISTED)?);
     }
 
     let cluster_by_str = format!("({})", cluster_keys.join(", "));

@@ -16,8 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use databend_common_ast::ast::AlterTaskOptions;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::ScheduleOptions;
 use databend_common_ast::ast::TaskSql;
+use databend_common_ast::ast::format_sql;
 use databend_common_cloud_control::client_config::ClientConfig;
 use databend_common_cloud_control::client_config::build_client_config;
 use databend_common_cloud_control::client_config::make_request;
@@ -202,7 +204,10 @@ impl CloudTaskInterpreter {
         req
     }
 
-    fn build_alter_request<C: TaskContext>(ctx: &C, plan: &AlterTaskPlan) -> AlterTaskRequest {
+    fn build_alter_request<C: TaskContext>(
+        ctx: &C,
+        plan: &AlterTaskPlan,
+    ) -> Result<AlterTaskRequest> {
         let plan = plan.clone();
         let mut req = AlterTaskRequest {
             task_name: plan.task_name,
@@ -276,11 +281,11 @@ impl CloudTaskInterpreter {
             }
             AlterTaskOptions::ModifyWhen(sql) => {
                 req.alter_task_type = AlterTaskType::ModifyWhen as i32;
-                req.when_condition = Some(sql.to_string());
+                req.when_condition = Some(format_sql(&sql, FormatOptions::PERSISTED)?);
             }
         }
 
-        req
+        Ok(req)
     }
 
     async fn build_show_tasks_request<C: TaskContext>(
@@ -344,7 +349,7 @@ impl<C: TaskContext> TaskInterpreter<C> for CloudTaskInterpreter {
 
         let cloud_api = CloudControlApiProvider::instance();
         let task_client = cloud_api.get_task_client();
-        let req = Self::build_alter_request(ctx.as_ref(), plan);
+        let req = Self::build_alter_request(ctx.as_ref(), plan)?;
         let config = build_task_client_config(ctx.as_ref(), cloud_api.get_timeout())?;
         let req = make_request(req, config);
         task_client.alter_task(req).await?;

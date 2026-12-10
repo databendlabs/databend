@@ -56,6 +56,14 @@ pub enum TaskError {
 
     #[error("Task cannot have both `SCHEDULE` and `AFTER`: '{name}'")]
     ScheduleAndAfterConflict { tenant: String, name: String },
+
+    // NOTE: do not expose tenant in a for-user error message.
+    #[error("Task condition invalid: '{name}'; {reason}")]
+    InvalidCondition {
+        tenant: String,
+        name: String,
+        reason: String,
+    },
 }
 
 impl From<TaskError> for ErrorCode {
@@ -69,6 +77,7 @@ impl From<TaskError> for ErrorCode {
             TaskError::ScheduleAndAfterConflict { .. } => {
                 ErrorCode::TaskScheduleAndAfterConflict(s)
             }
+            TaskError::InvalidCondition { .. } => ErrorCode::SyntaxException(s),
         }
     }
 }

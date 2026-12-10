@@ -2044,14 +2044,22 @@ impl TokenKind {
     }
 }
 
-/// Whether `name`, written unquoted, is lexed as one keyword that is reserved as an
-/// identifier at some position.
-pub fn is_reserved_keyword(name: &str) -> bool {
+/// The kind of the token that `name`, written unquoted, is lexed as, if it is lexed as
+/// one token.
+pub(crate) fn single_token_kind(name: &str) -> Option<TokenKind> {
     let mut lexer = TokenKind::lexer(name);
-    let Some(kind) = lexer.next() else {
-        return false;
-    };
-    lexer.span() == (0..name.len()) && kind.is_keyword() && kind.is_reserved_ident(false)
+    let kind = lexer.next()?;
+    (lexer.span() == (0..name.len())).then_some(kind)
+}
+
+/// Whether `name`, written unquoted, is lexed as one identifier token, not a keyword.
+///
+/// Wherever an identifier is accepted, an identifier token is read as that identifier.
+/// A keyword is not: even where it is not reserved, it can be read as something else
+/// depending on the tokens after it, such as `interval + 1` read as an interval, or
+/// `current_date` read as a function call.
+pub fn is_ident_token(name: &str) -> bool {
+    single_token_kind(name) == Some(TokenKind::Ident)
 }
 
 pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
@@ -2064,21 +2072,6 @@ pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
 #[cfg(test)]
 mod tests {
     use super::all_reserved_keywords;
-
-    #[test]
-    fn test_is_reserved_keyword() {
-        use super::is_reserved_keyword;
-
-        for name in ["from", "SELECT", "Row", "identifier"] {
-            assert!(is_reserved_keyword(name), "{name}");
-        }
-        // `default` and `date_add` are only reserved as function names.
-        for name in [
-            "default", "date_add", "database", "pan", "from_x", "from x", "", "\"from\"",
-        ] {
-            assert!(!is_reserved_keyword(name), "{name}");
-        }
-    }
 
     #[test]
     fn test_all_reserved_keywords_only_returns_reserved_keywords() {
