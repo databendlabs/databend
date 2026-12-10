@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use databend_common_expression::Scalar;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 
 use crate::plans::FunctionCall;
@@ -23,7 +24,9 @@ use crate::plans::ScalarExpr;
 pub const RUNTIME_FILTER_FUNC_NAME: &str = "__runtime_filter";
 
 /// Comparison operator enforced by a join runtime filter (`probe_key <op> build_key`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum RuntimeFilterOp {
     #[default]
     Eq,
@@ -65,6 +68,17 @@ impl RuntimeFilterOp {
             Self::Lte => "<=",
         }
     }
+}
+
+/// Whether `data_type` (unwrapped of nullability) supports Min/Max runtime filters.
+pub fn is_min_max_runtime_filter_type(data_type: &DataType) -> bool {
+    data_type.is_number()
+        || data_type.is_date()
+        || data_type.is_string()
+        || matches!(
+            data_type,
+            DataType::Timestamp | DataType::TimestampNtz | DataType::Decimal(_)
+        )
 }
 
 /// A runtime filter built from the build side of a join.
@@ -147,5 +161,42 @@ mod tests {
         let predicate = runtime_filter_predicate(7, column.clone()).unwrap();
         assert_eq!(as_runtime_filter_predicate(&predicate), Some((7, &column)));
         assert!(!is_runtime_filter_predicate(&column));
+    }
+
+    #[test]
+    fn test_runtime_filter_op_parse_reverse_and_symbol() {
+        assert_eq!(RuntimeFilterOp::from_range_func_name("eq"), None);
+        for (name, op, reversed, sym) in [
+            ("gt", RuntimeFilterOp::Gt, RuntimeFilterOp::Lt, ">"),
+            ("gte", RuntimeFilterOp::Gte, RuntimeFilterOp::Lte, ">="),
+            ("lt", RuntimeFilterOp::Lt, RuntimeFilterOp::Gt, "<"),
+            ("lte", RuntimeFilterOp::Lte, RuntimeFilterOp::Gte, "<="),
+        ] {
+            assert_eq!(RuntimeFilterOp::from_range_func_name(name), Some(op));
+            assert_eq!(op.reverse(), reversed);
+            assert_eq!(reversed.reverse(), op);
+            assert_eq!(op.sql_symbol(), sym);
+        }
+        assert_eq!(RuntimeFilterOp::Eq.reverse(), RuntimeFilterOp::Eq);
+    }
+
+    #[test]
+    fn test_min_max_runtime_filter_supported_types() {
+        use databend_common_expression::types::decimal::DecimalSize;
+
+        let dec = DataType::Decimal(DecimalSize::new_unchecked(38, 2));
+        for supported in [
+            DataType::Number(NumberDataType::Int64),
+            DataType::Date,
+            DataType::String,
+            DataType::Timestamp,
+            DataType::TimestampNtz,
+            dec,
+        ] {
+            assert!(is_min_max_runtime_filter_type(&supported));
+        }
+        for unsupported in [DataType::Boolean, DataType::Variant, DataType::Null] {
+            assert!(!is_min_max_runtime_filter_type(&unsupported));
+        }
     }
 }

@@ -43,6 +43,7 @@ use databend_common_sql::plans::PhysicalRelOperator;
 use databend_common_sql::plans::RuntimeFilterOp;
 use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::Scan;
+use databend_common_sql::plans::is_min_max_runtime_filter_type;
 
 use super::types::PhysicalRuntimeFilter;
 use super::types::PhysicalRuntimeFilters;
@@ -58,13 +59,7 @@ pub fn is_type_supported_for_bloom_filter(data_type: &DataType) -> bool {
 
 /// Check if a data type is supported for min-max filter.
 pub fn is_type_supported_for_min_max_filter(data_type: &DataType) -> bool {
-    data_type.is_number()
-        || data_type.is_date()
-        || data_type.is_string()
-        || matches!(
-            data_type,
-            DataType::Timestamp | DataType::TimestampNtz | DataType::Decimal(_)
-        )
+    is_min_max_runtime_filter_type(data_type)
 }
 
 /// Check if the join type is supported for runtime filter
@@ -155,11 +150,15 @@ pub async fn build_runtime_filter(
                 let target_type = build_key.as_expr(&BUILTIN_FUNCTIONS).data_type().clone();
                 (Some(index), build_key, target_type, false)
             } else {
-                let Ok(left_expr) = runtime_filter.probe_key.type_check_in(probe_schema.as_ref())
+                let Ok(left_expr) = runtime_filter
+                    .probe_key
+                    .type_check_in(probe_schema.as_ref())
                 else {
                     continue;
                 };
-                let Ok(right_expr) = runtime_filter.build_key.type_check_in(build_schema.as_ref())
+                let Ok(right_expr) = runtime_filter
+                    .build_key
+                    .type_check_in(build_schema.as_ref())
                 else {
                     continue;
                 };
@@ -234,7 +233,8 @@ pub async fn build_runtime_filter(
             probe_targets,
             build_table_rows,
             probe_table_rows,
-            enable_bloom_runtime_filter: !is_range && is_type_supported_for_bloom_filter(&data_type),
+            enable_bloom_runtime_filter: !is_range
+                && is_type_supported_for_bloom_filter(&data_type),
             enable_inlist_runtime_filter: !is_range,
             enable_min_max_runtime_filter: is_type_supported_for_min_max_filter(&data_type),
         });

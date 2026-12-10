@@ -56,3 +56,6 @@ pub use segment_pruner::SegmentPruner;
 pub use spatial_index_pruner::SpatialIndexPruner;
 pub use vector_index_pruner::VectorIndexPruner;
 pub use virtual_column_pruner::VirtualColumnPruner;
+
+#[cfg(test)]
+mod runtime_range_pruner_tests;

@@ -117,20 +117,13 @@ fn classify_aggregate(item: &ScalarItem) -> Option<SplitAggregateKind<'_>> {
     if func.distinct || matches!(func.return_type.as_ref(), DataType::Null) {
         return None;
     }
-    let outer_func_name = if func.func_name.eq_ignore_ascii_case("count") && func.args.len() <= 1 {
-        "sum0"
-    } else if func.args.len() == 1 && !matches!(func.args[0].data_type().as_ref(), DataType::Null) {
-        if func.func_name.eq_ignore_ascii_case("sum0") {
-            "sum0"
-        } else if func.func_name.eq_ignore_ascii_case("min") {
-            "min"
-        } else if func.func_name.eq_ignore_ascii_case("max") {
-            "max"
-        } else {
-            return None;
-        }
-    } else {
-        return None;
+    let name = func.func_name.to_ascii_lowercase();
+    let outer_func_name = match (name.as_str(), func.args.as_slice()) {
+        ("count", [] | [_]) => "sum0",
+        ("sum0", [arg]) if !matches!(arg.data_type().as_ref(), DataType::Null) => "sum0",
+        ("min", [arg]) if !matches!(arg.data_type().as_ref(), DataType::Null) => "min",
+        ("max", [arg]) if !matches!(arg.data_type().as_ref(), DataType::Null) => "max",
+        _ => return None,
     };
     Some(SplitAggregateKind::Companion {
         func,
@@ -244,14 +237,10 @@ impl Rule for RuleSplitGroupedCountDistinct {
                     });
                     outer_aggs.push(ScalarItem {
                         scalar: ScalarExpr::AggregateFunction(AggregateFunction {
-                            span: func.span,
                             func_name: outer_func_name.to_string(),
-                            distinct: false,
-                            params: vec![],
                             args: vec![inner_ref],
-                            return_type: func.return_type.clone(),
                             display_name: format!("{outer_func_name}({inner_alias})"),
-                            sort_descs: vec![],
+                            ..func.clone()
                         }),
                         index: item.index,
                     });
@@ -283,3 +272,7 @@ impl Rule for RuleSplitGroupedCountDistinct {
         &self.matchers
     }
 }
+
+#[cfg(test)]
+#[path = "rule_split_grouped_count_distinct_tests.rs"]
+mod tests;

@@ -26,15 +26,12 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::Constant;
-use databend_common_expression::Domain;
 use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::DecimalDomain;
-use databend_common_expression::types::DecimalScalar;
-use databend_common_expression::types::NumberDomain;
 use databend_common_functions::local_fn;
 use databend_common_sql::plans::RuntimeFilterOp;
+use databend_common_sql::plans::is_min_max_runtime_filter_type;
 
 use super::builder::should_enable_runtime_filter;
 use super::packet::JoinRuntimeFilterPacket;
@@ -96,19 +93,23 @@ pub async fn build_runtime_filter_infos_with_exact(
         range_descs.sort_by_key(|d| d.id);
         for desc in range_descs {
             for (probe_key, scan_id) in &desc.probe_targets {
-                filters.entry(*scan_id).or_default().filters.push(RuntimeFilterEntry {
-                    id: desc.id,
-                    probe_expr: probe_key.clone(),
-                    bloom: None,
-                    exact: None,
-                    inlist: None,
-                    inlist_value_count: 0,
-                    min_max: Some(always_false_filter()),
-                    stats: Arc::new(RuntimeFilterStats::new()),
-                    build_rows: 0,
-                    build_table_rows: desc.build_table_rows,
-                    enabled: true,
-                });
+                filters
+                    .entry(*scan_id)
+                    .or_default()
+                    .filters
+                    .push(RuntimeFilterEntry {
+                        id: desc.id,
+                        probe_expr: probe_key.clone(),
+                        bloom: None,
+                        exact: None,
+                        inlist: None,
+                        inlist_value_count: 0,
+                        min_max: Some(always_false_filter()),
+                        stats: Arc::new(RuntimeFilterStats::new()),
+                        build_rows: 0,
+                        build_table_rows: desc.build_table_rows,
+                        enabled: true,
+                    });
             }
         }
         return Ok(filters);
@@ -212,14 +213,7 @@ pub async fn build_runtime_filter_infos_with_exact(
 fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr<String>, usize)> {
     let inlist_value_count = inlist.len();
     if inlist.len() == 0 {
-        return Ok((
-            Expr::Constant(Constant {
-                span: None,
-                scalar: Scalar::Boolean(false),
-                data_type: DataType::Boolean,
-            }),
-            0,
-        ));
+        return Ok((always_false_filter(), 0));
     }
     let probe_data_type = probe_key.data_type().clone();
     let eq_exprs = inlist
@@ -251,56 +245,21 @@ fn always_false_filter() -> Expr<String> {
     })
 }
 
-fn build_min_max_filter(
+pub(super) fn build_min_max_filter(
     min_max: SerializableDomain,
     op: RuntimeFilterOp,
     probe_key: &Expr<String>,
     build_key: &Expr,
 ) -> Result<Option<Expr<String>>> {
-    let min_max = Domain::from_min_max(
-        min_max.min,
-        min_max.max,
-        &build_key.data_type().remove_nullable(),
-    );
-    let (min, max) = match min_max {
-        Domain::Number(domain) => match domain {
-            NumberDomain::UInt8(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::UInt16(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::UInt32(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::UInt64(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::Int8(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::Int16(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::Int32(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::Int64(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::Float32(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-            NumberDomain::Float64(d) => (Scalar::Number(d.min.into()), Some(Scalar::Number(d.max.into()))),
-        },
-        Domain::Decimal(domain) => match domain {
-            DecimalDomain::Decimal64(d, size) => (
-                Scalar::Decimal(DecimalScalar::Decimal64(d.min, size)),
-                Some(Scalar::Decimal(DecimalScalar::Decimal64(d.max, size))),
-            ),
-            DecimalDomain::Decimal128(d, size) => (
-                Scalar::Decimal(DecimalScalar::Decimal128(d.min, size)),
-                Some(Scalar::Decimal(DecimalScalar::Decimal128(d.max, size))),
-            ),
-            DecimalDomain::Decimal256(d, size) => (
-                Scalar::Decimal(DecimalScalar::Decimal256(d.min, size)),
-                Some(Scalar::Decimal(DecimalScalar::Decimal256(d.max, size))),
-            ),
-        },
-        Domain::String(domain) => (Scalar::String(domain.min), domain.max.map(Scalar::String)),
-        Domain::Date(d) => (Scalar::Date(d.min), Some(Scalar::Date(d.max))),
-        Domain::Timestamp(d) => (Scalar::Timestamp(d.min), Some(Scalar::Timestamp(d.max))),
-        Domain::TimestampNtz(d) => (Scalar::TimestampNtz(d.min), Some(Scalar::TimestampNtz(d.max))),
-        _ => {
-            return Err(ErrorCode::UnsupportedDataType(format!(
-                "Unsupported domain {:?} for runtime filter",
-                min_max,
-            )));
-        }
-    };
-    range_bound_filter(op, min, max, probe_key)
+    let build_type = build_key.data_type().remove_nullable();
+    if !is_min_max_runtime_filter_type(&build_type) {
+        return Err(ErrorCode::UnsupportedDataType(format!(
+            "Unsupported type {:?} for min-max runtime filter",
+            build_type,
+        )));
+    }
+    let max = (min_max.max != Scalar::Null).then_some(min_max.max);
+    range_bound_filter(op, min_max.min, max, probe_key)
 }
 
 async fn build_bloom_filter(
@@ -366,6 +325,7 @@ mod tests {
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
     use databend_common_functions::BUILTIN_FUNCTIONS;
+    use databend_common_sql::plans::RuntimeFilterOp;
 
     use super::RUNTIME_BLOOM_FILTER_FPP;
     use super::build_bloom_filter;
@@ -930,146 +890,5 @@ mod tests {
             "folded {folded_size} bytes, unfolded {unfolded_size} bytes"
         );
         assert!(distinct.iter().all(|hash| bloom.filter.check_hash(*hash)));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_range_runtime_filter_bounds_empty_all_null_and_single_row_guard() {
-        use databend_common_expression::types::decimal::DecimalSize;
-
-        use super::RuntimeFilterOp;
-
-        let make_desc = |op: RuntimeFilterOp, data_type: DataType, single_row_build: bool| {
-            RuntimeFilterDesc {
-                id: 0,
-                op,
-                build_key_index: None,
-                single_row_build,
-                build_key: Expr::ColumnRef(ColumnRef {
-                    span: None,
-                    id: 0,
-                    data_type: data_type.clone(),
-                    display_name: "b".to_string(),
-                }),
-                probe_targets: vec![(
-                    Expr::ColumnRef(ColumnRef {
-                        span: None,
-                        id: "p".to_string(),
-                        data_type,
-                        display_name: "p".to_string(),
-                    }),
-                    3,
-                )],
-                build_table_rows: Some(2),
-                probe_table_rows: None,
-                enable_bloom_runtime_filter: false,
-                enable_inlist_runtime_filter: false,
-                enable_min_max_runtime_filter: true,
-            }
-        };
-
-        // Timestamp one-sided range operators use min for >/ >= and max for </ <=.
-        let ts_desc = make_desc(RuntimeFilterOp::Gte, DataType::Timestamp, true);
-        let ts_bounds = SerializableDomain {
-            min: Scalar::Timestamp(1_000),
-            max: Scalar::Timestamp(2_000),
-        };
-        let gte = build_min_max_filter(
-            ts_bounds.clone(),
-            RuntimeFilterOp::Gte,
-            &ts_desc.probe_targets[0].0,
-            &ts_desc.build_key,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(gte.sql_display().contains(">="));
-        assert!(!gte.sql_display().contains("<="));
-
-        let lt = build_min_max_filter(
-            ts_bounds.clone(),
-            RuntimeFilterOp::Lt,
-            &ts_desc.probe_targets[0].0,
-            &ts_desc.build_key,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(lt.sql_display().contains('<'));
-        assert!(!lt.sql_display().contains(">="));
-
-        // Decimal128 min/max filter is supported.
-        let dec_size = DecimalSize {
-            precision: 38,
-            scale: 2,
-        };
-        let dec_desc = make_desc(RuntimeFilterOp::Gt, DataType::Decimal(dec_size), false);
-        let dec_filter = build_min_max_filter(
-            SerializableDomain {
-                min: Scalar::Decimal(super::DecimalScalar::Decimal128(100, dec_size)),
-                max: Scalar::Decimal(super::DecimalScalar::Decimal128(500, dec_size)),
-            },
-            RuntimeFilterOp::Gt,
-            &dec_desc.probe_targets[0].0,
-            &dec_desc.build_key,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(dec_filter.sql_display().contains('>'));
-
-        // Empty build produces an always-false filter for range predicates.
-        let empty_infos = build_runtime_filter_infos(
-            JoinRuntimeFilterPacket::complete_without_filters(0),
-            HashMap::from([(0, &ts_desc)]),
-            10,
-            1,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            empty_infos[&3].filters[0].min_max,
-            Some(Expr::Constant(Constant {
-                scalar: Scalar::Boolean(false),
-                ..
-            }))
-        ));
-
-        // All-NULL build produces an always-false filter for range predicates.
-        let all_null_packet = JoinRuntimeFilterPacket::complete(
-            HashMap::from([(0, RuntimeFilterPacket {
-                id: 0,
-                inlist: None,
-                min_max: None,
-                min_max_all_null: true,
-                bloom: None,
-            })]),
-            1,
-        );
-        let all_null_infos =
-            build_runtime_filter_infos(all_null_packet, HashMap::from([(0, &ts_desc)]), 10, 1)
-                .await
-                .unwrap();
-        assert!(matches!(
-            all_null_infos[&3].filters[0].min_max,
-            Some(Expr::Constant(Constant {
-                scalar: Scalar::Boolean(false),
-                ..
-            }))
-        ));
-
-        // Scalar subquery (`single_row_build`) with >1 build rows suppresses pruning so the join
-        // still raises its cardinality violation error.
-        let multi_row_packet = JoinRuntimeFilterPacket::complete(
-            HashMap::from([(0, RuntimeFilterPacket {
-                id: 0,
-                inlist: None,
-                min_max: Some(ts_bounds),
-                min_max_all_null: false,
-                bloom: None,
-            })]),
-            2,
-        );
-        let suppressed =
-            build_runtime_filter_infos(multi_row_packet, HashMap::from([(0, &ts_desc)]), 10, 1)
-                .await
-                .unwrap();
-        assert!(suppressed.is_empty());
     }
 }

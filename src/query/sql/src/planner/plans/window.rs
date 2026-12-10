@@ -137,16 +137,6 @@ impl WindowGroup {
 
         Distribution::GlobalHash(partition_by)
     }
-
-    fn required_distribution(&self, rel_expr: &RelExpr) -> Result<Distribution> {
-        let dist = self.partition_distribution();
-        if matches!(dist, Distribution::GlobalHash(_))
-            && rel_expr.derive_physical_prop_child(0)?.distribution == Distribution::Serial
-        {
-            return Ok(Distribution::Serial);
-        }
-        Ok(dist)
-    }
 }
 
 impl Window {
@@ -614,9 +604,14 @@ impl PhysicalOperator for WindowGroup {
         required: &RequiredProperty,
     ) -> Result<RequiredProperty> {
         let mut required = required.clone();
-        match self.required_distribution(rel_expr)? {
+        match self.partition_distribution() {
             Distribution::Any => {}
-            distribution => required.distribution = distribution,
+            dist if matches!(dist, Distribution::GlobalHash(_))
+                && rel_expr.derive_physical_prop_child(0)?.distribution == Distribution::Serial =>
+            {
+                required.distribution = Distribution::Serial;
+            }
+            dist => required.distribution = dist,
         }
         Ok(required)
     }
@@ -926,3 +921,7 @@ impl WindowPartition {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "window_sort_cascades_tests.rs"]
+mod cascades_tests;

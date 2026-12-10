@@ -198,6 +198,18 @@ SELECT COUNT(*), COUNT(DISTINCT CAST(NULL AS BIGINT)) FROM numbers(150);
 ----
 150 0
 
+# 6. Partitioned window deduplication via Cascades distributed planning.
+query II
+SELECT COUNT(*), SUM(v)
+FROM (
+    SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS rn
+    FROM t_distinct
+    WHERE k IS NOT NULL
+)
+WHERE rn = 1;
+----
+25 7125
+
 statement ok
 DROP TABLE t_distinct;
 

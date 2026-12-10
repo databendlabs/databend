@@ -209,6 +209,11 @@ JOIN rf_dim d ON f.k = d.k",
             sql: "SELECT q.k FROM (SELECT f.k, (SELECT m.j FROM rf_mid m WHERE m.k = f.k) AS sv FROM rf_fact f) q
 JOIN rf_dim d ON q.sv = d.k WHERE q.sv IS NOT NULL",
         },
+        RuntimeFilterCase {
+            name: "non_equi_range_join_keys",
+            description: "Direct and reversed range predicates on a probe-filtering join emit directional min/max runtime filters pushed to the probe scan.",
+            sql: "SELECT f.v FROM rf_fact f JOIN rf_dim d ON f.k >= d.k AND d.k < f.v WHERE d.name = 'a'",
+        },
     ];
 
     for case in &cases {

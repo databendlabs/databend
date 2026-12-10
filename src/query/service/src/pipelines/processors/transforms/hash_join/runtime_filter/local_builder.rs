@@ -34,7 +34,7 @@ use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet:
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::SerializableDomain;
 use crate::pipelines::processors::transforms::hash_join::util::hash_by_method_for_bloom;
 
-struct SingleFilterBuilder {
+pub(super) struct SingleFilterBuilder {
     id: usize,
     inlist_data_type: DataType,
     hash_method: HashMethodKind,
@@ -51,7 +51,7 @@ struct SingleFilterBuilder {
 }
 
 impl SingleFilterBuilder {
-    fn new(
+    pub(super) fn new(
         desc: &RuntimeFilterDesc,
         inlist_threshold: usize,
         bloom_threshold: usize,
@@ -87,7 +87,7 @@ impl SingleFilterBuilder {
         })
     }
 
-    fn add_column(&mut self, column: &Column, total_rows: usize) -> Result<()> {
+    pub(super) fn add_column(&mut self, column: &Column, total_rows: usize) -> Result<()> {
         let new_total = total_rows + column.len();
         self.add_min_max(column, new_total);
         self.add_inlist(column, new_total);
@@ -144,7 +144,7 @@ impl SingleFilterBuilder {
         Ok(())
     }
 
-    fn finish(mut self, func_ctx: &FunctionContext) -> Result<RuntimeFilterPacket> {
+    pub(super) fn finish(mut self, func_ctx: &FunctionContext) -> Result<RuntimeFilterPacket> {
         let min_max_all_null = !self.min_max_overflowed && self.min_max_domain.is_none();
         let min_max = self.min_max_domain.take().map(|domain| {
             let (min, max) = domain.to_minmax();
@@ -332,53 +332,6 @@ mod tests {
         assert_eq!(inlist.data_type(), DataType::String);
         assert_eq!(inlist.len(), 2);
         assert!(!packet.min_max_all_null);
-        Ok(())
-    }
-
-    #[test]
-    fn test_min_max_runtime_filter_ignores_null_slots_and_tracks_all_null() -> Result<()> {
-        use databend_common_expression::types::Int64Type;
-        use databend_common_expression::types::NumberDataType;
-        use databend_common_expression::types::NumberScalar;
-
-        let desc = RuntimeFilterDesc {
-            id: 1,
-            op: databend_common_sql::plans::RuntimeFilterOp::Gte,
-            build_key_index: None,
-            single_row_build: false,
-            build_key: Expr::ColumnRef(ColumnRef {
-                span: None,
-                id: 0,
-                data_type: DataType::Nullable(Box::new(DataType::Number(NumberDataType::Int64))),
-                display_name: "k".to_string(),
-            }),
-            probe_targets: vec![],
-            build_table_rows: None,
-            probe_table_rows: None,
-            enable_bloom_runtime_filter: false,
-            enable_inlist_runtime_filter: false,
-            enable_min_max_runtime_filter: true,
-        };
-
-        // Mixed NULL and positive values: NULL backing slot (0) must not pull min down to 0.
-        let mut mixed = SingleFilterBuilder::new(&desc, 0, 0, 10)?;
-        mixed.add_column(&Int64Type::from_opt_data(vec![None, Some(50), Some(80)]), 0)?;
-        let packet = mixed.finish(&FunctionContext::default())?;
-        assert!(!packet.min_max_all_null);
-        assert_eq!(
-            packet.min_max,
-            Some(SerializableDomain {
-                min: databend_common_expression::Scalar::Number(NumberScalar::Int64(50)),
-                max: databend_common_expression::Scalar::Number(NumberScalar::Int64(80)),
-            })
-        );
-
-        // All-NULL batch marks `min_max_all_null` instead of returning a full domain.
-        let mut all_null = SingleFilterBuilder::new(&desc, 0, 0, 10)?;
-        all_null.add_column(&Int64Type::from_opt_data(vec![None, None]), 0)?;
-        let packet = all_null.finish(&FunctionContext::default())?;
-        assert!(packet.min_max.is_none());
-        assert!(packet.min_max_all_null);
         Ok(())
     }
 }

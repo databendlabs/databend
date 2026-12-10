@@ -15,11 +15,10 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
-
 use databend_common_expression::type_check::common_super_type;
-use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
+use crate::MetadataRef;
 use crate::binder::JoinPredicate;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
@@ -38,6 +37,7 @@ use crate::plans::RuntimeFilterOp;
 use crate::plans::ScalarExpr;
 use crate::plans::ScanRuntimeFilter;
 use crate::plans::as_runtime_filter_predicate;
+use crate::plans::is_min_max_runtime_filter_type;
 use crate::plans::runtime_filter_predicate;
 
 /// Filter push-down rules that move runtime filter predicates towards scans.
@@ -87,8 +87,9 @@ impl RuntimeFilterOptimizer {
                 rules.push(rule);
             }
         }
+        let metadata = self.opt_ctx.get_metadata();
         RuntimeFilterPlanner {
-            opt_ctx: &self.opt_ctx,
+            metadata: &metadata,
             rules,
         }
         .optimize_expr(s_expr)
@@ -96,7 +97,7 @@ impl RuntimeFilterOptimizer {
 }
 
 struct RuntimeFilterPlanner<'a> {
-    opt_ctx: &'a OptimizerContext,
+    metadata: &'a MetadataRef,
     rules: Vec<RulePtr>,
 }
 
@@ -131,11 +132,7 @@ impl RuntimeFilterPlanner<'_> {
             if probe_key.used_columns().len() != 1 || probe_key.depends_on_other_rows() {
                 continue;
             }
-            let id = self
-                .opt_ctx
-                .get_metadata()
-                .write()
-                .next_join_runtime_filter_key();
+            let id = self.metadata.write().next_join_runtime_filter_key();
             join.runtime_filters.push(JoinRuntimeFilter {
                 id,
                 op: RuntimeFilterOp::Eq,
@@ -171,14 +168,10 @@ impl RuntimeFilterPlanner<'_> {
                 ) else {
                     continue;
                 };
-                if !is_range_runtime_filter_type(&common_ty.remove_nullable()) {
+                if !is_min_max_runtime_filter_type(&common_ty.remove_nullable()) {
                     continue;
                 }
-                let id = self
-                    .opt_ctx
-                    .get_metadata()
-                    .write()
-                    .next_join_runtime_filter_key();
+                let id = self.metadata.write().next_join_runtime_filter_key();
                 join.runtime_filters.push(JoinRuntimeFilter {
                     id,
                     op,
@@ -307,16 +300,6 @@ fn supported_range_join_type(join_type: &JoinType) -> bool {
     )
 }
 
-fn is_range_runtime_filter_type(data_type: &DataType) -> bool {
-    data_type.is_number()
-        || data_type.is_date()
-        || data_type.is_string()
-        || matches!(
-            data_type,
-            DataType::Timestamp | DataType::TimestampNtz | DataType::Decimal(_)
-        )
-}
-
 fn extract_range_condition<'a>(
     expr: &'a ScalarExpr,
     probe_prop: &RelationalProperty,
@@ -366,3 +349,7 @@ impl Optimizer for RuntimeFilterOptimizer {
         self.optimize_sync(s_expr)
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_filter_range_tests.rs"]
+mod range_tests;
