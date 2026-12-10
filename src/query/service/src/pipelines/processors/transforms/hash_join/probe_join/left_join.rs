@@ -209,11 +209,10 @@ impl HashJoinProbeState {
         let build_indexes = &mut mutable_indexes.build_indexes;
         let build_indexes_ptr = build_indexes.as_mut_ptr();
         let pointers = probe_state.hashes.as_mut_slice();
-        // The row_state is used to record whether a row in probe input is matched.
+        // The row_state[i] is set to 1 once a matched row of probe row i passes other conditions.
         // Safe to unwrap.
         let row_state = probe_state.row_state.as_mut().unwrap();
-        // The row_state_indexes[idx] = i records the row_state[i] has been increased 1 by the idx,
-        // if idx is filtered by other conditions, we will set row_state[idx] = row_state[idx] - 1.
+        // The row_state_indexes[idx] = i records that the matched row idx comes from probe row i.
         // Safe to unwrap.
         let row_state_indexes = probe_state.row_state_indexes.as_mut().unwrap();
 
@@ -246,7 +245,6 @@ impl HashJoinProbeState {
                     }
 
                     unsafe {
-                        *row_state.get_unchecked_mut(key_idx as usize) += match_count;
                         for _ in 0..match_count {
                             *row_state_indexes.get_unchecked_mut(matched_idx) = key_idx as usize;
                             *probe_indexes.get_unchecked_mut(matched_idx) = key_idx;
@@ -286,7 +284,6 @@ impl HashJoinProbeState {
                     }
 
                     unsafe {
-                        *row_state.get_unchecked_mut(key_idx) += match_count;
                         for _ in 0..match_count {
                             *row_state_indexes.get_unchecked_mut(matched_idx) = key_idx;
                             *probe_indexes.get_unchecked_mut(matched_idx) = key_idx as u32;
@@ -486,6 +483,9 @@ impl HashJoinProbeState {
 
         if all_true {
             result_blocks.push(result_block);
+            for idx in 0..matched_idx {
+                unsafe { *row_state.get_unchecked_mut(*row_state_indexes.get_unchecked(idx)) = 1 };
+            }
             if self.hash_join_state.hash_join_desc.join_type == JoinType::Full {
                 for row_ptr in build_indexes[0..matched_idx].iter() {
                     unsafe {
@@ -496,51 +496,27 @@ impl HashJoinProbeState {
                 }
             }
             self.merge_into_check_and_set_matched(build_indexes, matched_idx, Some(selection))?;
-        } else if all_false {
-            for idx in 0..matched_idx {
-                unsafe {
-                    *row_state.get_unchecked_mut(*row_state_indexes.get_unchecked(idx)) -= 1;
-                };
-            }
-        } else {
+        } else if !all_false {
             result_blocks.push(result_block);
-            let mut count = 0;
+            // The selection is not sorted when other conditions contain OR, so each
+            // selected row is marked on its own.
+            for idx in selection {
+                unsafe {
+                    let probe_row = *row_state_indexes.get_unchecked(*idx as usize);
+                    *row_state.get_unchecked_mut(probe_row) = 1;
+                }
+            }
             if self.hash_join_state.hash_join_desc.join_type == JoinType::Full {
                 for idx in selection {
                     unsafe {
-                        while count < *idx {
-                            *row_state.get_unchecked_mut(
-                                *row_state_indexes.get_unchecked(count as usize),
-                            ) -= 1;
-                            count += 1;
-                        }
                         let row_ptr = build_indexes.get_unchecked(*idx as usize);
                         *outer_scan_map
                             .get_unchecked_mut(row_ptr.chunk_index as usize)
                             .get_unchecked_mut(row_ptr.row_index as usize) = true;
-                        count += 1;
                     }
                 }
             } else {
                 self.merge_into_check_and_set_matched(build_indexes, matched_idx, Some(selection))?;
-                for idx in selection {
-                    while count < *idx {
-                        unsafe {
-                            *row_state.get_unchecked_mut(
-                                *row_state_indexes.get_unchecked(count as usize),
-                            ) -= 1
-                        };
-                        count += 1;
-                    }
-                    count += 1;
-                }
-            }
-            while (count as usize) < matched_idx {
-                unsafe {
-                    *row_state
-                        .get_unchecked_mut(*row_state_indexes.get_unchecked(count as usize)) -= 1
-                };
-                count += 1;
             }
         }
 

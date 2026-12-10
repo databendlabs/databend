@@ -403,3 +403,53 @@ ORDER BY l.id;
 ----
 1
 2
+
+# An OR in the non-equi part of ON makes the filter select rows out of order:
+# k=1 and k=4 pass the first branch, k=2 the second, and k=3 neither.
+# Only k=3 may be padded with NULLs.
+statement ok
+set disable_join_reorder = 1;
+
+statement ok
+set max_threads = 1;
+
+statement ok
+CREATE OR REPLACE TABLE or_pred_l (k INT, a INT, b INT);
+
+statement ok
+CREATE OR REPLACE TABLE or_pred_r (k INT, a INT, b INT);
+
+statement ok
+INSERT INTO or_pred_l VALUES (1, 1, 0), (2, 0, 2), (3, 0, 0), (4, 4, 0);
+
+statement ok
+INSERT INTO or_pred_r VALUES (1, 1, 9), (2, 9, 2), (3, 9, 9), (4, 4, 9);
+
+query II
+SELECT l.k, r.k
+FROM or_pred_l l
+LEFT JOIN or_pred_r r ON l.k = r.k AND (l.a = r.a OR l.b = r.b)
+ORDER BY l.k;
+----
+1 1
+2 2
+3 NULL
+4 4
+
+query II
+SELECT l.k, r.k
+FROM or_pred_l l
+FULL JOIN or_pred_r r ON l.k = r.k AND (l.a = r.a OR l.b = r.b)
+ORDER BY l.k NULLS LAST, r.k;
+----
+1 1
+2 2
+3 NULL
+4 4
+NULL 3
+
+statement ok
+DROP TABLE or_pred_l;
+
+statement ok
+DROP TABLE or_pred_r;
