@@ -932,5 +932,220 @@ select val['a'], w from t_prewhere_source where x = 1 and y > 0 order by y
 statement ok
 drop table t_prewhere_source
 
+# Legacy blocks written while enable_virtual_column = false have no persisted
+# virtual_path_statistics. Enabling virtual columns and running REFRESH VIRTUAL
+# COLUMN must sample/build segment layouts in one pass, return exact refreshed
+# block counts, preserve zero-copy nested arrays/empty objects/explicit JSON
+# nulls, and support idempotent re-runs, LIMIT, and OVERWRITE.
+statement ok
+create or replace table t_refresh_legacy_and_nested(id int, data variant) storage_format = 'parquet' enable_virtual_column = false
+
+statement ok
+insert into t_refresh_legacy_and_nested values
+  (1, '{"item":{"id":101,"title":"phone","variations":[{"sku":"s1","qty":3},{"sku":"s2","qty":0}],"empty_meta":{},"nullable_tag":null,"mixed":10}}'),
+  (2, '{"item":{"id":102,"title":"laptop","variations":[{"sku":"s3","qty":7}],"empty_meta":{},"nullable_tag":"vip","mixed":"twenty"}}')
+
+statement ok
+insert into t_refresh_legacy_and_nested values
+  (3, '{"item":{"id":103,"title":"tablet","variations":[]," tail_only":"rare_1"}}'),
+  (4, '{"item":{"id":104,"title":"watch","variations":[{"sku":"s4","qty":1}],"mixed":40.5}}')
+
+statement ok
+alter table t_refresh_legacy_and_nested set options(enable_virtual_column = true)
+
+# LIMIT 1 refreshes only the first 1-block segment and returns 1.
+query I
+refresh virtual column for t_refresh_legacy_and_nested limit 1
+----
+1
+
+# A subsequent refresh without OVERWRITE refreshes only the remaining 1-block segment.
+query I
+refresh virtual column for t_refresh_legacy_and_nested
+----
+1
+
+# All blocks now have sidecars: another refresh without OVERWRITE does 0 work.
+query I
+refresh virtual column for t_refresh_legacy_and_nested
+----
+0
+
+# OVERWRITE rebuilds all 2 blocks across both segments.
+query I
+refresh virtual column for t_refresh_legacy_and_nested overwrite
+----
+2
+
+query IITTTTT
+select
+  id,
+  data['item']['id']::int,
+  data['item']['title']::string,
+  data['item']['variations'][0]['sku']::string,
+  data['item']['empty_meta'],
+  data['item']['nullable_tag'],
+  data['item']['mixed']
+from t_refresh_legacy_and_nested
+order by id
+----
+1 101 phone s1 {} null 10
+2 102 laptop s3 {} "vip" "twenty"
+3 103 tablet NULL NULL NULL NULL
+4 104 watch s4 NULL NULL 40.5
+
+# Whole-object reconstruction must remain lossless alongside virtual-column pruning.
+query IT
+select id, data['item'] from t_refresh_legacy_and_nested where data['item']['id']::int >= 103 order by id
+----
+3 {" tail_only":"rare_1","id":103,"title":"tablet","variations":[]}
+4 {"id":104,"mixed":40.5,"title":"watch","variations":[{"qty":1,"sku":"s4"}]}
+
+# After TRUNCATE TABLE, unfiltered refresh returns 0 while stale block_location /
+# segment_location selections raise "not found".
+statement ok
+truncate table t_refresh_legacy_and_nested
+
+query I
+refresh virtual column for t_refresh_legacy_and_nested
+----
+0
+
+statement error block_location '1/0/_b/stale_missing_block.parquet' not found
+refresh virtual column for t_refresh_legacy_and_nested where block_location = '1/0/_b/stale_missing_block.parquet'
+
+statement error segment_location '1/0/_sg/stale_missing_segment.json' not found
+refresh virtual column for t_refresh_legacy_and_nested where segment_location = '1/0/_sg/stale_missing_segment.json'
+
+statement ok
+drop table t_refresh_legacy_and_nested
+
+# A newly created snapshotless table without VARIANT fields returns 0 on an
+# unfiltered refresh, raises "not found" on explicit selections, and rejects
+# refresh once a non-variant snapshot exists.
+statement ok
+create or replace table t_no_variant_empty(id int) enable_virtual_column = true
+
+query I
+refresh virtual column for t_no_variant_empty
+----
+0
+
+statement error block_location '1/0/_b/missing.parquet' not found
+refresh virtual column for t_no_variant_empty where block_location = '1/0/_b/missing.parquet'
+
+statement ok
+insert into t_no_variant_empty values (1)
+
+statement error don't have variant type fields
+refresh virtual column for t_no_variant_empty
+
+statement ok
+drop table t_no_variant_empty
+
+# A pathless segment larger than the 8-block equidistant sample (10 blocks of root
+# arrays / empty objects) must not consume LIMIT 1 or starve subsequent eligible
+# segments, and a >8-block segment whose only object path falls outside the 8-block
+# equidistant sample must still materialize its sidecar.
+statement ok
+create or replace table t_limit_pathless_skip(id int, data variant) row_per_block = 1 storage_format = 'parquet' enable_virtual_column = false
+
+statement ok
+insert into t_limit_pathless_skip values
+  (0, '[1, 2, 3]'),
+  (1, '[1, 2, 3]'),
+  (2, '[1, 2, 3]'),
+  (3, '[1, 2, 3]'),
+  (4, '[1, 2, 3]'),
+  (5, '{}'),
+  (6, '[1, 2, 3]'),
+  (7, '[1, 2, 3]'),
+  (8, '[1, 2, 3]'),
+  (9, '[1, 2, 3]')
+
+statement ok
+insert into t_limit_pathless_skip values (10, '{"eligible": 42}')
+
+query II
+select block_count, row_count from fuse_segment('test_virtual_column', 't_limit_pathless_skip') order by block_count desc
+----
+10 10
+1 1
+
+statement ok
+alter table t_limit_pathless_skip set options(enable_virtual_column = true)
+
+query I
+refresh virtual column for t_limit_pathless_skip limit 1
+----
+1
+
+query I
+select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_limit_pathless_skip') where virtual_column_metas is not null
+----
+1
+
+query I
+refresh virtual column for t_limit_pathless_skip limit 1
+----
+0
+
+query II
+select id, data['eligible']::int from t_limit_pathless_skip where id = 10
+----
+10 42
+
+statement ok
+drop table t_limit_pathless_skip
+
+statement ok
+create or replace table t_unsampled_tail_path(id int, data variant) row_per_block = 1 storage_format = 'parquet' enable_virtual_column = false
+
+# 10 blocks in 1 segment: equidistant 8-block sample checks indices [0,1,2,3,5,6,7,8],
+# so block 9 (`id = 9`) falls outside the sample.
+statement ok
+insert into t_unsampled_tail_path values
+  (0, '[1, 2, 3]'),
+  (1, '[1, 2, 3]'),
+  (2, '[1, 2, 3]'),
+  (3, '[1, 2, 3]'),
+  (4, '[1, 2, 3]'),
+  (5, '[1, 2, 3]'),
+  (6, '[1, 2, 3]'),
+  (7, '[1, 2, 3]'),
+  (8, '[1, 2, 3]'),
+  (9, '{"rare_tail": 99}')
+
+query II
+select block_count, row_count from fuse_segment('test_virtual_column', 't_unsampled_tail_path')
+----
+10 10
+
+statement ok
+alter table t_unsampled_tail_path set options(enable_virtual_column = true)
+
+query I
+refresh virtual column for t_unsampled_tail_path
+----
+10
+
+query TTTTT
+show virtual columns from t_unsampled_tail_path
+----
+test_virtual_column t_unsampled_tail_path data rare_tail UInt64
+
+query I
+select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_unsampled_tail_path') where virtual_column_metas is not null
+----
+1
+
+query II
+select id, data['rare_tail']::int from t_unsampled_tail_path where data['rare_tail']::int = 99
+----
+9 99
+
+statement ok
+drop table t_unsampled_tail_path
+
 statement ok
 DROP DATABASE test_virtual_column
