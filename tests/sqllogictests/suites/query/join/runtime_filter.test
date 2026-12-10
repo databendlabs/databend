@@ -152,6 +152,60 @@ drop table rf_expr_probe_t2;
 statement ok
 drop table rf_expr_probe_t3;
 
+# Composite nullable-key runtime filter with multi-block wide payload and static prewhere
+statement ok
+create table rf_comp_probe (
+    k1 int null,
+    k2 varchar null,
+    tag int,
+    payload varchar
+);
+
+statement ok
+insert into rf_comp_probe values
+    (10, 'S2', 1, 'miss_pair_0'),
+    (20, 'S1', 1, 'miss_pair_1'),
+    (null, 'S1', 1, 'null_k1'),
+    (10, null, 1, 'null_k2');
+
+statement ok
+insert into rf_comp_probe values
+    (20, 'S2', 1, 'hit_20_s2'),
+    (20, 'S2', 0, 'filtered_by_tag'),
+    (10, 'S1', 1, 'hit_10_s1'),
+    (30, 'S3', 1, 'miss_30');
+
+statement ok
+create table rf_comp_build (k1 int null, k2 varchar null);
+
+statement ok
+insert into rf_comp_build values (10, 'S1'), (20, 'S2'), (null, 'S1');
+
+query ITT rowsort
+select p.k1, p.k2, p.payload
+from rf_comp_probe p
+join rf_comp_build b on p.k1 = b.k1 and p.k2 = b.k2
+where p.tag > 0;
+----
+10 S1 hit_10_s1
+20 S2 hit_20_s2
+
+query TT rowsort
+select coalesce(cast(p.k1 as varchar), 'NULL'), p.payload
+from rf_comp_probe p
+join rf_comp_build b on p.k1 is not distinct from b.k1 and p.k2 = b.k2
+where p.tag > 0;
+----
+10 hit_10_s1
+20 hit_20_s2
+NULL null_k1
+
+statement ok
+drop table rf_comp_probe;
+
+statement ok
+drop table rf_comp_build;
+
 statement ok
 unset enable_join_runtime_filter;
 

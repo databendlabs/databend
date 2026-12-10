@@ -69,6 +69,23 @@ pub fn register(registry: &mut FunctionRegistry) {
         );
     });
 
+    for name in [
+        "to_string",
+        "try_to_string",
+        "convert_from",
+        "try_convert_from",
+        "to_binary",
+        "try_to_binary",
+        "convert_to",
+        "try_convert_to",
+    ] {
+        registry
+            .properties
+            .entry(name.to_string())
+            .or_default()
+            .scalar_args_from = Some(1);
+    }
+
     registry.register_passthrough_nullable_2_arg::<BinaryType, StringType, StringType, _, _>(
         "to_string",
         |_, _, _| FunctionDomain::MayThrow,

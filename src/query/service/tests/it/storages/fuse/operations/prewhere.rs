@@ -53,6 +53,7 @@ use databend_common_storages_fuse::io::serialize_block;
 use databend_common_storages_fuse::operations::BlockScanStats;
 use databend_common_storages_fuse::operations::ReadState;
 use databend_common_storages_fuse::operations::ReadStateOutput;
+use databend_common_storages_fuse::operations::RuntimeFilterPredicateRef;
 use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextRuntimeFilter;
 use databend_query::test_kits::TestFixture;
@@ -91,13 +92,15 @@ async fn test_low_yield_bloom_skips_second_probe_block() -> Result<()> {
     let mut state = ReadState::create(ctx, scan_id, None, false, block_reader)?;
     state.runtime_filters.truncate(1);
     let filter = &mut state.runtime_filters[0];
-    filter.probe_expr = Expr::ColumnRef(ColumnRef {
-        span: None,
-        id: 0,
-        data_type: DataType::Number(NumberDataType::Int32),
-        display_name: "probe".into(),
-    });
-    filter.filter = Arc::new(create_bloom_filter(Int32Type::from_data(vec![1])));
+    filter.kind = RuntimeFilterPredicateRef::Bloom {
+        probe_expr: Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: DataType::Number(NumberDataType::Int32),
+            display_name: "probe".into(),
+        }),
+        filter: Arc::new(create_bloom_filter(Int32Type::from_data(vec![1]))),
+    };
     let stats = filter.stats.clone();
 
     // Just two distinct values in one repeated primitive column, no large
@@ -129,13 +132,15 @@ async fn test_adaptive_bloom_keeps_current_bitmap_and_other_filter() -> Result<(
     let _ = _fixture;
     let mut state = ReadState::create(ctx, scan_id, None, false, block_reader)?;
     for (filter, value) in state.runtime_filters.iter_mut().zip([1, 2]) {
-        filter.probe_expr = Expr::ColumnRef(ColumnRef {
-            span: None,
-            id: 0,
-            data_type: DataType::Number(NumberDataType::Int32),
-            display_name: "probe".into(),
-        });
-        filter.filter = Arc::new(create_bloom_filter(Int32Type::from_data(vec![value])));
+        filter.kind = RuntimeFilterPredicateRef::Bloom {
+            probe_expr: Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                data_type: DataType::Number(NumberDataType::Int32),
+                display_name: "probe".into(),
+            }),
+            filter: Arc::new(create_bloom_filter(Int32Type::from_data(vec![value]))),
+        };
         filter.sample_rows = 100;
     }
     let low = state.runtime_filters[0].stats.clone();
@@ -490,6 +495,7 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
                 bloom: Some(RuntimeFilterBloom {
                     filter: Arc::new(bloom_y_plus_ten),
                 }),
+                exact: None,
                 inlist: None,
                 inlist_value_count: 0,
                 min_max: None,
@@ -504,6 +510,7 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
                 bloom: Some(RuntimeFilterBloom {
                     filter: Arc::new(bloom_d),
                 }),
+                exact: None,
                 inlist: None,
                 inlist_value_count: 0,
                 min_max: None,
@@ -543,4 +550,146 @@ fn extract_column_chunks(
     }
 
     Ok(chunks)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_state_composite_exact_and_single_column_bloom_fallback() -> Result<()> {
+    use databend_common_catalog::runtime_filter_info::ExactKeyFilter;
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterExact;
+    use databend_common_expression::ScalarRef;
+    use databend_common_expression::types::Bitmap;
+
+    struct PairExact;
+    impl ExactKeyFilter for PairExact {
+        fn filter_columns(&self, c: &[Column], n: usize) -> Result<Bitmap> {
+            Ok((0..n)
+                .map(|i| {
+                    matches!(
+                        (c[0].index(i), c[1].index(i)),
+                        (
+                            Some(ScalarRef::Number(NumberScalar::Int32(20))),
+                            Some(ScalarRef::Number(NumberScalar::Int32(200)))
+                        )
+                    )
+                })
+                .collect())
+        }
+    }
+
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let i32_t = TableDataType::Number(NumberDataType::Int32);
+    let schema: TableSchemaRef = Arc::new(TableSchema::new(vec![
+        TableField::new("k1", i32_t.clone()),
+        TableField::new("k2", i32_t.clone()),
+        TableField::new("v", i32_t),
+    ]));
+    let blk = DataBlock::new_from_columns(vec![
+        Int32Type::from_data(vec![10, 20, 20]),
+        Int32Type::from_data(vec![100, 100, 200]),
+        Int32Type::from_data(vec![1, 2, 3]),
+    ]);
+    let ws = WriteSettings::default();
+    let (metas, buf) = serialize_block(&ws, &schema, blk)?;
+    let bytes = buf.to_bytes();
+    let chunks = extract_column_chunks(&bytes, &metas)?;
+    let part = FuseBlockPartInfo {
+        location: "composite_rf.parquet".into(),
+        bloom_filter_index_location: None,
+        bloom_filter_index_size: 0,
+        create_on: None,
+        nums_rows: 3,
+        columns_meta: metas,
+        columns_stat: None,
+        compression: ws.table_compression.into(),
+        sort_min_max: None,
+        block_meta_index: None,
+        column_groups: vec![],
+    };
+    let cref = |n: &str| {
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: n.into(),
+            data_type: DataType::Number(NumberDataType::Int32),
+            display_name: n.into(),
+        })
+    };
+    let (k1, k2) = (cref("k1"), cref("k2"));
+    let bloom_k1 = create_bloom_filter(Int32Type::from_data(vec![20]));
+    let bloom_k2 = create_bloom_filter(Int32Type::from_data(vec![200]));
+
+    let stats_k1 = Arc::new(RuntimeFilterStats::default());
+    let stats_k2 = Arc::new(RuntimeFilterStats::default());
+    let rf_k1 = RuntimeFilterEntry {
+        id: 10,
+        probe_expr: k1.clone(),
+        bloom: Some(RuntimeFilterBloom {
+            filter: Arc::new(bloom_k1),
+        }),
+        exact: Some(RuntimeFilterExact {
+            probe_exprs: vec![k1, k2.clone()],
+            covered_filter_ids: vec![10, 11],
+            filter: Arc::new(PairExact),
+        }),
+        inlist: None,
+        inlist_value_count: 0,
+        min_max: None,
+        stats: stats_k1.clone(),
+        build_rows: 1,
+        build_table_rows: None,
+        enabled: true,
+    };
+    let rf_k2 = RuntimeFilterEntry {
+        id: 11,
+        probe_expr: k2,
+        bloom: Some(RuntimeFilterBloom {
+            filter: Arc::new(bloom_k2),
+        }),
+        exact: None,
+        inlist: None,
+        inlist_value_count: 0,
+        min_max: None,
+        stats: stats_k2.clone(),
+        build_rows: 1,
+        build_table_rows: None,
+        enabled: true,
+    };
+    ctx.set_runtime_filter(HashMap::from([(202, RuntimeFilterInfo {
+        filters: vec![rf_k1, rf_k2],
+    })]));
+
+    let op = opendal::Operator::new(opendal::services::Memory::default())?.finish();
+    // 1) All columns read -> composite Exact runs (leaves only row 2: (20, 200, 3))
+    //    and covered k2 Bloom is suppressed (`stats_k2.bloom_rows_checked == 0`).
+    let full_rdr = BlockReader::create(
+        ctx.clone(),
+        Default::default(),
+        op.clone(),
+        schema.clone(),
+        Projection::Columns(vec![0, 1, 2]),
+        CachePolicy::BYPASS,
+    )?;
+    let mut full_state = ReadState::create(ctx.clone(), 202, None, false, full_rdr)?;
+    let res_full = full_state.deserialize_and_filter(chunks.clone(), &part, false, None, false)?;
+    assert_eq!(res_full.block.num_rows(), 1);
+    assert_eq!(stats_k2.snapshot().bloom_rows_checked, 0);
+
+    // 2) `create_all_true` reading only `[k1, v]` (k2 not in read columns) -> composite Exact
+    //    cannot run at preread time and falls back to k1's single-column Bloom (keeps 2 rows with k1=20).
+    let partial_rdr = BlockReader::create(
+        ctx.clone(),
+        Default::default(),
+        op,
+        schema,
+        Projection::Columns(vec![0, 2]),
+        CachePolicy::BYPASS,
+    )?;
+    let mut partial_state = ReadState::create_all_true(ctx, 202, partial_rdr)?;
+    let only_k1_v: HashMap<_, _> = chunks
+        .into_iter()
+        .filter(|(cid, _)| *cid == 0 || *cid == 2)
+        .collect();
+    let res_partial = partial_state.deserialize_and_filter(only_k1_v, &part, false, None, false)?;
+    assert_eq!(res_partial.block.num_rows(), 2);
+    Ok(())
 }

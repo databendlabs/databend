@@ -476,7 +476,7 @@ target_table: default.default.target
             ├── limit: NONE
             └── runtime filters: [#0: target.k (#2)]
 
-mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=false, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 === insert_only_merge ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -540,8 +540,7 @@ target_table: default.default.target
     ├── build keys: [target.k (#2)]
     ├── probe keys: [source.k (#0)]
     ├── other filters: []
-    ├── Exchange(Hash)
-    │   ├── Exchange(Hash): keys: [target.k (#2)]
+    ├── Exchange(Broadcast)
     │   └── Scan
     │       ├── table: default.target (#1)
     │       ├── filters: []
@@ -549,13 +548,11 @@ target_table: default.default.target
     │       └── limit: NONE
     └── Exchange(Hash)
         ├── Exchange(Hash): keys: [source.k (#0)]
-        └── Exchange(Hash)
-            ├── Exchange(Hash): keys: [source.k (#0)]
-            └── Scan
-                ├── table: default.source (#0)
-                ├── filters: []
-                ├── order by: []
-                └── limit: NONE
+        └── Scan
+            ├── table: default.source (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
 
 mutation_state: strategy=NotMatchedOnly, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 

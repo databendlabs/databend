@@ -45,10 +45,10 @@ use super::binary::BinaryColumnIter;
 use super::column_type_error;
 use super::date::date_to_string;
 use super::domain_type_error;
+use super::jsonb_codec::check_raw_depth;
+use super::jsonb_codec::enter_depth;
 use super::jsonb_writer::JsonbBufWriter;
 use super::jsonb_writer::ObjectTemplate;
-use super::jsonb_writer::check_raw_depth;
-use super::jsonb_writer::enter_depth;
 use super::map::KvPair;
 use super::number::NumberScalar;
 use super::scalar_type_error;
@@ -62,7 +62,7 @@ use crate::values::ScalarRef;
 use crate::with_vector_number_type;
 
 /// JSONB bytes representation of `null`.
-pub const JSONB_NULL: &[u8] = &super::jsonb_writer::JSONB_NULL_BYTES;
+pub const JSONB_NULL: &[u8] = &super::jsonb_codec::JSONB_NULL_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantType;
@@ -621,9 +621,9 @@ impl NestedVariantLayout {
 }
 
 /// Writes JSONB values of a column straight into one buffer using [`JsonbBufWriter`].
-struct NestedVariantWriter<'a> {
+pub struct NestedVariantWriter<'a> {
     tz: &'a Tz,
-    writer: JsonbBufWriter,
+    pub writer: JsonbBufWriter,
     // Reused scratch buffer for rare fallback leaf types (e.g., Geometry/Bitmap/Encoded).
     scratch: Vec<u8>,
     // Reused stack buffers for sorting/deduplicating MAP keys without per-row allocations.
@@ -633,7 +633,7 @@ struct NestedVariantWriter<'a> {
 }
 
 impl<'a> NestedVariantWriter<'a> {
-    fn with_capacity(tz: &'a Tz, cap: usize) -> Self {
+    pub fn with_capacity(tz: &'a Tz, cap: usize) -> Self {
         Self {
             tz,
             writer: JsonbBufWriter::with_capacity(cap),
@@ -641,6 +641,21 @@ impl<'a> NestedVariantWriter<'a> {
             map_indices: Vec::new(),
             map_key_buf: Vec::new(),
             map_key_spans: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn write_dynamic_member(&mut self, col: &Column, row: usize) -> Option<u32> {
+        if row >= col.len() {
+            return None;
+        }
+        match col {
+            Column::Variant(c) => self
+                .writer
+                .append_raw_member(unsafe { c.index_unchecked(row) }),
+            _ => self
+                .write_member(&NestedVariantLayout::Dynamic, col, row, 0)
+                .ok(),
         }
     }
 
@@ -2069,5 +2084,22 @@ mod tests {
             ],
         };
         assert_matches_scalar_path(&large_struct, Some(&ty));
+
+        // Out-of-bounds row on public `write_dynamic_member` must return `None` without mutating
+        // the writer or invoking unchecked variant indexing.
+        let mut raw = Vec::new();
+        jsonb::Value::Number(jsonb::Number::Int64(7))
+            .write_to_vec(&mut raw)
+            .unwrap();
+        let mut vb = BinaryColumnBuilder::with_capacity(1, raw.len());
+        vb.put_slice(&raw);
+        vb.commit_row();
+        let one_var = Column::Variant(vb.build());
+        let mut w = NestedVariantWriter::with_capacity(&UTC, 16);
+        assert!(w.write_dynamic_member(&one_var, 1).is_none());
+        assert!(w.write_dynamic_member(&one_var, usize::MAX).is_none());
+        assert_eq!(w.writer.len(), 0);
+        assert!(w.write_dynamic_member(&one_var, 0).is_some());
+        assert!(w.writer.len() > 0);
     }
 }

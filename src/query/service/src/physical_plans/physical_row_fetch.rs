@@ -30,6 +30,7 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline_transforms::create_dummy_item;
+use databend_common_settings::Settings;
 use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
 use databend_common_storages_fuse::operations::row_fetch_processor;
 use itertools::Itertools;
@@ -174,7 +175,10 @@ impl IPhysicalPlan for RowFetch {
         self.input.build_pipeline(builder)?;
 
         let max_threads = builder.settings.get_max_threads()? as usize;
-        let io_semaphore = builder.ctx.get_row_fetch_io_semaphore(max_threads);
+        let max_io_requests = row_fetch_io_concurrency(&builder.settings)?;
+        let semaphores = builder
+            .ctx
+            .get_row_fetch_semaphores(max_io_requests, max_threads);
         let processor = row_fetch_processor(
             builder.ctx.clone(),
             self.row_id_col_offset,
@@ -182,7 +186,7 @@ impl IPhysicalPlan for RowFetch {
             self.cols_to_fetch.clone(),
             self.need_wrap_nullable,
             self.cache_policy,
-            io_semaphore,
+            semaphores,
         )?;
 
         if !MutationSplit::check_physical_plan(&self.input) {
@@ -223,6 +227,27 @@ impl IPhysicalPlan for RowFetch {
                 .add_pipe(Pipe::create(output_len, output_len, pipe_items));
         }
 
+        Ok(())
+    }
+}
+
+pub(crate) fn row_fetch_io_concurrency(settings: &Settings) -> Result<usize> {
+    Ok((settings.get_max_storage_io_requests()? as usize).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_row_fetch_io_concurrency_uses_storage_io_requests() -> Result<()> {
+        let s = Settings::create(databend_common_meta_app::tenant::Tenant::new_literal("t"));
+        s.set_max_threads(16)?;
+        s.set_max_storage_io_requests(64)?;
+        assert_eq!(row_fetch_io_concurrency(&s)?, 64);
+        s.set_max_threads(32)?;
+        s.set_max_storage_io_requests(8)?;
+        assert_eq!(row_fetch_io_concurrency(&s)?, 8);
         Ok(())
     }
 }

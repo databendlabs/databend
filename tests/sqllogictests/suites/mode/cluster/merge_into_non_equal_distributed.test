@@ -105,7 +105,7 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.t1
     └── MutationManipulate
-        ├── matched update: [condition: None, update set a = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), a (#0), t1.a (#1))]
+        ├── matched update: [condition: None, update set a = a (#0)]
         ├── unmatched insert: [condition: None, insert into (a) values(a (#0))]
         └── HashJoin
             ├── output columns: [t1.a (#1), t1._row_id (#2), t2.a (#0)]
@@ -146,7 +146,7 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.t1
     └── MutationManipulate
-        ├── matched update: [condition: None, update set a = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), a (#0), t1.a (#1))]
+        ├── matched update: [condition: None, update set a = a (#0)]
         ├── unmatched insert: [condition: None, insert into (a) values(a (#0))]
         └── HashJoin
             ├── output columns: [t1.a (#1), t1._row_id (#2), t2.a (#0)]
@@ -247,7 +247,7 @@ CommitSink
     └── DataMutation
         ├── target table: default.default.t1
         └── MutationManipulate
-            ├── matched update: [condition: None, update set a = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(a (#0) AS Int32 NULL), t1.a (#1))]
+            ├── matched update: [condition: None, update set a = CAST(a (#0) AS Int32 NULL)]
             ├── unmatched insert: [condition: None, insert into (a) values(CAST(a (#0) AS Int32 NULL))]
             └── Exchange
                 ├── output columns: [t1.a (#1), t1._row_id (#2), stage._$1 (#0)]
