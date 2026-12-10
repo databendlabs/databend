@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use databend_common_base::runtime::spawn;
@@ -33,6 +34,10 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::CacheValue;
 use databend_storages_common_cache::InMemoryLruCache;
 use databend_storages_common_cache::Reader;
+use databend_storages_common_cache::SingleFlight;
+use databend_storages_common_cache::size::hash_map as map_heap_bytes;
+use databend_storages_common_cache::size::option as option_heap_bytes;
+use databend_storages_common_cache::size::vec as vec_heap_bytes;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockDataFile;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -58,7 +63,6 @@ use crate::io::BlockReader;
 use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
-use crate::io::cache::BlockMetas;
 
 struct AbortOnDropTasks<T> {
     inner: FuturesUnordered<JoinHandle<T>>,
@@ -113,6 +117,17 @@ impl RowsFetchMetadataImpl {
             &self.column_groups,
         )
     }
+
+    fn mem_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.location.capacity()
+            + map_heap_bytes(&self.columns_meta, |_, _| 0)
+            + vec_heap_bytes(&self.column_groups, |g| {
+                g.location.capacity()
+                    + map_heap_bytes(&g.columns_meta, |_, _| 0)
+                    + option_heap_bytes(&g.bloom, |b| b.location.0.capacity())
+            })
+    }
 }
 
 impl RowsFetchMetadata for RowsFetchMetadataImpl {
@@ -141,10 +156,9 @@ pub(super) struct ParquetRowsFetcher {
 
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
-    // Decoded block metas of the segments this fetcher has read rows of. The
-    // per-block metadata is built from them on each call: it is cheap next to
-    // reading the block, and a block is looked up once per batch.
-    fetched_segments: RowFetchSegmentCache,
+    // Operator-shared, byte-bounded cache of projected per-segment block metadata so
+    // parallel lanes decode each segment once and retain only the fetched columns.
+    fetched_segments: Arc<RowFetchSegmentCache>,
 }
 
 #[async_trait::async_trait]
@@ -159,49 +173,24 @@ impl RowsFetcher for ParquetRowsFetcher {
     async fn fetch_metadata(&self, block_id: u64) -> Result<Self::Metadata> {
         let (segment, block) = split_prefix(block_id);
         let blocks = self.load_segment_blocks(segment).await?;
-        if block as usize >= blocks.len() {
-            return Err(ErrorCode::Internal(format!(
-                "RowID is invalid, block id {block}, blocks len {} in segment {segment}",
-                blocks.len()
-            )));
-        }
-        let block_idx = block_idx_in_segment(blocks.len(), block as usize);
-        Ok(Arc::new(self.build_metadata(&blocks[block_idx])?))
+        resolve_block_metadata(segment, block, &blocks)
     }
 
     async fn fetch_metadata_batch(&self, block_ids: &[u64]) -> Result<Vec<(u64, Self::Metadata)>> {
-        let segs: Vec<u64> = block_ids
-            .iter()
-            .map(|id| split_prefix(*id).0)
-            .unique()
-            .collect();
         let owner = self.table.file_owner();
-        let loaded = load_segments_unordered(
-            segs,
+        fetch_segment_block_metas(
+            block_ids,
             self.max_io_requests,
             &self.fetched_segments,
             &self.segment_cache,
             &self.segment_reader,
             &self.io_semaphore,
+            &self.decode_semaphore,
             |seg| self.resolve_segment_location(seg),
+            |blocks| self.project_segment(blocks),
             |err| owner.missing_file_error("Segment file", err),
         )
-        .await?;
-        block_ids
-            .iter()
-            .map(|&id| {
-                let (seg, blk) = split_prefix(id);
-                let blocks = &loaded[&seg];
-                if blk as usize >= blocks.len() {
-                    return Err(ErrorCode::Internal(format!(
-                        "RowID is invalid, block id {blk}, blocks len {} in segment {seg}",
-                        blocks.len()
-                    )));
-                }
-                let idx = block_idx_in_segment(blocks.len(), blk as usize);
-                Ok((id, Arc::new(self.build_metadata(&blocks[idx])?)))
-            })
-            .collect()
+        .await
     }
 
     #[async_backtrace::framed]
@@ -289,6 +278,7 @@ impl RowsFetcher for ParquetRowsFetcher {
 }
 
 impl ParquetRowsFetcher {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         table: Arc<FuseTable>,
         projection: Projection,
@@ -298,6 +288,7 @@ impl ParquetRowsFetcher {
         in_flight_semaphore: Arc<Semaphore>,
         io_semaphore: Arc<Semaphore>,
         decode_semaphore: Arc<Semaphore>,
+        fetched_segments: Arc<RowFetchSegmentCache>,
     ) -> Self {
         let schema = table.schema();
         let operator = table.operator.clone();
@@ -317,7 +308,7 @@ impl ParquetRowsFetcher {
             io_semaphore,
             decode_semaphore,
             segment_cache,
-            fetched_segments: RowFetchSegmentCache::new(SEGMENT_CACHE_CAPACITY),
+            fetched_segments,
         }
     }
 
@@ -340,7 +331,7 @@ impl ParquetRowsFetcher {
             })
     }
 
-    async fn load_segment_blocks(&self, segment: u64) -> Result<BlockMetas> {
+    async fn load_segment_blocks(&self, segment: u64) -> Result<ProjectedSegment> {
         let location = self.resolve_segment_location(segment)?;
         let owner = self.table.file_owner();
         load_segment_blocks_cached(
@@ -348,11 +339,27 @@ impl ParquetRowsFetcher {
             &self.segment_cache,
             &self.segment_reader,
             &self.io_semaphore,
+            &self.decode_semaphore,
             segment,
             &location,
+            |blocks| self.project_segment(blocks),
             |err| owner.missing_file_error("Segment file", err),
         )
         .await
+    }
+
+    fn project_segment(&self, blocks: &[Arc<BlockMeta>]) -> Result<ProjectedSegment> {
+        let projected = blocks
+            .iter()
+            .map(|block_meta| {
+                if block_meta.row_count == 0 {
+                    Ok(Err(block_meta.location.0.clone().into_boxed_str()))
+                } else {
+                    self.build_metadata(block_meta).map(|m| Ok(Arc::new(m)))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(projected))
     }
 
     fn fetch_block(
@@ -389,7 +396,6 @@ impl ParquetRowsFetcher {
     }
 
     fn build_metadata(&self, block_meta: &BlockMeta) -> Result<RowsFetchMetadataImpl> {
-        check_block_row_count(block_meta)?;
         let part_info = FuseTable::projection_part(
             block_meta,
             &None,
@@ -468,15 +474,18 @@ impl<R: Reader> Reader for IoBudgetedReader<'_, R> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_segment_blocks_cached<R>(
     fetched_segments: &RowFetchSegmentCache,
     segment_cache: &SegmentCache,
     reader: &R,
     io_semaphore: &Semaphore,
+    decode_semaphore: &Semaphore,
     segment: u64,
     location: &Location,
+    project: impl FnOnce(&[Arc<BlockMeta>]) -> Result<ProjectedSegment>,
     map_read_err: impl Fn(ErrorCode) -> ErrorCode,
-) -> Result<BlockMetas>
+) -> Result<ProjectedSegment>
 where
     R: Reader<Key = Location, Item = Arc<CompactSegmentInfo>>,
 {
@@ -484,7 +493,7 @@ where
         .get_or_load(segment, || async {
             // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
             if let Some(blocks) = segment_cache.lookup_block_metas(&location.0) {
-                return Ok(blocks);
+                return project(&blocks);
             }
             let budgeted_reader = IoBudgetedReader {
                 inner: reader,
@@ -494,46 +503,87 @@ where
                 .get(&budgeted_reader, location.clone())
                 .await
                 .map_err(&map_read_err)?;
-            segment_cache.block_metas(&location.0, || compact_segment_info.block_metas())
+            let _decode_permit = decode_semaphore
+                .acquire()
+                .await
+                .expect("row-fetch decode semaphore never closed");
+            let blocks =
+                segment_cache.block_metas(&location.0, || compact_segment_info.block_metas())?;
+            project(&blocks)
         })
         .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn load_segments_unordered<R>(
-    segs: Vec<u64>,
+async fn fetch_segment_block_metas<R>(
+    block_ids: &[u64],
     max_io_requests: usize,
     fetched_segments: &RowFetchSegmentCache,
     segment_cache: &SegmentCache,
     reader: &R,
     io_semaphore: &Semaphore,
+    decode_semaphore: &Semaphore,
     resolve_location: impl Fn(u64) -> Result<Location>,
-    map_read_err: impl Fn(ErrorCode) -> ErrorCode + Copy,
-) -> Result<HashMap<u64, BlockMetas>>
+    project: impl Fn(&[Arc<BlockMeta>]) -> Result<ProjectedSegment>,
+    map_read_err: impl Fn(ErrorCode) -> ErrorCode,
+) -> Result<Vec<(u64, Arc<RowsFetchMetadataImpl>)>>
 where
     R: Reader<Key = Location, Item = Arc<CompactSegmentInfo>>,
 {
-    futures_util::stream::iter(segs)
-        .map(|seg| {
-            let loc_res = resolve_location(seg);
-            async move {
-                let loc = loc_res?;
-                let blocks = load_segment_blocks_cached(
-                    fetched_segments,
-                    segment_cache,
-                    reader,
-                    io_semaphore,
-                    seg,
-                    &loc,
-                    map_read_err,
-                )
-                .await?;
-                Ok::<_, ErrorCode>((seg, blocks))
-            }
+    let mut by_seg: HashMap<u64, Vec<u64>> = HashMap::new();
+    for &id in block_ids {
+        by_seg.entry(split_prefix(id).0).or_default().push(id);
+    }
+    let resolve_ref = &resolve_location;
+    let project_ref = &project;
+    let map_err_ref = &map_read_err;
+    let per_seg: Vec<Vec<_>> = futures_util::stream::iter(by_seg)
+        .map(|(seg, ids)| async move {
+            let loc = resolve_ref(seg)?;
+            let blocks = load_segment_blocks_cached(
+                fetched_segments,
+                segment_cache,
+                reader,
+                io_semaphore,
+                decode_semaphore,
+                seg,
+                &loc,
+                project_ref,
+                map_err_ref,
+            )
+            .await?;
+            ids.into_iter()
+                .map(|id| {
+                    Ok((
+                        id,
+                        resolve_block_metadata(seg, split_prefix(id).1, &blocks)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .buffer_unordered(max_io_requests)
         .try_collect()
-        .await
+        .await?;
+    Ok(per_seg.into_iter().flatten().collect())
+}
+
+fn resolve_block_metadata(
+    segment: u64,
+    block: u64,
+    blocks: &ProjectedSegment,
+) -> Result<Arc<RowsFetchMetadataImpl>> {
+    if block as usize >= blocks.len() {
+        return Err(ErrorCode::Internal(format!(
+            "RowID is invalid, block id {block}, blocks len {} in segment {segment}",
+            blocks.len()
+        )));
+    }
+    match &blocks[block_idx_in_segment(blocks.len(), block as usize)] {
+        Ok(meta) => Ok(meta.clone()),
+        Err(location) => Err(ErrorCode::Internal(format!(
+            "RowID is invalid, block {location} has no rows"
+        ))),
+    }
 }
 
 /// A block that a row id points to holds at least that row. The row size estimate of
@@ -567,16 +617,6 @@ where
     decode_fn(chunk)
 }
 
-fn check_block_row_count(block_meta: &BlockMeta) -> Result<()> {
-    if block_meta.row_count == 0 {
-        return Err(ErrorCode::Internal(format!(
-            "RowID is invalid, block {} has no rows",
-            block_meta.location.0
-        )));
-    }
-    Ok(())
-}
-
 /// Validates the row offsets against the block before taking rows.
 fn check_take_indices(block: &DataBlock, take_indices: &[u32], location: &str) -> Result<()> {
     let num_rows = block.num_rows();
@@ -588,47 +628,89 @@ fn check_take_indices(block: &DataBlock, take_indices: &[u32], location: &str) -
     }
 }
 
-/// Segments whose decoded block metas a fetcher keeps.
-const SEGMENT_CACHE_CAPACITY: usize = 256;
+/// Default and clamped byte budgets for the operator-shared projected segment metadata cache.
+const DEFAULT_SEGMENT_CACHE_BYTES: usize = 256 << 20;
+const MIN_SEGMENT_CACHE_BYTES: usize = 16 << 20;
+const MAX_SEGMENT_CACHE_BYTES: usize = 512 << 20;
 
-/// Decoded block metas of segments, by segment index in the snapshot. Decoding
-/// decompresses and deserializes the metas of every block of the segment, so rows
-/// of many blocks of one segment decode it once rather than once per block.
-struct RowFetchSegmentCache {
-    cache: InMemoryLruCache<FetchedSegment>,
+pub(super) fn segment_cache_bytes_for_memory_limit(max_memory_usage: usize) -> usize {
+    if max_memory_usage == 0 {
+        DEFAULT_SEGMENT_CACHE_BYTES
+    } else {
+        (max_memory_usage / 64).clamp(MIN_SEGMENT_CACHE_BYTES, MAX_SEGMENT_CACHE_BYTES)
+    }
 }
 
-struct FetchedSegment(BlockMetas);
+/// `Err` keeps the location of an empty (`row_count == 0`) block so lookup fails only if referenced.
+type ProjectedBlock = std::result::Result<Arc<RowsFetchMetadataImpl>, Box<str>>;
+type ProjectedSegment = Arc<Vec<ProjectedBlock>>;
+
+fn projected_segment_bytes(blocks: &ProjectedSegment) -> usize {
+    let arc_header = 2 * size_of::<usize>();
+    size_of::<Vec<ProjectedBlock>>()
+        + arc_header
+        + vec_heap_bytes(blocks, |entry| match entry {
+            Ok(meta) => arc_header + meta.mem_bytes(),
+            Err(loc) => loc.len(),
+        })
+}
+
+/// Operator-shared, byte-bounded LRU of projected segment block metadata with single-flight miss
+/// coalescing across parallel `RowFetch` lanes.
+pub(super) struct RowFetchSegmentCache {
+    cache: InMemoryLruCache<FetchedSegment>,
+    inflight: SingleFlight<ProjectedSegment>,
+}
+
+struct FetchedSegment {
+    blocks: ProjectedSegment,
+    bytes: usize,
+}
 
 impl From<FetchedSegment> for CacheValue<FetchedSegment> {
     fn from(value: FetchedSegment) -> Self {
-        CacheValue::new(value, 0)
+        let bytes = value.bytes;
+        CacheValue::new(value, bytes)
     }
 }
 
 impl RowFetchSegmentCache {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(bytes_capacity: usize) -> Self {
         Self {
-            cache: InMemoryLruCache::with_items_capacity(
+            cache: InMemoryLruCache::with_bytes_capacity(
                 String::from("RowFetchSegmentCache"),
-                capacity,
+                bytes_capacity,
             ),
+            inflight: SingleFlight::default(),
         }
     }
 
-    /// The block metas of `segment`, decoded by `load` if not cached.
-    async fn get_or_load<F, Fut>(&self, segment: u64, load: F) -> Result<BlockMetas>
+    /// Returns projected block metas of `segment`, coalescing concurrent misses.
+    async fn get_or_load<F, Fut>(&self, segment: u64, load: F) -> Result<ProjectedSegment>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<BlockMetas>>,
+        Fut: Future<Output = Result<ProjectedSegment>>,
     {
         let key = segment.to_string();
-        if let Some(blocks) = self.cache.get(&key) {
-            return Ok(blocks.0.clone());
+        if let Some(entry) = self.cache.get(&key) {
+            return Ok(entry.blocks.clone());
         }
-        let blocks = load().await?;
-        self.cache.insert(key, FetchedSegment(blocks.clone()));
-        Ok(blocks)
+        self.inflight
+            .run(&key, async {
+                if let Some(entry) = self.cache.get(&key) {
+                    return Ok(entry.blocks.clone());
+                }
+                let blocks = load().await?;
+                let bytes = projected_segment_bytes(&blocks);
+                if bytes <= self.cache.bytes_capacity() as usize {
+                    self.cache.insert(key.clone(), FetchedSegment {
+                        blocks: blocks.clone(),
+                        bytes,
+                    });
+                }
+                Ok(blocks)
+            })
+            .await
     }
 }
 
@@ -652,32 +734,125 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_segment_cache_decode_once() -> Result<()> {
+    fn sample_meta(location: &str, col_count: u32) -> Arc<RowsFetchMetadataImpl> {
+        use databend_storages_common_table_meta::meta::ColumnMeta;
+        use databend_storages_common_table_meta::meta::SingleColumnMeta;
+
+        let columns_meta = (0..col_count)
+            .map(|id| {
+                (
+                    id,
+                    ColumnMeta::Parquet(SingleColumnMeta {
+                        offset: 0,
+                        len: 16,
+                        num_values: 1,
+                    }),
+                )
+            })
+            .collect();
+        Arc::new(RowsFetchMetadataImpl {
+            row_bytes: 8,
+            location: location.to_owned(),
+            nums_rows: 1,
+            compression: Compression::Lz4,
+            columns_meta,
+            column_groups: Vec::new(),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_segment_cache_shares_coalesces_and_evicts_by_bytes() -> Result<()> {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
 
-        assert_eq!(SEGMENT_CACHE_CAPACITY, 256);
+        use tokio::sync::Barrier;
 
-        let loads = AtomicUsize::new(0);
-        let cache = RowFetchSegmentCache::new(2);
-        let get = |segment| {
-            cache.get_or_load(segment, || async {
-                loads.fetch_add(1, Ordering::Relaxed);
-                Ok(Arc::new(Vec::new()))
-            })
-        };
-        // Rows of any number of blocks of one segment load it once.
-        for _ in 0..5 {
-            get(0).await?;
+        let one: ProjectedSegment = Arc::new(vec![Ok(sample_meta("1/2/_b/0.parquet", 2))]);
+        let one_bytes = projected_segment_bytes(&one);
+        assert!(one_bytes > 0);
+        // Budget fits two projected segments, so inserting a third evicts segment 0.
+        let cache = Arc::new(RowFetchSegmentCache::new(one_bytes * 2 + 16));
+        let loads = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+
+        // Four concurrent lanes requesting the same cold segment coalesce into a single load.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let loads = loads.clone();
+            let barrier = barrier.clone();
+            let one = one.clone();
+            handles.push(spawn(async move {
+                barrier.wait().await;
+                cache
+                    .get_or_load(0, || {
+                        let loads = loads.clone();
+                        let one = one.clone();
+                        async move {
+                            loads.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok(one)
+                        }
+                    })
+                    .await
+            }));
         }
-        assert_eq!(loads.load(Ordering::Relaxed), 1);
-        // Beyond the capacity, the least recently used segment is loaded again.
-        get(1).await?;
-        get(2).await?;
-        assert_eq!(loads.load(Ordering::Relaxed), 3);
-        get(0).await?;
-        assert_eq!(loads.load(Ordering::Relaxed), 4);
+        for h in handles {
+            assert!(Arc::ptr_eq(&h.await.unwrap()?, &one));
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Filling past the byte cap evicts the LRU segment (0); oversized entries do not wipe it.
+        for seg in [1_u64, 2] {
+            let seg_data = one.clone();
+            cache
+                .get_or_load(seg, || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(seg_data) }
+                })
+                .await?;
+        }
+        let oversized: ProjectedSegment = Arc::new(vec![
+            Ok(sample_meta("1/2/_b/big0.parquet", 2)),
+            Ok(sample_meta("1/2/_b/big1.parquet", 2)),
+            Ok(sample_meta("1/2/_b/big2.parquet", 2)),
+        ]);
+        cache
+            .get_or_load(99, || async move { Ok(oversized) })
+            .await?;
+        assert!(cache.cache.contains_key("1") && cache.cache.contains_key("2"));
+        assert!(!cache.cache.contains_key("0"));
+        assert!(!cache.cache.contains_key("99"));
+
+        assert_eq!(
+            segment_cache_bytes_for_memory_limit(0),
+            DEFAULT_SEGMENT_CACHE_BYTES
+        );
+        assert_eq!(
+            segment_cache_bytes_for_memory_limit(192 << 30),
+            MAX_SEGMENT_CACHE_BYTES
+        );
+        assert_eq!(
+            segment_cache_bytes_for_memory_limit(128 << 20),
+            MIN_SEGMENT_CACHE_BYTES
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_block_metadata_defers_empty_block_error() -> Result<()> {
+        let valid = sample_meta("1/2/_b/valid.parquet", 1);
+        let segment: ProjectedSegment =
+            Arc::new(vec![Ok(valid.clone()), Err("1/2/_b/empty.parquet".into())]);
+        // `block_idx_in_segment` indexes from the tail: block 0 is index 1 (empty), block 1 is index 0.
+        assert!(Arc::ptr_eq(
+            &resolve_block_metadata(0, 1, &segment)?,
+            &valid
+        ));
+        let err = resolve_block_metadata(0, 0, &segment)
+            .err()
+            .expect("empty referenced block must fail");
+        assert!(err.message().contains("1/2/_b/empty.parquet has no rows"));
         Ok(())
     }
 
@@ -850,40 +1025,81 @@ mod tests {
         let segment_cache = FuseCaches::new(&CacheManager::new(store, None))
             .segments
             .clone();
-        let seg_bytes = SegmentInfo::new(vec![], Statistics::default()).to_bytes()?;
-        let payload = Arc::new(CompactSegmentInfo::from_reader(seg_bytes.as_slice())?);
+        use databend_common_catalog::plan::compute_row_id_prefix;
+
+        let io_cap = 4usize;
+        let decode_cap = 2usize;
+        let io_sem = Arc::new(Semaphore::new(io_cap));
+        let decode_sem = Arc::new(Semaphore::new(decode_cap));
+        let shared_cache = Arc::new(RowFetchSegmentCache::new(DEFAULT_SEGMENT_CACHE_BYTES));
+        let active_decodes = Arc::new(AtomicUsize::new(0));
+        let peak_decodes = Arc::new(AtomicUsize::new(0));
+        let lanes = 8usize;
+        let segs_per_lane = 8usize;
+
+        let block = Arc::new(BlockMeta::new(
+            1,
+            8,
+            8,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            ("1/2/_b/0.parquet".to_owned(), 0),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Lz4,
+            None,
+        ));
+        let seg_bytes = SegmentInfo::new(vec![block], Statistics::default()).to_bytes()?;
         let reader = Arc::new(InstrumentedSegmentReader {
-            payload,
+            payload: Arc::new(CompactSegmentInfo::from_reader(seg_bytes.as_slice())?),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
         });
+        let block_meta = sample_meta("1/2/_b/0.parquet", 1);
 
-        let io_cap = 4usize;
-        let io_sem = Arc::new(Semaphore::new(io_cap));
-        let lanes = 8usize;
-        let segs_per_lane = 8usize;
-
-        // 8 concurrent fetcher lanes * per-lane window 16 over 64 distinct cold segments would
-        // admit up to 64 concurrent reads without the shared `IoBudgetedReader`; with it, peak
-        // concurrent reads across all lanes must stay <= `io_cap` (4).
+        // 8 concurrent fetcher lanes over 64 distinct cold segments stay within both `io_cap`
+        // and `decode_cap`.
         let mut handles = Vec::with_capacity(lanes);
         for lane in 0..lanes {
             let segment_cache = segment_cache.clone();
             let reader = reader.clone();
             let io_sem = io_sem.clone();
+            let decode_sem = decode_sem.clone();
+            let shared_cache = shared_cache.clone();
+            let active_decodes = active_decodes.clone();
+            let peak_decodes = peak_decodes.clone();
+            let block_meta = block_meta.clone();
             handles.push(spawn(async move {
-                let fetched_segments = RowFetchSegmentCache::new(SEGMENT_CACHE_CAPACITY);
                 let base = (lane * segs_per_lane) as u64;
-                let segs: Vec<u64> = (base..base + segs_per_lane as u64).collect();
-                load_segments_unordered(
-                    segs,
+                let block_ids: Vec<u64> = (base..base + segs_per_lane as u64)
+                    .map(|s| compute_row_id_prefix(s, 0))
+                    .collect();
+                fetch_segment_block_metas(
+                    &block_ids,
                     16,
-                    &fetched_segments,
+                    &shared_cache,
                     &segment_cache,
                     reader.as_ref(),
                     &io_sem,
+                    &decode_sem,
                     |s| Ok((format!("1/2/_sg/{s}.mpk"), SegmentInfo::VERSION)),
+                    |_| {
+                        let cur = active_decodes.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_decodes.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(2));
+                        active_decodes.fetch_sub(1, Ordering::SeqCst);
+                        Ok(Arc::new(vec![Ok(block_meta.clone())]))
+                    },
                     |e| e,
                 )
                 .await
@@ -902,23 +1118,27 @@ mod tests {
             peak >= 2,
             "expected concurrent multi-lane contention, got {peak}"
         );
+        assert!(peak_decodes.load(Ordering::SeqCst) <= decode_cap);
         assert_eq!(reader.total.load(Ordering::SeqCst), lanes * segs_per_lane);
         assert_eq!(io_sem.available_permits(), io_cap);
+        assert_eq!(decode_sem.available_permits(), decode_cap);
 
-        // Warm cache hits in a fresh lane must NOT acquire any `io_semaphore` permits (even when
-        // 0 permits are available) and must not invoke the storage reader.
+        // Warm cache hits in a fresh cache bypass both `io_semaphore` and the storage reader.
         let zero_io_sem = Semaphore::new(0);
-        let warm_lane_cache = RowFetchSegmentCache::new(SEGMENT_CACHE_CAPACITY);
+        let warm_lane_cache = RowFetchSegmentCache::new(DEFAULT_SEGMENT_CACHE_BYTES);
+        let warm_ids: Vec<u64> = (0..16).map(|s| compute_row_id_prefix(s, 0)).collect();
         let warm = timeout(
             Duration::from_secs(1),
-            load_segments_unordered(
-                (0..16).collect(),
+            fetch_segment_block_metas(
+                &warm_ids,
                 16,
                 &warm_lane_cache,
                 &segment_cache,
                 reader.as_ref(),
                 &zero_io_sem,
+                &decode_sem,
                 |s| Ok((format!("1/2/_sg/{s}.mpk"), SegmentInfo::VERSION)),
+                |_| Ok(Arc::new(vec![Ok(block_meta.clone())])),
                 |e| e,
             ),
         )
