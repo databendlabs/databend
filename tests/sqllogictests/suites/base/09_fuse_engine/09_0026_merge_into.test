@@ -1520,9 +1520,32 @@ SELECT id, val FROM merge_prune_target ORDER BY id, val;
 99 const
 
 statement ok
-EXPLAIN ANALYZE MERGE INTO merge_prune_target t USING merge_prune_source s
+CREATE TABLE merge_prune_target_lazy(id INT, val STRING, note STRING);
+
+statement ok
+INSERT INTO merge_prune_target_lazy VALUES (1, 'old1', 'keep1');
+
+query II
+MERGE INTO merge_prune_target_lazy t
+USING (
+    SELECT 1 AS id, 'm1' AS val, 'u1' AS unused
+    UNION ALL
+    SELECT 6 AS id, 'm6' AS val, 'u6' AS unused
+) s
 ON t.id = s.id
-WHEN MATCHED THEN UPDATE SET t.val = s.val;
+WHEN MATCHED THEN UPDATE SET t.val = concat(t.note, '_', s.val)
+WHEN NOT MATCHED THEN INSERT (id, val, note) VALUES (s.id, coalesce(t.val, s.val), 'new');
+----
+1 1
+
+query ITT
+SELECT id, val, note FROM merge_prune_target_lazy ORDER BY id;
+----
+1 keep1_m1 keep1
+6 m6 new
+
+statement ok
+DROP TABLE merge_prune_target_lazy;
 
 statement ok
 DROP TABLE merge_prune_target;

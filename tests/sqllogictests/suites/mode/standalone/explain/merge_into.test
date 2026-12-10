@@ -675,6 +675,10 @@ statement ok
 set enable_merge_into_row_fetch = 1;
 
 statement ok
+EXPLAIN ANALYZE MERGE INTO column_only_optimization_target as t1 using prune_source_cols as t2
+on t1.a = t2.a when matched then update set t1.b = t2.b;
+
+statement ok
 drop table prune_source_cols;
 
 statement ok
