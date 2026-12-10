@@ -26,7 +26,7 @@ pub struct PlannedQuery {
 }
 
 impl PlannedQuery {
-    pub(in crate::planner::optimizer) fn new(expr: PExpr) -> Self {
+    pub(crate) fn new(expr: PExpr) -> Self {
         Self { expr }
     }
 

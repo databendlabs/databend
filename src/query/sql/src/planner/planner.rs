@@ -373,7 +373,7 @@ impl Planner {
                 );
                 // update for clickhouse handler
                 self.ctx.attach_query_str(query_kind, stmt.to_mask_sql());
-                return Ok(plan.plan);
+                return Ok(plan);
             }
         }
 

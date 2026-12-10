@@ -26,6 +26,7 @@ pub mod dataframe;
 mod execution;
 mod expression;
 pub mod optimizer;
+mod plan_cache_params;
 mod planner_cache;
 pub mod plans;
 

@@ -1053,6 +1053,14 @@ impl GetTableReq {
     }
 }
 
+/// The ids a database name and a table name in it resolved to, which a later lookup of the same
+/// names can check instead of resolving them again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableIdHint {
+    pub db_id: u64,
+    pub table_id: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListTableReq {
     pub tenant: Tenant,
