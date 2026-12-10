@@ -43,7 +43,6 @@ use tokio::sync::watch;
 use tokio::sync::watch::Receiver;
 use tokio::sync::watch::Sender;
 
-use super::merge_into_hash_join_optimization::MergeIntoState;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::build_state::BuildState;
 use crate::pipelines::processors::transforms::hash_join::transform_hash_join_build::HashTableType;
@@ -140,8 +139,6 @@ pub struct HashJoinState {
     /// A dummy receiver to make continue build watcher channel open
     pub(crate) _continue_build_dummy_receiver: Receiver<bool>,
 
-    pub(crate) merge_into_state: Option<SyncUnsafeCell<MergeIntoState>>,
-
     /// Build side cache info.
     /// A HashMap for mapping the column indexes to the BlockEntry indexes in DataBlock.
     pub(crate) column_map: HashMap<Symbol, usize>,
@@ -156,8 +153,6 @@ impl HashJoinState {
         build_projections: &BTreeSet<usize>,
         hash_join_desc: HashJoinDesc,
         probe_to_build: &[(usize, (bool, bool))],
-        merge_into_is_distributed: bool,
-        enable_merge_into_optimization: bool,
         build_side_cache_info: Option<(usize, HashMap<Symbol, usize>)>,
     ) -> Result<Arc<HashJoinState>> {
         if matches!(
@@ -204,12 +199,6 @@ impl HashJoinState {
             is_spill_happened: AtomicBool::new(false),
             spill_partition_bits,
             spill_buffer_threshold,
-            merge_into_state: match enable_merge_into_optimization {
-                false => None,
-                true => Some(MergeIntoState::create_merge_into_state(
-                    merge_into_is_distributed,
-                )),
-            },
             column_map,
             next_cache_block_index: AtomicUsize::new(0),
         }))
@@ -233,12 +222,11 @@ impl HashJoinState {
         self.hash_join_desc.join_type
     }
 
-    /// See [`probes_all_pairs`]. Merge into tracks matches per build row, so it
-    /// keeps the hash join probe.
+    /// See [`probes_all_pairs`].
     ///
     /// [`probes_all_pairs`]: super::probes_all_pairs
     pub(crate) fn probes_all_pairs(&self) -> bool {
-        self.hash_join_desc.probes_all_pairs() && self.merge_into_state.is_none()
+        self.hash_join_desc.probes_all_pairs()
     }
 
     /// The build side of an all-pairs probe without projected columns is only
@@ -248,10 +236,9 @@ impl HashJoinState {
     }
 
     /// Whether probing updates build-side state that is read after the probe
-    /// output: the final scan, merge into, or the RightSingle row check.
+    /// output: the final scan or the RightSingle row check.
     pub(crate) fn probe_mutates_build_side(&self) -> bool {
         self.need_final_scan()
-            || self.merge_into_state.is_some()
             || matches!(
                 self.hash_join_desc.single_to_inner,
                 Some(JoinType::RightSingle)

@@ -26,7 +26,6 @@ LEGACY_ALLOWLIST: frozenset[str] = frozenset(
         "src/common/base/src/base/ordered_float.rs",
         "src/common/column/src/bitmap/bitmask.rs",
         "src/common/column/src/types/native.rs",
-        "src/common/hashtable/src/utils.rs",
         "src/meta/app/src/id_generator.rs",
         "src/query/config/src/config.rs",
         "src/query/expression/src/filter/like.rs",

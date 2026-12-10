@@ -43,7 +43,6 @@ use databend_common_base::runtime::drop_guard;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::statistics::data_cache_statistics::DataCacheMetrics;
@@ -184,8 +183,6 @@ pub struct QueryContextShared {
 
     pub(super) runtime_filter_state: RuntimeFilterState,
 
-    pub(super) merge_into_join: Arc<RwLock<MergeIntoJoin>>,
-
     // Records query level data cache metrics
     pub(super) query_cache_metrics: DataCacheMetrics,
 
@@ -318,7 +315,6 @@ impl QueryContextShared {
             query_cache_metrics: DataCacheMetrics::new(),
             query_profiles: Arc::new(RwLock::new(HashMap::new())),
             runtime_filter_state: Default::default(),
-            merge_into_join: Default::default(),
             query_queued_duration: Arc::new(RwLock::new(Duration::from_secs(0))),
             table_meta_timestamps: Arc::new(Mutex::new(HashMap::new())),
             cluster_spill_progress: Default::default(),

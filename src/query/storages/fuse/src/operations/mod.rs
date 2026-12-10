@@ -58,7 +58,6 @@ pub use read::ReadState;
 pub use read::ReadStateOutput;
 pub use read::RowFetchSemaphores;
 pub use read::RuntimeFilterPredicateRef;
-pub use read::need_reserve_block_info;
 pub use read::row_fetch_processor;
 pub use recluster::CandidateScore;
 pub use recluster::ReclusterCandidateWindow;

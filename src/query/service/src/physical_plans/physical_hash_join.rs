@@ -273,7 +273,6 @@ impl IPhysicalPlan for HashJoin {
 
         let desc = Arc::new(HashJoinDesc::create(self)?);
         let experimental_new_join = builder.settings.get_enable_experimental_new_join()?;
-        let (enable_optimization, _) = builder.merge_into_get_optimization_flag(self);
 
         // Joins without anything to hash stream all pairs on this executor.
         if desc.single_to_inner.is_none()
@@ -289,7 +288,6 @@ impl IPhysicalPlan for HashJoin {
                     | JoinType::RightAnti
             )
             && experimental_new_join
-            && !enable_optimization
         {
             return self.build_new_join_pipeline(builder, desc);
         }
@@ -346,15 +344,12 @@ impl HashJoin {
     }
 
     fn build_state(&self, builder: &mut PipelineBuilder) -> Result<Arc<HashJoinState>> {
-        let (enable_optimization, is_distributed) = builder.merge_into_get_optimization_flag(self);
         HashJoinState::try_create(
             builder.ctx.clone(),
             self.build.output_schema()?,
             &self.build_projections,
             HashJoinDesc::create(self)?,
             &self.probe_to_build,
-            is_distributed,
-            enable_optimization,
             self.build_side_cache_info.clone(),
         )
     }
