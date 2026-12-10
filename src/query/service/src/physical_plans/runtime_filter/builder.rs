@@ -121,6 +121,9 @@ pub async fn build_runtime_filter(
     }
 
     let func_ctx = ctx.get_function_context()?;
+    // When the probe side is a plain scan, the bloom filter probes the same
+    // keys that the hash table probes right after it, so skip it.
+    let probe_side_is_plain_scan = is_plain_scan(s_expr.probe_side_child());
     // Only scans below the probe side may wait for the filters of this join.
     let mut scan_targets = HashMap::new();
     collect_scan_runtime_filters(s_expr.probe_side_child(), &mut scan_targets);
@@ -185,13 +188,27 @@ pub async fn build_runtime_filter(
             probe_targets,
             build_table_rows,
             probe_table_rows,
-            enable_bloom_runtime_filter: is_type_supported_for_bloom_filter(&data_type),
+            enable_bloom_runtime_filter: !probe_side_is_plain_scan
+                && is_type_supported_for_bloom_filter(&data_type),
             enable_inlist_runtime_filter: true,
             enable_min_max_runtime_filter: is_type_supported_for_min_max_filter(&data_type),
         });
     }
 
     Ok(PhysicalRuntimeFilters { filters })
+}
+
+/// Whether the plan is a scan under only filters and scalar evaluations.
+/// An exchange is a barrier: there the bloom filter also saves the shuffle.
+#[recursive::recursive]
+fn is_plain_scan(s_expr: &PExpr) -> bool {
+    match s_expr.plan() {
+        PhysicalRelOperator::Scan(_) => true,
+        PhysicalRelOperator::Filter(_) | PhysicalRelOperator::EvalScalar(_) => {
+            is_plain_scan(s_expr.unary_child())
+        }
+        _ => false,
+    }
 }
 
 /// Collect the runtime filters that reached scans, as (probe key, scan id) per filter.
