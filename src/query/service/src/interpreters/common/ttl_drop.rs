@@ -19,7 +19,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::Result;
 use databend_common_sql::NameResolutionContext;
-use databend_common_sql::TypeChecker;
+use databend_common_sql::ScalarBinder;
 use databend_common_sql::bind_table;
 use databend_common_sql::materialize_ttl_predicate;
 use databend_common_storages_fuse::operations::TtlDrop;
@@ -72,18 +72,13 @@ impl MaintenanceTtl {
         }
 
         let predicate = materialize_ttl_predicate(ctx.clone(), &tbl.schema(), &definition)?;
-        let settings = ctx.get_settings();
         let (mut bind_context, metadata) = bind_table(tbl.clone())?;
-        let name_resolution_ctx = NameResolutionContext::try_from(settings.as_ref())?;
-        let mut type_checker = TypeChecker::try_create(
-            &mut bind_context,
-            ctx.clone(),
-            &name_resolution_ctx,
-            metadata,
-            &[],
-            true,
-        )?;
-        let (scalar, _) = *type_checker.resolve(&predicate)?;
+        // As MATERIALIZE TTL does: keep the case of the stored names, and judge the
+        // stored values, not the masked ones.
+        let names = NameResolutionContext::preserve_identifier_case();
+        let mut binder = ScalarBinder::new(&mut bind_context, ctx.clone(), &names, metadata, &[]);
+        binder.without_masking_policy();
+        let (scalar, _) = binder.bind(&predicate)?;
         let filters = create_push_down_filters(&ctx.get_function_context()?, &[scalar])?;
         Ok(Some(Self {
             definition,
