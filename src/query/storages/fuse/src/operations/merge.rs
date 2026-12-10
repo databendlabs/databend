@@ -24,6 +24,7 @@ use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
+use super::merge_into::InPlacePatchShared;
 use super::merge_into::MatchedAggregator;
 use super::merge_into::MatchedAggregatorConfig;
 use super::mutation::SegmentIndex;
@@ -78,14 +79,13 @@ impl FuseTable {
     // |        +------------------+            +-----------------------+        +-----------+
     // +------->|ResizeProcessor(1)+----------->|TableMutationAggregator+------->|CommitSink |
     //          +------------------+            +-----------------------+        +-----------+
-    pub fn rowid_aggregate_mutator(
+    /// Rewrites the target blocks of the matched rows, as the RowFetch-based matched path does.
+    fn matched_block_builder(
         &self,
         ctx: Arc<dyn TableContext>,
         cluster_stats_gen: ClusterStatsGenerator,
-        segment_locations: Vec<(SegmentIndex, Location)>,
-        target_build_optimization: bool,
         table_meta_timestamps: TableMetaTimestamps,
-    ) -> Result<PipeItem> {
+    ) -> Result<BlockBuilder> {
         let new_schema: TableSchemaRef = self
             .schema_with_stream()
             .remove_virtual_computed_fields()
@@ -108,8 +108,8 @@ impl FuseTable {
             None
         };
 
-        let block_builder = BlockBuilder {
-            ctx: ctx.clone(),
+        Ok(BlockBuilder {
+            ctx,
             operator: self.get_operator(),
             meta_locations: self.meta_location_generator().clone(),
             source_schema: new_schema,
@@ -124,10 +124,35 @@ impl FuseTable {
             table_meta_timestamps,
             serialize_hll: true,
             column_group_file: false,
-        };
+        })
+    }
+
+    pub fn rowid_aggregate_mutator(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        cluster_stats_gen: ClusterStatsGenerator,
+        segment_locations: Vec<(SegmentIndex, Location)>,
+        target_build_optimization: bool,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Result<PipeItem> {
+        let block_builder =
+            self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps)?;
         let config = MatchedAggregatorConfig::try_create(self, block_builder)?;
         let aggregator =
             MatchedAggregator::create(config, segment_locations, target_build_optimization);
         Ok(aggregator.into_pipe_item())
+    }
+
+    /// What the in-place prefetch and patch workers of MERGE INTO and UPDATE ... FROM share.
+    pub fn in_place_patch_shared(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        cluster_stats_gen: ClusterStatsGenerator,
+        segment_locations: Vec<(SegmentIndex, Location)>,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Result<Arc<InPlacePatchShared>> {
+        let block_builder =
+            self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps)?;
+        InPlacePatchShared::try_create(self, block_builder, segment_locations)
     }
 }
