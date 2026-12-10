@@ -26,6 +26,7 @@ use std::time::Instant;
 use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::Runtime;
+use databend_common_base::runtime::try_spawn_blocking;
 use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
@@ -36,6 +37,7 @@ use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
@@ -55,6 +57,8 @@ use log::debug;
 use log::info;
 use opendal::Operator;
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 use tokio::task::JoinHandle;
 
 use crate::FuseStorageFormat;
@@ -76,6 +80,8 @@ use crate::operations::ensure_legacy_block;
 /// `_vb_v2` without re-reading S3.
 const LEGACY_LAYOUT_SAMPLE_BLOCKS: usize = 8;
 const MAX_PRESAMPLED_BYTES: usize = 512 * 1024 * 1024;
+/// Estimated decoded bytes all planning tasks may decode at once.
+const MAX_DECODING_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Block-level partition unit for distributed virtual-column sidecar generation.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Clone, Debug)]
@@ -228,9 +234,7 @@ fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
 #[inline]
 fn sample_workers_per_segment(max_threads: usize, window: usize) -> usize {
     let max_threads = max_threads.max(1);
-    (max_threads * 2)
-        .div_ceil(window.max(1))
-        .clamp(1, max_threads)
+    (max_threads * 2 / window.max(1)).clamp(1, max_threads)
 }
 
 /// Decoded sample blocks kept so the local workers do not read them from S3 again.
@@ -262,27 +266,96 @@ impl PresampleCache {
     }
 }
 
-/// Planning result of one segment. Segments are planned ahead of the in-order
-/// fold in `RefreshPlanCollector`, so nothing here depends on earlier segments.
-enum SegmentOutcome {
+/// Estimated decoded bytes of samples being decoded at the same time, across all
+/// planning tasks. Main decoded one sample at a time; this bounds what parallel
+/// planning adds on top. A sample larger than the budget takes all of it and
+/// decodes alone.
+struct DecodeBudget {
+    permits: Semaphore,
+    max_mib: usize,
+}
+
+impl DecodeBudget {
+    fn new(max_bytes: usize) -> Self {
+        let max_mib = max_bytes.div_ceil(1 << 20).clamp(1, Semaphore::MAX_PERMITS);
+        Self {
+            permits: Semaphore::new(max_mib),
+            max_mib,
+        }
+    }
+
+    async fn acquire(&self, bytes: usize) -> Result<SemaphorePermit<'_>> {
+        let mib = bytes.div_ceil(1 << 20).clamp(1, self.max_mib);
+        self.permits
+            .acquire_many(mib as u32)
+            .await
+            .map_err(|e| ErrorCode::Internal(format!("virtual column decode budget closed: {e}")))
+    }
+}
+
+/// Decoded size of a block's VARIANT sources, from its column statistics; the
+/// whole block's size when they are missing.
+fn estimated_decoded_size(bm: &BlockMeta, source_column_ids: &[ColumnId]) -> usize {
+    let sources: u64 = source_column_ids
+        .iter()
+        .filter_map(|id| bm.col_stats.get(id))
+        .map(|s| s.in_memory_size)
+        .sum();
+    let bytes = if sources > 0 { sources } else { bm.block_size };
+    bytes as usize
+}
+
+/// Blocks a segment contributes, decided from its metadata alone so nothing is
+/// sampled for a segment that will not be refreshed.
+#[derive(Debug, PartialEq)]
+enum SegmentSelection {
     /// A `block_location` selection is active and this segment does not hold the block.
     Unmatched,
-    Planned(SegmentPlan),
+    /// The segment does not fit in what is left of LIMIT.
+    OverLimit,
+    /// Blocks that need a sidecar, in block order; possibly none.
+    Selected(Vec<(usize, Arc<BlockMeta>)>),
 }
 
-struct SegmentPlan {
-    segment_idx: usize,
-    /// Blocks of the segment that need a sidecar, in block order.
-    selected: Vec<(usize, Arc<BlockMeta>)>,
-    /// Layout for `selected`, or `None` when the segment has no JSON paths. A
-    /// validation or sampling error is kept here instead of failing the task, so
-    /// it is only reported when the segment turns out to be within LIMIT.
-    layout: Result<Option<VirtualColumnLayout>>,
+fn select_segment_blocks(
+    block_metas: &[Arc<BlockMeta>],
+    overwrite: bool,
+    block_filter: Option<&str>,
+    user_limit: usize,
+    selected_so_far: usize,
+) -> SegmentSelection {
+    if let Some(target) = block_filter
+        && !block_metas.iter().any(|bm| bm.location.0 == target)
+    {
+        return SegmentSelection::Unmatched;
+    }
+    let selected: Vec<_> = block_metas
+        .iter()
+        .enumerate()
+        .filter(|(_, bm)| needs_sidecar_refresh(bm, overwrite))
+        .map(|(idx, bm)| (idx, bm.clone()))
+        .collect();
+    // LIMIT is segment-granular and never starves the first segment.
+    if exceeds_segment_limit(user_limit, selected_so_far, selected.len()) {
+        return SegmentSelection::OverLimit;
+    }
+    SegmentSelection::Selected(selected)
 }
 
-/// Folds segment outcomes in snapshot order. LIMIT and selection are decided
-/// here, so the plan matches what planning one segment at a time would produce
-/// even though later segments may already have been planned.
+/// Planning result of one segment.
+enum SegmentOutcome {
+    Unmatched,
+    OverLimit,
+    Planned {
+        segment_idx: usize,
+        selected: Vec<(usize, Arc<BlockMeta>)>,
+        /// `None` when nothing needs a sidecar or the segment has no JSON paths.
+        layout: Option<VirtualColumnLayout>,
+    },
+}
+
+/// Folds segment outcomes in snapshot order, so the plan is the one planning a
+/// segment at a time produces.
 struct RefreshPlanCollector {
     user_limit: usize,
     has_block_filter: bool,
@@ -304,33 +377,30 @@ impl RefreshPlanCollector {
         }
     }
 
-    fn accept(&mut self, outcome: SegmentOutcome) -> Result<ControlFlow<()>> {
-        let SegmentOutcome::Planned(plan) = outcome else {
-            return Ok(ControlFlow::Continue(()));
+    fn accept(&mut self, outcome: SegmentOutcome) -> ControlFlow<()> {
+        let (segment_idx, selected, layout) = match outcome {
+            SegmentOutcome::Unmatched => return ControlFlow::Continue(()),
+            SegmentOutcome::OverLimit => return ControlFlow::Break(()),
+            SegmentOutcome::Planned {
+                segment_idx,
+                selected,
+                layout,
+            } => (segment_idx, selected, layout),
         };
         // Only the segment holding the selected block is planned under a block filter.
         if self.has_block_filter {
             self.matched_selection = true;
         }
-        if plan.selected.is_empty() {
-            return Ok(self.stop_on_block_filter());
-        }
-        // LIMIT is segment-granular: decide whether this segment fits before
-        // surfacing its validation or sampling error.
-        if exceeds_segment_limit(self.user_limit, self.selected_blocks, plan.selected.len()) {
-            return Ok(ControlFlow::Break(()));
-        }
-        let Some(layout) = plan.layout? else {
-            return Ok(self.stop_on_block_filter());
+        let Some(layout) = layout else {
+            return self.stop_on_block_filter();
         };
-        self.segment_layouts
-            .insert(plan.segment_idx, Arc::new(layout));
-        self.selected_blocks += plan.selected.len();
+        self.segment_layouts.insert(segment_idx, Arc::new(layout));
+        self.selected_blocks += selected.len();
         self.part_infos
-            .extend(plan.selected.into_iter().map(|(block_idx, bm)| {
+            .extend(selected.into_iter().map(|(block_idx, bm)| {
                 VirtualColumnRefreshPartInfo::create(
                     BlockMetaIndex {
-                        segment_idx: plan.segment_idx,
+                        segment_idx,
                         block_idx,
                     },
                     bm,
@@ -338,9 +408,9 @@ impl RefreshPlanCollector {
             }));
         if self.has_block_filter || (self.user_limit > 0 && self.selected_blocks >= self.user_limit)
         {
-            return Ok(ControlFlow::Break(()));
+            return ControlFlow::Break(());
         }
-        Ok(ControlFlow::Continue(()))
+        ControlFlow::Continue(())
     }
 
     fn stop_on_block_filter(&self) -> ControlFlow<()> {
@@ -412,6 +482,43 @@ async fn catch_unwind<T>(fut: impl Future<Output = Result<T>>, context: &'static
     }
 }
 
+/// The planning runtime, shut down off the query task. Dropping a runtime waits
+/// for its workers to finish their current poll, which can be a long decode; a
+/// killed refresh must return, and release the table lock, without that wait.
+struct PlanningRuntime(Option<Runtime>);
+
+impl std::ops::Deref for PlanningRuntime {
+    type Target = Runtime;
+
+    fn deref(&self) -> &Runtime {
+        self.0
+            .as_ref()
+            .expect("planning runtime is only taken on drop")
+    }
+}
+
+impl Drop for PlanningRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take()
+            && let Err(drop_runtime) = try_spawn_blocking(move || drop(runtime))
+        {
+            drop_runtime();
+        }
+    }
+}
+
+/// Segments to plan, in snapshot order. Locations are borrowed, and only copied
+/// when a segment is submitted.
+fn candidate_segments<'a>(
+    segments: &'a [Location],
+    seg_filter: Option<&'a str>,
+) -> impl Iterator<Item = (usize, &'a Location)> + 'a {
+    segments
+        .iter()
+        .enumerate()
+        .filter(move |(_, (loc, _))| seg_filter.is_none_or(|target| loc == target))
+}
+
 /// State shared by the segment planning tasks.
 struct SegmentPlanner {
     operator: Operator,
@@ -422,20 +529,26 @@ struct SegmentPlanner {
     layout_policy: VirtualColumnLayoutPolicy,
     overwrite: bool,
     block_filter: Option<String>,
+    user_limit: usize,
     reader: Arc<BlockReader>,
     read_settings: ReadSettings,
     storage_format: FuseStorageFormat,
     sample_workers: usize,
+    /// Column ids of the VARIANT sources, to estimate a sample's decoded size.
+    source_column_ids: Vec<ColumnId>,
+    decode_budget: DecodeBudget,
     presample: Mutex<PresampleCache>,
 }
 
 impl SegmentPlanner {
-    /// Reads one segment and builds its layout. Runs on the planning runtime,
-    /// possibly ahead of earlier segments.
+    /// Reads one segment and builds its layout. Under LIMIT segments are planned
+    /// one at a time, so `selected_so_far` is exact and an over-limit segment is
+    /// rejected before any of its blocks is read.
     async fn plan(
         self: Arc<Self>,
         segment_idx: usize,
         location: Location,
+        selected_so_far: usize,
     ) -> Result<SegmentOutcome> {
         let reader = SegmentInfoReader::new(self.operator.clone(), self.table_schema.clone());
         let segment_info = FuseCaches::instance()
@@ -444,38 +557,33 @@ impl SegmentPlanner {
             .get_for_table(&self.file_owner, &reader, &location)
             .await?;
         let block_metas = segment_info.block_metas()?;
-        if let Some(target) = self.block_filter.as_deref()
-            && !block_metas.iter().any(|bm| bm.location.0 == target)
-        {
-            return Ok(SegmentOutcome::Unmatched);
-        }
-
-        let selected: Vec<(usize, Arc<BlockMeta>)> = block_metas
-            .iter()
-            .enumerate()
-            .filter(|(_, bm)| needs_sidecar_refresh(bm, self.overwrite))
-            .map(|(idx, bm)| (idx, bm.clone()))
-            .collect();
-        let layout = if selected.is_empty() {
-            Ok(None)
-        } else {
-            // Deferred like any other layout error: LIMIT decides whether it counts.
-            catch_unwind(
-                self.build_layout(
-                    segment_idx,
-                    segment_info.summary.virtual_segment_schema.as_ref(),
-                    &block_metas,
-                    &selected,
-                ),
-                "virtual column refresh layout planning panicked",
-            )
-            .await
+        let selected = match select_segment_blocks(
+            &block_metas,
+            self.overwrite,
+            self.block_filter.as_deref(),
+            self.user_limit,
+            selected_so_far,
+        ) {
+            SegmentSelection::Unmatched => return Ok(SegmentOutcome::Unmatched),
+            SegmentSelection::OverLimit => return Ok(SegmentOutcome::OverLimit),
+            SegmentSelection::Selected(selected) => selected,
         };
-        Ok(SegmentOutcome::Planned(SegmentPlan {
+        let layout = if selected.is_empty() {
+            None
+        } else {
+            self.build_layout(
+                segment_idx,
+                segment_info.summary.virtual_segment_schema.as_ref(),
+                &block_metas,
+                &selected,
+            )
+            .await?
+        };
+        Ok(SegmentOutcome::Planned {
             segment_idx,
             selected,
             layout,
-        }))
+        })
     }
 
     async fn build_layout(
@@ -514,6 +622,8 @@ impl SegmentPlanner {
                 self.sample_workers,
                 &mut planner,
                 &self.presample,
+                &self.decode_budget,
+                &self.source_column_ids,
             )
             .await?;
         }
@@ -565,14 +675,8 @@ pub async fn plan_refresh_virtual_column(
         None => (None, None),
     };
 
-    let candidates: Vec<(usize, Location)> = snapshot
-        .segments
-        .iter()
-        .enumerate()
-        .filter(|(_, (loc, _))| seg_filter.as_deref().is_none_or(|target| loc == target))
-        .map(|(idx, loc)| (idx, loc.clone()))
-        .collect();
-    if candidates.is_empty() {
+    let num_candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref()).count();
+    if num_candidates == 0 {
         return match selection.as_ref() {
             Some(sel) => Err(unmatched_selection_error(sel)),
             None => Ok(None),
@@ -585,8 +689,9 @@ pub async fn plan_refresh_virtual_column(
         user_limit,
         block_filter.is_some(),
         max_threads,
-        candidates.len(),
+        num_candidates,
     );
+    let source_column_ids = source_schema.fields().iter().map(|f| f.column_id).collect();
     let planner = Arc::new(SegmentPlanner {
         operator: fuse_table.get_operator(),
         table_schema: table_schema.clone(),
@@ -596,6 +701,7 @@ pub async fn plan_refresh_virtual_column(
         layout_policy,
         overwrite,
         block_filter: block_filter.map(str::to_owned),
+        user_limit,
         reader: fuse_table.create_block_reader(
             ctx.clone(),
             Projection::Columns(field_indices),
@@ -604,18 +710,22 @@ pub async fn plan_refresh_virtual_column(
         read_settings: ReadSettings::from_ctx(&ctx)?,
         storage_format: fuse_table.get_write_settings().storage_format,
         sample_workers: sample_workers_per_segment(max_threads, window),
+        source_column_ids,
+        decode_budget: DecodeBudget::new(MAX_DECODING_BYTES),
         presample: Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES)),
     });
     // Sampling decodes VARIANT blocks and is CPU bound, so segments are planned
     // `window` at a time on their own runtime instead of one by one on this task.
-    let runtime =
-        Runtime::with_worker_threads(window, Some("refresh-virtual-column-plan".to_owned()))?;
+    let runtime = PlanningRuntime(Some(Runtime::with_worker_threads(
+        window,
+        Some("refresh-virtual-column-plan".to_owned()),
+    )?));
     // Declared after `runtime` so pending tasks are aborted before the runtime is dropped.
     let mut tasks = OrderedTasks::default();
     let mut collector =
         RefreshPlanCollector::new(user_limit, block_filter.is_some(), seg_filter.is_some());
     let abort_notify = ctx.get_abort_notify();
-    let mut candidates = candidates.into_iter();
+    let mut candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref());
     loop {
         ctx.check_aborting()
             .map_err(|e| e.with_context("failed to plan virtual column refresh"))?;
@@ -625,20 +735,25 @@ pub async fn plan_refresh_virtual_column(
         while tasks.len() < window
             && let Some((segment_idx, location)) = candidates.next()
         {
+            let plan =
+                planner
+                    .clone()
+                    .plan(segment_idx, location.clone(), collector.selected_blocks);
             tasks.push(runtime.spawn(catch_unwind(
-                planner.clone().plan(segment_idx, location),
+                plan,
                 "virtual column refresh segment planning panicked",
             )));
         }
         let Some(outcome) = tasks.next_unless_aborted(&abort_notify).await? else {
             break;
         };
-        if collector.accept(outcome)?.is_break() {
+        if collector.accept(outcome).is_break() {
             break;
         }
     }
     drop(tasks);
     drop(runtime);
+    drop(candidates);
 
     let RefreshPlanCollector {
         matched_selection,
@@ -708,6 +823,8 @@ async fn consume_compressed_samples<T, R, Fut>(
     planner: &mut VirtualColumnLayoutPlanner,
     sampled_rows: &mut u64,
     presample: &Mutex<PresampleCache>,
+    decode_budget: &DecodeBudget,
+    decoded_size: impl Fn(&R) -> usize,
 ) -> Result<usize>
 where
     Fut: std::future::Future<Output = Result<R>>,
@@ -718,7 +835,10 @@ where
     let mut inspected = 0usize;
 
     while let Some(raw) = stream.next().await {
-        let (loc, block) = decode_one(raw?)?;
+        let raw = raw?;
+        // Held until the decoded block is dropped or admitted to the presample cache.
+        let _permit = decode_budget.acquire(decoded_size(&raw)).await?;
+        let (loc, block) = decode_one(raw)?;
         inspected += 1;
         let has_paths = admit_sampled_block(
             loc,
@@ -749,7 +869,11 @@ async fn sample_legacy_segment_layout(
     workers: usize,
     planner: &mut VirtualColumnLayoutPlanner,
     presample: &Mutex<PresampleCache>,
+    decode_budget: &DecodeBudget,
+    source_column_ids: &[ColumnId],
 ) -> Result<()> {
+    let decoded_size =
+        |(bm, _): &(Arc<BlockMeta>, _)| estimated_decoded_size(bm, source_column_ids);
     let sample_indices =
         equidistant_sample_indices(untracked_blocks.len(), LEGACY_LAYOUT_SAMPLE_BLOCKS);
     let sample_targets: Vec<Arc<BlockMeta>> = sample_indices
@@ -785,6 +909,8 @@ async fn sample_legacy_segment_layout(
         planner,
         &mut sampled_rows,
         presample,
+        decode_budget,
+        decoded_size,
     )
     .await?;
 
@@ -829,6 +955,8 @@ async fn sample_legacy_segment_layout(
             planner,
             &mut sampled_rows,
             presample,
+            decode_budget,
+            decoded_size,
         )
         .await?;
     }
@@ -1203,6 +1331,8 @@ mod tests {
             &mut streaming_planner,
             &mut sampled_rows,
             &presample,
+            &DecodeBudget::new(MAX_DECODING_BYTES),
+            |_| 0,
         )
         .await?;
         assert_eq!(inspected, 8);
@@ -1334,45 +1464,24 @@ mod tests {
         assert_eq!(layouts_by_order[0], layouts_by_order[1]);
         assert_eq!(layouts_by_order[0].direct_paths[0].path, "beta");
 
-        // 7. Loophole 5: lazy segment iterator clones locations only for the active prefetch window.
-        let cloned_locs = Arc::new(AtomicUsize::new(0));
-        let locs: Vec<(String, u64)> = (0..1000).map(|i| (format!("1/_sg/{i}.json"), 2)).collect();
-        let clones_ref = cloned_locs.clone();
-        let window = planning_window(1, false, 16, 1000);
-        let mut lazy_seg_stream =
-            futures_util::stream::iter(locs.iter().enumerate().map(move |(idx, loc_ver)| {
-                clones_ref.fetch_add(1, Ordering::SeqCst);
-                let cloned = loc_ver.clone();
-                async move { (idx, cloned) }
-            }))
-            .buffered(window);
-        let first = lazy_seg_stream.next().await.unwrap();
-        assert_eq!(first.0, 0);
-        drop(lazy_seg_stream);
-        assert!(
-            cloned_locs.load(Ordering::SeqCst) <= window + 1,
-            "LIMIT 1 cloned {} segment locations instead of <= {}",
-            cloned_locs.load(Ordering::SeqCst),
-            window + 1
-        );
         Ok(())
     }
 
     fn planned(
         segment_idx: usize,
         num_selected: usize,
-        layout: Result<Option<VirtualColumnLayout>>,
+        layout: Option<VirtualColumnLayout>,
     ) -> SegmentOutcome {
         let bm = Arc::new(test_block_meta(None));
-        SegmentOutcome::Planned(SegmentPlan {
+        SegmentOutcome::Planned {
             segment_idx,
             selected: (0..num_selected).map(|i| (i, bm.clone())).collect(),
             layout,
-        })
+        }
     }
 
-    fn some_layout() -> Result<Option<VirtualColumnLayout>> {
-        Ok(Some(VirtualColumnLayout::default()))
+    fn some_layout() -> Option<VirtualColumnLayout> {
+        Some(VirtualColumnLayout::default())
     }
 
     fn collected_indices(collector: &RefreshPlanCollector) -> Vec<(usize, usize)> {
@@ -1414,6 +1523,272 @@ mod tests {
         assert_eq!(sample_workers_per_segment(3, 3), 2);
         assert_eq!(sample_workers_per_segment(1, 64), 1);
         assert_eq!(sample_workers_per_segment(0, 0), 1);
+        // Rounded down, so in-flight reads stay within the budget.
+        for (max_threads, window) in [(16, 15), (16, 9), (32, 7), (5, 3)] {
+            let per_segment = sample_workers_per_segment(max_threads, window);
+            assert!(
+                per_segment * window <= 2 * max_threads,
+                "{max_threads}/{window}"
+            );
+        }
+        assert_eq!(sample_workers_per_segment(16, 15), 2);
+    }
+
+    #[test]
+    fn test_select_segment_blocks_decides_limit_before_sampling() {
+        let fresh = Arc::new(test_block_meta(Some(VirtualBlockMeta {
+            virtual_column_metas: HashMap::new(),
+            virtual_column_size: 64,
+            virtual_location: ("1/_vb_v2/b.parquet".to_string(), 0),
+            virtual_columns_complete: true,
+        })));
+        let mut legacy = test_block_meta(None);
+        legacy.location = ("1/b/legacy.parquet".to_string(), 0);
+        let legacy = Arc::new(legacy);
+        let segment = vec![legacy.clone(), fresh.clone(), legacy.clone()];
+        let selected_idx = |sel: SegmentSelection| match sel {
+            SegmentSelection::Selected(v) => v.into_iter().map(|(i, _)| i).collect::<Vec<_>>(),
+            other => panic!("unexpected {other:?}"),
+        };
+
+        // Only blocks without a current sidecar are selected.
+        assert_eq!(
+            selected_idx(select_segment_blocks(&segment, false, None, 0, 0)),
+            vec![0, 2]
+        );
+        assert_eq!(
+            selected_idx(select_segment_blocks(&segment, true, None, 0, 0)),
+            vec![0, 1, 2]
+        );
+        // LIMIT 3 with 2 blocks taken: a 2-block segment is rejected from metadata,
+        // before any of its blocks is read.
+        assert_eq!(
+            select_segment_blocks(&segment, false, None, 3, 2),
+            SegmentSelection::OverLimit
+        );
+        assert_eq!(
+            selected_idx(select_segment_blocks(&segment, false, None, 4, 2)),
+            vec![0, 2]
+        );
+        // The first segment is taken even when larger than LIMIT.
+        assert_eq!(
+            selected_idx(select_segment_blocks(&segment, false, None, 1, 0)),
+            vec![0, 2]
+        );
+        // A segment with nothing to refresh never exceeds LIMIT.
+        assert_eq!(
+            select_segment_blocks(&[fresh.clone()], false, None, 1, 1),
+            SegmentSelection::Selected(vec![])
+        );
+        // A block selection skips segments that do not hold the block.
+        assert_eq!(
+            select_segment_blocks(&[fresh.clone()], false, Some("1/b/legacy.parquet"), 0, 0),
+            SegmentSelection::Unmatched
+        );
+        assert_eq!(
+            selected_idx(select_segment_blocks(
+                &segment,
+                false,
+                Some("1/b/legacy.parquet"),
+                0,
+                0
+            )),
+            vec![0, 2]
+        );
+    }
+
+    #[test]
+    fn test_collector_keeps_snapshot_order_and_stops_at_limit() {
+        let mut c = RefreshPlanCollector::new(0, false, false);
+        for outcome in [
+            planned(0, 2, some_layout()),
+            // No JSON paths: neither its blocks nor its layout are planned.
+            planned(1, 3, None),
+            // Nothing to refresh.
+            planned(2, 0, None),
+            planned(3, 1, some_layout()),
+        ] {
+            assert!(c.accept(outcome).is_continue());
+        }
+        assert_eq!(collected_indices(&c), vec![(0, 0), (0, 1), (3, 0)]);
+        let mut layouts: Vec<_> = c.segment_layouts.keys().copied().collect();
+        layouts.sort();
+        assert_eq!(layouts, vec![0, 3]);
+
+        // Pathless segments do not use up LIMIT; reaching it stops; so does a
+        // segment rejected as over LIMIT.
+        let mut c = RefreshPlanCollector::new(3, false, false);
+        assert!(c.accept(planned(0, 1, some_layout())).is_continue());
+        assert!(c.accept(planned(1, 5, None)).is_continue());
+        assert_eq!(c.selected_blocks, 1);
+        assert!(c.accept(planned(2, 2, some_layout())).is_break());
+        assert_eq!(c.selected_blocks, 3);
+        let mut c = RefreshPlanCollector::new(3, false, false);
+        assert!(c.accept(planned(0, 2, some_layout())).is_continue());
+        assert!(c.accept(SegmentOutcome::OverLimit).is_break());
+        assert_eq!(collected_indices(&c), vec![(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn test_collector_block_selection_stops_at_matching_segment() {
+        let mut c = RefreshPlanCollector::new(0, true, false);
+        assert!(c.accept(SegmentOutcome::Unmatched).is_continue());
+        assert!(!c.matched_selection);
+        assert!(c.accept(planned(4, 2, some_layout())).is_break());
+        assert!(c.matched_selection);
+        assert_eq!(collected_indices(&c), vec![(4, 0), (4, 1)]);
+
+        // Matching segment with nothing to refresh or without paths: matched, no parts.
+        for outcome in [planned(1, 0, None), planned(1, 2, None)] {
+            let mut c = RefreshPlanCollector::new(0, true, false);
+            assert!(c.accept(outcome).is_break());
+            assert!(c.matched_selection);
+            assert!(c.part_infos.is_empty());
+        }
+
+        // A segment selection matched up front stays matched.
+        assert!(RefreshPlanCollector::new(0, false, true).matched_selection);
+    }
+
+    #[test]
+    fn test_candidate_segments_borrow_locations() {
+        let segments: Vec<Location> = (0..1000).map(|i| (format!("1/_sg/{i}.json"), 2)).collect();
+        let first = candidate_segments(&segments, None).next().unwrap();
+        assert_eq!(first.0, 0);
+        assert!(
+            std::ptr::eq(first.1, &segments[0]),
+            "candidates must not copy locations"
+        );
+        assert_eq!(candidate_segments(&segments, None).count(), 1000);
+
+        let only: Vec<_> = candidate_segments(&segments, Some("1/_sg/417.json")).collect();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].0, 417);
+        assert!(std::ptr::eq(only[0].1, &segments[417]));
+        assert_eq!(
+            candidate_segments(&segments, Some("1/_sg/missing.json")).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn test_estimated_decoded_size_prefers_source_column_stats() {
+        use databend_storages_common_table_meta::meta::ColumnStatistics;
+
+        let mut bm = test_block_meta(None);
+        bm.block_size = 1000;
+        assert_eq!(estimated_decoded_size(&bm, &[3]), 1000);
+        let mut stats = ColumnStatistics::new(
+            databend_common_expression::Scalar::Null,
+            databend_common_expression::Scalar::Null,
+            0,
+            400,
+            None,
+        );
+        bm.col_stats.insert(3, stats.clone());
+        stats.in_memory_size = 50;
+        bm.col_stats.insert(4, stats);
+        assert_eq!(estimated_decoded_size(&bm, &[3]), 400);
+        assert_eq!(estimated_decoded_size(&bm, &[3, 4]), 450);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_decode_budget_bounds_concurrent_decoding() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        const MIB: usize = 1 << 20;
+        let budget = Arc::new(DecodeBudget::new(64 * MIB));
+
+        // Decodes run at once while they fit; live estimated bytes never exceed the budget.
+        let peak_with = |sizes: Vec<usize>| {
+            let budget = budget.clone();
+            async move {
+                let live = Arc::new(AtomicUsize::new(0));
+                let peak = Arc::new(AtomicUsize::new(0));
+                let running = Arc::new(AtomicUsize::new(0));
+                let max_running = Arc::new(AtomicUsize::new(0));
+                let mut handles = Vec::new();
+                for size in sizes {
+                    let (budget, live, peak, running, max_running) = (
+                        budget.clone(),
+                        live.clone(),
+                        peak.clone(),
+                        running.clone(),
+                        max_running.clone(),
+                    );
+                    handles.push(databend_common_base::runtime::spawn(async move {
+                        let _permit = budget.acquire(size).await.unwrap();
+                        let charged = size.min(64 * MIB);
+                        peak.fetch_max(
+                            live.fetch_add(charged, Ordering::SeqCst) + charged,
+                            Ordering::SeqCst,
+                        );
+                        max_running.fetch_max(
+                            running.fetch_add(1, Ordering::SeqCst) + 1,
+                            Ordering::SeqCst,
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        live.fetch_sub(charged, Ordering::SeqCst);
+                    }));
+                }
+                for h in handles {
+                    h.await.unwrap();
+                }
+                (
+                    peak.load(Ordering::SeqCst),
+                    max_running.load(Ordering::SeqCst),
+                )
+            }
+        };
+
+        // Small samples still decode in parallel.
+        let (peak, running) = peak_with(vec![MIB; 16]).await;
+        assert_eq!(running, 16);
+        assert!(peak <= 64 * MIB);
+        // Large samples are limited by the budget, not by the number of tasks.
+        let (peak, running) = peak_with(vec![30 * MIB; 16]).await;
+        assert_eq!(running, 2);
+        assert!(peak <= 64 * MIB);
+        // A sample larger than the whole budget decodes alone instead of waiting forever.
+        let (_, running) = peak_with(vec![200 * MIB; 3]).await;
+        assert_eq!(running, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_planning_runtime_drop_does_not_wait_for_running_decode() -> Result<()> {
+        use std::time::Duration;
+
+        let runtime = PlanningRuntime(Some(Runtime::with_worker_threads(
+            1,
+            Some("test-planning-runtime".to_owned()),
+        )?));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut tasks = OrderedTasks::<()>::default();
+        // A decode that does not yield for 2 s.
+        tasks.push(runtime.spawn(async move {
+            let _ = started_tx.send(());
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = done_tx.send(());
+            Ok(())
+        }));
+        started_rx.await.unwrap();
+
+        // What a killed refresh does on return: abort the tasks, then drop the runtime.
+        let start = Instant::now();
+        drop(tasks);
+        drop(runtime);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "returning waited {:?} for a running decode",
+            start.elapsed()
+        );
+        // The decode still finishes, off the query task.
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        Ok(())
     }
 
     #[test]
@@ -1442,84 +1817,6 @@ mod tests {
         assert_eq!(cache.blocks.len(), 3);
         assert_eq!(cache.bytes, one * 3);
         assert!(cache.bytes <= cache.max_bytes);
-    }
-
-    #[test]
-    fn test_collector_keeps_snapshot_order_and_skips_pathless_segments() -> Result<()> {
-        let mut c = RefreshPlanCollector::new(0, false, false);
-        for outcome in [
-            planned(0, 2, some_layout()),
-            // No JSON paths: neither its blocks nor its layout are planned.
-            planned(1, 3, Ok(None)),
-            // Nothing to refresh: its layout is never consulted.
-            planned(2, 0, Err(ErrorCode::Internal("never built"))),
-            planned(3, 1, some_layout()),
-        ] {
-            assert!(c.accept(outcome)?.is_continue());
-        }
-        assert_eq!(collected_indices(&c), vec![(0, 0), (0, 1), (3, 0)]);
-        let mut layouts: Vec<_> = c.segment_layouts.keys().copied().collect();
-        layouts.sort();
-        assert_eq!(layouts, vec![0, 3]);
-        assert_eq!(c.selected_blocks, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn test_collector_limit_is_decided_before_planned_ahead_errors() -> Result<()> {
-        // LIMIT 3: segment 2 does not fit (2 + 2 > 3), so the error a task planned
-        // ahead for it is dropped instead of failing the refresh.
-        let mut c = RefreshPlanCollector::new(3, false, false);
-        assert!(c.accept(planned(0, 2, some_layout()))?.is_continue());
-        // Pathless segments do not use up LIMIT.
-        assert!(c.accept(planned(1, 1, Ok(None)))?.is_continue());
-        let err = Err(ErrorCode::Internal("split block beyond LIMIT"));
-        assert!(c.accept(planned(2, 2, err))?.is_break());
-        assert_eq!(collected_indices(&c), vec![(0, 0), (0, 1)]);
-
-        // A segment that fits LIMIT still reports its error.
-        let mut c = RefreshPlanCollector::new(3, false, false);
-        assert!(c.accept(planned(0, 2, some_layout()))?.is_continue());
-        let err = Err(ErrorCode::Internal("split block within LIMIT"));
-        let res = c.accept(planned(1, 1, err));
-        assert!(res.unwrap_err().message().contains("within LIMIT"));
-
-        // The first segment is taken even when larger than LIMIT, then planning stops.
-        let mut c = RefreshPlanCollector::new(1, false, false);
-        assert!(c.accept(planned(0, 4, some_layout()))?.is_break());
-        assert_eq!(c.selected_blocks, 4);
-
-        // Reaching LIMIT exactly stops before the next segment.
-        let mut c = RefreshPlanCollector::new(3, false, false);
-        assert!(c.accept(planned(0, 1, some_layout()))?.is_continue());
-        assert!(c.accept(planned(1, 2, some_layout()))?.is_break());
-        assert_eq!(c.selected_blocks, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn test_collector_block_selection_stops_at_matching_segment() -> Result<()> {
-        // Segments without the selected block are skipped; the matching segment
-        // is planned and ends planning.
-        let mut c = RefreshPlanCollector::new(0, true, false);
-        assert!(c.accept(SegmentOutcome::Unmatched)?.is_continue());
-        assert!(!c.matched_selection);
-        assert!(c.accept(planned(4, 2, some_layout()))?.is_break());
-        assert!(c.matched_selection);
-        assert_eq!(collected_indices(&c), vec![(4, 0), (4, 1)]);
-
-        // Matching segment with nothing to refresh or without paths: matched, no parts.
-        for outcome in [planned(1, 0, Ok(None)), planned(1, 2, Ok(None))] {
-            let mut c = RefreshPlanCollector::new(0, true, false);
-            assert!(c.accept(outcome)?.is_break());
-            assert!(c.matched_selection);
-            assert!(c.part_infos.is_empty());
-        }
-
-        // A segment selection matched up front stays matched.
-        let c = RefreshPlanCollector::new(0, false, true);
-        assert!(c.matched_selection);
-        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1615,23 +1912,6 @@ mod tests {
             assert_eq!(err.code(), ErrorCode::UNWIND_ERROR);
         }
 
-        // A layout that panicked is deferred like any layout error: dropped past
-        // LIMIT, reported within it.
-        let panicked = || async {
-            catch_unwind(
-                async { panic!("layout planning panicked") },
-                "virtual column refresh layout planning panicked",
-            )
-            .await
-        };
-        let mut c = RefreshPlanCollector::new(3, false, false);
-        assert!(c.accept(planned(0, 2, some_layout()))?.is_continue());
-        assert!(c.accept(planned(1, 2, panicked().await))?.is_break());
-        assert_eq!(c.selected_blocks, 2);
-        let mut c = RefreshPlanCollector::new(3, false, false);
-        assert!(c.accept(planned(0, 2, some_layout()))?.is_continue());
-        let err = c.accept(planned(1, 1, panicked().await)).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::UNWIND_ERROR);
         Ok(())
     }
 
