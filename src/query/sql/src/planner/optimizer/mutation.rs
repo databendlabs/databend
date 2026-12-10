@@ -170,7 +170,22 @@ pub(super) async fn optimize_mutation(
                 planned_input
             }
         }
-        MutationType::Update | MutationType::Delete => planned_input,
+        MutationType::Update => {
+            // An in-place UPDATE ... FROM is an inner join: with the source broadcast and each
+            // target row kept on the node that scanned it, all the matched rows of a target
+            // block are on that node.
+            if mutation.distributed && mutation.in_place.is_some() && inner_rel_op == RelOp::Join {
+                let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
+                if broadcast_to_shuffle.matcher.matches(&planned_input)
+                    && broadcast_to_shuffle.is_broadcast(&planned_input)?
+                    && target_is_local_probe(&planned_input, mutation.target_table_index)?
+                {
+                    mutation.row_id_shuffle = false;
+                }
+            }
+            planned_input
+        }
+        MutationType::Delete => planned_input,
     };
 
     Ok(Plan::DataMutation {

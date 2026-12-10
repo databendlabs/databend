@@ -611,6 +611,38 @@ impl ScalarExpr {
                 }
                 Ok(())
             }
+
+            fn visit_lambda_function(&mut self, lambda: &'a LambdaFunc) -> Result<()> {
+                // A lambda body may be evaluated over the values of several rows at once, as
+                // `json_path_transform` does.
+                if remote_expr_depends_on_other_rows(&lambda.lambda_expr) {
+                    self.depends_on_other_rows = true;
+                    return Ok(());
+                }
+                for expr in &lambda.args {
+                    self.visit(expr)?;
+                }
+                Ok(())
+            }
+        }
+
+        fn remote_expr_depends_on_other_rows(expr: &RemoteExpr) -> bool {
+            match expr {
+                RemoteExpr::Constant { .. } | RemoteExpr::ColumnRef { .. } => false,
+                RemoteExpr::Cast { expr, .. } => remote_expr_depends_on_other_rows(expr),
+                RemoteExpr::FunctionCall { id, args, .. } => {
+                    BUILTIN_FUNCTIONS
+                        .get_property(&id.name())
+                        .is_some_and(|property| property.depends_on_other_rows)
+                        || args.iter().any(remote_expr_depends_on_other_rows)
+                }
+                RemoteExpr::LambdaFunctionCall {
+                    args, lambda_expr, ..
+                } => {
+                    remote_expr_depends_on_other_rows(lambda_expr)
+                        || args.iter().any(remote_expr_depends_on_other_rows)
+                }
+            }
         }
 
         let mut visitor = DependsOnOtherRowsVisitor {

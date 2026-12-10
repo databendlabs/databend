@@ -23,7 +23,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::Utc;
+use databend_common_ast::ast::ColumnExpr;
 use databend_common_ast::ast::CreateTableSource;
+use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Statement;
 use databend_common_base::base::BuildInfo;
 use databend_common_base::base::BuildInfoRef;
@@ -66,6 +68,7 @@ use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::QuerySpecificValues;
@@ -256,6 +259,23 @@ impl DummyCatalog {
             .insert((database.to_string(), table.name().to_string()), table);
     }
 
+    fn update_table_meta(
+        &self,
+        database: &str,
+        table_name: &str,
+        update: impl FnOnce(&mut TableMeta),
+    ) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            update(&mut fake.table_info.meta);
+            tables.insert(key, Arc::new(fake));
+        }
+    }
+
     fn clear_tables(&self) {
         self.tables.write().unwrap().clear();
     }
@@ -326,6 +346,10 @@ impl Table for FakeTable {
 
     fn get_table_info(&self) -> &TableInfo {
         &self.table_info
+    }
+
+    fn cluster_key_meta(&self) -> Option<(u32, String)> {
+        self.table_info.meta.cluster_key_meta()
     }
 
     fn stream_source_table_info(&self) -> Option<&TableInfo> {
@@ -1382,7 +1406,16 @@ impl LiteTableContext {
                             let name =
                                 normalize_identifier(&column.name, &name_resolution_ctx).name;
                             let data_type = resolve_type_name(&column.data_type, not_null)?;
-                            Ok(TableField::new(&name, data_type))
+                            let computed_expr = match &column.expr {
+                                Some(ColumnExpr::Virtual(expr)) => {
+                                    Some(ComputedExpr::Virtual(expr.to_string()))
+                                }
+                                Some(ColumnExpr::Stored(expr)) => {
+                                    Some(ComputedExpr::Stored(expr.to_string()))
+                                }
+                                _ => None,
+                            };
+                            Ok(TableField::new(&name, data_type).with_computed_expr(computed_expr))
                         })
                         .collect::<Result<Vec<_>>>()?,
                     Some(CreateTableSource::Like { .. }) => {
@@ -1462,7 +1495,24 @@ impl LiteTableContext {
                     column_stats,
                     histograms,
                     stmt.table_options,
-                )
+                )?;
+                // `ENGINE = FUSE` marks the fake table as a fuse table, for the planning that
+                // depends on the engine.
+                let fuse = matches!(stmt.engine, Some(Engine::Fuse));
+                let cluster_key = stmt.cluster_by.as_ref().map(|cluster_by| {
+                    let keys = cluster_by.cluster_exprs.iter().map(ToString::to_string);
+                    format!("({})", keys.collect::<Vec<_>>().join(", "))
+                });
+                self.default_catalog
+                    .update_table_meta(&database, &table_name, |meta| {
+                        if fuse {
+                            meta.engine = "FUSE".to_string();
+                        }
+                        if let Some(cluster_key) = cluster_key {
+                            meta.cluster_key_v2 = Some((0, cluster_key));
+                        }
+                    });
+                Ok(())
             }
             _ => unsupported("lite sql harness table registration from non-DDL SQL"),
         }
