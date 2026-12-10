@@ -487,12 +487,6 @@ impl ReclusterMutator {
             .is_some_and(|ttl| ttl.block_expired(block))
     }
 
-    fn block_has_expired_rows(&self, block: &BlockMeta) -> bool {
-        self.ttl
-            .as_ref()
-            .is_some_and(|ttl| ttl.block_has_expired_rows(block))
-    }
-
     /// Build a recluster mutator directly for tests.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1258,9 +1252,11 @@ impl ReclusterMutator {
                 }
                 let virtual_column_layout = planner.build();
                 // Rewriting the blocks removes their expired rows at no extra cost.
-                let ttl_filter = block_metas
-                    .iter()
-                    .any(|(_, block)| self.block_has_expired_rows(block));
+                let ttl_filter = self.ttl.as_ref().is_some_and(|ttl| {
+                    block_metas
+                        .iter()
+                        .any(|(_, block)| ttl.block_has_expired_rows(block))
+                });
                 tasks.push(ReclusterTask {
                     parts,
                     stats,

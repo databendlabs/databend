@@ -19,6 +19,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::RemoteExpr;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::filter::FilterExecutor;
@@ -34,8 +35,8 @@ use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 
 /// What COMPACT and RECLUSTER delete by the table TTL, decided from statistics: the
-/// blocks and segments proven expired, and the expired rows of the blocks they rewrite
-/// anyway. Unexpired, NULL and unknown TTL values are kept.
+/// segments and blocks proven expired, and which of the blocks they rewrite anyway may
+/// hold expired rows. Unexpired, NULL and unknown TTL values are kept.
 #[derive(Clone)]
 pub struct TtlDrop {
     /// Built on NOT(predicate): a range that cannot keep a row has expired.
@@ -50,7 +51,7 @@ impl TtlDrop {
         filters: &Filters,
         schema: TableSchemaRef,
     ) -> Result<Self> {
-        let index = |expr: &databend_common_expression::RemoteExpr<String>| {
+        let index = |expr: &RemoteExpr<String>| {
             RangeIndex::try_create(
                 func_ctx.clone(),
                 &expr.as_expr(&BUILTIN_FUNCTIONS),
@@ -101,18 +102,11 @@ impl TtlDrop {
 }
 
 /// Removes expired rows from the blocks maintenance rewrites.
+#[derive(Clone)]
 pub struct TtlRowFilter {
     func_ctx: FunctionContext,
     /// The TTL predicate over the columns of the rewritten blocks.
     expired: Expr,
-    executor: FilterExecutor,
-}
-
-/// Each copy gets its own executor, whose selection buffers are per processor.
-impl Clone for TtlRowFilter {
-    fn clone(&self) -> Self {
-        Self::new(self.func_ctx.clone(), self.expired.clone())
-    }
 }
 
 impl TtlRowFilter {
@@ -126,33 +120,26 @@ impl TtlRowFilter {
             .filter
             .as_expr(&BUILTIN_FUNCTIONS)
             .project_column_ref(|name| schema.index_of(name))?;
-        Ok(Self::new(func_ctx, expired))
+        Ok(Self { func_ctx, expired })
     }
 
-    fn new(func_ctx: FunctionContext, expired: Expr) -> Self {
-        // The selection buffers grow to the first block.
-        let executor = FilterExecutor::new(
-            expired.clone(),
-            func_ctx.clone(),
-            0,
+    /// The block without the rows the predicate selects, so a NULL TTL value is kept.
+    pub fn filter(&self, block: DataBlock) -> Result<DataBlock> {
+        if block.is_empty() {
+            return Ok(block);
+        }
+        // Sized to the block, as DELETE does: `select_to_bitmap` may select in slices
+        // of this many rows.
+        let mut executor = FilterExecutor::new(
+            self.expired.clone(),
+            self.func_ctx.clone(),
+            block.num_rows(),
             None,
             &BUILTIN_FUNCTIONS,
             false,
         );
-        Self {
-            func_ctx,
-            expired,
-            executor,
-        }
-    }
-
-    /// The block without the rows the predicate selects, so a NULL TTL value is kept.
-    pub fn filter(&mut self, block: DataBlock) -> Result<DataBlock> {
-        if block.is_empty() {
-            return Ok(block);
-        }
-        let expired: Bitmap = self.executor.select_to_bitmap(&block)?.into();
-        if expired.null_count() == expired.len() {
+        let expired: Bitmap = executor.select_to_bitmap(&block)?.into();
+        if expired.true_count() == 0 {
             return Ok(block);
         }
         block.filter_with_bitmap(&expired.not())

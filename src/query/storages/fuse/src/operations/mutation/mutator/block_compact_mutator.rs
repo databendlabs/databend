@@ -347,8 +347,8 @@ impl BlockCompactMutator {
                         thresholds,
                         virtual_column_layout_policy,
                         column_defaults.clone(),
+                        ttl.clone(),
                     );
-                    builder.ttl = ttl.clone();
                     let parts = builder
                         .build_tasks(segment_indices, compact_segments, semaphore.clone())
                         .await?;
@@ -579,6 +579,7 @@ impl CompactTaskBuilder {
         thresholds: BlockThresholds,
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
         column_defaults: Arc<ColumnDefaults>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Self {
         Self {
             dal,
@@ -594,7 +595,7 @@ impl CompactTaskBuilder {
             total_compressed: 0,
             virtual_schemas: Vec::new(),
             column_defaults,
-            ttl: None,
+            ttl,
         }
     }
 

@@ -255,7 +255,8 @@ fn allocate_sample_targets(rows: &[usize], target_sample_size: usize) -> Result<
 /// Task-local weighted samples and the immutable plan derived from them.
 pub struct HilbertRangeExchange {
     collector_count: usize,
-    /// Each range gets at least this many of the rows that arrive.
+    /// The rows of one output block: the rows that arrive are split into
+    /// `ceil(rows / rows_per_block)` ranges, at most one per collector.
     rows_per_block: usize,
     target_sample_size: usize,
     local_sample_size: usize,

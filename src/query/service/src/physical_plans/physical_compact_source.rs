@@ -300,7 +300,7 @@ impl PhysicalPlanBuilder {
                     .compact_blocks_with_ttl(
                         self.ctx.clone(),
                         limit.clone(),
-                        Some(ttl.build(&self.ctx, tbl.as_ref())?),
+                        Some(ttl.drop.clone()),
                     )
                     .await?
             }

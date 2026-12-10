@@ -374,13 +374,9 @@ impl TableMutationAggregator {
         self
     }
 
-    /// Whether the statement applies the table TTL.
+    /// Whether the COMPACT or RECLUSTER applies the table TTL.
     pub fn with_ttl(mut self, ttl: bool) -> Self {
-        self.ttl_deletes = ttl
-            && matches!(
-                self.write_segment_ctx.kind,
-                MutationKind::Compact | MutationKind::Recluster
-            );
+        self.ttl_deletes = ttl;
         self
     }
 
@@ -912,7 +908,7 @@ impl TableMutationAggregator {
                         });
                     }
                     // There are more than 1 blocks, means that the blocks can no longer be compacted.
-                    // They can be marked as perfect blocks.
+                    // They can be marked as perfect blocks, except those the TTL left too small.
                     force_all_blocks_perfect = segment_mutation.replaced_blocks.len() > 1;
                     let mut new_blocks = Vec::new();
                     let mut new_hlls = Vec::new();

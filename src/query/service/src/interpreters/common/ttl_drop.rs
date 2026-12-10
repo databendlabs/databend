@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use databend_common_catalog::plan::Filters;
 use databend_common_catalog::table::Table;
-use databend_common_catalog::table::TableExt;
 use databend_common_exception::Result;
+use databend_common_expression::TableSchemaRef;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::ScalarBinder;
 use databend_common_sql::bind_table;
@@ -37,12 +37,17 @@ pub(crate) struct MaintenanceTtl {
     pub definition: String,
     /// The MATERIALIZE TTL predicate and its inverse.
     pub filters: Filters,
+    /// What the predicate proves expired from statistics.
+    pub drop: Arc<TtlDrop>,
+    /// The schema the predicate was bound on.
+    schema: TableSchemaRef,
 }
 
 impl MaintenanceTtl {
-    /// `None` where maintenance does not apply the TTL: tables MATERIALIZE TTL does not
-    /// support, column-oriented segments, and explicit transactions, whose deferred
-    /// commit cannot revalidate it. A binding error only skips the TTL.
+    /// `None` where maintenance does not apply the TTL: explicit transactions, whose
+    /// deferred commit cannot revalidate it; engines other than FUSE, so neither
+    /// materialized views nor dynamic tables; temporary and transient tables; and
+    /// column-oriented segments. An error only skips the TTL.
     pub fn bind(ctx: &Arc<dyn TableContext>, tbl: &Arc<dyn Table>) -> Option<Self> {
         match Self::try_bind(ctx, tbl) {
             Ok(ttl) => ttl,
@@ -66,12 +71,12 @@ impl MaintenanceTtl {
             || tbl.is_temp()
             || table_info.meta.options.contains_key("TRANSIENT")
             || tbl.is_column_oriented()
-            || tbl.check_mutable_for_maintenance().is_err()
         {
             return Ok(None);
         }
 
-        let predicate = materialize_ttl_predicate(ctx.clone(), &tbl.schema(), &definition)?;
+        let schema = tbl.schema();
+        let predicate = materialize_ttl_predicate(ctx.clone(), &schema, &definition)?;
         let (mut bind_context, metadata) = bind_table(tbl.clone())?;
         // As MATERIALIZE TTL does: keep the case of the stored names, and judge the
         // stored values, not the masked ones.
@@ -79,23 +84,21 @@ impl MaintenanceTtl {
         let mut binder = ScalarBinder::new(&mut bind_context, ctx.clone(), &names, metadata, &[]);
         binder.without_masking_policy();
         let (scalar, _) = binder.bind(&predicate)?;
-        let filters = create_push_down_filters(&ctx.get_function_context()?, &[scalar])?;
+        let func_ctx = ctx.get_function_context()?;
+        let filters = create_push_down_filters(&func_ctx, &[scalar])?;
+        let drop = Arc::new(TtlDrop::try_create(func_ctx, &filters, schema.clone())?);
         Ok(Some(Self {
             definition,
             filters,
+            drop,
+            schema,
         }))
     }
 
-    /// Whether `tbl` still has the TTL this was bound from.
+    /// Whether `tbl` still has the TTL and the schema this was bound on: MODIFY COLUMN
+    /// can change the type of the TTL column and keep its definition.
     pub fn applies_to(&self, tbl: &dyn Table) -> bool {
         tbl.get_table_info().meta.ttl.as_deref() == Some(self.definition.as_str())
-    }
-
-    pub fn build(&self, ctx: &Arc<dyn TableContext>, tbl: &dyn Table) -> Result<Arc<TtlDrop>> {
-        Ok(Arc::new(TtlDrop::try_create(
-            ctx.get_function_context()?,
-            &self.filters,
-            tbl.schema(),
-        )?))
+            && *tbl.schema() == *self.schema
     }
 }

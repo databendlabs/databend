@@ -424,19 +424,6 @@ impl ReclusterTableInterpreter {
         MaintenanceTtl::bind(&ctx, &tbl)
     }
 
-    /// The TTL of a round on `tbl`, or `None` once the table's TTL changed.
-    fn ttl_drop(&self, ttl: Option<&MaintenanceTtl>, tbl: &dyn Table) -> Option<Arc<TtlDrop>> {
-        let ttl = ttl.filter(|ttl| ttl.applies_to(tbl))?;
-        let ctx: Arc<dyn TableContext> = self.ctx.clone();
-        match ttl.build(&ctx, tbl) {
-            Ok(ttl) => Some(ttl),
-            Err(e) => {
-                warn!("recluster: skip TTL: {e}");
-                None
-            }
-        }
-    }
-
     async fn execute_recluster(
         &self,
         push_downs: &mut Option<PushDownInfo>,
@@ -470,7 +457,7 @@ impl ReclusterTableInterpreter {
         let claim_manager =
             (use_segment_claims && !tbl.is_temp()).then(CoordinationManager::instance);
         let mut claim_retries = 0;
-        let (parts, snapshot, claim_guard) = loop {
+        let (parts, snapshot, claim_guard, round_ttl) = loop {
             check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
             if tbl.cluster_key_meta().is_none() {
                 return Err(ErrorCode::UnclusteredTable(format!(
@@ -487,6 +474,8 @@ impl ReclusterTableInterpreter {
             } else {
                 HashSet::new()
             };
+            // The round selects, plans and commits by the same TTL.
+            let round_ttl = ttl.filter(|ttl| ttl.applies_to(tbl.as_ref()));
             let candidate = self
                 .build_linear_candidate(
                     tbl.as_ref(),
@@ -494,21 +483,21 @@ impl ReclusterTableInterpreter {
                     *limit,
                     linear_final_carry,
                     &claimed_segments,
-                    self.ttl_drop(ttl, tbl.as_ref()),
+                    round_ttl.map(|ttl| ttl.drop.clone()),
                 )
                 .await?;
             let Some((parts, snapshot, segments)) = candidate else {
                 return Ok(ReclusterRoundOutcome::NoParts);
             };
             let Some(claim_manager) = &claim_manager else {
-                break (parts, snapshot, None);
+                break (parts, snapshot, None, round_ttl);
             };
 
             let claim = claim_manager
                 .try_segment_claim(self.ctx.clone(), tbl.get_id(), segments)
                 .await?;
             if claim.is_some() {
-                break (parts, snapshot, claim);
+                break (parts, snapshot, claim, round_ttl);
             }
 
             metrics_inc_segment_claim_conflicts();
@@ -532,8 +521,13 @@ impl ReclusterTableInterpreter {
             tbl = self.ctx.get_table(catalog, database, table).await?;
             check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
         };
-        let mut physical_plan =
-            self.build_linear_plan(tbl.as_ref(), parts, snapshot, claim_manager.is_some(), ttl)?;
+        let mut physical_plan = self.build_linear_plan(
+            tbl.as_ref(),
+            parts,
+            snapshot,
+            claim_manager.is_some(),
+            round_ttl,
+        )?;
         physical_plan.adjust_plan_id(&mut 0);
         let mut build_res =
             build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;

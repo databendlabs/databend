@@ -196,7 +196,7 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                 let mut block = DataBlock::concat(&blocks)?;
                 let mut ttl_deleted_rows = 0;
                 if ttl_filter {
-                    let ttl = self.ttl.as_mut().ok_or_else(|| {
+                    let ttl = self.ttl.as_ref().ok_or_else(|| {
                         ErrorCode::Internal("compact task filters expired rows without a TTL")
                     })?;
                     let rows = block.num_rows();
