@@ -46,6 +46,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use arrow_schema::Schema;
+use bytes::Bytes;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
@@ -746,6 +747,9 @@ impl SegmentZoneMapFile {
         for (field_id, _) in misses {
             let truncated = || invalid(&self.path, format!("truncated field {field_id}"));
             let bytes = read.unit(field_id).ok_or_else(truncated)?;
+            // The cache charges the field's length: copy it out of the merged read buffer so
+            // that a cached field does not keep the whole buffer alive.
+            let bytes = Bytes::copy_from_slice(&bytes);
             caches.fill(
                 &self.chunk_key(group, field_id as usize),
                 SegmentZoneMapChunk::new(bytes.clone()),

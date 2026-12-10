@@ -159,8 +159,8 @@ impl MergeIOReader {
     /// [`REMOTE_MAX_UNCHECKED_SPAN`] spends at most [`REMOTE_MAX_HOLE_PERCENT`] of its useful
     /// bytes on holes. `read_settings` only widen the gap and the span.
     ///
-    /// Overlapping ranges always merge, so each range lies in one merged range and no byte is
-    /// read twice.
+    /// Overlapping ranges merge first, so each range lies in one merged range and no byte is
+    /// read twice; the bounds apply to merging the disjoint ranges that result.
     fn merge_remote_ranges(
         read_settings: &ReadSettings,
         ranges: impl Iterator<Item = Range<u64>>,
@@ -170,30 +170,33 @@ impl MergeIOReader {
         let mut ranges: Vec<_> = ranges.collect();
         ranges.sort_by_key(|range| range.start);
 
-        // Each merged range with the bytes of the ranges it serves.
-        let mut merged: Vec<(Range<u64>, u64)> = Vec::with_capacity(ranges.len());
+        let mut disjoint: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
         for range in ranges {
+            match disjoint.last_mut() {
+                Some(last) if range.start < last.end => last.end = last.end.max(range.end),
+                _ => disjoint.push(range),
+            }
+        }
+
+        // Each merged range with the bytes of the ranges it serves.
+        let mut merged: Vec<(Range<u64>, u64)> = Vec::with_capacity(disjoint.len());
+        for range in disjoint {
+            let len = range.end - range.start;
             if let Some((last, useful)) = merged.last_mut() {
-                if range.start < last.end {
-                    *useful += range.end.saturating_sub(last.end);
-                    last.end = last.end.max(range.end);
-                    continue;
-                }
                 let span = range.end - last.start;
-                let merged_useful = *useful + (range.end - range.start);
+                let merged_useful = *useful + len;
                 let hole = span - merged_useful;
                 if range.start - last.end <= max_gap_size
                     && span <= max_range_size
                     && (span <= REMOTE_MAX_UNCHECKED_SPAN
-                        || hole.saturating_mul(100)
-                            <= merged_useful.saturating_mul(REMOTE_MAX_HOLE_PERCENT))
+                        || u128::from(hole) * 100
+                            <= u128::from(merged_useful) * u128::from(REMOTE_MAX_HOLE_PERCENT))
                 {
                     last.end = range.end;
                     *useful = merged_useful;
                     continue;
                 }
             }
-            let len = range.end - range.start;
             merged.push((range, len));
         }
         merged.into_iter().map(|(range, _)| range).collect()
@@ -279,6 +282,16 @@ mod tests {
         assert_eq!(merge(true, &[0..9 * MIB, 4 * MIB..10 * MIB]), vec![
             0..10 * MIB
         ]);
+
+        // An overlap merges before the bounds apply, so it cannot carry a merge past them.
+        assert_eq!(
+            merge(true, &[0..KIB, 126 * KIB..128 * KIB, 127 * KIB..129 * KIB]),
+            vec![0..KIB, 126 * KIB..129 * KIB]
+        );
+        assert_eq!(
+            merge(true, &[0..MIB, MIB..7 * MIB, 6 * MIB..9 * MIB]),
+            vec![0..MIB, MIB..9 * MIB]
+        );
     }
 
     #[derive(Debug)]
