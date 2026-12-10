@@ -77,6 +77,7 @@ use super::query::HttpQuery;
 use super::query::HttpQueryRequest;
 use super::query::HttpQueryResponseInternal;
 use super::query::PageManager;
+use super::query::QueryOwner;
 use super::query::QueryStart;
 use super::query::ReplayRefusal;
 use super::query::ResponseState;
@@ -765,12 +766,16 @@ pub(crate) async fn query_handler(
             "New query request{}{}", agent_info, client_session_id_info);
 
         let http_query_manager = HttpQueryManager::instance();
-        let mut reservation = match http_query_manager.reserve_query(&ctx.query_id) {
+        let mut reservation = match http_query_manager
+            .reserve_query(&ctx.query_id, QueryOwner::of(ctx))
+        {
             QueryStart::Reserved(reservation) => reservation,
             QueryStart::Existing(query) => {
                 return recover_submitted_query(ctx, query_result_format, attempt, &query).await;
             }
-            QueryStart::Preparing => {
+            QueryStart::Preparing(owner) => {
+                // As for a registered query in `recover_submitted_query`.
+                owner.check(ctx, attempt.0.is_some())?;
                 return Ok(submission_outcome_unknown(
                     ctx,
                     attempt,
@@ -1636,8 +1641,16 @@ mod tests {
         let ep = Route::new().nest("/v1", query_route());
         let manager = HttpQueryManager::instance();
         let query_id = "pending-submission-test";
-        let QueryStart::Reserved(reservation) = manager.reserve_query(query_id) else {
-            panic!("initial reservation must succeed");
+        let reserve = |user_name: &str| {
+            let owner = QueryOwner {
+                tenant: GlobalConfig::instance().query.tenant_id.clone(),
+                user_name: user_name.to_string(),
+                client_session_id: None,
+            };
+            let QueryStart::Reserved(reservation) = manager.reserve_query(query_id, owner) else {
+                panic!("initial reservation must succeed");
+            };
+            reservation
         };
 
         let submit = |attempt| {
@@ -1652,7 +1665,14 @@ mod tests {
                     .body(r#"{"sql":"SELECT 1"}"#),
             )
         };
+        // Another user does not learn that the ID is in use.
+        let reservation = reserve("other_user");
+        let error = submit("1").await.err().unwrap();
+        assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
+        drop(reservation);
+
         // Hold the same registry entry that the first handler owns across try_create.
+        let reservation = reserve("root");
         for attempt in ["0", "1"] {
             let response = submit(attempt).await?;
             assert_eq!(response.status(), StatusCode::CONFLICT);

@@ -415,7 +415,7 @@ fn readable_kind(table: &dyn Table, database: &str) -> std::result::Result<Reada
     let engine = table.engine();
     if engine == VIEW_ENGINE {
         Ok(Readable::View)
-    } else if is_fuse_engine(engine) || database.eq_ignore_ascii_case("system") {
+    } else if is_fuse_engine(engine) || database == "system" {
         Ok(Readable::Table)
     } else if engine == MATERIALIZED_VIEW_ENGINE {
         Err("is a materialized view".to_string())

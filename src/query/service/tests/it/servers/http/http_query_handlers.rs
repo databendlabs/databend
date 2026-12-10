@@ -3214,6 +3214,9 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
         "CREATE TABLE query_attempt_t (a INT)",
         "CREATE VIEW query_attempt_v AS SELECT a FROM query_attempt_t",
         "CREATE SEQUENCE query_attempt_seq",
+        // Only the built-in `system` database holds system tables.
+        r#"CREATE DATABASE "SYSTEM""#,
+        r#"CREATE TABLE "SYSTEM".query_attempt_mem (a INT) ENGINE = Memory"#,
     ] {
         let (status, created) =
             post_sql_to_endpoint_new_session(&ep, sql, 5, HeaderMap::new()).await?;
@@ -3286,6 +3289,11 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
             "table function `fuse_snapshot`",
         ),
         (
+            "attempt-user-system-db",
+            r#"SELECT * FROM "SYSTEM".query_attempt_mem"#,
+            "the statement cannot be shown to be replay safe",
+        ),
+        (
             "attempt-unknown-table",
             "SELECT * FROM query_attempt_missing",
             "the statement cannot be shown to be replay safe",
@@ -3293,7 +3301,7 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     ] {
         let message = assert_refused(post(query_id, "1", sql).await?).await?;
         assert!(message.contains(reason), "{sql}: {message}");
-        assert!(!message.contains("query_attempt_missing"), "{message}");
+        assert!(!message.contains("query_attempt_m"), "{message}");
     }
 
     for (sql, expected) in [

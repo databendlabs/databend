@@ -1235,23 +1235,31 @@ impl HttpQuery {
     /// These fields are immutable, including after the executor releases its session.
     pub(crate) fn check_owner(&self, ctx: &HttpQueryContext) -> poem::error::Result<()> {
         if self.owner_tenant != ctx.authenticated_tenant || self.user_name != ctx.user_name {
-            return Err(poem::error::Error::from_string(
-                "Authentication error: query owner mismatch",
-                StatusCode::UNAUTHORIZED,
-            ));
+            return Err(query_owner_mismatch());
         }
         Ok(())
     }
 
     pub fn check_client_session_id(&self, id: &Option<String>) -> poem::error::Result<()> {
         if *id != self.client_session_id {
-            return Err(poem::error::Error::from_string(
-                "Authentication error: client session mismatch",
-                StatusCode::UNAUTHORIZED,
-            ));
+            return Err(client_session_mismatch());
         }
         Ok(())
     }
+}
+
+pub(crate) fn query_owner_mismatch() -> poem::error::Error {
+    poem::error::Error::from_string(
+        "Authentication error: query owner mismatch",
+        StatusCode::UNAUTHORIZED,
+    )
+}
+
+pub(crate) fn client_session_mismatch() -> poem::error::Error {
+    poem::error::Error::from_string(
+        "Authentication error: client session mismatch",
+        StatusCode::UNAUTHORIZED,
+    )
 }
 
 #[cfg(test)]

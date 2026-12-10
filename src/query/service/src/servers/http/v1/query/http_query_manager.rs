@@ -28,6 +28,7 @@ use databend_common_base::runtime::GlobalControlRuntime;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_app::tenant::Tenant;
 use databend_storages_common_session::TxnManagerRef;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -39,6 +40,8 @@ use crate::servers::http::v1::query::http_query::ClientStateClosed;
 use crate::servers::http::v1::query::http_query::HttpQuery;
 use crate::servers::http::v1::query::http_query::ServerInfo;
 use crate::servers::http::v1::query::http_query::TimeoutResult;
+use crate::servers::http::v1::query::http_query::client_session_mismatch;
+use crate::servers::http::v1::query::http_query::query_owner_mismatch;
 use crate::servers::http::v1::query::page_manager::PageManager;
 
 #[derive(Clone, Debug, Copy, Eq, PartialEq)]
@@ -58,15 +61,44 @@ impl Display for CloseReason {
     }
 }
 
+/// Who may see a query ID while it is reserved, as [`HttpQuery::check_owner`]
+/// and [`HttpQuery::check_client_session_id`] check once it is registered.
+#[derive(Clone)]
+pub(crate) struct QueryOwner {
+    pub(crate) tenant: Tenant,
+    pub(crate) user_name: String,
+    pub(crate) client_session_id: Option<String>,
+}
+
+impl QueryOwner {
+    pub(crate) fn of(ctx: &HttpQueryContext) -> Self {
+        QueryOwner {
+            tenant: ctx.authenticated_tenant.clone(),
+            user_name: ctx.user_name.clone(),
+            client_session_id: ctx.client_session_id.clone(),
+        }
+    }
+
+    pub(crate) fn check(&self, ctx: &HttpQueryContext, check_session: bool) -> poem::Result<()> {
+        if self.tenant != ctx.authenticated_tenant || self.user_name != ctx.user_name {
+            return Err(query_owner_mismatch());
+        }
+        if check_session && self.client_session_id != ctx.client_session_id {
+            return Err(client_session_mismatch());
+        }
+        Ok(())
+    }
+}
+
 enum QueryEntry {
-    Preparing,
+    Preparing(QueryOwner),
     Registered(Arc<HttpQuery>),
 }
 
 pub(crate) enum QueryStart {
     Reserved(QueryReservation),
     Existing(Arc<HttpQuery>),
-    Preparing,
+    Preparing(QueryOwner),
 }
 
 pub(crate) struct QueryReservation {
@@ -102,7 +134,7 @@ impl QueryReservation {
         {
             let mut queries = self.manager.queries.write();
             let entry = queries.entries.get_mut(&self.query_id).unwrap();
-            debug_assert!(matches!(entry, QueryEntry::Preparing));
+            debug_assert!(matches!(entry, QueryEntry::Preparing(_)));
             *entry = QueryEntry::Registered(query.clone());
             queries.num_active_queries += 1;
         }
@@ -117,7 +149,7 @@ impl Drop for QueryReservation {
         if !self.registered {
             // Preparation failed or the request was canceled before execution was spawned.
             let entry = self.manager.queries.write().entries.remove(&self.query_id);
-            debug_assert!(matches!(entry, Some(QueryEntry::Preparing)));
+            debug_assert!(matches!(entry, Some(QueryEntry::Preparing(_))));
         }
     }
 }
@@ -210,15 +242,15 @@ impl HttpQueryManager {
         self.queries.read().get(query_id)
     }
 
-    pub(crate) fn reserve_query(self: &Arc<Self>, query_id: &str) -> QueryStart {
+    pub(crate) fn reserve_query(self: &Arc<Self>, query_id: &str, owner: QueryOwner) -> QueryStart {
         let mut queries = self.queries.write();
         match queries.entries.get(query_id) {
-            Some(QueryEntry::Preparing) => QueryStart::Preparing,
+            Some(QueryEntry::Preparing(owner)) => QueryStart::Preparing(owner.clone()),
             Some(QueryEntry::Registered(query)) => QueryStart::Existing(query.clone()),
             None => {
                 queries
                     .entries
-                    .insert(query_id.to_owned(), QueryEntry::Preparing);
+                    .insert(query_id.to_owned(), QueryEntry::Preparing(owner));
                 QueryStart::Reserved(QueryReservation {
                     manager: self.clone(),
                     query_id: query_id.to_owned(),
