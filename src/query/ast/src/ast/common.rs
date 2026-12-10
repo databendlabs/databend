@@ -104,7 +104,8 @@ impl Identifier {
     /// A resolved name used as an unquoted identifier. Binding folds it again, so it
     /// only resolves to `name` when `name` is a plain lowercase name, and it is written
     /// verbatim. Some code builds identifiers this way; it is kept to not change their
-    /// behavior.
+    /// behavior. Code that writes a resolved name as SQL text quotes it where needed,
+    /// such as with `NameResolutionContext::resolved_identifier`.
     pub fn resolved_as_unquoted(span: Span, name: impl Into<String>) -> Self {
         Self::unquoted(span, name)
     }

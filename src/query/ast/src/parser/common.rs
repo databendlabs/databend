@@ -44,6 +44,7 @@ use crate::ast::IdentifierType;
 use crate::ast::SetType;
 use crate::ast::TableRef;
 use crate::ast::TableReference;
+use crate::ast::quote::NamePosition;
 use crate::ast::quote::QuotedIdent;
 use crate::parser::Error;
 use crate::parser::ErrorKind;
@@ -151,19 +152,19 @@ pub fn lambda_params(i: Input) -> IResult<Vec<Identifier>> {
 }
 
 pub fn ident(i: Input) -> IResult<Identifier> {
-    non_reserved_identifier(|token| token.is_reserved_ident(false))(i)
+    non_reserved_identifier(|token| NamePosition::Ident.reserves(token))(i)
 }
 
 pub fn grant_ident(i: Input) -> IResult<Identifier> {
-    non_reserved_identifier(|token| token.is_grant_reserved_ident(false, true))(i)
+    non_reserved_identifier(|token| NamePosition::GrantObject.reserves(token))(i)
 }
 
 pub fn plain_ident(i: Input) -> IResult<Identifier> {
-    plain_identifier(|token| token.is_reserved_ident(false))(i)
+    plain_identifier(|token| NamePosition::Ident.reserves(token))(i)
 }
 
 pub fn ident_after_as(i: Input) -> IResult<Identifier> {
-    non_reserved_identifier(|token| token.is_reserved_ident(true))(i)
+    non_reserved_identifier(|token| NamePosition::AfterAs.reserves(token))(i)
 }
 
 pub fn function_name(i: Input) -> IResult<Identifier> {

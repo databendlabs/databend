@@ -105,35 +105,71 @@ unset variable (c1, c2)
 
 # The column names of a view are stored in its definition too, each as one identifier.
 statement ok
-create or replace view v(x) as select id from t
+create or replace view v("a) cross join identifier_variable.cards --") as select id from t
 
 query TT
 show create table v
 ----
-v CREATE VIEW `identifier_variable`.`v` AS SELECT * FROM (SELECT id FROM identifier_variable.t) AS v(x)
+v CREATE VIEW `identifier_variable`.`v` AS SELECT * FROM (SELECT id FROM identifier_variable.t) AS v(`a) cross join identifier_variable.cards --`)
 
 query I
-select x from v
+select * from v
 ----
 2
 
-# A column name that is not a plain name cannot be stored as an unquoted identifier.
-statement error 1005
-create or replace view v("a) cross join identifier_variable.cards --") as select id from t
+# A column name resolves to the name it was created with, with the same settings.
+statement ok
+create or replace view v("Id", "from", x) as select id, pan, 1 from t
 
-# Nor can a reserved word from a variable, as a column name or as the view name.
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT * FROM (SELECT id, pan, 1 FROM identifier_variable.t) AS v(`Id`, `from`, x)
+
+query ITI
+select "Id", "from", x from v
+----
+2 own 1
+
+# The view name and column names from a variable are resolved names too: a reserved
+# word is quoted where it is reserved, so that it reads back as that name: `from` is
+# reserved as a column name, not after `AS`.
 statement ok
 set variable alias = 'from'
 
-statement error (?s)1005.*from a variable cannot be written as SQL text
+statement ok
 create or replace view v(identifier($alias)) as select id from t
 
-statement error (?s)1005.*from a variable cannot be written as SQL text
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT * FROM (SELECT id FROM identifier_variable.t) AS v(`from`)
+
+statement ok
 create or replace view identifier($alias)(x) as select id from t
 
-# A keyword in a stored column name splits into tokens of another meaning.
-statement error (?s)1005.*is not quoted and cannot be written as SQL text
+query TT
+show create table "from"
+----
+from CREATE VIEW `identifier_variable`.`from` AS SELECT * FROM (SELECT id FROM identifier_variable.t) AS from(x)
+
+query I
+select x from "from"
+----
+2
+
+statement ok
+drop view "from"
+
+# A keyword followed by a non-ASCII identifier character is two tokens unquoted, so a
+# stored key quotes it.
+statement ok
 create or replace table bad_key("not列" boolean, "列" boolean) cluster by ("not列")
+
+query T
+select cluster_by from system.tables where database = 'identifier_variable' and name = 'bad_key'
+----
+("not列")
 
 # Script variables name identifiers the same way: the statement is written as SQL text
 # with the value in place, so a value that is not one identifier token is rejected.

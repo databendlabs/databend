@@ -30,6 +30,7 @@ use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::format_sql;
+use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::visit::WalkMut;
@@ -93,21 +94,23 @@ impl Binder {
         let definition = if column_names.is_empty() {
             subquery.clone()
         } else {
-            // The names are written unquoted, as they were before; an identifier keeps
-            // its type, so the value of `IDENTIFIER($var)` is checked when it is written.
-            let as_unquoted = |ident: &Identifier, name: &str| Identifier {
-                name: name.to_string(),
-                quote: None,
-                ..ident.clone()
-            };
             let definition = view_definition_with_columns(
                 &query,
-                as_unquoted(view, &view_name),
-                columns
+                self.name_resolution_ctx.resolved_identifier(
+                    view.span,
+                    &view_name,
+                    NamePosition::AfterAs,
+                )?,
+                column_names
                     .iter()
-                    .zip(&column_names)
-                    .map(|(ident, name)| as_unquoted(ident, name))
-                    .collect(),
+                    .map(|name| {
+                        self.name_resolution_ctx.resolved_identifier(
+                            None,
+                            name,
+                            NamePosition::Ident,
+                        )
+                    })
+                    .collect::<Result<_>>()?,
             );
             format_sql(&definition, FormatOptions::PERSISTED)?
         };

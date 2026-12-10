@@ -101,9 +101,8 @@ pub enum IdentifierFormat {
     ///
     /// Whether a plain name is a keyword that is not read as an identifier depends on
     /// where it is, so it is not checked: the parser accepts every unquoted name it read
-    /// at its position. A name that code puts into an AST unquoted, rather than one the
-    /// parser read, is written as it is: whether it reads back as that name is up to
-    /// the code that built it.
+    /// at its position. Code that puts a name it did not read into an AST quotes it
+    /// where needed, see `ident_needs_quote_anywhere`.
     RoundTrip,
 }
 

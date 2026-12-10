@@ -19,7 +19,8 @@ use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::format_sql;
 use databend_common_ast::ast::format_sql_alternate;
-use databend_common_ast::ast::quote::ident_opt_quote;
+use databend_common_ast::ast::quote::stored_ident_list_quote;
+use databend_common_ast::ast::quote::stored_key_column_quote;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_cluster_key_exprs;
 use databend_common_ast::parser::parse_comma_separated_idents;
@@ -101,12 +102,9 @@ pub fn rename_column_in_cluster_key(
     old_column: &str,
     new_column: &str,
 ) -> Result<Option<String>> {
-    // `cluster_key` is persisted in table metadata and may have been stored with different
-    // quoting rules than the current session dialect. Use a dialect that accepts both.
-    let sql_dialect = Dialect::default();
     // new_column is already resolved by the binder. Quote it under fixed rules,
     // not according to the session that happens to perform the rename.
-    let new_quote = ident_opt_quote(new_column, false, true, sql_dialect);
+    let new_quote = stored_key_column_quote(new_column);
 
     let mut exprs = parse_cluster_key_exprs(cluster_key)?;
     let mut renamer = ColumnRenamer {
@@ -148,7 +146,7 @@ pub fn rename_column_in_ttl(
         new: new_column,
         // new_column is already resolved by the binder. Quote it for default
         // rules, not according to the session that happens to perform the rename.
-        new_quote: ident_opt_quote(new_column, false, true, Dialect::default()),
+        new_quote: stored_key_column_quote(new_column),
         changed: false,
     };
     expr.drive_mut(&mut renamer);
@@ -180,7 +178,7 @@ pub fn rename_column_in_comma_separated_ident(
     let name_resolution_ctx = NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
     // new_column is already resolved by the binder. Quote it under fixed rules,
     // not according to the session that happens to perform the rename.
-    let new_quote = ident_opt_quote(new_column, false, true, sql_dialect);
+    let new_quote = stored_ident_list_quote(new_column);
 
     let mut changed = false;
     for ident in idents.iter_mut() {
@@ -204,8 +202,6 @@ pub fn rename_column_in_comma_separated_ident(
 
 #[cfg(test)]
 mod tests {
-    use databend_common_ast::ast::quote::ident_opt_quote;
-    use databend_common_ast::parser::Dialect;
     use databend_common_exception::Result;
 
     use super::rename_column_in_cluster_key;
@@ -222,10 +218,18 @@ mod tests {
         let updated = rename_column_in_cluster_key("(col2)", "col2", "newcol")?;
         assert_eq!(updated, Some("(newcol)".to_string()));
 
-        // An unrelated mixed-case column keeps its stored form instead of being
+        // An unrelated mixed-case column keeps its stored name instead of being
         // re-normalized with this session's settings.
         let updated = rename_column_in_cluster_key("(\"EventTime\", col2)", "col2", "newcol")?;
         assert_eq!(updated, Some("(\"EventTime\", newcol)".to_string()));
+
+        // A reserved keyword is quoted: unquoted, `(from)` is parsed as no key at all.
+        let updated = rename_column_in_cluster_key("(col2)", "col2", "from")?;
+        assert_eq!(updated, Some("(\"from\")".to_string()));
+
+        // A keyword that reads back as the column stays unquoted, as before.
+        let updated = rename_column_in_cluster_key("(col2)", "col2", "type")?;
+        assert_eq!(updated, Some("(type)".to_string()));
 
         Ok(())
     }
@@ -234,17 +238,6 @@ mod tests {
     async fn test_rename_column_in_option_keeps_required_quote() -> Result<()> {
         let fixture = TestFixture::setup().await?;
         let ctx = fixture.new_query_ctx().await?;
-
-        let quoted_ident_case_sensitive = true;
-        let force_quoted_ident = false;
-        let quote_needed = ident_opt_quote(
-            "NewCol",
-            force_quoted_ident,
-            quoted_ident_case_sensitive,
-            Dialect::default(),
-        )
-        .is_some();
-        assert!(quote_needed);
 
         let mut definition = "col1,col2".to_string();
         rename_column_in_comma_separated_ident(ctx.as_ref(), &mut definition, "col2", "NewCol")?;

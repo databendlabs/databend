@@ -21,9 +21,19 @@ use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::Statement;
+use databend_common_ast::ast::TableRef;
+use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::format_sql;
 use databend_common_ast::ast::format_sql_alternate;
+use databend_common_ast::ast::quote::NamePosition;
+use databend_common_ast::ast::quote::ident_needs_quote_anywhere;
+use databend_common_ast::ast::quote::ident_needs_quote_at;
+use databend_common_ast::ast::quote::ident_opt_quote;
+use databend_common_ast::ast::quote::stored_ident_list_quote;
+use databend_common_ast::ast::quote::stored_key_column_quote;
 use databend_common_ast::parser::Dialect;
+use databend_common_ast::parser::parse_cluster_key_exprs;
+use databend_common_ast::parser::parse_comma_separated_idents;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::parse_sql;
 use databend_common_ast::parser::token::TokenKind;
@@ -162,6 +172,35 @@ fn test_persisted_rejects_unquoted_names_that_are_not_plain() {
     for name in ["not列", "select列", "~", "@s", "$1", "$abc", ""] {
         let error = format_sql(&column(name), FormatOptions::PERSISTED).unwrap_err();
         assert!(error.1.contains("is not quoted"), "{name:?}: {}", error.1);
+    }
+
+    // A keyword followed by a non-ASCII identifier character is two tokens: unquoted,
+    // `SELECT current_date列 FROM t` reads as `SELECT current_date() AS 列 FROM t`.
+    for name in ["current_date列", "select列", "From列"] {
+        assert!(
+            format_sql(&column(name), FormatOptions::PERSISTED).is_err(),
+            "{name}"
+        );
+        let quoted = Identifier::from_name_with_quoted(None, name, Some('"'));
+        let sql = format!(
+            "SELECT {} FROM t",
+            format_sql(&quoted, FormatOptions::PERSISTED).unwrap()
+        );
+        let stmt = parse_query(&sql, Dialect::PostgreSQL);
+        let Statement::Query(query) = &stmt else {
+            panic!("{sql}")
+        };
+        let SetExpr::Select(select) = &query.body else {
+            panic!("{sql}")
+        };
+        let [SelectTarget::AliasedExpr { expr, alias: None }] = select.select_list.as_slice()
+        else {
+            panic!("{sql}")
+        };
+        assert!(
+            matches!(expr.as_ref(), Expr::ColumnRef { column: ColumnRef { column: ColumnID::Name(c), .. }, .. } if c.name == name),
+            "{sql}"
+        );
     }
 
     // Display writes what the AST holds.
@@ -341,6 +380,95 @@ fn names_to_check() -> Vec<String> {
     names
 }
 
+/// The identifiers of the qualifiers of `SELECT d.t.c FROM c.d.t`, written with `sql`
+/// for `d` and `c`, when `sql` parses to a statement of that form.
+fn qualifiers(sql: &str, dialect: Dialect) -> Option<[Identifier; 3]> {
+    let mut stmt = parse_sql(&tokenize_sql(sql).ok()?, dialect).ok()?.0;
+    let Statement::Query(query) = &mut stmt else {
+        return None;
+    };
+    let SetExpr::Select(select) = &mut query.body else {
+        return None;
+    };
+    let [SelectTarget::AliasedExpr { expr, .. }] = select.select_list.as_mut_slice() else {
+        return None;
+    };
+    let Expr::ColumnRef {
+        column: ColumnRef {
+            database: Some(column_database),
+            ..
+        },
+        ..
+    } = expr.as_mut()
+    else {
+        return None;
+    };
+    let [
+        TableReference::Table {
+            table:
+                TableRef {
+                    catalog: Some(catalog),
+                    database: Some(database),
+                    ..
+                },
+            ..
+        },
+    ] = select.from.as_mut_slice()
+    else {
+        return None;
+    };
+    let placeholder = Identifier::plain(None, "x");
+    let found = [
+        std::mem::replace(column_database, placeholder.clone()),
+        std::mem::replace(catalog, placeholder.clone()),
+        std::mem::replace(database, placeholder),
+    ];
+    // Nothing but the qualifiers comes from the name.
+    (stmt.to_string() == "SELECT x.t.c FROM x.x.t").then_some(found)
+}
+
+/// `ident_needs_quote_anywhere` holds exactly for the names that do not read back
+/// unquoted as one identifier as a database or table qualifier, in every dialect, and such
+/// a name reads back when it is quoted with a backtick.
+#[test]
+fn test_ident_needs_quote_anywhere_for_qualifiers() {
+    let template = |name: &str| format!("SELECT {name}.t.c FROM {name}.{name}.t");
+    let mut failures = vec![];
+    for name in names_to_check() {
+        let quote = ident_needs_quote_anywhere(&name).then_some('`');
+        let ident = Identifier::from_name_with_quoted(None, name.clone(), quote);
+        let written = format_sql(&ident, FormatOptions::PERSISTED).unwrap();
+        for dialect in [
+            Dialect::PostgreSQL,
+            Dialect::MySQL,
+            Dialect::Hive,
+            Dialect::Experimental,
+        ] {
+            let sql = template(&written);
+            let reads_back = qualifiers(&sql, dialect).is_some_and(|read| {
+                read.iter()
+                    .all(|read| read.name == name && read.is_quoted() == ident.is_quoted())
+            });
+            if !reads_back {
+                failures.push(format!("{dialect:?}: written {sql}"));
+            }
+
+            let verbatim = template(&name);
+            let reads_back_unquoted = qualifiers(&verbatim, dialect).is_some_and(|read| {
+                read.iter()
+                    .all(|read| read.name == name && !read.is_quoted())
+            });
+            if reads_back_unquoted == ident.is_quoted() {
+                failures.push(format!(
+                    "{dialect:?}: quoted={} but verbatim reads back={reads_back_unquoted}: {verbatim}",
+                    ident.is_quoted()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Statements with an identifier `zzph` at each kind of position that a name written by
 /// the code, or the value of `IDENTIFIER($var)`, can take in an expression or a query.
 const NAME_POSITIONS: &[&str] = &[
@@ -450,4 +578,212 @@ fn test_variable_values_read_back_at_every_position() {
     for (name, position) in rejected {
         assert!(!is_ident_token(&name), "{name:?} at {position}");
     }
+}
+
+/// Statements with an identifier `zzph` as qualifiers and table aliases.
+const QUALIFIER_POSITIONS: &[&str] = &[
+    "SELECT a FROM zzph.t",
+    "SELECT a FROM zzph.zzph.t",
+    "SELECT zzph.t.a FROM zzph.t",
+    "SELECT zzph.a FROM t AS zzph",
+    "SELECT * FROM (SELECT 1) AS zzph(zzph)",
+    "SELECT * FROM (SELECT 1, 2) AS zzph(zzph, zzph)",
+];
+
+/// A name quoted only where `ident_needs_quote_anywhere` holds, as
+/// `NameResolutionContext::resolved_identifier` writes the catalog, database and table
+/// qualifiers and the table alias of a stored query, keeps its meaning there.
+#[test]
+fn test_qualifiers_and_table_aliases_read_back() {
+    let rejected = check_names_at_positions(QUALIFIER_POSITIONS, &|name| {
+        let quote = ident_needs_quote_anywhere(name).then_some('`');
+        Identifier::from_name_with_quoted(None, name, quote)
+    });
+    assert!(rejected.is_empty(), "{rejected:?}");
+}
+
+/// A column name of a stored key is read back as that column, and it is only quoted
+/// where stored keys did not quote it before when that did not read back.
+#[test]
+fn test_stored_key_column_quote() {
+    let base_quote = |name: &str| ident_opt_quote(name, false, true, Dialect::default());
+    let read_column = |sql: &str| match parse_cluster_key_exprs(sql).ok()?.as_slice() {
+        [
+            Expr::ColumnRef {
+                column:
+                    ColumnRef {
+                        database: None,
+                        table: None,
+                        column: ColumnID::Name(ident),
+                    },
+                ..
+            },
+        ] => Some(ident.clone()),
+        _ => None,
+    };
+    let mut failures = vec![];
+    for name in names_to_check() {
+        let quote = stored_key_column_quote(&name);
+        let written = Identifier::from_name_with_quoted(None, name.clone(), quote);
+        let sql = format!(
+            "({})",
+            format_sql(&written, FormatOptions::PERSISTED).unwrap()
+        );
+        if read_column(&sql)
+            .is_none_or(|read| read.name != name || read.is_quoted() != quote.is_some())
+        {
+            failures.push(format!("{name:?}: {sql} does not read back"));
+        }
+        if quote.is_some() && base_quote(&name).is_none() {
+            let unquoted = format!("({name})");
+            if read_column(&unquoted).is_some_and(|read| read.name == name) {
+                failures.push(format!("{name:?}: quoted, but {unquoted} reads back"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    for name in ["type", "date", "status", "row", "top", "interval", "exists"] {
+        assert_eq!(stored_key_column_quote(name), None, "{name}");
+    }
+    for name in [
+        "from",
+        "order",
+        "current_date",
+        "current_timestamp",
+        "true",
+        "null",
+        "~",
+        "current_date列",
+        "EventTime",
+        "my col",
+    ] {
+        assert_eq!(stored_key_column_quote(name), Some('"'), "{name}");
+    }
+}
+
+/// A column name of a stored comma-separated list of identifiers is read back as that
+/// identifier, and it is only quoted where it did not read back unquoted before.
+#[test]
+fn test_stored_ident_list_quote() {
+    let base_quote = |name: &str| ident_opt_quote(name, false, true, Dialect::default());
+    let read_ident = |sql: &str| {
+        let tokens = tokenize_sql(sql).ok()?;
+        match parse_comma_separated_idents(&tokens, Dialect::default())
+            .ok()?
+            .as_slice()
+        {
+            [ident] => Some(ident.clone()),
+            _ => None,
+        }
+    };
+    let mut failures = vec![];
+    for name in names_to_check() {
+        let quote = stored_ident_list_quote(&name);
+        let written = Identifier::from_name_with_quoted(None, name.clone(), quote);
+        let sql = format_sql(&written, FormatOptions::PERSISTED).unwrap();
+        if read_ident(&sql)
+            .is_none_or(|read| read.name != name || read.is_quoted() != quote.is_some())
+        {
+            failures.push(format!("{name:?}: {sql} does not read back"));
+        }
+        if quote.is_some()
+            && base_quote(&name).is_none()
+            && read_ident(&name).is_some_and(|read| read.name == name)
+        {
+            failures.push(format!("{name:?}: quoted, but {name} reads back"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    for name in ["type", "date", "current_date", "interval"] {
+        assert_eq!(stored_ident_list_quote(name), None, "{name}");
+    }
+    for name in ["from", "select", "NewCol"] {
+        assert_eq!(stored_ident_list_quote(name), Some('"'), "{name}");
+    }
+}
+
+/// Whether the statement `template` with `ident` for `zzph` is written as persisted SQL
+/// text that reads back, in every dialect, as the statement it was written from.
+fn reads_back_at(template: &str, ident: &Identifier) -> bool {
+    use derive_visitor::DriveMut;
+
+    let mut stmt = parse_query(template, Dialect::PostgreSQL);
+    stmt.drive_mut(&mut PlaceholderReplacer {
+        with: &|| ident.clone(),
+    });
+    let Ok(sql) = format_sql(&stmt, FormatOptions::PERSISTED) else {
+        return false;
+    };
+    [Dialect::PostgreSQL, Dialect::MySQL]
+        .into_iter()
+        .all(|dialect| {
+            tokenize_sql(&sql)
+                .ok()
+                .and_then(|tokens| parse_sql(&tokens, dialect).ok())
+                .is_some_and(|(read, _)| read.to_string() == stmt.to_string())
+        })
+}
+
+/// `ident_needs_quote_at` holds for the names that do not read back unquoted as one
+/// identifier at the position, and such a name reads back quoted with a backtick.
+///
+/// For a table reference, a table alias and its columns, it holds for no other name. A
+/// column qualifier can be anywhere in an expression, and a few names, such as `top`,
+/// only fail to read back at some of those places, as the first item of a select list.
+/// It also holds for some other names, which are lowercase, so quoting them cannot change
+/// what they resolve to.
+#[test]
+fn test_ident_needs_quote_at() {
+    let positions = [
+        (
+            NamePosition::Ident,
+            &[
+                "SELECT a FROM zzph.t",
+                "SELECT a FROM zzph.zzph.t",
+                "SELECT * FROM (SELECT 1) AS v(zzph)",
+                "SELECT * FROM (SELECT 1, 2) AS v(a, zzph)",
+            ][..],
+        ),
+        (
+            NamePosition::AfterAs,
+            &[
+                "SELECT * FROM (SELECT 1) AS zzph(a)",
+                "SELECT a FROM t AS zzph",
+            ][..],
+        ),
+        (
+            NamePosition::ColumnQualifier,
+            &[
+                "SELECT zzph.t.c FROM t",
+                "SELECT zzph.c FROM t",
+                "SELECT 1, zzph.c FROM t",
+                "SELECT 1 FROM t WHERE zzph.c = 1",
+            ][..],
+        ),
+    ];
+    let mut failures = vec![];
+    for (position, templates) in positions {
+        for name in names_to_check() {
+            let needs_quote = ident_needs_quote_at(&name, position);
+            let unquoted = Identifier::unquoted(None, name.clone());
+            let reads_back_unquoted = templates
+                .iter()
+                .all(|template| reads_back_at(template, &unquoted));
+            let exact = position != NamePosition::ColumnQualifier || name != name.to_lowercase();
+            if needs_quote == reads_back_unquoted && (!needs_quote || exact) {
+                failures.push(format!(
+                    "{name:?} {position:?}: needs quote {needs_quote}, reads back unquoted {reads_back_unquoted}"
+                ));
+            }
+            let quoted = Identifier::from_name_with_quoted(None, name.clone(), Some('`'));
+            for template in templates {
+                if !reads_back_at(template, &quoted) {
+                    failures.push(format!("{name:?} {position:?}: quoted: {template}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

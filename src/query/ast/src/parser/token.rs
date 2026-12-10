@@ -2042,6 +2042,23 @@ impl TokenKind {
             _ => self.is_reserved_ident(after_as),
         }
     }
+
+    /// Whether the keyword is not reserved as an identifier, but is not read as a column
+    /// reference at the start of an expression or of a select list: it is read as an
+    /// operator, as a function without parentheses or as `TOP`.
+    pub(crate) fn is_reserved_in_expr(&self) -> bool {
+        matches!(
+            self,
+            TokenKind::CURRENT_DATE
+                | TokenKind::CURRENT_TIME
+                | TokenKind::DIV
+                | TokenKind::ILIKE
+                | TokenKind::REGEXP
+                | TokenKind::RLIKE
+                | TokenKind::XOR
+                | TokenKind::TOP
+        )
+    }
 }
 
 /// The kind of the token that `name`, written unquoted, is lexed as, if it is lexed as
@@ -2050,6 +2067,32 @@ pub(crate) fn single_token_kind(name: &str) -> Option<TokenKind> {
     let mut lexer = TokenKind::lexer(name);
     let kind = lexer.next()?;
     (lexer.span() == (0..name.len())).then_some(kind)
+}
+
+/// The kind of the identifier or keyword token that `name`, written unquoted, is lexed
+/// as, if it is lexed as one such token.
+///
+/// A name of identifier characters can still be more than one token: a keyword is
+/// matched by its ASCII letters only, so a keyword followed by a character that only
+/// continues an identifier past ASCII, such as `select列`, is that keyword and then an
+/// identifier.
+///
+/// `TokenKind::is_keyword` is true for every kind it does not list, such as
+/// `LiteralAtString` (`@stage`) or `ColumnPosition` (`$1`), so a keyword is also checked
+/// by its text: every keyword is spelled with ASCII letters, digits and `_`.
+pub(crate) fn word_token_kind(name: &str) -> Option<TokenKind> {
+    single_token_kind(name).filter(|kind| {
+        *kind == TokenKind::Ident
+            || (kind.is_keyword()
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    })
+}
+
+/// Whether `name`, written unquoted, is lexed as one identifier or keyword token, see
+/// [`word_token_kind`].
+pub fn is_ident_or_keyword_token(name: &str) -> bool {
+    word_token_kind(name).is_some()
 }
 
 /// Whether `name`, written unquoted, is lexed as one identifier token, not a keyword.
@@ -2062,21 +2105,13 @@ pub fn is_ident_token(name: &str) -> bool {
     single_token_kind(name) == Some(TokenKind::Ident)
 }
 
-/// Whether `name`, written unquoted, is lexed as one identifier or keyword token.
-///
-/// `TokenKind::is_keyword` is true for every kind it does not list, such as
-/// `LiteralAtString` (`@stage`) or `ColumnPosition` (`$1`), so a keyword is also checked
-/// by its text: every keyword is spelled with ASCII letters, digits and `_`.
-pub fn is_ident_or_keyword_token(name: &str) -> bool {
-    match single_token_kind(name) {
-        Some(TokenKind::Ident) => true,
-        Some(kind) => {
-            kind.is_keyword()
-                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }
-        None => false,
-    }
+/// Whether `name`, written unquoted, is lexed as one keyword that is not read as an
+/// identifier at some position: it is reserved as an identifier, or it is not read as a
+/// column reference in an expression.
+pub fn is_reserved_keyword(name: &str) -> bool {
+    word_token_kind(name).is_some_and(|kind| {
+        kind != TokenKind::Ident && (kind.is_reserved_ident(false) || kind.is_reserved_in_expr())
+    })
 }
 
 pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
@@ -2089,6 +2124,52 @@ pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
 #[cfg(test)]
 mod tests {
     use super::all_reserved_keywords;
+
+    #[test]
+    fn test_is_reserved_keyword() {
+        use super::is_reserved_keyword;
+
+        for name in ["from", "SELECT", "Row", "identifier", "div", "Current_Date"] {
+            assert!(is_reserved_keyword(name), "{name}");
+        }
+        // `default` and `date_add` are only reserved as function names.
+        for name in [
+            "default", "date_add", "database", "pan", "from_x", "from x", "", "\"from\"",
+        ] {
+            assert!(!is_reserved_keyword(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_is_ident_or_keyword_token() {
+        use super::is_ident_or_keyword_token;
+
+        for name in [
+            "pan",
+            "select",
+            "Current_Date",
+            "列",
+            "列select",
+            "select$1",
+            "a列",
+        ] {
+            assert!(is_ident_or_keyword_token(name), "{name}");
+        }
+        for name in [
+            "select列",
+            "current_date列",
+            "FROMé",
+            "",
+            "a b",
+            "`a`",
+            "@s",
+            "$1",
+            "$abc",
+            "~",
+        ] {
+            assert!(!is_ident_or_keyword_token(name), "{name}");
+        }
+    }
 
     #[test]
     fn test_all_reserved_keywords_only_returns_reserved_keywords() {
