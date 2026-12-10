@@ -57,11 +57,6 @@ pub fn is_type_supported_for_bloom_filter(data_type: &DataType) -> bool {
     data_type.is_number() || data_type.is_string()
 }
 
-/// Check if a data type is supported for min-max filter.
-pub fn is_type_supported_for_min_max_filter(data_type: &DataType) -> bool {
-    is_min_max_runtime_filter_type(data_type)
-}
-
 /// Check if the join type is supported for runtime filter
 ///
 /// Runtime filters are only applicable to certain join types where
@@ -169,7 +164,7 @@ pub async fn build_runtime_filter(
                 ) else {
                     continue;
                 };
-                if !is_type_supported_for_min_max_filter(&common_ty.remove_nullable()) {
+                if !is_min_max_runtime_filter_type(&common_ty.remove_nullable()) {
                     continue;
                 }
                 let Ok(right_expr) = check_cast(
@@ -244,7 +239,7 @@ pub async fn build_runtime_filter(
             enable_bloom_runtime_filter: !is_range
                 && is_type_supported_for_bloom_filter(&data_type),
             enable_inlist_runtime_filter: !is_range,
-            enable_min_max_runtime_filter: is_type_supported_for_min_max_filter(&data_type),
+            enable_min_max_runtime_filter: is_min_max_runtime_filter_type(&data_type),
         });
     }
 

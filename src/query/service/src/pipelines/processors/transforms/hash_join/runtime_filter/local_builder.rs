@@ -35,7 +35,7 @@ use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet:
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::SerializableDomain;
 use crate::pipelines::processors::transforms::hash_join::util::hash_by_method_for_bloom;
 
-pub(super) struct SingleFilterBuilder {
+struct SingleFilterBuilder {
     id: usize,
     inlist_data_type: DataType,
     hash_method: HashMethodKind,
@@ -52,7 +52,7 @@ pub(super) struct SingleFilterBuilder {
 }
 
 impl SingleFilterBuilder {
-    pub(super) fn new(
+    fn new(
         desc: &RuntimeFilterDesc,
         inlist_threshold: usize,
         bloom_threshold: usize,
@@ -88,7 +88,7 @@ impl SingleFilterBuilder {
         })
     }
 
-    pub(super) fn add_column(&mut self, column: &Column, total_rows: usize) -> Result<()> {
+    fn add_column(&mut self, column: &Column, total_rows: usize) -> Result<()> {
         let new_total = total_rows + column.len();
         self.add_min_max(column, new_total);
         self.add_inlist(column, new_total);
@@ -145,7 +145,7 @@ impl SingleFilterBuilder {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, func_ctx: &FunctionContext) -> Result<RuntimeFilterPacket> {
+    fn finish(mut self, func_ctx: &FunctionContext) -> Result<RuntimeFilterPacket> {
         let min_max_all_null = !self.min_max_overflowed && self.min_max_domain.is_none();
         let min_max = self.min_max_domain.take().map(|domain| {
             let (min, max) = domain.to_minmax();
@@ -313,6 +313,9 @@ mod tests {
     use databend_common_expression::ColumnRef;
     use databend_common_expression::Expr;
     use databend_common_expression::FromData;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::StringType;
 
     use super::*;
@@ -346,6 +349,91 @@ mod tests {
         let inlist = packet.inlist.unwrap();
         assert_eq!(inlist.data_type(), DataType::String);
         assert_eq!(inlist.len(), 2);
+        assert!(!packet.min_max_all_null);
+        Ok(())
+    }
+
+    fn make_desc(
+        op: RuntimeFilterOp,
+        data_type: DataType,
+        single_row_build: bool,
+    ) -> RuntimeFilterDesc {
+        RuntimeFilterDesc {
+            id: 0,
+            op,
+            build_key_index: None,
+            single_row_build,
+            build_key: Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                data_type: data_type.clone(),
+                display_name: "b".to_string(),
+            }),
+            probe_targets: vec![(
+                Expr::ColumnRef(ColumnRef {
+                    span: None,
+                    id: "p".to_string(),
+                    data_type,
+                    display_name: "p".to_string(),
+                }),
+                3,
+            )],
+            build_table_rows: Some(2),
+            probe_table_rows: None,
+            enable_bloom_runtime_filter: false,
+            enable_inlist_runtime_filter: false,
+            enable_min_max_runtime_filter: true,
+        }
+    }
+
+    #[test]
+    fn test_local_builder_nullable_ignores_null_backing_slots() -> Result<()> {
+        let desc = make_desc(
+            RuntimeFilterOp::Gte,
+            DataType::Number(NumberDataType::Int64).wrap_nullable(),
+            false,
+        );
+        let mut builder = SingleFilterBuilder::new(&desc, 0, 0, 10)?;
+        // Backing buffer for NULL slots contains 0, which must not pull min down from 50 to 0.
+        builder.add_column(&Int64Type::from_opt_data(vec![None, Some(50), Some(80)]), 0)?;
+        let packet = builder.finish(&FunctionContext::default())?;
+        assert!(!packet.min_max_all_null);
+        assert_eq!(
+            packet.min_max,
+            Some(SerializableDomain {
+                min: Scalar::Number(NumberScalar::Int64(50)),
+                max: Scalar::Number(NumberScalar::Int64(80)),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_builder_all_null_marks_flag_without_domain() -> Result<()> {
+        let desc = make_desc(
+            RuntimeFilterOp::Gte,
+            DataType::Number(NumberDataType::Int64).wrap_nullable(),
+            false,
+        );
+        let mut builder = SingleFilterBuilder::new(&desc, 0, 0, 10)?;
+        builder.add_column(&Int64Type::from_opt_data(vec![None, None]), 0)?;
+        let packet = builder.finish(&FunctionContext::default())?;
+        assert!(packet.min_max.is_none());
+        assert!(packet.min_max_all_null);
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_builder_threshold_overflow_clears_domain_and_all_null_flag() -> Result<()> {
+        let desc = make_desc(
+            RuntimeFilterOp::Gte,
+            DataType::Number(NumberDataType::Int64).wrap_nullable(),
+            false,
+        );
+        let mut builder = SingleFilterBuilder::new(&desc, 0, 0, 2)?;
+        builder.add_column(&Int64Type::from_opt_data(vec![None, None, None]), 0)?;
+        let packet = builder.finish(&FunctionContext::default())?;
+        assert!(packet.min_max.is_none());
         assert!(!packet.min_max_all_null);
         Ok(())
     }

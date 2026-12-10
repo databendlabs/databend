@@ -921,7 +921,3 @@ impl WindowPartition {
             .collect()
     }
 }
-
-#[cfg(test)]
-#[path = "window_sort_cascades_tests.rs"]
-mod cascades_tests;

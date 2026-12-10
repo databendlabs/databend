@@ -355,15 +355,19 @@ fn prune_by_statistics(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
     use databend_common_base::base::tokio;
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
     use databend_common_expression::ColumnId;
     use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
     use databend_common_expression::DataBlock;
     use databend_common_expression::Expr;
     use databend_common_expression::FromData;
+    use databend_common_expression::Scalar;
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
@@ -1017,5 +1021,104 @@ mod tests {
         }
 
         check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)
+    }
+
+    fn single_col_stats(col_id: u32, min: Scalar, max: Scalar) -> HashMap<u32, ColumnStatistics> {
+        HashMap::from([(col_id, ColumnStatistics::new(min, max, 0, 0, None))])
+    }
+
+    fn range_expr(col: &str, ty: DataType, op: &str, bound: Scalar) -> Result<Expr<String>> {
+        let col_expr = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: col.to_string(),
+            data_type: ty.clone(),
+            display_name: col.to_string(),
+        });
+        let bound_expr = Expr::Constant(Constant {
+            span: None,
+            scalar: bound,
+            data_type: ty,
+        });
+        check_function(
+            None,
+            op,
+            &[],
+            vec![col_expr, bound_expr],
+            &BUILTIN_FUNCTIONS,
+        )
+    }
+
+    #[test]
+    fn test_runtime_stats_pruner_is_always_false() {
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "ts",
+            TableDataType::Timestamp,
+        )]));
+        let false_pruner =
+            RuntimeStatsPruner::new(FunctionContext::default(), schema.clone(), vec![
+                RuntimeFilterExpr {
+                    filter_id: 0,
+                    kind: RuntimeFilterExprKind::MinMax,
+                    inlist_value_count: 0,
+                    expr: Expr::Constant(Constant {
+                        span: None,
+                        scalar: Scalar::Boolean(false),
+                        data_type: DataType::Boolean,
+                    }),
+                    stats: Arc::new(RuntimeFilterStats::default()),
+                },
+            ]);
+        assert!(false_pruner.is_always_false());
+        assert!(false_pruner.should_prune(None, 0));
+
+        let true_pruner = RuntimeStatsPruner::new(FunctionContext::default(), schema, vec![
+            RuntimeFilterExpr {
+                filter_id: 0,
+                kind: RuntimeFilterExprKind::MinMax,
+                inlist_value_count: 0,
+                expr: Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::Boolean(true),
+                    data_type: DataType::Boolean,
+                }),
+                stats: Arc::new(RuntimeFilterStats::default()),
+            },
+        ]);
+        assert!(!true_pruner.is_always_false());
+    }
+
+    #[test]
+    fn test_runtime_stats_pruner_prunes_timestamp_one_sided_ranges() -> Result<()> {
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "ts",
+            TableDataType::Timestamp,
+        )]));
+        let col_id = schema.column_id_of("ts")?;
+        let pruner = RuntimeStatsPruner::new(FunctionContext::default(), schema, vec![
+            RuntimeFilterExpr {
+                filter_id: 0,
+                kind: RuntimeFilterExprKind::MinMax,
+                inlist_value_count: 0,
+                expr: range_expr("ts", DataType::Timestamp, "gte", Scalar::Timestamp(1_000))?,
+                stats: Arc::new(RuntimeFilterStats::default()),
+            },
+            RuntimeFilterExpr {
+                filter_id: 1,
+                kind: RuntimeFilterExprKind::MinMax,
+                inlist_value_count: 0,
+                expr: range_expr("ts", DataType::Timestamp, "lt", Scalar::Timestamp(2_000))?,
+                stats: Arc::new(RuntimeFilterStats::default()),
+            },
+        ]);
+
+        let before = single_col_stats(col_id, Scalar::Timestamp(100), Scalar::Timestamp(999));
+        let at_end = single_col_stats(col_id, Scalar::Timestamp(2_000), Scalar::Timestamp(2_500));
+        let overlapping =
+            single_col_stats(col_id, Scalar::Timestamp(950), Scalar::Timestamp(1_050));
+
+        assert!(pruner.should_prune(Some(&before), 100));
+        assert!(pruner.should_prune(Some(&at_end), 100));
+        assert!(!pruner.should_prune(Some(&overlapping), 100));
+        Ok(())
     }
 }

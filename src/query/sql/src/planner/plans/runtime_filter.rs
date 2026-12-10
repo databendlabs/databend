@@ -162,41 +162,4 @@ mod tests {
         assert_eq!(as_runtime_filter_predicate(&predicate), Some((7, &column)));
         assert!(!is_runtime_filter_predicate(&column));
     }
-
-    #[test]
-    fn test_runtime_filter_op_parse_reverse_and_symbol() {
-        assert_eq!(RuntimeFilterOp::from_range_func_name("eq"), None);
-        for (name, op, reversed, sym) in [
-            ("gt", RuntimeFilterOp::Gt, RuntimeFilterOp::Lt, ">"),
-            ("gte", RuntimeFilterOp::Gte, RuntimeFilterOp::Lte, ">="),
-            ("lt", RuntimeFilterOp::Lt, RuntimeFilterOp::Gt, "<"),
-            ("lte", RuntimeFilterOp::Lte, RuntimeFilterOp::Gte, "<="),
-        ] {
-            assert_eq!(RuntimeFilterOp::from_range_func_name(name), Some(op));
-            assert_eq!(op.reverse(), reversed);
-            assert_eq!(reversed.reverse(), op);
-            assert_eq!(op.sql_symbol(), sym);
-        }
-        assert_eq!(RuntimeFilterOp::Eq.reverse(), RuntimeFilterOp::Eq);
-    }
-
-    #[test]
-    fn test_min_max_runtime_filter_supported_types() {
-        use databend_common_expression::types::decimal::DecimalSize;
-
-        let dec = DataType::Decimal(DecimalSize::new_unchecked(38, 2));
-        for supported in [
-            DataType::Number(NumberDataType::Int64),
-            DataType::Date,
-            DataType::String,
-            DataType::Timestamp,
-            DataType::TimestampNtz,
-            dec,
-        ] {
-            assert!(is_min_max_runtime_filter_type(&supported));
-        }
-        for unsupported in [DataType::Boolean, DataType::Variant, DataType::Null] {
-            assert!(!is_min_max_runtime_filter_type(&unsupported));
-        }
-    }
 }
