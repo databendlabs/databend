@@ -57,6 +57,16 @@ pub struct ColumnStatistics {
     pub null_count: u64,
     pub in_memory_size: u64,
     pub distinct_of_values: Option<u64>,
+
+    /// The exact sum of the non-NULL values of a top-level integer or Decimal
+    /// column, typed as [`crate::meta::sum_statistics_type`]. `None` if the sum
+    /// is unknown, e.g. it overflows, or the metadata was written without it.
+    #[serde(
+        default,
+        serialize_with = "serialize_index_scalar_option",
+        deserialize_with = "deserialize_index_scalar_option"
+    )]
+    pub sum: Option<Scalar>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, FrozenAPI)]
@@ -428,7 +438,13 @@ impl ColumnStatistics {
             null_count,
             in_memory_size,
             distinct_of_values,
+            sum: None,
         }
+    }
+
+    pub fn with_sum(mut self, sum: Option<Scalar>) -> Self {
+        self.sum = sum;
+        self
     }
 
     pub fn min(&self) -> &Scalar {
@@ -482,6 +498,7 @@ impl ColumnStatistics {
             null_count: v0.null_count,
             in_memory_size: v0.in_memory_size,
             distinct_of_values: None,
+            sum: None,
         })
     }
 }
@@ -736,6 +753,37 @@ where D: serde::Deserializer<'de> {
             })
         })
         .collect::<Result<Vec<_>, _>>()
+}
+
+fn serialize_index_scalar_option<S>(
+    scalar: &Option<Scalar>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match scalar {
+        Some(scalar) => {
+            serializer.serialize_some(&IndexScalar::try_from(scalar.clone()).map_err(|e| {
+                serde::ser::Error::custom(format!(
+                    "Failed to convert scalar to IndexScalar: {:?}",
+                    e
+                ))
+            })?)
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_index_scalar_option<'de, D>(deserializer: D) -> Result<Option<Scalar>, D::Error>
+where D: serde::Deserializer<'de> {
+    <Option<IndexScalar> as serde::Deserialize>::deserialize(deserializer)?
+        .map(|index_scalar| {
+            Scalar::try_from(index_scalar).map_err(|e| {
+                D::Error::custom(format!("Failed to convert IndexScalar to Scalar: {:?}", e))
+            })
+        })
+        .transpose()
 }
 
 fn serialize_index_scalar_option_vec<S>(

@@ -19,6 +19,7 @@ use databend_common_catalog::statistics::BasicColumnStatistics;
 use databend_common_catalog::table::ColumnStatisticsProvider;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_statistics::Histogram;
@@ -176,6 +177,7 @@ pub struct FuseTableColumnStatisticsProvider {
     stats_row_count: u64,
     row_count: u64,
     column_stats: HashMap<ColumnId, Option<BasicColumnStatistics>>,
+    column_sums: HashMap<ColumnId, Scalar>,
     histograms: HashMap<ColumnId, Histogram>,
     top_n: BlockTopN,
     count_min_sketch: BlockCountMinSketch,
@@ -198,6 +200,10 @@ impl FuseTableColumnStatisticsProvider {
     ) -> Self {
         let distinct_map = column_distinct_values.as_ref();
         let element_columns = element_column_ids(schema);
+        let column_sums = column_stats
+            .iter()
+            .filter_map(|(column_id, stat)| Some((*column_id, stat.sum.clone()?)))
+            .collect();
         let column_stats = column_stats
             .into_iter()
             .map(|(column_id, stat)| {
@@ -220,6 +226,7 @@ impl FuseTableColumnStatisticsProvider {
             .collect();
         Self {
             column_stats,
+            column_sums,
             histograms,
             top_n,
             count_min_sketch,
@@ -257,6 +264,10 @@ impl ColumnStatisticsProvider for FuseTableColumnStatisticsProvider {
             v.as_ref()
                 .and_then(|s| s.in_memory_size().checked_div(self.row_count))
         })
+    }
+
+    fn column_sum(&self, column_id: ColumnId) -> Option<Scalar> {
+        self.column_sums.get(&column_id).cloned()
     }
 
     fn histogram(&self, column_id: ColumnId) -> Option<Histogram> {
@@ -306,6 +317,7 @@ mod tests {
                 min: Scalar::Number(NumberScalar::Int64(0)),
                 max: Scalar::Number(NumberScalar::Int64(10_000)),
                 distinct_of_values: summary_ndv,
+                sum: None,
                 null_count: 20,
                 in_memory_size: 24_000,
             })]),
@@ -391,6 +403,7 @@ mod tests {
             min,
             max,
             distinct_of_values: Some(5),
+            sum: None,
             null_count,
             in_memory_size: 24_000,
         }

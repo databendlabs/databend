@@ -41,6 +41,7 @@ use crate::meta::SegmentStatistics;
 use crate::meta::SpatialStatistics;
 use crate::meta::VectorColumnStatistics;
 use crate::meta::VectorDistanceType;
+use crate::meta::add_sum_statistics;
 use crate::meta::format::MetaEncoding;
 use crate::meta::format::compress;
 use crate::meta::format::encode;
@@ -212,8 +213,18 @@ pub fn merge_column_statistics<'a>(
     let mut null_count = 0;
     let mut in_memory_size = 0;
     let mut distinct_of_values = Some(0);
+    // The sum is known only if the sum of every input is.
+    let mut sum = None;
+    let mut first = true;
 
     for stats in inputs {
+        sum = if first {
+            stats.sum.clone()
+        } else {
+            sum.zip(stats.sum.as_ref())
+                .and_then(|(sum, other)| add_sum_statistics(&sum, other))
+        };
+        first = false;
         null_count += stats.null_count;
         in_memory_size += stats.in_memory_size;
         distinct_of_values = distinct_of_values
@@ -233,6 +244,7 @@ pub fn merge_column_statistics<'a>(
         in_memory_size,
         distinct_of_values,
     )
+    .with_sum(sum)
 }
 
 pub fn reduce_cluster_statistics<T: Borrow<Option<ClusterStatistics>>>(

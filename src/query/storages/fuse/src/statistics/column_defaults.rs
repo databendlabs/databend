@@ -30,11 +30,16 @@ use databend_common_sql::DefaultExprBinder;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Statistics;
+use databend_storages_common_table_meta::meta::repeated_sum_statistics;
+use databend_storages_common_table_meta::meta::sum_statistics_type;
 use databend_storages_common_table_meta::meta::supported_stat_type;
 use log::warn;
 
 use crate::statistics::reducers::reduce_column_statistics;
 use crate::statistics::scalar_min_max;
+
+/// The default of a leaf column, its type, and whether its statistics keep a sum.
+type ColumnDefault = (Scalar, DataType, bool);
 
 /// The default values of the leaf columns of a table schema, which give the column
 /// statistics of the rows that do not store a column: a block written before ADD COLUMN
@@ -59,7 +64,7 @@ pub struct ColumnDefaults {
     /// summary can lack, known without binding the defaults.
     columns: Vec<ColumnId>,
     /// Bound when a summary first lacks one of `columns`: most summaries lack none.
-    values: OnceLock<HashMap<ColumnId, (Scalar, DataType)>>,
+    values: OnceLock<HashMap<ColumnId, ColumnDefault>>,
     source: Option<(Arc<dyn TableContext>, TableSchemaRef)>,
 }
 
@@ -100,7 +105,7 @@ impl ColumnDefaults {
         }
     }
 
-    fn values(&self) -> &HashMap<ColumnId, (Scalar, DataType)> {
+    fn values(&self) -> &HashMap<ColumnId, ColumnDefault> {
         self.values.get_or_init(|| match &self.source {
             Some((ctx, schema)) => Self::bind(ctx.clone(), schema, |_| true),
             None => HashMap::new(),
@@ -111,7 +116,7 @@ impl ColumnDefaults {
         ctx: Arc<dyn TableContext>,
         schema: &TableSchema,
         wanted: impl Fn(&TableField) -> bool,
-    ) -> HashMap<ColumnId, (Scalar, DataType)> {
+    ) -> HashMap<ColumnId, ColumnDefault> {
         // Bound only for the fields with a default expression, most fields have none.
         let mut binder = None;
         let mut field_defaults = Vec::with_capacity(schema.num_fields());
@@ -140,13 +145,21 @@ impl ColumnDefaults {
             .into_iter()
             .map(|field| (field.column_id(), DataType::from(field.data_type())))
             .collect::<HashMap<_, _>>();
+        // Only top-level columns keep a sum, see `column_sums`.
+        let summed = schema
+            .fields()
+            .iter()
+            .filter(|field| sum_statistics_type(&DataType::from(field.data_type())).is_some())
+            .map(|field| field.column_id)
+            .collect::<HashSet<_>>();
         schema
             .field_leaf_default_values(&field_defaults)
             .into_iter()
             .filter(|(id, _)| !skipped.contains(id))
             .filter_map(|(id, value)| {
                 let data_type = leaf_types.get(&id)?;
-                supported_stat_type(data_type).then(|| (id, (value, data_type.clone())))
+                supported_stat_type(data_type)
+                    .then(|| (id, (value, data_type.clone(), summed.contains(&id))))
             })
             .collect()
     }
@@ -155,16 +168,13 @@ impl ColumnDefaults {
     /// is 0: the rows store nothing of the column, and a size not proportional to the
     /// rows would make a summary and the sum of its parts differ.
     fn stats(&self, column_id: &ColumnId, rows: u64) -> Option<ColumnStatistics> {
-        let (value, data_type) = self.values().get(column_id)?;
+        let (value, data_type, summed) = self.values().get(column_id)?;
         let (min, max) = scalar_min_max(data_type, value.clone())?;
         let (null_count, distinct_of_values) = if value.is_null() { (rows, 0) } else { (0, 1) };
-        Some(ColumnStatistics::new(
-            min,
-            max,
-            null_count,
-            0,
-            Some(distinct_of_values),
-        ))
+        let sum = (*summed)
+            .then(|| repeated_sum_statistics(value.as_ref(), rows as usize, data_type))
+            .flatten();
+        Some(ColumnStatistics::new(min, max, null_count, 0, Some(distinct_of_values)).with_sum(sum))
     }
 
     fn block_column_stats(
