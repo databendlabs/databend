@@ -641,7 +641,6 @@ struct SegmentPlanner {
     field_indices: Vec<usize>,
     read_settings: ReadSettings,
     storage_format: FuseStorageFormat,
-    sample_workers: usize,
     /// Column ids of the VARIANT sources, to estimate a sample's bytes.
     source_column_ids: Vec<ColumnId>,
     sample_budget: SampleBudget,
@@ -691,6 +690,7 @@ impl SegmentPlanner {
         segment: LoadedSegment,
         block_metas: Vec<Arc<BlockMeta>>,
         selected: Vec<(usize, Arc<BlockMeta>)>,
+        sample_workers: usize,
     ) -> Result<PlannedSegment> {
         let layout = self
             .build_layout(
@@ -698,6 +698,7 @@ impl SegmentPlanner {
                 segment.info.summary.virtual_segment_schema.as_ref(),
                 &block_metas,
                 &selected,
+                sample_workers,
             )
             .await?;
         Ok(PlannedSegment {
@@ -713,6 +714,7 @@ impl SegmentPlanner {
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
         selected: &[(usize, Arc<BlockMeta>)],
+        sample_workers: usize,
     ) -> Result<Option<VirtualColumnLayout>> {
         for (_, bm) in selected {
             ensure_legacy_block(bm, "virtual column refresh")?;
@@ -740,7 +742,7 @@ impl SegmentPlanner {
                 self.storage_format,
                 &self.source_schema,
                 self.layout_policy,
-                self.sample_workers,
+                sample_workers,
                 &mut planner,
                 &self.presample,
                 &self.sample_budget,
@@ -828,7 +830,6 @@ pub async fn plan_refresh_virtual_column(
         field_indices,
         read_settings: ReadSettings::from_ctx(&ctx)?,
         storage_format: fuse_table.get_write_settings().storage_format,
-        sample_workers: sample_workers_per_segment(max_threads, window),
         source_column_ids,
         sample_budget: SampleBudget::for_query(ctx.get_settings().get_max_query_memory_usage()?),
         presample: Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES)),
@@ -853,9 +854,13 @@ pub async fn plan_refresh_virtual_column(
         if ctx.check_aborting().is_err() || abort_notify.has_notified() {
             return Err(aborted());
         }
-        // Decide segments in snapshot order from their metadata, which is read
-        // `meta_window` ahead; only segments that fit are sampled.
-        while deciding && samples.len() < window {
+        // Decide up to `window` segments before spawning the batch so skipped
+        // segments do not shrink `sample_workers_per_segment` (for example, when
+        // only one segment remains in a large snapshot). When a full window is
+        // active, each segment still gets `2 * max_threads / window` reads so
+        // one segment does not hoard `sample_budget` ahead of serial decoding.
+        let mut to_sample = Vec::new();
+        while deciding && samples.len() + to_sample.len() < window {
             while segments.len() < meta_window
                 && let Some((segment_idx, location)) = candidates.next()
             {
@@ -874,14 +879,22 @@ pub async fn plan_refresh_virtual_column(
                 SegmentDecision::Skip => {}
                 SegmentDecision::Stop => deciding = false,
                 SegmentDecision::Sample(selected) => {
-                    let sample = planner
-                        .clone()
-                        .sample_segment(segment, block_metas, selected);
-                    samples.push(runtime.spawn(catch_unwind(
-                        sample,
-                        "virtual column refresh segment sampling panicked",
-                    )));
+                    to_sample.push((segment, block_metas, selected));
                 }
+            }
+        }
+        if !to_sample.is_empty() {
+            let sample_workers =
+                sample_workers_per_segment(max_threads, samples.len() + to_sample.len());
+            for (segment, block_metas, selected) in to_sample {
+                let sample =
+                    planner
+                        .clone()
+                        .sample_segment(segment, block_metas, selected, sample_workers);
+                samples.push(runtime.spawn(catch_unwind(
+                    sample,
+                    "virtual column refresh segment sampling panicked",
+                )));
             }
         }
         let Some(planned) = samples.next_unless_aborted(&abort_notify, aborted).await? else {
