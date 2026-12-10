@@ -12,72 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Deref;
 use std::sync::Arc;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_base::hints::assume;
 use databend_common_column::bitmap::Bitmap;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
-use databend_common_expression::with_join_hash_method;
 use databend_common_pipeline::core::check_interrupt;
+use databend_common_settings::Settings;
 
+use super::basic::BasicHashJoin;
+use super::basic::final_result_block;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::HashJoinHashTable;
 use crate::pipelines::processors::transforms::Join;
-use crate::pipelines::processors::transforms::memory::basic::BasicHashJoin;
-use crate::pipelines::processors::transforms::new_hash_join::hashtable::ProbeData;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbedRows;
 use crate::pipelines::processors::transforms::new_hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
-use crate::pipelines::processors::transforms::new_hash_join::performance::PerformanceContext;
-use crate::sessions::QueryContext;
-use crate::sessions::TableContextSettings;
+use crate::pipelines::processors::transforms::new_hash_join::performance::BatchRowLimit;
 
 pub struct SemiLeftHashJoin {
     pub(crate) basic_hash_join: BasicHashJoin,
-
-    pub(crate) desc: Arc<HashJoinDesc>,
-    pub(crate) function_ctx: FunctionContext,
-    pub(crate) basic_state: Arc<BasicHashJoinState>,
-    pub(crate) performance_context: PerformanceContext,
 }
 
 impl SemiLeftHashJoin {
     pub fn create(
-        ctx: &QueryContext,
+        settings: &Settings,
         function_ctx: FunctionContext,
         method: HashMethodKind,
         desc: Arc<HashJoinDesc>,
         state: Arc<BasicHashJoinState>,
     ) -> Result<Self> {
-        let settings = ctx.get_settings();
-        let block_size = settings.get_max_block_size()? as usize;
-
-        let context = PerformanceContext::create(block_size, desc.clone(), function_ctx.clone());
-
-        let basic_hash_join = BasicHashJoin::create(
-            &settings,
-            function_ctx.clone(),
-            method,
-            desc.clone(),
-            state.clone(),
-        )?;
-
         Ok(SemiLeftHashJoin {
-            desc,
-            basic_hash_join,
-            function_ctx,
-            basic_state: state,
-            performance_context: context,
+            basic_hash_join: BasicHashJoin::create(settings, function_ctx, method, desc, state)?,
         })
     }
 }
@@ -92,44 +64,26 @@ impl Join for SemiLeftHashJoin {
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
-        if data.is_empty() || *self.basic_state.build_rows == 0 {
+        if data.is_empty() || *self.basic_hash_join.state.build_rows == 0 {
             return Ok(Box::new(EmptyJoinStream));
         }
 
-        self.basic_hash_join.finalize_chunks();
-
-        let probe_keys = self.desc.probe_key(&data, &self.function_ctx)?;
-
-        let mut keys = DataBlock::new(probe_keys, data.num_rows());
-        let valids = self.desc.build_valids_by_keys(&keys)?;
-
-        self.desc.remove_keys_nullable(&mut keys);
-        let probe_block = data.project(&self.desc.probe_projection);
-
-        let join_stream = with_join_hash_method!(|T| match self.basic_state.hash_table.deref() {
-            HashJoinHashTable::T(table) => {
-                let probe_hash_statistics = &mut self.performance_context.probe_hash_statistics;
-                probe_hash_statistics.clear(probe_block.num_rows());
-
-                let probe_data = ProbeData::new(keys, valids, probe_hash_statistics);
-                table.probe_matched(probe_data)
-            }
-            HashJoinHashTable::Null => Err(ErrorCode::Internal("Hash join table is uninitialized")),
-        })?;
-
-        match &mut self.performance_context.filter_executor {
+        let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
+        match prepared.filter_executor {
             None => Ok(LeftSemiHashJoinStream::create(
-                probe_block,
-                join_stream,
-                &mut self.performance_context.probe_result,
+                prepared.probe_block,
+                prepared.probe_stream,
+                prepared.probed_rows,
+                prepared.probe_batch_limit,
             )),
-            Some(filter_executor) => Ok(LeftSemiFilterHashJoinStream::create(
-                probe_block,
-                self.basic_state.clone(),
-                join_stream,
-                self.desc.clone(),
-                &mut self.performance_context.probe_result,
+            Some(filter_executor) => Ok(LeftSemiAntiFilterStream::<true>::create(
+                prepared.probe_block,
+                prepared.state,
+                prepared.probe_stream,
+                prepared.desc,
+                prepared.probed_rows,
                 filter_executor,
+                prepared.both_batch_limit,
             )),
         }
     }
@@ -139,6 +93,7 @@ struct LeftSemiHashJoinStream<'a> {
     probe_data_block: DataBlock,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
+    batch_limit: BatchRowLimit,
 }
 
 unsafe impl<'a> Send for LeftSemiHashJoinStream<'a> {}
@@ -149,11 +104,13 @@ impl<'a> LeftSemiHashJoinStream<'a> {
         probe_data_block: DataBlock,
         probe_keys_stream: Box<dyn ProbeStream + 'a>,
         probed_rows: &'a mut ProbedRows,
+        batch_limit: BatchRowLimit,
     ) -> Box<dyn JoinStream + 'a> {
         Box::new(LeftSemiHashJoinStream {
             probed_rows,
             probe_data_block,
             probe_keys_stream,
+            batch_limit,
         })
     }
 }
@@ -161,9 +118,11 @@ impl<'a> LeftSemiHashJoinStream<'a> {
 impl<'a> JoinStream for LeftSemiHashJoinStream<'a> {
     fn next(&mut self) -> Result<Option<DataBlock>> {
         loop {
+            check_interrupt()?;
+
             self.probed_rows.clear();
-            let max_rows = self.probed_rows.matched_probe.capacity();
-            self.probe_keys_stream.advance(self.probed_rows, max_rows)?;
+            self.probe_keys_stream
+                .advance(self.probed_rows, self.batch_limit.max_rows())?;
 
             if self.probed_rows.is_empty() {
                 return Ok(None);
@@ -173,27 +132,30 @@ impl<'a> JoinStream for LeftSemiHashJoinStream<'a> {
                 continue;
             }
 
-            return Ok(Some(DataBlock::take(
+            let block = DataBlock::take(
                 &self.probe_data_block,
                 self.probed_rows.matched_probe.as_slice(),
-            )?));
+            )?;
+            self.batch_limit.observe(&block);
+            return Ok(Some(block));
         }
     }
 }
 
-struct LeftSemiFilterHashJoinStream<'a> {
+pub(super) struct LeftSemiAntiFilterStream<'a, const IS_SEMI: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: Option<DataBlock>,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
     filter_executor: &'a mut FilterExecutor,
+    batch_limit: BatchRowLimit,
 }
 
-unsafe impl<'a> Send for LeftSemiFilterHashJoinStream<'a> {}
-unsafe impl<'a> Sync for LeftSemiFilterHashJoinStream<'a> {}
+unsafe impl<'a, const IS_SEMI: bool> Send for LeftSemiAntiFilterStream<'a, IS_SEMI> {}
+unsafe impl<'a, const IS_SEMI: bool> Sync for LeftSemiAntiFilterStream<'a, IS_SEMI> {}
 
-impl<'a> LeftSemiFilterHashJoinStream<'a> {
+impl<'a, const IS_SEMI: bool> LeftSemiAntiFilterStream<'a, IS_SEMI> {
     pub fn create(
         probe_data_block: DataBlock,
         join_state: Arc<BasicHashJoinState>,
@@ -201,33 +163,35 @@ impl<'a> LeftSemiFilterHashJoinStream<'a> {
         desc: Arc<HashJoinDesc>,
         probed_rows: &'a mut ProbedRows,
         filter_executor: &'a mut FilterExecutor,
+        batch_limit: BatchRowLimit,
     ) -> Box<dyn JoinStream + 'a> {
-        Box::new(LeftSemiFilterHashJoinStream {
+        Box::new(Self {
             desc,
             join_state,
             probed_rows,
             filter_executor,
             probe_keys_stream,
             probe_data_block: Some(probe_data_block),
+            batch_limit,
         })
     }
 }
 
-impl<'a> JoinStream for LeftSemiFilterHashJoinStream<'a> {
+impl<'a, const IS_SEMI: bool> JoinStream for LeftSemiAntiFilterStream<'a, IS_SEMI> {
     fn next(&mut self) -> Result<Option<DataBlock>> {
         let Some(probe_data_block) = self.probe_data_block.take() else {
             return Ok(None);
         };
 
         let num_rows = probe_data_block.num_rows();
-        let mut selected = vec![false; num_rows];
+        let mut selected = vec![!IS_SEMI; num_rows];
 
         loop {
             check_interrupt()?;
 
             self.probed_rows.clear();
-            let max_rows = self.probed_rows.matched_probe.capacity();
-            self.probe_keys_stream.advance(self.probed_rows, max_rows)?;
+            self.probe_keys_stream
+                .advance(self.probed_rows, self.batch_limit.max_rows())?;
 
             if self.probed_rows.is_empty() {
                 break;
@@ -245,72 +209,37 @@ impl<'a> JoinStream for LeftSemiFilterHashJoinStream<'a> {
                 )?),
             };
 
-            let build_block = match self.join_state.columns.is_empty() {
-                true => None,
-                false => {
-                    let row_ptrs = self.probed_rows.matched_build.as_slice();
-                    Some(DataBlock::take_column_vec(
-                        self.join_state.columns.as_slice(),
-                        self.join_state.column_types.as_slice(),
-                        row_ptrs,
-                    ))
-                }
-            };
+            let build_block = self
+                .join_state
+                .take_build_block(self.probed_rows.matched_build.as_slice());
 
-            let mut result_block = match (probe_block, build_block) {
-                (Some(mut probe_block), Some(build_block)) => {
-                    probe_block.merge_block(build_block);
-                    probe_block
-                }
-                (Some(probe_block), None) => probe_block,
-                (None, Some(build_block)) => build_block,
-                (None, None) => DataBlock::new(vec![], self.probed_rows.matched_build.len()),
-            };
-
-            if !self.desc.probe_to_build.is_empty() {
-                for (index, (is_probe_nullable, is_build_nullable)) in
-                    self.desc.probe_to_build.iter()
-                {
-                    let entry = match (is_probe_nullable, is_build_nullable) {
-                        (true, true) | (false, false) => result_block.get_by_offset(*index).clone(),
-                        (true, false) => {
-                            result_block.get_by_offset(*index).clone().remove_nullable()
-                        }
-                        (false, true) => {
-                            let entry = result_block.get_by_offset(*index);
-                            let col = entry.to_column();
-
-                            match col.is_null() || col.is_nullable() {
-                                true => entry.clone(),
-                                false => BlockEntry::from(col.wrap_nullable(None)),
-                            }
-                        }
-                    };
-
-                    result_block.add_entry(entry);
-                }
-            }
+            let result_block = final_result_block(
+                &self.desc,
+                probe_block,
+                build_block,
+                self.probed_rows.matched_build.len(),
+            );
+            self.batch_limit.observe(&result_block);
 
             let selected_rows = self.filter_executor.select(&result_block)?;
 
             if selected_rows == result_block.num_rows() {
                 for probe_idx in &self.probed_rows.matched_probe {
                     assume((*probe_idx as usize) < selected.len());
-                    selected[*probe_idx as usize] = true;
+                    selected[*probe_idx as usize] = IS_SEMI;
                 }
             } else if selected_rows != 0 {
                 let selection = self.filter_executor.true_selection();
-                for idx in selection[..selected_rows].iter() {
+                for idx in &selection[..selected_rows] {
                     assume((*idx as usize) < self.probed_rows.matched_probe.len());
                     let idx = self.probed_rows.matched_probe[*idx as usize];
                     assume((idx as usize) < selected.len());
-                    selected[idx as usize] = true;
+                    selected[idx as usize] = IS_SEMI;
                 }
             }
         }
 
         let bitmap = Bitmap::from_trusted_len_iter(selected.into_iter());
-
         match bitmap.true_count() {
             0 => Ok(None),
             _ => Ok(Some(probe_data_block.filter_with_bitmap(&bitmap)?)),

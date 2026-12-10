@@ -12,79 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Deref;
 use std::sync::Arc;
 
 use databend_common_base::base::ProgressValues;
-use databend_common_base::hints::assume;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
-use databend_common_expression::with_join_hash_method;
 use databend_common_pipeline::core::check_interrupt;
+use databend_common_settings::Settings;
 
+use super::basic::BasicHashJoin;
+use super::basic::final_result_block;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::HashJoinHashTable;
 use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
-use crate::pipelines::processors::transforms::memory::basic::BasicHashJoin;
-use crate::pipelines::processors::transforms::memory::left_join::final_result_block;
-use crate::pipelines::processors::transforms::new_hash_join::hashtable::ProbeData;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbedRows;
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
-use crate::pipelines::processors::transforms::new_hash_join::performance::PerformanceContext;
-use crate::sessions::QueryContext;
-use crate::sessions::TableContextSettings;
+use crate::pipelines::processors::transforms::new_hash_join::performance::BatchRowLimit;
 
-pub struct SemiRightHashJoin {
+pub type SemiRightHashJoin = RightSemiAntiHashJoin<1>;
+pub type AntiRightHashJoin = RightSemiAntiHashJoin<0>;
+
+pub struct RightSemiAntiHashJoin<const MATCH_FLAG: u8> {
     pub(crate) basic_hash_join: BasicHashJoin,
-
-    pub(crate) desc: Arc<HashJoinDesc>,
-    pub(crate) function_ctx: FunctionContext,
-    pub(crate) basic_state: Arc<BasicHashJoinState>,
-    pub(crate) performance_context: PerformanceContext,
-
     pub(crate) finished: bool,
 }
 
-impl SemiRightHashJoin {
+impl<const MATCH_FLAG: u8> RightSemiAntiHashJoin<MATCH_FLAG> {
     pub fn create(
-        ctx: &QueryContext,
+        settings: &Settings,
         function_ctx: FunctionContext,
         method: HashMethodKind,
         desc: Arc<HashJoinDesc>,
         state: Arc<BasicHashJoinState>,
     ) -> Result<Self> {
-        let settings = ctx.get_settings();
-        let block_size = settings.get_max_block_size()? as usize;
-
-        let context = PerformanceContext::create(block_size, desc.clone(), function_ctx.clone());
-
-        let basic_hash_join = BasicHashJoin::create(
-            &settings,
-            function_ctx.clone(),
-            method,
-            desc.clone(),
-            state.clone(),
-        )?;
-
-        Ok(SemiRightHashJoin {
-            desc,
-            basic_hash_join,
-            function_ctx,
-            basic_state: state,
-            performance_context: context,
+        Ok(Self {
+            basic_hash_join: BasicHashJoin::create(settings, function_ctx, method, desc, state)?,
             finished: false,
         })
     }
 }
 
-impl Join for SemiRightHashJoin {
+impl<const MATCH_FLAG: u8> Join for RightSemiAntiHashJoin<MATCH_FLAG> {
     fn add_block(&mut self, data: Option<DataBlock>) -> Result<()> {
         self.basic_hash_join.add_block(data)
     }
@@ -94,43 +67,25 @@ impl Join for SemiRightHashJoin {
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
-        self.basic_hash_join.finalize_chunks();
-
-        let probe_keys = self.desc.probe_key(&data, &self.function_ctx)?;
-        let mut probe_keys = DataBlock::new(probe_keys, data.num_rows());
-
-        let valids = self.desc.build_valids_by_keys(&probe_keys)?;
-
-        self.desc.remove_keys_nullable(&mut probe_keys);
-        let probe_block = data.project(&self.desc.probe_projection);
-
-        let probe_stream = with_join_hash_method!(|T| match self.basic_state.hash_table.deref() {
-            HashJoinHashTable::T(table) => {
-                let probe_hash_statistics = &mut self.performance_context.probe_hash_statistics;
-                probe_hash_statistics.clear(probe_block.num_rows());
-
-                let probe_data = ProbeData::new(probe_keys, valids, probe_hash_statistics);
-                table.probe_matched(probe_data)
-            }
-            HashJoinHashTable::Null => Err(ErrorCode::Internal("Hash join table is uninitialized")),
-        })?;
-
-        match self.performance_context.filter_executor.as_mut() {
+        let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
+        match prepared.filter_executor {
             None => Ok(SemiRightHashJoinStream::<false>::create(
-                probe_block,
-                self.basic_state.clone(),
-                probe_stream,
-                self.desc.clone(),
-                &mut self.performance_context.probe_result,
+                prepared.probe_block,
+                prepared.state,
+                prepared.probe_stream,
+                prepared.desc,
+                prepared.probed_rows,
                 None,
+                prepared.full_batch_limit,
             )),
             Some(filter_executor) => Ok(SemiRightHashJoinStream::<true>::create(
-                probe_block,
-                self.basic_state.clone(),
-                probe_stream,
-                self.desc.clone(),
-                &mut self.performance_context.probe_result,
+                prepared.probe_block,
+                prepared.state,
+                prepared.probe_stream,
+                prepared.desc,
+                prepared.probed_rows,
                 Some(filter_executor),
+                prepared.both_batch_limit,
             )),
         }
     }
@@ -143,26 +98,23 @@ impl Join for SemiRightHashJoin {
         }
 
         self.finished = true;
-        let max_rows = self
-            .performance_context
-            .probe_result
-            .matched_probe
-            .capacity();
+        let batch_limit = self.basic_hash_join.build_batch_limit();
 
-        Ok(Some(SemiRightHashJoinFinalStream::create(
-            max_rows,
-            self.basic_state.clone(),
+        Ok(Some(RightSemiAntiFinalStream::<MATCH_FLAG>::create(
+            batch_limit,
+            self.basic_hash_join.state.clone(),
         )))
     }
 }
 
-pub struct SemiRightHashJoinStream<'a, const CONJUNCT: bool> {
+struct SemiRightHashJoinStream<'a, const CONJUNCT: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
     join_state: Arc<BasicHashJoinState>,
     probe_keys_stream: Box<dyn ProbeStream + 'a>,
     probed_rows: &'a mut ProbedRows,
     filter_executor: Option<&'a mut FilterExecutor>,
+    batch_limit: BatchRowLimit,
 }
 
 unsafe impl<'a, const CONJUNCT: bool> Send for SemiRightHashJoinStream<'a, CONJUNCT> {}
@@ -174,8 +126,8 @@ impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUN
             check_interrupt()?;
 
             self.probed_rows.clear();
-            let max_rows = self.probed_rows.matched_probe.capacity();
-            self.probe_keys_stream.advance(self.probed_rows, max_rows)?;
+            self.probe_keys_stream
+                .advance(self.probed_rows, self.batch_limit.max_rows())?;
 
             if self.probed_rows.is_empty() {
                 return Ok(None);
@@ -185,23 +137,12 @@ impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUN
                 continue;
             }
 
-            if !CONJUNCT {
+            let Some(filter_executor) = CONJUNCT.then_some(self.filter_executor.as_mut()).flatten()
+            else {
                 for row_ptr in &self.probed_rows.matched_build {
-                    let row_idx = row_ptr.row_index as usize;
-                    let chunk_idx = row_ptr.chunk_index as usize;
-                    self.join_state.scan_map.as_mut()[chunk_idx][row_idx] = 1;
+                    self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
+                        [row_ptr.row_index as usize] = 1;
                 }
-
-                continue;
-            }
-
-            let Some(filter_executor) = self.filter_executor.as_mut() else {
-                for row_ptr in &self.probed_rows.matched_build {
-                    let row_idx = row_ptr.row_index as usize;
-                    let chunk_idx = row_ptr.chunk_index as usize;
-                    self.join_state.scan_map.as_mut()[chunk_idx][row_idx] = 1;
-                }
-
                 continue;
             };
 
@@ -213,17 +154,9 @@ impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUN
                 )?),
             };
 
-            let build_block = match self.join_state.columns.is_empty() {
-                true => None,
-                false => {
-                    let row_ptrs = self.probed_rows.matched_build.as_slice();
-                    Some(DataBlock::take_column_vec(
-                        self.join_state.columns.as_slice(),
-                        self.join_state.column_types.as_slice(),
-                        row_ptrs,
-                    ))
-                }
-            };
+            let build_block = self
+                .join_state
+                .take_build_block(self.probed_rows.matched_build.as_slice());
 
             let result_block = final_result_block(
                 &self.desc,
@@ -231,21 +164,14 @@ impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUN
                 build_block,
                 self.probed_rows.matched_build.len(),
             );
+            self.batch_limit.observe(&result_block);
 
             if !result_block.is_empty() {
                 let result_count = filter_executor.select(&result_block)?;
-
-                if result_count == 0 {
-                    continue;
-                }
-
-                let true_sel = filter_executor.true_selection();
-
-                for idx in true_sel.iter().take(result_count) {
+                for idx in filter_executor.true_selection().iter().take(result_count) {
                     let row_ptr = self.probed_rows.matched_build[*idx as usize];
-                    let row_idx = row_ptr.row_index as usize;
-                    let chunk_idx = row_ptr.chunk_index as usize;
-                    self.join_state.scan_map.as_mut()[chunk_idx][row_idx] = 1;
+                    self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
+                        [row_ptr.row_index as usize] = 1;
                 }
             }
         }
@@ -260,6 +186,7 @@ impl<'a, const CONJUNCT: bool> SemiRightHashJoinStream<'a, CONJUNCT> {
         desc: Arc<HashJoinDesc>,
         probed_rows: &'a mut ProbedRows,
         filter_executor: Option<&'a mut FilterExecutor>,
+        batch_limit: BatchRowLimit,
     ) -> Box<dyn JoinStream + 'a> {
         Box::new(SemiRightHashJoinStream::<'a, CONJUNCT> {
             desc,
@@ -268,83 +195,55 @@ impl<'a, const CONJUNCT: bool> SemiRightHashJoinStream<'a, CONJUNCT> {
             probe_data_block,
             probe_keys_stream,
             filter_executor,
+            batch_limit,
         })
     }
 }
 
-struct SemiRightHashJoinFinalStream<'a> {
-    max_rows: usize,
+struct RightSemiAntiFinalStream<'a, const MATCH_FLAG: u8> {
+    batch_limit: BatchRowLimit,
     join_state: Arc<BasicHashJoinState>,
     scan_idx: Vec<RowPtr>,
     scan_progress: Option<(usize, usize)>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> JoinStream for SemiRightHashJoinFinalStream<'a> {
+impl<'a, const MATCH_FLAG: u8> JoinStream for RightSemiAntiFinalStream<'a, MATCH_FLAG> {
     fn next(&mut self) -> Result<Option<DataBlock>> {
-        while let Some((chunk_idx, row_idx)) = self.scan_progress.take() {
-            check_interrupt()?;
-
-            let scan_map = &self.join_state.scan_map[chunk_idx];
-            let remain_rows = self.max_rows - self.scan_idx.len();
-            let remain_rows = std::cmp::min(remain_rows, scan_map.len() - row_idx);
-
-            for idx in (row_idx..scan_map.len()).take(remain_rows) {
-                assume(idx < scan_map.len());
-                assume(self.scan_idx.len() < self.scan_idx.capacity());
-
-                if scan_map[idx] == 1 {
-                    self.scan_idx.push(RowPtr {
-                        chunk_index: chunk_idx as _,
-                        row_index: idx as _,
-                    });
-                }
-            }
-
-            let new_row_idx = row_idx + remain_rows;
-            self.scan_progress = match new_row_idx >= scan_map.len() {
-                true => self.join_state.steal_scan_chunk_index(),
-                false => Some((chunk_idx, new_row_idx)),
-            };
-
-            if self.scan_idx.len() >= self.max_rows {
-                break;
-            }
-        }
+        self.join_state.collect_scan_rows::<MATCH_FLAG>(
+            &mut self.scan_progress,
+            &mut self.scan_idx,
+            self.batch_limit.max_rows(),
+        )?;
 
         if self.scan_idx.is_empty() {
             return Ok(None);
         }
 
-        let build_block = match self.join_state.columns.is_empty() {
-            true => Some(DataBlock::new(vec![], self.scan_idx.len())),
-            false => {
-                let row_ptrs = self.scan_idx.as_slice();
-                Some(DataBlock::take_column_vec(
-                    self.join_state.columns.as_slice(),
-                    self.join_state.column_types.as_slice(),
-                    row_ptrs,
-                ))
-            }
-        };
-
+        let num_rows = self.scan_idx.len();
+        let build_block = self
+            .join_state
+            .take_build_block(self.scan_idx.as_slice())
+            .unwrap_or_else(|| DataBlock::new(vec![], num_rows));
         self.scan_idx.clear();
-        Ok(build_block)
+
+        self.batch_limit.observe(&build_block);
+        Ok(Some(build_block))
     }
 }
 
-impl<'a> SemiRightHashJoinFinalStream<'a> {
+impl<'a, const MATCH_FLAG: u8> RightSemiAntiFinalStream<'a, MATCH_FLAG> {
     pub fn create(
-        max_rows: usize,
+        batch_limit: BatchRowLimit,
         join_state: Arc<BasicHashJoinState>,
     ) -> Box<dyn JoinStream + 'a> {
         let scan_progress = join_state.steal_scan_chunk_index();
 
-        Box::new(SemiRightHashJoinFinalStream::<'a> {
-            max_rows,
+        Box::new(RightSemiAntiFinalStream::<'a, MATCH_FLAG> {
+            batch_limit,
             join_state,
             scan_progress,
-            scan_idx: Vec::with_capacity(max_rows),
+            scan_idx: Vec::with_capacity(batch_limit.max_rows()),
             _marker: Default::default(),
         })
     }

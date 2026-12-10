@@ -17,13 +17,19 @@ use std::sync::Arc;
 use std::sync::PoisonError;
 
 use databend_common_base::base::ProgressValues;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
+use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_expression::HashMethodSerializer;
 use databend_common_expression::HashMethodSingleBinary;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::DataType;
+use databend_common_expression::with_join_hash_method;
 use databend_common_settings::Settings;
 use databend_common_sql::plans::JoinType;
 use ethnum::U256;
@@ -40,6 +46,25 @@ use crate::pipelines::processors::transforms::UniqueSingleBinaryHashJoinHashTabl
 use crate::pipelines::processors::transforms::hash_join_table::BinaryHashJoinHashMap;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashMap;
 use crate::pipelines::processors::transforms::new_hash_join::common::SquashBlocks;
+use crate::pipelines::processors::transforms::new_hash_join::hashtable::ProbeData;
+use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbeStream;
+use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::new_hash_join::performance::BatchRowLimit;
+use crate::pipelines::processors::transforms::new_hash_join::performance::PerformanceContext;
+use crate::pipelines::processors::transforms::new_hash_join::performance::avg_block_row_bytes;
+use crate::pipelines::processors::transforms::wrap_nullable_block;
+
+pub(crate) struct PreparedProbe<'a> {
+    pub desc: Arc<HashJoinDesc>,
+    pub state: Arc<BasicHashJoinState>,
+    pub probe_block: DataBlock,
+    pub probe_stream: Box<dyn ProbeStream + 'a>,
+    pub probed_rows: &'a mut ProbedRows,
+    pub filter_executor: Option<&'a mut FilterExecutor>,
+    pub both_batch_limit: BatchRowLimit,
+    pub probe_batch_limit: BatchRowLimit,
+    pub full_batch_limit: BatchRowLimit,
+}
 
 pub struct BasicHashJoin {
     pub(crate) desc: Arc<HashJoinDesc>,
@@ -48,6 +73,7 @@ pub struct BasicHashJoin {
     pub(crate) method: HashMethodKind,
     pub(crate) function_ctx: FunctionContext,
     pub(crate) state: Arc<BasicHashJoinState>,
+    pub(crate) performance_context: PerformanceContext,
 }
 
 impl BasicHashJoin {
@@ -58,9 +84,14 @@ impl BasicHashJoin {
         desc: Arc<HashJoinDesc>,
         state: Arc<BasicHashJoinState>,
     ) -> Result<Self> {
-        let squash_block = SquashBlocks::new(
-            settings.get_max_block_size()? as _,
-            settings.get_max_block_bytes()? as _,
+        let max_block_size = settings.get_max_block_size()? as usize;
+        let max_block_bytes = settings.get_max_block_bytes()? as usize;
+        let squash_block = SquashBlocks::new(max_block_size, max_block_bytes);
+        let performance_context = PerformanceContext::create(
+            max_block_size,
+            max_block_bytes,
+            desc.clone(),
+            function_ctx.clone(),
         );
 
         Ok(BasicHashJoin {
@@ -69,6 +100,93 @@ impl BasicHashJoin {
             method,
             function_ctx,
             squash_block,
+            performance_context,
+        })
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.performance_context.clear();
+        self.state.reset();
+    }
+
+    #[inline]
+    pub(crate) fn build_batch_limit(&self) -> BatchRowLimit {
+        self.performance_context
+            .batch_limit(self.state.projected_row_bytes())
+    }
+
+    pub(crate) fn prepare_probe<'a, const MATCHED_ONLY: bool, const WRAP_NULLABLE_KEYS: bool>(
+        &'a mut self,
+        data: DataBlock,
+    ) -> Result<PreparedProbe<'a>> {
+        self.finalize_chunks();
+
+        let probe_keys = if WRAP_NULLABLE_KEYS {
+            let nullable_block = wrap_nullable_block(&data);
+            self.desc.probe_key(&nullable_block, &self.function_ctx)?
+        } else {
+            self.desc.probe_key(&data, &self.function_ctx)?
+        };
+
+        let mut keys = DataBlock::new(probe_keys, data.num_rows());
+        let valids = self.desc.build_valids_by_keys(&keys)?;
+        self.desc.remove_keys_nullable(&mut keys);
+        let probe_block = data.project(&self.desc.probe_projection);
+
+        let probe_row_bytes = avg_block_row_bytes(&probe_block);
+        let build_row_bytes = self.state.projected_row_bytes();
+        let both_batch_limit = self
+            .performance_context
+            .batch_limit(probe_row_bytes + build_row_bytes);
+        let probe_batch_limit = self.performance_context.batch_limit(probe_row_bytes);
+        let full_batch_limit = self.performance_context.full_batch_limit();
+
+        let desc = self.desc.clone();
+        let state = self.state.clone();
+
+        let BasicHashJoin {
+            state: state_ref,
+            performance_context,
+            ..
+        } = self;
+
+        if !MATCHED_ONLY {
+            performance_context
+                .probe_result
+                .unmatched
+                .reserve(probe_block.num_rows());
+        }
+
+        let PerformanceContext {
+            probe_result,
+            filter_executor,
+            probe_hash_statistics,
+            ..
+        } = performance_context;
+
+        probe_hash_statistics.clear(probe_block.num_rows());
+        let probe_stream = with_join_hash_method!(|T| match state_ref.hash_table.deref() {
+            HashJoinHashTable::T(table) => {
+                let probe_data = ProbeData::new(keys, valids, probe_hash_statistics);
+                if MATCHED_ONLY {
+                    table.probe_matched(probe_data)
+                } else {
+                    table.probe(probe_data)
+                }
+            }
+            HashJoinHashTable::Null => Err(ErrorCode::Internal("Hash join table is uninitialized")),
+        })?;
+
+        Ok(PreparedProbe {
+            desc,
+            state,
+            probe_block,
+            probe_stream,
+            probed_rows: probe_result,
+            filter_executor: filter_executor.as_mut(),
+            both_batch_limit,
+            probe_batch_limit,
+            full_batch_limit,
         })
     }
 
@@ -174,9 +292,7 @@ impl BasicHashJoin {
             bytes: num_bytes,
         }))
     }
-}
 
-impl BasicHashJoin {
     pub(crate) fn finalize_chunks(&mut self) {
         if self.desc.build_projection.is_empty() || !self.state.columns.is_empty() {
             return;
@@ -196,18 +312,29 @@ impl BasicHashJoin {
             return;
         };
 
+        let total_rows: usize = self.state.chunks.iter().map(|b| b.num_rows()).sum();
+        let mut total_bytes = 0usize;
         let mut columns = Vec::with_capacity(self.desc.build_projection.len());
         for offset in 0..self.desc.build_projection.len() {
             let full_columns = self
                 .state
                 .chunks
                 .iter()
-                .map(|block| block.get_by_offset(offset).to_column())
+                .map(|block| {
+                    let col = block.get_by_offset(offset).to_column();
+                    total_bytes += col.memory_size(true);
+                    col
+                })
                 .collect::<Vec<_>>();
 
             columns.push(Column::take_downcast_column_vec(&full_columns));
         }
 
+        *self.state.projected_row_bytes.as_mut() = if total_rows == 0 {
+            0
+        } else {
+            total_bytes.div_ceil(total_rows)
+        };
         *self.state.columns.as_mut() = columns;
     }
 
@@ -355,4 +482,51 @@ impl BasicHashJoin {
 
         Ok(())
     }
+}
+
+pub(super) fn final_result_block(
+    desc: &HashJoinDesc,
+    probe_block: Option<DataBlock>,
+    build_block: Option<DataBlock>,
+    num_rows: usize,
+) -> DataBlock {
+    let mut result_block = match (probe_block, build_block) {
+        (Some(mut probe_block), Some(build_block)) => {
+            probe_block.merge_block(build_block);
+            probe_block
+        }
+        (Some(probe_block), None) => probe_block,
+        (None, Some(build_block)) => build_block,
+        (None, None) => DataBlock::new(vec![], num_rows),
+    };
+
+    for &(index, (is_probe_nullable, is_build_nullable)) in &desc.probe_to_build {
+        let entry = match (is_probe_nullable, is_build_nullable) {
+            (true, true) | (false, false) => result_block.get_by_offset(index).clone(),
+            (true, false) => result_block.get_by_offset(index).clone().remove_nullable(),
+            (false, true) => {
+                let entry = result_block.get_by_offset(index);
+                let col = entry.to_column();
+                if col.is_null() || col.is_nullable() {
+                    entry.clone()
+                } else {
+                    BlockEntry::from(col.wrap_nullable(None))
+                }
+            }
+        };
+        result_block.add_entry(entry);
+    }
+    result_block
+}
+
+pub(super) fn null_block(types: &[DataType], num_rows: usize) -> Option<DataBlock> {
+    (!types.is_empty()).then(|| {
+        let columns = types
+            .iter()
+            .map(|column_type| {
+                BlockEntry::new_const_column(column_type.wrap_nullable(), Scalar::Null, num_rows)
+            })
+            .collect();
+        DataBlock::new(columns, num_rows)
+    })
 }
