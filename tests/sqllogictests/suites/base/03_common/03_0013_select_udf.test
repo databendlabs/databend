@@ -414,6 +414,39 @@ statement error 1065
 SELECT udf_count_plus_outer(a) FROM udf_subquery_t
 
 statement ok
+CREATE OR REPLACE FUNCTION udf_exists AS (x) -> EXISTS (SELECT 1 FROM udf_subquery_t WHERE x > 0)
+
+statement error 1065
+SELECT udf_exists(a) FROM udf_subquery_t
+
+## a long IN list in the body of a SQL UDF is kept rather than turned into a subquery
+
+statement ok
+INSERT INTO udf_subquery_t VALUES (1, 10), (2, 20), (4, 40)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_in_list AS (x) -> x IN (1, 2, 3)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_not_in_list (x INT) RETURNS BOOLEAN AS $$ x NOT IN (1, 2, 3) $$
+
+query IIBB
+SETTINGS (inlist_to_join_threshold = 2) SELECT a, b, udf_in_list(a), udf_not_in_list(a) FROM udf_subquery_t ORDER BY a
+----
+1 10 1 0
+2 20 1 0
+4 40 0 1
+
+statement ok
+DROP FUNCTION udf_not_in_list
+
+statement ok
+DROP FUNCTION udf_in_list
+
+statement ok
+DROP FUNCTION udf_exists
+
+statement ok
 DROP FUNCTION udf_count_plus_outer
 
 statement ok

@@ -1038,11 +1038,14 @@ where A: super::TypeCheckAdapter
         // the body has no parent, so the policy is passed on, the one place
         // where it crosses a context boundary.
         type_checker.inherited_folding_policy = Some(self.scalar_folding_policy());
-        let mut arena = type_checker.core_expr_arena();
-        let root = arena.lower_ast_expr(&expr)?;
         // The body is bound with a metadata of its own, which the query never
         // sees, so the tables and columns of a subquery in it would be unknown
-        // to the plan. A UDF called in the body is checked when it is bound.
+        // to the plan. A subquery written in the body is rejected, and an IN
+        // list is kept rather than turned into one. A UDF called in the body is
+        // checked when it is bound.
+        type_checker.binding_udf_body = true;
+        let mut arena = type_checker.core_expr_arena();
+        let root = arena.lower_ast_expr(&expr)?;
         if arena.contains_subquery(root) {
             return Err(ErrorCode::SemanticError(format!(
                 "subqueries are not supported in the body of SQL UDF `{func_name}`"
