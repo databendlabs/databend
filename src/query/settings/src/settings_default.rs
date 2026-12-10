@@ -520,6 +520,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=2)),
                 }),
+                ("enable_partitioned_count_distinct", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Counts the distinct values of one integer, Date or Timestamp column on a single node by routing each value to one thread by its hash, so that every thread counts its own values in a hash set and the counts are summed without merging hash tables. Unlike GROUP BY, it does not spill.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("join_spilling_memory_ratio", DefaultSettingValue {
                     value: UserSettingValue::UInt64(60),
                     desc: "Sets the maximum memory ratio in bytes that hash join can use before spilling data to storage during query execution, 0 is unlimited",

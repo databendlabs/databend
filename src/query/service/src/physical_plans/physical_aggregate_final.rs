@@ -443,6 +443,17 @@ impl PhysicalPlanBuilder {
         };
 
         if mode == AggregateMode::Final
+            && !result.is_distributed_plan()
+            && self
+                .ctx
+                .get_settings()
+                .get_enable_partitioned_count_distinct()?
+            && let Some(count_distinct) = super::CountDistinct::try_create(&result)
+        {
+            return Ok(count_distinct);
+        }
+
+        if mode == AggregateMode::Final
             && let Some(info) = agg.adaptive_topk_count
             && !result.is_distributed_plan()
         {

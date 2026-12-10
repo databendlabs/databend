@@ -1,0 +1,207 @@
+statement ok
+create or replace database explain_count_distinct
+
+statement ok
+use explain_count_distinct
+
+statement ok
+create table t(i32 int null, i64 bigint not null, s string not null)
+
+statement ok
+insert into t select if(number % 7 = 0, null, number % 1000), number % 3000, (number % 300)::string from numbers(10000)
+
+# The GROUP BY that COUNT(DISTINCT) is rewritten into and the count of its groups become one
+# CountDistinct.
+query T
+explain select count(distinct i64) from t
+----
+CountDistinct
+├── output columns: [count(_1) (#3)]
+├── distinct key: [i64]
+├── estimated rows: 1.00
+└── TableScan
+    ├── table: default.explain_count_distinct.t
+    ├── scan id: 0
+    ├── output columns: [i64 (#1)]
+    ├── read rows: 10000
+    ├── read size: 8.08 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [], limit: NONE]
+    └── estimated rows: 10000.00
+
+query T
+explain select count(distinct i32) from t
+----
+CountDistinct
+├── output columns: [count(_1) (#3)]
+├── distinct key: [i32]
+├── estimated rows: 1.00
+└── TableScan
+    ├── table: default.explain_count_distinct.t
+    ├── scan id: 0
+    ├── output columns: [i32 (#0)]
+    ├── read rows: 10000
+    ├── read size: 10.55 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [is_not_null(t.i32 (#0))], limit: NONE]
+    └── estimated rows: 8571.00
+
+query T
+explain select count() from (select i32 from t group by i32)
+----
+CountDistinct
+├── output columns: [count() (#3)]
+├── distinct key: [i32]
+├── count NULL: true
+├── estimated rows: 1.00
+└── TableScan
+    ├── table: default.explain_count_distinct.t
+    ├── scan id: 0
+    ├── output columns: [i32 (#0)]
+    ├── read rows: 10000
+    ├── read size: 10.55 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [], limit: NONE]
+    └── estimated rows: 10000.00
+
+# Each reading thread scatters its keys to the hash sets of all threads.
+query T
+settings (max_threads = 2) explain pipeline select count(distinct i64) from t
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctScatter" ]
+    4 [ label = "ExchangeShuffleTransform" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "Resize" ]
+    8 [ label = "CountDistinctSum" ]
+    9 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "" ]
+    8 -> 9 [ label = "" ]
+}
+
+# Strings and other aggregates keep the GROUP BY plan.
+query T
+explain select count(distinct s) from t
+----
+AggregateFinal
+├── output columns: [count(_1) (#3)]
+├── group by: []
+├── aggregate functions: [count()]
+├── estimated rows: 1.00
+└── AggregatePartial
+    ├── group by: []
+    ├── aggregate functions: [count()]
+    ├── estimated rows: 1.00
+    └── AggregateFinal
+        ├── output columns: [t.s (#2)]
+        ├── group by: [s]
+        ├── aggregate functions: []
+        ├── estimated rows: 298.00
+        └── AggregatePartial
+            ├── group by: [s]
+            ├── aggregate functions: []
+            ├── estimated rows: 298.00
+            └── TableScan
+                ├── table: default.explain_count_distinct.t
+                ├── scan id: 0
+                ├── output columns: [s (#2)]
+                ├── read rows: 10000
+                ├── read size: 1.14 KiB
+                ├── partitions total: 1
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 10000.00
+
+query T
+explain select count(), sum(i64) from (select i64 from t group by i64)
+----
+AggregateFinal
+├── output columns: [count() (#3), sum(i64) (#4)]
+├── group by: []
+├── aggregate functions: [count(), sum(i64)]
+├── estimated rows: 1.00
+└── AggregatePartial
+    ├── group by: []
+    ├── aggregate functions: [count(), sum(i64)]
+    ├── estimated rows: 1.00
+    └── AggregateFinal
+        ├── output columns: [t.i64 (#1)]
+        ├── group by: [i64]
+        ├── aggregate functions: []
+        ├── estimated rows: 3000.00
+        └── AggregatePartial
+            ├── group by: [i64]
+            ├── aggregate functions: []
+            ├── estimated rows: 3000.00
+            └── TableScan
+                ├── table: default.explain_count_distinct.t
+                ├── scan id: 0
+                ├── output columns: [i64 (#1)]
+                ├── read rows: 10000
+                ├── read size: 8.08 KiB
+                ├── partitions total: 1
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 10000.00
+
+statement ok
+set enable_partitioned_count_distinct = 0
+
+query T
+explain select count(distinct i64) from t
+----
+AggregateFinal
+├── output columns: [count(_1) (#3)]
+├── group by: []
+├── aggregate functions: [count()]
+├── estimated rows: 1.00
+└── AggregatePartial
+    ├── group by: []
+    ├── aggregate functions: [count()]
+    ├── estimated rows: 1.00
+    └── AggregateFinal
+        ├── output columns: [t.i64 (#1)]
+        ├── group by: [i64]
+        ├── aggregate functions: []
+        ├── estimated rows: 3000.00
+        └── AggregatePartial
+            ├── group by: [i64]
+            ├── aggregate functions: []
+            ├── estimated rows: 3000.00
+            └── TableScan
+                ├── table: default.explain_count_distinct.t
+                ├── scan id: 0
+                ├── output columns: [i64 (#1)]
+                ├── read rows: 10000
+                ├── read size: 8.08 KiB
+                ├── partitions total: 1
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 10000.00
+
+statement ok
+unset enable_partitioned_count_distinct
+
+statement ok
+drop database explain_count_distinct

@@ -1,0 +1,160 @@
+# COUNT(DISTINCT k) of one integer, Date or Timestamp column on one node routes each key by its
+# hash to one thread and adds up the sizes of the per-thread hash sets, see CountDistinct. Every
+# result here must equal the GROUP BY plan it replaces, run at the end with the setting off.
+
+statement ok
+create or replace database count_distinct
+
+statement ok
+use count_distinct
+
+statement ok
+create table t(
+    tiny tinyint not null,
+    i32 int null,
+    i64 bigint not null,
+    u64 bigint unsigned not null,
+    d date null,
+    ts timestamp not null,
+    s string not null
+)
+
+# Three blocks, so that several threads scatter keys.
+statement ok
+insert into t select number % 200 - 100, if(number % 7 = 0, null, number % 1000 - 500), number % 30011, if(number % 4 = 0, 0, number % 50 + 18446744073709551566), if(number % 3 = 0, null, to_date(number % 365)), to_timestamp(number % 1000), (number % 300)::string from numbers(40000)
+
+statement ok
+insert into t select number % 200 - 100, if(number % 7 = 0, null, number % 1000 - 500), number % 30011, if(number % 4 = 0, 0, number % 50 + 18446744073709551566), if(number % 3 = 0, null, to_date(number % 365)), to_timestamp(number % 1000), (number % 300)::string from (select number + 40000 as number from numbers(60000))
+
+statement ok
+insert into t select number % 200 - 100, null, number % 30011, number % 50 + 18446744073709551566, null, to_timestamp(number % 1000), (number % 300)::string from (select number + 100000 as number from numbers(20000))
+
+query I
+select count(distinct i64) from t
+----
+30011
+
+query I
+select count(distinct tiny) from t
+----
+200
+
+# NULL is not a value.
+query I
+select count(distinct i32) from t
+----
+1000
+
+# 0 and the largest UInt64 values.
+query I
+select count(distinct u64) from t
+----
+51
+
+query I
+select count(distinct d) from t
+----
+365
+
+query I
+select count_distinct(ts) from t
+----
+1000
+
+query I
+select count(distinct i64) from t where i64 < 100 or i64 >= 30000
+----
+111
+
+# A count of all groups counts the NULL group, a count of the keys does not.
+query I
+select count() from (select i32 from t group by i32)
+----
+1001
+
+query I
+select count(i32) from (select i32 from t group by i32)
+----
+1000
+
+query I
+select count() from (select distinct d from t)
+----
+366
+
+query I
+select count(distinct i64) c from t having c > 30000
+----
+30011
+
+query I
+select count(distinct i64) c from t having c > 40000
+----
+
+query I
+settings (max_threads = 1) select count(distinct i64) from t
+----
+30011
+
+query I
+settings (max_threads = 3) select count(distinct i32) from t
+----
+1000
+
+query I
+select count(distinct i32) from t where i32 is null
+----
+0
+
+query I
+select count() from (select i32 from t where i32 is null group by i32)
+----
+1
+
+query I
+select count(distinct i64) from t where i64 < 0
+----
+0
+
+query I
+select count() from (select i64 from t where i64 < 0 group by i64)
+----
+0
+
+statement ok
+create table empty_t(k bigint null)
+
+query I
+select count(distinct k) from empty_t
+----
+0
+
+query I
+select count() from (select k from empty_t group by k)
+----
+0
+
+# Strings keep the GROUP BY plan.
+query I
+select count(distinct s) from t
+----
+300
+
+statement ok
+set enable_partitioned_count_distinct = 0
+
+query IIIIIII
+select count(distinct i64), count(distinct tiny), count(distinct i32), count(distinct u64), count(distinct d), count(distinct ts), count(distinct s) from t
+----
+30011 200 1000 51 365 1000 300
+
+query I
+select count() from (select i32 from t group by i32)
+----
+1001
+
+statement ok
+unset enable_partitioned_count_distinct
+
+statement ok
+drop database count_distinct
