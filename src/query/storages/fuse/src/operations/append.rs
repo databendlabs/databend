@@ -107,7 +107,8 @@ impl FuseTable {
                 build_compact_block_pipeline(pipeline, block_thresholds)?;
             }
 
-            let schema = DataSchema::from(self.schema()).into();
+            // Appended blocks carry no virtual computed columns.
+            let schema = DataSchema::from(&self.schema().remove_virtual_computed_fields()).into();
             let cluster_stats_gen =
                 self.cluster_gen_for_append(ctx.clone(), pipeline, block_thresholds, Some(schema))?;
 
@@ -146,13 +147,15 @@ impl FuseTable {
         transform_len: usize,
         need_match: bool,
     ) -> Result<ClusterStatsGenerator> {
-        let input_schema = DataSchema::from(self.schema_with_stream()).into();
+        // Stored blocks carry no virtual computed columns.
+        let input_schema: Arc<DataSchema> =
+            DataSchema::from(&self.schema_with_stream().remove_virtual_computed_fields()).into();
+        let num_input_columns = input_schema.num_fields();
         let cluster_stats_gen =
             self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, input_schema)?;
 
         if !cluster_stats_gen.eval_operators.is_empty() {
             let eval_operators = cluster_stats_gen.eval_operators.clone();
-            let num_input_columns = self.schema().fields().len();
             let func_ctx2 = cluster_stats_gen.func_ctx.clone();
             let mut builder = pipeline.try_create_transform_pipeline_builder_with_len(
                 move || {
@@ -261,14 +264,16 @@ impl FuseTable {
         modified_schema: Option<Arc<DataSchema>>,
         rewrite_replaced_block: bool,
     ) -> Result<ClusterStatsGenerator> {
-        let input_schema =
-            modified_schema.unwrap_or(DataSchema::from(self.schema_with_stream()).into());
+        // Stored blocks carry no virtual computed columns.
+        let input_schema: Arc<DataSchema> = modified_schema.unwrap_or_else(|| {
+            DataSchema::from(&self.schema_with_stream().remove_virtual_computed_fields()).into()
+        });
+        let num_input_columns = input_schema.num_fields();
         let cluster_stats_gen =
             self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, input_schema)?;
 
         if !cluster_stats_gen.eval_operators.is_empty() {
             let eval_operators = cluster_stats_gen.eval_operators.clone();
-            let num_input_columns = self.schema().fields().len();
             let func_ctx2 = cluster_stats_gen.func_ctx.clone();
 
             pipeline.add_transformer(move || {
