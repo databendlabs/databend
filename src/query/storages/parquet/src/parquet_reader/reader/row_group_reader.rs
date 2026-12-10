@@ -386,34 +386,44 @@ impl RowGroupReader {
     ///
     /// Positions may come unsorted and repeated, since several position delete
     /// files can delete the same row. Positions out of the file are ignored.
-    fn build_deletes_row_selection(
-        num_rows: u64,
-        mut positional_deletes: Vec<i64>,
-    ) -> RowSelection {
-        positional_deletes.sort_unstable();
-        positional_deletes.dedup();
-
-        let mut results: Vec<RowSelector> = Vec::new();
-        let mut current_idx: u64 = 0;
-        for deleted_idx in positional_deletes
-            .into_iter()
-            .filter_map(|pos| u64::try_from(pos).ok())
-            .take_while(|pos| *pos < num_rows)
-        {
-            if current_idx < deleted_idx {
-                results.push(RowSelector::select((deleted_idx - current_idx) as usize));
-            }
-            results.push(RowSelector::skip(1));
-            current_idx = deleted_idx + 1;
-        }
-        if current_idx < num_rows {
-            results.push(RowSelector::select((num_rows - current_idx) as usize));
-        }
-
-        // `RowSelection::from` merges consecutive skips. The selection covers the
-        // whole file, and is split by row group when reading each of them.
-        RowSelection::from(results)
+    fn build_deletes_row_selection(num_rows: u64, positional_deletes: Vec<i64>) -> RowSelection {
+        // The selection covers the whole file, and is split by row group when
+        // reading each of them.
+        RowSelection::from(deletes_row_selectors(num_rows, positional_deletes))
     }
+}
+
+/// The selectors of [`RowGroupReader::build_deletes_row_selection`], with
+/// consecutive rows of the same kind in one selector.
+fn deletes_row_selectors(num_rows: u64, mut positional_deletes: Vec<i64>) -> Vec<RowSelector> {
+    positional_deletes.sort_unstable();
+    positional_deletes.dedup();
+
+    let mut results: Vec<RowSelector> = Vec::new();
+    let mut current_idx: u64 = 0;
+    for deleted_idx in positional_deletes
+        .into_iter()
+        .filter_map(|pos| u64::try_from(pos).ok())
+        .take_while(|pos| *pos < num_rows)
+    {
+        if current_idx < deleted_idx {
+            results.push(RowSelector::select((deleted_idx - current_idx) as usize));
+            results.push(RowSelector::skip(1));
+        } else {
+            // The first row, or the row right after the previous deleted one.
+            // Extend the skip of the previous one, so that a range of deleted
+            // rows takes one selector instead of one per row.
+            match results.last_mut() {
+                Some(last) if last.skip => last.row_count += 1,
+                _ => results.push(RowSelector::skip(1)),
+            }
+        }
+        current_idx = deleted_idx + 1;
+    }
+    if current_idx < num_rows {
+        results.push(RowSelector::select((num_rows - current_idx) as usize));
+    }
+    results
 }
 
 fn true_expr() -> Expr<String> {
@@ -590,6 +600,28 @@ mod tests {
             (true, 1),
             (false, 3),
             (true, 1),
+        ]);
+    }
+
+    #[test]
+    fn test_deletes_row_selectors_dense_range() {
+        // A range of deleted rows takes one selector, not one per row.
+        let pairs = |selectors: Vec<RowSelector>| {
+            selectors
+                .into_iter()
+                .map(|selector| (selector.skip, selector.row_count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs(deletes_row_selectors(
+                1_000_002,
+                (1..1_000_001).rev().collect()
+            )),
+            vec![(false, 1), (true, 1_000_000), (false, 1)]
+        );
+        assert_eq!(pairs(deletes_row_selectors(3, vec![1, 0])), vec![
+            (true, 2),
+            (false, 1)
         ]);
     }
 

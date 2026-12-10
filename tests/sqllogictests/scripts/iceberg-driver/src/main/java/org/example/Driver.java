@@ -147,5 +147,69 @@ public class Driver {
         rowDelta.commit();
 
         spark.sql("INSERT INTO iceberg.test.test_merge_on_read_deletes VALUES (CAST('2023-03-30' AS date), 6, 'z');");
+
+        writeCompositeEqualityDeletes(spark, restCatalog);
+    }
+
+    // An equality delete file on (id, name) with the rows (1, 'a'), (NULL, 'n') and (4, NULL).
+    // A data row is deleted only when it equals a delete row on both columns, and a NULL delete
+    // value matches a NULL column value, so only r1, r4 and r7 are deleted.
+    static void writeCompositeEqualityDeletes(SparkSession spark, RESTCatalog restCatalog) throws IOException {
+        spark.sql("CREATE OR REPLACE TABLE iceberg.test.test_equality_deletes_composite (\n" +
+                "    id   integer,\n" +
+                "    name string,\n" +
+                "    note string\n" +
+                ")\n" +
+                "USING iceberg\n" +
+                "TBLPROPERTIES ('format-version'='2');");
+        spark.sql("INSERT INTO iceberg.test.test_equality_deletes_composite\n" +
+                "VALUES\n" +
+                "    (1, 'a', 'r1'),\n" +
+                "    (1, 'b', 'r2'),\n" +
+                "    (2, 'a', 'r3'),\n" +
+                "    (CAST(NULL AS int), 'n', 'r4'),\n" +
+                "    (CAST(NULL AS int), 'm', 'r5'),\n" +
+                "    (3, 'n', 'r6'),\n" +
+                "    (4, CAST(NULL AS string), 'r7'),\n" +
+                "    (4, 'x', 'r8'),\n" +
+                "    (CAST(NULL AS int), CAST(NULL AS string), 'r9');");
+
+        Table table = restCatalog.loadTable(TableIdentifier.of("test", "test_equality_deletes_composite"));
+        Schema deleteSchema = table.schema().select("id", "name");
+        List<Record> deletes = new ArrayList<>();
+        deletes.add(compositeDelete(deleteSchema, 1, "a"));
+        deletes.add(compositeDelete(deleteSchema, null, "n"));
+        deletes.add(compositeDelete(deleteSchema, 4, null));
+
+        String deleteFilePath = "s3://iceberg-tpch/test/test_equality_deletes_composite/data/equality-delete-file-composite.parquet";
+        OutputFile outputFile = table.io().newOutputFile(deleteFilePath);
+        FileAppender<Record> appender = Parquet.write(outputFile)
+                .schema(deleteSchema)
+                .createWriterFunc(GenericParquetWriter::buildWriter)
+                .build();
+        appender.addAll(deletes);
+        appender.close();
+
+        PartitionSpec spec = table.spec();
+        DeleteFile deleteFile = FileMetadata.deleteFileBuilder(spec)
+                .ofEqualityDeletes(
+                        deleteSchema.findField("id").fieldId(),
+                        deleteSchema.findField("name").fieldId())
+                .withFormat(FileFormat.PARQUET)
+                .withPath(deleteFilePath)
+                .withPartition(new PartitionData(spec.partitionType()))
+                .withFileSizeInBytes(appender.length())
+                .withMetrics(appender.metrics())
+                .withSplitOffsets(appender.splitOffsets())
+                .withSortOrder(table.sortOrder())
+                .build();
+        table.newRowDelta().addDeletes(deleteFile).commit();
+    }
+
+    static Record compositeDelete(Schema schema, Integer id, String name) {
+        Record record = GenericRecord.create(schema);
+        record.setField("id", id);
+        record.setField("name", name);
+        return record;
     }
 }
