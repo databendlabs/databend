@@ -82,6 +82,37 @@ class ValidateBodyTests(unittest.TestCase):
         body = GOOD_BODY + "\n- [x] ok" * 10
         self.assertEqual(MODULE.validate_body(body), [])
 
+    def test_extra_h2_section_fails(self):
+        body = GOOD_BODY + "\n## Implementation\n\nDetails.\n"
+        problems = MODULE.validate_body(body)
+        self.assertTrue(any("unexpected top-level PR sections" in p for p in problems))
+
+    def test_checkbox_section_extra_prose_fails(self):
+        body = GOOD_BODY + "\nRan cargo test locally.\n"
+        problems = MODULE.validate_body(body)
+        self.assertTrue(any("must contain only template checkboxes" in p for p in problems))
+
+    def test_harden_review_missing_skill_link_fails(self):
+        body = GOOD_BODY + "\n## Harden Review\n\n- [x] Passed\n- Models: None\n"
+        problems = MODULE.validate_body(body)
+        self.assertTrue(any("Harden skill link" in p for p in problems))
+
+    def test_harden_review_with_skill_link_passes(self):
+        body = (
+            GOOD_BODY
+            + "\n## Harden Review\n\n"
+            + "Before merge, review using the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md).\n\n"
+            + "- [x] Passed\n- Models: None\n"
+        )
+        self.assertEqual(MODULE.validate_body(body), [])
+
+    def test_reviewable_footer_after_checkbox_section_passes(self):
+        body = (
+            GOOD_BODY
+            + "\n<!-- Reviewable:start -->\n---\nThis change is on Reviewable\n<!-- Reviewable:end -->\n"
+        )
+        self.assertEqual(MODULE.validate_body(body), [])
+
 
 class SummaryTextTests(unittest.TestCase):
     def test_extracts_summary_without_comments(self):

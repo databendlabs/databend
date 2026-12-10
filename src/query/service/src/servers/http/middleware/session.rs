@@ -903,6 +903,7 @@ pub async fn json_response<E: Endpoint>(next: E, req: Request) -> PoemResult<Res
             Json(JsonErrorOnly {
                 error: QueryError {
                     code: err.status().as_u16(),
+                    sql_state: None,
                     message: err.to_string(),
                     detail: None,
                 },

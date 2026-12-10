@@ -68,6 +68,8 @@ use databend_common_storage::DataOperator;
 use databend_common_storage::StorageMetrics;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
+use databend_storages_common_session::ResolvedTempTables;
+use databend_storages_common_session::SessionState;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -144,6 +146,9 @@ pub struct QueryContextShared {
     /// The ids of the databases this query read its tables from, by catalog and database name:
     /// the privilege checks reuse them instead of reading the databases again.
     database_ids: Mutex<HashMap<(String, String), u64>>,
+    /// The names this query resolved to a temporary table. The catalogs of this query refuse a
+    /// permanent table under one of them, see [`ResolvedTempTables`].
+    resolved_temp_tables: ResolvedTempTables,
     pub(super) streams_refs: Arc<RwLock<HashMap<DatabaseAndTable, bool>>>,
     affect: Arc<Mutex<Option<QueryAffect>>>,
     pub(super) catalog_manager: Arc<CatalogManager>,
@@ -288,6 +293,7 @@ impl QueryContextShared {
             abort_notify: Arc::new(WatchNotify::new()),
             tables_refs: Arc::new(Mutex::new(HashMap::new())),
             database_ids: Default::default(),
+            resolved_temp_tables: Default::default(),
             streams_refs: Default::default(),
             affect: Arc::new(Mutex::new(None)),
             executor: Arc::new(RwLock::new(Weak::new())),
@@ -359,7 +365,12 @@ impl QueryContextShared {
         let err = err.with_context("query context error");
 
         let mut guard = self.error.lock();
-        *guard = Some(err);
+        if guard
+            .as_ref()
+            .is_none_or(|previous| previous.is_abort_propagation() && !err.is_abort_propagation())
+        {
+            *guard = Some(err);
+        }
     }
 
     pub fn get_error(&self) -> Option<ErrorCode<ContextError>> {
@@ -525,6 +536,13 @@ impl QueryContextShared {
         self.session.get_settings()
     }
 
+    /// The session state for the catalogs of this query.
+    pub fn session_state(&self) -> Result<SessionState> {
+        let mut state = self.session.session_ctx.session_state()?;
+        state.resolved_temp_tables = self.resolved_temp_tables.clone();
+        Ok(state)
+    }
+
     pub fn attach_table(&self, catalog: &str, database: &str, name: &str, table: Arc<dyn Table>) {
         let mut tables_refs = self.tables_refs.lock();
         let table_meta_key = (catalog.to_string(), database.to_string(), name.to_string());
@@ -587,11 +605,7 @@ impl QueryContextShared {
         );
         let catalog = self
             .catalog_manager
-            .get_catalog(
-                tenant.tenant_name(),
-                catalog_name,
-                self.session.session_ctx.session_state()?,
-            )
+            .get_catalog(tenant.tenant_name(), catalog_name, self.session_state()?)
             .await?;
         let (cache_table, db_id) = catalog
             .get_table_with_db_id(&tenant, database, table)
@@ -1124,5 +1138,41 @@ impl Drop for QueryContextShared {
                 .session_ctx
                 .update_query_ids_results(self.init_query_id.read().clone(), None)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_catalog::session_type::SessionType;
+    use databend_common_version::BUILD_INFO;
+
+    use super::ErrorCode;
+    use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_kill_preserves_first_concrete_cause() -> anyhow::Result<()> {
+        let fixture = TestFixture::setup().await?;
+        let session = fixture.new_session_with_type(SessionType::MySQL).await?;
+        let _ctx = session.create_query_context(&BUILD_INFO).await?;
+        let shared = session.session_ctx.get_query_context_shared().unwrap();
+
+        shared.kill(ErrorCode::aborting());
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::ABORTED_QUERY,
+        );
+
+        shared.kill(ErrorCode::QueryKilled("KILL QUERY"));
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::QUERY_KILLED,
+        );
+
+        shared.kill(ErrorCode::Internal("later failure"));
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::QUERY_KILLED,
+        );
+        Ok(())
     }
 }

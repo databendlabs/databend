@@ -79,14 +79,8 @@ impl TableContextTableAccess for QueryContext {
         {
             LicenseManagerSwitch::instance()
                 .check_enterprise_enabled(self.get_license_key(), Feature::SystemHistory)?;
-
-            if GlobalConfig::instance().log.history.is_invisible(table) {
-                return Err(ErrorCode::InvalidArgument(format!(
-                    "history table `{}` is configured as invisible",
-                    table
-                )));
-            }
         }
+        self.check_history_table_visible(catalog, database, table)?;
 
         self.get_table_from_shared(catalog, database, table, None)
             .await
@@ -112,6 +106,8 @@ impl TableContextTableAccess for QueryContext {
             }
         };
 
+        // The binder resolves query tables here rather than through `get_table`.
+        self.check_history_table_visible(catalog, database, table)?;
         let table = self
             .get_table_from_shared(catalog, database, table, final_batch_size)
             .await?;

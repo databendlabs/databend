@@ -26,6 +26,7 @@ use crate::aggregates::registry::AGGR_REGISTRY;
 pub mod aggregates;
 mod cast_rules;
 mod casts;
+pub mod local;
 pub mod scalars;
 pub mod srfs;
 pub mod topk_count;

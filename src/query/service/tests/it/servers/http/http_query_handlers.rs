@@ -710,7 +710,14 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
                         .await?,
                 )?;
                 if state["state"] == "Failed" {
-                    assert_eq!(state["error"]["code"], ErrorCode::ABORTED_QUERY);
+                    assert_eq!(state["error"]["code"], ErrorCode::QUERY_KILLED);
+                    assert_eq!(state["error"]["sql_state"], "57000");
+                    let error = state["error"].as_object().unwrap();
+                    assert!(error["message"].is_string());
+                    assert!(error.keys().all(|key| matches!(
+                        key.as_str(),
+                        "code" | "sql_state" | "message" | "detail"
+                    )));
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -721,12 +728,12 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
         assert_eq!(queue.length(), 0);
 
         // SQL KILL leaves the HTTP result lifecycle intact: page/final return a
-        // normal HTTP 200 envelope with Failed/AbortedQuery, not HTTP /kill's 400.
+        // normal HTTP 200 envelope with Failed/QueryKilled.
         let (status, page) = get_uri_checked(&ep, started.next_uri.as_ref().unwrap()).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(page.state, ExecuteStateKind::Failed);
         let error = page.error.unwrap();
-        assert_eq!(error.code, ErrorCode::ABORTED_QUERY);
+        assert_eq!(error.code, ErrorCode::QUERY_KILLED);
         assert!(
             error.message.contains("Query canceled by KILL"),
             "{error:?}"
@@ -734,7 +741,7 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
         let (status, finalized) = get_uri_checked(&ep, started.final_uri.as_ref().unwrap()).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(finalized.state, ExecuteStateKind::Failed);
-        assert_eq!(finalized.error.unwrap().code, ErrorCode::ABORTED_QUERY);
+        assert_eq!(finalized.error.unwrap().code, ErrorCode::QUERY_KILLED);
 
         // Finalized records are retained briefly, then HttpQueryManager removes them.
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1918,6 +1925,7 @@ async fn test_stream_error_returns_json_error() -> anyhow::Result<()> {
     assert_eq!(reply.state(), ExecuteStateKind::Failed);
     let error = reply.error().expect("query should return a JSON error");
     assert_eq!(error.code, 1006);
+    assert_eq!(error.sql_state.as_deref(), Some("22000"));
 
     Ok(())
 }
@@ -2050,10 +2058,11 @@ async fn test_affect() -> anyhow::Result<()> {
                 database: Some("default".to_string()),
                 role: Some(BUILTIN_ROLE_ACCOUNT_ADMIN.to_string()),
                 secondary_roles: None,
-                settings: Some(BTreeMap::from([(
-                    "timezone".to_string(),
-                    "Asia/Shanghai".to_string(),
-                )])),
+                // The session value has a higher priority than the global value.
+                settings: Some(BTreeMap::from([
+                    ("max_threads".to_string(), "4".to_string()),
+                    ("timezone".to_string(), "Asia/Shanghai".to_string()),
+                ])),
                 txn_state: Some(TxnState::AutoCommit),
                 need_sticky: false,
                 need_keep_alive: false,

@@ -80,7 +80,7 @@ select count(*) from t where n <> ''
 ----
 4750
 
-query I
+query II
 select count(*), sum(id) from t where s <> '' and n <> ''
 ----
 4730 11353860
@@ -96,7 +96,7 @@ select id, s from t where s > '' and id % 997 = 0 order by id
 3988 x8
 4985 y5
 
-query I
+query B
 select max(_row_id) is not null from t where s <> ''
 ----
 1
@@ -178,7 +178,7 @@ select count(*), sum(t.id), max(t.s) from t join (select number::int id from num
 ----
 2980 4479360 x9
 
-query II
+query BI
 select max(_row_id) is not null, count(*) from t where s <> '' and n <> ''
 ----
 1 4730

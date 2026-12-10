@@ -46,9 +46,9 @@ use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::columns::TransformAddInternalColumns;
@@ -915,9 +915,7 @@ impl PhysicalPlanBuilder {
 
         let expr = predicates
             .into_iter()
-            .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
-            })?
+            .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]))?
             .unwrap();
 
         let expr = cast_expr_to_non_null_boolean(expr)?;
@@ -925,8 +923,7 @@ impl PhysicalPlanBuilder {
         let expr = expr.into_owned();
 
         let is_deterministic = expr.is_deterministic(&BUILTIN_FUNCTIONS);
-        let inverted_filter =
-            check_function(None, "not", &[], vec![expr.clone()], &BUILTIN_FUNCTIONS)?;
+        let inverted_filter = local_fn!("not").call(vec![expr.clone()])?;
 
         Ok((
             Some(Filters {

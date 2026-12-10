@@ -563,7 +563,7 @@ mod tests {
 
         // The whole file on disk and the filter missing from memory: read from that entry.
         let kind = CacheKind::of::<bloom::Filter>();
-        let key = databend_storages_common_cache::DiskKey::whole(path);
+        let key = storage.key(path, None);
         assert!(disk.put(kind, &key, Bytes::from_static(b"whole")).await);
         let bytes = whole(&storage).await?.expect("the whole file");
         assert_eq!(bytes.as_ref().as_ref(), b"whole");

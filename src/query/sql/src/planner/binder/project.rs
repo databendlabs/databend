@@ -59,6 +59,7 @@ use crate::binder::AliasLookup;
 use crate::binder::AliasTable;
 use crate::binder::ExprContext;
 use crate::binder::Visibility;
+use crate::binder::missing_masking_policy_hint;
 use crate::binder::select::SelectItem;
 use crate::binder::select::SelectList;
 use crate::binder::window::WindowInfo;
@@ -751,6 +752,13 @@ impl Binder {
                             table_schema,
                             column_binding.database_name.clone(),
                             column_binding.table_name.clone(),
+                            missing_masking_policy_hint(
+                                self.dialect,
+                                table_entry.database(),
+                                table_entry.name(),
+                                &column_binding.column_name,
+                                policy_info.policy_id,
+                            ),
                         )
                     }),
                 None => None,
@@ -758,10 +766,11 @@ impl Binder {
         };
 
         // If no masking policy, return None
-        let (policy_id, using_columns, table_schema, database, table) = match policy_data {
-            Some(data) => data,
-            None => return Ok(None),
-        };
+        let (policy_id, using_columns, table_schema, database, table, missing_policy_hint) =
+            match policy_data {
+                Some(data) => data,
+                None => return Ok(None),
+            };
 
         // Fetch the masking policy via cache (sync fast path, async fallback)
         let tenant = self.ctx.get_tenant();
@@ -785,10 +794,16 @@ impl Binder {
                 })
             },
         ).map_err(|err| {
-            ErrorCode::UnknownMaskPolicy(format!(
+            let policy_missing = err.code() == ErrorCode::UNKNOWN_MASK_POLICY;
+            let err = ErrorCode::UnknownMaskPolicy(format!(
                 "Failed to load masking policy (id: {}) for column '{}': {}. Query denied to prevent potential data leakage. Please verify the policy still exists and meta service is available",
                 policy_id, column_binding.column_name, err
-            ))
+            ));
+            if policy_missing {
+                err.add_message_back(&missing_policy_hint)
+            } else {
+                err
+            }
         })?;
 
         // Create parameter mapping: each parameter maps to a column reference

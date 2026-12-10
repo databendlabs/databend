@@ -27,22 +27,27 @@
 use std::hash::Hash;
 use std::hash::Hasher;
 
+use databend_common_catalog::plan::DataSourceInfo;
+use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PrewhereInfo;
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionCall;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
+use databend_common_meta_app::schema::TableInfo;
 use databend_storages_common_cache::BlockCondition;
 use databend_storages_common_cache::CacheRef;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::FuseTable;
 use crate::fuse_part::FuseBlockPartInfo;
 use crate::io::cache::FuseCaches;
 
@@ -67,6 +72,22 @@ pub struct LeadingConjunct {
     pub conjunct: Expr<String>,
     /// A boolean filter of the others, evaluated on the rows the first one selects.
     pub rest: Expr<String>,
+}
+
+pub fn enabled(ctx: &dyn TableContext, plan: &DataSourcePlan) -> Result<bool> {
+    let DataSourceInfo::TableSource(table_info) = &plan.source_info else {
+        return Ok(false);
+    };
+    Ok(is_internal(table_info) && ctx.get_settings().get_enable_condition_cache()?)
+}
+
+/// Whether the table is a standard table: `storage_params` is `None` only for standard tables,
+/// which live in the query's own storage, so a block location always holds the same data.
+/// External and attached tables have `Some`: their storage is written by users, so their block
+/// locations can't be trusted as cache keys.
+fn is_internal(table_info: &TableInfo) -> bool {
+    table_info.meta.storage_params.is_none()
+        && !FuseTable::is_table_attached(&table_info.meta.options)
 }
 
 /// The keys of a prewhere filter, or `None` if its results cannot be cached: a
@@ -172,12 +193,12 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
     if conjuncts.len() == 1 && conjuncts[0].data_type() == &DataType::Boolean {
         return Ok(conjuncts.pop().unwrap());
     }
-    let name = if conjuncts.len() == 1 {
-        "is_true"
+    let function = if conjuncts.len() == 1 {
+        local_fn!("is_true")
     } else {
-        "and_filters"
+        local_fn!("and_filters")
     };
-    check_function(None, name, &[], conjuncts, &BUILTIN_FUNCTIONS)
+    function.call(conjuncts)
 }
 
 /// The cache entry of a block for the filter of a scan.
@@ -315,6 +336,8 @@ pub fn rows_of(condition: &BlockCondition, num_rows: usize) -> Option<Bitmap> {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::type_check::check_function;
+
     use super::*;
 
     fn bitmap(num_rows: usize, set: &[usize]) -> Bitmap {
@@ -417,6 +440,32 @@ mod tests {
             call("to_float64", &[int(1, None)]),
         ]);
         assert!(condition_keys(&prewhere(&rand), &schema, &func_ctx).is_none());
+    }
+
+    #[test]
+    fn test_is_internal() {
+        use databend_common_meta_app::storage::StorageParams;
+        use databend_storages_common_table_meta::table::OPT_KEY_TABLE_ATTACHED_DATA_URI;
+
+        let internal = TableInfo::default();
+        assert!(is_internal(&internal));
+
+        // An external table: the blocks its snapshot lists are where its user writes.
+        let mut external = TableInfo::default();
+        external.meta.storage_params = Some(StorageParams::Memory);
+        assert!(!is_internal(&external));
+
+        // An attached table, as created by `ATTACH TABLE`.
+        let mut attached = external.clone();
+        attached.meta.options.insert(
+            OPT_KEY_TABLE_ATTACHED_DATA_URI.to_string(),
+            "s3://bucket/1/2/".to_string(),
+        );
+        assert!(!is_internal(&attached));
+
+        // Even without its storage, an attached table is not cached.
+        attached.meta.storage_params = None;
+        assert!(!is_internal(&attached));
     }
 
     #[test]

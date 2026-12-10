@@ -51,6 +51,7 @@ impl VersionedReader<TableSnapshot> for SnapshotVersion {
                 TableSnapshotV2::from(ts).into()
             }
         };
+        r.ensure_schema_columns_valid()?;
         Ok(r)
     }
 }
@@ -94,5 +95,121 @@ impl TableSnapshotAccessor for Option<Arc<TableSnapshot>> {
     fn additional_stats_meta(&self) -> Option<AdditionalStatsMeta> {
         self.as_ref()
             .and_then(|snapshot| snapshot.summary.additional_stats_meta.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::marker::PhantomData;
+
+    use chrono::TimeDelta;
+    use databend_common_expression::ColumnId;
+    use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
+    use databend_common_expression::ROW_ID_COLUMN_ID;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::*;
+    use crate::meta::TableMetaTimestamps;
+
+    fn encoded_snapshot(fields: Vec<TableField>) -> Vec<u8> {
+        TableSnapshot::try_new(
+            None,
+            None,
+            TableSchema {
+                fields,
+                metadata: Default::default(),
+                next_column_id: 100,
+            },
+            Statistics::default(),
+            vec![],
+            None,
+            None,
+            TableMetaTimestamps::new(None, TimeDelta::hours(1)),
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap()
+    }
+
+    fn field(name: &str, data_type: TableDataType, column_id: ColumnId) -> TableField {
+        TableField::new_from_column_id(name, data_type, column_id)
+    }
+
+    #[test]
+    fn test_read_snapshot_with_invalid_columns() {
+        let int = TableDataType::Number(NumberDataType::Int64);
+        let tuple = TableDataType::Tuple {
+            fields_name: vec!["x".to_string(), "y".to_string()],
+            fields_type: vec![int.clone(), int.clone()],
+        };
+        let reader = SnapshotVersion::V4(PhantomData);
+        let read = |fields| reader.read(Cursor::new(encoded_snapshot(fields)));
+
+        // The fields of the tuple take the column ids 1 and 2.
+        let snapshot = read(vec![
+            field("a", int.clone(), 0),
+            field("t", tuple.clone(), 1),
+            field("b", int.clone(), 3),
+        ])
+        .unwrap();
+        assert_eq!(snapshot.schema.num_fields(), 3);
+        // A tuple without fields has no leaf column, so the next column may take its column id.
+        let empty_tuple = TableDataType::Tuple {
+            fields_name: vec![],
+            fields_type: vec![],
+        };
+        let snapshot = read(vec![
+            field("a", int.clone(), 0),
+            field("e", empty_tuple, 1),
+            field("b", int.clone(), 1),
+        ])
+        .unwrap();
+        assert_eq!(snapshot.schema.num_fields(), 3);
+
+        for (fields, reason) in [
+            (
+                vec![
+                    field("a", int.clone(), 0),
+                    field("b", int.clone(), 1),
+                    field("a", int.clone(), 2),
+                ],
+                "duplicate column name \"a\"",
+            ),
+            (
+                vec![field("a", int.clone(), 0), field("b", int.clone(), 0)],
+                "duplicate column id 0",
+            ),
+            (
+                vec![field("t", tuple.clone(), 0), field("b", int.clone(), 1)],
+                "duplicate column id 1",
+            ),
+            // Names and column ids of stream columns and internal columns.
+            (
+                vec![
+                    field("a", int.clone(), 0),
+                    field("_origin_version", TableDataType::String, 1),
+                ],
+                "reserved column name \"_origin_version\"",
+            ),
+            (
+                vec![field("a", int.clone(), ROW_ID_COLUMN_ID)],
+                "reserved column id",
+            ),
+            (
+                vec![field("t", tuple.clone(), ORIGIN_VERSION_COLUMN_ID - 1)],
+                "reserved column id",
+            ),
+            // The column ids of the tuple would go past the largest column id.
+            (
+                vec![field("t", tuple, ColumnId::MAX)],
+                "column ids of column \"t\" out of range",
+            ),
+        ] {
+            let err = read(fields).unwrap_err();
+            assert!(err.message().contains(reason), "{reason}: {err}");
+        }
     }
 }

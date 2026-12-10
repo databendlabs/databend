@@ -15,9 +15,7 @@ readme = "README.md"
 name = "databend-sqllogictests"
 
 [dependencies]
-async-recursion = { workspace = true }
 async-trait = { workspace = true }
-bollard = { workspace = true }
 clap = { workspace = true }
 cookie = { workspace = true }
 databend-common-exception = { workspace = true }
@@ -26,13 +24,11 @@ futures-util = { workspace = true }
 glob = { workspace = true }
 mysql_async = { workspace = true }
 rand = { workspace = true }
-recursive = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqllogictest = { workspace = true }
-testcontainers = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }

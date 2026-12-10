@@ -156,6 +156,7 @@ pub async fn streaming_load_handler(
             Json(JsonErrorOnly {
                 error: QueryError {
                     code: err.status().as_u16(),
+                    sql_state: None,
                     message: err.to_string(),
                     detail: None,
                 },

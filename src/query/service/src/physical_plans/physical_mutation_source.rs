@@ -40,11 +40,11 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::type_check::check_cast;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::visit_expr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::OneBlockSource;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
@@ -466,13 +466,7 @@ impl ExprVisitor<String> for TupleFieldRewriter<'_> {
         });
         for position in &field.path {
             let position = Scalar::Number(NumberScalar::Int64(*position as i64 + 1));
-            expr = check_function(
-                column.span,
-                "get",
-                &[position],
-                vec![expr],
-                &BUILTIN_FUNCTIONS,
-            )?;
+            expr = local_fn!("get").check_with_span(column.span, &[position], vec![expr])?;
         }
         if expr.data_type() != &column.data_type {
             expr = check_cast(
@@ -490,9 +484,7 @@ impl ExprVisitor<String> for TupleFieldRewriter<'_> {
 fn combine_filters(func_ctx: &FunctionContext, predicates: Vec<Expr<String>>) -> Result<Filters> {
     let expr = predicates
         .into_iter()
-        .try_reduce(|lhs, rhs| {
-            check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
-        })?
+        .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]))?
         .unwrap();
     let expr = cast_expr_to_non_null_boolean(expr)?;
     let (filter, _) = ConstantFolder::fold(Cow::Owned(expr), func_ctx, &BUILTIN_FUNCTIONS);
@@ -500,8 +492,7 @@ fn combine_filters(func_ctx: &FunctionContext, predicates: Vec<Expr<String>>) ->
     let remote_filter = filter.as_remote_expr();
 
     // prepare the inverse filter expression
-    let remote_inverted_filter =
-        check_function(None, "not", &[], vec![filter], &BUILTIN_FUNCTIONS)?.as_remote_expr();
+    let remote_inverted_filter = local_fn!("not").call(vec![filter])?.as_remote_expr();
 
     Ok(Filters {
         filter: remote_filter,

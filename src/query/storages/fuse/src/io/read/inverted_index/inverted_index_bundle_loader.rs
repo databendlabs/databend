@@ -1133,7 +1133,6 @@ mod tests {
     use databend_storages_common_cache::CacheKind;
     use databend_storages_common_cache::CachedItem;
     use databend_storages_common_cache::DiskCache;
-    use databend_storages_common_cache::DiskKey;
     use databend_storages_common_cache::kinds::inverted;
     use databend_storages_common_cache::legacy::LegacyCapacity;
     use databend_storages_common_cache::legacy::LegacyStore;
@@ -1457,7 +1456,7 @@ mod tests {
                 (page_no * CACHE_PAGE_SIZE) as u64..((page_no + 1) * CACHE_PAGE_SIZE) as u64;
             disk.contains(
                 CacheKind::of::<inverted::Payload>(),
-                &DiskKey::range("disk-pages", range),
+                &storage.key("disk-pages", Some(range)),
             )
         };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1483,7 +1482,7 @@ mod tests {
         // One page evicted from disk: one request, for that page alone.
         assert!(disk.evict(
             CacheKind::of::<inverted::Payload>(),
-            &DiskKey::range("disk-pages", 0..CACHE_PAGE_SIZE as u64),
+            &storage.key("disk-pages", Some(0..CACHE_PAGE_SIZE as u64)),
         ));
         for page_no in 0..=last_page {
             file.payload_cache
@@ -2303,7 +2302,7 @@ mod tests {
         assert_eq!(read.as_ref(), &data[range.clone()]);
         let whole = 0..data.len() as u64;
         assert_eq!(*ranges.lock().unwrap(), vec![whole.clone()]);
-        let key = DiskKey::range("lookup-kept", whole);
+        let key = storage.key("lookup-kept", Some(whole));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !disk.contains(CacheKind::of::<inverted::Lookup>(), &key) {
             assert!(Instant::now() < deadline, "the component was not written");

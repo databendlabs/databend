@@ -38,11 +38,11 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionCall;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use opendal::Buffer;
 use roaring::RoaringTreemap;
 
@@ -108,12 +108,12 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
     if conjuncts.len() == 1 && conjuncts[0].data_type() == &DataType::Boolean {
         return Ok(conjuncts.pop().unwrap());
     }
-    let name = if conjuncts.len() == 1 {
-        "is_true"
+    let function = if conjuncts.len() == 1 {
+        local_fn!("is_true")
     } else {
-        "and_filters"
+        local_fn!("and_filters")
     };
-    check_function(None, name, &[], conjuncts, &BUILTIN_FUNCTIONS)
+    function.call(conjuncts)
 }
 
 /// The first stage of a prewhere: the leading conjuncts are evaluated on their columns first,
@@ -331,9 +331,17 @@ impl ReadState {
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
         prewhere_info: Option<&PrewhereInfo>,
+        condition_cache: bool,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
-        Self::new(ctx, scan_id, prewhere_info, block_reader, false)
+        Self::new(
+            ctx,
+            scan_id,
+            prewhere_info,
+            condition_cache,
+            block_reader,
+            false,
+        )
     }
 
     /// The read state of the blocks where the statistics show the prewhere filter true for every
@@ -346,13 +354,14 @@ impl ReadState {
         scan_id: usize,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
-        Self::new(ctx, scan_id, None, block_reader, true)
+        Self::new(ctx, scan_id, None, false, block_reader, true)
     }
 
     fn new(
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
         prewhere_info: Option<&PrewhereInfo>,
+        condition_cache: bool,
         block_reader: Arc<BlockReader>,
         runtime_filters_on_read_columns: bool,
     ) -> Result<Self> {
@@ -521,7 +530,7 @@ impl ReadState {
             .as_ref()
             .is_some_and(|filter| filter.is_deterministic(&BUILTIN_FUNCTIONS));
         let condition_keys = match prewhere_info {
-            Some(prewhere_info) if ctx.get_settings().get_enable_condition_cache()? => {
+            Some(prewhere_info) if condition_cache => {
                 condition_cache::condition_keys(prewhere_info, original_schema, &func_ctx)
             }
             _ => None,
@@ -2358,6 +2367,7 @@ mod tests {
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
+    use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::MutableBitmap;
     use databend_common_expression::types::NumberDataType;

@@ -2265,18 +2265,18 @@ ast            : lhs regexp rhs
 raw expr       : regexp(lhs::String, rhs::String)
 checked expr   : regexp<String, String>(lhs, rhs)
 evaluation:
-+--------+--------------+--------------+---------------+
-|        | lhs          | rhs          | Output        |
-+--------+--------------+--------------+---------------+
-| Type   | String       | String       | Boolean       |
-| Domain | {""..="abf"} | {""..="abe"} | {FALSE, TRUE} |
-| Row 0  | 'abc'        | '^a'         | true          |
-| Row 1  | 'abd'        | '^b'         | false         |
-| Row 2  | 'abe'        | 'abe'        | true          |
-| Row 3  | 'abf'        | 'a'          | true          |
-| Row 4  | 'abc'        | ''           | false         |
-| Row 5  | ''           | ''           | true          |
-+--------+--------------+--------------+---------------+
++--------+--------------+--------------+---------+
+|        | lhs          | rhs          | Output  |
++--------+--------------+--------------+---------+
+| Type   | String       | String       | Boolean |
+| Domain | {""..="abf"} | {""..="abe"} | Unknown |
+| Row 0  | 'abc'        | '^a'         | true    |
+| Row 1  | 'abd'        | '^b'         | false   |
+| Row 2  | 'abe'        | 'abe'        | true    |
+| Row 3  | 'abf'        | 'a'          | true    |
+| Row 4  | 'abc'        | ''           | false   |
+| Row 5  | ''           | ''           | true    |
++--------+--------------+--------------+---------+
 evaluation (internal):
 +--------+-------------------------------------------------+
 | Column | Data                                            |
@@ -2291,18 +2291,18 @@ ast            : lhs rlike rhs
 raw expr       : rlike(lhs::String, rhs::String)
 checked expr   : regexp<String, String>(lhs, rhs)
 evaluation:
-+--------+--------------+--------------+---------------+
-|        | lhs          | rhs          | Output        |
-+--------+--------------+--------------+---------------+
-| Type   | String       | String       | Boolean       |
-| Domain | {""..="abf"} | {""..="abe"} | {FALSE, TRUE} |
-| Row 0  | 'abc'        | '^a'         | true          |
-| Row 1  | 'abd'        | '^b'         | false         |
-| Row 2  | 'abe'        | 'abe'        | true          |
-| Row 3  | 'abf'        | 'a'          | true          |
-| Row 4  | 'abc'        | ''           | false         |
-| Row 5  | ''           | ''           | true          |
-+--------+--------------+--------------+---------------+
++--------+--------------+--------------+---------+
+|        | lhs          | rhs          | Output  |
++--------+--------------+--------------+---------+
+| Type   | String       | String       | Boolean |
+| Domain | {""..="abf"} | {""..="abe"} | Unknown |
+| Row 0  | 'abc'        | '^a'         | true    |
+| Row 1  | 'abd'        | '^b'         | false   |
+| Row 2  | 'abe'        | 'abe'        | true    |
+| Row 3  | 'abf'        | 'a'          | true    |
+| Row 4  | 'abc'        | ''           | false   |
+| Row 5  | ''           | ''           | true    |
++--------+--------------+--------------+---------+
 evaluation (internal):
 +--------+-------------------------------------------------+
 | Column | Data                                            |
