@@ -1078,8 +1078,8 @@ impl WriteSegmentCtx {
             new_summary = summary;
         }
         new_summary.virtual_segment_schema = virtual_schema;
-        // To fix issue #13217: compacted blocks that cannot be merged further count as
-        // perfect, except the `small` ones the TTL shrank.
+        // To fix issue #13217: compaction that writes more than one block merged them as far
+        // as it can, so they count as perfect, except the `small` ones the TTL shrank.
         if let Some(small) = force_perfect
             && new_summary.block_count > 1
         {
