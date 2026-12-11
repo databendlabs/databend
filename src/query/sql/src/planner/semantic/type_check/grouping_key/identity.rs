@@ -26,14 +26,16 @@
 //! casts, tuples, arrays, maps, accesses with literal paths, IN lists and the
 //! special functions with arguments that do not depend on the session. A key
 //! of grouping sets must be in it, see `add_grouping_sets_key`, so a node out
-//! of it is no key either.
+//! of it is no key either. A SELECT item that GROUP BY names by position or
+//! alias is the key without a node matched to it, see
+//! `add_grouping_sets_item_key`, so it may hold subqueries too.
 //!
 //! An access with literal paths, written with brackets, `:` or `.N`, is one
 //! node of its base and all its paths, as lowering merges them, so
-//! `j['x']['y']` and `j:x:y` are one node. A key that is such an access is
-//! read as a whole: an access that extends its paths over the same base is
-//! rejected rather than read from the output of the key, see
-//! `check_path_below_key`. Function calls, `get`, `->`, `get_by_keypath` and
+//! `j['x']['y']` and `j:x:y` are one node. An access that is no key but
+//! extends the paths of a key over the same base reads the output of the key
+//! and takes the rest of its paths from it, the longest such key first, see
+//! `grouping_sets_path_key_output`. Function calls, `get`, `->`, `get_by_keypath` and
 //! `json_extract_path_text` among them, are ordinary calls, so
 //! `get(j, 'x')` is not the key `j['x']`.
 //!
@@ -134,6 +136,9 @@ pub struct GroupingKeyIdentities {
     column_free: Vec<bool>,
     /// The position in the group items of the key that a part is written as.
     keys: HashMap<PartId, usize>,
+    /// The position in the group items of the key that a SELECT item, by
+    /// position, is, as GROUP BY names it by position or alias.
+    item_keys: HashMap<usize, usize>,
 }
 
 impl GroupingKeyIdentities {
@@ -159,6 +164,14 @@ impl GroupingKeyIdentities {
 
     fn key(&self, part: PartId) -> Option<usize> {
         self.keys.get(&part).copied()
+    }
+
+    fn insert_item_key(&mut self, position: usize, key: usize) {
+        self.item_keys.entry(position).or_insert(key);
+    }
+
+    fn item_key(&self, position: usize) -> Option<usize> {
+        self.item_keys.get(&position).copied()
     }
 
     /// Add the key at position `key` in the group items that a SELECT item
@@ -568,7 +581,11 @@ where A: TypeCheckAdapter
     /// Add the key of grouping sets that the SELECT item at `position` is,
     /// named by GROUP BY by position or alias, at position `key` in the group
     /// items, to `identities`. The item is read as it is bound in the SELECT
-    /// list.
+    /// list. The item binds to the output of the key without being matched,
+    /// see `Binder::bind_select_list`, so an item whose only nodes out of the
+    /// domain are subqueries is a key too, with no parts: no other node is
+    /// matched to it, and a subquery written again elsewhere is evaluated
+    /// again.
     pub(crate) fn add_grouping_sets_item_key(
         &mut self,
         position: usize,
@@ -578,14 +595,51 @@ where A: TypeCheckAdapter
         let Some(items) = self.select_items.as_ref().map(|items| items.exprs()) else {
             return Err(ErrorCode::Internal("SELECT items are not available"));
         };
+        identities.insert_item_key(position, key);
         match &items.item(position).source {
             SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
+                if this.subqueries_out_of_domain(items.arena(), *root) == Some(true) {
+                    return Ok(());
+                }
                 this.add_grouping_sets_key(items.arena(), *root, key, identities)
             }),
             SelectItemSource::Star { column, .. } => {
                 identities.insert_column_key(*column, key);
                 Ok(())
             }
+        }
+    }
+
+    /// Whether the nodes of the subtree out of the domain, also through the
+    /// items of its aliases, are all subqueries: `None` if one is no
+    /// subquery, and otherwise whether there is a subquery.
+    #[recursive::recursive]
+    fn subqueries_out_of_domain(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+    ) -> Option<bool> {
+        if let Some(alias) = self.alias_reference(arena, id) {
+            let items = self.select_items.as_ref()?.exprs();
+            let mut found = false;
+            for &position in &alias.positions {
+                if let SelectItemSource::Expr { root, .. } = &items.item(position).source {
+                    found |= self.with_select_item_names(position, |this| {
+                        this.subqueries_out_of_domain(items.arena(), *root)
+                    })?;
+                }
+            }
+            return Some(found);
+        }
+        match self.identity_node(arena, id) {
+            Some((_, children)) => {
+                let mut found = false;
+                for child in children {
+                    found |= self.subqueries_out_of_domain(arena, child)?;
+                }
+                Some(found)
+            }
+            None => matches!(arena.get(id), CoreExpr::Subquery { .. }).then_some(true),
         }
     }
 
@@ -715,8 +769,10 @@ where A: TypeCheckAdapter
             };
             if !positions.is_empty() {
                 let mut keys = positions.iter().map(|position| {
-                    self.select_item_part(*position, identities)
-                        .and_then(|part| identities.key(part))
+                    identities.item_key(*position).or_else(|| {
+                        self.select_item_part(*position, identities)
+                            .and_then(|part| identities.key(part))
+                    })
                 });
                 let first = keys.next().flatten();
                 return Ok(first.filter(|first| keys.all(|key| key == Some(*first))));
@@ -730,8 +786,8 @@ where A: TypeCheckAdapter
     /// The output of the key of grouping sets of the scope at `scope`, whose
     /// keys are `identities`, that the node is. A node that references no
     /// column refers to no enclosing SELECT, so it is no key of one. A node
-    /// that is no key but a path below a key is rejected, see
-    /// `check_path_below_key`.
+    /// that is no key but a path below a key reads the output of the key, see
+    /// `grouping_sets_path_key_output`.
     pub(super) fn grouping_sets_key_output(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -744,8 +800,7 @@ where A: TypeCheckAdapter
             .filter(|part| scope == 0 || !identities.column_free[*part as usize])
             .and_then(|part| identities.key(part));
         let Some(key) = key else {
-            self.check_path_below_key(arena, id, scope, identities)?;
-            return Ok(None);
+            return self.grouping_sets_path_key_output(arena, id, scope, identities);
         };
         let Some(column) = context_chain(self.bind_context)
             .nth(scope)
@@ -761,43 +816,58 @@ where A: TypeCheckAdapter
         )))
     }
 
-    /// Reject an access with literal paths that is no key but extends the
-    /// paths of a key that is such an access over the same base, e.g.
-    /// `j['x']['y']` for the key `j['x']`. A key that is a path is read as a
-    /// whole: below it, the node could read the output of the key, NULL in
-    /// the sets without it, or the input, as a path of its own, and lowering
-    /// merges the paths into one node, so no node is the key. A key that is a
-    /// column is no path, so `j['x']` over the key `j` reads the output of
-    /// `j`, and a call over the key, e.g. `get(j['x'], 'y')`, reads its
-    /// output.
-    fn check_path_below_key(
+    /// The output of the key of the scope at `scope` that an access with
+    /// literal paths, which is no key, extends over the same base, with the
+    /// rest of its paths taken from it, e.g. `j['x']['y']` for the key
+    /// `j['x']`. Lowering merges the paths into one node, so no node is the
+    /// key; the longest key wins, as the outermost node does. A key that is a
+    /// column is no path: `j['x']` over the key `j` reads the output of `j`
+    /// as its base is bound.
+    fn grouping_sets_path_key_output(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         scope: usize,
         identities: &GroupingKeyIdentities,
-    ) -> Result<()> {
-        let CoreExpr::MapAccess { expr, paths, .. } = arena.get(id) else {
-            return Ok(());
-        };
-        let paths = map_access_paths(paths);
-        let Some(base) = self
-            .grouping_key_part(arena, *expr, identities, scope, true)
-            .filter(|part| scope == 0 || !identities.column_free[*part as usize])
+    ) -> Result<Option<BoundScalar>> {
+        let CoreExpr::MapAccess {
+            span,
+            expr_span,
+            expr,
+            paths,
+        } = arena.get(id)
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let extends_key = (1..paths.len()).any(|len| {
-            identities
-                .get(&(NodeTag::MapAccess(paths[..len].to_vec()), smallvec![base]))
-                .is_some_and(|part| identities.keys.contains_key(&part))
+        let Some(base) = self.grouping_key_part(arena, *expr, identities, scope, true) else {
+            return Ok(None);
+        };
+        let tags = map_access_paths(paths);
+        let key = (1..tags.len()).rev().find_map(|len| {
+            let part =
+                identities.get(&(NodeTag::MapAccess(tags[..len].to_vec()), smallvec![base]))?;
+            let key = identities
+                .key(part)
+                .filter(|_| scope == 0 || !identities.column_free[part as usize])?;
+            Some((len, key))
         });
-        if !extends_key {
-            return Ok(());
-        }
-        Err(ErrorCode::SemanticError(
-            "a path below a key of grouping sets that is a path is not allowed, as such a key is read as a whole; alias the key and access the alias, e.g. `SELECT j['x'] AS k, k['y']`, or group by the longer path too",
-        )
-        .set_span(node_span(arena.get(id))))
+        let Some((len, key)) = key else {
+            return Ok(None);
+        };
+        let Some(column) = context_chain(self.bind_context)
+            .nth(scope)
+            .and_then(|context| context.aggregate_info.grouping_sets_key_output(key))
+        else {
+            return Ok(None);
+        };
+        let data_type = (*column.data_type).clone();
+        let output = BoundColumnRef {
+            span: *expr_span,
+            column,
+        };
+        let rest = paths.iter().skip(len).cloned().collect();
+        let scalar =
+            self.resolve_map_access_from_scalar(*span, *expr_span, output.into(), data_type, rest)?;
+        Ok(Some(self.bind_derived_pair(scalar)))
     }
 }

@@ -481,13 +481,18 @@ SELECT a AS k, count(*) FROM t GROUP BY ROLLUP(k + 1)
 statement error (?s)1065.*column "a" must appear in the GROUP BY clause
 SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t WHERE y > 0 GROUP BY ROLLUP(y)
 
-# The item of an alias in a key is part of the key, so it must be in the
-# domain of keys too.
-statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
-SELECT (SELECT 10) AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
-
+# The item of an alias in a key written as an expression is part of the
+# key, so it must be in the domain of keys too. A key that GROUP BY names by
+# alias is its item, which may hold a subquery, see below.
 statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
 SELECT (SELECT 10) AS x, a + 1 AS y, count(*) FROM t GROUP BY ROLLUP(a + x)
+
+query III rowsort
+SELECT (SELECT 10) AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
+----
+10 11 1
+10 12 1
+10 NULL 2
 
 # In a subquery, an expression over a column of the enclosing SELECT is
 # matched to its keys with their aliases expanded: `t.a + 1` is the key
@@ -541,18 +546,39 @@ NULL NULL 2
 # A key of grouping sets is written with columns, literals, scalar function
 # calls, casts, tuples, arrays, maps, accesses with literal paths and IN
 # lists. A key with any other node is rejected, whether GROUP BY writes it as
-# an expression or names its item by alias or position. Computed in a
-# subquery, it is a column to group by.
+# an expression or names its item by alias or position, but for a subquery
+# in an item that GROUP BY names. Computed in a subquery, it is a column to
+# group by.
 
-# Subqueries.
+# Subqueries. Written in GROUP BY, a subquery is rejected: the one in the
+# SELECT list would be evaluated again. A SELECT item that GROUP BY names is
+# the key, so its subquery is evaluated once, and the item is NULL in the
+# sets without it.
 statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
 SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP((SELECT max(n) FROM u), a)
 
-statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
+query II rowsort
 SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP(m, a)
+----
+3 1
+3 2
+3 NULL
+NULL NULL
 
-statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
-SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP(1, a)
+query IIIBI rowsort
+SELECT (SELECT max(n) FROM u) AS m, a, grouping(m), m IS NULL, count(*) FROM t GROUP BY ROLLUP(1, a)
+----
+3 1 0 0 1
+3 2 0 0 1
+3 NULL 0 0 2
+NULL NULL 1 1 2
+
+# The subquery written again is no key and is evaluated again.
+query II rowsort
+SELECT (SELECT max(n) FROM u) AS m, (SELECT max(n) FROM u) + 0 FROM t GROUP BY ROLLUP(1)
+----
+3 3
+NULL 3
 
 query II rowsort
 SELECT m, a FROM (SELECT (SELECT max(n) FROM u) AS m, a FROM t) s GROUP BY ROLLUP(m, a)
@@ -677,13 +703,31 @@ foo 1
 
 ## Paths
 
-# A key that is an access with literal paths is read as a whole: an access
-# that extends its paths is rejected, though `j` is a key too.
-statement error (?s)1065.*a path below a key of grouping sets that is a path is not allowed
+# An access that extends the paths of a key that is an access reads the key
+# output, NULL in the sets without the key, and takes the rest of its paths
+# from it: `j['x']['y']` is `y` of the key `j['x']`, the longest key over `j`,
+# as in v1.2.967 and Snowflake.
+query T rowsort
 SELECT j['x']['y'] FROM p GROUP BY GROUPING SETS ((j['x']), (j))
+----
+7
+8
+NULL
+NULL
 
-statement error (?s)1065.*a path below a key of grouping sets that is a path is not allowed
+query T rowsort
 SELECT j:x:y FROM p GROUP BY ROLLUP(j['x'])
+----
+7
+8
+NULL
+
+query I rowsort
+SELECT j['x']['y']::INT FROM p GROUP BY ROLLUP(j['x'])
+----
+7
+8
+NULL
 
 # A longer access that is a key itself is that key.
 query TI rowsort

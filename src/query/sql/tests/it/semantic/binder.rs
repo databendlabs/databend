@@ -1300,6 +1300,12 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT a, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(a + 1), a",
         },
         SqlTestCase {
+            name: "subquery_item_named_by_position_is_the_key",
+            description: "A SELECT item that GROUP BY names by position is the key though it holds a subquery: the subquery is evaluated below the aggregate, and the item reads the key output.",
+            setup_sqls: T_U,
+            sql: "SELECT (SELECT max(n) FROM u) AS m, a, grouping(m) FROM t GROUP BY ROLLUP(1, a)",
+        },
+        SqlTestCase {
             name: "constant_is_no_key_of_enclosing_select",
             description: "`1 + 1` in a subquery does not refer to the enclosing SELECT, so it is not its key `1 + 1`.",
             setup_sqls: T_U,
@@ -1342,20 +1348,20 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT b AS a, grouping(a) FROM t GROUP BY ROLLUP(a, b)",
         },
         SqlTestCase {
-            name: "access_below_access_key_is_rejected",
-            description: "A key that is an access with literal paths is read as a whole, so an access that extends its paths is rejected, though `j` is a key too.",
+            name: "access_below_access_key_reads_its_output",
+            description: "An access that extends the paths of a key that is an access reads the key output and takes the rest of its paths from it, rather than the key `j`.",
             setup_sqls: V,
             sql: "SELECT j['x']['y'] FROM v GROUP BY GROUPING SETS ((j['x']), (j))",
         },
         SqlTestCase {
-            name: "colon_access_below_access_key_is_rejected",
+            name: "colon_access_below_access_key_reads_its_output",
             description: "`:` writes the same access as brackets.",
             setup_sqls: V,
             sql: "SELECT j:x:y FROM v GROUP BY ROLLUP(j['x'])",
         },
         SqlTestCase {
-            name: "cast_over_access_below_key_is_rejected",
-            description: "A cast is bound over its argument, which is an access below the key.",
+            name: "cast_over_access_below_key_reads_its_output",
+            description: "A cast is bound over its argument, an access below the key, which reads the key output.",
             setup_sqls: V,
             sql: "SELECT j['x']['y']::INT FROM v GROUP BY ROLLUP(j['x'])",
         },

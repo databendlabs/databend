@@ -979,6 +979,39 @@ EvalScalar
             └── limit: NONE
 
 
+=== subquery_item_named_by_position_is_the_key ===
+description: A SELECT item that GROUP BY names by position is the key though it holds a subquery: the subquery is evaluated below the aggregate, and the item reads the key output.
+sql: SELECT (SELECT max(n) FROM u) AS m, a, grouping(m) FROM t GROUP BY ROLLUP(1, a)
+status: ok
+EvalScalar
+├── scalars: [m (#4) AS (#4), a (#5) AS (#5), grouping(0)(_grouping_id (#6)) AS (#7)]
+└── Aggregate(Initial)
+    ├── group items: [m (#4) AS (#4), a (#5) AS (#5), _grouping_id (#6) AS (#6)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [SUBQUERY AS (#3) AS (#4), CAST(t.a (#0) AS Int32 NULL) AS (#5)]
+        ├── subquerys
+        │   └── Subquery (Scalar)
+        │       ├── output_column: max(n) (#3)
+        │       └── EvalScalar
+        │           ├── scalars: [max(n) (#3) AS (#3)]
+        │           └── Aggregate(Initial)
+        │               ├── group items: []
+        │               ├── aggregate functions: [max(u.n (#2)) AS (#3)]
+        │               └── EvalScalar
+        │                   ├── scalars: [u.n (#2) AS (#2)]
+        │                   └── Scan
+        │                       ├── table: default.u (#1)
+        │                       ├── filters: []
+        │                       ├── order by: []
+        │                       └── limit: NONE
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
 === constant_is_no_key_of_enclosing_select ===
 description: `1 + 1` in a subquery does not refer to the enclosing SELECT, so it is not its key `1 + 1`.
 sql: SELECT 1 + 1, (SELECT 1 + 1 FROM u LIMIT 1), count(*) FROM t GROUP BY ROLLUP(1 + 1)
@@ -1115,26 +1148,59 @@ EvalScalar
             └── limit: NONE
 
 
-=== access_below_access_key_is_rejected ===
-description: A key that is an access with literal paths is read as a whole, so an access that extends its paths is rejected, though `j` is a key too.
+=== access_below_access_key_reads_its_output ===
+description: An access that extends the paths of a key that is an access reads the key output and takes the rest of its paths from it, rather than the key `j`.
 sql: SELECT j['x']['y'] FROM v GROUP BY GROUPING SETS ((j['x']), (j))
-status: error
-code: 1065
-message: a path below a key of grouping sets that is a path is not allowed, as such a key is read as a whole; alias the key and access the alias, e.g. `SELECT j['x'] AS k, k['y']`, or group by the longer path too
+status: ok
+EvalScalar
+├── scalars: [get_by_keypath(j['x'] (#1), '{"y"}') AS (#4)]
+└── Aggregate(Initial)
+    ├── group items: [j['x'] (#1) AS (#1), j (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [get_by_keypath(v.j (#0), '{"x"}') AS (#1), v.j (#0) AS (#2)]
+        └── Scan
+            ├── table: default.v (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
 
-=== colon_access_below_access_key_is_rejected ===
+
+=== colon_access_below_access_key_reads_its_output ===
 description: `:` writes the same access as brackets.
 sql: SELECT j:x:y FROM v GROUP BY ROLLUP(j['x'])
-status: error
-code: 1065
-message: a path below a key of grouping sets that is a path is not allowed, as such a key is read as a whole; alias the key and access the alias, e.g. `SELECT j['x'] AS k, k['y']`, or group by the longer path too
+status: ok
+EvalScalar
+├── scalars: [get_by_keypath(j['x'] (#1), '{"y"}') AS (#3)]
+└── Aggregate(Initial)
+    ├── group items: [j['x'] (#1) AS (#1), _grouping_id (#2) AS (#2)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [get_by_keypath(v.j (#0), '{"x"}') AS (#1)]
+        └── Scan
+            ├── table: default.v (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
 
-=== cast_over_access_below_key_is_rejected ===
-description: A cast is bound over its argument, which is an access below the key.
+
+=== cast_over_access_below_key_reads_its_output ===
+description: A cast is bound over its argument, an access below the key, which reads the key output.
 sql: SELECT j['x']['y']::INT FROM v GROUP BY ROLLUP(j['x'])
-status: error
-code: 1065
-message: a path below a key of grouping sets that is a path is not allowed, as such a key is read as a whole; alias the key and access the alias, e.g. `SELECT j['x'] AS k, k['y']`, or group by the longer path too
+status: ok
+EvalScalar
+├── scalars: [CAST(get_by_keypath(j['x'] (#1), '{"y"}') AS Int32 NULL) AS (#3)]
+└── Aggregate(Initial)
+    ├── group items: [j['x'] (#1) AS (#1), _grouping_id (#2) AS (#2)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [get_by_keypath(v.j (#0), '{"x"}') AS (#1)]
+        └── Scan
+            ├── table: default.v (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
 
 === longer_access_that_is_a_key_reads_its_output ===
 description: A longer access that is a key itself is that key.
