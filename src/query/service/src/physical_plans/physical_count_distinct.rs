@@ -159,6 +159,7 @@ impl CountDistinct {
             estimated_keys: self.estimated_keys,
             max_threads,
             max_block_rows,
+            ctx: builder.ctx.clone(),
         })
     }
 }

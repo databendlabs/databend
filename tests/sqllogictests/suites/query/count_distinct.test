@@ -234,6 +234,49 @@ settings (max_threads = 2) select sum(c), count() from (select g, count(distinct
 ----
 900003 3
 
+# Forced spills: a stream writes its buffers once they hold 1 MiB of distinct keys, and each
+# build reads back the keys of a partition of buckets from the files of all streams. The keys of
+# k and the pairs of g and k repeat across the spills of a stream.
+statement ok
+create table spill as select (number % 3)::int g, number % 300001 k, number n from numbers(1000000)
+
+statement ok
+set force_aggregate_data_spill = 1
+
+query I
+settings (max_threads = 2) select count(distinct n) from spill
+----
+1000000
+
+query I
+settings (max_threads = 2) select count(distinct k) from spill
+----
+300001
+
+query II
+settings (max_threads = 2) select sum(c), count() from (select g, count(distinct k) c from spill group by g)
+----
+900003 3
+
+query I
+settings (max_threads = 2) select count(distinct if(n % 5 = 0, null, n)) from spill
+----
+800000
+
+query I
+settings (max_threads = 2) select count() from (select if(n % 5 = 0, null, n) x from spill group by x)
+----
+800001
+
+# The keys stay in memory when the aggregation does not spill.
+query I
+settings (max_threads = 2, max_aggregate_spill_level = 0) select count(distinct n) from spill
+----
+1000000
+
+statement ok
+unset force_aggregate_data_spill
+
 statement ok
 set enable_partitioned_count_distinct = 0
 

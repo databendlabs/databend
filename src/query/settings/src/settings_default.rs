@@ -522,7 +522,7 @@ impl DefaultSettings {
                 }),
                 ("enable_partitioned_count_distinct", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Counts the distinct values of one integer, Date or Timestamp column on a single node, in total or per group of such columns that pack into 64 bits, by routing the values and groups by their hash to buckets whose hash sets fit in the CPU cache, so that only the counts of the buckets are summed. Unlike GROUP BY, it does not spill.",
+                    desc: "Counts the distinct values of one integer, Date or Timestamp column on a single node, in total or per group of such columns that pack into 64 bits, by routing the values and groups by their hash to buckets whose hash sets fit in the CPU cache, so that only the counts of the buckets are summed. Spills the routed values under the memory limits of the aggregation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
