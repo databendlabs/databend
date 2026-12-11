@@ -210,7 +210,11 @@ impl AdaptiveDeleter {
                 break;
             }
             let slot = self.shared.acquire().await;
-            let outcome = self.shared.clone().delete_batch(slot, batch, true).await;
+            let outcome = self
+                .shared
+                .clone()
+                .delete_batch(slot, batch, BatchCount::Input)
+                .await;
             report.absorb(self.shared.complete(outcome));
             if report.error.is_some() {
                 break;
@@ -306,6 +310,13 @@ impl AdaptiveDeleter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BatchCount {
+    None,
+    Input,
+    Unique,
+}
+
 impl Shared {
     /// One delete request's worth of paths. The slot travels with the outcome and is
     /// released only once the policy has seen the result, or by `Drop` on cancellation.
@@ -313,21 +324,26 @@ impl Shared {
         self: Arc<Self>,
         slot: Slot,
         mut paths: Vec<String>,
-        counted: bool,
+        count: BatchCount,
     ) -> BatchOutcome {
-        let n = if counted { paths.len() } else { 0 };
+        let input_len = paths.len();
         let mut attempted = 0;
         let before = self.retry_stats.retried();
         let result = async {
             let mut deleter = self.operator.deleter().await?;
-            attempted = paths.len();
+            attempted = input_len;
             // Deduplicate per batch: OpenDAL 0.55's BatchDeleter uses a HashSet while
             // Deleter counts every delete() call, so duplicates make Deleter::close() loop forever.
             paths.sort_unstable();
             paths.dedup();
+            let unique_len = paths.len();
             deleter.delete_iter(paths).await?;
             deleter.close().await?;
-            Ok(n)
+            Ok(match count {
+                BatchCount::None => 0,
+                BatchCount::Input => input_len,
+                BatchCount::Unique => unique_len,
+            })
         }
         .await;
         let retried = self.retry_stats.retried().saturating_sub(before) as usize;
@@ -435,17 +451,17 @@ impl Run {
 
     /// Start deleting the objects at `paths` once a slot is free.
     async fn push(&mut self, paths: Vec<String>) {
-        self.admit(paths, true).await
+        self.admit(paths, BatchCount::Unique).await
     }
 
     /// Start removing a directory entry once a slot is free; not counted as an object.
     async fn push_dir(&mut self, dir: String) {
-        self.admit(vec![dir], false).await
+        self.admit(vec![dir], BatchCount::None).await
     }
 
     /// Wait for a slot, settling this call's own finished batches meanwhile so their outcome
     /// reaches the policy promptly. Nothing is admitted once a batch has failed.
-    async fn admit(&mut self, paths: Vec<String>, counted: bool) {
+    async fn admit(&mut self, paths: Vec<String>, count: BatchCount) {
         let slot = loop {
             if self.first_error.is_some() {
                 return;
@@ -466,7 +482,7 @@ impl Run {
             return;
         }
         self.batches.push(Box::pin(
-            self.shared.clone().delete_batch(slot, paths, counted),
+            self.shared.clone().delete_batch(slot, paths, count),
         ));
     }
 

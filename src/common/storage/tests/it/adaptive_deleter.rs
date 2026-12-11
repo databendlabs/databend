@@ -1111,11 +1111,34 @@ impl opendal::raw::oio::BatchDelete for RecordingBatchDelete {
     }
 }
 
+struct BoundedFlushDeleter<D> {
+    inner: D,
+    flushes: usize,
+    max_flushes: usize,
+}
+
+impl<D: opendal::raw::oio::Delete> opendal::raw::oio::Delete for BoundedFlushDeleter<D> {
+    fn delete(&mut self, path: &str, args: opendal::raw::OpDelete) -> opendal::Result<()> {
+        self.inner.delete(path, args)
+    }
+
+    async fn flush(&mut self) -> opendal::Result<usize> {
+        self.flushes += 1;
+        if self.flushes > self.max_flushes {
+            return Err(opendal::Error::new(
+                ErrorKind::Unexpected,
+                "deleter flush exceeded budget (possible infinite loop)",
+            ));
+        }
+        self.inner.flush().await
+    }
+}
+
 impl opendal::raw::Access for DuplicateListingBatchAccess {
     type Reader = ();
     type Writer = ();
     type Lister = VecEntryLister;
-    type Deleter = opendal::raw::oio::BatchDeleter<RecordingBatchDelete>;
+    type Deleter = BoundedFlushDeleter<opendal::raw::oio::BatchDeleter<RecordingBatchDelete>>;
 
     fn info(&self) -> Arc<opendal::raw::AccessorInfo> {
         let info = opendal::raw::AccessorInfo::default();
@@ -1157,12 +1180,13 @@ impl opendal::raw::Access for DuplicateListingBatchAccess {
     }
 
     async fn delete(&self) -> opendal::Result<(opendal::raw::RpDelete, Self::Deleter)> {
-        Ok((
-            opendal::raw::RpDelete::default(),
-            opendal::raw::oio::BatchDeleter::new(RecordingBatchDelete {
+        Ok((opendal::raw::RpDelete::default(), BoundedFlushDeleter {
+            inner: opendal::raw::oio::BatchDeleter::new(RecordingBatchDelete {
                 deleted: self.deleted.clone(),
             }),
-        ))
+            flushes: 0,
+            max_flushes: 8,
+        }))
     }
 }
 
@@ -1182,22 +1206,18 @@ async fn test_dedup_duplicate_paths_in_batch_deleter() {
     .finish();
     let deleter = AdaptiveDeleter::new(op, Arc::new(RetryStats::default()), config()).unwrap();
 
-    // Without batch deduplication, OpenDAL 0.55's Deleter::close() would loop forever.
-    tokio::time::timeout(Duration::from_secs(2), deleter.remove_all("t/"))
-        .await
-        .expect("remove_all must not hang on duplicate listed paths")
-        .unwrap();
+    // Without batch deduplication, OpenDAL 0.55's Deleter::close() would loop until
+    // BoundedFlushDeleter exhausts its flush budget and fails.
+    let report = deleter.remove_all("t/").await.unwrap();
+    assert_eq!(report.removed, 2);
     let mut removed = std::mem::take(&mut *deleted.lock());
     removed.sort();
     assert_eq!(removed, vec!["t/", "t/a", "t/b", "t/sub/"]);
 
     // remove_files also deduplicates for OpenDAL while preserving input-prefix accounting.
-    let report = tokio::time::timeout(
-        Duration::from_secs(2),
-        deleter.remove_files(["f/1", "f/2", "f/1"].map(String::from)),
-    )
-    .await
-    .expect("remove_files must not hang on duplicate input paths");
+    let report = deleter
+        .remove_files(["f/1", "f/2", "f/1"].map(String::from))
+        .await;
     assert!(report.error.is_none());
     assert_eq!((report.removed, report.attempted), (3, 3));
     let mut removed = std::mem::take(&mut *deleted.lock());

@@ -136,10 +136,12 @@ fn parse_root_frame(mut frame: String) -> (String, String) {
 
     if let Some(start) = frame.find(QUERY_PREFIX) {
         let rest = &frame[start + QUERY_PREFIX.len()..];
+        let (task_name, tail) = match rest.rfind(" at ") {
+            Some(at_pos) => (&rest[..at_pos], &rest[at_pos..]),
+            None => (rest, ""),
+        };
         for (task_suffix, kind) in [(" spawn task", "spawn"), (" IO task", "io")] {
-            if let Some(rel_end) = rest.find(task_suffix) {
-                let query_id = rest[..rel_end].to_string();
-                let tail = &rest[rel_end + task_suffix.len()..];
+            if let Some(query_id) = task_name.strip_suffix(task_suffix) {
                 let formatted = format!(
                     "{}{}::{}{}",
                     &frame[..start],
@@ -147,7 +149,7 @@ fn parse_root_frame(mut frame: String) -> (String, String) {
                     kind,
                     tail
                 );
-                return (query_id, formatted);
+                return (query_id.to_string(), formatted);
             }
         }
     } else if frame.contains(GLOBAL_TASK) {
@@ -197,6 +199,24 @@ mod tests {
             parse_root_frame("╼ Running query legacy123 spawn task at src/lib.rs:1:1".to_string());
         assert_eq!(qid, "legacy123");
         assert_eq!(frame, format!("╼ {rt}::spawn at src/lib.rs:1:1"));
+
+        let (qid, frame) = parse_root_frame(
+            "╼ [IO-worker id=5] Running query nightly spawn task 42 IO task at src/runtime_layer.rs:397:14 [POLLING]".to_string(),
+        );
+        assert_eq!(qid, "nightly spawn task 42");
+        assert_eq!(
+            frame,
+            format!("╼ [IO-worker id=5] {rt}::io at src/runtime_layer.rs:397:14 [POLLING]")
+        );
+
+        let (qid, frame) = parse_root_frame(
+            "╼ [query-worker id=7] Running query nightly IO task 42 spawn task at src/http_query.rs:923:50".to_string(),
+        );
+        assert_eq!(qid, "nightly IO task 42");
+        assert_eq!(
+            frame,
+            format!("╼ [query-worker id=7] {rt}::spawn at src/http_query.rs:923:50")
+        );
 
         let raw = "╼ [batch-vacuum-drop-tables-worker id=9] Runtime::try_spawn_batch task at src/runtime.rs:238:1".to_string();
         let (qid, frame) = parse_root_frame(raw.clone());

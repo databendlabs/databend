@@ -15,7 +15,6 @@
 use std::collections::HashSet;
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
 use std::time::Instant;
 
 use databend_common_base::runtime::execute_futures_in_parallel;
@@ -48,10 +47,26 @@ pub async fn do_vacuum_drop_table(
     ctx: Option<Arc<dyn TableContext>>,
     tables: Vec<(TableInfo, Operator)>,
 ) -> VacuumDropTablesResult {
+    do_vacuum_drop_table_inner(ctx, tables, true).await
+}
+
+#[async_backtrace::framed]
+async fn do_vacuum_drop_table_inner(
+    ctx: Option<Arc<dyn TableContext>>,
+    tables: Vec<(TableInfo, Operator)>,
+    report_per_table_status: bool,
+) -> VacuumDropTablesResult {
     let mut failed_tables = HashSet::new();
     for (table_info, operator) in tables {
         check_aborting(ctx.as_deref())?;
-        match vacuum_drop_single_table(ctx.as_deref(), &table_info, operator).await {
+        match vacuum_drop_single_table(
+            ctx.as_deref(),
+            &table_info,
+            operator,
+            report_per_table_status,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(err) => {
                 // Never swallow query abort into failed_tables; exit immediately so the caller
@@ -72,19 +87,20 @@ async fn vacuum_drop_single_table(
     ctx: Option<&dyn TableContext>,
     table_info: &TableInfo,
     operator: Operator,
+    report_per_table_status: bool,
 ) -> Result<()> {
-    check_aborting(ctx)?;
-
     let dir = format!(
         "{}/",
         FuseTable::parse_storage_prefix_from_table_info(table_info)?
     );
 
-    if let Some(ctx) = ctx {
-        ctx.set_status_info(&format!(
-            "Vacuuming dropped table {:?} dir {:?}",
-            table_info.name, dir
-        ));
+    if report_per_table_status {
+        if let Some(ctx) = ctx {
+            ctx.set_status_info(&format!(
+                "Vacuuming dropped table {:?} dir {:?}",
+                table_info.name, dir
+            ));
+        }
     }
 
     info!(
@@ -97,7 +113,7 @@ async fn vacuum_drop_single_table(
     let start = Instant::now();
 
     // Use single-request AdaptiveDeleter so each batch is deduplicated before OpenDAL's
-    // Deleter while preserving the outer <=3 table-level concurrency cap.
+    // Deleter without adding inner request concurrency on top of the outer worker pool.
     let deleter = AdaptiveDeleter::new(
         operator,
         Arc::new(RetryStats::default()),
@@ -105,8 +121,7 @@ async fn vacuum_drop_single_table(
             initial: 1,
             min: 1,
             max: 1,
-            increase_after: 1,
-            decrease_cooldown: Duration::from_secs(1),
+            ..Default::default()
         },
     )
     .expect("single-request adaptive delete bounds must be valid");
@@ -162,13 +177,20 @@ pub async fn vacuum_drop_tables_by_table_info(
     );
 
     let failed_tables = if batch_size >= table_infos.len() {
-        do_vacuum_drop_table(ctx, table_infos).await?
+        do_vacuum_drop_table_inner(ctx, table_infos, true).await?
     } else {
+        if let Some(ctx) = ctx.as_deref() {
+            ctx.set_status_info(&format!(
+                "Vacuuming dropped tables in parallel ({} tables)",
+                num_tables
+            ));
+        }
+
         let mut chunks = table_infos.chunks(batch_size);
         let tasks = std::iter::from_fn(move || {
             chunks
                 .next()
-                .map(|tables| do_vacuum_drop_table(ctx.clone(), tables.to_vec()))
+                .map(|tables| do_vacuum_drop_table_inner(ctx.clone(), tables.to_vec(), false))
         });
 
         let result = execute_futures_in_parallel(

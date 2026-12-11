@@ -824,13 +824,58 @@ async fn test_fuse_vacuum_drop_tables_abort_and_status() -> anyhow::Result<()> {
         }
     }
 
+    #[derive(Debug)]
+    struct EmptyListAccessor {
+        finished: Arc<tokio::sync::Notify>,
+    }
+
+    struct EmptyLister {
+        finished: Arc<tokio::sync::Notify>,
+    }
+    impl oio::List for EmptyLister {
+        async fn next(&mut self) -> opendal::Result<Option<oio::Entry>> {
+            self.finished.notify_one();
+            Ok(None)
+        }
+    }
+
+    impl Access for EmptyListAccessor {
+        type Reader = ();
+        type Writer = ();
+        type Lister = EmptyLister;
+        type Deleter = ();
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_native_capability(opendal::Capability {
+                stat: true,
+                list: true,
+                list_with_recursive: true,
+                delete: true,
+                ..Default::default()
+            });
+            Arc::new(info)
+        }
+
+        async fn stat(&self, _path: &str, _args: OpStat) -> opendal::Result<RpStat> {
+            Err(opendal::Error::new(
+                opendal::ErrorKind::NotFound,
+                "not found",
+            ))
+        }
+
+        async fn list(
+            &self,
+            _path: &str,
+            _args: OpList,
+        ) -> opendal::Result<(RpList, Self::Lister)> {
+            Ok((RpList::default(), EmptyLister {
+                finished: self.finished.clone(),
+            }))
+        }
+    }
+
     let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    let started = Arc::new(tokio::sync::Notify::new());
-    let operator = OperatorBuilder::new(BlockingListAccessor {
-        started: started.clone(),
-    })
-    .finish();
 
     let mut table_a = TableInfo {
         name: "dropped_a".to_string(),
@@ -846,32 +891,81 @@ async fn test_fuse_vacuum_drop_tables_abort_and_status() -> anyhow::Result<()> {
     table_b.name = "dropped_b".to_string();
     table_b.ident.table_id = 102;
 
-    let session = ctx.get_current_session();
-    let table_ctx: Arc<dyn TableContext> = ctx.clone();
-    let kill_ctx = table_ctx.clone();
-    let killer = databend_common_base::runtime::spawn(async move {
-        started.notified().await;
-        let status = kill_ctx.get_status_info();
-        assert!(
-            status.contains("Vacuuming dropped table"),
-            "unexpected status: {status}"
-        );
-        session.force_kill_query(ErrorCode::AbortedQuery("killed in test"));
-    });
+    // 1. Parallel mode: table A stalls while table B finishes immediately; status stays
+    //    stage-level instead of blaming finished table B, and kill aborts promptly.
+    {
+        let ctx = fixture.new_query_ctx().await?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let blocking_op = OperatorBuilder::new(BlockingListAccessor {
+            started: started.clone(),
+        })
+        .finish();
+        let empty_op = OperatorBuilder::new(EmptyListAccessor {
+            finished: finished.clone(),
+        })
+        .finish();
 
-    let res = tokio::time::timeout(
-        Duration::from_secs(5),
-        vacuum_drop_tables_by_table_info(Some(table_ctx), 2, vec![
-            (table_a, operator.clone()),
-            (table_b, operator),
-        ]),
-    )
-    .await
-    .expect("vacuum_drop_tables_by_table_info must exit promptly on abort");
-    killer.await?;
+        let session = ctx.get_current_session();
+        let table_ctx: Arc<dyn TableContext> = ctx.clone();
+        let kill_ctx = table_ctx.clone();
+        let killer = databend_common_base::runtime::spawn(async move {
+            started.notified().await;
+            finished.notified().await;
+            let status = kill_ctx.get_status_info();
+            assert_eq!(status, "Vacuuming dropped tables in parallel (2 tables)");
+            session.force_kill_query(ErrorCode::AbortedQuery("killed in parallel test"));
+        });
 
-    let err = res.expect_err("abort must return Err instead of swallowing into failed_tables");
-    assert!(err.is_abort(), "expected abort error, got: {err:?}");
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            vacuum_drop_tables_by_table_info(Some(table_ctx), 2, vec![
+                (table_a.clone(), blocking_op),
+                (table_b, empty_op),
+            ]),
+        )
+        .await
+        .expect("parallel vacuum_drop_tables_by_table_info must exit promptly on abort");
+        killer.await?;
+
+        let err = res.expect_err("abort must return Err instead of swallowing into failed_tables");
+        assert!(err.is_abort(), "expected abort error, got: {err:?}");
+    }
+
+    // 2. Serial mode: reports table-specific status and aborts promptly on kill.
+    {
+        let ctx = fixture.new_query_ctx().await?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let blocking_op = OperatorBuilder::new(BlockingListAccessor {
+            started: started.clone(),
+        })
+        .finish();
+
+        let session = ctx.get_current_session();
+        let table_ctx: Arc<dyn TableContext> = ctx.clone();
+        let kill_ctx = table_ctx.clone();
+        let killer = databend_common_base::runtime::spawn(async move {
+            started.notified().await;
+            let status = kill_ctx.get_status_info();
+            assert!(
+                status.contains("Vacuuming dropped table \"dropped_a\" dir"),
+                "unexpected serial status: {status}"
+            );
+            session.force_kill_query(ErrorCode::AbortedQuery("killed in serial test"));
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            vacuum_drop_tables_by_table_info(Some(table_ctx), 1, vec![(table_a, blocking_op)]),
+        )
+        .await
+        .expect("serial vacuum_drop_tables_by_table_info must exit promptly on abort");
+        killer.await?;
+
+        let err = res.expect_err("abort must return Err instead of swallowing into failed_tables");
+        assert!(err.is_abort(), "expected abort error, got: {err:?}");
+    }
+
     Ok(())
 }
 
