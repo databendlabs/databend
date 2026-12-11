@@ -56,6 +56,7 @@ use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
+use jsonb::LeafPos;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use log::info;
@@ -64,7 +65,6 @@ use parquet::file::metadata::ParquetMetaData;
 
 use super::clamp_policy_limit;
 use super::columnar_tape::PathTape;
-use super::columnar_tape::TapeCell;
 use super::columnar_tape::build_direct_column;
 use super::columnar_tape::build_shared_map_column;
 use super::columnar_tape::shared_data_type_from_variant_type;
@@ -72,7 +72,6 @@ use super::columnar_tape::shared_value_data_type;
 use super::extract_variant_fields;
 use super::fast_variant_column;
 use super::path_trie::JsonbPathTrie;
-use super::path_trie::RawJsonbSlice;
 use super::path_trie::canonicalize_noncanonical_jsonb;
 use super::path_trie::visit_raw_jsonb_object_leaves;
 use crate::MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS;
@@ -184,7 +183,7 @@ impl VirtualColumnBuilder {
             return Ok(());
         }
 
-        let mut row_leaves: Vec<(u32, RawJsonbSlice)> = Vec::with_capacity(64);
+        let mut row_leaves: Vec<(u32, LeafPos)> = Vec::with_capacity(64);
 
         for source_idx in 0..self.variant_offsets.len() {
             let entry = block.get_by_offset(self.variant_offsets[source_idx]);
@@ -256,7 +255,7 @@ impl VirtualColumnBuilder {
         buf_idx: u32,
         row_base_offset: usize,
         row_bytes: &[u8],
-        row_leaves: &mut Vec<(u32, RawJsonbSlice)>,
+        row_leaves: &mut Vec<(u32, LeafPos)>,
     ) {
         row_leaves.clear();
         let trie = &mut self.source_tries[source_idx];
@@ -293,30 +292,14 @@ impl VirtualColumnBuilder {
             let canon_buf = Buffer::from(canonical);
             let canon_slice = canon_buf.as_slice();
             for (pid, leaf) in row_leaves.drain(..) {
-                let cell = TapeCell {
-                    row: abs_row,
-                    buf_idx: canon_buf_idx,
-                    jentry_tag: leaf.jentry_tag,
-                    offset: leaf.rel_offset,
-                    len: leaf.len as u32,
-                };
-                let payload = &canon_slice[leaf.rel_offset..leaf.rel_offset + leaf.len];
-                tapes[pid as usize].push(cell, payload);
+                tapes[pid as usize].push(abs_row, canon_buf_idx, 0, leaf, canon_slice);
             }
             self.source_buffers.push(canon_buf);
             return;
         }
 
         for (pid, leaf) in row_leaves.drain(..) {
-            let cell = TapeCell {
-                row: abs_row,
-                buf_idx,
-                jentry_tag: leaf.jentry_tag,
-                offset: row_base_offset + leaf.rel_offset,
-                len: leaf.len as u32,
-            };
-            let payload = &row_bytes[leaf.rel_offset..leaf.rel_offset + leaf.len];
-            tapes[pid as usize].push(cell, payload);
+            tapes[pid as usize].push(abs_row, buf_idx, row_base_offset, leaf, row_bytes);
         }
     }
 
@@ -325,7 +308,7 @@ impl VirtualColumnBuilder {
         source_idx: usize,
         num_rows: usize,
         row_bytes: &[u8],
-        row_leaves: &mut Vec<(u32, RawJsonbSlice)>,
+        row_leaves: &mut Vec<(u32, LeafPos)>,
     ) {
         row_leaves.clear();
         let trie = &mut self.source_tries[source_idx];
@@ -368,16 +351,7 @@ impl VirtualColumnBuilder {
             .push(Buffer::from(effective_bytes.to_vec()));
         let base_row = self.total_rows as u32;
         for (pid, leaf) in row_leaves.drain(..) {
-            let payload = &effective_bytes[leaf.rel_offset..leaf.rel_offset + leaf.len];
-            tapes[pid as usize].push_repeated(
-                base_row,
-                num_rows,
-                buf_idx,
-                leaf.jentry_tag,
-                leaf.rel_offset,
-                leaf.len as u32,
-                payload,
-            );
+            tapes[pid as usize].push_repeated(base_row, num_rows, buf_idx, leaf, effective_bytes);
         }
     }
 
@@ -1277,9 +1251,14 @@ mod tests {
         use arrow_array::LargeBinaryArray;
         use arrow_array::UInt64Array;
         use bytes::Bytes;
-        use databend_common_expression::types::jsonb_codec;
         use jsonb::keypath::KeyPath;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        // JSONB container headers and `JEntry` types.
+        const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
+        const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+        const STRING_TAG: u32 = 0x1000_0000;
+        const CONTAINER_TAG: u32 = 0x5000_0000;
 
         let w = |ws: &[u32], t: &[u8]| {
             let mut v: Vec<u8> = ws.iter().flat_map(|x| x.to_be_bytes()).collect();
@@ -1298,22 +1277,26 @@ mod tests {
             p.extend_from_slice(&val_2[8..]);
             w(
                 &[
-                    jsonb_codec::OBJECT_CONTAINER_TAG | 2,
-                    jsonb_codec::STRING_TAG | 1,
-                    jsonb_codec::STRING_TAG | 1,
+                    OBJECT_CONTAINER_TAG | 2,
+                    STRING_TAG | 1,
+                    STRING_TAG | 1,
                     j1,
                     j2,
                 ],
                 &p,
             )
         };
-        assert!(jsonb_codec::validate_container(&unsorted_inner_obj, 0).is_none());
+        // The fast walker rejects unsorted keys, while `jsonb::from_slice` reads them.
+        let mut scratch = JsonbPathTrie::default();
+        assert!(
+            visit_raw_jsonb_object_leaves(&unsorted_inner_obj, &mut scratch, |_, _| {}).is_err()
+        );
         assert!(jsonb::from_slice(&unsorted_inner_obj).is_ok());
 
         let noncanon_arr = w(
             &[
-                jsonb_codec::ARRAY_CONTAINER_TAG | 1,
-                jsonb_codec::CONTAINER_TAG | (unsorted_inner_obj.len() as u32),
+                ARRAY_CONTAINER_TAG | 1,
+                CONTAINER_TAG | (unsorted_inner_obj.len() as u32),
             ],
             &unsorted_inner_obj,
         );
@@ -1327,10 +1310,10 @@ mod tests {
             p.extend_from_slice(&val_77[8..]);
             w(
                 &[
-                    jsonb_codec::OBJECT_CONTAINER_TAG | 2,
-                    jsonb_codec::STRING_TAG | 3,
-                    jsonb_codec::STRING_TAG | 1,
-                    jsonb_codec::CONTAINER_TAG | (noncanon_arr.len() as u32),
+                    OBJECT_CONTAINER_TAG | 2,
+                    STRING_TAG | 3,
+                    STRING_TAG | 1,
+                    CONTAINER_TAG | (noncanon_arr.len() as u32),
                     j77,
                 ],
                 &p,

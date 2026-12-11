@@ -15,8 +15,9 @@
 //! Columnar tape buffer, incremental type inference, direct column materialization,
 //! and CSR counting-sort shared-map builders for virtual column sidecars.
 //!
-//! Each observed leaf is recorded as a [`TapeCell`] referencing a validated byte
-//! range inside pinned `Buffer<u8>` slices of source `Variant` columns.
+//! Each observed leaf is recorded as a [`TapeCell`] holding the [`LeafPos`] of a
+//! validated leaf inside pinned `Buffer<u8>` slices of source `Variant` columns.
+//! `jsonb` decodes the leaves; this module only maps them to Databend types.
 
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
@@ -41,44 +42,58 @@ use databend_common_expression::types::array::ArrayColumn;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_expression::types::decimal::Decimal;
 use databend_common_expression::types::i256;
-use databend_common_expression::types::jsonb_codec;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_storages_common_index::VirtualColumnSharedDataType;
 use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
-use jsonb::Decimal64;
-use jsonb::Decimal128;
-use jsonb::Decimal256;
+use jsonb::ExtensionValue;
+use jsonb::LeafKind;
+use jsonb::LeafPos;
+use jsonb::LeafValue;
+use jsonb::Number;
 
-/// Zero-copy reference to a validated raw JSONB leaf slice inside `source_buffers`.
+/// Zero-copy reference to a validated JSONB leaf inside `source_buffers`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TapeCell {
     pub(super) row: u32,
     pub(super) buf_idx: u32,
-    pub(super) jentry_tag: u32,
-    pub(super) offset: usize,
-    pub(super) len: u32,
+    /// Where the leaf is in the buffer `buf_idx`.
+    pub(super) pos: LeafPos,
 }
 
 impl TapeCell {
+    /// Decodes the leaf, which was validated when it was recorded.
     #[inline]
-    pub(super) fn bytes(self, bufs: &[Buffer<u8>]) -> &[u8] {
-        &bufs[self.buf_idx as usize].as_slice()[self.offset..self.offset + self.len as usize]
+    fn value(self, bufs: &[Buffer<u8>]) -> LeafValue<'_> {
+        self.pos
+            .value(bufs[self.buf_idx as usize].as_slice())
+            .expect("validated JSONB leaf")
     }
 
     #[inline]
     fn as_str(self, bufs: &[Buffer<u8>]) -> &str {
-        std::str::from_utf8(self.bytes(bufs)).expect("validated UTF-8 JSONB string")
+        match self.value(bufs) {
+            LeafValue::String(s) => s,
+            _ => unreachable!("validated JSONB string leaf"),
+        }
     }
 
     #[inline]
-    fn encoded_jsonb_len(self) -> usize {
-        if self.jentry_tag == jsonb_codec::CONTAINER_TAG {
-            self.len as usize
-        } else {
-            8 + self.len as usize
+    fn number(self, bufs: &[Buffer<u8>]) -> Number {
+        match self.value(bufs) {
+            LeafValue::Number(n) => n,
+            _ => unreachable!("validated JSONB number leaf"),
         }
+    }
+
+    /// Appends the leaf as a JSONB value of its own, copied from
+    /// `source_buffers` without intermediate DOM parsing or re-encoding.
+    #[inline]
+    fn write_jsonb(self, builder: &mut BinaryColumnBuilder, bufs: &[Buffer<u8>]) {
+        self.pos
+            .write_jsonb_to(bufs[self.buf_idx as usize].as_slice(), &mut builder.data)
+            .expect("validated JSONB leaf");
     }
 }
 
@@ -151,25 +166,34 @@ impl PathTape {
         self.cells.len()
     }
 
+    /// Records `leaf` of the row `row`, whose bytes `row_bytes` start at
+    /// `row_base` in the buffer `buf_idx`.
     #[inline]
-    pub(super) fn push(&mut self, cell: TapeCell, payload: &[u8]) {
-        self.cells.push(cell);
-        match infer_cell_type(cell.jentry_tag, payload) {
-            Some(dt) => self.type_state.observe(dt),
-            None => self.has_json_null = true,
-        }
+    pub(super) fn push(
+        &mut self,
+        row: u32,
+        buf_idx: u32,
+        row_base: usize,
+        leaf: LeafPos,
+        row_bytes: &[u8],
+    ) {
+        self.cells.push(TapeCell {
+            row,
+            buf_idx,
+            pos: leaf.rebase(row_base),
+        });
+        self.observe(leaf, row_bytes);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Records `leaf` for `num_rows` rows from `base_row`, where `bytes` are
+    /// the whole buffer `buf_idx`.
     pub(super) fn push_repeated(
         &mut self,
         base_row: u32,
         num_rows: usize,
         buf_idx: u32,
-        jentry_tag: u32,
-        offset: usize,
-        len: u32,
-        payload: &[u8],
+        leaf: LeafPos,
+        bytes: &[u8],
     ) {
         if num_rows == 0 {
             return;
@@ -179,224 +203,112 @@ impl PathTape {
             self.cells.push(TapeCell {
                 row: base_row + r as u32,
                 buf_idx,
-                jentry_tag,
-                offset,
-                len,
+                pos: leaf,
             });
         }
-        match infer_cell_type(jentry_tag, payload) {
+        self.observe(leaf, bytes);
+    }
+
+    #[inline]
+    fn observe(&mut self, leaf: LeafPos, bytes: &[u8]) {
+        match infer_leaf_type(leaf, bytes) {
             Some(dt) => self.type_state.observe(dt),
             None => self.has_json_null = true,
         }
     }
 }
 
+/// The Databend type of a leaf, or `None` for JSON null. Kinds without a
+/// native virtual column type, such as containers, stay `Variant`.
 #[inline]
-fn infer_cell_type(jentry_tag: u32, payload: &[u8]) -> Option<DataType> {
-    match jentry_tag {
-        jsonb_codec::NULL_JENTRY => None,
-        jsonb_codec::TRUE_JENTRY | jsonb_codec::FALSE_JENTRY => Some(DataType::Boolean),
-        jsonb_codec::STRING_TAG => Some(DataType::String),
-        jsonb_codec::CONTAINER_TAG => Some(DataType::Variant),
-        jsonb_codec::NUMBER_TAG => {
-            let (&num_tag, rest) = payload.split_first()?;
-            Some(match num_tag {
-                jsonb_codec::NUMBER_ZERO | jsonb_codec::NUMBER_UINT => {
-                    DataType::Number(NumberDataType::UInt64)
-                }
-                jsonb_codec::NUMBER_INT => DataType::Number(NumberDataType::Int64),
-                jsonb_codec::NUMBER_FLOAT
-                | jsonb_codec::NUMBER_NAN
-                | jsonb_codec::NUMBER_INF
-                | jsonb_codec::NUMBER_NEG_INF => DataType::Number(NumberDataType::Float64),
-                jsonb_codec::NUMBER_DECIMAL => {
-                    decode_decimal_payload(rest).as_ref().infer_data_type()
-                }
-                _ => DataType::Variant,
-            })
-        }
-        jsonb_codec::EXTENSION_TAG => {
-            let (&ext_tag, _) = payload.split_first()?;
-            Some(match ext_tag {
-                jsonb_codec::EXTENSION_BINARY => DataType::Binary,
-                jsonb_codec::EXTENSION_DATE => DataType::Date,
-                jsonb_codec::EXTENSION_TIMESTAMP => DataType::Timestamp,
-                jsonb_codec::EXTENSION_TIMESTAMP_TZ => DataType::TimestampTz,
-                jsonb_codec::EXTENSION_INTERVAL => DataType::Interval,
-                _ => DataType::Variant,
-            })
-        }
-        _ => Some(DataType::Variant),
-    }
+fn infer_leaf_type(leaf: LeafPos, bytes: &[u8]) -> Option<DataType> {
+    Some(match leaf.kind() {
+        LeafKind::Null => return None,
+        LeafKind::False | LeafKind::True => DataType::Boolean,
+        LeafKind::String => DataType::String,
+        LeafKind::UInt64 => DataType::Number(NumberDataType::UInt64),
+        LeafKind::Int64 => DataType::Number(NumberDataType::Int64),
+        LeafKind::Float64 => DataType::Number(NumberDataType::Float64),
+        // The size of a decimal comes from its value, which `jsonb` widens
+        // when it is out of the range of the type it is stored as.
+        LeafKind::Decimal => match leaf.value(bytes) {
+            Ok(LeafValue::Number(number)) => number_scalar(number).as_ref().infer_data_type(),
+            _ => DataType::Variant,
+        },
+        LeafKind::Binary => DataType::Binary,
+        LeafKind::Date => DataType::Date,
+        LeafKind::Timestamp => DataType::Timestamp,
+        LeafKind::TimestampTz => DataType::TimestampTz,
+        LeafKind::Interval => DataType::Interval,
+        _ => DataType::Variant,
+    })
 }
 
-fn widen_decimal_scalar(scale: u8, raw: i256) -> Scalar {
-    if let Some(d) = i128::try_from(raw.0)
-        .ok()
-        .and_then(|v| Decimal128::new(scale, v).ok())
-    {
-        return Scalar::Decimal(DecimalScalar::Decimal128(
+fn number_scalar(number: Number) -> Scalar {
+    match number {
+        Number::UInt64(v) => Scalar::Number(NumberScalar::UInt64(v)),
+        Number::Int64(v) => Scalar::Number(NumberScalar::Int64(v)),
+        Number::Float64(v) => Scalar::Number(NumberScalar::Float64(v.into())),
+        Number::Decimal64(d) => Scalar::Decimal(DecimalScalar::Decimal64(
+            d.value,
+            DecimalSize::new_unchecked(i64::MAX_PRECISION, d.scale),
+        )),
+        Number::Decimal128(d) => Scalar::Decimal(DecimalScalar::Decimal128(
             d.value,
             DecimalSize::new_unchecked(i128::MAX_PRECISION, d.scale),
-        ));
-    }
-    match Decimal256::new(scale, raw.0) {
-        Ok(d) => Scalar::Decimal(DecimalScalar::Decimal256(
+        )),
+        Number::Decimal256(d) => Scalar::Decimal(DecimalScalar::Decimal256(
             i256(d.value),
             DecimalSize::new_unchecked(i256::MAX_PRECISION, d.scale),
         )),
-        Err(_) => Scalar::Number(NumberScalar::Float64(
-            Decimal256 {
-                scale,
-                value: raw.0,
-            }
-            .to_float64()
-            .into(),
-        )),
-    }
-}
-
-fn decode_decimal_payload(rest: &[u8]) -> Scalar {
-    let scale = *rest.last().expect("validated decimal payload");
-    match rest.len() {
-        9 => {
-            let val = i64::from_be_bytes(rest[0..8].try_into().unwrap());
-            match Decimal64::new(scale, val) {
-                Ok(d) => Scalar::Decimal(DecimalScalar::Decimal64(
-                    d.value,
-                    DecimalSize::new_unchecked(i64::MAX_PRECISION, d.scale),
-                )),
-                Err(_) => widen_decimal_scalar(scale, i256::from(val)),
-            }
-        }
-        17 | 18 => {
-            let val = i128::from_be_bytes(rest[0..16].try_into().unwrap());
-            widen_decimal_scalar(scale, i256::from(val))
-        }
-        33 | 34 => {
-            let hi = i128::from_be_bytes(rest[0..16].try_into().unwrap());
-            let lo = i128::from_be_bytes(rest[16..32].try_into().unwrap());
-            let raw = i256::from_words(hi, lo);
-            match Decimal256::new(scale, raw.0) {
-                Ok(d) => Scalar::Decimal(DecimalScalar::Decimal256(
-                    i256(d.value),
-                    DecimalSize::new_unchecked(i256::MAX_PRECISION, d.scale),
-                )),
-                Err(_) => widen_decimal_scalar(scale, raw),
-            }
-        }
-        _ => unreachable!("validated by jsonb_codec::validate_number"),
     }
 }
 
 #[inline]
-fn decode_u64(payload: &[u8]) -> u64 {
-    let (&num_tag, rest) = payload.split_first().expect("validated number");
-    if num_tag == jsonb_codec::NUMBER_ZERO {
-        return 0;
-    }
-    match rest.len() {
-        1 => rest[0] as u64,
-        2 => u16::from_be_bytes(rest.try_into().unwrap()) as u64,
-        4 => u32::from_be_bytes(rest.try_into().unwrap()) as u64,
-        8 => u64::from_be_bytes(rest.try_into().unwrap()),
-        _ => unreachable!("validated uint length"),
+fn number_u64(number: Number) -> u64 {
+    match number {
+        Number::UInt64(v) => v,
+        _ => unreachable!("unsigned integer leaf"),
     }
 }
 
 #[inline]
-fn decode_i64(payload: &[u8]) -> i64 {
-    let (_, rest) = payload.split_first().expect("validated number");
-    match rest.len() {
-        1 => rest[0] as i8 as i64,
-        2 => i16::from_be_bytes(rest.try_into().unwrap()) as i64,
-        4 => i32::from_be_bytes(rest.try_into().unwrap()) as i64,
-        8 => i64::from_be_bytes(rest.try_into().unwrap()),
-        _ => unreachable!("validated int length"),
+fn number_i64(number: Number) -> i64 {
+    match number {
+        Number::Int64(v) => v,
+        _ => unreachable!("signed integer leaf"),
     }
 }
 
+/// A float leaf, or a decimal beyond `Decimal256`, which is read as a float.
 #[inline]
-fn decode_f64(payload: &[u8]) -> f64 {
-    let (&num_tag, rest) = payload.split_first().expect("validated number");
-    match num_tag {
-        jsonb_codec::NUMBER_FLOAT => f64::from_be_bytes(rest.try_into().unwrap()),
-        jsonb_codec::NUMBER_NAN => f64::NAN,
-        jsonb_codec::NUMBER_INF => f64::INFINITY,
-        jsonb_codec::NUMBER_NEG_INF => f64::NEG_INFINITY,
-        jsonb_codec::NUMBER_DECIMAL => match decode_decimal_payload(rest) {
-            Scalar::Number(NumberScalar::Float64(v)) => v.0,
-            _ => unreachable!(),
-        },
-        _ => unreachable!("validated float tag"),
-    }
-}
-
-/// Copies a validated JSONB container or scalar payload directly from `source_buffers`
-/// into `builder` without intermediate DOM parsing or scalar re-encoding.
-#[inline]
-fn write_cell_as_jsonb(builder: &mut BinaryColumnBuilder, cell: TapeCell, bufs: &[Buffer<u8>]) {
-    match cell.jentry_tag {
-        jsonb_codec::NULL_JENTRY => builder.put_slice(&jsonb_codec::JSONB_NULL_BYTES),
-        jsonb_codec::FALSE_JENTRY => builder.put_slice(&jsonb_codec::JSONB_FALSE_BYTES),
-        jsonb_codec::TRUE_JENTRY => builder.put_slice(&jsonb_codec::JSONB_TRUE_BYTES),
-        jsonb_codec::CONTAINER_TAG => builder.put_slice(cell.bytes(bufs)),
-        tag => {
-            let jentry = tag | cell.len;
-            builder.put_slice(&jsonb_codec::SCALAR_CONTAINER_TAG.to_be_bytes());
-            builder.put_slice(&jentry.to_be_bytes());
-            builder.put_slice(cell.bytes(bufs));
-        }
+fn number_f64(number: Number) -> F64 {
+    match number {
+        Number::Float64(v) => v.into(),
+        _ => unreachable!("float leaf"),
     }
 }
 
 fn decode_cell_to_scalar(cell: TapeCell, bufs: &[Buffer<u8>]) -> Scalar {
-    let payload = cell.bytes(bufs);
-    match cell.jentry_tag {
-        jsonb_codec::NULL_JENTRY => Scalar::Null,
-        jsonb_codec::FALSE_JENTRY => Scalar::Boolean(false),
-        jsonb_codec::TRUE_JENTRY => Scalar::Boolean(true),
-        jsonb_codec::STRING_TAG => Scalar::String(cell.as_str(bufs).to_owned()),
-        jsonb_codec::CONTAINER_TAG => Scalar::Variant(payload.to_vec()),
-        jsonb_codec::NUMBER_TAG => {
-            let (&num_tag, rest) = payload.split_first().expect("validated number");
-            match num_tag {
-                jsonb_codec::NUMBER_ZERO | jsonb_codec::NUMBER_UINT => {
-                    Scalar::Number(NumberScalar::UInt64(decode_u64(payload)))
-                }
-                jsonb_codec::NUMBER_INT => Scalar::Number(NumberScalar::Int64(decode_i64(payload))),
-                jsonb_codec::NUMBER_DECIMAL => decode_decimal_payload(rest),
-                _ => Scalar::Number(NumberScalar::Float64(decode_f64(payload).into())),
+    match cell.value(bufs) {
+        LeafValue::Null => Scalar::Null,
+        LeafValue::Bool(v) => Scalar::Boolean(v),
+        LeafValue::String(v) => Scalar::String(v.to_owned()),
+        LeafValue::Container(v) => Scalar::Variant(AsRef::<[u8]>::as_ref(&v).to_vec()),
+        LeafValue::Number(v) => number_scalar(v),
+        LeafValue::Extension(v) => match v {
+            ExtensionValue::Binary(v) => Scalar::Binary(v.to_vec()),
+            ExtensionValue::Date(v) => Scalar::Date(v.value),
+            ExtensionValue::Timestamp(v) => Scalar::Timestamp(v.value),
+            ExtensionValue::TimestampTz(v) => {
+                Scalar::TimestampTz(timestamp_tz::new(v.value, v.offset))
             }
-        }
-        jsonb_codec::EXTENSION_TAG => {
-            let (&ext_tag, rest) = payload.split_first().expect("validated extension");
-            match ext_tag {
-                jsonb_codec::EXTENSION_BINARY => Scalar::Binary(rest.to_vec()),
-                jsonb_codec::EXTENSION_DATE => {
-                    Scalar::Date(i32::from_be_bytes(rest.try_into().unwrap()))
-                }
-                jsonb_codec::EXTENSION_TIMESTAMP => {
-                    Scalar::Timestamp(i64::from_be_bytes(rest.try_into().unwrap()))
-                }
-                jsonb_codec::EXTENSION_TIMESTAMP_TZ => {
-                    let value = i64::from_be_bytes(rest[0..8].try_into().unwrap());
-                    let tz_offset = if rest.len() == 9 {
-                        (rest[8] as i8 as i32) * 3_600
-                    } else {
-                        i32::from_be_bytes(rest[8..12].try_into().unwrap())
-                    };
-                    Scalar::TimestampTz(timestamp_tz::new(value, tz_offset))
-                }
-                jsonb_codec::EXTENSION_INTERVAL => Scalar::Interval(months_days_micros::new(
-                    i32::from_be_bytes(rest[0..4].try_into().unwrap()),
-                    i32::from_be_bytes(rest[4..8].try_into().unwrap()),
-                    i64::from_be_bytes(rest[8..16].try_into().unwrap()),
-                )),
-                _ => unreachable!("validated extension tag"),
+            ExtensionValue::Interval(v) => {
+                Scalar::Interval(months_days_micros::new(v.months, v.days, v.micros))
             }
-        }
-        _ => unreachable!("validated jentry tag"),
+            // Inferred as `Variant`, so its column copies the JSONB bytes.
+            ExtensionValue::TimestampNtz(_) => unreachable!("TimestampNtz leaf stays JSONB"),
+        },
     }
 }
 
@@ -405,13 +317,13 @@ fn fill_sparse_values<T: Clone + Default>(
     total_rows: usize,
     cells: &[TapeCell],
     bufs: &[Buffer<u8>],
-    decode: impl Fn(&[u8]) -> T,
+    decode: impl Fn(Number) -> T,
 ) -> (Vec<T>, Bitmap) {
     let mut values = vec![T::default(); total_rows];
     let mut validity = MutableBitmap::from_len_zeroed(total_rows);
     for &cell in cells {
         let row = cell.row as usize;
-        values[row] = decode(cell.bytes(bufs));
+        values[row] = decode(cell.number(bufs));
         validity.set(row, true);
     }
     (values, validity.into())
@@ -429,7 +341,7 @@ pub(super) fn build_direct_column(
     let column = match physical_type {
         VirtualColumnPhysicalType::Jsonb => {
             let mut validity = MutableBitmap::from_len_zeroed(total_rows);
-            let est: usize = tape.cells.iter().map(|c| c.encoded_jsonb_len()).sum();
+            let est: usize = tape.cells.iter().map(|c| c.pos.jsonb_len()).sum();
             let mut builder = BinaryColumnBuilder::with_capacity(total_rows, est);
             let mut next_row = 0usize;
             for &cell in &tape.cells {
@@ -438,7 +350,7 @@ pub(super) fn build_direct_column(
                     builder.commit_row();
                 }
                 validity.set(row, true);
-                write_cell_as_jsonb(&mut builder, cell, bufs);
+                cell.write_jsonb(&mut builder, bufs);
                 builder.commit_row();
                 next_row = row + 1;
             }
@@ -452,7 +364,7 @@ pub(super) fn build_direct_column(
             let mut validity = MutableBitmap::from_len_zeroed(total_rows);
             for &cell in &tape.cells {
                 let row = cell.row as usize;
-                if cell.jentry_tag == jsonb_codec::TRUE_JENTRY {
+                if cell.pos.kind() == LeafKind::True {
                     values.set(row, true);
                 }
                 validity.set(row, true);
@@ -460,16 +372,15 @@ pub(super) fn build_direct_column(
             Column::Boolean(values.into()).wrap_nullable(Some(validity.into()))
         }
         VirtualColumnPhysicalType::Number(NumberDataType::UInt64) => {
-            let (vals, valid) = fill_sparse_values(total_rows, &tape.cells, bufs, decode_u64);
+            let (vals, valid) = fill_sparse_values(total_rows, &tape.cells, bufs, number_u64);
             Column::Number(NumberColumn::UInt64(vals.into())).wrap_nullable(Some(valid))
         }
         VirtualColumnPhysicalType::Number(NumberDataType::Int64) => {
-            let (vals, valid) = fill_sparse_values(total_rows, &tape.cells, bufs, decode_i64);
+            let (vals, valid) = fill_sparse_values(total_rows, &tape.cells, bufs, number_i64);
             Column::Number(NumberColumn::Int64(vals.into())).wrap_nullable(Some(valid))
         }
         VirtualColumnPhysicalType::Number(NumberDataType::Float64) => {
-            let (vals, valid) =
-                fill_sparse_values(total_rows, &tape.cells, bufs, |p| F64::from(decode_f64(p)));
+            let (vals, valid) = fill_sparse_values(total_rows, &tape.cells, bufs, number_f64);
             Column::Number(NumberColumn::Float64(vals.into())).wrap_nullable(Some(valid))
         }
         VirtualColumnPhysicalType::String => {
@@ -499,7 +410,7 @@ pub(super) fn build_direct_column(
                 if row > next_row {
                     builder.push_repeat(&ScalarRef::Null, row - next_row);
                 }
-                if cell.jentry_tag == jsonb_codec::NULL_JENTRY {
+                if cell.pos.kind() == LeafKind::Null {
                     builder.push(ScalarRef::Null);
                 } else {
                     let scalar = decode_cell_to_scalar(cell, bufs);
@@ -551,16 +462,11 @@ pub(super) fn build_shared_map_column(
     let total_entries = running as usize;
 
     let mut keys = vec![0u32; total_entries];
-    let mut gathered = vec![
-        TapeCell {
-            row: 0,
-            buf_idx: 0,
-            jentry_tag: jsonb_codec::NULL_JENTRY,
-            offset: 0,
-            len: 0,
-        };
-        total_entries
-    ];
+    // Every slot is overwritten below; any cell fills them until then.
+    let filler = shared_path_ids
+        .iter()
+        .find_map(|&pid| tapes[pid].cells.first().copied());
+    let mut gathered = filler.map_or_else(Vec::new, |cell| vec![cell; total_entries]);
     for (key_idx, &pid) in shared_path_ids.iter().enumerate() {
         for &cell in &tapes[pid].cells {
             let dst = write_pos[cell.row as usize];
@@ -575,7 +481,7 @@ pub(super) fn build_shared_map_column(
         VirtualColumnSharedDataType::Boolean => {
             let mut bits = MutableBitmap::from_len_zeroed(total_entries);
             for (i, cell) in gathered.iter().enumerate() {
-                if cell.jentry_tag == jsonb_codec::TRUE_JENTRY {
+                if cell.pos.kind() == LeafKind::True {
                     bits.set(i, true);
                 }
             }
@@ -584,21 +490,21 @@ pub(super) fn build_shared_map_column(
         VirtualColumnSharedDataType::UInt64 => Column::Number(NumberColumn::UInt64(
             gathered
                 .iter()
-                .map(|c| decode_u64(c.bytes(bufs)))
+                .map(|c| number_u64(c.number(bufs)))
                 .collect::<Vec<_>>()
                 .into(),
         )),
         VirtualColumnSharedDataType::Int64 => Column::Number(NumberColumn::Int64(
             gathered
                 .iter()
-                .map(|c| decode_i64(c.bytes(bufs)))
+                .map(|c| number_i64(c.number(bufs)))
                 .collect::<Vec<_>>()
                 .into(),
         )),
         VirtualColumnSharedDataType::Float64 => Column::Number(NumberColumn::Float64(
             gathered
                 .iter()
-                .map(|c| F64::from(decode_f64(c.bytes(bufs))))
+                .map(|c| number_f64(c.number(bufs)))
                 .collect::<Vec<_>>()
                 .into(),
         )),
@@ -610,10 +516,10 @@ pub(super) fn build_shared_map_column(
             Column::String(builder.build())
         }
         VirtualColumnSharedDataType::Jsonb => {
-            let est: usize = gathered.iter().map(|c| c.encoded_jsonb_len()).sum();
+            let est: usize = gathered.iter().map(|c| c.pos.jsonb_len()).sum();
             let mut builder = BinaryColumnBuilder::with_capacity(total_entries, est);
             for &cell in &gathered {
-                write_cell_as_jsonb(&mut builder, cell, bufs);
+                cell.write_jsonb(&mut builder, bufs);
                 builder.commit_row();
             }
             Column::Variant(builder.build())
@@ -931,14 +837,7 @@ mod tests {
                 tapes.resize_with(trie.num_paths(), PathTape::default);
             }
             for (pid, leaf) in staged {
-                let cell = TapeCell {
-                    row: row_idx as u32,
-                    buf_idx,
-                    jentry_tag: leaf.jentry_tag,
-                    offset: leaf.rel_offset,
-                    len: leaf.len as u32,
-                };
-                tapes[pid as usize].push(cell, cell.bytes(&bufs));
+                tapes[pid as usize].push(row_idx as u32, buf_idx, 0, leaf, slice);
             }
         }
 
@@ -1059,14 +958,7 @@ mod tests {
         let mut tape = PathTape::default();
         for (row, (s, e)) in [(0u32, r0), (1u32, r1)] {
             visit_raw_jsonb_object_leaves(&shared.as_slice()[s..e], &mut trie, |_, leaf| {
-                let cell = TapeCell {
-                    row,
-                    buf_idx: 0,
-                    jentry_tag: leaf.jentry_tag,
-                    offset: s + leaf.rel_offset,
-                    len: leaf.len as u32,
-                };
-                tape.push(cell, cell.bytes(&bufs));
+                tape.push(row, 0, s, leaf, &shared.as_slice()[s..e]);
             })
             .unwrap();
         }
@@ -1081,14 +973,7 @@ mod tests {
         ] {
             let mut t = PathTape::default();
             visit_raw_jsonb_object_leaves(&shared.as_slice()[s..e], &mut trie, |_, leaf| {
-                let cell = TapeCell {
-                    row: 0,
-                    buf_idx: 0,
-                    jentry_tag: leaf.jentry_tag,
-                    offset: s + leaf.rel_offset,
-                    len: leaf.len as u32,
-                };
-                t.push(cell, cell.bytes(&bufs));
+                t.push(0, 0, s, leaf, &shared.as_slice()[s..e]);
             })
             .unwrap();
             let phys = t.type_state.physical_type(t.has_json_null);
@@ -1132,14 +1017,7 @@ mod tests {
                 tapes.resize_with(trie.num_paths(), PathTape::default);
             }
             for (pid, leaf) in staged {
-                let cell = TapeCell {
-                    row: row_idx,
-                    buf_idx,
-                    jentry_tag: leaf.jentry_tag,
-                    offset: base + leaf.rel_offset,
-                    len: leaf.len as u32,
-                };
-                tapes[pid as usize].push(cell, cell.bytes(&bufs));
+                tapes[pid as usize].push(row_idx, buf_idx, base, leaf, slice);
             }
         }
 
@@ -1252,14 +1130,7 @@ mod tests {
             let mut tape = PathTape::default();
             for &(row, (s, e)) in rows {
                 visit_raw_jsonb_object_leaves(&shared.as_slice()[s..e], &mut trie, |_, leaf| {
-                    let cell = TapeCell {
-                        row,
-                        buf_idx: 0,
-                        jentry_tag: leaf.jentry_tag,
-                        offset: s + leaf.rel_offset,
-                        len: leaf.len as u32,
-                    };
-                    tape.push(cell, cell.bytes(&bufs));
+                    tape.push(row, 0, s, leaf, &shared.as_slice()[s..e]);
                 })
                 .unwrap();
             }

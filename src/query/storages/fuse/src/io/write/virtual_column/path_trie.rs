@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Arena-backed JSON object path trie and zero-copy raw JSONB binary walker
-//! shared by [`super::JsonPathStatisticsBuilder`] and [`super::VirtualColumnBuilder`].
-//!
-//! Reuses wire-format constants, header/JEntry decoders, and container validators
-//! from [`databend_common_expression::types::jsonb_codec`].
+//! Arena-backed JSON object path trie shared by [`super::JsonPathStatisticsBuilder`]
+//! and [`super::VirtualColumnBuilder`], filled by the zero-copy leaf visitors of
+//! `jsonb` ([`jsonb::RawJsonb::visit_leaves`] and [`jsonb::RawJsonb::visit_leaf_paths`]),
+//! which own the JSONB wire format and its validation.
 
 use ahash::AHashMap;
-use databend_common_expression::types::jsonb_codec;
+use jsonb::Leaf;
+use jsonb::LeafPathVisitor;
+use jsonb::LeafPos;
+use jsonb::LeafVisitor;
+use jsonb::RawJsonb;
 use jsonb::keypath::KeyPath;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
@@ -164,68 +167,6 @@ impl JsonbPathTrie {
     }
 }
 
-/// Validated zero-copy leaf slice inside a walked `row_bytes` JSONB document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RawJsonbSlice {
-    pub(super) jentry_tag: u32,
-    pub(super) rel_offset: usize,
-    pub(super) len: usize,
-}
-
-#[inline]
-fn read_jentry(data: &[u8], offset: usize) -> Result<(u32, usize), ()> {
-    jsonb_codec::read_be_u32(data, offset)
-        .and_then(jsonb_codec::decode_jentry)
-        .ok_or(())
-}
-
-#[inline]
-fn validate_scalar_entry(type_code: u32, payload: &[u8]) -> Result<(), ()> {
-    let valid = match type_code {
-        jsonb_codec::NULL_JENTRY | jsonb_codec::TRUE_JENTRY | jsonb_codec::FALSE_JENTRY => true,
-        jsonb_codec::STRING_TAG => jsonb_codec::validate_utf8(payload),
-        jsonb_codec::NUMBER_TAG => jsonb_codec::validate_number(payload),
-        jsonb_codec::EXTENSION_TAG => jsonb_codec::validate_extension(payload),
-        _ => false,
-    };
-    if valid { Ok(()) } else { Err(()) }
-}
-
-#[inline]
-fn validate_scalar_container(raw: &[u8], depth: usize) -> Result<(u32, usize), ()> {
-    jsonb_codec::enter_depth(depth).map_err(|_| ())?;
-    let (inner_type, inner_len) = read_jentry(raw, 4)?;
-    if inner_type == jsonb_codec::CONTAINER_TAG {
-        return Err(());
-    }
-    let inner_end = 8usize.checked_add(inner_len).ok_or(())?;
-    let inner_payload = raw.get(8..inner_end).ok_or(())?;
-    validate_scalar_entry(inner_type, inner_payload)?;
-    Ok((inner_type, inner_len))
-}
-
-/// Validates the root JSONB container header (`ignore_array = true`) and runs
-/// `on_non_empty_object(len)` when the root document is a non-empty JSON object.
-/// Root arrays never emit virtual-column leaves, so we return immediately after
-/// header validation without visiting array elements; nested array leaves inside
-/// objects are still recursively validated before sidecar emission.
-#[inline]
-fn walk_root_object(
-    row_bytes: &[u8],
-    on_non_empty_object: impl FnOnce(usize) -> Result<(), ()>,
-) -> Result<(), ()> {
-    match jsonb_codec::validate_header(row_bytes).ok_or(())? {
-        (jsonb_codec::SCALAR_CONTAINER_TAG, _) => {
-            validate_scalar_container(row_bytes, 0)?;
-            Ok(())
-        }
-        (jsonb_codec::ARRAY_CONTAINER_TAG, _) => Ok(()),
-        (jsonb_codec::OBJECT_CONTAINER_TAG, 0) => Ok(()),
-        (jsonb_codec::OBJECT_CONTAINER_TAG, len) => on_non_empty_object(len),
-        _ => Err(()),
-    }
-}
-
 /// Canonicalizes non-canonical but readable JSONB bytes (such as objects or
 /// nested array elements with unsorted or duplicate keys) via `jsonb::from_slice`.
 /// Returns `None` when the input is genuinely unreadable/corrupt JSONB.
@@ -235,145 +176,96 @@ pub(super) fn canonicalize_noncanonical_jsonb(row_bytes: &[u8]) -> Option<Vec<u8
         .and_then(|v| v.to_vec().ok())
 }
 
-/// Iterates key-value entries of a validated raw JSONB object container.
-#[inline]
-fn walk_object_entries<F>(
-    obj: &[u8],
-    obj_rel_offset: usize,
-    len: usize,
-    depth: usize,
-    require_sorted_unique_keys: bool,
-    mut on_entry: F,
-) -> Result<(), ()>
-where
-    F: FnMut(&str, u32, &[u8], usize, usize) -> Result<(), ()>,
-{
-    let next_depth = jsonb_codec::enter_depth(depth).map_err(|_| ())?;
-    let mut keys_byte_len = 0usize;
-    for i in 0..len {
-        let (key_type, key_len) = read_jentry(obj, 4 + 4 * i)?;
-        if key_type != jsonb_codec::STRING_TAG {
-            return Err(());
-        }
-        keys_byte_len = keys_byte_len.checked_add(key_len).ok_or(())?;
-    }
-
-    let mut key_jentry_pos = 4usize;
-    let mut val_jentry_pos = 4 + 4 * len;
-    let mut key_offset = 4 + 8 * len;
-    let mut val_offset = key_offset.checked_add(keys_byte_len).ok_or(())?;
-    let mut prev_key: Option<&[u8]> = None;
-
-    for _ in 0..len {
-        let (_, key_len) = read_jentry(obj, key_jentry_pos)?;
-        let key_end = key_offset.checked_add(key_len).ok_or(())?;
-        let key_bytes = obj.get(key_offset..key_end).ok_or(())?;
-        if require_sorted_unique_keys && prev_key.is_some_and(|prev| prev >= key_bytes) {
-            return Err(());
-        }
-        prev_key = Some(key_bytes);
-        let key_str = std::str::from_utf8(key_bytes).map_err(|_| ())?;
-        key_jentry_pos += 4;
-        key_offset = key_end;
-
-        let (val_type, val_len) = read_jentry(obj, val_jentry_pos)?;
-        let val_end = val_offset.checked_add(val_len).ok_or(())?;
-        let val_bytes = obj.get(val_offset..val_end).ok_or(())?;
-        let val_rel_offset = obj_rel_offset + val_offset;
-        val_jentry_pos += 4;
-        val_offset = val_end;
-
-        on_entry(key_str, val_type, val_bytes, val_rel_offset, next_depth)?;
-    }
-    Ok(())
+/// Interns the path of every leaf in the trie and hands each validated leaf to `on_leaf`.
+struct LeafCollector<'a, F> {
+    trie: &'a mut JsonbPathTrie,
+    on_leaf: F,
 }
 
-/// Walks a raw JSONB document (`ignore_array = true`), updating `trie`
-/// incrementally and emitting validated zero-copy [`RawJsonbSlice`] entries.
+impl<F: FnMut(u32, LeafPos)> LeafVisitor for LeafCollector<'_, F> {
+    type Node = u32;
+
+    #[inline]
+    fn member(&mut self, parent: u32, key: &str) -> u32 {
+        self.trie.get_or_insert_child(parent, key)
+    }
+
+    #[inline]
+    fn leaf(&mut self, node: u32, leaf: Leaf<'_>) {
+        (self.on_leaf)(self.trie.ensure_path_id(node), leaf.pos());
+    }
+}
+
+/// Walks a raw JSONB document, updating `trie` incrementally and emitting the
+/// path id and the validated zero-copy [`LeafPos`] of every leaf under the root
+/// object. Offsets are relative to `row_bytes`.
+///
+/// Arrays are leaves (`ignore_array = true`): a root array emits nothing, and a
+/// nested array is fully validated before it is emitted, since its bytes are
+/// copied into sidecars. Fails for corrupt JSONB and for readable but
+/// non-canonical JSONB (unsorted or duplicate object keys); leaves emitted
+/// before the failure must be discarded by the caller.
 pub(super) fn visit_raw_jsonb_object_leaves<F>(
     row_bytes: &[u8],
     trie: &mut JsonbPathTrie,
-    mut on_leaf: F,
-) -> Result<(), ()>
+    on_leaf: F,
+) -> Result<(), jsonb::Error>
 where
-    F: FnMut(u32, RawJsonbSlice),
+    F: FnMut(u32, LeafPos),
 {
-    walk_root_object(row_bytes, |len| {
-        walk_leaves_recursive(row_bytes, 0, len, ROOT_NODE_ID, 0, trie, &mut on_leaf)
-    })
+    let mut collector = LeafCollector { trie, on_leaf };
+    RawJsonb::new(row_bytes).visit_leaves(ROOT_NODE_ID, &mut collector)
 }
 
-fn walk_leaves_recursive<F>(
-    obj: &[u8],
-    obj_rel_offset: usize,
-    len: usize,
-    parent: u32,
-    depth: usize,
-    trie: &mut JsonbPathTrie,
-    on_leaf: &mut F,
-) -> Result<(), ()>
-where
-    F: FnMut(u32, RawJsonbSlice),
-{
-    walk_object_entries(
-        obj,
-        obj_rel_offset,
-        len,
-        depth,
-        true,
-        |key, val_type, val_bytes, val_rel_offset, next_depth| {
-            let child = trie.get_or_insert_child(parent, key);
-            if val_type == jsonb_codec::CONTAINER_TAG {
-                match jsonb_codec::validate_header(val_bytes).ok_or(())? {
-                    (jsonb_codec::OBJECT_CONTAINER_TAG, sub_len) if sub_len > 0 => {
-                        walk_leaves_recursive(
-                            val_bytes,
-                            val_rel_offset,
-                            sub_len,
-                            child,
-                            next_depth,
-                            trie,
-                            on_leaf,
-                        )?;
-                    }
-                    (jsonb_codec::SCALAR_CONTAINER_TAG, _) => {
-                        let (inner_type, inner_len) =
-                            validate_scalar_container(val_bytes, next_depth)?;
-                        on_leaf(trie.ensure_path_id(child), RawJsonbSlice {
-                            jentry_tag: inner_type,
-                            rel_offset: val_rel_offset + 8,
-                            len: inner_len,
-                        });
-                    }
-                    (jsonb_codec::ARRAY_CONTAINER_TAG | jsonb_codec::OBJECT_CONTAINER_TAG, _) => {
-                        jsonb_codec::validate_container(val_bytes, next_depth).ok_or(())?;
-                        on_leaf(trie.ensure_path_id(child), RawJsonbSlice {
-                            jentry_tag: jsonb_codec::CONTAINER_TAG,
-                            rel_offset: val_rel_offset,
-                            len: val_bytes.len(),
-                        });
-                    }
-                    _ => return Err(()),
-                }
-            } else {
-                validate_scalar_entry(val_type, val_bytes)?;
-                on_leaf(trie.ensure_path_id(child), RawJsonbSlice {
-                    jentry_tag: val_type,
-                    rel_offset: val_rel_offset,
-                    len: val_bytes.len(),
-                });
-            }
-            Ok(())
-        },
-    )
+/// Counts the path of every leaf, interning new paths until there are
+/// `max_paths` of them. A node is `None` for a path that the saturated trie
+/// does not hold, and so are all nodes under it.
+struct PathCounter<'a> {
+    trie: &'a mut JsonbPathTrie,
+    counts: &'a mut Vec<u64>,
+    complete: &'a mut bool,
+    max_paths: usize,
+    weight: u64,
+}
+
+impl LeafPathVisitor for PathCounter<'_> {
+    type Node = Option<u32>;
+
+    #[inline]
+    fn member(&mut self, parent: Option<u32>, key: &str) -> Option<u32> {
+        let parent = parent?;
+        if self.counts.len() < self.max_paths {
+            Some(self.trie.get_or_insert_child(parent, key))
+        } else {
+            self.trie.find_child(parent, key)
+        }
+    }
+
+    #[inline]
+    fn path(&mut self, node: Option<u32>) {
+        let Some(node) = node else {
+            *self.complete = false;
+            return;
+        };
+        if let Some(pid) = self.trie.path_id(node) {
+            self.counts[pid as usize] += self.weight;
+        } else if self.counts.len() < self.max_paths {
+            let pid = self.trie.ensure_path_id(node);
+            debug_assert_eq!(pid as usize, self.counts.len());
+            self.counts.push(self.weight);
+        } else {
+            *self.complete = false;
+        }
+    }
 }
 
 /// Bounded path-frequency walker for [`super::JsonPathStatisticsBuilder`]
-/// (`ignore_array = true`), capping newly interned paths at `max_paths`.
+/// (`ignore_array = true`), capping newly interned paths at `max_paths` and
+/// adding `weight` to the count of every leaf path.
 ///
-/// Array leaves are skipped in `O(1)` after header validation (statistics
-/// collection never materializes array bytes), whereas [`visit_raw_jsonb_object_leaves`]
-/// performs full recursive payload validation before copying slices into sidecars.
+/// Statistics never materialize bytes, so an array leaf is skipped in `O(1)`
+/// after its header and object keys may be in any order, whereas
+/// [`visit_raw_jsonb_object_leaves`] validates everything it emits.
 pub(super) fn visit_raw_jsonb_object_paths_bounded(
     row_bytes: &[u8],
     trie: &mut JsonbPathTrie,
@@ -381,84 +273,15 @@ pub(super) fn visit_raw_jsonb_object_paths_bounded(
     complete: &mut bool,
     max_paths: usize,
     weight: u64,
-) -> Result<(), ()> {
-    match jsonb_codec::validate_header(row_bytes).ok_or(())? {
-        (jsonb_codec::SCALAR_CONTAINER_TAG, _) => {
-            validate_scalar_container(row_bytes, 0)?;
-            Ok(())
-        }
-        (jsonb_codec::ARRAY_CONTAINER_TAG, _) | (jsonb_codec::OBJECT_CONTAINER_TAG, 0) => Ok(()),
-        (jsonb_codec::OBJECT_CONTAINER_TAG, len) => walk_paths_bounded_recursive(
-            row_bytes,
-            Some(ROOT_NODE_ID),
-            len,
-            0,
-            trie,
-            counts,
-            complete,
-            max_paths,
-            weight,
-        ),
-        _ => Err(()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_paths_bounded_recursive(
-    obj: &[u8],
-    parent: Option<u32>,
-    len: usize,
-    depth: usize,
-    trie: &mut JsonbPathTrie,
-    counts: &mut Vec<u64>,
-    complete: &mut bool,
-    max_paths: usize,
-    weight: u64,
-) -> Result<(), ()> {
-    walk_object_entries(
-        obj,
-        0,
-        len,
-        depth,
-        false,
-        |key, val_type, val_bytes, _, next_depth| {
-            if val_type != jsonb_codec::CONTAINER_TAG {
-                validate_scalar_entry(val_type, val_bytes)?;
-            }
-            let child = parent.and_then(|parent_node| {
-                if counts.len() < max_paths {
-                    Some(trie.get_or_insert_child(parent_node, key))
-                } else {
-                    trie.find_child(parent_node, key)
-                }
-            });
-            if val_type == jsonb_codec::CONTAINER_TAG {
-                jsonb_codec::enter_depth(next_depth).map_err(|_| ())?;
-                let (sub_type, sub_len) = jsonb_codec::validate_header(val_bytes).ok_or(())?;
-                if sub_type == jsonb_codec::OBJECT_CONTAINER_TAG && sub_len > 0 {
-                    return walk_paths_bounded_recursive(
-                        val_bytes, child, sub_len, next_depth, trie, counts, complete, max_paths,
-                        weight,
-                    );
-                }
-            }
-            match child {
-                Some(node) => {
-                    if let Some(pid) = trie.path_id(node) {
-                        counts[pid as usize] += weight;
-                    } else if counts.len() < max_paths {
-                        let pid = trie.ensure_path_id(node);
-                        debug_assert_eq!(pid as usize, counts.len());
-                        counts.push(weight);
-                    } else {
-                        *complete = false;
-                    }
-                }
-                None => *complete = false,
-            }
-            Ok(())
-        },
-    )
+) -> Result<(), jsonb::Error> {
+    let mut counter = PathCounter {
+        trie,
+        counts,
+        complete,
+        max_paths,
+        weight,
+    };
+    RawJsonb::new(row_bytes).visit_leaf_paths(Some(ROOT_NODE_ID), &mut counter)
 }
 
 #[cfg(test)]
@@ -521,7 +344,7 @@ mod tests {
             raw_observed.push((pid, leaf));
         })
         .unwrap();
-        let observed: Vec<(String, RawJsonbSlice)> = raw_observed
+        let observed: Vec<(String, LeafPos)> = raw_observed
             .into_iter()
             .map(|(pid, leaf)| (trie.canonical_path(pid), leaf))
             .collect();
@@ -543,8 +366,8 @@ mod tests {
 
         for (path, leaf) in &observed {
             if matches!(path.as_str(), "variations" | "empty_obj" | "empty_arr") {
-                assert_eq!(leaf.jentry_tag, jsonb_codec::CONTAINER_TAG);
-                let slice = &bytes[leaf.rel_offset..leaf.rel_offset + leaf.len];
+                assert_eq!(leaf.kind(), jsonb::LeafKind::Container);
+                let slice = &bytes[leaf.offset()..leaf.offset() + leaf.len()];
                 assert!(jsonb::RawJsonb::new(slice).to_value().is_ok());
             }
         }
@@ -602,6 +425,11 @@ mod tests {
 
     #[test]
     fn test_corrupt_array_rejected_by_value_walker_and_bounded_contract_in_stats_walker() {
+        // JSONB container headers and `JEntry` types.
+        const ARRAY_CONTAINER_TAG: u32 = 0x8000_0000;
+        const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+        const STRING_TAG: u32 = 0x1000_0000;
+        const CONTAINER_TAG: u32 = 0x5000_0000;
         let w = |ws: &[u32], t: &[u8]| {
             let mut v: Vec<u8> = ws.iter().flat_map(|x| x.to_be_bytes()).collect();
             v.extend_from_slice(t);
@@ -609,17 +437,13 @@ mod tests {
         };
         // Corrupt object nested inside an array: {"arr": [<bad_utf8_obj>]}
         let bad_inner_obj = w(
-            &[
-                jsonb_codec::OBJECT_CONTAINER_TAG | 1,
-                jsonb_codec::STRING_TAG | 1,
-                jsonb_codec::STRING_TAG | 2,
-            ],
+            &[OBJECT_CONTAINER_TAG | 1, STRING_TAG | 1, STRING_TAG | 2],
             &[b'x', 0xFF, 0xFE],
         );
         let bad_arr = w(
             &[
-                jsonb_codec::ARRAY_CONTAINER_TAG | 1,
-                jsonb_codec::CONTAINER_TAG | (bad_inner_obj.len() as u32),
+                ARRAY_CONTAINER_TAG | 1,
+                CONTAINER_TAG | (bad_inner_obj.len() as u32),
             ],
             &bad_inner_obj,
         );
@@ -627,9 +451,9 @@ mod tests {
         root_payload.extend_from_slice(&bad_arr);
         let doc_with_bad_array_elem = w(
             &[
-                jsonb_codec::OBJECT_CONTAINER_TAG | 1,
-                jsonb_codec::STRING_TAG | 3,
-                jsonb_codec::CONTAINER_TAG | (bad_arr.len() as u32),
+                OBJECT_CONTAINER_TAG | 1,
+                STRING_TAG | 3,
+                CONTAINER_TAG | (bad_arr.len() as u32),
             ],
             &root_payload,
         );
@@ -640,8 +464,8 @@ mod tests {
             "value walker must reject corrupt element inside array leaf before copying to sidecar"
         );
 
-        // A root array never emits virtual-column cells: `walk_root_object` returns
-        // after validating the root header without visiting any array elements.
+        // A root array never emits virtual-column cells: the walk returns after
+        // validating the root header without visiting any array elements.
         let mut root_cells = 0usize;
         assert!(
             visit_raw_jsonb_object_leaves(&bad_arr, &mut trie, |_, _| {
