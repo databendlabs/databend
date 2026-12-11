@@ -52,14 +52,17 @@ use http::header::HOST;
 use opendal::Buffer;
 use opendal::raw::HttpClient;
 use opendal::raw::build_abs_path;
+use opendal::raw::normalize_path;
 use opendal::raw::normalize_root;
 use opendal::raw::percent_encode_path;
+use rand::Rng;
 use reqsign::AwsAssumeRoleLoader;
 use reqsign::AwsConfig;
 use reqsign::AwsCredential;
 use reqsign::AwsCredentialLoad;
 use reqsign::AwsDefaultLoader;
 use reqsign::AwsV4Signer;
+use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::EndpointPolicyScope;
@@ -68,8 +71,9 @@ use crate::operator::get_http_client;
 use crate::operator::is_valid_s3_region;
 
 const X_AMZ_STORAGE_CLASS: &str = "x-amz-storage-class";
-const MAX_RETRY_ATTEMPTS: usize = 3;
+const MAX_RETRY_ATTEMPTS: usize = 4;
 const DEFAULT_IO_TIMEOUT_SECS: u64 = 60;
+const MAX_XML_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Metadata returned by `UploadPart` and passed back to `CompleteMultipartUpload`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +127,7 @@ pub struct S3MultipartClient {
     signer: AwsV4Signer,
     credentials: CredentialSource,
     http_client: HttpClient,
+    io_semaphore: Option<Arc<Semaphore>>,
     io_timeout: Duration,
 }
 
@@ -130,11 +135,20 @@ impl S3MultipartClient {
     /// Build an [`S3MultipartClient`] from `StorageS3Config`, reusing the same region,
     /// endpoint, credential-chain, and egress-policy rules as `init_s3_operator`.
     ///
-    /// Returns `Ok(None)` when the bucket cannot support non-contiguous part numbers
-    /// (for example, S3 Express One Zone directory buckets ending with `--x-s3`).
+    /// Returns `Ok(None)` when the target cannot support unequal non-contiguous part numbers
+    /// (for example, S3 Express One Zone directory buckets ending with `--x-s3`, or Cloudflare
+    /// R2 endpoints which require equal-sized non-final parts).
     pub fn try_from_config(
         cfg: &StorageS3Config,
         endpoint_policy_scope: EndpointPolicyScope,
+    ) -> Result<Option<Self>> {
+        Self::try_from_config_with_semaphore(cfg, endpoint_policy_scope, None)
+    }
+
+    pub(crate) fn try_from_config_with_semaphore(
+        cfg: &StorageS3Config,
+        endpoint_policy_scope: EndpointPolicyScope,
+        io_semaphore: Option<Arc<Semaphore>>,
     ) -> Result<Option<Self>> {
         if cfg.bucket.is_empty() || cfg.bucket.ends_with("--x-s3") {
             return Ok(None);
@@ -165,11 +179,10 @@ impl S3MultipartClient {
             aws_cfg = aws_cfg.from_profile().from_env();
         }
 
+        // Match `init_s3_operator` region resolution verbatim so both clients sign for the same region.
         let region = if !cfg.region.is_empty() {
             cfg.region.clone()
         } else if let Ok(region) = env::var("AWS_REGION") {
-            region
-        } else if let Some(region) = aws_cfg.region.clone() {
             region
         } else {
             "us-east-1".to_string()
@@ -197,6 +210,11 @@ impl S3MultipartClient {
             &region,
             cfg.enable_virtual_host_style,
         );
+        // Cloudflare R2 requires all non-final multipart parts to have identical byte lengths,
+        // which is incompatible with our column-sized parts; fall back cleanly to single PUT.
+        if is_cloudflare_r2_endpoint(&endpoint) {
+            return Ok(None);
+        }
         let root = normalize_root(&cfg.root);
 
         let default_storage_class = if cfg.storage_class != S3StorageClass::Standard {
@@ -283,12 +301,16 @@ impl S3MultipartClient {
             signer: AwsV4Signer::new("s3", &region),
             credentials,
             http_client,
+            io_semaphore,
             io_timeout: Duration::from_secs(io_timeout_secs),
         }))
     }
 
     fn object_url(&self, path: &str) -> String {
-        let abs = build_abs_path(&self.root, path);
+        // Normalize exactly as OpenDAL `Operator` does before joining with `root` so
+        // repeated separators (e.g. `a//b`) resolve to the same S3 key on read and write.
+        let normalized = normalize_path(path);
+        let abs = build_abs_path(&self.root, &normalized);
         format!("{}/{}", self.endpoint, percent_encode_path(&abs))
     }
 
@@ -338,9 +360,18 @@ impl S3MultipartClient {
         req: Request<Buffer>,
     ) -> Result<(StatusCode, http::HeaderMap, Bytes)> {
         let http_client = self.http_client.clone();
+        let io_semaphore = self.io_semaphore.clone();
         let timeout = self.io_timeout;
 
         let fut = async move {
+            let _permit = match &io_semaphore {
+                Some(sem) => Some(
+                    sem.acquire()
+                        .await
+                        .map_err(|_| ErrorCode::StorageOther("s3 io semaphore closed"))?,
+                ),
+                None => None,
+            };
             let resp = tokio::time::timeout(timeout, http_client.send(req))
                 .await
                 .map_err(|_| {
@@ -352,12 +383,23 @@ impl S3MultipartClient {
                 .map_err(|e| ErrorCode::StorageOther(format!("s3 multipart http error: {e}")))?;
             let status = resp.status();
             let headers = resp.headers().clone();
-            let body = resp.into_body().to_bytes();
+            let raw_body = resp.into_body();
+            if raw_body.len() > MAX_XML_RESPONSE_BYTES {
+                return Err(ErrorCode::StorageOther(format!(
+                    "s3 multipart response body too large: {} bytes (limit {})",
+                    raw_body.len(),
+                    MAX_XML_RESPONSE_BYTES
+                )));
+            }
+            let body = raw_body.to_bytes();
             Ok((status, headers, body))
         };
 
-        // Run network IO on GlobalIORuntime when available (matching OpenDAL's RuntimeLayer).
-        if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>() {
+        // Run network IO on GlobalIORuntime when available, avoiding double-spawning when
+        // the caller is already executing inside GlobalIORuntime.
+        if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>()
+            && !io_rt.is_current()
+        {
             io_rt
                 .spawn(fut)
                 .await
@@ -388,7 +430,7 @@ impl MultipartUploader for S3MultipartClient {
                     return parse_upload_id(&body_str);
                 }
                 Ok((status, _headers, body)) => {
-                    let retryable = is_retryable_status(status);
+                    let retryable = is_retryable_http_error(status, &body);
                     if retryable && attempt + 1 < MAX_RETRY_ATTEMPTS {
                         backoff_sleep(attempt).await;
                         continue;
@@ -399,13 +441,10 @@ impl MultipartUploader for S3MultipartClient {
                         truncate_error_body(&body)
                     )));
                 }
-                Err(e) => {
-                    if attempt + 1 < MAX_RETRY_ATTEMPTS {
-                        backoff_sleep(attempt).await;
-                        continue;
-                    }
-                    return Err(e);
-                }
+                // Do not retry CreateMultipartUpload on ambiguous transport/timeout errors:
+                // S3 may have already created an UploadId whose reply was lost, and retrying
+                // would leak an unabortable orphan upload.
+                Err(e) => return Err(e),
             }
         }
         unreachable!()
@@ -449,7 +488,9 @@ impl MultipartUploader for S3MultipartClient {
                     return Ok(CompletedMultipartPart { part_number, etag });
                 }
                 Ok((status, _headers, resp_body)) => {
-                    if is_retryable_status(status) && attempt + 1 < MAX_RETRY_ATTEMPTS {
+                    if is_retryable_http_error(status, &resp_body)
+                        && attempt + 1 < MAX_RETRY_ATTEMPTS
+                    {
                         backoff_sleep(attempt).await;
                         continue;
                     }
@@ -512,7 +553,9 @@ impl MultipartUploader for S3MultipartClient {
                     }
                 }
                 Ok((status, _headers, resp_body)) => {
-                    if is_retryable_status(status) && attempt + 1 < MAX_RETRY_ATTEMPTS {
+                    if is_retryable_http_error(status, &resp_body)
+                        && attempt + 1 < MAX_RETRY_ATTEMPTS
+                    {
                         backoff_sleep(attempt).await;
                         continue;
                     }
@@ -522,13 +565,10 @@ impl MultipartUploader for S3MultipartClient {
                         truncate_error_body(&resp_body)
                     )));
                 }
-                Err(e) => {
-                    if attempt + 1 < MAX_RETRY_ATTEMPTS {
-                        backoff_sleep(attempt).await;
-                        continue;
-                    }
-                    return Err(e);
-                }
+                // Do not retry CompleteMultipartUpload on ambiguous transport/timeout errors:
+                // S3 may have already committed the object, in which case a blind retry gets
+                // NoSuchUpload. Return the error so no block metadata is published on ambiguity.
+                Err(e) => return Err(e),
             }
         }
         unreachable!()
@@ -554,7 +594,7 @@ impl MultipartUploader for S3MultipartClient {
                     return Ok(());
                 }
                 Ok((status, _headers, body)) => {
-                    if is_retryable_status(status) && attempt + 1 < MAX_RETRY_ATTEMPTS {
+                    if is_retryable_http_error(status, &body) && attempt + 1 < MAX_RETRY_ATTEMPTS {
                         backoff_sleep(attempt).await;
                         continue;
                     }
@@ -626,25 +666,29 @@ fn percent_encode_query_value(value: &str) -> String {
     out
 }
 
+fn is_cloudflare_r2_endpoint(endpoint: &str) -> bool {
+    Url::from_str(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
+}
+
+/// Extract text inside `<tag>...</tag>` (exact tag name, no attributes).
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&close)?;
+    Some(xml[start..end].trim())
+}
+
 fn parse_upload_id(xml: &str) -> Result<String> {
-    let start_tag = "<UploadId>";
-    let end_tag = "</UploadId>";
-    let start = xml.find(start_tag).ok_or_else(|| {
+    let raw = extract_xml_tag(xml, "UploadId").ok_or_else(|| {
         ErrorCode::StorageOther(format!(
             "CreateMultipartUpload response missing <UploadId>: {}",
             truncate_error_body(xml.as_bytes())
         ))
-    })? + start_tag.len();
-    let end = xml[start..]
-        .find(end_tag)
-        .map(|rel| start + rel)
-        .ok_or_else(|| {
-            ErrorCode::StorageOther(format!(
-                "CreateMultipartUpload response missing </UploadId>: {}",
-                truncate_error_body(xml.as_bytes())
-            ))
-        })?;
-    let raw = xml[start..end].trim();
+    })?;
     if raw.is_empty() {
         return Err(ErrorCode::StorageOther(
             "CreateMultipartUpload returned empty <UploadId>",
@@ -690,9 +734,11 @@ fn build_complete_multipart_xml(parts: &[CompletedMultipartPart]) -> Result<Stri
 fn check_complete_response_body(body: &[u8]) -> std::result::Result<(), (bool, ErrorCode)> {
     let text = String::from_utf8_lossy(body);
     if text.contains("<Error>") || text.contains("<Error ") {
-        let retryable = text.contains("<Code>InternalError</Code>")
-            || text.contains("<Code>SlowDown</Code>")
-            || text.contains("<Code>ServiceUnavailable</Code>");
+        let code = extract_xml_tag(&text, "Code");
+        let retryable = matches!(
+            code,
+            Some("InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout")
+        );
         return Err((
             retryable,
             ErrorCode::StorageOther(format!(
@@ -701,11 +747,36 @@ fn check_complete_response_body(body: &[u8]) -> std::result::Result<(), (bool, E
             )),
         ));
     }
-    if !text.contains("<CompleteMultipartUploadResult") {
+    let result_start = text
+        .find("<CompleteMultipartUploadResult>")
+        .or_else(|| text.find("<CompleteMultipartUploadResult "))
+        .ok_or_else(|| {
+            (
+                false,
+                ErrorCode::StorageOther(format!(
+                    "CompleteMultipartUpload unexpected 200 response body: {}",
+                    truncate_error_body(body)
+                )),
+            )
+        })?;
+    let result_end = text[result_start..]
+        .find("</CompleteMultipartUploadResult>")
+        .map(|rel| result_start + rel)
+        .ok_or_else(|| {
+            (
+                false,
+                ErrorCode::StorageOther(format!(
+                    "CompleteMultipartUpload truncated 200 response body: {}",
+                    truncate_error_body(body)
+                )),
+            )
+        })?;
+    let result_inner = &text[result_start..result_end];
+    if extract_xml_tag(result_inner, "ETag").is_none_or(str::is_empty) {
         return Err((
             false,
             ErrorCode::StorageOther(format!(
-                "CompleteMultipartUpload unexpected 200 response body: {}",
+                "CompleteMultipartUpload 200 response missing <ETag>: {}",
                 truncate_error_body(body)
             )),
         ));
@@ -736,10 +807,23 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn is_retryable_status(status: StatusCode) -> bool {
-    status.is_server_error()
+fn is_retryable_http_error(status: StatusCode, body: &[u8]) -> bool {
+    if status.is_server_error()
         || status == StatusCode::TOO_MANY_REQUESTS
         || status == StatusCode::REQUEST_TIMEOUT
+    {
+        return true;
+    }
+    if status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT {
+        let text = String::from_utf8_lossy(body);
+        if matches!(
+            extract_xml_tag(&text, "Code"),
+            Some("RequestTimeout" | "SlowDown" | "OperationAborted")
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn truncate_error_body(body: &[u8]) -> String {
@@ -757,8 +841,9 @@ fn truncate_error_body(body: &[u8]) -> String {
 }
 
 async fn backoff_sleep(attempt: usize) {
-    let millis = 100u64 << attempt.min(4);
-    tokio::time::sleep(Duration::from_millis(millis)).await;
+    let base_ms = 100u64 << attempt.min(4);
+    let jitter_ms = rand::thread_rng().gen_range(0..=base_ms / 2);
+    tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
 }
 
 #[cfg(test)]
@@ -805,16 +890,51 @@ mod tests {
     }
 
     #[test]
-    fn test_directory_bucket_rejected() {
-        let cfg = StorageS3Config {
+    fn test_directory_bucket_and_r2_rejected() {
+        let dir_cfg = StorageS3Config {
             bucket: "my-bucket--usw2-az1--x-s3".to_string(),
             region: "us-west-2".to_string(),
             ..Default::default()
         };
         assert!(
-            S3MultipartClient::try_from_config(&cfg, EndpointPolicyScope::Trusted)
+            S3MultipartClient::try_from_config(&dir_cfg, EndpointPolicyScope::Trusted)
                 .unwrap()
                 .is_none()
+        );
+
+        let r2_cfg = StorageS3Config {
+            endpoint_url: "https://acct123.r2.cloudflarestorage.com".to_string(),
+            bucket: "my-r2-bucket".to_string(),
+            region: "auto".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            S3MultipartClient::try_from_config(&r2_cfg, EndpointPolicyScope::Trusted)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_object_url_normalizes_repeated_slashes_like_opendal() {
+        let cfg = StorageS3Config {
+            endpoint_url: "http://127.0.0.1:9900".to_string(),
+            bucket: "testbucket".to_string(),
+            region: "us-east-1".to_string(),
+            root: "admin".to_string(),
+            allow_credential_chain: Some(false),
+            ..Default::default()
+        };
+        let client = S3MultipartClient::try_from_config(&cfg, EndpointPolicyScope::Trusted)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            client.object_url("tmp//sess///_b/1.parquet"),
+            client.object_url("tmp/sess/_b/1.parquet")
+        );
+        assert_eq!(
+            client.object_url("/tmp//sess/_b/1.parquet"),
+            "http://127.0.0.1:9900/testbucket/admin/tmp/sess/_b/1.parquet"
         );
     }
 
@@ -875,12 +995,34 @@ mod tests {
         )
         .unwrap_err();
         assert!(!retryable);
+        // Truncated opening tag or missing ETag must be rejected.
+        assert!(check_complete_response_body(b"<CompleteMultipartUploadResult").is_err());
         assert!(
             check_complete_response_body(
-                b"<CompleteMultipartUploadResult><ETag>\"ok\"</ETag></CompleteMultipartUploadResult>"
+                b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>"
+            )
+            .is_err()
+        );
+        // Valid namespaced response with ETag passes.
+        assert!(
+            check_complete_response_body(
+                b"<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>\"ok\"</ETag></CompleteMultipartUploadResult>"
             )
             .is_ok()
         );
+        // Retryable 400/409 XML error codes match OpenDAL S3 rules.
+        assert!(is_retryable_http_error(
+            StatusCode::BAD_REQUEST,
+            b"<Error><Code>RequestTimeout</Code></Error>"
+        ));
+        assert!(is_retryable_http_error(
+            StatusCode::CONFLICT,
+            b"<Error><Code>OperationAborted</Code></Error>"
+        ));
+        assert!(!is_retryable_http_error(
+            StatusCode::BAD_REQUEST,
+            b"<Error><Code>InvalidArgument</Code></Error>"
+        ));
     }
 
     #[tokio::test]

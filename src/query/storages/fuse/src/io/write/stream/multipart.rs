@@ -16,59 +16,119 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 use std::time::Instant;
 
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::Runtime;
+use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::spawn as runtime_spawn;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_metrics::storage::metrics_inc_block_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_write_nums;
 use databend_common_storage::CompletedMultipartPart;
 use databend_common_storage::MultipartUploader;
+use databend_common_storage::StorageMetrics;
 use databend_storages_common_blocks::PlannedPart;
 use tokio::task::JoinHandle;
 
 const DEFAULT_MAX_UPLOAD_CONCURRENCY: usize = 4;
 
+type PartTaskOutput = Result<(CompletedMultipartPart, usize, Duration)>;
+
+/// Spawn an IO future directly onto `GlobalIORuntime` when available (avoiding
+/// double-spawning inside `S3MultipartClient::send_once`), falling back to the
+/// current runtime in unit tests.
+fn spawn_io<F>(fut: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>() {
+        io_rt.spawn(fut)
+    } else {
+        runtime_spawn(fut)
+    }
+}
+
 /// Manages a single S3 multipart upload lifecycle for a streaming block write.
 ///
-/// Tracks all in-flight `UploadPart` tasks in-place so that both explicit error
-/// handling and cancellation (`Drop`) wait for every in-flight part upload to
-/// finish before calling `AbortMultipartUpload` (per AWS S3 multipart abort
+/// Owns the handles for `CreateMultipartUpload`, in-flight `UploadPart`, and
+/// `CompleteMultipartUpload` in-place so that both explicit error handling and
+/// cancellation (`Drop`) wait for every in-flight IO operation to settle before
+/// deciding whether to call `AbortMultipartUpload` (per AWS S3 multipart abort
 /// semantics).
 pub(crate) struct MultipartUploadSession {
     uploader: Arc<dyn MultipartUploader>,
+    data_metrics: Arc<StorageMetrics>,
     path: String,
     upload_id: Option<String>,
+    creating: Option<JoinHandle<Result<String>>>,
+    completing: Option<JoinHandle<Result<()>>>,
     completed_parts: Vec<CompletedMultipartPart>,
-    in_flight: Vec<JoinHandle<Result<(CompletedMultipartPart, usize)>>>,
+    in_flight: Vec<JoinHandle<PartTaskOutput>>,
     max_concurrency: usize,
     started_at: Option<Instant>,
     uploaded_bytes: usize,
 }
 
 impl MultipartUploadSession {
-    pub(crate) fn new(uploader: Arc<dyn MultipartUploader>, path: String) -> Self {
-        Self::with_concurrency(uploader, path, DEFAULT_MAX_UPLOAD_CONCURRENCY)
+    pub(crate) fn new(
+        uploader: Arc<dyn MultipartUploader>,
+        data_metrics: Arc<StorageMetrics>,
+        path: String,
+    ) -> Self {
+        Self::with_concurrency(uploader, data_metrics, path, DEFAULT_MAX_UPLOAD_CONCURRENCY)
     }
 
     fn with_concurrency(
         uploader: Arc<dyn MultipartUploader>,
+        data_metrics: Arc<StorageMetrics>,
         path: String,
         max_concurrency: usize,
     ) -> Self {
         Self {
             uploader,
+            data_metrics,
             path,
             upload_id: None,
+            creating: None,
+            completing: None,
             completed_parts: Vec::new(),
             in_flight: Vec::new(),
             max_concurrency: max_concurrency.max(1),
             started_at: None,
             uploaded_bytes: 0,
         }
+    }
+
+    async fn ensure_upload_id(&mut self) -> Result<String> {
+        if let Some(id) = &self.upload_id {
+            return Ok(id.clone());
+        }
+        if self.creating.is_none() {
+            let uploader = self.uploader.clone();
+            let path = self.path.clone();
+            self.creating = Some(spawn_io(async move {
+                uploader.create_multipart_upload(&path).await
+            }));
+        }
+        // Await in place so cancellation preserves `self.creating` for Drop cleanup.
+        let res = self.creating.as_mut().unwrap().await;
+        self.creating = None;
+        let id = match res {
+            Ok(Ok(id)) => id,
+            Ok(Err(err)) => return Err(err),
+            Err(join_err) => {
+                return Err(ErrorCode::Internal(format!(
+                    "s3 multipart create task failed: {join_err}"
+                )));
+            }
+        };
+        self.upload_id = Some(id.clone());
+        Ok(id)
     }
 
     /// Lazily initiates the multipart upload and uploads all `parts` with bounded
@@ -82,16 +142,7 @@ impl MultipartUploadSession {
         }
 
         self.started_at.get_or_insert_with(Instant::now);
-
-        let upload_id = match &self.upload_id {
-            Some(id) => id.clone(),
-            None => {
-                let id = self.uploader.create_multipart_upload(&self.path).await?;
-                self.upload_id = Some(id.clone());
-                id
-            }
-        };
-
+        let upload_id = self.ensure_upload_id().await?;
         let mut first_err: Option<ErrorCode> = None;
 
         for part in parts {
@@ -111,11 +162,12 @@ impl MultipartUploadSession {
             let uid = upload_id.clone();
             let part_number = part.part_number;
             let chunks = part.chunks;
-            let handle = runtime_spawn(async move {
+            let handle = spawn_io(async move {
+                let start = Instant::now();
                 let completed = uploader
                     .upload_part(&path, &uid, part_number, chunks)
                     .await?;
-                Ok((completed, part_len))
+                Ok((completed, part_len, start.elapsed()))
             });
             self.in_flight.push(handle);
         }
@@ -172,13 +224,30 @@ impl MultipartUploadSession {
             ));
         };
 
-        if let Err(err) = self
-            .uploader
-            .complete_multipart_upload(&self.path, &upload_id, &self.completed_parts)
-            .await
-        {
-            self.abort_best_effort().await;
-            return Err(err);
+        let uploader = self.uploader.clone();
+        let path = self.path.clone();
+        let completed_parts = self.completed_parts.clone();
+        self.completing = Some(spawn_io(async move {
+            uploader
+                .complete_multipart_upload(&path, &upload_id, &completed_parts)
+                .await
+        }));
+        // Await in place so cancellation keeps `self.completing` owned by Drop.
+        let res = self.completing.as_mut().unwrap().await;
+        self.completing = None;
+
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                self.abort_best_effort().await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                self.abort_best_effort().await;
+                return Err(ErrorCode::Internal(format!(
+                    "s3 multipart complete task failed: {join_err}"
+                )));
+            }
         }
 
         // Clear upload_id only after CompleteMultipartUpload succeeds so Drop is a no-op.
@@ -188,7 +257,7 @@ impl MultipartUploadSession {
             .started_at
             .map_or(0, |s| s.elapsed().as_millis() as u64);
         metrics_inc_block_write_nums(1);
-        metrics_inc_block_write_nums(self.uploaded_bytes as u64);
+        metrics_inc_block_write_bytes(self.uploaded_bytes as u64);
         metrics_inc_block_write_milliseconds(elapsed_ms);
 
         Ok(())
@@ -209,8 +278,15 @@ impl MultipartUploadSession {
         self.in_flight.swap_remove(idx);
 
         match res {
-            Ok(Ok((completed, part_len))) => {
+            Ok(Ok((completed, part_len, elapsed))) => {
                 self.uploaded_bytes += part_len;
+                self.data_metrics.inc_write_bytes(part_len);
+                self.data_metrics
+                    .inc_write_bytes_cost(elapsed.as_millis() as u64);
+                if let Some(stats) = ThreadTracker::io_stats() {
+                    stats.record_operation_bytes("write", part_len as u64);
+                    stats.record_operation_duration("write", elapsed);
+                }
                 self.completed_parts.push(completed);
                 Ok(())
             }
@@ -244,20 +320,28 @@ impl MultipartUploadSession {
 
 impl Drop for MultipartUploadSession {
     fn drop(&mut self) {
-        let Some(upload_id) = self.upload_id.take() else {
-            return;
-        };
+        let upload_id = self.upload_id.take();
+        let creating = self.creating.take();
+        let completing = self.completing.take();
         let in_flight = std::mem::take(&mut self.in_flight);
+        if upload_id.is_none() && creating.is_none() && completing.is_none() && in_flight.is_empty()
+        {
+            return;
+        }
         let uploader = self.uploader.clone();
         let path = self.path.clone();
 
         if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>() {
-            io_rt.spawn(abort_after_in_flight(uploader, path, upload_id, in_flight));
+            io_rt.spawn(cleanup_abandoned_upload(
+                uploader, path, upload_id, creating, completing, in_flight,
+            ));
         } else if tokio::runtime::Handle::try_current().is_ok() {
-            runtime_spawn(abort_after_in_flight(uploader, path, upload_id, in_flight));
+            runtime_spawn(cleanup_abandoned_upload(
+                uploader, path, upload_id, creating, completing, in_flight,
+            ));
         } else {
             log::warn!(
-                "cannot spawn cleanup for abandoned s3 multipart upload path={} upload_id={}: no runtime",
+                "cannot spawn cleanup for abandoned s3 multipart upload path={} upload_id={:?}: no runtime",
                 path,
                 upload_id
             );
@@ -265,16 +349,32 @@ impl Drop for MultipartUploadSession {
     }
 }
 
-async fn abort_after_in_flight(
+async fn cleanup_abandoned_upload(
     uploader: Arc<dyn MultipartUploader>,
     path: String,
-    upload_id: String,
-    in_flight: Vec<JoinHandle<Result<(CompletedMultipartPart, usize)>>>,
+    mut upload_id: Option<String>,
+    creating: Option<JoinHandle<Result<String>>>,
+    completing: Option<JoinHandle<Result<()>>>,
+    in_flight: Vec<JoinHandle<PartTaskOutput>>,
 ) {
+    if let Some(handle) = creating
+        && let Ok(Ok(id)) = handle.await
+    {
+        upload_id = Some(id);
+    }
     for handle in in_flight {
         let _ = handle.await;
     }
-    if let Err(err) = uploader.abort_multipart_upload(&path, &upload_id).await {
+    if let Some(handle) = completing {
+        // Wait for the in-flight CompleteMultipartUpload to settle; if it succeeded,
+        // the object is committed and must not be raced with Abort.
+        if matches!(handle.await, Ok(Ok(()))) {
+            return;
+        }
+    }
+    if let Some(upload_id) = upload_id
+        && let Err(err) = uploader.abort_multipart_upload(&path, &upload_id).await
+    {
         log::warn!(
             "failed to abort abandoned s3 multipart upload path={} upload_id={}: {}",
             path,
@@ -290,7 +390,6 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
 
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -308,7 +407,9 @@ mod tests {
         abort_saw_active_upload: AtomicBool,
         fail_part: Option<u16>,
         fail_complete: bool,
+        slow_create: Option<(Arc<Notify>, Arc<Notify>)>,
         slow_part: Option<(u16, Arc<Notify>, Arc<Notify>)>,
+        slow_complete: Option<(Arc<Notify>, Arc<Notify>)>,
         abort_notify: Arc<Notify>,
     }
 
@@ -323,7 +424,9 @@ mod tests {
                 abort_saw_active_upload: AtomicBool::new(false),
                 fail_part: None,
                 fail_complete: false,
+                slow_create: None,
                 slow_part: None,
+                slow_complete: None,
                 abort_notify: Arc::new(Notify::new()),
             }
         }
@@ -332,6 +435,10 @@ mod tests {
     #[async_trait]
     impl MultipartUploader for MockUploader {
         async fn create_multipart_upload(&self, _path: &str) -> Result<String> {
+            if let Some((started, release)) = &self.slow_create {
+                started.notify_one();
+                release.notified().await;
+            }
             Ok("mock-upload-1".to_string())
         }
 
@@ -374,6 +481,10 @@ mod tests {
             _upload_id: &str,
             parts: &[CompletedMultipartPart],
         ) -> Result<()> {
+            if let Some((started, release)) = &self.slow_complete {
+                started.notify_one();
+                release.notified().await;
+            }
             if self.fail_complete {
                 return Err(ErrorCode::StorageOther("injected complete error"));
             }
@@ -410,7 +521,9 @@ mod tests {
     #[tokio::test]
     async fn test_multipart_session_non_contiguous_complete() {
         let mock = Arc::new(MockUploader::new());
-        let mut session = MultipartUploadSession::new(mock.clone(), "b/1.parquet".to_string());
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut session =
+            MultipartUploadSession::new(mock.clone(), metrics.clone(), "b/1.parquet".to_string());
 
         // Early upload out of order: part 10 then part 5.
         session
@@ -436,6 +549,7 @@ mod tests {
             Some(&b"PAR1-col0--col1-PAR1"[..])
         );
         assert_eq!(mock.aborted.load(Ordering::SeqCst), 0);
+        assert_eq!(metrics.get_write_bytes(), 20);
     }
 
     #[tokio::test]
@@ -447,8 +561,12 @@ mod tests {
         mock.slow_part = Some((10, started.clone(), release.clone()));
         let mock = Arc::new(mock);
 
-        let mut session =
-            MultipartUploadSession::with_concurrency(mock.clone(), "b/2.parquet".to_string(), 4);
+        let mut session = MultipartUploadSession::with_concurrency(
+            mock.clone(),
+            Arc::new(StorageMetrics::default()),
+            "b/2.parquet".to_string(),
+            4,
+        );
 
         let release_bg = release.clone();
         runtime_spawn(async move {
@@ -475,7 +593,11 @@ mod tests {
         mock.fail_complete = true;
         let mock = Arc::new(mock);
 
-        let session = MultipartUploadSession::new(mock.clone(), "b/3.parquet".to_string());
+        let session = MultipartUploadSession::new(
+            mock.clone(),
+            Arc::new(StorageMetrics::default()),
+            "b/3.parquet".to_string(),
+        );
         let err = session
             .finish_and_complete(vec![planned_part(1, b"PAR1PAR1")], 8)
             .await
@@ -492,7 +614,11 @@ mod tests {
         mock.slow_part = Some((5, started.clone(), release.clone()));
         let mock = Arc::new(mock);
 
-        let mut session = MultipartUploadSession::new(mock.clone(), "b/4.parquet".to_string());
+        let mut session = MultipartUploadSession::new(
+            mock.clone(),
+            Arc::new(StorageMetrics::default()),
+            "b/4.parquet".to_string(),
+        );
 
         // Cancel upload_parts mid-await while part 5 is in flight.
         {
@@ -519,5 +645,99 @@ mod tests {
             .expect("drop cleanup should invoke abort");
         assert_eq!(mock.aborted.load(Ordering::SeqCst), 1);
         assert!(!mock.abort_saw_active_upload.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_multipart_session_cancel_during_create_aborts_returned_upload_id() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut mock = MockUploader::new();
+        mock.slow_create = Some((started.clone(), release.clone()));
+        let mock = Arc::new(mock);
+
+        let mut session = MultipartUploadSession::new(
+            mock.clone(),
+            Arc::new(StorageMetrics::default()),
+            "b/5.parquet".to_string(),
+        );
+
+        {
+            let upload_fut = session.upload_parts(vec![planned_part(5, b"hello")]);
+            tokio::pin!(upload_fut);
+            tokio::select! {
+                _ = &mut upload_fut => panic!("create should stay blocked until released"),
+                _ = started.notified() => {}
+            }
+        }
+
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(mock.aborted.load(Ordering::SeqCst), 0);
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), mock.abort_notify.notified())
+            .await
+            .expect("drop cleanup should abort upload_id returned by delayed create");
+        assert_eq!(mock.aborted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_multipart_session_cancel_during_complete_waits_and_respects_outcome() {
+        // Case A: delayed Complete fails -> Drop awaits Complete then aborts.
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut mock = MockUploader::new();
+        mock.fail_complete = true;
+        mock.slow_complete = Some((started.clone(), release.clone()));
+        let mock = Arc::new(mock);
+
+        let session = MultipartUploadSession::new(
+            mock.clone(),
+            Arc::new(StorageMetrics::default()),
+            "b/6.parquet".to_string(),
+        );
+        {
+            let finish_fut = session.finish_and_complete(vec![planned_part(1, b"PAR1PAR1")], 8);
+            tokio::pin!(finish_fut);
+            tokio::select! {
+                _ = &mut finish_fut => panic!("complete should stay blocked"),
+                _ = started.notified() => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(mock.aborted.load(Ordering::SeqCst), 0);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), mock.abort_notify.notified())
+            .await
+            .expect("failed delayed complete should trigger abort");
+        assert_eq!(mock.aborted.load(Ordering::SeqCst), 1);
+
+        // Case B: delayed Complete succeeds -> Drop awaits Complete and does NOT abort.
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut mock_ok = MockUploader::new();
+        mock_ok.slow_complete = Some((started.clone(), release.clone()));
+        let mock_ok = Arc::new(mock_ok);
+
+        let session = MultipartUploadSession::new(
+            mock_ok.clone(),
+            Arc::new(StorageMetrics::default()),
+            "b/7.parquet".to_string(),
+        );
+        {
+            let finish_fut = session.finish_and_complete(vec![planned_part(1, b"PAR1PAR1")], 8);
+            tokio::pin!(finish_fut);
+            tokio::select! {
+                _ = &mut finish_fut => panic!("complete should stay blocked"),
+                _ = started.notified() => {}
+            }
+        }
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(mock_ok.aborted.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock_ok.completed_object.lock().as_deref(),
+            Some(&b"PAR1PAR1"[..])
+        );
     }
 }

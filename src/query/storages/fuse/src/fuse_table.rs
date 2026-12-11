@@ -92,10 +92,10 @@ use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::plans::TruncateMode;
 use databend_common_storage::EndpointPolicyScope;
 use databend_common_storage::MultipartUploader;
-use databend_common_storage::S3MultipartClient;
 use databend_common_storage::StorageMetrics;
 use databend_common_storage::StorageMetricsLayer;
 use databend_common_storage::init_operator_with_policy_scope;
+use databend_common_storage::init_s3_multipart_client;
 use databend_common_storage::is_history_log_table;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
@@ -394,8 +394,8 @@ impl FuseTable {
         let Some((cfg, policy_scope)) = &self.s3_multipart_config else {
             return Ok(None);
         };
-        Ok(S3MultipartClient::try_from_config(cfg, *policy_scope)?
-            .map(|client| Arc::new(client) as Arc<dyn MultipartUploader>))
+        Ok(init_s3_multipart_client(cfg, *policy_scope)?
+            .map(|client| client as Arc<dyn MultipartUploader>))
     }
 
     pub fn from_table_meta(

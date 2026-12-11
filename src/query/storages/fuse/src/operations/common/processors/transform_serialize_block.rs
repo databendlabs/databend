@@ -19,7 +19,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
+use databend_common_base::base::GlobalInstance;
 use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::Runtime;
+use databend_common_base::runtime::spawn as runtime_spawn;
 use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
@@ -31,6 +34,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
+use databend_common_metrics::storage::metrics_inc_block_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_write_nums;
 use databend_common_metrics::storage::metrics_inc_recluster_write_block_nums;
@@ -97,6 +101,47 @@ enum State {
     },
 }
 
+/// Chunk size for OpenDAL multipart writes in column-wise upload (8 MiB).
+/// Coalesces small columns on backends like Azblob/OSS/COS while meeting S3's 5 MiB minimum.
+const COLUMN_WISE_WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Wrapper around `opendal::Writer` that aborts an unfinished multipart upload on `Drop`.
+struct AbortOnDropWriter(Option<opendal::Writer>);
+
+impl AbortOnDropWriter {
+    fn new(writer: opendal::Writer) -> Self {
+        Self(Some(writer))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut opendal::Writer> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<opendal::Writer> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDropWriter {
+    fn drop(&mut self) {
+        let Some(mut writer) = self.0.take() else {
+            return;
+        };
+        let abort_fut = async move {
+            if let Err(err) = writer.abort().await {
+                log::warn!("failed to abort abandoned column-wise multipart writer: {err}");
+            }
+        };
+        if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>() {
+            io_rt.spawn(abort_fut);
+        } else if tokio::runtime::Handle::try_current().is_ok() {
+            runtime_spawn(abort_fut);
+        } else {
+            log::warn!("cannot abort abandoned column-wise multipart writer: no runtime");
+        }
+    }
+}
+
 /// In-flight state of a block being encoded and uploaded one column at a time.
 struct PendingColumnWise {
     serialized: BlockSerialization,
@@ -106,7 +151,7 @@ struct PendingColumnWise {
     /// `None` once the footer has been produced.
     parquet: Option<ColumnWiseParquetWriter>,
     schema: TableSchemaRef,
-    writer: Option<opendal::Writer>,
+    writer: Option<AbortOnDropWriter>,
     /// Set together with the footer chunks; its presence marks the final upload.
     metadata: Option<ParquetMetaData>,
     written: u64,
@@ -365,13 +410,15 @@ impl TransformSerializeBlock {
         };
 
         let write_settings = table.get_write_settings();
+        let dal = table.get_operator();
         let column_wise_upload = ctx
             .get_settings()
             .get_enable_fuse_parquet_column_wise_upload()?
-            && matches!(write_settings.storage_format, FuseStorageFormat::Parquet);
+            && matches!(write_settings.storage_format, FuseStorageFormat::Parquet)
+            && dal.info().full_capability().write_can_multi;
         let block_builder = BlockBuilder {
             ctx,
-            operator: table.get_operator(),
+            operator: dal.clone(),
             meta_locations: table.meta_location_generator().clone(),
             source_schema,
             write_settings,
@@ -392,7 +439,7 @@ impl TransformSerializeBlock {
             output,
             output_data: None,
             block_builder,
-            dal: table.get_operator(),
+            dal,
             table_id: if with_tid { Some(table.get_id()) } else { None },
             kind,
             partial_update: None,
@@ -445,6 +492,13 @@ impl Processor for TransformSerializeBlock {
     }
 
     fn event(&mut self) -> Result<Event> {
+        if self.output.is_finished() {
+            // Clear any in-progress column-wise upload promptly so its multipart writer aborts.
+            self.state = State::Consume;
+            self.input.finish();
+            return Ok(Event::Finished);
+        }
+
         if matches!(
             self.state,
             State::NeedSerialize { .. } | State::EncodeColumn(_)
@@ -457,10 +511,6 @@ impl Processor for TransformSerializeBlock {
             State::Serialized { .. } | State::UploadColumn { .. }
         ) {
             return Ok(Event::Async);
-        }
-
-        if self.output.is_finished() {
-            return Ok(Event::Finished);
         }
 
         if !self.output.can_push() {
@@ -692,7 +742,7 @@ impl Processor for TransformSerializeBlock {
                 chunks,
             } => {
                 if let Err(e) = Self::upload_chunks(&self.dal, &mut pending, chunks).await {
-                    if let Some(writer) = pending.writer.as_mut() {
+                    if let Some(mut writer) = pending.writer.as_mut().and_then(|w| w.take()) {
                         let _ = writer.abort().await;
                     }
                     return Err(e);
@@ -707,16 +757,21 @@ impl Processor for TransformSerializeBlock {
                     group,
                     index,
                     schema,
+                    writer,
                     metadata,
                     written,
                     start,
                     ..
                 } = *pending;
+                // Explicitly drop the closed writer before awaiting sidecar/group writes so
+                // any held storage IO concurrency permit is released first.
+                drop(writer);
+
                 serialized.block_meta.col_metas =
                     column_parquet_metas(&metadata.unwrap(), &schema)?;
                 serialized.block_meta.file_size = written;
                 metrics_inc_block_write_nums(1);
-                metrics_inc_block_write_nums(written);
+                metrics_inc_block_write_bytes(written);
                 metrics_inc_block_write_milliseconds(start.elapsed().as_millis() as u64);
 
                 let merge_hll = std::mem::take(&mut self.pending_merge_hll);
@@ -725,7 +780,7 @@ impl Processor for TransformSerializeBlock {
                 let extended_block_meta = match group {
                     Some(group) => {
                         let (mut whole_block, group) = futures::try_join!(
-                            BlockWriter::write_down_except_data(&self.dal, serialized),
+                            BlockWriter::write_down(&self.dal, serialized),
                             BlockWriter::write_down(&self.dal, group),
                         )?;
                         whole_block.block_meta = whole_block
@@ -733,7 +788,7 @@ impl Processor for TransformSerializeBlock {
                             .into_dual_write(rewritten_column_group(group).group)?;
                         whole_block
                     }
-                    None => BlockWriter::write_down_except_data(&self.dal, serialized).await?,
+                    None => BlockWriter::write_down(&self.dal, serialized).await?,
                 };
                 self.on_block_written(
                     extended_block_meta,
@@ -769,19 +824,33 @@ impl TransformSerializeBlock {
     }
 
     /// Push one column's (or the footer's) bytes into the multipart writer; close it after the
-    /// footer. Opendal coalesces small writes up to the backend's minimum part size.
+    /// footer. Uses a fixed 8 MiB chunk size so small columns are coalesced even on backends
+    /// (Azblob/OSS/COS) that lack a 5 MiB minimum part size.
     async fn upload_chunks(
         dal: &Operator,
         pending: &mut PendingColumnWise,
         chunks: Vec<Bytes>,
     ) -> Result<()> {
         if pending.writer.is_none() {
-            pending.writer = Some(
-                dal.writer(&pending.serialized.block_meta.location.0)
-                    .await?,
-            );
+            let cap = dal.info().full_capability();
+            let mut chunk_size = COLUMN_WISE_WRITE_CHUNK_SIZE;
+            if let Some(min_size) = cap.write_multi_min_size {
+                chunk_size = chunk_size.max(min_size);
+            }
+            if let Some(max_size) = cap.write_multi_max_size {
+                chunk_size = chunk_size.min(max_size);
+            }
+            let writer = dal
+                .writer_with(&pending.serialized.block_meta.location.0)
+                .chunk(chunk_size)
+                .await?;
+            pending.writer = Some(AbortOnDropWriter::new(writer));
         }
-        let writer = pending.writer.as_mut().unwrap();
+        let writer = pending
+            .writer
+            .as_mut()
+            .and_then(|w| w.as_mut())
+            .ok_or_else(|| ErrorCode::Internal("column-wise multipart writer already closed"))?;
         let size: usize = chunks.iter().map(|c| c.len()).sum();
         if size > 0 {
             writer.write(chunks).await?;
@@ -789,6 +858,9 @@ impl TransformSerializeBlock {
         }
         if pending.metadata.is_some() {
             writer.close().await?;
+            // Take and drop the closed writer immediately so Drop does not spawn abort
+            // and any IO permit is freed before sidecar writes begin.
+            let _ = pending.writer.as_mut().and_then(|w| w.take());
         }
         Ok(())
     }
@@ -858,14 +930,13 @@ impl TransformSerializeBlock {
                 // appending new data block
                 if matches!(self.kind, MutationKind::Insert) {
                     if self.table_id.is_none() {
-                        self.block_builder
-                            .ctx
-                            .mutation_state()
-                            .add_mutation_status(MutationStatus {
+                        self.block_builder.ctx.mutation_state().add_mutation_status(
+                            MutationStatus {
                                 insert_rows: extended_block_meta.block_meta.row_count,
                                 update_rows: 0,
                                 deleted_rows: 0,
-                            });
+                            },
+                        );
                     }
                 }
 

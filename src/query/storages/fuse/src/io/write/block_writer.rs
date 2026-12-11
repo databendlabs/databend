@@ -43,6 +43,7 @@ use databend_common_metrics::storage::metrics_inc_block_vector_index_write_nums;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_nums;
+use databend_common_metrics::storage::metrics_inc_block_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_write_nums;
 use databend_storages_common_blocks::ColumnWiseParquetWriter;
@@ -134,8 +135,9 @@ pub async fn write_data(
 
 #[derive(Debug)]
 pub struct BlockSerialization {
-    pub block_raw_data: Buffer,
-    pub data_written: bool,
+    /// `Some(buf)` when the block data file still needs to be written; `None` when the
+    /// block data file has already been uploaded (e.g. via column-wise or streaming multipart).
+    pub block_raw_data: Option<Buffer>,
     pub block_meta: BlockMeta,
     pub block_indexes: PendingBlockIndexOutput,
     pub virtual_column_state: Option<VirtualColumnState>,
@@ -184,7 +186,7 @@ impl BlockBuilder {
         )?;
         serialized.block_meta.file_size = buffer.len() as u64;
         serialized.block_meta.col_metas = col_metas;
-        serialized.block_raw_data = buffer;
+        serialized.block_raw_data = Some(buffer);
         Ok(serialized)
     }
 
@@ -397,8 +399,7 @@ impl BlockBuilder {
             })
             .transpose()?;
         let serialized = BlockSerialization {
-            block_raw_data: Buffer::new(),
-            data_written: false,
+            block_raw_data: None,
             block_meta,
             block_indexes,
             virtual_column_state,
@@ -443,8 +444,9 @@ impl BlockWriter {
         dal: &Operator,
         mut serialized: BlockSerialization,
     ) -> Result<ExtendedBlockMeta> {
-        let raw = std::mem::take(&mut serialized.block_raw_data);
-        Self::write_down_data_block(dal, raw, &serialized.block_meta.location.0).await?;
+        if let Some(raw) = serialized.block_raw_data.take() {
+            Self::write_down_data_block(dal, raw, &serialized.block_meta.location.0).await?;
+        }
         Self::write_down_except_data(dal, serialized).await
     }
 
@@ -482,8 +484,14 @@ impl BlockWriter {
             serialized.path_statistics,
         );
 
+        let write_data_fut = async {
+            if let Some(raw) = serialized.block_raw_data {
+                Self::write_down_data_block(dal, raw, &block_location).await?;
+            }
+            Ok::<_, ErrorCode>(())
+        };
         tokio::try_join!(
-            Self::write_down_data_block(dal, serialized.block_raw_data, &block_location),
+            write_data_fut,
             Self::write_down_block_indexes(dal, serialized.block_indexes),
             Self::write_down_virtual_column_state(dal, serialized.virtual_column_state),
         )?;
@@ -526,7 +534,7 @@ impl BlockWriter {
         write_data(raw_block_data, dal, block_location).await?;
 
         metrics_inc_block_write_nums(1);
-        metrics_inc_block_write_nums(size as u64);
+        metrics_inc_block_write_bytes(size as u64);
         metrics_inc_block_write_milliseconds(start.elapsed().as_millis() as u64);
 
         Ok(())

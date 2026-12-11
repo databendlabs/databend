@@ -458,8 +458,21 @@ struct CandidateColumn {
     part_size: usize,
     /// Whether this candidate has scheduled at least one early-uploaded part.
     has_uploaded: bool,
+    /// Whether `head_part` (`s_i`) was used to release a previous head reserve.
+    head_released: bool,
     /// First `min_part_size` bytes held back while this is the earliest uploading column in file order.
     head_reserve: Option<Vec<Bytes>>,
+}
+
+impl CandidateColumn {
+    /// Lowest part number already emitted for this uploading candidate.
+    fn first_uploaded_part(&self) -> u16 {
+        if self.head_released {
+            self.head_part
+        } else {
+            self.head_part + 1
+        }
+    }
 }
 
 /// Pure, IO-free S3 non-contiguous part-number planner for [`StreamingParquetWriter`].
@@ -607,6 +620,7 @@ impl ColumnMultipartPlanner {
                 gap_part,
                 part_size,
                 has_uploaded: false,
+                head_released: false,
                 head_reserve: None,
             });
         }
@@ -706,6 +720,7 @@ impl ColumnMultipartPlanner {
                         };
                         if let Some((head_part, chunks)) = released {
                             let part_number = self.alloc_part_number(head_part)?;
+                            self.candidates.as_mut().unwrap()[later_idx].head_released = true;
                             self.early_uploaded_bytes += min_part as u64;
                             planned.push(PlannedPart {
                                 part_number,
@@ -784,12 +799,10 @@ impl ColumnMultipartPlanner {
             ));
         }
 
-        let min_part = self.config.min_part_size;
-        let max_part = self.config.max_part_size;
         let mut final_parts = Vec::with_capacity(uploaded.len() + 1);
         let mut final_bytes: u64 = 0;
 
-        // Part 1: PAR1 + leaves before uploaded[0] + uploaded[0]'s dict page + uploaded[0]'s head reserve.
+        // Leading run: PAR1 + leaves before uploaded[0] + uploaded[0]'s dict page + uploaded[0]'s head reserve.
         {
             let first_leaf = uploaded[0].leaf_idx;
             let head_reserve = uploaded[0].head_reserve.take().ok_or_else(|| {
@@ -815,26 +828,9 @@ impl ColumnMultipartPlanner {
             size += head_len;
             chunks.extend(head_reserve);
 
-            if size < min_part {
-                return Err(ErrorCode::Internal(format!(
-                    "multipart leading part 1 is {} bytes, below minimum {}",
-                    size, min_part
-                )));
-            }
-            if size > max_part {
-                return Err(ErrorCode::Internal(format!(
-                    "multipart leading part 1 is {} bytes, exceeding maximum {}",
-                    size, max_part
-                )));
-            }
-
-            let part_number = self.alloc_part_number(1)?;
-            final_bytes += size as u64;
-            final_parts.push(PlannedPart {
-                part_number,
-                chunks,
-                size,
-            });
+            let range_end = uploaded[0].first_uploaded_part() - 1;
+            final_bytes +=
+                self.emit_run_parts(chunks, size, 1, range_end, 1, false, &mut final_parts)?;
         }
 
         // Gap runs after each uploading candidate; the last gap run includes the footer.
@@ -872,32 +868,27 @@ impl ColumnMultipartPlanner {
                 size += next_leaf.dict_len;
                 chunks.extend(std::mem::take(&mut next_leaf.dict_bytes));
                 next_leaf.dict_len = 0;
-
-                if size < min_part {
-                    return Err(ErrorCode::Internal(format!(
-                        "multipart gap part {} is {} bytes, below minimum {}",
-                        uploaded[k].gap_part, size, min_part
-                    )));
-                }
             } else {
                 size += footer_bytes.len();
                 chunks.push(footer_bytes.clone());
             }
 
-            if size > max_part {
-                return Err(ErrorCode::Internal(format!(
-                    "multipart gap part {} is {} bytes, exceeding maximum {}",
-                    uploaded[k].gap_part, size, max_part
-                )));
-            }
-
-            let part_number = self.alloc_part_number(uploaded[k].gap_part)?;
-            final_bytes += size as u64;
-            final_parts.push(PlannedPart {
-                part_number,
+            let range_start = uploaded[k].next_part;
+            let range_end = if is_last {
+                self.config.max_part_number
+            } else {
+                uploaded[k + 1].first_uploaded_part() - 1
+            };
+            let preferred_single = uploaded[k].gap_part;
+            final_bytes += self.emit_run_parts(
                 chunks,
                 size,
-            });
+                range_start,
+                range_end,
+                preferred_single,
+                is_last,
+                &mut final_parts,
+            )?;
         }
 
         if leaves.iter().any(Option::is_some) {
@@ -916,6 +907,110 @@ impl ColumnMultipartPlanner {
         }
 
         Ok((final_parts, metadata, total_file_size))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_run_parts(
+        &mut self,
+        chunks: Vec<Bytes>,
+        total_size: usize,
+        range_start: u16,
+        range_end_inclusive: u16,
+        preferred_single_part: u16,
+        is_last_run: bool,
+        out: &mut Vec<PlannedPart>,
+    ) -> Result<u64> {
+        let min_part = self.config.min_part_size;
+        let max_part = self.config.max_part_size;
+
+        if !is_last_run && total_size < min_part {
+            return Err(ErrorCode::Internal(format!(
+                "multipart non-final run at part {} is {} bytes, below minimum {}",
+                preferred_single_part, total_size, min_part
+            )));
+        }
+
+        if total_size <= max_part {
+            let part_number = self.alloc_part_number(preferred_single_part)?;
+            out.push(PlannedPart {
+                part_number,
+                chunks,
+                size: total_size,
+            });
+            return Ok(total_size as u64);
+        }
+
+        // Run exceeds `max_part`: split across the free contiguous part numbers in
+        // `range_start..=range_end_inclusive` while keeping every non-final sub-part >= min_part.
+        let mut cut_sizes = Vec::new();
+        let mut remaining = total_size;
+        while remaining > max_part {
+            let cut = if !is_last_run && remaining - max_part < min_part {
+                let candidate = remaining.saturating_sub(min_part);
+                if candidate < min_part || candidate > max_part {
+                    return Err(ErrorCode::Internal(format!(
+                        "cannot split multipart run of {} bytes within [{}, {}]",
+                        total_size, min_part, max_part
+                    )));
+                }
+                candidate
+            } else {
+                max_part
+            };
+            cut_sizes.push(cut);
+            remaining -= cut;
+        }
+        if !is_last_run && remaining < min_part {
+            return Err(ErrorCode::Internal(format!(
+                "split multipart tail {} bytes is below minimum {}",
+                remaining, min_part
+            )));
+        }
+        cut_sizes.push(remaining);
+
+        let available = (range_end_inclusive.saturating_sub(range_start) as usize) + 1;
+        if range_start > range_end_inclusive || cut_sizes.len() > available {
+            return Err(ErrorCode::Internal(format!(
+                "multipart run of {} bytes needs {} parts, but only {} free part numbers ({}..={}) remain",
+                total_size,
+                cut_sizes.len(),
+                if range_start > range_end_inclusive {
+                    0
+                } else {
+                    available
+                },
+                range_start,
+                range_end_inclusive
+            )));
+        }
+
+        let mut queue: VecDeque<Bytes> = chunks.into();
+        for (i, cut_len) in cut_sizes.into_iter().enumerate() {
+            let part_number = self.alloc_part_number(range_start + i as u16)?;
+            let mut part_chunks = Vec::new();
+            let mut need = cut_len;
+            while need > 0 {
+                let front = queue
+                    .front_mut()
+                    .ok_or_else(|| ErrorCode::Internal("run chunk queue underflow"))?;
+                if front.len() <= need {
+                    let c = queue.pop_front().unwrap();
+                    need -= c.len();
+                    if !c.is_empty() {
+                        part_chunks.push(c);
+                    }
+                } else {
+                    part_chunks.push(front.split_to(need));
+                    need = 0;
+                }
+            }
+            out.push(PlannedPart {
+                part_number,
+                chunks: part_chunks,
+                size: cut_len,
+            });
+        }
+        Ok(total_size as u64)
     }
 }
 
@@ -1227,8 +1322,9 @@ mod tests {
     #[test]
     fn test_later_column_uploads_first_then_earlier_releases_head_reserve() {
         // Column 0 grows slowly at first and fast later; column 1 grows fast immediately.
-        // Column 1 takes a head reserve first, then when column 0 crosses the trigger, column 1's
-        // head reserve must be released as `s_1` while column 0 takes the sole head reserve.
+        // Both columns are eligible candidates at init: col_late crosses 3 * min_part first and
+        // holds the sole head reserve, then col_early crosses 3 * min_part later and MUST release
+        // col_late's exact reserved head part number (`s_1`) in that same planning step.
         let schema = TableSchema::new(vec![
             TableField::new("col_early", TableDataType::String),
             TableField::new("col_late", TableDataType::String),
@@ -1236,9 +1332,11 @@ mod tests {
         let arrow_schema = Arc::new(Schema::from(&schema));
 
         let mut blocks = Vec::new();
-        for b in 0..10usize {
-            let len_a = if b < 4 { 4 } else { 400 };
-            let len_b = if b < 4 { 400 } else { 4 };
+        for b in 0..8usize {
+            // In batches 0..2, col_early stays at ~5 KiB/batch (eligible via est_scale=4 >= 8 KiB)
+            // while col_late reaches >15 KiB first; in batches 2..8 col_early grows rapidly.
+            let len_a = if b < 2 { 40 } else { 400 };
+            let len_b = if b < 2 { 240 } else { 40 };
             let mut a = Vec::with_capacity(64);
             let mut bv = Vec::with_capacity(64);
             for r in 0..64usize {
@@ -1267,10 +1365,111 @@ mod tests {
             max_part_number: 10_000,
             max_candidates: 100,
         };
+
+        let mut writer = StreamingParquetWriter::new(arrow_schema.clone(), props.clone());
+        let mut planner = ColumnMultipartPlanner::new(cfg);
+        let mut s3 = FakeS3Multipart::new(cfg);
+        let mut late_head_part = None;
+        let mut saw_late_head_release = false;
+
+        for block in &blocks {
+            writer.write_block(block.clone()).unwrap();
+            let parts = planner.plan_early_parts(&mut writer, 4.0).unwrap();
+            if late_head_part.is_none()
+                && let Some(cands) = planner.candidates.as_ref()
+            {
+                assert_eq!(cands.len(), 2, "both columns must be candidates at init");
+                assert!(cands[1].has_uploaded, "col_late must upload first");
+                assert!(
+                    !cands[0].has_uploaded,
+                    "col_early must not have uploaded yet"
+                );
+                assert!(cands[1].head_reserve.is_some());
+                late_head_part = Some(cands[1].head_part);
+            } else if let Some(expected_head_part) = late_head_part
+                && parts.iter().any(|p| p.part_number == expected_head_part)
+            {
+                saw_late_head_release = true;
+                assert!(
+                    planner.candidates.as_ref().unwrap()[0]
+                        .head_reserve
+                        .is_some()
+                );
+                assert!(
+                    planner.candidates.as_ref().unwrap()[1]
+                        .head_reserve
+                        .is_none()
+                );
+            }
+            for part in parts {
+                s3.upload_part(part);
+            }
+        }
+        assert!(
+            saw_late_head_release,
+            "col_late's reserved head part number must be explicitly released when col_early starts"
+        );
+        let finished = writer.finish().unwrap();
+        let (final_parts, _, _) = planner.finish_parts(finished).unwrap();
+        for part in final_parts {
+            s3.upload_part(part);
+        }
+        assert_eq!(s3.complete(), expected);
+    }
+
+    #[test]
+    fn test_oversized_gap_run_splits_across_free_part_numbers() {
+        // Reduced max_part_size forces a late-growing non-candidate column inside a gap run
+        // to split across multiple free part numbers instead of failing on max_part_size.
+        let schema = TableSchema::new(vec![
+            TableField::new("col_big1", TableDataType::String),
+            TableField::new("col_late_non_cand", TableDataType::String),
+            TableField::new("col_big2", TableDataType::String),
+        ]);
+        let arrow_schema = Arc::new(Schema::from(&schema));
+
+        let mut blocks = Vec::new();
+        for b in 0..8usize {
+            let len_big = 260;
+            // Non-candidate starts at 4 bytes (below 2*min_part at trigger), then grows huge later.
+            let len_mid = if b < 2 { 4 } else { 420 };
+            let mut c0 = Vec::with_capacity(64);
+            let mut c1 = Vec::with_capacity(64);
+            let mut c2 = Vec::with_capacity(64);
+            for r in 0..64usize {
+                let s = (b * 64 + r) as u8;
+                c0.push(String::from_utf8(vec![b'a' + (s % 26); len_big]).unwrap());
+                c1.push(String::from_utf8(vec![b'm' + (s % 13); len_mid]).unwrap());
+                c2.push(String::from_utf8(vec![b'A' + (s % 26); len_big]).unwrap());
+            }
+            blocks.push(DataBlock::new_from_columns(vec![
+                StringType::from_data(c0),
+                StringType::from_data(c1),
+                StringType::from_data(c2),
+            ]));
+        }
+
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .set_dictionary_enabled(false)
+                .set_data_page_size_limit(1024)
+                .set_max_row_group_row_count(Some(usize::MAX))
+                .build(),
+        );
+        let expected = write_reference_bytes(arrow_schema.clone(), props.clone(), &blocks);
+
+        // max_part_size = 20 KiB, while col_late_non_cand grows to ~160 KiB (> 8 * max_part_size).
+        let cfg = ColumnMultipartConfig {
+            min_part_size: 4096,
+            max_part_size: 20 * 1024,
+            max_part_number: 1000,
+            max_candidates: 10,
+        };
         let (actual, used_mpu, num_parts) =
-            run_streaming_with_fake_s3(arrow_schema, props, &blocks, cfg, 5.0);
+            run_streaming_with_fake_s3(arrow_schema, props, &blocks, cfg, 1.0);
         assert!(used_mpu);
-        assert!(num_parts >= 6);
+        assert!(num_parts > 10);
         assert_eq!(actual, expected);
     }
 

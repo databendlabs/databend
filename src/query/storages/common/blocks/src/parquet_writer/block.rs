@@ -1012,4 +1012,30 @@ mod tests {
         assert_eq!(got.num_rows(), n as usize);
         assert_blocks_eq(&block, &got);
     }
+
+    #[test]
+    fn test_column_wise_parquet_writer_matches_block_writer() {
+        let schema = sample_schema();
+        let arrow_schema = Arc::new(Schema::from(&schema));
+        let block = sample_block();
+        let props = props(&schema);
+
+        let mut block_writer = BlockParquetWriter::new(arrow_schema.clone(), props.clone());
+        block_writer.write_block(block.clone()).unwrap();
+        let expected = block_writer.finish().unwrap().payload.concat();
+
+        let mut cw = ColumnWiseParquetWriter::new(arrow_schema, props, block).unwrap();
+        let mut actual = Vec::new();
+        while let Some(chunks) = cw.write_next_column().unwrap() {
+            for chunk in chunks {
+                actual.extend_from_slice(&chunk);
+            }
+        }
+        let (footer_chunks, _) = cw.finish().unwrap();
+        for chunk in footer_chunks {
+            actual.extend_from_slice(&chunk);
+        }
+
+        assert_eq!(actual, expected);
+    }
 }

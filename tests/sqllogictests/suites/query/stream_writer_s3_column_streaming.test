@@ -182,5 +182,52 @@ DROP TABLE t_stream_s3_skewed;
 statement ok
 DROP TABLE t_stream_s3_multi_col;
 
+# Case 4: Batch column-wise upload path (enable_block_stream_write = 0) with bloom index
+# sidecar write and UPDATE rewrite.
+statement ok
+SET enable_block_stream_write = 0;
+
+statement ok
+SET enable_fuse_parquet_column_wise_upload = 1;
+
+statement ok
+DROP TABLE IF EXISTS t_column_wise_batch;
+
+statement ok
+CREATE TABLE t_column_wise_batch (
+    id BIGINT,
+    tag VARCHAR,
+    payload VARCHAR
+) ENGINE = FUSE
+  BLOOM_INDEX_COLUMNS = 'tag';
+
+statement ok
+INSERT INTO t_column_wise_batch
+SELECT number, concat('tag_', (number % 10)::string), concat('p_', repeat('z', 256))
+FROM numbers(500);
+
+statement ok
+UPDATE t_column_wise_batch SET tag = 'tag_updated' WHERE id < 5;
+
+query II
+SELECT count(*), count_if(tag = 'tag_updated') FROM t_column_wise_batch;
+----
+500 5
+
+query IT
+SELECT id, tag FROM t_column_wise_batch WHERE tag = 'tag_updated' ORDER BY id;
+----
+0 tag_updated
+1 tag_updated
+2 tag_updated
+3 tag_updated
+4 tag_updated
+
+statement ok
+DROP TABLE t_column_wise_batch;
+
+statement ok
+SET enable_block_stream_write = 1;
+
 statement ok
 SET enable_fuse_stream_writer_s3_column_streaming = 0;

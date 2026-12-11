@@ -326,11 +326,7 @@ impl AsyncAccumulatingTransform for TransformBlockWriter {
 
         if let Some(ptr) = data.get_owned_meta() {
             if let Some(serialized) = BlockSerialization::downcast_from(ptr) {
-                let extended_block_meta = if serialized.data_written {
-                    BlockWriter::write_down_except_data(&self.dal, serialized).await?
-                } else {
-                    BlockWriter::write_down(&self.dal, serialized).await?
-                };
+                let extended_block_meta = BlockWriter::write_down(&self.dal, serialized).await?;
 
                 let bytes = if let Some(draft_virtual_block_meta) =
                     &extended_block_meta.draft_virtual_block_meta

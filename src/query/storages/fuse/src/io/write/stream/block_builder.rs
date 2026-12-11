@@ -36,6 +36,7 @@ use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storage::MultipartUploader;
+use databend_common_storage::StorageMetrics;
 use databend_storages_common_blocks::BlockParquetWriter;
 use databend_storages_common_blocks::ColumnMultipartConfig;
 use databend_storages_common_blocks::ColumnMultipartPlanner;
@@ -430,21 +431,19 @@ impl StreamBlockBuilder {
                 .planner
                 .plan_early_parts(&mut writer.inner, est_scale)?;
             if !parts.is_empty() {
-                if writer.session.is_none() {
-                    let (block_location, _) = self
-                        .block_location
-                        .get_or_insert_with(|| {
-                            self.properties
-                                .meta_locations
-                                .gen_block_location(self.properties.table_meta_timestamps)
-                        })
-                        .clone();
-                    writer.session = Some(MultipartUploadSession::new(
-                        writer.uploader.clone(),
-                        block_location.0,
-                    ));
-                }
                 writer.pending_parts.extend(parts);
+            }
+        }
+        if self.has_pending_uploads() {
+            let (block_location, _) = self.get_or_gen_block_location();
+            if let InitializedStreaming(writer) = &mut self.block_writer
+                && writer.session.is_none()
+            {
+                writer.session = Some(MultipartUploadSession::new(
+                    writer.uploader.clone(),
+                    self.properties.data_metrics.clone(),
+                    block_location.0,
+                ));
             }
         }
         Ok(())
@@ -460,10 +459,7 @@ impl StreamBlockBuilder {
     pub fn has_active_multipart(&self) -> bool {
         matches!(
             &self.block_writer,
-            InitializedStreaming(writer)
-                if writer.planner.has_uploaded()
-                    || !writer.pending_parts.is_empty()
-                    || writer.session.is_some()
+            InitializedStreaming(writer) if writer.session.is_some()
         )
     }
 
@@ -637,8 +633,7 @@ impl StreamBlockBuilder {
         write_settings: &WriteSettings,
         artifacts: FinalizedNonDataArtifacts,
         col_metas: HashMap<ColumnId, ColumnMeta>,
-        block_raw_data: Buffer,
-        data_written: bool,
+        block_raw_data: Option<Buffer>,
         file_size: u64,
     ) -> BlockSerialization {
         let FinalizedNonDataArtifacts {
@@ -725,7 +720,6 @@ impl StreamBlockBuilder {
         };
         BlockSerialization {
             block_raw_data,
-            data_written,
             block_meta,
             block_indexes,
             virtual_column_state,
@@ -746,8 +740,7 @@ impl StreamBlockBuilder {
             &properties.write_settings,
             artifacts,
             col_metas,
-            block_raw_data,
-            false,
+            Some(block_raw_data),
             file_size,
         ))
     }
@@ -755,17 +748,19 @@ impl StreamBlockBuilder {
     pub(crate) fn finish_multipart_prepare(self) -> Result<PendingMultipartFinish> {
         let (block_writer, artifacts, row_count, block_size, properties) =
             self.finalize_non_data_artifacts()?;
-        let InitializedStreaming(mut writer) = block_writer else {
+        let InitializedStreaming(writer) = block_writer else {
             return Err(ErrorCode::Internal(
                 "finish_multipart_prepare called on non-streaming block writer",
             ));
         };
+        if !writer.pending_parts.is_empty() {
+            return Err(ErrorCode::Internal(
+                "finish_multipart_prepare called with undrained pending multipart parts",
+            ));
+        }
         let finished = writer.inner.finish()?;
         let (final_parts, parquet_meta, file_size) = writer.planner.finish_parts(finished)?;
         let col_metas = column_parquet_metas(&parquet_meta, &properties.source_schema)?;
-
-        let mut all_final_parts = std::mem::take(&mut writer.pending_parts);
-        all_final_parts.extend(final_parts);
 
         let session = writer.session.ok_or_else(|| {
             ErrorCode::Internal("finish_multipart_prepare called without active upload session")
@@ -776,13 +771,12 @@ impl StreamBlockBuilder {
             &properties.write_settings,
             artifacts,
             col_metas,
-            Buffer::new(),
-            true,
+            None,
             file_size,
         );
         Ok(PendingMultipartFinish {
             session,
-            final_parts: all_final_parts,
+            final_parts,
             serialized,
         })
     }
@@ -806,6 +800,7 @@ struct FinalizedNonDataArtifacts {
 pub struct StreamBlockProperties {
     pub(crate) ctx: Arc<dyn TableContext>,
     pub(crate) operator: Operator,
+    pub(crate) data_metrics: Arc<StorageMetrics>,
     pub(crate) s3_multipart_uploader: Option<Arc<dyn MultipartUploader>>,
     pub(crate) write_settings: WriteSettings,
     pub(crate) block_thresholds: BlockThresholds,
@@ -921,6 +916,7 @@ impl StreamBlockProperties {
         Ok(Arc::new(StreamBlockProperties {
             ctx,
             operator: table.get_operator(),
+            data_metrics: table.data_metrics.clone(),
             s3_multipart_uploader,
             meta_locations: table.meta_location_generator().clone(),
             block_thresholds: table.get_block_thresholds(),
