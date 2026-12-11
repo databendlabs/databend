@@ -1147,5 +1147,112 @@ select id, data['rare_tail']::int from t_unsampled_tail_path where data['rare_ta
 statement ok
 drop table t_unsampled_tail_path
 
+# A full refresh plans legacy segments several at a time (max_threads = 2 gives
+# a planning window of 2); LIMIT plans them one at a time. Either way each
+# segment gets its own layout and LIMIT stays segment-granular in snapshot order.
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+set max_threads = 2
+
+statement ok
+create or replace table t_parallel_plan(id int, data variant) storage_format = 'parquet' enable_virtual_column = false
+
+statement ok
+insert into t_parallel_plan values (0, '{"common": 0, "p0": 0}')
+
+statement ok
+insert into t_parallel_plan values (1, '{"common": 1, "p1": 10}')
+
+statement ok
+insert into t_parallel_plan values (2, '{"common": 2, "p2": 20}')
+
+statement ok
+insert into t_parallel_plan values (3, '{"common": 3, "p3": 30}')
+
+statement ok
+insert into t_parallel_plan values (4, '{"common": 4, "p4": 40}')
+
+statement ok
+insert into t_parallel_plan values (5, '{"common": 5, "p5": 50}')
+
+statement ok
+insert into t_parallel_plan values (6, '{"common": 6, "p6": 60}')
+
+statement ok
+insert into t_parallel_plan values (7, '{"common": 7, "p7": 70}')
+
+statement ok
+insert into t_parallel_plan values (8, '{"common": 8, "p8": 80}')
+
+statement ok
+insert into t_parallel_plan values (9, '{"common": 9, "p9": 90}')
+
+statement ok
+insert into t_parallel_plan values (10, '{"common": 10, "p10": 100}')
+
+statement ok
+insert into t_parallel_plan values (11, '{"common": 11, "p11": 110}')
+
+query I
+select count() from fuse_segment('test_virtual_column', 't_parallel_plan')
+----
+12
+
+statement ok
+alter table t_parallel_plan set options(enable_virtual_column = true)
+
+query I
+refresh virtual column for t_parallel_plan limit 9
+----
+9
+
+query I
+select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_parallel_plan') where virtual_column_metas is not null
+----
+9
+
+query I
+refresh virtual column for t_parallel_plan
+----
+3
+
+query I
+refresh virtual column for t_parallel_plan
+----
+0
+
+query I
+select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_parallel_plan') where virtual_column_metas is not null
+----
+12
+
+# Every block materializes the shared path and the private path of its own row,
+# so a segment given another segment's layout fails this.
+query I
+select count() from (select id, _block_name as block_name from t_parallel_plan) t join fuse_virtual_column_block_meta('test_virtual_column', 't_parallel_plan') m on m.block_location like concat('%', t.block_name) where m.virtual_column_metas::string like '%"path":"data.common"%' and m.virtual_column_metas::string like concat('%"path":"data.p', t.id::string, '"%')
+----
+12
+
+query III
+select id, data['common']::int, data['p7']::int from t_parallel_plan where data['p7']::int = 70
+----
+7 7 70
+
+query II
+select id, data['p11']::int from t_parallel_plan where data['common']::int = 11
+----
+11 110
+
+statement ok
+drop table t_parallel_plan
+
+statement ok
+unset max_threads
+
+statement ok
+unset enable_compact_after_write
+
 statement ok
 DROP DATABASE test_virtual_column
