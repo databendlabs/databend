@@ -692,15 +692,13 @@ impl Processor for TransformSerializeBlock {
                         )
                     } else if let Some(index) = index {
                         // we are replacing the block represented by the `index`
-                        Self::mutation_logs(
-                            MutationLogEntry::ReplacedBlock {
-                                index,
-                                block_meta: Arc::new(extended_block_meta),
-                                ttl_filtered,
-                            },
-                            logical_updated_rows,
-                            logical_deleted_rows,
-                        )
+                        let block_meta = Arc::new(extended_block_meta);
+                        let entry = if ttl_filtered {
+                            MutationLogEntry::ReplacedFilteredBlock { index, block_meta }
+                        } else {
+                            MutationLogEntry::ReplacedBlock { index, block_meta }
+                        };
+                        Self::mutation_logs(entry, logical_updated_rows, logical_deleted_rows)
                     } else {
                         // appending new data block
                         if matches!(self.kind, MutationKind::Insert) {

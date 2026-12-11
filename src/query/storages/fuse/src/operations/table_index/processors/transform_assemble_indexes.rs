@@ -128,7 +128,6 @@ impl AsyncTransform for AssembleIndexes {
                     column_hlls: plan.hlls.clone().map(BlockHLLState::Serialized),
                     column_top_n: plan.top_n.clone(),
                 }),
-                ttl_filtered: false,
             }],
             ..Default::default()
         }
