@@ -32,8 +32,8 @@ SELECT a + 1 AS k, sum(k) FROM (VALUES (1), (1), (2)) t(a) WHERE k > 0 GROUP BY 
 2 4
 3 3
 
-# Unlike under grouping sets, a key may refer to an alias, which stands for
-# the expression of its item.
+# A key may refer to an alias, which stands for the expression of its item,
+# as under grouping sets.
 query III rowsort
 SELECT a + 1 AS x, x * 2 AS y, count(*) FROM (VALUES (1), (2)) t(a) GROUP BY x, y
 ----

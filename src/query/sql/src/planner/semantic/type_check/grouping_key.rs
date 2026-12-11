@@ -37,11 +37,12 @@
 //! is NULL in the rows of the sets without it. A node that is not
 //! deterministic, such as `rand()`, is a key if written as one.
 //!
-//! An alias stands for the value of its item, which is NULL where the key it
-//! reads is not in the set, so a node over an alias is no key: with
-//! `SELECT a AS k`, `k + 1` is the output of `k` plus one, as in DuckDB and
-//! Spark. An alias that is the column of its name, `a` or `a AS a`, stands for
-//! the column. The arguments of `grouping()` must be keys, see
+//! An alias stands for the expression of its item when nodes are matched to
+//! keys, as in Snowflake, so with `SELECT a AS k`, `k + 1` is the key
+//! `a + 1`, and a key may refer to an alias, see `identity.rs`. Where a node
+//! over an alias is no key, the alias stands for the value of its item. An
+//! alias that is the column of its name, `a` or `a AS a`, stands for the
+//! column. The arguments of `grouping()` must be keys, see
 //! `resolve_grouping`. A column expanded from `*` is the key that is the
 //! column, see `bind_grouped_star_item`.
 //!

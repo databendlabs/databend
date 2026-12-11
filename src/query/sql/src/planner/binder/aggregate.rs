@@ -49,7 +49,6 @@ use crate::binder::GroupingKeyScope;
 use crate::binder::GroupingScopeState;
 use crate::binder::NameResolutionResult;
 use crate::binder::SelectClauseExprs;
-use crate::binder::SelectItemSource;
 use crate::binder::SelectItems;
 use crate::binder::Visibility;
 use crate::binder::project_set::SetReturningAnalyzer;
@@ -1607,15 +1606,9 @@ impl Binder {
                 WrittenKey::Expr(root) => {
                     type_checker.add_grouping_sets_key(arena, *root, key, identities)
                 }
-                WrittenKey::Item(position) => match &select_items_exprs.item(*position).source {
-                    SelectItemSource::Expr { root, .. } => {
-                        type_checker.add_grouping_sets_key(arena, *root, key, identities)
-                    }
-                    SelectItemSource::Star { column, .. } => {
-                        identities.insert_column_key(*column, key);
-                        Ok(())
-                    }
-                },
+                WrittenKey::Item(position) => {
+                    type_checker.add_grouping_sets_item_key(*position, key, identities)
+                }
             };
             if result.is_ok() {
                 result = added;

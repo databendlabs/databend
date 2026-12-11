@@ -39,6 +39,17 @@
 //!
 //! As the tags hold no node of an arena, the parts of a SELECT are those of
 //! the nodes of its subqueries too, whose arenas are others.
+//!
+//! # Aliases
+//!
+//! A SELECT alias that is not the column of its name, see
+//! `is_same_name_column_item`, stands for the expression of its item, whose
+//! names resolve as in the SELECT list, as in Snowflake: with `SELECT a AS k`,
+//! `k + 1` is the key `a + 1`, whether the key is written as `a + 1` or as
+//! `k + 1`. Where a node over an alias is no key, the alias stands for the
+//! value of its item, which is its expression read over the keys. Only the
+//! aliases of the SELECT of the keys are expanded; in a subquery, an alias of
+//! its own is no part of a key of an enclosing SELECT.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -49,6 +60,7 @@ use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Literal;
 use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
 use databend_common_expression::Scalar;
 use databend_common_expression::resolve_type_name;
 use databend_common_expression::types::DataType;
@@ -66,6 +78,7 @@ use super::super::special_function::SpecialFunction;
 use super::context_chain;
 use crate::Symbol;
 use crate::binder::AliasLookup;
+use crate::binder::ExprContext;
 use crate::binder::NameResolutionResult;
 use crate::binder::SelectItemSource;
 use crate::planner::semantic::normalize_identifier;
@@ -93,6 +106,13 @@ enum NodeTag {
         not: bool,
     },
     Special(String),
+}
+
+/// The SELECT items that a name resolves to as an alias that is not the
+/// column of its name.
+struct AliasReference {
+    name: String,
+    positions: SmallVec<[usize; 2]>,
 }
 
 /// The literal paths of an access, as identified.
@@ -137,9 +157,13 @@ impl GroupingKeyIdentities {
         self.keys.entry(part).or_insert(key);
     }
 
+    fn key(&self, part: PartId) -> Option<usize> {
+        self.keys.get(&part).copied()
+    }
+
     /// Add the key at position `key` in the group items that a SELECT item
     /// expanded from `*`, the column `column`, is.
-    pub(crate) fn insert_column_key(&mut self, column: Symbol, key: usize) {
+    fn insert_column_key(&mut self, column: Symbol, key: usize) {
         let part = self.insert((NodeTag::Column(column), smallvec![]));
         self.insert_key(part, key);
     }
@@ -148,7 +172,7 @@ impl GroupingKeyIdentities {
     /// is, as a SELECT item expanded from `*` is.
     pub(crate) fn column_key(&self, column: Symbol) -> Option<usize> {
         let part = self.get(&(NodeTag::Column(column), smallvec![]))?;
-        self.keys.get(&part).copied()
+        self.key(part)
     }
 }
 
@@ -414,71 +438,160 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Add the subtrees of a key to `identities`, and return the part of the
-    /// key, or the first node of it out of the domain.
+    /// The SELECT items that a column reference names as an alias that is
+    /// not the column of its name, see `is_same_name_column_item`.
+    fn alias_reference(&self, arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<AliasReference> {
+        let CoreExpr::ColumnRef { column, .. } = arena.get(id) else {
+            return None;
+        };
+        if self.is_lambda_param_ref(column) {
+            return None;
+        }
+        let (name, positions) = match self.resolve_column_name(column).ok()? {
+            NameResolutionResult::Alias { alias, index, .. } => (alias, smallvec![index]),
+            NameResolutionResult::SelectItems { alias, positions } => (alias, positions.into()),
+            NameResolutionResult::Column(_) | NameResolutionResult::InternalColumn(_) => {
+                return None;
+            }
+        };
+        let same_name_column = positions
+            .iter()
+            .all(|position| self.is_same_name_column_item(*position));
+        (!same_name_column).then_some(AliasReference { name, positions })
+    }
+
+    /// Run `f` with the names that the SELECT item at `position` sees, as it
+    /// is bound in the SELECT list: an input column first, then the alias of
+    /// an item before it.
+    fn with_select_item_names<T>(&mut self, position: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(lookup) = self
+            .select_items
+            .as_ref()
+            .map(|items| items.exprs().select_item_lookup(position))
+        else {
+            return f(self);
+        };
+        let aliases = std::mem::replace(&mut self.aliases, lookup);
+        let expr_context = self
+            .bind_context
+            .replace_expr_context(ExprContext::SelectClause);
+        let lambda_params = std::mem::take(&mut self.lambda_params);
+        let result = f(self);
+        self.lambda_params = lambda_params;
+        self.bind_context.expr_context = expr_context;
+        self.aliases = aliases;
+        result
+    }
+
+    /// Add the subtrees of a key to `identities`, with its aliases expanded,
+    /// and return the part of the key, or the error that rejects its first
+    /// node out of the domain, also through the item of an alias.
     #[recursive::recursive]
     fn insert_grouping_key_parts(
-        &self,
+        &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         identities: &mut GroupingKeyIdentities,
-    ) -> Result<PartId, CoreExprId> {
-        let (tag, children) = self.identity_node(arena, id).ok_or(id)?;
+    ) -> Result<PartId> {
+        if let Some(alias) = self.alias_reference(arena, id) {
+            return self.insert_alias_item_parts(arena, id, &alias, identities);
+        }
+        let Some((tag, children)) = self.identity_node(arena, id) else {
+            let expr = arena.get(id);
+            return Err(ErrorCode::SemanticError(format!(
+                "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
+                describe_out_of_domain(expr)
+            ))
+            .set_span(node_span(expr)));
+        };
         let children = children
             .into_iter()
             .map(|child| self.insert_grouping_key_parts(arena, child, identities))
-            .collect::<Result<PartChildren, _>>()?;
+            .collect::<Result<PartChildren>>()?;
         Ok(identities.insert((tag, children)))
+    }
+
+    /// Add the parts of the items that an alias names to `identities`. The
+    /// items must be the same part, as their pre-aggregate forms must be the
+    /// same to bind the alias, see `resolve_pre_aggregate_alias`.
+    fn insert_alias_item_parts(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        alias: &AliasReference,
+        identities: &mut GroupingKeyIdentities,
+    ) -> Result<PartId> {
+        let Some(items) = self.select_items.as_ref().map(|items| items.exprs()) else {
+            return Err(ErrorCode::Internal("SELECT items are not available"));
+        };
+        let mut result = None;
+        for &position in &alias.positions {
+            let part = match &items.item(position).source {
+                SelectItemSource::Expr { root, .. } => self
+                    .with_select_item_names(position, |this| {
+                        this.insert_grouping_key_parts(items.arena(), *root, identities)
+                    })?,
+                SelectItemSource::Star { column, .. } => {
+                    identities.insert((NodeTag::Column(*column), smallvec![]))
+                }
+            };
+            match result {
+                Some(first) if first != part => {
+                    return Err(ErrorCode::SemanticError(format!(
+                        "column {} reference or alias is ambiguous, please use another alias name",
+                        alias.name
+                    ))
+                    .set_span(node_span(arena.get(id))));
+                }
+                _ => result = Some(part),
+            }
+        }
+        result.ok_or_else(|| {
+            ErrorCode::Internal(format!("alias {} names no SELECT item", alias.name))
+        })
     }
 
     /// Add the key of grouping sets written at `root`, at position `key` in
     /// the group items, to `identities`. A key out of the domain is rejected.
     pub(crate) fn add_grouping_sets_key(
-        &self,
+        &mut self,
         arena: &CoreExprArena<'_>,
         root: CoreExprId,
         key: usize,
         identities: &mut GroupingKeyIdentities,
-    ) -> Result<(), ErrorCode> {
-        match self.insert_grouping_key_parts(arena, root, identities) {
-            Ok(part) => {
-                identities.insert_key(part, key);
+    ) -> Result<()> {
+        let part = self.insert_grouping_key_parts(arena, root, identities)?;
+        identities.insert_key(part, key);
+        Ok(())
+    }
+
+    /// Add the key of grouping sets that the SELECT item at `position` is,
+    /// named by GROUP BY by position or alias, at position `key` in the group
+    /// items, to `identities`. The item is read as it is bound in the SELECT
+    /// list.
+    pub(crate) fn add_grouping_sets_item_key(
+        &mut self,
+        position: usize,
+        key: usize,
+        identities: &mut GroupingKeyIdentities,
+    ) -> Result<()> {
+        let Some(items) = self.select_items.as_ref().map(|items| items.exprs()) else {
+            return Err(ErrorCode::Internal("SELECT items are not available"));
+        };
+        match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
+                this.add_grouping_sets_key(items.arena(), *root, key, identities)
+            }),
+            SelectItemSource::Star { column, .. } => {
+                identities.insert_column_key(*column, key);
                 Ok(())
             }
-            Err(node) => {
-                let expr = arena.get(node);
-                let message = match self.out_of_domain_alias(expr) {
-                    // An alias stands for the value of its item after the
-                    // aggregate, so a key through it would have another
-                    // value than the item.
-                    Some(alias) => format!(
-                        "a key of grouping sets cannot refer to the alias {alias}, where an alias stands for the value of its item; write out the expression that {alias} names"
-                    ),
-                    None => format!(
-                        "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
-                        describe_out_of_domain(expr)
-                    ),
-                };
-                Err(ErrorCode::SemanticError(message).set_span(node_span(expr)))
-            }
         }
     }
 
-    /// The alias that a node out of the domain refers to, if it is one: a
-    /// SELECT alias of an item that is not the column of its name.
-    fn out_of_domain_alias(&self, expr: &CoreExpr<'_>) -> Option<String> {
-        let CoreExpr::ColumnRef { column, .. } = expr else {
-            return None;
-        };
-        match self.resolve_column_name(column).ok()? {
-            NameResolutionResult::Alias { alias, .. }
-            | NameResolutionResult::SelectItems { alias, .. } => Some(alias),
-            NameResolutionResult::Column(_) | NameResolutionResult::InternalColumn(_) => None,
-        }
-    }
-
-    /// The part of the keys `identities` that the node is, if any. With
-    /// `memo`, the position of the scope of the keys in the context chain,
+    /// The part of the keys `identities` that the node is, if any, for the
+    /// keys of the scope at `scope` in the context chain. An alias of the
+    /// SELECT of the keys, at scope 0, is the part of its item. With `memo`,
     /// the result is memoized by node and scope; only a node of the arena
     /// being bound may be, since the memo is keyed by its node indices.
     #[recursive::recursive]
@@ -487,26 +600,67 @@ where A: TypeCheckAdapter
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         identities: &GroupingKeyIdentities,
-        memo: Option<usize>,
+        scope: usize,
+        memo: bool,
     ) -> Option<PartId> {
-        if let Some(position) = memo
-            && let Some(part) = self.grouping_key_memo.parts.get(&(id.index, position))
-        {
+        if memo && let Some(part) = self.grouping_key_memo.parts.get(&(id.index, scope)) {
             return *part;
         }
-        let part = self.identity_node(arena, id).and_then(|(tag, children)| {
-            let children = children
-                .into_iter()
-                .map(|child| self.grouping_key_part(arena, child, identities, memo))
-                .collect::<Option<PartChildren>>()?;
-            identities.get(&(tag, children))
-        });
-        if let Some(position) = memo {
-            self.grouping_key_memo
-                .parts
-                .insert((id.index, position), part);
+        let alias = match scope {
+            0 => self.alias_reference(arena, id),
+            _ => None,
+        };
+        let part = match alias {
+            Some(alias) => self.alias_item_part(&alias, identities),
+            None => self.identity_node(arena, id).and_then(|(tag, children)| {
+                let children = children
+                    .into_iter()
+                    .map(|child| self.grouping_key_part(arena, child, identities, scope, memo))
+                    .collect::<Option<PartChildren>>()?;
+                identities.get(&(tag, children))
+            }),
+        };
+        if memo {
+            self.grouping_key_memo.parts.insert((id.index, scope), part);
         }
         part
+    }
+
+    /// The part of the keys `identities` that the items an alias names are,
+    /// if they are the same one.
+    fn alias_item_part(
+        &mut self,
+        alias: &AliasReference,
+        identities: &GroupingKeyIdentities,
+    ) -> Option<PartId> {
+        let mut result = None;
+        for &position in &alias.positions {
+            let part = self.select_item_part(position, identities)?;
+            if result.is_some_and(|first| first != part) {
+                return None;
+            }
+            result = Some(part);
+        }
+        result
+    }
+
+    /// The part of the keys `identities` that the SELECT item at `position`
+    /// is as a whole, read as it is bound in the SELECT list. The item is not
+    /// in the arena being bound, so its parts are not memoized.
+    fn select_item_part(
+        &mut self,
+        position: usize,
+        identities: &GroupingKeyIdentities,
+    ) -> Option<PartId> {
+        let items = self.select_items.as_ref()?.exprs();
+        match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
+                this.grouping_key_part(items.arena(), *root, identities, 0, false)
+            }),
+            SelectItemSource::Star { column, .. } => {
+                identities.get(&(NodeTag::Column(*column), smallvec![]))
+            }
+        }
     }
 
     /// The positions in the group items of the keys that the arguments of a
@@ -541,14 +695,14 @@ where A: TypeCheckAdapter
 
     /// The position in the group items of the key that a `grouping()`
     /// argument is: an alias, as a whole, is the key that each of its SELECT
-    /// items is written as, and any other argument the key that it is
-    /// written as.
+    /// items is, and any other argument the key that it is, with its aliases
+    /// expanded.
     fn grouping_argument_key(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         identities: &GroupingKeyIdentities,
-    ) -> databend_common_exception::Result<Option<usize>> {
+    ) -> Result<Option<usize>> {
         if arena.bare_name(id).is_some()
             && let CoreExpr::ColumnRef { column, .. } = arena.get(id)
         {
@@ -560,59 +714,41 @@ where A: TypeCheckAdapter
                 }
             };
             if !positions.is_empty() {
-                let mut keys = positions
-                    .iter()
-                    .map(|position| self.select_item_key(*position, identities));
+                let mut keys = positions.iter().map(|position| {
+                    self.select_item_part(*position, identities)
+                        .and_then(|part| identities.key(part))
+                });
                 let first = keys.next().flatten();
                 return Ok(first.filter(|first| keys.all(|key| key == Some(*first))));
             }
         }
         Ok(self
-            .grouping_key_part(arena, id, identities, Some(0))
-            .and_then(|part| identities.keys.get(&part).copied()))
+            .grouping_key_part(arena, id, identities, 0, true)
+            .and_then(|part| identities.key(part)))
     }
 
-    /// The key that the SELECT item at `position` is as a whole, if any. The
-    /// item is not in the arena being bound, so its parts are not memoized.
-    fn select_item_key(
-        &mut self,
-        position: usize,
-        identities: &GroupingKeyIdentities,
-    ) -> Option<usize> {
-        let items = self.select_items.as_ref()?.exprs();
-        let part = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => {
-                self.grouping_key_part(items.arena(), *root, identities, None)?
-            }
-            SelectItemSource::Star { column, .. } => {
-                identities.get(&(NodeTag::Column(*column), smallvec![]))?
-            }
-        };
-        identities.keys.get(&part).copied()
-    }
-
-    /// The output of the key of grouping sets of the scope at `position`,
-    /// whose keys are `identities`, that the node is. A node that references
-    /// no column refers to no enclosing SELECT, so it is no key of one. A node
+    /// The output of the key of grouping sets of the scope at `scope`, whose
+    /// keys are `identities`, that the node is. A node that references no
+    /// column refers to no enclosing SELECT, so it is no key of one. A node
     /// that is no key but a path below a key is rejected, see
     /// `check_path_below_key`.
     pub(super) fn grouping_sets_key_output(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
-        position: usize,
+        scope: usize,
         identities: &GroupingKeyIdentities,
-    ) -> databend_common_exception::Result<Option<BoundScalar>> {
+    ) -> Result<Option<BoundScalar>> {
         let key = self
-            .grouping_key_part(arena, id, identities, Some(position))
-            .filter(|part| position == 0 || !identities.column_free[*part as usize])
-            .and_then(|part| identities.keys.get(&part).copied());
+            .grouping_key_part(arena, id, identities, scope, true)
+            .filter(|part| scope == 0 || !identities.column_free[*part as usize])
+            .and_then(|part| identities.key(part));
         let Some(key) = key else {
-            self.check_path_below_key(arena, id, position, identities)?;
+            self.check_path_below_key(arena, id, scope, identities)?;
             return Ok(None);
         };
         let Some(column) = context_chain(self.bind_context)
-            .nth(position)
+            .nth(scope)
             .and_then(|context| context.aggregate_info.grouping_sets_key_output(key))
         else {
             return Ok(None);
@@ -638,16 +774,16 @@ where A: TypeCheckAdapter
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
-        position: usize,
+        scope: usize,
         identities: &GroupingKeyIdentities,
-    ) -> databend_common_exception::Result<()> {
+    ) -> Result<()> {
         let CoreExpr::MapAccess { expr, paths, .. } = arena.get(id) else {
             return Ok(());
         };
         let paths = map_access_paths(paths);
         let Some(base) = self
-            .grouping_key_part(arena, *expr, identities, Some(position))
-            .filter(|part| position == 0 || !identities.column_free[*part as usize])
+            .grouping_key_part(arena, *expr, identities, scope, true)
+            .filter(|part| scope == 0 || !identities.column_free[*part as usize])
         else {
             return Ok(());
         };

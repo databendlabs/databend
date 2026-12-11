@@ -33,21 +33,81 @@ status: error
 code: 1065
 message: column x reference or alias is ambiguous, please use another alias name
 
-=== group_by_alias__grouping_sets_key_over_select_alias_rejected ===
+=== group_by_alias__grouping_sets_key_over_select_alias__run_1 ===
 matrix: group_by_alias
 key: G1N2S1_1_
 sql: SELECT i AS k, abs(i) AS ak, count(*) FROM t GROUP BY GROUPING SETS ((k), (abs(k)))
-status: error
-code: 1065
-message: a key of grouping sets cannot refer to the alias k, where an alias stands for the value of its item; write out the expression that k names
+status: ok
+EvalScalar
+├── scalars: [k (#1) AS (#1), abs(k) (#2) AS (#2), COUNT(*) (#4) AS (#4)]
+└── Aggregate(Initial)
+    ├── group items: [k (#1) AS (#1), abs(k) (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#4)]
+    └── EvalScalar
+        ├── scalars: [t.i (#0) AS (#1), abs(t.i (#0)) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
 
-=== group_by_alias__cube_key_over_select_alias_rejected ===
+
+=== group_by_alias__grouping_sets_key_over_select_alias__run_2 ===
+matrix: group_by_alias
+key: G1N2S1_1_
+sql: SELECT i AS k, abs(k) AS ak, count(*) FROM t GROUP BY GROUPING SETS ((k), (abs(k)))
+status: ok
+EvalScalar
+├── scalars: [k (#1) AS (#1), abs(k) (#2) AS (#2), COUNT(*) (#4) AS (#4)]
+└── Aggregate(Initial)
+    ├── group items: [k (#1) AS (#1), abs(k) (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#4)]
+    └── EvalScalar
+        ├── scalars: [t.i (#0) AS (#1), abs(t.i (#0)) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== group_by_alias__cube_key_over_select_alias__run_1 ===
 matrix: group_by_alias
 key: G3N2S1_1_
 sql: SELECT i AS k, abs(i) AS ak, count(*) FROM t GROUP BY CUBE(k, abs(k))
-status: error
-code: 1065
-message: a key of grouping sets cannot refer to the alias k, where an alias stands for the value of its item; write out the expression that k names
+status: ok
+EvalScalar
+├── scalars: [k (#1) AS (#1), abs(k) (#2) AS (#2), COUNT(*) (#4) AS (#4)]
+└── Aggregate(Initial)
+    ├── group items: [k (#1) AS (#1), abs(k) (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#4)]
+    └── EvalScalar
+        ├── scalars: [t.i (#0) AS (#1), abs(t.i (#0)) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== group_by_alias__cube_key_over_select_alias__run_2 ===
+matrix: group_by_alias
+key: G3N2S1_1_
+sql: SELECT i AS k, abs(k) AS ak, count(*) FROM t GROUP BY CUBE(k, abs(k))
+status: ok
+EvalScalar
+├── scalars: [k (#1) AS (#1), abs(k) (#2) AS (#2), COUNT(*) (#4) AS (#4)]
+└── Aggregate(Initial)
+    ├── group items: [k (#1) AS (#1), abs(k) (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#4)]
+    └── EvalScalar
+        ├── scalars: [t.i (#0) AS (#1), abs(t.i (#0)) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
 
 === group_by_alias__group_by_complex_select_alias_conflict_uses_input ===
 matrix: group_by_alias
