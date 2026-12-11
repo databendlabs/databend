@@ -12,18 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cow_pipeline;
 mod delete_by_expr_mutator;
 mod matched_mutator;
 mod merge_into_split_mutator;
 mod split_by_expr_mutator;
 mod update_by_expr_mutator;
 mod utils;
+pub(crate) use cow_pipeline::BatchCompletion;
+#[cfg(test)]
+pub(crate) use cow_pipeline::ByteBudget;
+pub(crate) use cow_pipeline::ByteBudgetPermit;
+pub(crate) use cow_pipeline::MatchedBlockMutationTask;
+pub(crate) use cow_pipeline::MatchedBlockPrefetchedTask;
+pub(crate) use cow_pipeline::MatchedBlockUploadTask;
+#[cfg(test)]
+pub(crate) use cow_pipeline::MatchedMutationBatch;
+pub use cow_pipeline::compute_matched_prefetch_width;
+pub use cow_pipeline::compute_matched_upload_width;
 pub use delete_by_expr_mutator::DeleteByExprMutator;
-pub(crate) use matched_mutator::BatchCompletion;
 pub use matched_mutator::MatchedAggregator;
 pub use matched_mutator::MatchedAggregatorConfig;
-pub(crate) use matched_mutator::MatchedBlockMutationTask;
-pub(crate) use matched_mutator::PreparedMatchedMutation;
 pub use merge_into_split_mutator::MutationSplitMutator;
 pub use split_by_expr_mutator::SplitByExprMutator;
 pub use update_by_expr_mutator::UpdateByExprMutator;
+pub(crate) use utils::eval_predicate;

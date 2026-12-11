@@ -192,7 +192,6 @@ pub(crate) fn build_fuse_read_transform_pipeline(
         && block_reader.schema().fields().is_empty()
         && plan.block_meta_options.query_internal_columns
         && !plan.block_meta_options.update_stream_columns
-        && !plan.block_meta_options.reserve_block_index
         && ctx.get_settings().get_enable_top_n()?
     {
         plan.push_downs

@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_catalog::runtime_filter_info::ExactRuntimeFilterTarget;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterBloom;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
@@ -25,19 +26,17 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::Constant;
-use databend_common_expression::Domain;
 use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberDomain;
-use databend_common_expression::types::NumberScalar;
 use databend_common_functions::local_fn;
+use databend_common_sql::plans::RuntimeFilterOp;
+use databend_common_sql::plans::is_min_max_runtime_filter_type;
 
 use super::builder::should_enable_runtime_filter;
 use super::packet::JoinRuntimeFilterPacket;
 use super::packet::SerializableDomain;
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
-use crate::pipelines::processors::transforms::hash_join::util::min_max_filter;
 
 /// Target false positive probability of runtime bloom filters, used both to size the filter
 /// and to decide how far it can be folded after all hashes are inserted.
@@ -51,22 +50,82 @@ const RUNTIME_BLOOM_FILTER_FPP: f64 = 0.01;
 /// Each runtime filter (identified by packet.id) is built once and then applied to multiple scans.
 /// The probe_targets in RuntimeFilterDesc specify all (probe_key, scan_id) pairs where this filter should be applied.
 pub async fn build_runtime_filter_infos(
+    p: JoinRuntimeFilterPacket,
+    d: HashMap<usize, &RuntimeFilterDesc>,
+    s: u64,
+    t: usize,
+) -> Result<HashMap<usize, RuntimeFilterInfo>> {
+    build_runtime_filter_infos_with_exact(p, d, s, t, HashMap::new()).await
+}
+
+pub async fn build_runtime_filter_infos_with_exact(
     packet: JoinRuntimeFilterPacket,
-    runtime_filter_descs: HashMap<usize, &RuntimeFilterDesc>,
-    selectivity_threshold: u64,
+    descs: HashMap<usize, &RuntimeFilterDesc>,
+    sel: u64,
     max_threads: usize,
+    mut exacts: HashMap<usize, ExactRuntimeFilterTarget>,
 ) -> Result<HashMap<usize, RuntimeFilterInfo>> {
     let total_build_rows = packet.build_rows;
-    let Some(packets) = packet.packets else {
-        return Ok(HashMap::new());
-    };
     let mut filters: HashMap<usize, RuntimeFilterInfo> = HashMap::new();
+    let mut done = std::collections::HashSet::new();
+    exacts.retain(|_, t| {
+        descs
+            .get(&t.anchor_filter_id)
+            .is_some_and(|d| should_enable_runtime_filter(d, total_build_rows, sel))
+    });
+    let single_cov = |ex: &HashMap<usize, ExactRuntimeFilterTarget>,
+                      sid: usize,
+                      id: usize,
+                      pk: &Expr<String>| {
+        ex.get(&sid).is_some_and(|t| {
+            t.exact.covered_filter_ids.as_slice() == [id]
+                && t.exact.probe_exprs.len() == 1
+                && &t.exact.probe_exprs[0] == pk
+        })
+    };
+    if !packet.disable_all_due_to_spill && total_build_rows == 0 && packet.packets.is_none() {
+        let mut range_descs: Vec<_> = descs
+            .values()
+            .copied()
+            .filter(|d| d.op != RuntimeFilterOp::Eq && d.enable_min_max_runtime_filter)
+            .collect();
+        range_descs.sort_by_key(|d| d.id);
+        for desc in range_descs {
+            for (probe_key, scan_id) in &desc.probe_targets {
+                filters
+                    .entry(*scan_id)
+                    .or_default()
+                    .filters
+                    .push(RuntimeFilterEntry {
+                        id: desc.id,
+                        probe_expr: probe_key.clone(),
+                        bloom: None,
+                        exact: None,
+                        inlist: None,
+                        inlist_value_count: 0,
+                        min_max: Some(always_false_filter()),
+                        stats: Arc::new(RuntimeFilterStats::new()),
+                        build_rows: 0,
+                        build_table_rows: desc.build_table_rows,
+                        enabled: true,
+                    });
+            }
+        }
+        return Ok(filters);
+    }
 
-    // Iterate over all runtime filter packets
-    for packet in packets.into_values() {
-        let desc = runtime_filter_descs.get(&packet.id).unwrap();
+    for packet in packet.packets.into_iter().flat_map(|p| p.into_values()) {
+        let desc = descs[&packet.id];
+        if desc.single_row_build && total_build_rows > 1 {
+            continue;
+        }
+        let all_single_cov = !desc.probe_targets.is_empty()
+            && desc
+                .probe_targets
+                .iter()
+                .all(|(pk, s)| single_cov(&exacts, *s, desc.id, pk));
         let bloom_enabled =
-            should_enable_runtime_filter(desc, total_build_rows, selectivity_threshold);
+            !all_single_cov && should_enable_runtime_filter(desc, total_build_rows, sel);
         // The bloom filter depends only on the build side, so all probe targets
         // of this packet share one immutable filter.
         let bloom = match packet.bloom {
@@ -88,20 +147,30 @@ pub async fn build_runtime_filter_infos(
                 (None, 0)
             };
             let min_max = if let Some(ref min_max) = packet.min_max {
-                Some(build_min_max_filter(
-                    min_max.clone(),
-                    probe_key,
-                    &desc.build_key,
-                )?)
+                build_min_max_filter(min_max.clone(), desc.op, probe_key, &desc.build_key)?
+            } else if packet.min_max_all_null
+                && desc.op != RuntimeFilterOp::Eq
+                && desc.enable_min_max_runtime_filter
+            {
+                Some(always_false_filter())
             } else {
                 None
             };
-            let enabled = bloom.is_some() || inlist.is_some() || min_max.is_some();
+            let bloom = (!single_cov(&exacts, *scan_id, desc.id, probe_key))
+                .then(|| bloom.clone())
+                .flatten();
+            let exact = exacts
+                .get(scan_id)
+                .filter(|t| t.anchor_filter_id == desc.id && done.insert(*scan_id))
+                .map(|t| t.exact.clone());
+            let enabled =
+                bloom.is_some() || exact.is_some() || inlist.is_some() || min_max.is_some();
 
             let runtime_entry = RuntimeFilterEntry {
                 id: desc.id,
                 probe_expr: probe_key.clone(),
-                bloom: bloom.clone(),
+                bloom,
+                exact,
                 inlist,
                 inlist_value_count,
                 min_max,
@@ -114,20 +183,36 @@ pub async fn build_runtime_filter_infos(
             entry.filters.push(runtime_entry);
         }
     }
+    for (sid, t) in exacts {
+        if !done.contains(&sid)
+            && let Some(probe_expr) = t.exact.probe_exprs.first().cloned()
+        {
+            let btr = descs
+                .get(&t.anchor_filter_id)
+                .and_then(|d| d.build_table_rows);
+            let e = RuntimeFilterEntry {
+                id: t.anchor_filter_id,
+                probe_expr,
+                bloom: None,
+                exact: Some(t.exact),
+                inlist: None,
+                inlist_value_count: 0,
+                min_max: None,
+                stats: Default::default(),
+                build_rows: total_build_rows,
+                build_table_rows: btr,
+                enabled: true,
+            };
+            filters.entry(sid).or_default().filters.push(e);
+        }
+    }
     Ok(filters)
 }
 
 fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr<String>, usize)> {
     let inlist_value_count = inlist.len();
     if inlist.len() == 0 {
-        return Ok((
-            Expr::Constant(Constant {
-                span: None,
-                scalar: Scalar::Boolean(false),
-                data_type: DataType::Boolean,
-            }),
-            0,
-        ));
+        return Ok((always_false_filter(), 0));
     }
     let probe_data_type = probe_key.data_type().clone();
     let eq_exprs = inlist
@@ -151,87 +236,61 @@ fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr
     Ok((expr, inlist_value_count))
 }
 
+fn always_false_filter() -> Expr<String> {
+    Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Boolean(false),
+        data_type: DataType::Boolean,
+    })
+}
+
 fn build_min_max_filter(
     min_max: SerializableDomain,
+    op: RuntimeFilterOp,
     probe_key: &Expr<String>,
     build_key: &Expr,
-) -> Result<Expr<String>> {
-    let min_max = Domain::from_min_max(
-        min_max.min,
-        min_max.max,
-        &build_key.data_type().remove_nullable(),
-    );
-    let min_max_filter = match min_max {
-        Domain::Number(domain) => match domain {
-            NumberDomain::UInt8(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::UInt16(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::UInt32(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::UInt64(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::Int8(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::Int16(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::Int32(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::Int64(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::Float32(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-            NumberDomain::Float64(simple_domain) => {
-                let min = Scalar::Number(NumberScalar::from(simple_domain.min));
-                let max = Scalar::Number(NumberScalar::from(simple_domain.max));
-                min_max_filter(min, max, probe_key)?
-            }
-        },
-        Domain::String(domain) => {
-            let min = Scalar::String(domain.min);
-            let max = Scalar::String(domain.max.unwrap());
-            min_max_filter(min, max, probe_key)?
+) -> Result<Option<Expr<String>>> {
+    let build_type = build_key.data_type().remove_nullable();
+    if !is_min_max_runtime_filter_type(&build_type) {
+        return Err(ErrorCode::UnsupportedDataType(format!(
+            "Unsupported type {:?} for min-max runtime filter",
+            build_type,
+        )));
+    }
+    let bound_type = probe_key.data_type().remove_nullable();
+    let span = probe_key.span();
+    let bound = |scalar| {
+        Expr::Constant(Constant {
+            span: None,
+            scalar,
+            data_type: bound_type.clone(),
+        })
+    };
+    let max = (min_max.max != Scalar::Null).then_some(min_max.max);
+    let expr = match op {
+        RuntimeFilterOp::Eq => {
+            let Some(max) = max else { return Ok(None) };
+            let gte = local_fn!("gte")
+                .call_with_span(span, vec![probe_key.clone(), bound(min_max.min)])?;
+            let lte = local_fn!("lte").call_with_span(span, vec![probe_key.clone(), bound(max)])?;
+            local_fn!("and_filters").call(vec![gte, lte])?
         }
-        Domain::Date(date_domain) => {
-            let min = Scalar::Date(date_domain.min);
-            let max = Scalar::Date(date_domain.max);
-            min_max_filter(min, max, probe_key)?
+        RuntimeFilterOp::Gt => {
+            local_fn!("gt").call_with_span(span, vec![probe_key.clone(), bound(min_max.min)])?
         }
-        _ => {
-            return Err(ErrorCode::UnsupportedDataType(format!(
-                "Unsupported domain {:?} for runtime filter",
-                min_max,
-            )));
+        RuntimeFilterOp::Gte => {
+            local_fn!("gte").call_with_span(span, vec![probe_key.clone(), bound(min_max.min)])?
+        }
+        RuntimeFilterOp::Lt => {
+            let Some(max) = max else { return Ok(None) };
+            local_fn!("lt").call_with_span(span, vec![probe_key.clone(), bound(max)])?
+        }
+        RuntimeFilterOp::Lte => {
+            let Some(max) = max else { return Ok(None) };
+            local_fn!("lte").call_with_span(span, vec![probe_key.clone(), bound(max)])?
         }
     };
-    Ok(min_max_filter)
+    Ok(Some(expr))
 }
 
 async fn build_bloom_filter(
@@ -278,6 +337,7 @@ mod tests {
     use std::sync::Arc;
 
     use databend_common_catalog::sbbf::Sbbf;
+    use databend_common_exception::Result;
     use databend_common_expression::ColumnBuilder;
     use databend_common_expression::ColumnRef;
     use databend_common_expression::Constant;
@@ -294,9 +354,11 @@ mod tests {
     use databend_common_expression::types::BooleanType;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
     use databend_common_functions::BUILTIN_FUNCTIONS;
+    use databend_common_sql::plans::RuntimeFilterOp;
 
     use super::RUNTIME_BLOOM_FILTER_FPP;
     use super::build_bloom_filter;
@@ -329,7 +391,10 @@ mod tests {
             display_name: "probe_key".to_string(),
         });
         let mut desc = RuntimeFilterDesc {
+            build_key_index: None,
             id: 0,
+            op: RuntimeFilterOp::Eq,
+            single_row_build: false,
             build_key,
             probe_targets: vec![(probe_key, 7)],
             build_table_rows: Some(10),
@@ -347,6 +412,7 @@ mod tests {
                 min: Scalar::Number(1i32.into()),
                 max: Scalar::Number(10i32.into()),
             }),
+            min_max_all_null: false,
             bloom: Some(vec![11, 22]),
         });
 
@@ -434,7 +500,10 @@ mod tests {
             display_name: "key".into(),
         });
         let mut desc = RuntimeFilterDesc {
+            build_key_index: None,
             id: 0,
+            op: RuntimeFilterOp::Eq,
+            single_row_build: false,
             build_key: key,
             probe_targets: vec![],
             build_table_rows: None,
@@ -487,7 +556,10 @@ mod tests {
         // Filter 0 has targets in two scans and a second target in scan 7,
         // as a UNION ALL probe or join equivalence produces.
         let desc = RuntimeFilterDesc {
+            build_key_index: None,
             id: 0,
+            op: RuntimeFilterOp::Eq,
+            single_row_build: false,
             build_key,
             probe_targets: vec![(column("a"), 7), (column("b"), 8), (column("c"), 7)],
             build_table_rows: Some(1000),
@@ -505,12 +577,14 @@ mod tests {
                 id: 0,
                 inlist: None,
                 min_max: None,
+                min_max_all_null: false,
                 bloom: Some(vec![11, 22]),
             }),
             (1, RuntimeFilterPacket {
                 id: 1,
                 inlist: None,
                 min_max: None,
+                min_max_all_null: false,
                 bloom: Some(vec![33, 44]),
             }),
         ]);
@@ -658,9 +732,11 @@ mod tests {
                 min: Scalar::Number(11i64.into()),
                 max: Scalar::Number(11i64.into()),
             },
+            RuntimeFilterOp::Eq,
             &probe_expr,
             &build_key,
         )
+        .unwrap()
         .unwrap();
 
         let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1, 2])]);
@@ -847,5 +923,232 @@ mod tests {
             "folded {folded_size} bytes, unfolded {unfolded_size} bytes"
         );
         assert!(distinct.iter().all(|hash| bloom.filter.check_hash(*hash)));
+    }
+
+    fn range_desc(
+        op: RuntimeFilterOp,
+        data_type: DataType,
+        single_row_build: bool,
+    ) -> RuntimeFilterDesc {
+        RuntimeFilterDesc {
+            id: 0,
+            op,
+            build_key_index: None,
+            single_row_build,
+            build_key: Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                data_type: data_type.clone(),
+                display_name: "b".to_string(),
+            }),
+            probe_targets: vec![(
+                Expr::ColumnRef(ColumnRef {
+                    span: None,
+                    id: "p".to_string(),
+                    data_type,
+                    display_name: "p".to_string(),
+                }),
+                3,
+            )],
+            build_table_rows: Some(2),
+            probe_table_rows: None,
+            enable_bloom_runtime_filter: false,
+            enable_inlist_runtime_filter: false,
+            enable_min_max_runtime_filter: true,
+        }
+    }
+
+    #[test]
+    fn test_convert_range_operators_and_unbounded_string_max() -> Result<()> {
+        let ty = DataType::Number(NumberDataType::Int64).wrap_nullable();
+        let desc = range_desc(RuntimeFilterOp::Eq, ty, false);
+        let bounds = SerializableDomain {
+            min: Scalar::Number(NumberScalar::Int64(10)),
+            max: Scalar::Number(NumberScalar::Int64(20)),
+        };
+        let block = DataBlock::new_from_columns(vec![Int64Type::from_opt_data(vec![
+            Some(5),
+            Some(10),
+            Some(15),
+            Some(20),
+            Some(25),
+            None,
+        ])]);
+        for (op, expected) in [
+            // `and_filters` maps a NULL probe key to false; both drop the row.
+            (RuntimeFilterOp::Eq, vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+            ]),
+            (RuntimeFilterOp::Gt, vec![
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+            ]),
+            (RuntimeFilterOp::Gte, vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+            ]),
+            (RuntimeFilterOp::Lt, vec![
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                None,
+            ]),
+            (RuntimeFilterOp::Lte, vec![
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                None,
+            ]),
+        ] {
+            let expr = build_min_max_filter(
+                bounds.clone(),
+                op,
+                &desc.probe_targets[0].0,
+                &desc.build_key,
+            )?
+            .unwrap();
+            let proj = expr.project_column_ref(|_| Ok(0))?;
+            let col = Evaluator::new(&block, &FunctionContext::default(), &BUILTIN_FUNCTIONS)
+                .run(&proj)?
+                .convert_to_full_column(proj.data_type(), block.num_rows());
+            let mask: Vec<_> = (0..col.len())
+                .map(|i| match unsafe { col.index_unchecked(i) }.to_owned() {
+                    Scalar::Boolean(v) => Some(v),
+                    Scalar::Null => None,
+                    o => panic!("{o:?}"),
+                })
+                .collect();
+            assert_eq!(mask, expected, "failed for {op:?}");
+        }
+        // Unbounded string max allows lower bound (Gte) and skips upper bounds (Lt/Lte/Eq).
+        let sdesc = range_desc(RuntimeFilterOp::Gte, DataType::String, false);
+        let unbounded = SerializableDomain {
+            min: Scalar::String("m".to_string()),
+            max: Scalar::Null,
+        };
+        assert!(
+            build_min_max_filter(
+                unbounded.clone(),
+                RuntimeFilterOp::Gte,
+                &sdesc.probe_targets[0].0,
+                &sdesc.build_key
+            )?
+            .is_some()
+        );
+        for op in [
+            RuntimeFilterOp::Lt,
+            RuntimeFilterOp::Lte,
+            RuntimeFilterOp::Eq,
+        ] {
+            assert!(
+                build_min_max_filter(
+                    unbounded.clone(),
+                    op,
+                    &sdesc.probe_targets[0].0,
+                    &sdesc.build_key
+                )?
+                .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_convert_empty_all_null_and_single_row_build_guards() -> Result<()> {
+        let range_d = range_desc(RuntimeFilterOp::Gte, DataType::Timestamp, true);
+        let eq_d = range_desc(RuntimeFilterOp::Eq, DataType::Timestamp, false);
+        let is_false = |e: &Option<Expr<String>>| {
+            matches!(
+                e,
+                Some(Expr::Constant(Constant {
+                    scalar: Scalar::Boolean(false),
+                    ..
+                }))
+            )
+        };
+
+        // Empty build emits always-false for range only.
+        let empty = JoinRuntimeFilterPacket::complete_without_filters(0);
+        assert!(is_false(
+            &build_runtime_filter_infos(empty.clone(), HashMap::from([(0, &range_d)]), 10, 1)
+                .await?[&3]
+                .filters[0]
+                .min_max
+        ));
+        assert!(
+            build_runtime_filter_infos(empty, HashMap::from([(0, &eq_d)]), 10, 1)
+                .await?
+                .is_empty()
+        );
+
+        // All-NULL build emits always-false for range only.
+        let all_null = JoinRuntimeFilterPacket::complete(
+            HashMap::from([(0, RuntimeFilterPacket {
+                id: 0,
+                inlist: None,
+                min_max: None,
+                min_max_all_null: true,
+                bloom: None,
+            })]),
+            1,
+        );
+        assert!(is_false(
+            &build_runtime_filter_infos(all_null.clone(), HashMap::from([(0, &range_d)]), 10, 1)
+                .await?[&3]
+                .filters[0]
+                .min_max
+        ));
+        assert!(
+            build_runtime_filter_infos(all_null, HashMap::from([(0, &eq_d)]), 10, 1).await?[&3]
+                .filters[0]
+                .min_max
+                .is_none()
+        );
+
+        // single_row_build allows 1 build row and suppresses >1 rows.
+        let pkt = |rows| {
+            JoinRuntimeFilterPacket::complete(
+                HashMap::from([(0, RuntimeFilterPacket {
+                    id: 0,
+                    inlist: None,
+                    min_max: Some(SerializableDomain {
+                        min: Scalar::Timestamp(1_000),
+                        max: Scalar::Timestamp(2_000),
+                    }),
+                    min_max_all_null: false,
+                    bloom: None,
+                })]),
+                rows,
+            )
+        };
+        assert!(
+            build_runtime_filter_infos(pkt(1), HashMap::from([(0, &range_d)]), 10, 1).await?[&3]
+                .filters[0]
+                .min_max
+                .is_some()
+        );
+        assert!(
+            build_runtime_filter_infos(pkt(2), HashMap::from([(0, &range_d)]), 10, 1)
+                .await?
+                .is_empty()
+        );
+        Ok(())
     }
 }

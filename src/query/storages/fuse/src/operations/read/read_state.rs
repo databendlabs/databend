@@ -23,8 +23,8 @@ use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
+use databend_common_catalog::runtime_filter_info::*;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_column::bitmap::utils::SlicesIterator;
 use databend_common_exception::Result;
@@ -66,11 +66,49 @@ type BatchChunks = HashMap<ColumnId, Buffer>;
 const MIN_BATCH_ROWS: usize = 8192;
 
 #[derive(Clone)]
+pub enum RuntimeFilterPredicateRef {
+    Bloom {
+        probe_expr: Expr<FieldIndex>,
+        filter: RuntimeBloomFilter,
+    },
+    Exact {
+        probe_exprs: Vec<Expr<FieldIndex>>,
+        filter: Arc<dyn ExactKeyFilter>,
+    },
+}
+
+#[derive(Clone)]
 pub struct BloomRuntimeFilterRef {
-    pub probe_expr: Expr<FieldIndex>,
-    pub filter: RuntimeBloomFilter,
+    pub kind: RuntimeFilterPredicateRef,
     pub stats: Arc<RuntimeFilterStats>,
     pub sample_rows: u64,
+}
+
+fn project_rf(
+    e: &RuntimeFilterEntry,
+    use_exact: bool,
+    sc: &DataSchema,
+) -> Option<BloomRuntimeFilterRef> {
+    let pj = |p: &Expr<String>| p.clone().project_column_ref(|n| sc.index_of(n)).ok();
+    let kind = if use_exact {
+        let x = e.exact.as_ref()?;
+        let probe_exprs = x.probe_exprs.iter().map(pj).collect::<Option<_>>()?;
+        RuntimeFilterPredicateRef::Exact {
+            probe_exprs,
+            filter: x.filter.clone(),
+        }
+    } else {
+        RuntimeFilterPredicateRef::Bloom {
+            probe_expr: pj(&e.probe_expr)?,
+            filter: e.bloom.as_ref()?.filter.clone(),
+        }
+    };
+    let sample_rows = RuntimeFilterStats::bloom_sample_rows(e.build_rows);
+    Some(BloomRuntimeFilterRef {
+        kind,
+        stats: e.stats.clone(),
+        sample_rows,
+    })
 }
 
 fn prewhere_executor(
@@ -392,25 +430,47 @@ impl ReadState {
             prewhere_info.is_some() && prewhere_selectivity_threshold == 0;
         let original_schema = block_reader.original_schema.as_ref();
 
-        let runtime_filter_entries: Vec<_> = ctx
-            .get_runtime_filters(scan_id)
-            .into_iter()
-            .filter(|entry| {
-                entry.bloom.is_some()
-                    && entry.probe_expr.column_refs().keys().all(|name| {
-                        runtime_filter_column_is_projectable(original_schema, name)
-                            && (!runtime_filters_on_read_columns
-                                || runtime_filter_column_is_read(&block_reader, name))
-                    })
+        let ok = |n: &str| {
+            runtime_filter_column_is_projectable(original_schema, n)
+                && (!runtime_filters_on_read_columns
+                    || runtime_filter_column_is_read(&block_reader, n))
+        };
+        let all_rf = ctx.get_runtime_filters(scan_id);
+        let exact_usable = |e: &RuntimeFilterEntry| {
+            e.exact.as_ref().is_some_and(|x| {
+                !x.probe_exprs.is_empty()
+                    && x.probe_exprs
+                        .iter()
+                        .all(|p| p.column_refs().keys().all(|n| ok(n)))
             })
-            .collect();
-        let mut runtime_filter_column_names = Vec::new();
-        for entry in &runtime_filter_entries {
-            for name in entry.probe_expr.column_refs().into_keys() {
-                if !runtime_filter_column_names.contains(&name) {
-                    runtime_filter_column_names.push(name);
+        };
+        let mut active_exact_cov = std::collections::HashSet::new();
+        for e in &all_rf {
+            if exact_usable(e)
+                && let Some(x) = &e.exact
+            {
+                active_exact_cov.extend(x.covered_filter_ids.iter().copied());
+            }
+        }
+        let (mut runtime_filter_entries, mut runtime_filter_column_names) = (vec![], vec![]);
+        for e in all_rf {
+            let use_exact = exact_usable(&e);
+            let ps = if use_exact {
+                e.exact.as_ref().unwrap().probe_exprs.as_slice()
+            } else if !active_exact_cov.contains(&e.id)
+                && e.bloom.is_some()
+                && e.probe_expr.column_refs().keys().all(|n| ok(n))
+            {
+                std::slice::from_ref(&e.probe_expr)
+            } else {
+                continue;
+            };
+            for n in ps.iter().flat_map(|p| p.column_refs().into_keys()) {
+                if !runtime_filter_column_names.contains(&n) {
+                    runtime_filter_column_names.push(n);
                 }
             }
+            runtime_filter_entries.push((e, use_exact));
         }
         let runtime_filter_column_names: Vec<_> = runtime_filter_column_names.iter().collect();
         // The columns read only for their lengths: those the plan above the scan reads so, and the
@@ -520,21 +580,9 @@ impl ReadState {
         // Order matches the block: newly decoded late columns, followed by retained early columns.
         let prewhere_schema = DataSchema::new(prewhere_fields);
 
-        let runtime_filters: Vec<BloomRuntimeFilterRef> = runtime_filter_entries
-            .into_iter()
-            .filter_map(|entry| {
-                let bloom = entry.bloom?;
-                let probe_expr = entry
-                    .probe_expr
-                    .project_column_ref(|name| prewhere_schema.index_of(name))
-                    .ok()?;
-                Some(BloomRuntimeFilterRef {
-                    probe_expr,
-                    filter: bloom.filter,
-                    stats: entry.stats,
-                    sample_rows: RuntimeFilterStats::bloom_sample_rows(entry.build_rows),
-                })
-            })
+        let runtime_filters: Vec<_> = runtime_filter_entries
+            .iter()
+            .filter_map(|(e, use_exact)| project_rf(e, *use_exact, &prewhere_schema))
             .collect();
 
         let prewhere_filter = match late_filter {
@@ -2147,20 +2195,35 @@ fn eval_runtime_filters(
 
     let mut bitmaps = vec![];
     let evaluator = Evaluator::new(block, func_ctx, &BUILTIN_FUNCTIONS);
+    let eval_c = |e: &Expr<FieldIndex>, enc| -> Result<_> {
+        let v = evaluator
+            .partial_run(e, None, &mut EvaluateOptions::default(), enc)
+            .map_err(|err| Evaluator::map_err(err, e))?;
+        Ok(v.convert_to_full_column(e.data_type(), num_rows))
+    };
     for runtime_filter in runtime_filters {
-        // The shared state is per target entry, not per RF id. Disabling
-        // only skips this Bloom optimization; other filters still apply.
         if runtime_filter.stats.bloom_disabled() {
             continue;
         }
         let filter_start = Instant::now();
-        // The bloom filter hashes encoded columns without decoding them.
-        let probe_expr = &runtime_filter.probe_expr;
-        let probe_column = evaluator
-            .partial_run(probe_expr, None, &mut EvaluateOptions::default(), true)
-            .map_err(|err| Evaluator::map_err(err, probe_expr))?
-            .convert_to_full_column(probe_expr.data_type(), num_rows);
-        let bitmap = ExprBloomFilter::new(&runtime_filter.filter).apply(probe_column)?;
+        let bitmap = match &runtime_filter.kind {
+            RuntimeFilterPredicateRef::Bloom { probe_expr, filter } => {
+                ExprBloomFilter::new(filter).apply(eval_c(probe_expr, true)?)?
+            }
+            RuntimeFilterPredicateRef::Exact {
+                probe_exprs,
+                filter,
+            } => {
+                let cols = probe_exprs
+                    .iter()
+                    .map(|e| eval_c(e, false))
+                    .collect::<Result<Vec<_>>>()?;
+                filter
+                    .filter_columns(&cols, num_rows)?
+                    .into_mut()
+                    .right_or_else(|b| b.iter().collect())
+            }
+        };
         runtime_filter.stats.record_bloom(
             filter_start.elapsed().as_nanos() as u64,
             bitmap.null_count() as u64,

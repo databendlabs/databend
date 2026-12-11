@@ -149,7 +149,7 @@ impl RuntimeFilterState {
                 runtime_filter
                     .filters
                     .iter()
-                    .any(|entry| entry.bloom.is_some())
+                    .any(|entry| entry.bloom.is_some() || entry.exact.is_some())
             })
             .unwrap_or(false)
     }

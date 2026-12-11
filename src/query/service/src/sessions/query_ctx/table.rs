@@ -79,14 +79,8 @@ impl TableContextTableAccess for QueryContext {
         {
             LicenseManagerSwitch::instance()
                 .check_enterprise_enabled(self.get_license_key(), Feature::SystemHistory)?;
-
-            if GlobalConfig::instance().log.history.is_invisible(table) {
-                return Err(ErrorCode::InvalidArgument(format!(
-                    "history table `{}` is configured as invisible",
-                    table
-                )));
-            }
         }
+        self.check_history_table_visible(catalog, database, table)?;
 
         self.get_table_from_shared(catalog, database, table, None)
             .await
@@ -112,6 +106,8 @@ impl TableContextTableAccess for QueryContext {
             }
         };
 
+        // The binder resolves query tables here rather than through `get_table`.
+        self.check_history_table_visible(catalog, database, table)?;
         let table = self
             .get_table_from_shared(catalog, database, table, final_batch_size)
             .await?;
@@ -218,31 +214,6 @@ impl TableContextCte for QueryContext {
         let m_cte_temp_table = self.m_cte_temp_table.read().clone();
         self.drop_cte_temp_tables(&m_cte_temp_table).await?;
         self.m_cte_temp_table.write().clear();
-        Ok(())
-    }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        catalog_name: &str,
-        database_name: &str,
-        table_name: &str,
-    ) {
-        let entry = (
-            catalog_name.to_string(),
-            database_name.to_string(),
-            table_name.to_string(),
-        );
-        let mut tables = self.shared.recursive_cte_temp_tables.write();
-        if !tables.contains(&entry) {
-            tables.push(entry);
-        }
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        let recursive_cte_temp_tables = self.shared.recursive_cte_temp_tables.read().clone();
-        self.drop_registered_cte_temp_tables(&recursive_cte_temp_tables)
-            .await?;
-        self.shared.recursive_cte_temp_tables.write().clear();
         Ok(())
     }
 }

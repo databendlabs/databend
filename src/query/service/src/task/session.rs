@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_catalog::session_type::SessionType;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::GrantObject;
@@ -32,6 +33,26 @@ pub fn get_task_user(tenant_id: &str, cluster_id: &str) -> UserInfo {
     user.grants.grant_privileges(
         &GrantObject::Global,
         UserPrivilegeType::CreateDatabase.into(),
+    );
+    user
+}
+
+/// Create a user that can only read `system_task.task_run`.
+///
+/// Used to run SQL built from user arguments (e.g. `task_history()`), so a bug in that
+/// SQL cannot reach anything beyond the run history, unlike the account_admin task context.
+pub fn get_task_run_reader_user(tenant_id: &str, cluster_id: &str) -> UserInfo {
+    let mut user = UserInfo::new_no_auth(
+        format!("{}-{}-task-run-reader", tenant_id, cluster_id).as_str(),
+        "0.0.0.0",
+    );
+    user.grants.grant_privileges(
+        &GrantObject::Table(
+            CATALOG_DEFAULT.to_string(),
+            "system_task".to_string(),
+            "task_run".to_string(),
+        ),
+        UserPrivilegeType::Select.into(),
     );
     user
 }

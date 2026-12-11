@@ -69,7 +69,6 @@ use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
 use databend_common_sql::plans::FunctionCall;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::need_reserve_block_info;
 use rand::distributions::Bernoulli;
 use rand::distributions::Distribution;
 use rand::thread_rng;
@@ -536,8 +535,6 @@ impl PhysicalPlanBuilder {
         }
         source.table_index = scan.table_index;
         source.scan_id = scan.scan_id;
-        source.block_meta_options.reserve_block_index =
-            need_reserve_block_info(self.ctx.clone(), scan.table_index).0;
         let internal_column = if project_internal_columns.is_empty() {
             None
         } else {
@@ -664,33 +661,7 @@ impl PhysicalPlanBuilder {
         //   creates a new snapshot, so snapshot_location uniquely identifies table state
         // - snapshot_loc() is synchronous (reads from table metadata, no storage I/O)
         //   vs read_table_snapshot() which would need to fetch and deserialize the snapshot file
-        let settings = self.ctx.get_settings();
-        if settings.get_enable_query_result_cache()? && !dummy_scan.source_table_indexes.is_empty()
-        {
-            let metadata = self.metadata.read();
-            for &idx in &dummy_scan.source_table_indexes {
-                let source_table = metadata.table(idx).table();
-
-                // Check if the source table supports result caching at all.
-                if !source_table.result_can_be_cached() {
-                    self.ctx.result_cache_state().set_cacheable(false);
-                    break;
-                }
-
-                // Record a cache invalidation ID for DummyTableScan's source tables.
-                // Only FuseTable provides query_result_cache_id; for other table engines
-                // we conservatively disable caching to avoid returning stale results.
-                if let Ok(fuse_table) = FuseTable::try_from_table(source_table.as_ref()) {
-                    self.ctx
-                        .result_cache_state()
-                        .add_partitions_sha(fuse_table.query_result_cache_id());
-                } else {
-                    // Non-FuseTable (system table, memory table, etc.), disable caching.
-                    self.ctx.result_cache_state().set_cacheable(false);
-                    break;
-                }
-            }
-        }
+        self.register_folded_source_tables(&dummy_scan.source_table_indexes)?;
 
         let source = table
             .read_plan(self.ctx.clone(), None, None, false, self.dry_run)
@@ -706,6 +677,29 @@ impl PhysicalPlanBuilder {
             }),
             None,
         ))
+    }
+
+    pub(crate) fn register_folded_source_tables(&self, indexes: &[IndexType]) -> Result<()> {
+        if indexes.is_empty() || !self.ctx.get_settings().get_enable_query_result_cache()? {
+            return Ok(());
+        }
+        let metadata = self.metadata.read();
+        for &idx in indexes {
+            let source_table = metadata.table(idx).table();
+            if !source_table.result_can_be_cached() {
+                self.ctx.result_cache_state().set_cacheable(false);
+                break;
+            }
+            if let Ok(fuse_table) = FuseTable::try_from_table(source_table.as_ref()) {
+                self.ctx
+                    .result_cache_state()
+                    .add_partitions_sha(fuse_table.query_result_cache_id());
+            } else {
+                self.ctx.result_cache_state().set_cacheable(false);
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn push_downs(

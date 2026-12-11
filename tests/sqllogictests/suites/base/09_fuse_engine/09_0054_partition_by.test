@@ -146,7 +146,7 @@ EXPLAIN SELECT p, v FROM range_partitioned WHERE p = 3 OR p = -5
 ----
 <slt:ignore>partitions total: 6<slt:ignore>partitions scanned: 2<slt:ignore>range pruning: 6 to 2<slt:ignore>
 
-query IS rowsort
+query IT rowsort
 SELECT p, v FROM range_partitioned WHERE p = 3 OR p = -5
 ----
 -5 n5
@@ -912,7 +912,7 @@ EXPLAIN SELECT p, v FROM unrelated_filter WHERE v = 'm'
 ----
 <slt:ignore>partitions total: 2<slt:ignore>partitions scanned: 2<slt:ignore>
 
-query IS rowsort
+query IT rowsort
 SELECT p, v FROM unrelated_filter WHERE v = 'm'
 ----
 1 m

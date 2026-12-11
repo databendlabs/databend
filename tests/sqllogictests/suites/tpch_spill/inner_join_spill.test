@@ -7,7 +7,7 @@ use tpch_test;
 statement ok
 set force_join_data_spill = 1;
 
-query 
+query IITRTTTITIITRTTTIT
 SELECT * FROM orders as o1 INNER JOIN orders AS o ON (o1.o_orderkey = o.o_orderkey) order by o1.o_orderkey limit 5;
 ----
 1 36901 O 173665.47 1996-01-02 5-LOW Clerk#000000951 0 ly express platelets. deposits acc 1 36901 O 173665.47 1996-01-02 5-LOW Clerk#000000951 0 ly express platelets. deposits acc
@@ -17,7 +17,7 @@ SELECT * FROM orders as o1 INNER JOIN orders AS o ON (o1.o_orderkey = o.o_orderk
 5 44485 F 144659.20 1994-07-30 5-LOW Clerk#000000925 0 onic requests. carefully daring foxes among the carefu 5 44485 F 144659.20 1994-07-30 5-LOW Clerk#000000925 0 onic requests. carefully daring foxes among the carefu
 
 # Q2
-query I
+query RTTITTTT
 select
     s_acctbal,
     s_name,
@@ -164,7 +164,7 @@ order by
 7843.52 Supplier#000006683 FRANCE 11680 Manufacturer#4 Z1,hkHIw,Z3,,Comv6kLxIiPJtoNt 16-464-517-8943 sits. blithely regular requests above the pending, regular ideas boo
 
 # Q3
-query I
+query IRTI
 select
     l_orderkey,
     sum(l_extendedprice * (1 - l_discount)) as revenue,
@@ -196,7 +196,7 @@ limit 5;
 2435712 378673.0558 1995-02-26 0
 
 # Q5
-query I
+query TR
 select
     n_name,
     ceil(sum(l_extendedprice * (1 - l_discount)) / 10) as revenue
@@ -229,7 +229,7 @@ INDIA 5203552
 JAPAN 4541018
 
 # Q7
-query I
+query TTIR
 select
     supp_nation,
     cust_nation,
@@ -276,7 +276,7 @@ GERMANY FRANCE 1995 52531746.669
 GERMANY FRANCE 1996 52520549.022
 
 # Q8
-query I
+query IR
 select
     o_year,
     truncate(sum(case
@@ -319,7 +319,7 @@ order by
 1996 0.04148552
 
 # Q9
-query I
+query TIR
 select
     nation,
     o_year,
@@ -360,7 +360,7 @@ ETHIOPIA 1998 2513504
 KENYA 1998 2556633
 
 # Q10
-query I
+query ITRRTTTT
 select
     c_custkey,
     c_name,
@@ -400,7 +400,7 @@ order by
 125341 Customer#000125341 633508.086 4983.51 GERMANY 9YRcnoUPOM7Sa8xymhsDHdQg 17-582-695-5962 ly furiously brave packages. quickly regular dugouts kindle furiously carefully bold theodolites. 
 
 # Q11
-query I
+query IR
 select
     ps_partkey,
     sum(ps_supplycost * ps_availqty) as value
@@ -531,7 +531,7 @@ order by
 155446 10852764.57
 
 # Q12
-query I
+query TII
 select
     l_shipmode,
     sum(case
@@ -565,7 +565,7 @@ MAIL 6202 9324
 SHIP 6200 9262
 
 # Q14
-query I
+query R
 select
             TRUNCATE(100.00 * sum(case
                              when p_type like 'PROMO%'
@@ -582,7 +582,7 @@ where
 ----
 16.38077
 
-query I
+query ITTTR
 with revenue as (
     select
         l_suppkey as supplier_no,

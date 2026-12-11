@@ -774,6 +774,11 @@ impl FuseTable {
             |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
             max_threads,
         )?;
+        let runtime_filter_prune_context = RuntimeFilterPruneContext::try_create(
+            ctx.clone(),
+            scan_id,
+            pruner.table_schema.clone(),
+        )?;
         let segment_pruner = SegmentPruner::create(
             pruner.pruning_ctx.clone(),
             pruner.table_schema.clone(),
@@ -791,6 +796,7 @@ impl FuseTable {
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                runtime_filter_prune_context.clone(),
             )
         })?;
         // Block-level pruning below is CPU bound; go back to `max_threads`.
@@ -823,11 +829,6 @@ impl FuseTable {
             })?;
         }
         let block_pruner = Arc::new(BlockPruner::create(pruner.pruning_ctx.clone())?);
-        let runtime_filter_prune_context = RuntimeFilterPruneContext::try_create(
-            ctx.clone(),
-            scan_id,
-            pruner.table_schema.clone(),
-        )?;
         let runtime_filter_prune_context_for_block = runtime_filter_prune_context.clone();
         let has_granule_pruner = pruner.pruning_ctx.has_granule_pruner();
         let has_async_block_pruner = pruner.pruning_ctx.has_async_block_pruner();
@@ -850,8 +851,9 @@ impl FuseTable {
                     AsyncBlockIndexPruneTransform::create(input, output, block_pruner.clone())
                 })?;
             }
-        } else if has_async_block_pruner {
-            // Async pruning with ordinary bloom, inverted, spatial, or virtual indexes.
+        } else if has_async_block_pruner || runtime_filter_prune_context_for_block.is_some() {
+            // Async pruning with ordinary bloom, inverted, spatial, or virtual indexes, or with
+            // runtime filters whose readiness is awaited.
             prune_pipeline.add_transform(|input, output| {
                 AsyncBlockPruneTransform::create(
                     input,
@@ -1128,6 +1130,7 @@ impl FuseTable {
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                runtime_filter_prune_context.clone(),
             )
         })?;
         // Same segment scheduling as the row-oriented path.

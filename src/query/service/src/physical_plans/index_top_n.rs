@@ -110,7 +110,6 @@ fn covering_input(plan: &FinalTopNPlan) -> Option<CoveringInput<'_>> {
     if scan.source.parts.is_empty()
         || !matches!(&push.projection, Some(Projection::Columns(cols)) if cols.is_empty())
         || scan.source.block_meta_options.update_stream_columns
-        || scan.source.block_meta_options.reserve_block_index
     {
         return None;
     }

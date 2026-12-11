@@ -25,7 +25,6 @@ use databend_common_storages_basic::RecursiveCteMemoryTable;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
-use crate::sessions::TableContextTableAccess;
 
 pub struct TransformRecursiveCteScan {
     ctx: Arc<QueryContext>,
@@ -60,15 +59,7 @@ impl AsyncSource for TransformRecursiveCteScan {
     #[async_backtrace::framed]
     async fn generate(&mut self) -> Result<Option<DataBlock>> {
         if self.table.is_none() {
-            let table = self
-                .ctx
-                .get_table(
-                    &self.ctx.get_current_catalog(),
-                    &self.ctx.get_current_database(),
-                    &self.table_name,
-                )
-                .await?;
-            self.table = Some(table);
+            self.table = Some(self.ctx.get_recursive_cte_table(&self.table_name)?);
         }
         let memory_table = self
             .table

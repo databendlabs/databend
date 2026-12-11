@@ -888,9 +888,8 @@ mod tests {
 
         let field = TableField::new("a", TableDataType::Number(NumberDataType::Int64));
         let schema = TableSchema::new(vec![field.clone()]);
-        let block = DataBlock::new_from_columns(vec![Int64Type::from_data(
-            (0..100).map(i64::from).collect(),
-        )]);
+        let block =
+            DataBlock::new_from_columns(vec![Int64Type::from_data((0..100).map(i64::from))]);
 
         for (options, expected_type) in [
             (Default::default(), BloomIndexType::Xor8),

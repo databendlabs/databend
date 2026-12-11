@@ -308,7 +308,7 @@ impl TableContextSession for QueryContext {
     }
 
     fn session_state(&self) -> Result<SessionState> {
-        self.shared.session.session_ctx.session_state()
+        self.shared.session_state()
     }
 
     fn get_session_type(&self) -> SessionType {

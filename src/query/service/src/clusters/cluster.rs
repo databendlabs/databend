@@ -104,6 +104,7 @@ pub trait ClusterHelper {
     fn is_local(&self, node: &NodeInfo) -> bool;
     fn local_id(&self) -> String;
     fn ordered_index(&self) -> usize;
+    fn ordered_rank_and_count(&self) -> (usize, usize);
     fn index_of_nodeid(&self, node_id: &str) -> Option<usize>;
 
     fn get_nodes(&self) -> Vec<Arc<NodeInfo>>;
@@ -146,12 +147,18 @@ impl ClusterHelper for Cluster {
     }
 
     fn ordered_index(&self) -> usize {
+        self.ordered_rank_and_count().0
+    }
+
+    fn ordered_rank_and_count(&self) -> (usize, usize) {
         let mut nodes = self.get_nodes();
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
-        nodes
+        nodes.dedup_by(|a, b| a.id == b.id);
+        let rank = nodes
             .iter()
             .position(|x| x.id == self.local_id)
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (rank, nodes.len().max(1))
     }
 
     fn index_of_nodeid(&self, node_id: &str) -> Option<usize> {
@@ -332,7 +339,7 @@ impl ClusterDiscovery {
             if common.cluster_id.is_empty() {
                 // A system-managed node: the warehouse management assigns its cluster at runtime
                 // and can move it, so there is no fixed cluster to watch.
-                warn!(
+                info!(
                     "cluster_node in cache.meta_service_caches needs a configured cluster_id: this node reads its cluster from meta-service"
                 );
             } else {

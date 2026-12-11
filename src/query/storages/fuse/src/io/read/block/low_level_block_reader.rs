@@ -50,6 +50,7 @@ use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::decimal::DecimalScalar;
+use databend_storages_common_blocks::trusted_utf8_schema;
 use databend_storages_common_io::ChunkedRangeReader;
 use databend_storages_common_io::OperatorRangeReader;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -224,11 +225,12 @@ impl FuseLowLevelBlockReader {
             )));
         };
         let arrow_schema = Arc::new(Schema::from(options.schema.as_ref()));
-        let parquet_schema = Arc::new(
-            ArrowSchemaConverter::new()
+        // Fuse blocks are written by Databend: their strings are read without UTF-8 validation.
+        let parquet_schema = Arc::new(trusted_utf8_schema(
+            &ArrowSchemaConverter::new()
                 .convert(arrow_schema.as_ref())
                 .map_err(ErrorCode::from)?,
-        );
+        )?);
         let leaf_ids = options.schema.to_leaf_column_ids();
         if leaf_ids.len() != parquet_schema.num_columns() {
             return Err(ErrorCode::Internal(format!(

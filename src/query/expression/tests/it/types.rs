@@ -549,3 +549,16 @@ fn test_map_with_unsupported_key_to_variant_is_an_error() {
     let mut buf = vec![];
     assert!(try_cast_scalar_to_variant(ScalarRef::Map(entries), &Tz::UTC, &mut buf, None).is_err());
 }
+
+#[test]
+fn test_boolean_from_iter_with_inexact_size_hint() {
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::BooleanType;
+
+    // A filtered iterator reports `(0, Some(upper))`, which is not an exact length.
+    for n in [10usize, 64, 130] {
+        let expected: Vec<bool> = (0..n).filter(|i| i % 2 == 0).map(|i| i < 10).collect();
+        let column = BooleanType::from_data((0..n).filter(|i| i % 2 == 0).map(|i| i < 10));
+        assert_eq!(column, BooleanType::from_data(expected));
+    }
+}

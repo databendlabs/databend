@@ -28,7 +28,6 @@ mod builder_project;
 mod builder_replace_into;
 mod builder_sort;
 mod builder_udtf;
-mod merge_into_join_optimizations;
 mod transform_builder;
 
 pub use builder_replace_into::RawValueSource;

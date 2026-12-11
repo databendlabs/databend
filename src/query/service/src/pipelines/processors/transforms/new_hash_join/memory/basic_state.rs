@@ -15,17 +15,26 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use databend_common_base::hints::assume;
+use databend_common_column::buffer::Buffer;
+use databend_common_exception::Result;
 use databend_common_expression::ColumnVec;
 use databend_common_expression::DataBlock;
 use databend_common_expression::types::DataType;
+use databend_common_pipeline::core::check_interrupt;
 
 use crate::pipelines::processors::transforms::HashJoinHashTable;
+use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
 use crate::pipelines::processors::transforms::new_hash_join::common::CStyleCell;
 
 pub struct BasicHashJoinState {
     pub mutex: Mutex<()>,
     pub build_rows: CStyleCell<usize>,
+    pub projected_row_bytes: CStyleCell<usize>,
+    pub columns_finalized: AtomicBool,
     pub chunks: CStyleCell<Vec<DataBlock>>,
     pub columns: CStyleCell<Vec<ColumnVec>>,
     pub column_types: CStyleCell<Vec<DataType>>,
@@ -36,6 +45,7 @@ pub struct BasicHashJoinState {
 
     pub scan_map: CStyleCell<Vec<Vec<u8>>>,
     pub scan_queue: CStyleCell<VecDeque<usize>>,
+    pub broadcast_row_ids: CStyleCell<Vec<Buffer<u64>>>,
 }
 
 impl BasicHashJoinState {
@@ -43,6 +53,8 @@ impl BasicHashJoinState {
         BasicHashJoinState {
             mutex: Mutex::new(()),
             build_rows: CStyleCell::new(0),
+            projected_row_bytes: CStyleCell::new(0),
+            columns_finalized: AtomicBool::new(false),
             chunks: CStyleCell::new(Vec::new()),
             columns: CStyleCell::new(Vec::new()),
             column_types: CStyleCell::new(Vec::new()),
@@ -51,7 +63,85 @@ impl BasicHashJoinState {
             hash_table: CStyleCell::new(HashJoinHashTable::Null),
             scan_map: CStyleCell::new(Vec::new()),
             scan_queue: CStyleCell::new(VecDeque::new()),
+            broadcast_row_ids: CStyleCell::new(Vec::new()),
         }
+    }
+
+    pub fn reset(&self) {
+        let locked = self.mutex.lock();
+        let _locked = locked.unwrap_or_else(PoisonError::into_inner);
+
+        self.columns_finalized.store(false, Ordering::Release);
+        *self.build_rows.as_mut() = 0;
+        *self.projected_row_bytes.as_mut() = 0;
+        self.columns.as_mut().clear();
+        self.chunks.as_mut().clear();
+        self.column_types.as_mut().clear();
+        self.arenas.as_mut().clear();
+        self.build_queue.as_mut().clear();
+        self.scan_map.as_mut().clear();
+        self.scan_queue.as_mut().clear();
+        self.broadcast_row_ids.as_mut().clear();
+        *self.hash_table.as_mut() = HashJoinHashTable::Null;
+    }
+
+    #[inline]
+    pub fn projected_row_bytes(&self) -> usize {
+        if self.columns_finalized.load(Ordering::Acquire) {
+            *self.projected_row_bytes
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn take_build_block(&self, row_ptrs: &[RowPtr]) -> Option<DataBlock> {
+        (!self.columns.is_empty()).then(|| {
+            DataBlock::take_column_vec(
+                self.columns.as_slice(),
+                self.column_types.as_slice(),
+                row_ptrs,
+            )
+        })
+    }
+
+    pub fn collect_scan_rows<const MATCH_FLAG: u8>(
+        &self,
+        scan_progress: &mut Option<(usize, usize)>,
+        scan_idx: &mut Vec<RowPtr>,
+        max_rows: usize,
+    ) -> Result<()> {
+        scan_idx.reserve(max_rows.saturating_sub(scan_idx.len()));
+        while let Some((chunk_idx, row_idx)) = scan_progress.take() {
+            check_interrupt()?;
+
+            let scan_map = &self.scan_map[chunk_idx];
+            let remain_rows = (max_rows - scan_idx.len()).min(scan_map.len() - row_idx);
+
+            for idx in (row_idx..scan_map.len()).take(remain_rows) {
+                assume(idx < scan_map.len());
+                assume(scan_idx.len() < scan_idx.capacity());
+
+                if scan_map[idx] == MATCH_FLAG {
+                    scan_idx.push(RowPtr {
+                        chunk_index: chunk_idx as u32,
+                        row_index: idx as u32,
+                    });
+                }
+            }
+
+            let new_row_idx = row_idx + remain_rows;
+            *scan_progress = if new_row_idx >= scan_map.len() {
+                self.steal_scan_chunk_index()
+            } else {
+                Some((chunk_idx, new_row_idx))
+            };
+
+            if scan_idx.len() >= max_rows {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn push_chunk(&self, chunk: DataBlock) {
@@ -64,6 +154,7 @@ impl BasicHashJoinState {
         self.build_queue.as_mut().push_back(chunk_index);
         self.scan_map.as_mut().push(vec![]);
         self.scan_queue.as_mut().push_back(chunk_index);
+        self.broadcast_row_ids.as_mut().push(Buffer::default());
     }
 
     pub fn steal_scan_chunk_index(&self) -> Option<(usize, usize)> {

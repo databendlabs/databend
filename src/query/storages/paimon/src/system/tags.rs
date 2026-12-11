@@ -32,14 +32,13 @@ pub async fn read(table: &paimon::Table) -> Result<DataBlock> {
         .collect::<Result<Vec<_>>>()?;
 
     Ok(DataBlock::new_from_columns(vec![
-        StringType::from_data(tags.iter().map(|(name, _)| name.as_str()).collect()),
-        Int64Type::from_data(tags.iter().map(|(_, v)| v.id()).collect()),
-        Int64Type::from_data(tags.iter().map(|(_, v)| v.schema_id()).collect()),
+        StringType::from_data(tags.iter().map(|(name, _)| name.as_str())),
+        Int64Type::from_data(tags.iter().map(|(_, v)| v.id())),
+        Int64Type::from_data(tags.iter().map(|(_, v)| v.schema_id())),
         TimestampType::from_data(commit_times),
         Int64Type::from_opt_data(
             tags.iter()
-                .map(|(_, snapshot)| snapshot.total_record_count())
-                .collect(),
+                .map(|(_, snapshot)| snapshot.total_record_count()),
         ),
         TimestampType::from_opt_data(vec![None; tags.len()]),
         StringType::from_opt_data(vec![None::<String>; tags.len()]),

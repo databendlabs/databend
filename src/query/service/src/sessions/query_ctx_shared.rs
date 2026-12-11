@@ -43,7 +43,6 @@ use databend_common_base::runtime::drop_guard;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::statistics::data_cache_statistics::DataCacheMetrics;
@@ -66,12 +65,14 @@ use databend_common_settings::Settings;
 use databend_common_sql::QueryLineage;
 use databend_common_storage::DataOperator;
 use databend_common_storage::StorageMetrics;
+use databend_common_storages_fuse::operations::RowFetchSemaphores;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
+use databend_storages_common_session::ResolvedTempTables;
+use databend_storages_common_session::SessionState;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::clusters::Cluster;
@@ -144,6 +145,9 @@ pub struct QueryContextShared {
     /// The ids of the databases this query read its tables from, by catalog and database name:
     /// the privilege checks reuse them instead of reading the databases again.
     database_ids: Mutex<HashMap<(String, String), u64>>,
+    /// The names this query resolved to a temporary table. The catalogs of this query refuse a
+    /// permanent table under one of them, see [`ResolvedTempTables`].
+    resolved_temp_tables: ResolvedTempTables,
     pub(super) streams_refs: Arc<RwLock<HashMap<DatabaseAndTable, bool>>>,
     affect: Arc<Mutex<Option<QueryAffect>>>,
     pub(super) catalog_manager: Arc<CatalogManager>,
@@ -178,8 +182,6 @@ pub struct QueryContextShared {
     pub(super) query_profiles: Arc<RwLock<HashMap<Option<u32>, PlanProfile>>>,
 
     pub(super) runtime_filter_state: RuntimeFilterState,
-
-    pub(super) merge_into_join: Arc<RwLock<MergeIntoJoin>>,
 
     // Records query level data cache metrics
     pub(super) query_cache_metrics: DataCacheMetrics,
@@ -222,11 +224,11 @@ pub struct QueryContextShared {
     /// Materialized CTEs read inside a recursive CTE, whose consumers are built only when
     /// the recursive steps run.
     pub(super) deferred_materialized_cte_consumers: Arc<Mutex<HashSet<String>>>,
-    // Temp tables created for recursive CTE cleanup.
-    // This must be shared across QueryContext instances created from the same query,
-    // otherwise cleanup hooks running on the parent context cannot see registrations
-    // performed inside child contexts.
-    pub(super) recursive_cte_temp_tables: Arc<RwLock<Vec<(String, String, String)>>>,
+    // Recursive CTE working tables, keyed by their per-query internal name.
+    // They are private to this query: never registered in a catalog, so no other query
+    // can resolve, rename or swap them. This must be shared across QueryContext instances
+    // created from the same query, so every recursive source and scan sees the same tables.
+    pub(super) recursive_cte_tables: Arc<RwLock<HashMap<String, Arc<dyn Table>>>>,
     pub(super) logical_recursive_cte_runtime_ids: Arc<RwLock<HashMap<u32, String>>>,
 
     /// Cached full visibility checker (ignore_ownership=false, Object::All).
@@ -238,9 +240,9 @@ pub struct QueryContextShared {
     pub(super) sequence_visibility_checker_cache:
         tokio::sync::OnceCell<Arc<GrantObjectVisibilityChecker>>,
 
-    /// Limits concurrent RowFetch reads and decodes across all pipelines and
+    /// Limits concurrent RowFetch reads, in-flight chunks, and decodes across all pipelines and
     /// QueryContext instances belonging to this query on the local node.
-    row_fetch_io_semaphore: OnceLock<Arc<Semaphore>>,
+    row_fetch_semaphores: OnceLock<RowFetchSemaphores>,
 
     #[cfg(feature = "python-udf")]
     pub(super) python_udf_workers:
@@ -288,6 +290,7 @@ impl QueryContextShared {
             abort_notify: Arc::new(WatchNotify::new()),
             tables_refs: Arc::new(Mutex::new(HashMap::new())),
             database_ids: Default::default(),
+            resolved_temp_tables: Default::default(),
             streams_refs: Default::default(),
             affect: Arc::new(Mutex::new(None)),
             executor: Arc::new(RwLock::new(Weak::new())),
@@ -312,7 +315,6 @@ impl QueryContextShared {
             query_cache_metrics: DataCacheMetrics::new(),
             query_profiles: Arc::new(RwLock::new(HashMap::new())),
             runtime_filter_state: Default::default(),
-            merge_into_join: Default::default(),
             query_queued_duration: Arc::new(RwLock::new(Duration::from_secs(0))),
             table_meta_timestamps: Arc::new(Mutex::new(HashMap::new())),
             cluster_spill_progress: Default::default(),
@@ -335,19 +337,23 @@ impl QueryContextShared {
             nodes_perf_counters: Arc::new(Mutex::new(HashMap::new())),
             materialized_cte_receivers: Arc::new(Mutex::new(HashMap::new())),
             deferred_materialized_cte_consumers: Arc::new(Mutex::new(HashSet::new())),
-            recursive_cte_temp_tables: Arc::new(RwLock::new(Vec::new())),
+            recursive_cte_tables: Arc::new(RwLock::new(HashMap::new())),
             logical_recursive_cte_runtime_ids: Arc::new(RwLock::new(HashMap::new())),
             visibility_checker_cache: Default::default(),
             sequence_visibility_checker_cache: Default::default(),
-            row_fetch_io_semaphore: Default::default(),
+            row_fetch_semaphores: Default::default(),
             #[cfg(feature = "python-udf")]
             python_udf_workers: Default::default(),
         }))
     }
 
-    pub(super) fn get_row_fetch_io_semaphore(&self, max_threads: usize) -> Arc<Semaphore> {
-        self.row_fetch_io_semaphore
-            .get_or_init(|| Arc::new(Semaphore::new(max_threads.max(1))))
+    pub(super) fn get_row_fetch_semaphores(
+        &self,
+        max_io_requests: usize,
+        max_threads: usize,
+    ) -> RowFetchSemaphores {
+        self.row_fetch_semaphores
+            .get_or_init(|| RowFetchSemaphores::new(max_io_requests, max_threads))
             .clone()
     }
 
@@ -530,6 +536,13 @@ impl QueryContextShared {
         self.session.get_settings()
     }
 
+    /// The session state for the catalogs of this query.
+    pub fn session_state(&self) -> Result<SessionState> {
+        let mut state = self.session.session_ctx.session_state()?;
+        state.resolved_temp_tables = self.resolved_temp_tables.clone();
+        Ok(state)
+    }
+
     pub fn attach_table(&self, catalog: &str, database: &str, name: &str, table: Arc<dyn Table>) {
         let mut tables_refs = self.tables_refs.lock();
         let table_meta_key = (catalog.to_string(), database.to_string(), name.to_string());
@@ -592,11 +605,7 @@ impl QueryContextShared {
         );
         let catalog = self
             .catalog_manager
-            .get_catalog(
-                tenant.tenant_name(),
-                catalog_name,
-                self.session.session_ctx.session_state()?,
-            )
+            .get_catalog(tenant.tenant_name(), catalog_name, self.session_state()?)
             .await?;
         let (cache_table, db_id) = catalog
             .get_table_with_db_id(&tenant, database, table)

@@ -52,6 +52,8 @@ impl BlockIdPartitionExchange {
 impl Exchange for BlockIdPartitionExchange {
     const NAME: &'static str = "BlockIdPartition";
     const SKIP_EMPTY_DATA_BLOCK: bool = true;
+    const MAX_LANE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_TOTAL_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
     fn partition(&self, data_block: DataBlock, n: usize) -> Result<Vec<DataBlock>> {
         let num_rows = data_block.num_rows();

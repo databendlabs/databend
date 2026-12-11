@@ -57,6 +57,7 @@ use crate::DefinitionScope;
 use crate::Metadata;
 use crate::NameResolutionContext;
 use crate::VariableNormalizer;
+use crate::binder::check_supported_ident_case_settings;
 use crate::binder::lineage_enabled;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::optimize;
@@ -366,6 +367,8 @@ impl Planner {
             };
 
         if let Some(cache_ctx) = &plan_cache_context {
+            // A cached plan skips the binder, which checks the identifier case settings.
+            check_supported_ident_case_settings(self.ctx.as_ref(), stmt)?;
             if let Some(plan) = self.get_cache(cache_ctx).await {
                 info!(
                     "Logical plan retrieved from cache, elapsed: {:?}",
@@ -373,7 +376,7 @@ impl Planner {
                 );
                 // update for clickhouse handler
                 self.ctx.attach_query_str(query_kind, stmt.to_mask_sql());
-                return Ok(plan.plan);
+                return Ok(plan);
             }
         }
 
@@ -416,6 +419,13 @@ impl Planner {
         // Step 4: Optimize logical inputs, then select and finalize query implementations.
         // Single-statement EXECUTE IMMEDIATE can apply inner settings during binding.
         let settings = self.ctx.get_settings();
+        // Logged once per statement here rather than in `is_optimizer_disabled`, which runs for
+        // every rule on every plan node.
+        if let Ok(skip_list) = settings.get_optimizer_skip_list()
+            && !skip_list.is_empty()
+        {
+            log::warn!("Skipping optimizer components found in optimizer_skip_list: {skip_list}");
+        }
         let func_ctx = self.ctx.get_function_context()?;
         let opt_ctx = OptimizerContext::new(self.ctx.clone(), metadata.clone(), func_ctx)
             .with_settings(&settings)?

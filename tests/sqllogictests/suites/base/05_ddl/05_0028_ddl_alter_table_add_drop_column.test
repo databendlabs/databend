@@ -303,7 +303,7 @@ INSERT INTO `05_0028_add_col_if_not_exists`(a) VALUES(1)
 statement ok
 ALTER TABLE `05_0028_add_col_if_not_exists` ADD COLUMN IF NOT EXISTS a int AUTOINCREMENT ORDER
 
-query TT
+query IT
 SELECT * FROM `05_0028_add_col_if_not_exists`
 ----
 1 b

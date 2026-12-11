@@ -123,6 +123,9 @@ impl<'a> PhysicalFormat for HashJoinFormatter<'a> {
                 s += "min_max,";
             }
             s = s.trim_end_matches(',').to_string();
+            if rf.op != databend_common_sql::plans::RuntimeFilterOp::Eq {
+                s.push_str(&format!(", op:{}", rf.op.sql_symbol()));
+            }
             build_runtime_filters.push(FormatTreeNode::new(s));
         }
 

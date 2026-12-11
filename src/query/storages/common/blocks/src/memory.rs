@@ -58,12 +58,7 @@ impl Default for InMemoryRecursiveDataEntry {
     }
 }
 
-pub type InMemoryRecursiveData<K> = HashMap<K, Arc<InMemoryRecursiveDataEntry>>;
-
 pub static IN_MEMORY_DATA: LazyLock<Arc<RwLock<InMemoryData<InMemoryDataKey>>>> =
-    LazyLock::new(|| Arc::new(Default::default()));
-
-pub static IN_MEMORY_R_CTE_DATA: LazyLock<Arc<RwLock<InMemoryRecursiveData<InMemoryDataKey>>>> =
     LazyLock::new(|| Arc::new(Default::default()));
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]

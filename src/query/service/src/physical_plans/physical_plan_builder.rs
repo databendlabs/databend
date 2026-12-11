@@ -37,6 +37,7 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 
 use crate::physical_plans::explain::PlanStatsInfo;
+use crate::physical_plans::finalize_broadcast_right_joins;
 use crate::physical_plans::optimize_distributed_fuse_pruning;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::recount_materialized_cte_refs;
@@ -54,6 +55,7 @@ pub struct PhysicalPlanBuilder {
     pub cte_schemas: HashMap<String, DataSchemaRef>,
     pub is_cte_required_columns_collected: bool,
     pub build_depth: usize,
+    pub in_recursive_cte: bool,
     /// Scan IDs that can use the post-pruning block metadata exchange if their finalized
     /// physical-plan fragment runs on all executors.
     pub distributed_fuse_pruning_scans: HashSet<usize>,
@@ -72,6 +74,7 @@ impl PhysicalPlanBuilder {
             cte_schemas: HashMap::new(),
             is_cte_required_columns_collected: false,
             build_depth: 0,
+            in_recursive_cte: false,
             distributed_fuse_pruning_scans: HashSet::new(),
         }
     }
@@ -115,10 +118,21 @@ impl PhysicalPlanBuilder {
 
         let mut plan = build_result?;
         if is_root_build {
+            let folded_tables: Vec<_> = self
+                .metadata
+                .read()
+                .folded_source_table_indexes()
+                .iter()
+                .copied()
+                .collect();
+            self.register_folded_source_tables(&folded_tables)?;
             if !self.cte_required_columns.is_empty() {
                 rename_duplicate_materialized_ctes(&mut plan);
                 recount_materialized_cte_refs(&mut plan);
             }
+            plan = finalize_broadcast_right_joins(&plan, || {
+                self.ctx.broadcast_registry().next_broadcast_id()
+            })?;
             plan = optimize_distributed_fuse_pruning(&plan, &self.distributed_fuse_pruning_scans);
             plan.adjust_plan_id(&mut 0);
             self.publish_synchronous_pruning_stats(&plan);

@@ -84,11 +84,14 @@ where A: super::TypeCheckAdapter
             || matches!(self.bind_context.expr_context, ExprContext::GroupClaue);
         // A persisted table key keeps the list too: it is evaluated on written
         // blocks, where a subquery cannot run, and the threshold is a setting of
-        // the session that binds it.
+        // the session that binds it. The body of a SQL UDF keeps the list as
+        // well: it is bound with a metadata of its own, which the query never
+        // sees, so the columns of the subquery would be unknown to the plan.
         if list.len() >= inlist_to_join_threshold
             && !in_lambda
             && !in_grouping_key
             && !self.binding_table_key
+            && !self.binding_udf_body
         {
             let deref!((expr_scalar, expr_ty)) = self.resolve_core(arena, expr)?;
             let deref!((subquery, data_type)) =

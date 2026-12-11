@@ -70,6 +70,21 @@ drop row access policy if exists rap_multi_case;
 statement ok
 undrop table rap_multi_test;
 
+## The row access policy was dropped while the table was dropped. The binding is kept,
+## so reads and DML fail closed instead of returning every row.
+statement error (?s)1131.*DROP ALL ROW ACCESS POLICIES
+select * from rap_multi_test order by id;
+
+statement error (?s)1131.*DROP ALL ROW ACCESS POLICIES
+update rap_multi_test set id = 20 where id = 2;
+
+## The name of a dropped policy no longer resolves; DROP ALL removes the binding by id.
+statement error 1131
+alter table rap_multi_test drop row access policy rap_multi_case;
+
+statement ok
+alter table rap_multi_test drop all row access policies;
+
 query ITT
 select * from rap_multi_test order by id;
 ----
@@ -1006,17 +1021,22 @@ DROP TABLE employees;
 statement ok
 DROP MASKING POLICY mask_ssn_conditional;
 
-## policy invalid
+## The masking policy was dropped while the table was dropped. The binding is kept,
+## so reading the masked column fails closed; other columns stay readable.
 statement ok
 UNDROP TABLE employees;
 
-query ITTITT
+statement error (?s)1134.*ALTER TABLE "\w+"\."employees" MODIFY COLUMN "ssn" UNSET MASKING POLICY
 select * from employees;
-----
-1 Alice 123-45-6789 100000 Engineering hr_admin
-2 Bob 987-65-4321 80000 Sales regular_user
-3 Charlie 456-78-9012 120000 Engineering regular_user
 
+query IT
+select id, name from employees order by id;
+----
+1 Alice
+2 Bob
+3 Charlie
+
+## Replacing the binding requires unsetting the dangling one first.
 statement ok
 CREATE MASKING POLICY mask_ssn_conditional AS (val STRING, user_role STRING) RETURNS STRING ->
   CASE
@@ -1024,6 +1044,19 @@ CREATE MASKING POLICY mask_ssn_conditional AS (val STRING, user_role STRING) RET
     ELSE '***-**-****'
   END
 COMMENT = 'Mask SSN conditionally based on role';
+
+statement error 1132
+ALTER TABLE employees modify column ssn SET MASKING POLICY mask_ssn_conditional using (ssn, role);
+
+statement ok
+ALTER TABLE employees modify column ssn UNSET MASKING POLICY;
+
+query ITTITT
+select * from employees order by id;
+----
+1 Alice 123-45-6789 100000 Engineering hr_admin
+2 Bob 987-65-4321 80000 Sales regular_user
+3 Charlie 456-78-9012 120000 Engineering regular_user
 
 statement ok
 ALTER TABLE employees modify column ssn SET MASKING POLICY mask_ssn_conditional using (ssn, role);
@@ -1161,3 +1194,55 @@ DROP ROLE rap_role_7_day;
 
 statement ok
 DROP ROLE rap_role_1_day;
+
+## The hints for dangling policy bindings quote the names, so they run as shown.
+statement ok
+CREATE TABLE "Dangling-T"(id INT, "Secret Col" STRING);
+
+statement ok
+INSERT INTO "Dangling-T" VALUES (1, 'raw-one'), (5, 'raw-five');
+
+statement ok
+CREATE MASKING POLICY dangling_quoted_mask AS (val STRING) RETURNS STRING -> '***';
+
+statement ok
+CREATE ROW ACCESS POLICY dangling_quoted_rows AS (id INT) RETURNS BOOLEAN -> id < 3;
+
+statement ok
+ALTER TABLE "Dangling-T" MODIFY COLUMN "Secret Col" SET MASKING POLICY dangling_quoted_mask;
+
+statement ok
+ALTER TABLE "Dangling-T" ADD ROW ACCESS POLICY dangling_quoted_rows ON (id);
+
+statement ok
+DROP TABLE "Dangling-T";
+
+statement ok
+DROP MASKING POLICY dangling_quoted_mask;
+
+statement ok
+DROP ROW ACCESS POLICY dangling_quoted_rows;
+
+statement ok
+UNDROP TABLE "Dangling-T";
+
+statement error (?s)1131.*ALTER TABLE "\w+"\."Dangling-T" DROP ALL ROW ACCESS POLICIES
+SELECT id FROM "Dangling-T";
+
+statement ok
+ALTER TABLE "Dangling-T" DROP ALL ROW ACCESS POLICIES;
+
+statement error (?s)1134.*ALTER TABLE "\w+"\."Dangling-T" MODIFY COLUMN "Secret Col" UNSET MASKING POLICY
+SELECT "Secret Col" FROM "Dangling-T";
+
+statement ok
+ALTER TABLE "Dangling-T" MODIFY COLUMN "Secret Col" UNSET MASKING POLICY;
+
+query IT
+SELECT id, "Secret Col" FROM "Dangling-T" ORDER BY id;
+----
+1 raw-one
+5 raw-five
+
+statement ok
+DROP TABLE "Dangling-T";

@@ -1,0 +1,33 @@
+# Only the history log user creates objects in system_history; root is denied too.
+statement ok
+drop database if exists history_ddl_db;
+
+statement ok
+drop database if exists history_ddl_db2;
+
+statement ok
+create database history_ddl_db;
+
+statement error 1063
+create database system_history;
+
+statement error 1063
+create or replace database system_history;
+
+statement error 1063
+create database if not exists SYSTEM_HISTORY;
+
+statement error 1063
+alter database history_ddl_db rename to system_history;
+
+statement error 1063
+create view system_history.v as select 1;
+
+statement error 1063
+create or replace view system_history.query_history as select 1;
+
+statement ok
+alter database history_ddl_db rename to history_ddl_db2;
+
+statement ok
+drop database history_ddl_db2;

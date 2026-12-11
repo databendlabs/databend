@@ -1212,7 +1212,7 @@ SELECT to_decimal('1,234.56', '9G999D99');
 ----
 1235
 
-query I
+query R
 SELECT to_decimal('-1234.56');
 ----
 -1235

@@ -10,7 +10,7 @@ set force_join_data_spill = 1;
 statement ok
 set disable_join_reorder = 1;
 
-query I
+query TI
 select
     o_comment, c_custkey
 from
@@ -43,7 +43,7 @@ order by o_comment
  Tiresias above the blithely ironic packages w 101
 
 
-query I
+query T
 select
     o_comment
 from

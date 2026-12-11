@@ -75,12 +75,12 @@ use crate::io::granule_index::materialize_cluster_key_columns;
 use crate::io::write::GranuleIndexState;
 use crate::io::write::JsonPathStatisticsBuilder;
 use crate::io::write::SpatialIndexState;
+use crate::io::write::VirtualColumnBuilder;
+use crate::io::write::VirtualColumnState;
 use crate::io::write::WriteSettings;
 use crate::io::write::block_index::BlockIndexSpec;
 use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::PendingIndexFile;
-use crate::io::write::virtual_column_builder::VirtualColumnBuilder;
-use crate::io::write::virtual_column_builder::VirtualColumnState;
 use crate::operations::column_parquet_metas;
 use crate::statistics::ClusterStatsGenerator;
 use crate::statistics::ClusterStatsState;
@@ -279,38 +279,51 @@ pub struct PendingBlockSerialization {
 }
 
 impl PendingBlockSerialization {
-    async fn write_down(self, dal: &Operator) -> Result<ExtendedBlockMeta> {
+    /// Uploads the block and the files it refers to. `concurrent` uploads them in parallel,
+    /// timed as a single stage.
+    async fn write_down(self, dal: &Operator, concurrent: bool) -> Result<ExtendedBlockMeta> {
         let block_location = self.block_meta.location.0.clone();
         let mut build = self.timings;
         let mut upload = BlockWriteTimings::default();
         let file_size = self.block_raw_data.len();
+        let virtual_columns = self
+            .virtual_column_state
+            .as_ref()
+            .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone());
+        let virtual_column_size = virtual_columns
+            .as_ref()
+            .map_or(0, |meta| meta.virtual_column_size);
 
-        let start = Instant::now();
-        BlockWriter::write_down_data_block(dal, self.block_raw_data, &block_location).await?;
-        upload.add("upload_data", start.elapsed());
-
-        let start = Instant::now();
-        BlockWriter::write_down_indexes(dal, self.block_indexes).await?;
-        upload.add("upload_indexes", start.elapsed());
-
-        let start = Instant::now();
-        BlockWriter::write_down_granule_index_state(dal, self.granule_index_state).await?;
-        for payload in self.granule_index_payloads {
-            write_data(payload.data, dal, &payload.location.0).await?;
-        }
-        upload.add("upload_granule_index", start.elapsed());
-
-        let start = Instant::now();
-        let mut virtual_column_size = 0;
-        let virtual_columns = if let Some(state) = self.virtual_column_state {
-            let meta = state.draft_virtual_block_meta.virtual_columns.clone();
-            virtual_column_size = meta.as_ref().map_or(0, |meta| meta.virtual_column_size);
-            BlockWriter::write_down_virtual_column_state(dal, Some(state)).await?;
-            meta
+        let data = BlockWriter::write_down_data_block(dal, self.block_raw_data, &block_location);
+        let indexes = BlockWriter::write_down_indexes(dal, self.block_indexes);
+        let granule_index = BlockWriter::write_down_granule_index_files(
+            dal,
+            self.granule_index_state,
+            self.granule_index_payloads,
+        );
+        let virtual_column =
+            BlockWriter::write_down_virtual_column_state(dal, self.virtual_column_state);
+        if concurrent {
+            let start = Instant::now();
+            tokio::try_join!(data, indexes, granule_index, virtual_column)?;
+            upload.add("upload_concurrent", start.elapsed());
         } else {
-            None
-        };
-        upload.add("upload_virtual_columns", start.elapsed());
+            let start = Instant::now();
+            data.await?;
+            upload.add("upload_data", start.elapsed());
+
+            let start = Instant::now();
+            indexes.await?;
+            upload.add("upload_indexes", start.elapsed());
+
+            let start = Instant::now();
+            granule_index.await?;
+            upload.add("upload_granule_index", start.elapsed());
+
+            let start = Instant::now();
+            virtual_column.await?;
+            upload.add("upload_virtual_columns", start.elapsed());
+        }
         build.snapshot("uploaded");
 
         if build.total() + upload.total() >= SLOW_BLOCK_WRITE {
@@ -443,7 +456,20 @@ impl BlockWriter {
         dal: &Operator,
         pending: PendingBlockSerialization,
     ) -> Result<ExtendedBlockMeta> {
-        pending.write_down(dal).await
+        pending.write_down(dal, false).await
+    }
+
+    /// Concurrent counterpart to [`Self::write_down`]: writes the data block, its indexes,
+    /// granule index files, and virtual columns in parallel. A block the writer already
+    /// wrote is returned as is.
+    pub async fn write_down_serialized_block_concurrent(
+        dal: &Operator,
+        serialized: BlockSerialization,
+    ) -> Result<ExtendedBlockMeta> {
+        match serialized {
+            BlockSerialization::Pending(pending) => pending.write_down(dal, true).await,
+            BlockSerialization::Written(meta) => Ok(meta),
+        }
     }
 
     pub async fn write_down_data_block(
@@ -581,6 +607,19 @@ impl BlockWriter {
             write_data(mins.data, dal, &mins.layout.location.0).await?;
         }
         write_data(state.offsets.data, dal, &state.offsets.layout.location.0).await
+    }
+
+    /// Writes the granule index files of a block and the granule-level index payloads.
+    async fn write_down_granule_index_files(
+        dal: &Operator,
+        granule_index_state: Option<GranuleIndexState>,
+        payloads: Vec<crate::io::granule_index::PendingGranuleIndexPayload>,
+    ) -> Result<()> {
+        Self::write_down_granule_index_state(dal, granule_index_state).await?;
+        for payload in payloads {
+            write_data(payload.data, dal, &payload.location.0).await?;
+        }
+        Ok(())
     }
 
     pub async fn write_down_virtual_column_state(

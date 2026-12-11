@@ -147,5 +147,82 @@ DROP ROW ACCESS POLICY clone_visible_rows
 statement ok
 UNSET VARIABLE secured_snapshot
 
+# A dropped clone keeps its policy bindings. When the policies are dropped before the clone
+# is undropped, the undropped clone must not come back unprotected: reads fail closed until
+# the dangling bindings are removed.
+statement ok
+CREATE TABLE parked_source(id INT, secret STRING)
+
+statement ok
+INSERT INTO parked_source VALUES (1, 'raw-one'), (3, 'raw-three')
+
+statement ok
+CREATE MASKING POLICY parked_mask AS (val STRING) RETURNS STRING -> '***'
+
+statement ok
+CREATE ROW ACCESS POLICY parked_rows AS (id INT) RETURNS BOOLEAN -> id < 3
+
+statement ok
+ALTER TABLE parked_source MODIFY COLUMN secret SET MASKING POLICY parked_mask
+
+statement ok
+ALTER TABLE parked_source ADD ROW ACCESS POLICY parked_rows ON (id)
+
+statement ok
+CREATE TABLE parked_clone CLONE parked_source
+
+query IT
+SELECT id, secret FROM parked_clone
+----
+1 ***
+
+statement ok
+DROP TABLE parked_clone
+
+statement ok
+ALTER TABLE parked_source MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE parked_source DROP ROW ACCESS POLICY parked_rows
+
+statement ok
+DROP MASKING POLICY parked_mask
+
+statement ok
+DROP ROW ACCESS POLICY parked_rows
+
+statement ok
+UNDROP TABLE parked_clone
+
+statement error (?s)1131.*DROP ALL ROW ACCESS POLICIES
+SELECT id FROM parked_clone
+
+statement ok
+ALTER TABLE parked_clone DROP ALL ROW ACCESS POLICIES
+
+statement error (?s)1134.*ALTER TABLE "db_clone_policy_validation"\."parked_clone" MODIFY COLUMN "secret" UNSET MASKING POLICY
+SELECT id, secret FROM parked_clone
+
+query I
+SELECT id FROM parked_clone ORDER BY id
+----
+1
+3
+
+statement ok
+ALTER TABLE parked_clone MODIFY COLUMN secret UNSET MASKING POLICY
+
+query IT
+SELECT id, secret FROM parked_clone ORDER BY id
+----
+1 raw-one
+3 raw-three
+
+statement ok
+DROP TABLE parked_clone
+
+statement ok
+DROP TABLE parked_source
+
 statement ok
 DROP DATABASE db_clone_policy_validation

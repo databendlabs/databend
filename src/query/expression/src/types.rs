@@ -27,6 +27,7 @@ pub mod generic;
 pub mod geography;
 pub mod geometry;
 pub mod interval;
+pub mod jsonb_codec;
 pub mod jsonb_writer;
 pub mod map;
 pub mod null;

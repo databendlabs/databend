@@ -59,7 +59,6 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
 #[cfg(feature = "storage-stage")]
@@ -102,6 +101,7 @@ use databend_common_expression::TableDataType;
 #[cfg(feature = "storage-stage")]
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::TableSchemaRef;
 use databend_common_io::prelude::InputFormatSettings;
 use databend_common_io::prelude::OutputFormatSettings;
 use databend_common_license::license::Feature;
@@ -119,7 +119,9 @@ use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_app::schema::DropTableByIdReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
+use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_metrics::storage::*;
 use databend_common_pipeline::core::LockGuard;
@@ -132,6 +134,7 @@ use databend_common_storage::FileStatus;
 use databend_common_storage::StageFileInfo;
 use databend_common_storage::StageFilesInfo;
 use databend_common_storage::StorageMetrics;
+use databend_common_storages_basic::RecursiveCteMemoryTable;
 use databend_common_storages_basic::ResultScan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_iceberg::IcebergTable;
@@ -147,27 +150,24 @@ use databend_query_storage_stage_support::ArrowIpcMode;
 use databend_query_storage_stage_support::StageTable;
 #[cfg(feature = "storage-stage")]
 use databend_query_storage_stage_support::infer_arrow_schema_from_file;
-use databend_storages_common_blocks::memory::IN_MEMORY_R_CTE_DATA;
-use databend_storages_common_blocks::memory::InMemoryDataKey;
 use databend_storages_common_session::SessionState;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_session::drop_table_by_id;
 use databend_storages_common_table_meta::meta::SnapshotTimestampValidationContext;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::table::OPT_KEY_RECURSIVE_CTE;
 use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
 use log::debug;
 use log::info;
 use log::warn;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::catalogs::Catalog;
 use crate::clusters::Cluster;
 use crate::clusters::ClusterHelper;
+use crate::history_tables::session::get_history_log_user;
 use crate::interpreters::common::LineageOrigin;
 use crate::locks::CoordinationManager;
 use crate::pipelines::executor::QueryPipelineExecutor;
@@ -266,7 +266,6 @@ impl QueryContext {
                 .cloned()
                 .unwrap_or_default();
             let table_id = table.get_table_info().ident.table_id;
-            let is_recursive_cte = table.options().contains_key(OPT_KEY_RECURSIVE_CTE);
             let drop_table_req = DropTableByIdReq {
                 if_exists: true,
                 tenant: tenant.clone(),
@@ -290,18 +289,6 @@ impl QueryContext {
                 let mut txn_mgr = txn_mgr_ref.lock();
                 txn_mgr.clear_temp_table_by_id(table_id);
             }
-
-            if is_recursive_cte {
-                let key = InMemoryDataKey {
-                    temp_prefix: if temp_prefix.is_empty() {
-                        None
-                    } else {
-                        Some(temp_prefix.clone())
-                    },
-                    table_id,
-                };
-                IN_MEMORY_R_CTE_DATA.write().remove(&key);
-            }
         }
         Ok(())
     }
@@ -314,6 +301,53 @@ impl QueryContext {
         ids.entry(logical_recursive_cte_id)
             .or_insert_with(GlobalUniq::unique)
             .clone()
+    }
+
+    /// Returns the working table of a recursive CTE scan, creating an empty one on first use.
+    ///
+    /// The table lives only in this query, so it is reachable by its internal name only
+    /// from this query's contexts.
+    pub fn get_or_create_recursive_cte_table(
+        &self,
+        table_name: &str,
+        schema: TableSchemaRef,
+    ) -> Result<Arc<dyn Table>> {
+        let mut tables = self.shared.recursive_cte_tables.write();
+        if let Some(table) = tables.get(table_name) {
+            return Ok(table.clone());
+        }
+
+        let table_info = TableInfo {
+            ident: TableIdent::new(tables.len() as u64, 0),
+            desc: format!("'{table_name}'"),
+            name: table_name.to_string(),
+            meta: TableMeta {
+                schema,
+                engine: "MEMORY".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let table: Arc<dyn Table> = RecursiveCteMemoryTable::try_create(table_info)?.into();
+        tables.insert(table_name.to_string(), table.clone());
+        Ok(table)
+    }
+
+    pub fn get_recursive_cte_table(&self, table_name: &str) -> Result<Arc<dyn Table>> {
+        self.shared
+            .recursive_cte_tables
+            .read()
+            .get(table_name)
+            .cloned()
+            .ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "recursive CTE working table {table_name} does not exist"
+                ))
+            })
+    }
+
+    pub fn clear_recursive_cte_tables(&self) {
+        self.shared.recursive_cte_tables.write().clear();
     }
 
     fn check_data_sharing_license(&self, table_info: &TableInfo) -> Result<()> {
@@ -758,6 +792,34 @@ impl QueryContext {
         )
     }
 
+    /// Rejects user access to a `system_history` table that the history config hides.
+    /// Internal history jobs run as the history log user and are exempt, matching
+    /// `PrivilegeAccess::access_system_history`.
+    fn check_history_table_visible(
+        &self,
+        catalog: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<()> {
+        if catalog != CATALOG_DEFAULT
+            || !database.eq_ignore_ascii_case("system_history")
+            || !GlobalConfig::instance().log.history.is_invisible(table)
+        {
+            return Ok(());
+        }
+        let config = GlobalConfig::instance();
+        let cluster_id = self.get_cluster().get_cluster_id().unwrap_or_default();
+        let history_log_user =
+            get_history_log_user(config.query.tenant_id.tenant_name(), &cluster_id);
+        if self.get_current_user()?.identity() == history_log_user.identity() {
+            return Ok(());
+        }
+        Err(ErrorCode::InvalidArgument(format!(
+            "history table `{}` is invisible",
+            table
+        )))
+    }
+
     #[async_backtrace::framed]
     async fn get_table_from_shared(
         &self,
@@ -809,6 +871,7 @@ impl QueryContext {
             filter_id: usize,
             probe_expr: String,
             has_bloom: bool,
+            has_exact: bool,
             has_inlist: bool,
             has_min_max: bool,
             stats: RuntimeFilterStatsSnapshot,
@@ -833,6 +896,7 @@ impl QueryContext {
                     filter_id: entry.id,
                     probe_expr: entry.probe_expr.sql_display(),
                     has_bloom: entry.bloom.is_some(),
+                    has_exact: entry.exact.is_some(),
                     has_inlist: entry.inlist.is_some(),
                     has_min_max: entry.min_max.is_some(),
                     stats: entry.stats.snapshot(),
@@ -864,6 +928,7 @@ impl QueryContext {
                     filter_id,
                     probe_expr,
                     has_bloom,
+                    has_exact,
                     has_inlist,
                     has_min_max,
                     stats,
@@ -873,6 +938,9 @@ impl QueryContext {
                 } = filter;
 
                 let mut types = Vec::new();
+                if has_exact {
+                    types.push("exact");
+                }
                 if has_bloom {
                     types.push("bloom");
                 }
@@ -901,13 +969,14 @@ impl QueryContext {
                     )),
                 ];
 
-                if has_bloom {
+                if has_exact || has_bloom {
+                    let label = if has_exact { "exact" } else { "bloom" };
                     detail_children.push(FormatTreeNode::new(format!(
-                        "bloom rows filtered: {}",
+                        "{label} rows filtered: {}",
                         stats.bloom_rows_filtered
                     )));
                     detail_children.push(FormatTreeNode::new(format!(
-                        "bloom time: {:?}",
+                        "{label} time: {:?}",
                         Duration::from_nanos(stats.bloom_time_ns)
                     )));
                 }
@@ -1129,8 +1198,13 @@ impl QueryContext {
             .clone())
     }
 
-    pub(crate) fn get_row_fetch_io_semaphore(&self, max_threads: usize) -> Arc<Semaphore> {
-        self.shared.get_row_fetch_io_semaphore(max_threads)
+    pub(crate) fn get_row_fetch_semaphores(
+        &self,
+        max_io_requests: usize,
+        max_threads: usize,
+    ) -> databend_common_storages_fuse::operations::RowFetchSemaphores {
+        self.shared
+            .get_row_fetch_semaphores(max_io_requests, max_threads)
     }
 
     /// Tries to spawn a new asynchronous task, returning a JoinHandle for it.
@@ -1174,11 +1248,22 @@ mod tests {
         let ctx = fixture.new_query_ctx().await?;
         let child_ctx = QueryContext::create_from(&ctx);
 
-        let semaphore = ctx.get_row_fetch_io_semaphore(2);
-        let child_semaphore = child_ctx.get_row_fetch_io_semaphore(8);
+        let sem_a = ctx.get_row_fetch_semaphores(2, 3);
+        let sem_b = child_ctx.get_row_fetch_semaphores(8, 16);
 
-        assert!(Arc::ptr_eq(&semaphore, &child_semaphore));
-        assert_eq!(semaphore.available_permits(), 2);
+        assert!(Arc::ptr_eq(&sem_a.io, &sem_b.io));
+        assert!(Arc::ptr_eq(&sem_a.decode, &sem_b.decode));
+        assert!(Arc::ptr_eq(&sem_a.in_flight, &sem_b.in_flight));
+        assert_eq!(sem_a.io.available_permits(), 2);
+        assert_eq!(sem_a.decode.available_permits(), 3);
+        assert_eq!(sem_a.in_flight.available_permits(), 5);
+
+        // Two independent RowFetch operators in one query must obey one aggregate decode/in-flight cap.
+        let p1 = sem_a.decode.clone().try_acquire_owned().unwrap();
+        let p2 = sem_a.decode.clone().try_acquire_owned().unwrap();
+        let p3 = sem_b.decode.clone().try_acquire_owned().unwrap();
+        assert!(sem_b.decode.try_acquire().is_err());
+        drop((p1, p2, p3));
 
         Ok(())
     }

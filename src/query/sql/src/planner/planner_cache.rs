@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -46,6 +47,7 @@ use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use derive_visitor::Drive;
 use derive_visitor::Visitor;
 use itertools::Itertools;
+use parking_lot::RwLock;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -54,8 +56,14 @@ use crate::Planner;
 use crate::TableEntry;
 use crate::is_context_function;
 use crate::normalize_identifier;
+use crate::optimizer::ir::PlannedQuery;
+use crate::optimizer::ir::QueryPlan;
 use crate::planner::binder::MVSourceBindings;
 use crate::planner::context_values::resolve_context_values;
+use crate::planner::plan_cache_params::LiteralParams;
+use crate::planner::plan_cache_params::Param;
+use crate::planner::plan_cache_params::replace_params;
+use crate::planner::plan_cache_params::replaceable_in;
 use crate::plans::Plan;
 
 #[derive(Clone)]
@@ -77,6 +85,10 @@ pub struct PlanCacheItem {
     /// and added on hit: without them, a result would be cached under a key that other users
     /// and roles share.
     pub(crate) result_cache_key_extras: Vec<String>,
+    /// The literals the plan was built with, when it is cached under the key that holds them as
+    /// parameters, see `plan_cache_params`: the plan of other values is this plan with them
+    /// replaced. `None` when it is cached under the whole statement.
+    pub(crate) params: Option<Vec<Param>>,
 }
 
 static PLAN_CACHE: LazyLock<InMemoryLruCache<PlanCacheItem>> =
@@ -109,7 +121,7 @@ impl Planner {
         let mut visitor = TableRefVisitor {
             ctx: self.ctx.clone(),
             table_snapshots: vec![],
-            name_resolution_ctx,
+            name_resolution_ctx: name_resolution_ctx.clone(),
             cache_miss: false,
             has_security_policy: false,
             mv_sources: vec![],
@@ -129,16 +141,37 @@ impl Planner {
             .map(|source| mv_fingerprint(source.1, &mv_source_bindings[source]))
             .collect::<Vec<_>>();
 
-        let cache_key = self.planner_cache_key_for_stmt(
-            stmt,
-            visitor.has_security_policy,
-            &mv_fingerprints,
-            distributed,
-        )?;
+        let func_ctx = self.ctx.get_function_context()?;
+        let params =
+            LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx);
+        let key_of = |stmt: &dyn Display| {
+            self.planner_cache_key_for_stmt(
+                stmt,
+                visitor.has_security_policy,
+                &mv_fingerprints,
+                distributed,
+            )
+        };
+        let (cache_key, params) = match params {
+            Some(params) => {
+                // The statement is formatted once, for its key and for the plans of its values.
+                let formatted_stmt = stmt.to_string();
+                (
+                    key_of(&formatted_stmt)?,
+                    Some(BoundParams {
+                        cache_key: key_of(&params.key)?,
+                        params: params.params,
+                        formatted_stmt,
+                    }),
+                )
+            }
+            None => (key_of(stmt)?, None),
+        };
         Ok(Some(PlanCacheContext {
             cache_key,
             table_snapshots: visitor.table_snapshots,
             mv_source_bindings,
+            params,
         }))
     }
 
@@ -170,7 +203,7 @@ impl Planner {
     /// single-node context of the task service, and a local plan leaves a cluster unused.
     fn planner_cache_key_for_stmt(
         &self,
-        stmt: &Statement,
+        stmt: &dyn Display,
         has_security_policy: bool,
         mv_fingerprints: &[String],
         distributed: bool,
@@ -227,11 +260,30 @@ impl Planner {
         }
     }
 
-    pub(crate) async fn get_cache(&self, cache_ctx: &PlanCacheContext) -> Option<PlanCacheItem> {
+    /// The cached plan of the statement: the one cached for its parameters, with the values of
+    /// the statement, else the one cached under the whole statement.
+    pub(crate) async fn get_cache(&self, cache_ctx: &PlanCacheContext) -> Option<Plan> {
         debug_assert!(!cache_ctx.table_snapshots.is_empty());
 
+        if let Some(params) = &cache_ctx.params
+            && let Some(plan) = self
+                .get_cache_of_key(&params.cache_key, cache_ctx, Some(params))
+                .await
+        {
+            return Some(plan);
+        }
+        self.get_cache_of_key(&cache_ctx.cache_key, cache_ctx, None)
+            .await
+    }
+
+    async fn get_cache_of_key(
+        &self,
+        cache_key: &str,
+        cache_ctx: &PlanCacheContext,
+        params: Option<&BoundParams>,
+    ) -> Option<Plan> {
         let cache = LazyLock::force(&PLAN_CACHE);
-        let plan_item = cache.get(&cache_ctx.cache_key)?;
+        let plan_item = cache.get(cache_key)?;
 
         let settings = self.ctx.get_settings();
         if settings.changes().len() != plan_item.setting_changes.len()
@@ -248,6 +300,8 @@ impl Planner {
         if !cache_ctx.matches_metadata_tables(metadata.read().tables()) {
             return None;
         }
+
+        let plan = self.plan_of_params(&plan_item, params)?;
 
         if !plan_item.context_deps.is_empty() {
             let values = resolve_context_values(self.ctx.as_ref(), plan_item.context_deps)
@@ -272,7 +326,61 @@ impl Planner {
                 .result_cache_state()
                 .add_cache_key_extra(extra.clone());
         }
-        Some(plan_item.as_ref().clone())
+        Some(plan)
+    }
+
+    /// The cached plan for the literals `current`: the plan itself for the values it was built
+    /// with, else the plan with them replaced; `None` if they cannot be.
+    fn plan_of_params(
+        &self,
+        plan_item: &PlanCacheItem,
+        current: Option<&BoundParams>,
+    ) -> Option<Plan> {
+        let (cached, current) = match (&plan_item.params, current) {
+            (None, None) => return Some(plan_item.plan.clone()),
+            (Some(cached), Some(current)) => (cached, current),
+            _ => return None,
+        };
+        let Plan::Query {
+            s_expr,
+            metadata,
+            bind_context,
+            rewrite_kind,
+            formatted_ast,
+            ignore_result,
+        } = &plan_item.plan
+        else {
+            return None;
+        };
+        let (s_expr, metadata) = if *cached == current.params {
+            (s_expr.clone(), metadata.clone())
+        } else {
+            let func_ctx = self.ctx.get_function_context().ok()?;
+            let expr = replace_params(
+                s_expr.planned().ok()?.expr(),
+                cached,
+                &current.params,
+                &func_ctx,
+            )?;
+            (
+                Box::new(QueryPlan::Planned(PlannedQuery::new(expr))),
+                // Building the pipeline writes the source plan of a lazily read table, with the
+                // values pushed down to it, to the metadata: queries of other values must not
+                // share it.
+                Arc::new(RwLock::new(metadata.read().clone())),
+            )
+        };
+        Some(Plan::Query {
+            s_expr,
+            metadata,
+            bind_context: bind_context.clone(),
+            rewrite_kind: rewrite_kind.clone(),
+            // The query result cache is keyed by the statement, which holds the values.
+            formatted_ast: formatted_ast
+                .as_ref()
+                .map(|_| current.formatted_stmt.clone()),
+            ignore_result: *ignore_result,
+        })
     }
 
     /// Caches `plan`, which took `context_values` from `context_deps`.
@@ -294,8 +402,19 @@ impl Planner {
             return Ok(());
         }
 
+        // A plan that is not the plan of other values is cached under the whole statement, so
+        // that it does not replace the plan another statement of the same form cached.
+        let (cache_key, params) = match cache_ctx.params {
+            Some(params)
+                if replaceable_in(&plan, &params.params, &self.ctx.get_function_context()?) =>
+            {
+                (params.cache_key, Some(params.params))
+            }
+            _ => (cache_ctx.cache_key, None),
+        };
         let plan_item = PlanCacheItem {
             plan,
+            params,
             setting_changes: self.setting_changes(),
             variables: self.ctx.get_all_variables(),
             result_cache_uncacheable: !self.ctx.result_cache_state().cacheable(),
@@ -304,7 +423,7 @@ impl Planner {
             result_cache_key_extras: self.ctx.result_cache_state().cache_key_extras(),
         };
         let cache = LazyLock::force(&PLAN_CACHE);
-        cache.insert(cache_ctx.cache_key, plan_item);
+        cache.insert(cache_key, plan_item);
         Ok(())
     }
 
@@ -332,11 +451,22 @@ struct TableRefVisitor {
 }
 
 pub(crate) struct PlanCacheContext {
+    /// The key of the whole statement.
     cache_key: String,
     table_snapshots: Vec<TableSnapshot>,
     /// The bindings the key was built from. Binding the statement on a cache miss reuses them,
     /// so the plan cached under the key is built from the same bindings.
     mv_source_bindings: MVSourceBindings,
+    params: Option<BoundParams>,
+}
+
+/// The parameters of a statement.
+struct BoundParams {
+    /// The key of the statement without its parameters.
+    cache_key: String,
+    params: Vec<Param>,
+    /// The statement, which keys the query result cache.
+    formatted_stmt: String,
 }
 
 impl PlanCacheContext {
@@ -529,8 +659,12 @@ impl TableRefVisitor {
                         return;
                     }
                     // Its materialized views are read once the whole statement is known to be
-                    // cacheable: see `read_mv_source_bindings`.
-                    self.mv_sources.push((catalog_name, table.get_id()));
+                    // cacheable: see `read_mv_source_bindings`. A table that records no MV has
+                    // none to read; one created later rewrites its metadata, which changes the
+                    // table snapshot of the cached plan.
+                    if table.get_table_info().meta.may_have_materialized_views() {
+                        self.mv_sources.push((catalog_name, table.get_id()));
+                    }
                     if let Some(snapshot) = TableSnapshot::from_resolved_table(table.as_ref()) {
                         self.has_security_policy |= snapshot.has_security_policy();
                         self.table_snapshots.push(snapshot);

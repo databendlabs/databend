@@ -209,6 +209,11 @@ pub fn register(registry: &mut FunctionRegistry) {
     }));
 
     registry.register_function_factory("point_in_ellipses", point_in_ellipses);
+    registry
+        .properties
+        .entry("point_in_ellipses".to_string())
+        .or_default()
+        .scalar_args_from = Some(2);
 
     // point_in_polygon((x, y), [(x1, y1), (x2, y2), ...])
     let simple_polygon = FunctionFactory::Closure(Box::new(|_, args_type| {

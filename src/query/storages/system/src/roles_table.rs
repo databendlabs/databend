@@ -72,11 +72,11 @@ impl AsyncSystemTable for RolesTable {
             .map(|x| x.grants.roles().iter().sorted().join(", "))
             .collect();
 
-        let created_on = roles
+        let created_on: Vec<_> = roles
             .iter()
             .map(|role| role.created_on.timestamp_micros())
             .collect();
-        let update_on = roles
+        let update_on: Vec<_> = roles
             .iter()
             .map(|role| role.update_on.timestamp_micros())
             .collect();

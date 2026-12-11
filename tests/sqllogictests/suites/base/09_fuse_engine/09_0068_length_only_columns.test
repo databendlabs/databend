@@ -864,7 +864,7 @@ settings (enable_encoded_columns = 1) select octet_length(s) as l, count(*) from
 24 1
 29 1
 
-query IIT
+query III
 select id, octet_length(s), octet_length(n) from t where id % 4999 = 0 order by id
 ----
 0 0 NULL
@@ -879,7 +879,7 @@ select id, octet_length(s), octet_length(n) from t where id % 4999 = 0 order by 
 44991 0 16
 49990 2 16
 
-query IIT
+query III
 settings (enable_encoded_columns = 1) select id, octet_length(s), octet_length(n) from t where id % 4999 = 0 order by id
 ----
 0 0 NULL

@@ -350,7 +350,10 @@ impl DeserializeDataTransform {
 
         // Fill `BlockMetaIndex` as `DataBlock.meta` if query internal columns,
         // `TransformAddInternalColumns` will generate internal columns using `BlockMetaIndex` in next pipeline.
-        let offsets = if self.block_meta_options.query_internal_columns {
+        // Stream columns number the rows by these offsets too.
+        let offsets = if self.block_meta_options.query_internal_columns
+            || self.block_meta_options.update_stream_columns
+        {
             bitmap_selection.as_ref().map(selected_row_offsets)
         } else {
             None
@@ -369,12 +372,11 @@ impl DeserializeDataTransform {
 
     /// Whether the rows of `part` may be output as several blocks: virtual columns are
     /// decoded for the whole block, `_origin_block_row_num` numbers the rows of each
-    /// output block from zero, MERGE INTO target builds track whole blocks, and
-    /// `add_data_block_meta` remaps whole-block inverted/vector index scores per output block.
+    /// output block from zero, and `add_data_block_meta` remaps whole-block
+    /// inverted/vector index scores per output block.
     fn can_split_block(&self, part: &FuseBlockPartInfo) -> bool {
         self.virtual_reader.is_none()
             && !self.block_meta_options.update_stream_columns
-            && !self.block_meta_options.reserve_block_index
             && !(self.block_meta_options.query_internal_columns
                 && part.block_meta_index().is_some_and(|meta| {
                     meta.inverted_index_matches.is_some() || meta.vector_index_matches.is_some()
@@ -609,9 +611,9 @@ impl DeserializeDataTransform {
         }
 
         block = block.resort(&self.src_schema, &self.output_schema)?;
-        let offsets = self
-            .block_meta_options
-            .query_internal_columns
+        // Stream columns number the rows by their offsets in the block too.
+        let offsets = (self.block_meta_options.query_internal_columns
+            || self.block_meta_options.update_stream_columns)
             .then(|| Self::offsets_for_range(rows.start, rows.len, bitmap_selection.as_ref()));
 
         Ok(DecodedRange {

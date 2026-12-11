@@ -1193,6 +1193,11 @@ response=$(query_sql_with_auth "task_history_user_b:task_history_pwd" "CREATE TA
 check_response_error "$response"
 response=$(query_sql_with_auth "task_history_user_b:task_history_pwd" "EXECUTE TASK role_b_history_task")
 check_response_error "$response"
+# The recorded definition and comment hold `'` and `\`, which the task_run writes must quote.
+response=$(query_sql_with_auth "root:" "CREATE TASK quote_history_task COMMENT = 'it''s \\\\ ok' AS SELECT 'it''s', 'C:\\\\x'")
+check_response_error "$response"
+response=$(query_sql_with_auth "root:" "EXECUTE TASK quote_history_task")
+check_response_error "$response"
 
 sleep 5
 
@@ -1258,6 +1263,28 @@ if [ "$actual" = "$expected" ]; then
 else
     echo "❌ Expected TASK_HISTORY without TASK_NAME to only return available owner roles"
     echo "Expected: $expected"
+    echo "Actual  : $actual"
+    exit 1
+fi
+
+response=$(query_sql_with_auth "root:" "SELECT * FROM TASK_HISTORY(TASK_NAME => 'quote_history_task', RESULT_LIMIT => 1)")
+check_response_error "$response"
+check_task_history_schema "$response"
+actual=$(echo "$response" | jq -c '.data')
+comment=$(echo "$response" | jq -r '.data[0][3]')
+state=$(echo "$response" | jq -r '.data[0][6]')
+definition=$(echo "$response" | jq -r '.data[0][7]')
+expected_comment="it's \\ ok"
+expected_definition="SELECT 'it\\'s', 'C:\\\\x'"
+if [ "$state" = "SUCCEEDED" ] &&
+    [ "$comment" = "$expected_comment" ] &&
+    [ "$definition" = "$expected_definition" ]; then
+    echo "✅ TASK_HISTORY records definitions and comments containing quotes and backslashes"
+else
+    echo "❌ Expected TASK_HISTORY to record quote_history_task unchanged"
+    echo "State: $state"
+    echo "Comment: $comment (expected: $expected_comment)"
+    echo "Definition: $definition (expected: $expected_definition)"
     echo "Actual  : $actual"
     exit 1
 fi

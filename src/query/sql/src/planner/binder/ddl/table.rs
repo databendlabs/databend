@@ -859,8 +859,9 @@ impl Binder {
                 "CREATE TABLE CLONE supports only managed FUSE tables in the default catalog",
             ));
         }
-        let source = catalog
-            .get_table(&self.ctx.get_tenant(), &source_database, &source_table)
+        let source = self
+            .ctx
+            .get_table(&source_catalog_name, &source_database, &source_table)
             .await?;
         let source_info = source.get_table_info().clone();
         let source_database_id = catalog
