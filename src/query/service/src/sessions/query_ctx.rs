@@ -1198,15 +1198,6 @@ impl QueryContext {
             .clone())
     }
 
-    pub(crate) fn get_row_fetch_semaphores(
-        &self,
-        max_io_requests: usize,
-        max_threads: usize,
-    ) -> databend_common_storages_fuse::operations::RowFetchSemaphores {
-        self.shared
-            .get_row_fetch_semaphores(max_io_requests, max_threads)
-    }
-
     /// Tries to spawn a new asynchronous task, returning a JoinHandle for it.
     /// The task will run in the current context thread_pool not the global.
     #[track_caller]
@@ -1234,39 +1225,9 @@ pub fn convert_query_log_timestamp(time: SystemTime) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use databend_common_base::runtime::IoStatsSnapshot;
 
-    use super::QueryContext;
     use crate::test_kits::TestFixture;
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn row_fetch_io_semaphore_is_shared_by_child_contexts()
-    -> databend_common_exception::Result<()> {
-        let fixture = TestFixture::setup().await?;
-        let ctx = fixture.new_query_ctx().await?;
-        let child_ctx = QueryContext::create_from(&ctx);
-
-        let sem_a = ctx.get_row_fetch_semaphores(2, 3);
-        let sem_b = child_ctx.get_row_fetch_semaphores(8, 16);
-
-        assert!(Arc::ptr_eq(&sem_a.io, &sem_b.io));
-        assert!(Arc::ptr_eq(&sem_a.decode, &sem_b.decode));
-        assert!(Arc::ptr_eq(&sem_a.in_flight, &sem_b.in_flight));
-        assert_eq!(sem_a.io.available_permits(), 2);
-        assert_eq!(sem_a.decode.available_permits(), 3);
-        assert_eq!(sem_a.in_flight.available_permits(), 5);
-
-        // Two independent RowFetch operators in one query must obey one aggregate decode/in-flight cap.
-        let p1 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p2 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p3 = sem_b.decode.clone().try_acquire_owned().unwrap();
-        assert!(sem_b.decode.try_acquire().is_err());
-        drop((p1, p2, p3));
-
-        Ok(())
-    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn io_stats_merge() -> databend_common_exception::Result<()> {

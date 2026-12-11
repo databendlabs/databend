@@ -65,7 +65,6 @@ use databend_common_settings::Settings;
 use databend_common_sql::QueryLineage;
 use databend_common_storage::DataOperator;
 use databend_common_storage::StorageMetrics;
-use databend_common_storages_fuse::operations::RowFetchSemaphores;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_storages_common_session::ResolvedTempTables;
@@ -240,10 +239,6 @@ pub struct QueryContextShared {
     pub(super) sequence_visibility_checker_cache:
         tokio::sync::OnceCell<Arc<GrantObjectVisibilityChecker>>,
 
-    /// Limits concurrent RowFetch reads, in-flight chunks, and decodes across all pipelines and
-    /// QueryContext instances belonging to this query on the local node.
-    row_fetch_semaphores: OnceLock<RowFetchSemaphores>,
-
     #[cfg(feature = "python-udf")]
     pub(super) python_udf_workers:
         Mutex<Option<Arc<databend_query_script_udf_support::PythonQueryWorkers>>>,
@@ -341,20 +336,9 @@ impl QueryContextShared {
             logical_recursive_cte_runtime_ids: Arc::new(RwLock::new(HashMap::new())),
             visibility_checker_cache: Default::default(),
             sequence_visibility_checker_cache: Default::default(),
-            row_fetch_semaphores: Default::default(),
             #[cfg(feature = "python-udf")]
             python_udf_workers: Default::default(),
         }))
-    }
-
-    pub(super) fn get_row_fetch_semaphores(
-        &self,
-        max_io_requests: usize,
-        max_threads: usize,
-    ) -> RowFetchSemaphores {
-        self.row_fetch_semaphores
-            .get_or_init(|| RowFetchSemaphores::new(max_io_requests, max_threads))
-            .clone()
     }
 
     pub fn get_version(&self) -> &BuildInfoRef {
