@@ -66,12 +66,10 @@ pub struct InvertedIndexPruner {
     query: Box<dyn Query>,
     has_score: bool,
     /// The filter of the query rejects the rows the index did not match, so a
-    /// block or a granule without a match is pruned. Otherwise those rows may
-    /// still be output, and the index only tells the scan which rows matched.
+    /// block or a granule without a match is pruned, and the scan outputs only
+    /// the matched rows of the others. Otherwise those rows may still be output,
+    /// and the index only tells the scan which rows matched.
     match_required: bool,
-    /// The filter of the query is the index match alone: the rows the index did
-    /// not match fail it, so the scan outputs only the matched rows.
-    rows_only: bool,
 }
 
 impl InvertedIndexPruner {
@@ -100,9 +98,6 @@ impl InvertedIndexPruner {
             let match_required = push_down
                 .as_ref()
                 .is_some_and(PushDownInfo::filter_requires_index_match);
-            let rows_only = push_down
-                .as_ref()
-                .is_some_and(PushDownInfo::filter_only_use_index);
 
             return Ok(Some(Arc::new(InvertedIndexPruner {
                 index_name,
@@ -111,7 +106,6 @@ impl InvertedIndexPruner {
                 query: prepared.query,
                 has_score,
                 match_required,
-                rows_only,
             })));
         }
         Ok(None)
@@ -167,7 +161,7 @@ impl InvertedIndexPruner {
         Ok(Some(IndexMatches {
             rows,
             scores,
-            rows_only: self.rows_only,
+            rows_only: self.match_required,
         }))
     }
 }
