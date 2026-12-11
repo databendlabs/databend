@@ -44,6 +44,10 @@ pub struct RuntimeFilterPacket {
     pub id: usize,
     pub inlist: Option<Column>,
     pub min_max: Option<SerializableDomain>,
+    /// True when min/max tracking stayed active and below threshold, yet every observed build key
+    /// was NULL. Distinguished from `min_max: None, min_max_all_null: false` (disabled/overflowed).
+    #[serde(default)]
+    pub min_max_all_null: bool,
     pub bloom: Option<Vec<u64>>,
 }
 
@@ -109,6 +113,8 @@ struct FlightRuntimeFilterPacket {
     pub bloom: Option<usize>,
     pub inlist: Option<usize>,
     pub min_max: Option<SerializableDomain>,
+    #[serde(default)]
+    pub min_max_all_null: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
@@ -161,6 +167,7 @@ impl TryInto<DataBlock> for JoinRuntimeFilterPacket {
                     bloom: bloom_pos,
                     inlist: inlist_pos,
                     min_max: packet.min_max,
+                    min_max_all_null: packet.min_max_all_null,
                 });
             }
 
@@ -226,6 +233,7 @@ impl TryFrom<DataBlock> for JoinRuntimeFilterPacket {
                     inlist,
                     id: flight_packet.id,
                     min_max: flight_packet.min_max,
+                    min_max_all_null: flight_packet.min_max_all_null,
                 });
             }
 

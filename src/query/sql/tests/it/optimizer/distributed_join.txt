@@ -134,14 +134,8 @@ EvalScalar
 
 optimized_plan:
 Exchange(Merge)
-└── Join(Cross)
-    ├── build keys: []
-    ├── probe keys: []
-    ├── other filters: []
-    ├── Exchange(Broadcast)
-    │   └── EvalScalar
-    │       ├── scalars: [1 AS (#1)]
-    │       └── DummyTableScan(DummyTableScan { source_table_indexes: [] })
+└── EvalScalar
+    ├── scalars: [big_table.k (#0) AS (#0), 1 AS (#1)]
     └── Scan
         ├── table: default.big_table (#0)
         ├── filters: []

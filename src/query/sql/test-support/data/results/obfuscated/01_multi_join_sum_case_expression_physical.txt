@@ -25,7 +25,7 @@ Exchange
                     ├── keys is null equal: [false]
                     ├── filters: []
                     ├── build join filters:
-                    │   └── filter id:3, build key:d.a5t (#151), probe targets:[a.a0l (#8)@scan0], filter type:bloom,inlist,min_max
+                    │   └── filter id:5, build key:d.a5t (#151), probe targets:[a.a0l (#8)@scan0], filter type:bloom,inlist,min_max
                     ├── estimated rows: 58716607.09
                     ├── Exchange(Build)
                     │   ├── output columns: [sum(CASE WHEN d.a1v = '603020' THEN 1 ELSE 0 END) (#167), d.a5t (#151)]
@@ -64,7 +64,7 @@ Exchange
                         ├── keys is null equal: [false]
                         ├── filters: []
                         ├── build join filters:
-                        │   └── filter id:2, build key:c.a0m (#149), probe targets:[a.a0m (#9)@scan0], filter type:bloom,inlist,min_max
+                        │   └── filter id:4, build key:c.a0m (#149), probe targets:[a.a0m (#9)@scan0], filter type:bloom,inlist,min_max
                         ├── estimated rows: 58716607.09
                         ├── Exchange(Build)
                         │   ├── output columns: [c.a5m (#144), a0m (#149)]
@@ -92,7 +92,9 @@ Exchange
                             ├── filters: [b.a2c (#52) <= a.a0d (#0), b.a2k (#61) > a.a0d (#0)]
                             ├── build join filters:
                             │   ├── filter id:0, build key:b.a0k (#48), probe targets:[a.a0k (#7)@scan0], filter type:bloom,inlist,min_max
-                            │   └── filter id:1, build key:b.a0n (#50), probe targets:[a.a0n (#10)@scan0], filter type:bloom,inlist,min_max
+                            │   ├── filter id:1, build key:b.a0n (#50), probe targets:[a.a0n (#10)@scan0], filter type:bloom,inlist,min_max
+                            │   ├── filter id:2, build key:b.a2c (#52), probe targets:[a.a0d (#0)@scan0], filter type:min_max, op:>=
+                            │   └── filter id:3, build key:b.a2k (#61), probe targets:[a.a0d (#0)@scan0], filter type:min_max, op:<
                             ├── estimated rows: 59019257.39
                             ├── Exchange(Build)
                             │   ├── output columns: [b.a0k (#48), b.a0n (#50), b.a2c (#52), b.a2k (#61)]
@@ -116,6 +118,6 @@ Exchange
                                 ├── partitions total: 0
                                 ├── partitions scanned: 0
                                 ├── push downs: [filters: [a0c.a0d (#0) >= '20240526' and a0c.a0d (#0) <= '20250525'], limit: NONE]
-                                ├── apply join filters: [#3, #2, #0, #1]
+                                ├── apply join filters: [#5, #4, #0, #1, #2, #3]
                                 └── estimated rows: 62086049.42
 

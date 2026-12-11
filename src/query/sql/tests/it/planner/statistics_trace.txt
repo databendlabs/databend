@@ -135,7 +135,7 @@ Filter
                 ├── build keys: [customer.c_nationkey (#4)]
                 ├── probe keys: [customer.c_nationkey (#1)]
                 ├── other filters: [lt(customer.c_custkey (#0), customer.c_custkey (#3))]
-                ├── runtime filters: [#0: customer.c_nationkey (#4) -> customer.c_nationkey (#1)]
+                ├── runtime filters: [#0: customer.c_nationkey (#4) -> customer.c_nationkey (#1), #1: customer.c_custkey (#3) -> customer.c_custkey (#0)]
                 ├── Scan
                 │   ├── table: default.customer (#1)
                 │   ├── filters: [gte(customer.c_name (#5), 'Customer'), lt(customer.c_name (#5), 'Customes')]
@@ -146,6 +146,6 @@ Filter
                     ├── filters: []
                     ├── order by: []
                     ├── limit: NONE
-                    └── runtime filters: [#0: customer.c_nationkey (#1)]
+                    └── runtime filters: [#0: customer.c_nationkey (#1), #1: customer.c_custkey (#0)]
 
 

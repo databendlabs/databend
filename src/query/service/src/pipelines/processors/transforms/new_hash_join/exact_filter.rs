@@ -321,7 +321,9 @@ mod tests {
         let bks = vec![ci(0, ti.clone()), ci(1, ts_t.clone())];
         let rf = |id, ki, probe_targets| RuntimeFilterDesc {
             id,
+            op: databend_common_sql::plans::RuntimeFilterOp::Eq,
             build_key_index: Some(ki),
+            single_row_build: false,
             build_key: bks[ki].clone(),
             probe_targets,
             build_table_rows: Some(400_000),

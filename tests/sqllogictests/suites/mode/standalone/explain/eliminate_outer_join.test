@@ -645,7 +645,7 @@ HashJoin
 ├── keys is null equal: [false]
 ├── filters: []
 ├── build join filters:
-│   └── filter id:0, build key:t1.a (#1), probe targets:[t.a (#0)@scan0], filter type:inlist
+│   └── filter id:0, build key:t1.a (#1), probe targets:[t.a (#0)@scan0], filter type:inlist,min_max
 ├── estimated rows: 0.00
 ├── TableScan(Build)
 │   ├── table: default.eliminate_outer_join.time_table
