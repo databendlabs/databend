@@ -159,7 +159,7 @@ fn test_persisted_rejects_unquoted_names_that_are_not_plain() {
     assert!(error.1.contains("is not quoted"), "{}", error.1);
 
     // Each name is lexed as more than one token, or not as an identifier or keyword.
-    for name in ["not列", "select列", "~", ""] {
+    for name in ["not列", "select列", "~", "@s", "$1", "$abc", ""] {
         let error = format_sql(&column(name), FormatOptions::PERSISTED).unwrap_err();
         assert!(error.1.contains("is not quoted"), "{name:?}: {}", error.1);
     }
@@ -324,6 +324,8 @@ fn names_to_check() -> Vec<String> {
         r"a\",
         "~",
         "$1",
+        "$abc",
+        "@s",
         "select列",
         "current_date列",
         "From列",

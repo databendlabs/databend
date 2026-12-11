@@ -185,6 +185,10 @@ select * from identifier($tbl)
 statement error (?s)1065.*invalid table function name
 CALL "a$system.one --"()
 
+# A stage location is one token, but not a name.
+statement error (?s)1065.*invalid table function name
+CALL "@s"()
+
 statement ok
 set variable alias = 'a$numbers(1) union all select 42 --'
 

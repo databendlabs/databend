@@ -2063,8 +2063,20 @@ pub fn is_ident_token(name: &str) -> bool {
 }
 
 /// Whether `name`, written unquoted, is lexed as one identifier or keyword token.
+///
+/// `TokenKind::is_keyword` is true for every kind it does not list, such as
+/// `LiteralAtString` (`@stage`) or `ColumnPosition` (`$1`), so a keyword is also checked
+/// by its text: every keyword is spelled with ASCII letters, digits and `_`.
 pub fn is_ident_or_keyword_token(name: &str) -> bool {
-    single_token_kind(name).is_some_and(|kind| kind == TokenKind::Ident || kind.is_keyword())
+    match single_token_kind(name) {
+        Some(TokenKind::Ident) => true,
+        Some(kind) => {
+            kind.is_keyword()
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    }
 }
 
 pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
