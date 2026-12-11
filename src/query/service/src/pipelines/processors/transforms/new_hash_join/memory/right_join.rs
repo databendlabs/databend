@@ -77,6 +77,7 @@ impl Join for OuterRightHashJoin {
                 prepared.probed_rows,
                 None,
                 prepared.both_batch_limit,
+                prepared.scan_map_marked,
             )),
             Some(filter_executor) => Ok(OuterRightHashJoinStream::<true>::create(
                 prepared.probe_block,
@@ -86,6 +87,7 @@ impl Join for OuterRightHashJoin {
                 prepared.probed_rows,
                 Some(filter_executor),
                 prepared.both_batch_limit,
+                prepared.scan_map_marked,
             )),
         }
     }
@@ -108,6 +110,8 @@ impl Join for OuterRightHashJoin {
     }
 }
 
+/// Probes with a right outer join and marks matched build rows in `scan_map`, unless
+/// `scan_map_marked` says the probe stream has marked them already.
 struct OuterRightHashJoinStream<'a, const CONJUNCT: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
@@ -116,6 +120,7 @@ struct OuterRightHashJoinStream<'a, const CONJUNCT: bool> {
     probed_rows: &'a mut ProbedRows,
     filter_executor: Option<&'a mut FilterExecutor>,
     batch_limit: BatchRowLimit,
+    scan_map_marked: bool,
 }
 
 unsafe impl<'a, const CONJUNCT: bool> Send for OuterRightHashJoinStream<'a, CONJUNCT> {}
@@ -160,9 +165,11 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJU
 
             let Some(filter_executor) = CONJUNCT.then_some(self.filter_executor.as_mut()).flatten()
             else {
-                for row_ptr in &self.probed_rows.matched_build {
-                    self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
-                        [row_ptr.row_index as usize] = 1;
+                if !self.scan_map_marked {
+                    for row_ptr in &self.probed_rows.matched_build {
+                        self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
+                            [row_ptr.row_index as usize] = 1;
+                    }
                 }
                 return Ok(Some(data_block));
             };
@@ -196,6 +203,7 @@ impl<'a, const CONJUNCT: bool> OuterRightHashJoinStream<'a, CONJUNCT> {
         probed_rows: &'a mut ProbedRows,
         filter_executor: Option<&'a mut FilterExecutor>,
         batch_limit: BatchRowLimit,
+        scan_map_marked: bool,
     ) -> Box<dyn JoinStream + 'a> {
         Box::new(OuterRightHashJoinStream::<'a, CONJUNCT> {
             desc,
@@ -205,6 +213,7 @@ impl<'a, const CONJUNCT: bool> OuterRightHashJoinStream<'a, CONJUNCT> {
             probe_keys_stream,
             filter_executor,
             batch_limit,
+            scan_map_marked,
         })
     }
 }
