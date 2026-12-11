@@ -16,6 +16,12 @@ use clap::Parser;
 use databend_common_config::Config;
 use databend_common_config::MetaServiceCache;
 
+const DEFAULT: [MetaServiceCache; 3] = [
+    MetaServiceCache::User,
+    MetaServiceCache::Setting,
+    MetaServiceCache::ClusterNode,
+];
+
 #[derive(Parser)]
 struct Args {
     #[clap(flatten)]
@@ -43,7 +49,7 @@ fn test_meta_service_caches_from_flag() {
     assert!(Args::try_parse_from(unknown).is_err());
 
     let default = Args::try_parse_from(["databend-query"]).unwrap().config;
-    assert!(default.cache.meta_service_caches.is_empty());
+    assert_eq!(default.cache.meta_service_caches, DEFAULT);
 }
 
 /// A config file lists the names in a TOML array, and fails to load with any other name.
@@ -82,7 +88,8 @@ fn test_meta_service_caches_ownership() {
     assert!(cache.is_meta_service_cache_enabled(MetaServiceCache::Ownership));
 
     let deprecated: Config =
-        toml::from_str("[cache]\nmeta_service_ownership_cache = true\n").unwrap();
+        toml::from_str("[cache]\nmeta_service_ownership_cache = true\nmeta_service_caches = []\n")
+            .unwrap();
     let cache = deprecated.cache;
     assert!(cache.meta_service_caches.is_empty());
     assert!(cache.is_meta_service_cache_enabled(MetaServiceCache::Ownership));

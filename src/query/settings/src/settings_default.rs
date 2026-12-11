@@ -1698,7 +1698,7 @@ impl DefaultSettings {
                     range: None,
                 }),
                 ("enable_condition_cache", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
+                    value: UserSettingValue::UInt64(1),
                     desc: "Enable to cache the granules of a block where a prewhere filter selects rows",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
