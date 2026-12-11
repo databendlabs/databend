@@ -41,6 +41,7 @@ use std::sync::Arc;
 use databend_common_ast::Range;
 use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::GroupBy;
 use databend_common_ast::ast::Literal;
@@ -48,6 +49,7 @@ use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UnaryOperator;
+use databend_common_ast::ast::format_sql;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_expression::FoldRules;
 use databend_common_expression::FunctionContext;
@@ -176,6 +178,8 @@ impl LiteralParams {
             .map(|param| param.data_type.to_string())
             .collect::<Vec<_>>()
             .join(",");
+        // Like the key of the whole statement, the key is SQL text that tells statements apart.
+        let key_stmt = format_sql(&key_stmt, FormatOptions::SESSION_SQL).ok()?;
         Some(Self {
             key: format!("params:{types}\0{key_stmt}"),
             params,
