@@ -430,6 +430,7 @@ pub async fn commit_refresh_virtual_column(
                     block_idx,
                 },
                 block_meta: Arc::new(extended_block_meta),
+                ttl_filtered: false,
             };
             mutation_entries.push(entry);
         }
@@ -727,6 +728,7 @@ async fn prepare_vacuum_virtual_column_mutations(
                         column_hlls: column_hlls.map(BlockHLLState::Serialized),
                         column_top_n: None,
                     }),
+                    ttl_filtered: false,
                 });
 
                 continue;

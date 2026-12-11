@@ -35,7 +35,7 @@ use crate::operations::CompactBlockPartInfo;
 use crate::operations::CompactSourceMeta;
 use crate::operations::SerializeBlock;
 use crate::operations::SerializeDataMeta;
-use crate::operations::TtlRowFilter;
+use crate::operations::TransformTtlFilter;
 
 pub struct CompactSource {
     ctx: Arc<dyn TableContext>,
@@ -132,7 +132,7 @@ pub struct CompactTransform {
     block_reader: Arc<BlockReader>,
     storage_format: FuseStorageFormat,
     stream_ctx: Option<StreamContext>,
-    ttl: Option<TtlRowFilter>,
+    ttl: Option<TransformTtlFilter>,
 }
 
 impl CompactTransform {
@@ -141,7 +141,7 @@ impl CompactTransform {
         block_reader: Arc<BlockReader>,
         storage_format: FuseStorageFormat,
         stream_ctx: Option<StreamContext>,
-        ttl: Option<TtlRowFilter>,
+        ttl: Option<TransformTtlFilter>,
     ) -> Self {
         Self {
             scan_progress: ctx.get_scan_progress(),
@@ -191,24 +191,24 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
 
                 // concat blocks.
                 let mut block = DataBlock::concat(&blocks)?;
-                let mut ttl_deleted_rows = 0;
+                let mut ttl_filtered = false;
                 if let Some(ttl) = &self.ttl {
                     let rows = block.num_rows();
                     // Statistics do not prove every expiry (TIMESTAMP_TZ, an added column's
                     // default), so every row may go: the task then writes nothing.
                     block = ttl.filter(block)?;
-                    ttl_deleted_rows = (rows - block.num_rows()) as u64;
+                    ttl_filtered = block.num_rows() < rows;
                 }
 
-                let meta = Box::new(SerializeDataMeta::SerializeBlock(
-                    SerializeBlock::create_with_virtual_layout(
-                        index,
-                        ClusterStatsGenType::Generally,
-                        0,
-                        ttl_deleted_rows,
-                        virtual_column_layout,
-                    ),
-                ));
+                let mut serialize_block = SerializeBlock::create_with_virtual_layout(
+                    index,
+                    ClusterStatsGenType::Generally,
+                    0,
+                    0,
+                    virtual_column_layout,
+                );
+                serialize_block.ttl_filtered = ttl_filtered;
+                let meta = Box::new(SerializeDataMeta::SerializeBlock(serialize_block));
                 let new_block = block.add_meta(Some(meta))?;
                 Ok(vec![new_block])
             }

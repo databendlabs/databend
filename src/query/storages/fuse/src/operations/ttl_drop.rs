@@ -149,24 +149,34 @@ impl TtlRowFilter {
     }
 }
 
-/// Removes the expired rows of the blocks a RECLUSTER task rewrites, and counts them.
+/// Removes the expired rows of the blocks COMPACT and RECLUSTER rewrite. It counts them
+/// apart from the blocks, which a later step may merge or split.
 #[derive(Clone)]
 pub struct TransformTtlFilter {
-    filter: TtlRowFilter,
+    row_filter: TtlRowFilter,
     deleted_rows: Arc<AtomicU64>,
 }
 
 impl TransformTtlFilter {
-    pub fn new(filter: TtlRowFilter) -> Self {
+    pub fn new(row_filter: TtlRowFilter) -> Self {
         Self {
-            filter,
+            row_filter,
             deleted_rows: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// The rows the filter and its clones removed, for the serializers of the task to report.
+    /// The rows the filter and its clones removed, for the serializers to report.
     pub fn deleted_rows(&self) -> Arc<AtomicU64> {
         self.deleted_rows.clone()
+    }
+
+    /// `block` without its expired rows, which are counted.
+    pub fn filter(&self, block: DataBlock) -> Result<DataBlock> {
+        let rows = block.num_rows();
+        let block = self.row_filter.filter(block)?;
+        self.deleted_rows
+            .fetch_add((rows - block.num_rows()) as u64, Ordering::Relaxed);
+        Ok(block)
     }
 }
 
@@ -174,10 +184,6 @@ impl Transform for TransformTtlFilter {
     const NAME: &'static str = "TransformTtlFilter";
 
     fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
-        let rows = block.num_rows();
-        let block = self.filter.filter(block)?;
-        self.deleted_rows
-            .fetch_add((rows - block.num_rows()) as u64, Ordering::Relaxed);
-        Ok(block)
+        self.filter(block)
     }
 }

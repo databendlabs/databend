@@ -42,6 +42,7 @@ use databend_common_storages_fuse::operations::CompactSource as FuseCompactSourc
 use databend_common_storages_fuse::operations::CompactTransform;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::operations::TtlDrop;
 use databend_common_storages_fuse::operations::TtlRowFilter;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
@@ -204,7 +205,7 @@ impl IPhysicalPlan for CompactSource {
             max_threads,
         )?;
         let storage_format = table.get_storage_format();
-        let ttl_rows = self
+        let ttl_filter = self
             .ttl
             .as_ref()
             .map(|filters| {
@@ -213,15 +214,19 @@ impl IPhysicalPlan for CompactSource {
                     filters,
                     &block_reader.schema(),
                 )
+                .map(TransformTtlFilter::new)
             })
             .transpose()?;
+        // The serializers report the rows the filter removes: the vector layout may merge
+        // or split the blocks of the tasks before they are serialized.
+        let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
         builder.main_pipeline.add_block_meta_transformer(|| {
             CompactTransform::create(
                 builder.ctx.clone(),
                 block_reader.clone(),
                 storage_format,
                 stream_ctx.clone(),
-                ttl_rows.clone(),
+                ttl_filter.clone(),
             )
         });
         add_aggregate_state_reaggregate_transform(
@@ -247,7 +252,8 @@ impl IPhysicalPlan for CompactSource {
                 MutationKind::Compact,
                 self.table_meta_timestamps,
             )?;
-            proc.into_processor()
+            proc.with_upstream_deleted_rows(ttl_deleted_rows.clone())
+                .into_processor()
         })?;
 
         if is_lazy {

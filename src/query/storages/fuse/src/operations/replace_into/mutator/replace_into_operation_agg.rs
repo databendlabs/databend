@@ -221,6 +221,7 @@ impl PreparedReplaceMutation {
                     MutationLogEntry::ReplacedBlock {
                         index,
                         block_meta: Arc::new(extended_block_meta),
+                        ttl_filtered: false,
                     },
                     logical_deleted_rows,
                 ))

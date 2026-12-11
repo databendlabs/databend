@@ -110,11 +110,12 @@ pub struct TransformSerializeBlock {
     partial_update: Option<PartialUpdateOutput>,
     pending_merge_hll: bool,
     pending_logical_change: (u64, u64),
+    pending_ttl_filtered: bool,
     recluster_index_rows: Option<Vec<ReclusterIndexRowRange>>,
     recluster_output_row: u64,
     recluster_merged_names: Vec<String>,
     /// Rows a step before the serializers removed, which no block's log counts. The
-    /// serializers of a task share it and report it once their input finishes.
+    /// serializers that share it report it once their input finishes.
     upstream_deleted_rows: Option<Arc<AtomicU64>>,
 }
 
@@ -367,6 +368,7 @@ impl TransformSerializeBlock {
             recluster_merged_names: Vec::new(),
             pending_merge_hll: false,
             pending_logical_change: (0, 0),
+            pending_ttl_filtered: false,
             upstream_deleted_rows: None,
         })
     }
@@ -494,7 +496,7 @@ impl Processor for TransformSerializeBlock {
                     if input_data.is_empty() {
                         let entry = match self.kind {
                             // A compact task writes to a new segment: one whose rows all
-                            // expired replaces no block, and reports the rows it removed.
+                            // expired replaces no block.
                             MutationKind::Compact => MutationLogEntry::DoNothing,
                             // delete a whole block, block level
                             _ => MutationLogEntry::DeletedBlock {
@@ -514,6 +516,7 @@ impl Processor for TransformSerializeBlock {
                             serialize_block.logical_updated_rows,
                             serialize_block.logical_deleted_rows,
                         );
+                        self.pending_ttl_filtered = serialize_block.ttl_filtered;
                         self.state = State::NeedSerialize {
                             block: input_data,
                             stats_type: serialize_block.stats_type,
@@ -627,6 +630,7 @@ impl Processor for TransformSerializeBlock {
                 let merge_hll = std::mem::take(&mut self.pending_merge_hll);
                 let (logical_updated_rows, logical_deleted_rows) =
                     std::mem::take(&mut self.pending_logical_change);
+                let ttl_filtered = std::mem::take(&mut self.pending_ttl_filtered);
                 let extended_block_meta = match group {
                     Some(group) => {
                         let (mut whole_block, group) = futures::try_join!(
@@ -692,6 +696,7 @@ impl Processor for TransformSerializeBlock {
                             MutationLogEntry::ReplacedBlock {
                                 index,
                                 block_meta: Arc::new(extended_block_meta),
+                                ttl_filtered,
                             },
                             logical_updated_rows,
                             logical_deleted_rows,

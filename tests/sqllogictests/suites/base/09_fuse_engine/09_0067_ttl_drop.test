@@ -343,6 +343,34 @@ SELECT count(*), sum(id) FROM t_vector
 ----
 90 4905
 
+# A vector COMPACT merges the blocks of its tasks before writing them: the rows the
+# tasks filter out are still counted once.
+statement ok
+CREATE TABLE t_vector_compact (id INT, embedding VECTOR(2), expires TIMESTAMP, VECTOR INDEX idx(embedding) distance='l2') CLUSTER BY (embedding) TTL expires ROW_PER_BLOCK = 4
+
+statement ok
+INSERT INTO t_vector_compact VALUES (1, [1, 0], '2000-01-01 00:00:00'), (2, [2, 0], '2099-01-01 00:00:00')
+
+statement ok
+INSERT INTO t_vector_compact VALUES (3, [3, 0], '2000-01-01 00:00:00'), (4, [4, 0], '2099-01-01 00:00:00')
+
+statement ok
+INSERT INTO t_vector_compact VALUES (5, [5, 0], '2000-01-01 00:00:00'), (6, [6, 0], '2099-01-01 00:00:00')
+
+statement ok
+INSERT INTO t_vector_compact VALUES (7, [7, 0], '2000-01-01 00:00:00'), (8, [8, 0], '2099-01-01 00:00:00')
+
+statement ok
+OPTIMIZE TABLE t_vector_compact COMPACT
+
+query I
+SELECT id FROM t_vector_compact ORDER BY id
+----
+2
+4
+6
+8
+
 # Hilbert ranges hold the rows left after filtering, two to a block.
 statement ok
 CREATE TABLE t_hilbert (b INT, c INT, expires TIMESTAMP) CLUSTER BY HILBERT(b, c) TTL expires ROW_PER_BLOCK = 2 BLOCK_PER_SEGMENT = 2 RECLUSTER_DEPTH = 8

@@ -197,23 +197,6 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
         self.logical_updated_rows += mutation_logs.logical_updated_rows;
         self.logical_deleted_rows += mutation_logs.logical_deleted_rows;
         self.processed_log_entries += mutation_logs.entries.len();
-        if matches!(self.write_segment_ctx.kind, MutationKind::Compact)
-            && mutation_logs.logical_deleted_rows > 0
-        {
-            let thresholds = self.write_segment_ctx.thresholds;
-            for entry in &mutation_logs.entries {
-                if let MutationLogEntry::ReplacedBlock { block_meta, .. } = entry
-                    && thresholds.check_too_small(
-                        block_meta.block_meta.row_count as usize,
-                        block_meta.block_meta.block_size as usize,
-                        block_meta.block_meta.file_size as usize,
-                    )
-                {
-                    self.ttl_small_blocks
-                        .insert(block_meta.block_meta.location.0.clone());
-                }
-            }
-        }
         for entry in mutation_logs.entries {
             self.accumulate_log_entry(entry)?;
         }
@@ -394,7 +377,21 @@ impl TableMutationAggregator {
 
     pub fn accumulate_log_entry(&mut self, log_entry: MutationLogEntry) -> Result<()> {
         match log_entry {
-            MutationLogEntry::ReplacedBlock { index, block_meta } => {
+            MutationLogEntry::ReplacedBlock {
+                index,
+                block_meta,
+                ttl_filtered,
+            } => {
+                let meta = &block_meta.block_meta;
+                if ttl_filtered
+                    && self.write_segment_ctx.thresholds.check_too_small(
+                        meta.row_count as usize,
+                        meta.block_size as usize,
+                        meta.file_size as usize,
+                    )
+                {
+                    self.ttl_small_blocks.insert(meta.location.0.clone());
+                }
                 // UPDATE replacement blocks contain its after-images. MERGE/REPLACE
                 // replacement blocks only preserve unmatched rows; their added
                 // images arrive as AppendBlock entries.
