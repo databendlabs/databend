@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,7 +40,6 @@ use databend_common_storage::MutationStatus;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::Location;
-use databend_storages_common_table_meta::meta::SegmentInfo;
 use itertools::Itertools;
 use log::info;
 
@@ -64,6 +63,7 @@ use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
 use crate::io::TableFileOwner;
 use crate::io::WriteSettings;
+use crate::io::cache::BlockMetas;
 use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
@@ -291,65 +291,63 @@ impl MatchedAggregator {
         Ok(())
     }
 
+    async fn load_segment_blocks(&self, segment_idx: SegmentIndex) -> Result<BlockMetas> {
+        let location = self.segment_locations.get(&segment_idx).ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "unexpected, segment (idx {}) not found, during applying mutation log",
+                segment_idx
+            ))
+        })?;
+        if let Some(blocks) = self.config.segment_cache.lookup_block_metas(&location.0) {
+            return Ok(blocks);
+        }
+        let compact_segment_info = self
+            .config
+            .segment_cache
+            .get_for_table(
+                &self.config.file_owner,
+                &self.config.segment_reader,
+                location,
+            )
+            .await?;
+        self.config
+            .segment_cache
+            .block_metas(&location.0, || compact_segment_info.block_metas())
+    }
+
     #[async_backtrace::framed]
     pub(crate) async fn prepare_tasks(&mut self) -> Result<VecDeque<DataBlock>> {
         let start = Instant::now();
-        let mut segment_infos = HashMap::<SegmentIndex, SegmentInfo>::new();
-        let segment_indexes = if self.target_build_optimization {
-            self.meta_indexes
-                .iter()
-                .map(|(segment_idx, _)| *segment_idx)
-                .collect::<Vec<_>>()
-        } else {
-            self.block_mutation_row_offset
-                .keys()
-                .map(|prefix| split_prefix(*prefix).0 as usize)
-                .collect::<Vec<_>>()
-        };
-
-        for segment_idx in segment_indexes {
-            if let Entry::Vacant(entry) = segment_infos.entry(segment_idx) {
-                let location = self.segment_locations.get(&segment_idx).ok_or_else(|| {
-                    ErrorCode::Internal(format!(
-                        "unexpected, segment (idx {}) not found, during applying mutation log",
-                        segment_idx
-                    ))
-                })?;
-                let compact_segment_info = self
-                    .config
-                    .segment_cache
-                    .get_for_table(
-                        &self.config.file_owner,
-                        &self.config.segment_reader,
-                        location,
-                    )
-                    .await?;
-                entry.insert(compact_segment_info.try_into()?);
-            }
-        }
-
         let mut kinds = Vec::new();
         if self.target_build_optimization {
-            kinds.reserve(self.meta_indexes.len().max(1));
+            let mut by_segment: BTreeMap<SegmentIndex, Vec<BlockIndex>> = BTreeMap::new();
+            for (segment_idx, reverse_block_idx) in std::mem::take(&mut self.meta_indexes) {
+                by_segment
+                    .entry(segment_idx)
+                    .or_default()
+                    .push(reverse_block_idx);
+            }
             let mut logical_updated_rows = std::mem::take(&mut self.logical_updated_rows);
             let mut logical_deleted_rows = std::mem::take(&mut self.logical_deleted_rows);
-            for (segment_idx, reverse_block_idx) in &self.meta_indexes {
-                let segment_info = segment_infos.get(segment_idx).unwrap();
-                let block_idx = segment_info.blocks.len() - reverse_block_idx - 1;
-                info!(
-                    "[MERGE-INTO] Target build optimization applying: segment_idx={}, block_idx={}",
-                    segment_idx, block_idx
-                );
-                kinds.push(MatchedBlockMutationKind::Log {
-                    entry: MutationLogEntry::DeletedBlock {
-                        index: BlockMetaIndex {
-                            segment_idx: *segment_idx,
-                            block_idx,
+            for (segment_idx, reverse_block_idxs) in by_segment {
+                let block_count = self.load_segment_blocks(segment_idx).await?.len();
+                for reverse_block_idx in reverse_block_idxs {
+                    let block_idx = block_count - reverse_block_idx - 1;
+                    info!(
+                        "[MERGE-INTO] Target build optimization applying: segment_idx={}, block_idx={}",
+                        segment_idx, block_idx
+                    );
+                    kinds.push(MatchedBlockMutationKind::Log {
+                        entry: MutationLogEntry::DeletedBlock {
+                            index: BlockMetaIndex {
+                                segment_idx,
+                                block_idx,
+                            },
                         },
-                    },
-                    logical_updated_rows: std::mem::take(&mut logical_updated_rows),
-                    logical_deleted_rows: std::mem::take(&mut logical_deleted_rows),
-                });
+                        logical_updated_rows: std::mem::take(&mut logical_updated_rows),
+                        logical_deleted_rows: std::mem::take(&mut logical_deleted_rows),
+                    });
+                }
             }
             if kinds.is_empty() && (logical_updated_rows > 0 || logical_deleted_rows > 0) {
                 kinds.push(MatchedBlockMutationKind::Log {
@@ -361,36 +359,47 @@ impl MatchedAggregator {
         } else {
             let offsets = take_mutation_offsets(&mut self.block_mutation_row_offset)?;
             kinds.reserve(offsets.len());
-            for (prefix, (mut update_offsets, mut delete_offsets)) in offsets {
+            let mut by_segment: BTreeMap<SegmentIndex, Vec<(usize, UpdateOffset, DeleteOffset)>> =
+                BTreeMap::new();
+            for (prefix, (update_offsets, delete_offsets)) in offsets {
                 let (segment_idx, reverse_block_idx) = split_prefix(prefix);
-                let segment_idx = segment_idx as usize;
-                let segment_info = segment_infos.get(&segment_idx).unwrap();
-                let block_idx = segment_info.blocks.len() - reverse_block_idx as usize - 1;
-                assert!(block_idx < segment_info.blocks.len());
-                info!(
-                    "[MERGE-INTO] Applying mutation: segment_idx={}, block_idx={}",
-                    segment_idx, block_idx
-                );
+                by_segment.entry(segment_idx as usize).or_default().push((
+                    reverse_block_idx as usize,
+                    update_offsets,
+                    delete_offsets,
+                ));
+            }
+            // Decode one segment at a time so untouched block metadata is dropped before reading the next.
+            for (segment_idx, entries) in by_segment {
+                let blocks = self.load_segment_blocks(segment_idx).await?;
+                for (reverse_block_idx, mut update_offsets, mut delete_offsets) in entries {
+                    let block_idx = blocks.len() - reverse_block_idx - 1;
+                    assert!(block_idx < blocks.len());
+                    info!(
+                        "[MERGE-INTO] Applying mutation: segment_idx={}, block_idx={}",
+                        segment_idx, block_idx
+                    );
 
-                let logical_updated_rows = update_offsets.len() as u64;
-                let logical_deleted_rows = delete_offsets.len() as u64;
-                // Reuse the larger allocation instead of retaining a second set
-                // of offsets for every queued block. Counts above keep their roles.
-                if update_offsets.capacity() < delete_offsets.capacity() {
-                    std::mem::swap(&mut update_offsets, &mut delete_offsets);
+                    let logical_updated_rows = update_offsets.len() as u64;
+                    let logical_deleted_rows = delete_offsets.len() as u64;
+                    // Reuse the larger allocation instead of retaining a second set
+                    // of offsets for every queued block. Counts above keep their roles.
+                    if update_offsets.capacity() < delete_offsets.capacity() {
+                        std::mem::swap(&mut update_offsets, &mut delete_offsets);
+                    }
+                    update_offsets.extend(delete_offsets);
+
+                    kinds.push(MatchedBlockMutationKind::Apply {
+                        index: BlockMetaIndex {
+                            segment_idx,
+                            block_idx,
+                        },
+                        block_meta: blocks[block_idx].clone(),
+                        modified_offsets: update_offsets,
+                        logical_updated_rows,
+                        logical_deleted_rows,
+                    });
                 }
-                update_offsets.extend(delete_offsets);
-
-                kinds.push(MatchedBlockMutationKind::Apply {
-                    index: BlockMetaIndex {
-                        segment_idx,
-                        block_idx,
-                    },
-                    block_meta: segment_info.blocks[block_idx].clone(),
-                    modified_offsets: update_offsets,
-                    logical_updated_rows,
-                    logical_deleted_rows,
-                });
             }
             kinds.sort_unstable_by_key(|k| match k {
                 MatchedBlockMutationKind::Apply { index, .. } => {
