@@ -17,6 +17,8 @@
 mod entry;
 
 use databend_common_base::mem_allocator::DefaultGlobalAllocator;
+use databend_common_base::tls::TlsPolicy;
+use databend_common_base::tls::install_crypto_provider;
 use databend_meta_cli_config::Config;
 use databend_meta_cli_config::MetaConfig;
 use databend_meta_runtime::DatabendRuntime;
@@ -26,6 +28,9 @@ pub static GLOBAL_ALLOCATOR: DefaultGlobalAllocator = DefaultGlobalAllocator::cr
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
+    // Before anything opens a TLS connection.
+    install_crypto_provider(&TlsPolicy::default()).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
     let conf: MetaConfig = Config::load(true)?
         .try_into()
         .map_err(|e: String| anyhow::anyhow!(e))?;

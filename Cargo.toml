@@ -182,7 +182,7 @@ arrow-array = { version = "58.4.0" }
 arrow-buffer = { version = "58.4.0" }
 arrow-cast = { version = "58.4.0", features = ["prettyprint"] }
 arrow-data = { version = "58.4.0" }
-arrow-flight = { version = "58.4.0", features = ["tls-ring"] }
+arrow-flight = { version = "58.4.0", features = ["tls-aws-lc"] }
 arrow-ipc = { version = "58.4.0", features = ["lz4", "zstd"] }
 arrow-json = { version = "58.4.0" }
 arrow-ord = { version = "58.4.0" }
@@ -345,7 +345,7 @@ mlua = { version = "0.11", features = ["lua54", "vendored", "async", "serialize"
 mysql_async = { version = "0.37.1", default-features = false, features = [
     "minimal-rust",
     "rustls-tls",
-    "ring",
+    "aws-lc-rs",
     "tls12",
 ] }
 naive-cityhash = "0.2.0"
@@ -410,7 +410,7 @@ reqsign = { version = "0.16.5", default-features = false, features = ["services-
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "http2",
-    "rustls-tls-native-roots",
+    "rustls-tls-native-roots-no-provider",
     "cookies",
 ] }
 reqwest-hickory-resolver = "0.2"
@@ -419,8 +419,15 @@ roaring = { version = "^0.10", features = ["serde"] }
 rust_decimal = "1.26"
 rustc-hash = "2.1.0"
 rustix = { version = "0.38.37", features = ["fs"] }
-rustls = { version = "0.23.27", features = ["ring", "tls12"], default-features = false }
-rustls-pemfile = "2"
+# aws-lc-rs provides the post-quantum key exchange groups (ML-KEM). Patched for RUSTSEC-2026-0349
+# (downgrade to classical key exchange) since 0.23.46.
+rustls = { version = "0.23.48", default-features = false, features = [
+    "aws-lc-rs",
+    "prefer-post-quantum",
+    "logging",
+    "std",
+    "tls12",
+] }
 rustls-pki-types = "1"
 self_cell = "1.2.0"
 semver = "1.0.14"
@@ -468,11 +475,11 @@ thiserror = { version = "1" }
 tikv-jemalloc-ctl = { version = "0.6.0", features = ["use_std", "stats"] }
 tikv-jemalloc-sys = "0.6.0"
 tokio = { version = "1.54.1", features = ["full"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "aws-lc-rs", "tls12"] }
 tokio-stream = { version = "0.1.11", features = ["net"] }
 tokio-util = { version = "0.7.13" }
 toml = { version = "0.8", features = ["parse"] }
-tonic = { version = "0.14.5", features = ["transport", "codegen", "tls-native-roots"] }
+tonic = { version = "0.14.5", features = ["transport", "codegen", "tls-aws-lc", "tls-native-roots"] }
 tonic-prost = { version = "0.14.5" }
 tonic-prost-build = { version = "0.14.5" }
 tower = { version = "0.5.1", features = ["util"] }

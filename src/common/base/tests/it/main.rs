@@ -24,6 +24,7 @@ mod runtime;
 mod singleton_instance;
 mod string;
 mod time_series;
+mod tls;
 
 // runtime tests depends on the memory stat collector.
 #[global_allocator]

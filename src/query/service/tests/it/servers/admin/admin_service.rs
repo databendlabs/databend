@@ -19,8 +19,11 @@ use databend_common_base::base::get_free_tcp_port;
 use databend_query::servers::Server;
 use databend_query::servers::admin::AdminService;
 use databend_query::test_kits::*;
+use rustls::NamedGroup;
+use rustls::ProtocolVersion;
 
 use crate::tests::tls_constants::*;
+use crate::tests::tls_probe::probe_tls;
 
 // need to support local_addr, but axum_server do not have local_addr callback
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -54,6 +57,10 @@ async fn test_http_service_tls_server() -> anyhow::Result<()> {
     let resp = resp.unwrap();
     assert!(resp.status().is_success());
     assert_eq!("/v1/health", resp.url().path());
+
+    let (group, version) = probe_tls(listening).await?;
+    assert_eq!(group, NamedGroup::X25519MLKEM768);
+    assert_eq!(version, ProtocolVersion::TLSv1_3);
 
     Ok(())
 }

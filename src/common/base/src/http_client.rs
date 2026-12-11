@@ -80,7 +80,8 @@ pub fn get_global_http_client(
         // Disable http2 for better performance.
         builder = builder.http1_only();
 
-        // Enforce to use rustls (ring) backend.
+        // Use rustls, with the provider of `crate::tls`.
+        crate::tls::ensure_crypto_provider();
         builder = builder.use_rustls_tls();
 
         // Set dns resolver.
@@ -139,7 +140,8 @@ impl HttpClient {
         // Disable http2 for better performance.
         builder = builder.http1_only();
 
-        // Enforce to use rustls (ring) backend.
+        // Use rustls, with the provider of `crate::tls`.
+        crate::tls::ensure_crypto_provider();
         builder = builder.use_rustls_tls();
 
         // Set dns resolver.

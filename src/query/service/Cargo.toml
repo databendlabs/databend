@@ -163,7 +163,6 @@ redis = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -197,6 +196,7 @@ paimon = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 temp-env = { workspace = true }
+tokio-rustls = { workspace = true }
 wiremock = { workspace = true }
 
 [build-dependencies]

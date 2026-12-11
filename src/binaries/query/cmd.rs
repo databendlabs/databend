@@ -14,6 +14,8 @@
 
 use clap::Parser;
 use clap::Subcommand;
+use databend_common_base::tls::TlsPolicy;
+use databend_common_base::tls::install_crypto_provider;
 use databend_common_config::Config;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
@@ -62,6 +64,14 @@ impl Cmd {
                 config_file, e
             ))
         })?;
+
+        // Before `InnerConfig::init`, which may already reach object storage over TLS.
+        let tls_policy = TlsPolicy::try_create(
+            &config.query.tls_key_exchange_groups,
+            &config.query.tls_min_protocol_version,
+        )?;
+        install_crypto_provider(&tls_policy)?;
+
         InnerConfig::init(config, check_meta).await
     }
 }

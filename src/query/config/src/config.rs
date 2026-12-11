@@ -1788,6 +1788,24 @@ pub struct QueryConfig {
     #[clap(long, value_name = "VALUE", default_value = "localhost")]
     pub rpc_tls_query_service_domain_name: String,
 
+    /// TLS key exchange groups for every TLS connection of this process, in client
+    /// preference order. As a server, the order is not used: the client's order decides,
+    /// and the list only limits which groups are accepted.
+    ///
+    /// Supported: X25519MLKEM768, secp256r1MLKEM768, MLKEM768, MLKEM1024, X25519,
+    /// secp256r1 (P-256), secp384r1 (P-384).
+    #[clap(
+        long,
+        value_name = "VALUE",
+        value_delimiter = ',',
+        default_values_t = databend_common_base::tls::DEFAULT_KEY_EXCHANGE_GROUPS.map(String::from)
+    )]
+    pub tls_key_exchange_groups: Vec<String>,
+
+    /// Minimum TLS protocol version for every TLS connection of this process: "1.2" or "1.3".
+    #[clap(long, value_name = "VALUE", default_value = databend_common_base::tls::DEFAULT_MIN_PROTOCOL_VERSION)]
+    pub tls_min_protocol_version: String,
+
     /// TCP connect timeout for inter-node gRPC connections (in seconds).
     /// This only affects connection establishment, not request duration.
     /// Per-request timeout is controlled by the `flight_client_timeout` session setting.

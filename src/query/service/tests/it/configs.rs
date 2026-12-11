@@ -702,6 +702,7 @@ rpc_tls_server_cert = ""
 rpc_tls_server_key = ""
 rpc_tls_query_server_root_ca_cert = ""
 rpc_tls_query_service_domain_name = "localhost"
+tls_key_exchange_groups = ["X25519MLKEM768", "P-384"]
 table_engine_memory_enabled = true
 shutdown_wait_timeout_ms = 5000
 max_query_log_size = 10000
@@ -815,6 +816,11 @@ path = "_cache"
 
             assert_eq!("tenant_id_from_env", cfg.query.tenant_id);
             assert_eq!("Cloud Query", cfg.query.product_name);
+            assert_eq!(
+                vec!["X25519MLKEM768", "P-384"],
+                cfg.query.tls_key_exchange_groups
+            );
+            assert_eq!("1.2", cfg.query.tls_min_protocol_version);
             assert_eq!("access_key_id_from_env", cfg.storage.s3.access_key_id);
             assert_eq!("s3", cfg.storage.typ);
 
