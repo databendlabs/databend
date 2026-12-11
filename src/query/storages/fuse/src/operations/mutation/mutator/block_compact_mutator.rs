@@ -180,10 +180,11 @@ impl BlockCompactMutator {
             // Check the segment to be compacted.
             // Size of compacted segment should be in range R == [threshold, 2 * threshold]
             for (segment_idx, compact_segment) in segment_infos.into_iter() {
-                // A segment that expired as a whole is dropped and counts toward no limit.
+                // A segment that expired as a whole is dropped, and counts toward the limits.
                 if let Some(ttl) = &self.ttl
                     && ttl.segment_expired(&compact_segment)?
                 {
+                    checker.add_compacted(&compact_segment.summary);
                     lazy_parts.push(CompactLazyPartInfo {
                         segment_indices: vec![segment_idx],
                         compact_segments: vec![],
@@ -192,11 +193,11 @@ impl BlockCompactMutator {
                             summary: compact_segment.summary.clone(),
                         }),
                     });
-                    continue;
-                }
-                let segments_vec = checker.add(segment_idx, compact_segment);
-                for segments in segments_vec {
-                    checker.generate_part(segments, &mut lazy_parts);
+                } else {
+                    let segments_vec = checker.add(segment_idx, compact_segment);
+                    for segments in segments_vec {
+                        checker.generate_part(segments, &mut lazy_parts);
+                    }
                 }
 
                 if stop_after_next {
@@ -208,7 +209,7 @@ impl BlockCompactMutator {
                     CompactLimitState::Continue => {}
                     CompactLimitState::ReachedBlockLimit => {
                         // When the block limit is reached, we allow one more iteration
-                        // to include the next segment in compaction.
+                        // to include the next segment, compacted or dropped.
                         // This "+1" behavior ensures that previously un-compacted segments
                         // near the boundary are not skipped due to strict block counting.
                         stop_after_next = true;
@@ -242,7 +243,7 @@ impl BlockCompactMutator {
         // Status.
         let elapsed_time = start.elapsed();
         self.ctx.set_status_info(&format!(
-            "[BLOCK-COMPACT] Built lazy compact parts: {}, segments to compact: {}, elapsed: {:?}",
+            "[BLOCK-COMPACT] Built lazy compact parts: {}, segments to compact or drop: {}, elapsed: {:?}",
             lazy_parts.len(),
             checker.compacted_segment_cnt,
             elapsed_time
@@ -444,11 +445,9 @@ impl SegmentCompactChecker {
             return false;
         }
 
-        self.compacted_segment_cnt += segments.len();
-        self.compacted_imperfect_block_cnt += segments
-            .iter()
-            .map(|(_, info)| info.summary.block_count - info.summary.perfect_block_count)
-            .sum::<u64>();
+        for (_, info) in segments {
+            self.add_compacted(&info.summary);
+        }
         true
     }
 
@@ -508,6 +507,12 @@ impl SegmentCompactChecker {
                 deleted_segment: None,
             });
         }
+    }
+
+    /// Counts a segment toward the limits: one compacted, or one dropped as a whole.
+    fn add_compacted(&mut self, summary: &Statistics) {
+        self.compacted_segment_cnt += 1;
+        self.compacted_imperfect_block_cnt += summary.block_count - summary.perfect_block_count;
     }
 
     pub fn finalize(&mut self, parts: &mut Vec<CompactLazyPartInfo>) {

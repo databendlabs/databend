@@ -326,7 +326,8 @@ pub struct ReclusterMutator {
     virtual_column_layout_policy: VirtualColumnLayoutPolicy,
     /// Completes the summaries of the removed segments from their blocks.
     column_defaults: Arc<ColumnDefaults>,
-    /// Drop what the table TTL proves expired.
+    /// The table TTL: what it proves expired is dropped, and the tasks whose blocks may
+    /// hold expired rows filter them.
     pub(crate) ttl: Option<Arc<TtlDrop>>,
 }
 
