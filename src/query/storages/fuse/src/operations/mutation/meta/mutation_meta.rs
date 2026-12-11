@@ -103,8 +103,6 @@ pub enum CompactSourceMeta {
         metas: Vec<Arc<BlockMeta>>,
         index: BlockMetaIndex,
         virtual_column_layout: Option<VirtualColumnLayout>,
-        /// Remove the rows that expired by the TTL.
-        ttl_filter: bool,
     },
     Extras(CompactExtraInfo),
 }

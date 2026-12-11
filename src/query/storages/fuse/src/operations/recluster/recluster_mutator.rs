@@ -281,9 +281,6 @@ pub struct ReclusterFinalCarry {
     // data is mixed with older clustered blocks. Blocks written by this pass are not
     // in the set, which ends it.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
-    // Rounds only drop the segments that expired as a whole: a vector FINAL with
-    // nothing to rewrite (`VectorFinalPlan::Skip`).
-    pub(crate) ttl_only: bool,
 }
 
 impl ReclusterFinalCarry {
@@ -294,19 +291,11 @@ impl ReclusterFinalCarry {
         self.vector_full_pass = Some(Arc::new(blocks));
     }
 
-    /// Rescan the table with rounds that only drop the segments that expired.
-    pub fn start_ttl_only(&mut self) {
-        self.reset();
-        self.ttl_only = true;
-    }
-
-    /// Forgets the scan state, keeping a started vector full pass or TTL-only rounds.
+    /// Forgets the scan state, keeping a started vector full pass.
     pub fn reset(&mut self) {
         let vector_full_pass = self.vector_full_pass.take();
-        let ttl_only = self.ttl_only;
         *self = Self::default();
         self.vector_full_pass = vector_full_pass;
-        self.ttl_only = ttl_only;
     }
 
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.
@@ -1251,7 +1240,8 @@ impl ReclusterMutator {
                     );
                 }
                 let virtual_column_layout = planner.build();
-                // Rewriting the blocks removes their expired rows at no extra cost.
+                // Filter only the tasks whose blocks may hold expired rows: a task that
+                // filters cannot merge its inverted indexes.
                 let ttl_filter = self.ttl.as_ref().is_some_and(|ttl| {
                     block_metas
                         .iter()

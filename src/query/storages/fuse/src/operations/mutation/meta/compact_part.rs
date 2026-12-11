@@ -92,11 +92,7 @@ impl PartInfo for CompactBlockPartInfo {
         match self {
             Self::CompactExtraInfo(extra) => extra.hash(),
             Self::CompactTaskInfo(task) => task.hash(),
-            Self::DeletedSegment(segment) => {
-                let mut s = DefaultHasher::new();
-                segment.index.hash(&mut s);
-                s.finish()
-            }
+            Self::DeletedSegment(segment) => segment.hash(),
         }
     }
 }
@@ -150,9 +146,6 @@ pub struct CompactTaskInfo {
     pub blocks: Vec<Arc<BlockMeta>>,
     pub index: BlockMetaIndex,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
-    /// The rewrite removes the rows that expired by the TTL.
-    #[serde(default)]
-    pub ttl_filter: bool,
 }
 
 impl CompactTaskInfo {
@@ -160,13 +153,11 @@ impl CompactTaskInfo {
         blocks: Vec<Arc<BlockMeta>>,
         index: BlockMetaIndex,
         virtual_column_layout: Option<VirtualColumnLayout>,
-        ttl_filter: bool,
     ) -> Self {
         CompactTaskInfo {
             blocks,
             index,
             virtual_column_layout,
-            ttl_filter,
         }
     }
 

@@ -148,7 +148,7 @@ impl FuseTable {
 
     /// Compact blocks, also dropping what `ttl` proves expired.
     #[async_backtrace::framed]
-    pub async fn compact_blocks_with_ttl(
+    pub async fn compact_blocks(
         &self,
         ctx: Arc<dyn TableContext>,
         limits: CompactionLimits,

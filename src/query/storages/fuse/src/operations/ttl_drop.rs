@@ -35,8 +35,8 @@ use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 
 /// What COMPACT and RECLUSTER delete by the table TTL, decided from statistics: the
-/// segments and blocks proven expired, and which of the blocks they rewrite anyway may
-/// hold expired rows. Unexpired, NULL and unknown TTL values are kept.
+/// segments and blocks proven expired, and which of the blocks RECLUSTER rewrites anyway
+/// may hold expired rows. Unexpired, NULL and unknown TTL values are kept.
 #[derive(Clone)]
 pub struct TtlDrop {
     /// Built on NOT(predicate): a range that cannot keep a row has expired.
@@ -146,21 +146,10 @@ impl TtlRowFilter {
     }
 }
 
-/// Removes the expired rows of the blocks a RECLUSTER task rewrites.
-pub struct TransformTtlFilter {
-    filter: TtlRowFilter,
-}
-
-impl TransformTtlFilter {
-    pub fn new(filter: TtlRowFilter) -> Self {
-        Self { filter }
-    }
-}
-
-impl Transform for TransformTtlFilter {
+impl Transform for TtlRowFilter {
     const NAME: &'static str = "TransformTtlFilter";
 
     fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
-        self.filter.filter(block)
+        self.filter(block)
     }
 }

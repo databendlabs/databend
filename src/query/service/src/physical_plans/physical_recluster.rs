@@ -68,7 +68,6 @@ use databend_common_storages_fuse::operations::ReclusterTaskBudget;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
-use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::TtlRowFilter;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
@@ -304,22 +303,17 @@ impl Recluster {
         let schema = table.schema_with_stream();
         // Expired rows are removed before any layout, which sizes its output by the rows
         // it receives.
-        let ttl_filter = match (task.ttl_filter, &self.ttl) {
-            (false, _) => None,
-            (true, Some(filters)) => Some(TtlRowFilter::try_create(
-                builder.ctx.get_function_context()?,
-                filters,
-                &schema,
-            )?),
-            (true, None) => {
-                return Err(ErrorCode::Internal(
-                    "recluster task filters expired rows without a TTL",
-                ));
-            }
-        };
+        let ttl_filter = self
+            .ttl
+            .as_ref()
+            .filter(|_| task.ttl_filter)
+            .map(|filters| {
+                TtlRowFilter::try_create(builder.ctx.get_function_context()?, filters, &schema)
+            })
+            .transpose()?;
         let add_ttl_filter = |pipeline: &mut Pipeline| {
             if let Some(filter) = &ttl_filter {
-                pipeline.add_transformer(|| TransformTtlFilter::new(filter.clone()));
+                pipeline.add_transformer(|| filter.clone());
             }
         };
         let mut cluster_stats_gen = table.get_cluster_stats_gen(
@@ -419,7 +413,7 @@ impl Recluster {
         // Index merge maps output rows to input rows one to one: a task that removes
         // expired rows rebuilds its indexes.
         let index_merge = match multiway_merge {
-            true if !task.ttl_filter
+            true if ttl_filter.is_none()
                 && settings.get_enable_recluster_inverted_index_merge()?
                 && !table.schema().fields().iter().any(|field| {
                     matches!(field.data_type(), TableDataType::AggregateState { .. })

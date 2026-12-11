@@ -290,23 +290,25 @@ impl PhysicalPlanBuilder {
         let tbl = catalog.get_table(&tenant, database, table).await?;
         check_expected_table_id(tbl.get_id(), *expected_table_id)?;
         tbl.check_mutable_for_maintenance()?;
+        let fuse_table = FuseTable::try_from_table(tbl.as_ref()).map_err(|_| {
+            ErrorCode::Unimplemented(format!(
+                "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
+                tbl.name(),
+                tbl.engine(),
+            ))
+        })?;
 
         let table_info = tbl.get_table_info().clone();
 
         let ttl = MaintenanceTtl::bind(&self.ctx, &tbl);
-        let selected = match &ttl {
-            Some(ttl) => {
-                FuseTable::try_from_table(tbl.as_ref())?
-                    .compact_blocks_with_ttl(
-                        self.ctx.clone(),
-                        limit.clone(),
-                        Some(ttl.drop.clone()),
-                    )
-                    .await?
-            }
-            None => tbl.compact_blocks(self.ctx.clone(), limit.clone()).await?,
-        };
-        let Some((parts, snapshot)) = selected else {
+        let Some((parts, snapshot)) = fuse_table
+            .compact_blocks(
+                self.ctx.clone(),
+                limit.clone(),
+                ttl.as_ref().map(|ttl| ttl.drop.clone()),
+            )
+            .await?
+        else {
             return Err(ErrorCode::NoNeedToCompact(format!(
                 "No need to do compact for '{database}'.'{table}'"
             )));

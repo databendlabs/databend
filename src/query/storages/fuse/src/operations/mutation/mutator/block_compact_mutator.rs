@@ -898,12 +898,7 @@ impl CompactTaskBuilder {
         let segment_idx = removed_segment_indexes.pop().unwrap();
         let mut partitions: Vec<PartInfoPtr> = Vec::with_capacity(tasks.len() + 1);
         for (block_idx, blocks, virtual_column_layout) in tasks.into_iter() {
-            let blocks: Vec<_> = blocks.into_iter().map(|block| block.block_meta).collect();
-            // Rewriting the blocks removes their expired rows at no extra cost.
-            let ttl_filter = self
-                .ttl
-                .as_ref()
-                .is_some_and(|ttl| blocks.iter().any(|block| ttl.block_has_expired_rows(block)));
+            let blocks = blocks.into_iter().map(|block| block.block_meta).collect();
             partitions.push(Arc::new(Box::new(CompactBlockPartInfo::CompactTaskInfo(
                 CompactTaskInfo::create(
                     blocks,
@@ -912,7 +907,6 @@ impl CompactTaskBuilder {
                         block_idx,
                     },
                     virtual_column_layout,
-                    ttl_filter,
                 ),
             ))));
         }

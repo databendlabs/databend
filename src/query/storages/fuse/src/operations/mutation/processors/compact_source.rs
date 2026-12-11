@@ -19,7 +19,6 @@ use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::gen_mutation_stream_meta;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_metrics::storage::*;
@@ -112,7 +111,6 @@ impl PrefetchAsyncSource for CompactSource {
                     metas: task.blocks.clone(),
                     index: task.index.clone(),
                     virtual_column_layout: task.virtual_column_layout.clone(),
-                    ttl_filter: task.ttl_filter,
                 })
             }
             CompactBlockPartInfo::CompactExtraInfo(extra) => {
@@ -167,7 +165,6 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                 metas,
                 index,
                 virtual_column_layout,
-                ttl_filter,
             } => {
                 let blocks = read_res
                     .into_iter()
@@ -195,10 +192,7 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                 // concat blocks.
                 let mut block = DataBlock::concat(&blocks)?;
                 let mut ttl_deleted_rows = 0;
-                if ttl_filter {
-                    let ttl = self.ttl.as_ref().ok_or_else(|| {
-                        ErrorCode::Internal("compact task filters expired rows without a TTL")
-                    })?;
+                if let Some(ttl) = &self.ttl {
                     let rows = block.num_rows();
                     block = ttl.filter(block)?;
                     // Marks the block shrunk for the aggregator.

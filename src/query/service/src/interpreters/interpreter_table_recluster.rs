@@ -39,7 +39,6 @@ use databend_common_sql::bind_table;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
-use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::ReclusterPlan;
 use databend_common_storages_fuse::FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER;
 use databend_common_storages_fuse::FuseTable;
@@ -188,10 +187,6 @@ impl Interpreter for ReclusterTableInterpreter {
                 } else {
                     VectorFinalPlan::Rounds
                 };
-            if vector_plan == VectorFinalPlan::Skip && ttl.is_some() {
-                // Nothing to rewrite, but the segments that expired as a whole still go.
-                linear_final_carry.start_ttl_only();
-            }
             let mut committed_rounds = 0;
             let mut zone_map_rounds = 0;
             let (result, stop_reason) = loop {
@@ -203,7 +198,7 @@ impl Interpreter for ReclusterTableInterpreter {
                     );
                     break (Err(err.with_context("failed to execute")), "aborted");
                 }
-                if vector_plan == VectorFinalPlan::Skip && ttl.is_none() {
+                if vector_plan == VectorFinalPlan::Skip {
                     // Rows not mixed yet are below the full pass threshold, or none:
                     // they keep their level to add up.
                     break (Ok(()), "vector rows not mixed below full pass threshold");
@@ -410,7 +405,7 @@ impl ReclusterTableInterpreter {
     }
 
     async fn maintenance_ttl(&self) -> Option<MaintenanceTtl> {
-        if self.plan.selection.is_some() || !matches!(self.plan.target, MaintenanceTarget::Table) {
+        if self.plan.selection.is_some() {
             return None;
         }
         let ReclusterPlan {

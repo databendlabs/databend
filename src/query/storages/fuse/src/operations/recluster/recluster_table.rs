@@ -222,8 +222,7 @@ pub enum VectorFinalPlan {
     FullPass,
     /// Rewrite nothing: the rows not mixed yet are fewer than
     /// `VECTOR_FULL_PASS_NEW_DATA_PERCENT` of all rows. They keep their level, so they
-    /// add up across statements until they reach the threshold. With a TTL, the
-    /// segments that expired as a whole are still dropped.
+    /// add up across statements until they reach the threshold.
     Skip,
 }
 
@@ -505,12 +504,6 @@ impl FuseTable {
                         }
                     }
                     probe_segments = unexpired;
-                }
-                if carry.ttl_only {
-                    // TTL-only rounds select no task; LIMIT still stops after this range.
-                    scan_had_compact_segments =
-                        !probe_segments.is_empty() || !expired_segments.is_empty();
-                    probe_segments.clear();
                 }
 
                 let status = format!(

@@ -77,8 +77,9 @@ SELECT count(*) FROM t_settled
 ----
 4
 
-# The expired block of a compacted group is dropped. Two expired segments make three
-# parts, which a cluster of three nodes compacts on its nodes.
+# The expired block of a compacted group is dropped. With two expired segments, that
+# makes three parts, as many as nodes times max_threads on a cluster of three nodes:
+# the nodes build the compact tasks.
 statement ok
 CREATE TABLE t_compact_group (id INT, expires TIMESTAMP, n INT) TTL expires
 
@@ -284,8 +285,7 @@ SELECT count(*), sum(row_count) FROM fuse_segment('db_09_0067', 't_claim')
 ----
 2 2
 
-# A vector RECLUSTER FINAL filters the blocks it rewrites; with nothing to rewrite, it
-# still drops the segments that expired as a whole.
+# A vector RECLUSTER FINAL filters the blocks it rewrites.
 statement ok
 CREATE TABLE t_vector (id INT, embedding VECTOR(2), expires TIMESTAMP, VECTOR INDEX idx(embedding) distance='l2') CLUSTER BY (embedding) TTL expires
 
@@ -294,17 +294,6 @@ INSERT INTO t_vector SELECT number, [number, 0], if(number < 10, '2000-01-01 00:
 
 statement ok
 INSERT INTO t_vector SELECT number + 50, [0, number], '2099-01-01 00:00:00' FROM numbers(50)
-
-statement ok
-ALTER TABLE t_vector RECLUSTER FINAL
-
-query II
-SELECT count(*), sum(id) FROM t_vector
-----
-90 4905
-
-statement ok
-INSERT INTO t_vector VALUES (100, [1, 1], '2000-01-01 00:00:00')
 
 statement ok
 ALTER TABLE t_vector RECLUSTER FINAL
