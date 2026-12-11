@@ -78,6 +78,7 @@ pub use write::InvertedIndexWriter;
 pub use write::JsonPathStatisticsBuilder;
 pub use write::MAX_BLOCK_UNCOMPRESSED_SIZE;
 pub use write::MetaWriter;
+pub(crate) use write::PendingMultipartFinish;
 pub use write::SpatialIndexBuilder;
 pub(crate) use write::StreamBlockBuilder;
 pub(crate) use write::StreamBlockProperties;

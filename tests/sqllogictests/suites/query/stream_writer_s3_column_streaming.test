@@ -1,0 +1,186 @@
+statement ok
+SET enable_block_stream_write = 1;
+
+statement ok
+SET enable_fuse_stream_writer_s3_column_streaming = 1;
+
+statement ok
+SET max_threads = 1;
+
+statement ok
+SET max_block_size = 4096;
+
+# Case 1: Small block stays below the S3 15 MiB streaming trigger and falls back to single PUT.
+statement ok
+DROP TABLE IF EXISTS t_stream_s3_small;
+
+statement ok
+CREATE TABLE t_stream_s3_small (
+    id BIGINT,
+    val VARCHAR NULL,
+    arr ARRAY(INT)
+) ENGINE = FUSE COMPRESSION = 'none';
+
+statement ok
+INSERT INTO t_stream_s3_small
+SELECT
+    number,
+    CASE WHEN number % 5 = 0 THEN NULL ELSE concat('v_', number::string) END,
+    [number::INT, (number + 1)::INT]
+FROM numbers(200);
+
+query III
+SELECT count(*), count(val), sum(id) FROM t_stream_s3_small;
+----
+200 160 19900
+
+query ITII
+SELECT id, val, arr[1], arr[2]
+FROM t_stream_s3_small
+WHERE id IN (0, 1, 199)
+ORDER BY id;
+----
+0 NULL 0 1
+1 v_1 1 2
+199 v_199 199 200
+
+# Case 2: Single skewed column exceeding 15 MiB across multiple batches triggers S3
+# non-contiguous multipart column streaming (parts for big_payload uploaded mid-stream,
+# leading id and trailing columns/nested types assembled in part 1 / gap / footer).
+statement ok
+DROP TABLE IF EXISTS t_stream_s3_skewed;
+
+statement ok
+CREATE TABLE t_stream_s3_skewed (
+    id BIGINT,
+    big_payload VARCHAR NULL,
+    small_tail BIGINT,
+    arr ARRAY(INT),
+    tup TUPLE(INT, VARCHAR)
+) ENGINE = FUSE
+  COMPRESSION = 'none'
+  ENABLE_PARQUET_DICTIONARY = false
+  BLOCK_SIZE_THRESHOLD = 104857600
+  ROW_PER_BLOCK = 1000000;
+
+statement ok
+INSERT INTO t_stream_s3_skewed
+SELECT
+    number,
+    CASE WHEN number % 1000 = 0 THEN NULL ELSE concat(lpad(number::string, 6, '0'), '_', repeat('x', 1024)) END,
+    number * 3,
+    [(number % 7)::INT, (number % 11)::INT],
+    ((number % 13)::INT, concat('k', (number % 5)::string))
+FROM numbers(20000);
+
+query III
+SELECT number_of_blocks, num_rows, IF(data_compressed_size > 15728640, 1, 0)
+FROM system.tables
+WHERE database = current_database() AND name = 't_stream_s3_skewed';
+----
+1 20000 1
+
+query IIIIII
+SELECT count(*), count(big_payload), min(id), max(id), sum(id), sum(small_tail)
+FROM t_stream_s3_skewed;
+----
+20000 19980 0 19999 199990000 599970000
+
+# Column-pruned reads validate exact Parquet ColumnChunkMetaData offsets on S3 range reads.
+query I
+SELECT sum(small_tail) FROM t_stream_s3_skewed;
+----
+599970000
+
+query III
+SELECT min(length(big_payload)), max(length(big_payload)), sum(length(big_payload))
+FROM t_stream_s3_skewed;
+----
+1031 1031 20599380
+
+query ITIIIT
+SELECT id, left(big_payload, 8), small_tail, arr[1], tup.1, tup.2
+FROM t_stream_s3_skewed
+WHERE id IN (0, 1, 9999, 10000, 19999)
+ORDER BY id;
+----
+0 NULL 0 0 0 k0
+1 000001_x 3 1 1 k1
+9999 009999_x 29997 3 2 k4
+10000 NULL 30000 4 3 k0
+19999 019999_x 59997 0 5 k4
+
+# Case 3: Out-of-order multi-column streaming (big_b reaches 15 MiB on batch 4 before big_a
+# reaches 15 MiB on batch 5, releasing big_b's head reserve at s_3) with a dictionary-encoded
+# middle column sandwiched in the gap part between big_a and big_b.
+statement ok
+DROP TABLE IF EXISTS t_stream_s3_multi_col;
+
+statement ok
+CREATE TABLE t_stream_s3_multi_col (
+    id BIGINT,
+    big_a VARCHAR,
+    mid_dict VARCHAR,
+    big_b VARCHAR,
+    tail_num BIGINT
+) ENGINE = FUSE
+  COMPRESSION = 'none'
+  ENABLE_PARQUET_DICTIONARY = true
+  BLOCK_SIZE_THRESHOLD = 104857600
+  ROW_PER_BLOCK = 1000000;
+
+statement ok
+INSERT INTO t_stream_s3_multi_col
+SELECT
+    number,
+    concat(lpad(number::string, 6, '0'), '_a_', repeat('a', 768)),
+    concat('cat_', (number % 8)::string),
+    concat(lpad(number::string, 6, '0'), '_b_', repeat('b', 1024)),
+    number + 100
+FROM numbers(22000);
+
+query III
+SELECT number_of_blocks, num_rows, IF(data_compressed_size > 31457280, 1, 0)
+FROM system.tables
+WHERE database = current_database() AND name = 't_stream_s3_multi_col';
+----
+1 22000 1
+
+query I
+SELECT sum(id) FROM t_stream_s3_multi_col;
+----
+241989000
+
+query ITT
+SELECT count(DISTINCT mid_dict), min(mid_dict), max(mid_dict)
+FROM t_stream_s3_multi_col;
+----
+8 cat_0 cat_7
+
+query III
+SELECT sum(length(big_a)), sum(length(big_b)), sum(tail_num)
+FROM t_stream_s3_multi_col;
+----
+17094000 22726000 244189000
+
+query ITTTI
+SELECT id, left(big_a, 10), mid_dict, left(big_b, 10), tail_num
+FROM t_stream_s3_multi_col
+WHERE id IN (0, 10999, 21999)
+ORDER BY id;
+----
+0 000000_a_a cat_0 000000_b_b 100
+10999 010999_a_a cat_7 010999_b_b 11099
+21999 021999_a_a cat_7 021999_b_b 22099
+
+statement ok
+DROP TABLE t_stream_s3_small;
+
+statement ok
+DROP TABLE t_stream_s3_skewed;
+
+statement ok
+DROP TABLE t_stream_s3_multi_col;
+
+statement ok
+SET enable_fuse_stream_writer_s3_column_streaming = 0;

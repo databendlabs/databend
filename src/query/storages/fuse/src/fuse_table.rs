@@ -80,6 +80,7 @@ use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
 use databend_common_meta_app::schema::parse_clone_group_id;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
+use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_app::storage::set_s3_storage_class;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::ApproxDistinctColumns;
@@ -90,9 +91,10 @@ use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
 use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::plans::TruncateMode;
 use databend_common_storage::EndpointPolicyScope;
+use databend_common_storage::MultipartUploader;
+use databend_common_storage::S3MultipartClient;
 use databend_common_storage::StorageMetrics;
 use databend_common_storage::StorageMetricsLayer;
-use databend_common_storage::init_operator;
 use databend_common_storage::init_operator_with_policy_scope;
 use databend_common_storage::is_history_log_table;
 use databend_storages_common_cache::CachePolicy;
@@ -190,6 +192,7 @@ pub struct FuseTable {
     pub(crate) approx_distinct_cols: ApproxDistinctColumns,
 
     pub(crate) operator: Operator,
+    pub(crate) s3_multipart_config: Option<(StorageS3Config, EndpointPolicyScope)>,
     pub(crate) data_metrics: Arc<StorageMetrics>,
 
     table_type: FuseTableType,
@@ -231,7 +234,13 @@ impl FuseTable {
         disable_refresh: bool,
     ) -> Result<Box<FuseTable>> {
         let storage_prefix = Self::parse_storage_prefix_from_table_info(&table_info)?;
-        let mut operator = Self::create_storage_operator(&table_info, storage_class_specs)?;
+        let (storage_params, policy_scope) =
+            Self::resolve_storage_params(&table_info, storage_class_specs)?;
+        let s3_multipart_config = match &storage_params {
+            StorageParams::S3(cfg) => Some((cfg.clone(), policy_scope)),
+            _ => None,
+        };
+        let mut operator = init_operator_with_policy_scope(&storage_params, policy_scope)?;
         let table_type = if table_info.meta.storage_params.is_none() {
             FuseTableType::Standard
         } else if Self::is_table_attached(table_info.options()) {
@@ -286,6 +295,7 @@ impl FuseTable {
             bloom_index_type,
             approx_distinct_cols,
             operator,
+            s3_multipart_config,
             data_metrics,
             storage_format: FuseStorageFormat::from_table_option(storage_format.as_str()),
             segment_format: FuseSegmentFormat::from_str(segment_format.as_str())?,
@@ -302,6 +312,18 @@ impl FuseTable {
         table_info: &TableInfo,
         storage_class_specs: Option<S3StorageClass>,
     ) -> Result<Operator> {
+        let (storage_params, policy_scope) =
+            Self::resolve_storage_params(table_info, storage_class_specs)?;
+        Ok(init_operator_with_policy_scope(
+            &storage_params,
+            policy_scope,
+        )?)
+    }
+
+    fn resolve_storage_params(
+        table_info: &TableInfo,
+        storage_class_specs: Option<S3StorageClass>,
+    ) -> Result<(StorageParams, EndpointPolicyScope)> {
         if table_info.is_shared() && table_info.meta.storage_params.is_none() {
             return Err(ErrorCode::Internal(
                 "Shared table requires resolved provider storage parameters",
@@ -330,18 +352,13 @@ impl FuseTable {
                             storage_class_specs,
                             TableStorageKind::External,
                         )?;
-                        let sp = if is_system_history {
-                            allow_credential_chain_for_s3(sp)
-                        } else {
-                            sp
-                        };
                         if is_system_history {
-                            Ok(init_operator(&sp)?)
+                            Ok((
+                                allow_credential_chain_for_s3(sp),
+                                EndpointPolicyScope::Trusted,
+                            ))
                         } else {
-                            Ok(init_operator_with_policy_scope(
-                                &sp,
-                                EndpointPolicyScope::External,
-                            )?)
+                            Ok((sp, EndpointPolicyScope::External))
                         }
                     }
                     // Normal table.
@@ -357,11 +374,28 @@ impl FuseTable {
                                 TableStorageKind::Internal,
                             )?
                         };
-                        Ok(init_operator(&storage_params)?)
+                        Ok((storage_params, EndpointPolicyScope::Trusted))
                     }
                 }
             }
         }
+    }
+
+    pub(crate) fn create_s3_multipart_uploader(
+        &self,
+        ctx: &Arc<dyn TableContext>,
+    ) -> Result<Option<Arc<dyn MultipartUploader>>> {
+        if !ctx
+            .get_settings()
+            .get_enable_fuse_stream_writer_s3_column_streaming()?
+        {
+            return Ok(None);
+        }
+        let Some((cfg, policy_scope)) = &self.s3_multipart_config else {
+            return Ok(None);
+        };
+        Ok(S3MultipartClient::try_from_config(cfg, *policy_scope)?
+            .map(|client| Arc::new(client) as Arc<dyn MultipartUploader>))
     }
 
     pub fn from_table_meta(

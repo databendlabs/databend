@@ -53,7 +53,7 @@ use crate::MAX_BATCH_MEMORY_SIZE;
 use crate::PARQUET_PAGE_SIZE_HARD_LIMIT;
 
 /// Parquet file magic bytes (`PAR1`), written at the start of the file and before the footer.
-const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+pub(super) const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
 /// High-level row-oriented writer: encodes+compresses each incoming `DataBlock` immediately
 /// into per-leaf [`ArrowColumnWriter`]s, then at [`Self::finish`] assembles the single-row-group
@@ -189,7 +189,7 @@ impl BlockParquetWriter {
 
 /// Feed `batch` to `f` in row-chunks bounded by [`MAX_BATCH_MEMORY_SIZE`] (see
 /// [`BlockParquetWriter::write_block`] for why the split is needed).
-fn for_each_bounded_slice(
+pub(super) fn for_each_bounded_slice(
     batch: &RecordBatch,
     mut f: impl FnMut(&RecordBatch) -> Result<()>,
 ) -> Result<()> {
@@ -253,7 +253,7 @@ fn assemble_parquet(
 
 /// Incremental single-row-group assembler: tracks the absolute file offset across columns so
 /// closed column chunks can be emitted (and uploaded) one at a time, then builds the footer.
-struct ParquetAssembler {
+pub(super) struct ParquetAssembler {
     schema_descr: SchemaDescPtr,
     /// Absolute write position; starts after the leading `PAR1` magic.
     file_offset: i64,
@@ -262,13 +262,17 @@ struct ParquetAssembler {
 }
 
 impl ParquetAssembler {
-    fn new(schema_descr: SchemaDescPtr, num_leaves: usize) -> Self {
+    pub(super) fn new(schema_descr: SchemaDescPtr, num_leaves: usize) -> Self {
         Self {
             schema_descr,
             file_offset: PARQUET_MAGIC.len() as i64,
             column_chunks: Vec::with_capacity(num_leaves),
             total_uncompressed: 0,
         }
+    }
+
+    pub(super) fn file_offset(&self) -> u64 {
+        self.file_offset as u64
     }
 
     /// Close one leaf writer, append its encoded bytes to `out` and record its chunk metadata.
@@ -290,6 +294,48 @@ impl ParquetAssembler {
             }
         }
 
+        self.push_column_metadata_with_offsets(
+            &metadata,
+            map_offset(src_data_offset),
+            src_dictionary_offset.map(map_offset),
+        )
+    }
+
+    /// Record one closed column chunk whose on-disk bytes are placed at the current
+    /// `file_offset` as `[dict_bytes (dict_len)][data_bytes (total_data_len)]`, regardless of
+    /// whether its data pages were streamed out early before `close`.
+    pub(super) fn push_column_metadata(
+        &mut self,
+        metadata: &ColumnChunkMetaData,
+        dict_len: usize,
+        total_data_len: usize,
+    ) -> Result<()> {
+        let write_offset = self.file_offset;
+        let total_len = dict_len + total_data_len;
+        if total_len as i64 != metadata.compressed_size() {
+            return Err(ErrorCode::Internal(format!(
+                "streaming parquet column byte count mismatch: accounted {} bytes (dict={}, data={}) vs metadata compressed_size={}",
+                total_len,
+                dict_len,
+                total_data_len,
+                metadata.compressed_size()
+            )));
+        }
+        self.file_offset += total_len as i64;
+        let (dict_offset, data_offset) = if dict_len > 0 {
+            (Some(write_offset), write_offset + dict_len as i64)
+        } else {
+            (None, write_offset)
+        };
+        self.push_column_metadata_with_offsets(metadata, data_offset, dict_offset)
+    }
+
+    fn push_column_metadata_with_offsets(
+        &mut self,
+        metadata: &ColumnChunkMetaData,
+        data_page_offset: i64,
+        dictionary_page_offset: Option<i64>,
+    ) -> Result<()> {
         self.total_uncompressed += metadata.uncompressed_size();
         let mut builder = ColumnChunkMetaData::builder(metadata.column_descr_ptr())
             .set_compression(metadata.compression())
@@ -297,8 +343,8 @@ impl ParquetAssembler {
             .set_total_compressed_size(metadata.compressed_size())
             .set_total_uncompressed_size(metadata.uncompressed_size())
             .set_num_values(metadata.num_values())
-            .set_data_page_offset(map_offset(src_data_offset))
-            .set_dictionary_page_offset(src_dictionary_offset.map(map_offset))
+            .set_data_page_offset(data_page_offset)
+            .set_dictionary_page_offset(dictionary_page_offset)
             .set_unencoded_byte_array_data_bytes(metadata.unencoded_byte_array_data_bytes());
 
         if let Some(rep_hist) = metadata.repetition_level_histogram() {
@@ -322,7 +368,7 @@ impl ParquetAssembler {
     }
 
     /// Build the footer (thrift FileMetaData + 4-byte length + trailing `PAR1`) and metadata.
-    fn finish(
+    pub(super) fn finish(
         self,
         arrow_schema: &Schema,
         props: &WriterPropertiesPtr,

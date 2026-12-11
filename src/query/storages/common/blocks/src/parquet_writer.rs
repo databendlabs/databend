@@ -34,6 +34,7 @@
 
 mod block;
 mod bulk;
+mod streaming;
 
 use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
@@ -44,6 +45,11 @@ pub use self::bulk::BulkBlockParquetWriter;
 pub use self::bulk::ChunkedWriteBuffer;
 pub use self::bulk::DEFAULT_CHUNK_SIZE;
 pub use self::bulk::LeafColumnWriter;
+pub use self::streaming::ColumnMultipartConfig;
+pub use self::streaming::ColumnMultipartPlanner;
+pub use self::streaming::FinishedStreamingParquet;
+pub use self::streaming::PlannedPart;
+pub use self::streaming::StreamingParquetWriter;
 
 /// Result of finishing a [`BulkBlockParquetWriter`] / [`BlockParquetWriter`]: the serialized
 /// single-row-group Parquet bytes plus the file metadata.

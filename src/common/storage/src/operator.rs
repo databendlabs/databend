@@ -329,7 +329,7 @@ fn build_operator<B: Builder>(
     Ok(op)
 }
 
-fn get_http_client(
+pub(crate) fn get_http_client(
     cfg: Option<&StorageNetworkParams>,
     endpoint_policy_scope: EndpointPolicyScope,
 ) -> StorageHttpClient {
@@ -672,7 +672,7 @@ fn init_s3_operator(
 }
 
 /// Empty, or one DNS label such as `us-east-1`.
-fn is_valid_s3_region(region: &str) -> bool {
+pub(crate) fn is_valid_s3_region(region: &str) -> bool {
     let bytes = region.as_bytes();
     bytes.is_empty()
         || (bytes.len() <= 63

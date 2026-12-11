@@ -16,7 +16,9 @@ mod block_builder;
 mod column_ndv_estimator;
 mod column_statistics_builder;
 mod column_statistics_state;
+mod multipart;
 
+pub(crate) use block_builder::PendingMultipartFinish;
 pub(crate) use block_builder::StreamBlockBuilder;
 pub(crate) use block_builder::StreamBlockProperties;
 pub(crate) use column_ndv_estimator::ColumnNDVEstimator;

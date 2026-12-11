@@ -1810,6 +1810,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_fuse_stream_writer_s3_column_streaming", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Streams large columns directly to S3 via non-contiguous multipart upload part numbers in the fuse stream block writer",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("trace_sample_rate", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Setting the trace sample rate. The value should be between '0' and '100'",

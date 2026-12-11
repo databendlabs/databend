@@ -46,6 +46,7 @@ pub use meta_writer::CachedMetaWriter;
 pub use meta_writer::MetaWriter;
 pub use spatial_index_writer::SpatialIndexBuilder;
 pub(crate) use spatial_index_writer::SpatialIndexState;
+pub(crate) use stream::PendingMultipartFinish;
 pub(crate) use stream::StreamBlockBuilder;
 pub(crate) use stream::StreamBlockProperties;
 pub use vector_index_writer::VectorIndexBuilder;

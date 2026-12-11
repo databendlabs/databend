@@ -110,6 +110,11 @@ pub use crate::metrics::StorageMetricsLayer;
 
 mod runtime_layer;
 
+mod s3_multipart;
+pub use s3_multipart::CompletedMultipartPart;
+pub use s3_multipart::MultipartUploader;
+pub use s3_multipart::S3MultipartClient;
+
 mod s3_region;
 pub use s3_region::auto_detect_storage_params;
 

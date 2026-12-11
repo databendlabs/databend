@@ -135,6 +135,7 @@ pub async fn write_data(
 #[derive(Debug)]
 pub struct BlockSerialization {
     pub block_raw_data: Buffer,
+    pub data_written: bool,
     pub block_meta: BlockMeta,
     pub block_indexes: PendingBlockIndexOutput,
     pub virtual_column_state: Option<VirtualColumnState>,
@@ -397,6 +398,7 @@ impl BlockBuilder {
             .transpose()?;
         let serialized = BlockSerialization {
             block_raw_data: Buffer::new(),
+            data_written: false,
             block_meta,
             block_indexes,
             virtual_column_state,
