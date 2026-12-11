@@ -27,7 +27,8 @@ SELECT count(),sum(value) FROM mixed_t
 ----
 10 550
 
-query TBI rowsort
+# An old writer reports the boolean column as an integer.
+query T?I rowsort
 SELECT change$action,change$is_update,count() FROM mixed_s GROUP BY change$action,change$is_update
 ----
 INSERT 0 4
